@@ -525,7 +525,7 @@ fn setup_slot_inner<E: ExecutorOps>(
     }
     let restored = if let Some(tip) = slot.job.prefix_boundary {
         executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
-    } else if executor.semantic_anchors_armed() {
+    } else if executor.session_parking_armed() || executor.semantic_anchors_armed() {
         executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
     } else {
         0

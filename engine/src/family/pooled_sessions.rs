@@ -419,6 +419,8 @@ impl<E: PartHost> PooledSessions<E> {
         let lease = pool.lease_for(initial, ceiling)?;
         let mut first = step.new_part(initial)?;
         step.swap_part(&mut first);
+        step.sync_for_reclaim()?;
+        E::invalidate_part_graphs(&mut first);
         drop(first);
         let part = step.new_part(initial)?;
         let slot = Rc::new(SeqSlot {
@@ -561,6 +563,26 @@ impl<E: PartHost> PooledSessions<E> {
         self.moe_restore_cooldown = cooldown;
     }
 
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn step_ref(&self) -> &E {
+        &self.step
+    }
+
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn step_mut(&mut self) -> &mut E {
+        &mut self.step
+    }
+
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn pool_free_cells(&self) -> usize {
+        self.pool.free()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warm_idle_len(&self) -> usize {
+        self.warm_idle.len()
+    }
+
     fn moe_restore_calm_now(&self) -> bool {
         if self.single || !self.step.has_evicted_experts() {
             return false;
@@ -693,6 +715,10 @@ impl<E: PartHost> PooledSessions<E> {
         }
         let mut idle = self.idle.take().expect("the idle part is present");
         self.step.swap_part(&mut idle);
+        if Rc::strong_count(&left) == 1 {
+            let _ = self.step.sync_for_reclaim();
+            E::invalidate_part_graphs(&mut idle);
+        }
         left.inner.borrow_mut().part = Some(idle);
     }
 
@@ -774,7 +800,11 @@ impl<E: PartHost> PooledSessions<E> {
             .borrow_mut()
             .lease
             .resize_for(target, self.ceiling)?;
-        drop(session.slot.inner.borrow_mut().part.take());
+        if let Some(mut old_part) = session.slot.inner.borrow_mut().part.take() {
+            self.step.sync_for_reclaim()?;
+            E::invalidate_part_graphs(&mut old_part);
+            drop(old_part);
+        }
         while self
             .free_device_bytes()
             .is_some_and(|free| free < self.step.part_bytes_at(target))
@@ -1229,11 +1259,13 @@ impl<E: PartHost> PooledSessions<E> {
         if idx >= self.warm_idle.len() {
             return Ok(false);
         }
-        let mut entry = self.warm_idle.remove(idx);
         self.deactivate()?;
+        let mut entry = self.warm_idle.remove(idx);
         self.step.swap_part(&mut entry.part);
         let save_res = (|| -> Result<()> {
-            if PartHost::semantic_anchors_armed(&self.step) {
+            if PartHost::session_parking_armed(&self.step)
+                || PartHost::semantic_anchors_armed(&self.step)
+            {
                 let post_res = if let Some(hist) = &entry.exact_history
                     && hist.len() >= 2
                 {
@@ -1254,7 +1286,11 @@ impl<E: PartHost> PooledSessions<E> {
                 if let Err(err @ EngError::Backend { .. }) = post_res {
                     return Err(err);
                 }
-                let mat_res = self.materialize_resident_part(entry.part_id, &entry.valid_prefix, 0);
+                let mat_res = if PartHost::semantic_anchors_armed(&self.step) {
+                    self.materialize_resident_part(entry.part_id, &entry.valid_prefix, 0)
+                } else {
+                    Ok(())
+                };
                 if let Err(err @ EngError::Backend { .. }) = mat_res {
                     return Err(err);
                 }
@@ -1268,6 +1304,7 @@ impl<E: PartHost> PooledSessions<E> {
         let sync_res = self.step.sync_for_reclaim();
         let cells = entry.lease.cells();
         let vram_freed = self.step.part_bytes_at(cells);
+        E::invalidate_part_graphs(&mut entry.part);
         drop(entry.part);
         drop(entry.lease);
         let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1310,7 +1347,7 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.step.sync_for_reclaim()?;
-        let dropped_part = {
+        let mut dropped_part = {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
@@ -1318,7 +1355,8 @@ impl<E: PartHost> PooledSessions<E> {
             inner.valid_prefix = Arc::from([]);
             inner.part.take()
         };
-        let vram_freed = if dropped_part.is_some() {
+        let vram_freed = if let Some(part) = dropped_part.as_mut() {
+            E::invalidate_part_graphs(part);
             self.step.part_bytes_at(cells)
         } else {
             0
@@ -1359,7 +1397,7 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.step.sync_for_reclaim()?;
-        let dropped_part = {
+        let mut dropped_part = {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
@@ -1367,6 +1405,9 @@ impl<E: PartHost> PooledSessions<E> {
             inner.valid_prefix = Arc::from([]);
             inner.part.take()
         };
+        if let Some(part) = dropped_part.as_mut() {
+            E::invalidate_part_graphs(part);
+        }
         drop(dropped_part);
         self.sync_allocated_cells();
         self.track_idle_slot(slot);
@@ -1565,7 +1606,7 @@ impl<E: PartHost> PooledSessions<E> {
         let mut changed = false;
         let save_res = if matches!(reason, ParkReason::IdleTurnEnd)
             && !cancel.load(std::sync::atomic::Ordering::Relaxed)
-            && anchoring
+            && (parking || anchoring)
             && st.core.history().len() >= 2
         {
             let has_state = self.single
@@ -1649,7 +1690,8 @@ impl<E: PartHost> PooledSessions<E> {
                         );
                     let _ = self.refresh_pressure_gate(0, 0);
                     if still_over {
-                        let save_res = if PartHost::semantic_anchors_armed(&self.step)
+                        let save_res = if (PartHost::session_parking_armed(&self.step)
+                            || PartHost::semantic_anchors_armed(&self.step))
                             && st.core.history().len() >= 2
                         {
                             let has_state = self
@@ -1738,9 +1780,15 @@ impl<E: PartHost> PooledSessions<E> {
     ) -> Result<()> {
         self.materialize_slot_if_needed(&st.slot, 0)?;
         self.deactivate_if_resident(st)?;
+        if st.slot.inner.borrow().part.is_some() {
+            self.step.sync_for_reclaim()?;
+        }
         {
             let mut inner = st.slot.inner.borrow_mut();
-            drop(inner.part.take());
+            if let Some(mut old_part) = inner.part.take() {
+                E::invalidate_part_graphs(&mut old_part);
+                drop(old_part);
+            }
             inner.lease.resize(0);
             inner.part_id = entry.part_id;
             inner.part = Some(entry.part);
@@ -1789,6 +1837,8 @@ impl<E: PartHost> PooledSessions<E> {
             .saturating_sub(1)
             .min(tip_limit.unwrap_or(usize::MAX));
         let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
+        let park_store_armed = PartHost::session_parking_armed(&self.step)
+            || PartHost::semantic_anchors_armed(&self.step);
 
         if self.effective_park_mode() == SessionParkMode::Auto
             && !self.single
@@ -1800,7 +1850,7 @@ impl<E: PartHost> PooledSessions<E> {
                 .prefix_store_match_len(prompt)
                 .max(self.step.disk_match_len(prompt))
                 .min(limit);
-            let best_anchor = PartHost::semantic_anchors_armed(&self.step)
+            let best_anchor = park_store_armed
                 .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
                 .flatten();
             let sem_len = best_anchor.as_ref().map_or(0, |a| a.key.len());
@@ -1815,13 +1865,19 @@ impl<E: PartHost> PooledSessions<E> {
                 })
                 .max_by_key(|&(_, len)| len);
 
+            let adopt_target = pending_target.or_else(|| {
+                (!self.single)
+                    .then(|| self.held_cells(st))
+                    .filter(|&c| c > 0)
+            });
+
             if let Some((exact_idx, exact_len)) = best_exact
                 && exact_len >= sem_len
                 && exact_len >= legacy_len
             {
                 let entry = self.warm_idle.remove(exact_idx);
                 let hist = entry.exact_history.clone().expect("checked");
-                self.adopt_warm_entry(st, entry, pending_target)?;
+                self.adopt_warm_entry(st, entry, adopt_target)?;
                 self.activate(&st.slot)?;
                 st.core.apply_restored_prefix(&hist);
                 self.park_telemetry
@@ -1830,7 +1886,8 @@ impl<E: PartHost> PooledSessions<E> {
                 return Ok(hist.len());
             }
 
-            if sem_len > 0
+            if PartHost::semantic_anchors_armed(&self.step)
+                && sem_len > 0
                 && sem_len >= legacy_len
                 && let Some(anchor) = &best_anchor
             {
@@ -1842,7 +1899,8 @@ impl<E: PartHost> PooledSessions<E> {
                     .or_else(|| {
                         (blk_prefix_len > 0).then(|| {
                             self.warm_idle.iter().position(|e| {
-                                e.valid_prefix.len() >= blk_prefix_len
+                                E::part_fed(&e.part) >= blk_prefix_len
+                                    && e.valid_prefix.len() >= blk_prefix_len
                                     && e.valid_prefix[..blk_prefix_len]
                                         == anchor.key[..blk_prefix_len]
                             })
@@ -1852,7 +1910,7 @@ impl<E: PartHost> PooledSessions<E> {
                     let entry = self.warm_idle.remove(widx);
                     let entry_part_id = entry.part_id;
                     let entry_valid_prefix = Arc::clone(&entry.valid_prefix);
-                    self.adopt_warm_entry(st, entry, pending_target)?;
+                    self.adopt_warm_entry(st, entry, adopt_target)?;
                     self.activate(&st.slot)?;
                     self.materialize_resident_part(
                         entry_part_id,
@@ -1870,6 +1928,8 @@ impl<E: PartHost> PooledSessions<E> {
                     let _ = self.park_telemetry.take_restore_skip_blocks();
                     if semantic_n > 0 {
                         st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
+                    } else {
+                        self.reset(st)?;
                     }
                     self.last_restore_semantic = true;
                     return Ok(semantic_n);
@@ -1880,10 +1940,24 @@ impl<E: PartHost> PooledSessions<E> {
         if let Some(target) = pending_target {
             self.resize(st, target)?;
             self.reset(st)?;
+        } else if !self.single
+            && !self
+                .resident
+                .as_ref()
+                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            && st.slot.inner.borrow().part.is_none()
+        {
+            let needed = prompt
+                .len()
+                .saturating_add(1)
+                .max(INITIAL_CELLS)
+                .min(self.ceiling);
+            self.resize(st, needed)?;
+            self.reset(st)?;
         }
 
         self.activate(&st.slot)?;
-        if PartHost::semantic_anchors_armed(&self.step) {
+        if park_store_armed {
             let legacy_len = if limit > 0 {
                 self.step
                     .prefix_store_match_len(prompt)
@@ -2146,9 +2220,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             >= initial
             || self.orphaned();
         let vram_ok = self.free_device_bytes().is_none_or(|free| {
-            free.saturating_add(reclaim_vram)
-                .saturating_add(evict_vram)
-                >= need_vram
+            free.saturating_add(reclaim_vram).saturating_add(evict_vram) >= need_vram
         });
         if !cells_ok || !vram_ok {
             return false;
@@ -2456,7 +2528,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
 
     fn prefix_report(&self) -> Option<PrefixReport> {
         let has_disk = ExecutorOps::has_disk_tier(&self.step);
-        if PartHost::session_parking_armed(&self.step) && !has_disk {
+        if PartHost::session_parking_armed(&self.step)
+            && PartHost::semantic_anchors_armed(&self.step)
+            && !has_disk
+        {
             return Some(self.park_telemetry.prefix_report());
         }
         if PartHost::session_parking_armed(&self.step)
@@ -2478,7 +2553,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                             .tier
                             .disk_written_bytes
                             .saturating_add(l.tier.disk_written_bytes);
-                        s.tier.disk_dropped = s.tier.disk_dropped.saturating_add(l.tier.disk_dropped);
+                        s.tier.disk_dropped =
+                            s.tier.disk_dropped.saturating_add(l.tier.disk_dropped);
                         s.tier.disk_missed = s.tier.disk_missed.saturating_add(l.tier.disk_missed);
                         s.tier.disk_failed = s.tier.disk_failed.saturating_add(l.tier.disk_failed);
                     }
@@ -2540,7 +2616,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             } else {
                 0
             };
-            let sem_len = if PartHost::semantic_anchors_armed(&self.step) {
+            let sem_len = if PartHost::session_parking_armed(&self.step)
+                || PartHost::semantic_anchors_armed(&self.step)
+            {
                 self.park_telemetry
                     .best_anchor_meta(prompt, limit)
                     .map(|a| a.key.len())
@@ -2601,7 +2679,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                     return Ok(None);
                 }
             }
-            if PartHost::semantic_anchors_armed(&self.step) {
+            if PartHost::session_parking_armed(&self.step)
+                || PartHost::semantic_anchors_armed(&self.step)
+            {
                 let sem_len = self
                     .park_telemetry
                     .best_anchor_meta(prompt, limit)
@@ -2698,6 +2778,8 @@ impl<E: PartHost> Drop for PooledSessions<E> {
         // Every part leaves the step through its slot before the step's own drop synchronizes.
         let _ = self.deactivate();
         self.force_deactivate();
+        let _ = self.step.sync_for_reclaim();
+        self.invalidate_all_graphs();
         self.warm_idle.clear();
     }
 }
@@ -4795,7 +4877,9 @@ mod tests {
             DEFAULT_STAGING_RESERVE_BYTES as STAGING_RESERVE, MemoryPressureDemand, MoeEvictConfig,
             MoeEvictController,
         };
-        use crate::family::mem::moe_heat::{MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatMode};
+        use crate::family::mem::moe_heat::{
+            MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatMode,
+        };
 
         const KV_PER_CELL: u64 = 10_880;
         const LAYERS: usize = 8;
@@ -4868,10 +4952,19 @@ mod tests {
                 st.decode(self, generation, &limits)
             }
             fn boundary(&mut self, _st: &mut DecodeSession) {}
-            fn save_prefix(&mut self, _st: &DecodeSession, _key: &[u32], _kind: SaveKind) -> Result<bool> {
+            fn save_prefix(
+                &mut self,
+                _st: &DecodeSession,
+                _key: &[u32],
+                _kind: SaveKind,
+            ) -> Result<bool> {
                 Ok(false)
             }
-            fn restore_prefix(&mut self, _st: &mut DecodeSession, _prompt: &[u32]) -> Result<usize> {
+            fn restore_prefix(
+                &mut self,
+                _st: &mut DecodeSession,
+                _prompt: &[u32],
+            ) -> Result<usize> {
                 Ok(0)
             }
         }
@@ -4895,7 +4988,8 @@ mod tests {
 
         impl Drop for TrackedPart {
             fn drop(&mut self) {
-                self.tracker.set(self.tracker.get().saturating_sub(self.cells));
+                self.tracker
+                    .set(self.tracker.get().saturating_sub(self.cells));
             }
         }
 
@@ -4964,7 +5058,8 @@ mod tests {
                 if plan.is_noop() {
                     return Ok(((0, 0), None));
                 }
-                self.controller.commit_plan_with_heat(&plan, &self.heat, 512);
+                self.controller
+                    .commit_plan_with_heat(&plan, &self.heat, 512);
                 let after = self.controller.report();
                 let raw_delta = (after.net_extra_kv_cells as usize)
                     .saturating_sub(before.net_extra_kv_cells as usize);
@@ -4977,7 +5072,12 @@ mod tests {
                 let vram_backed = usize::try_from(avail / KV_PER_CELL).unwrap_or(usize::MAX);
                 let unlocked = raw_delta.min(vram_backed);
                 Ok((
-                    (unlocked, after.net_reclaimed_bytes.saturating_sub(before.net_reclaimed_bytes)),
+                    (
+                        unlocked,
+                        after
+                            .net_reclaimed_bytes
+                            .saturating_sub(before.net_reclaimed_bytes),
+                    ),
                     None,
                 ))
             }
@@ -4998,7 +5098,8 @@ mod tests {
                 if plan.is_noop() {
                     return Ok(((0, 0), None));
                 }
-                self.controller.commit_plan_with_heat(&plan, &self.heat, 512);
+                self.controller
+                    .commit_plan_with_heat(&plan, &self.heat, 512);
                 let after = self.controller.report();
                 let shrink = (before.net_extra_kv_cells as usize)
                     .saturating_sub(after.net_extra_kv_cells as usize);
@@ -5225,7 +5326,12 @@ mod tests {
         );
         assert!(
             engine
-                .save_semantic_anchor(&s1, save_key, AnchorKind::TurnPreThink, &AtomicBool::new(false))
+                .save_semantic_anchor(
+                    &s1,
+                    save_key,
+                    AnchorKind::TurnPreThink,
+                    &AtomicBool::new(false)
+                )
                 .expect("semantic anchor"),
             "Auto parking with disk tier must also keep semantic anchor saves operational"
         );
@@ -5242,7 +5348,11 @@ mod tests {
         let hit_ram = engine
             .restore_prefix_under(&mut s2, &p2, save_key.len())
             .expect("ram hit");
-        assert_eq!(hit_ram, save_key.len(), "RAM anchor hit must restore prefix");
+        assert_eq!(
+            hit_ram,
+            save_key.len(),
+            "RAM anchor hit must restore prefix"
+        );
         assert_eq!(
             engine.step.restored.len(),
             restored_before,
@@ -5277,7 +5387,10 @@ mod tests {
         let cold = engine
             .restore_prefix_under(&mut s3, &unmatched, 5)
             .expect("cold fallback");
-        assert_eq!(cold, 0, "miss in both RAM and disk must fall back to cold prefill");
+        assert_eq!(
+            cold, 0,
+            "miss in both RAM and disk must fall back to cold prefill"
+        );
     }
 
     #[test]
@@ -5428,7 +5541,10 @@ mod tests {
                 _cancel: Arc<AtomicBool>,
             ) -> AsyncDiskPromoteStart {
                 self.disk_promote_calls += 1;
-                let limit = prompt.len().saturating_sub(1).min(tip.unwrap_or(usize::MAX));
+                let limit = prompt
+                    .len()
+                    .saturating_sub(1)
+                    .min(tip.unwrap_or(usize::MAX));
                 let cand = self.disk_len.min(limit);
                 if self.has_disk && cand > self.ram_store_len {
                     AsyncDiskPromoteStart::Started(1)
@@ -5619,8 +5735,12 @@ mod tests {
         let (mut engine, mut s1) =
             PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
         assert!(engine.has_disk_tier());
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
-        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("sync disk restore");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset");
+        let n = engine
+            .restore_prefix_under(&mut s1, &prompt, 24)
+            .expect("sync disk restore");
         assert_eq!(n, 24);
         assert_eq!(engine.step.legacy_restore_calls, 1);
         let rep = engine.prefix_report().expect("report");
@@ -5638,7 +5758,9 @@ mod tests {
         assert_eq!(engine.step.disk_promote_calls, 1);
         // Simulate completed background NVMe promotion into host PrefixStore:
         engine.step.ram_store_len = 24;
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset");
         let async_n = engine
             .begin_async_h2d_restore(&mut s1, &prompt, Some(24))
             .expect("begin async h2d");
@@ -5664,10 +5786,17 @@ mod tests {
             "RAM semantic hit must bypass async NVMe promote"
         );
         assert_eq!(engine.step.disk_promote_calls, 0);
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
-        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("sem restore");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset");
+        let n = engine
+            .restore_prefix_under(&mut s1, &prompt, 24)
+            .expect("sem restore");
         assert_eq!(n, 24);
-        assert_eq!(engine.step.legacy_restore_calls, 0, "must not touch disk tier on RAM hit");
+        assert_eq!(
+            engine.step.legacy_restore_calls, 0,
+            "must not touch disk tier on RAM hit"
+        );
         let rep = engine.prefix_report().expect("report");
         assert_eq!(rep.tier.source, PrefixSource::Pinned);
         assert_eq!(rep.tier.disk_bytes, 0);
@@ -5677,7 +5806,9 @@ mod tests {
         host.disk_len = 24;
         let (mut engine, mut s1) =
             PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), false).expect("reset");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), false)
+            .expect("reset");
         engine.prefill(&mut s1, &prompt[..24]).expect("prefill");
         engine
             .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
@@ -5688,8 +5819,12 @@ mod tests {
             "warm VRAM idle hit must bypass async NVMe promote"
         );
         assert_eq!(engine.step.disk_promote_calls, 0);
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset 2");
-        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("warm restore");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset 2");
+        let n = engine
+            .restore_prefix_under(&mut s1, &prompt, 24)
+            .expect("warm restore");
         assert_eq!(n, 24);
         assert_eq!(engine.step.legacy_restore_calls, 0);
         let rep = engine.prefix_report().expect("report");
@@ -5707,20 +5842,34 @@ mod tests {
             AsyncDiskPromoteStart::Started(1),
             "longer NVMe checkpoint must not be shadowed by shorter RAM anchor"
         );
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
-        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("longer disk restore");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset");
+        let n = engine
+            .restore_prefix_under(&mut s1, &prompt, 24)
+            .expect("longer disk restore");
         assert_eq!(n, 24);
         assert_eq!(engine.step.legacy_restore_calls, 1);
-        assert_eq!(engine.prefix_report().expect("report").tier.source, PrefixSource::Disk);
+        assert_eq!(
+            engine.prefix_report().expect("report").tier.source,
+            PrefixSource::Disk
+        );
 
         // 6. Cold miss (empty RAM + empty NVMe) with Auto + disk enabled -> Ok(0), PrefixSource::None.
         let host = AutoDiskHost::new(true);
         let (mut engine, mut s1) =
             PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
-        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("cold miss");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset");
+        let n = engine
+            .restore_prefix_under(&mut s1, &prompt, 24)
+            .expect("cold miss");
         assert_eq!(n, 0);
-        assert_eq!(engine.prefix_report().expect("report").tier.source, PrefixSource::None);
+        assert_eq!(
+            engine.prefix_report().expect("report").tier.source,
+            PrefixSource::None
+        );
 
         // 7. Auto parking + disk disabled -> unchanged memory-only parking (no legacy restore).
         let mut host = AutoDiskHost::new(false);
@@ -5728,12 +5877,430 @@ mod tests {
         let (mut engine, mut s1) =
             PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
         assert!(!engine.has_disk_tier());
-        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
-        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("mem-only miss");
+        engine
+            .reset_for_request(&mut s1, prompt.len(), Some(4), true)
+            .expect("reset");
+        let n = engine
+            .restore_prefix_under(&mut s1, &prompt, 24)
+            .expect("mem-only miss");
         assert_eq!(n, 0);
         assert_eq!(
             engine.step.legacy_restore_calls, 0,
             "memory-only parking must not fall through to legacy restore when disk is disabled"
         );
+    }
+
+    #[test]
+    fn r4_graph_invalidation_precedes_every_part_drop_and_post_decode_restores_without_r5() {
+        use crate::family::session_park::SessionParkPolicy;
+        use std::collections::HashMap;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum LifecycleEvent {
+            Sync,
+            InvalidateGraphs(usize),
+            DropPart(usize),
+        }
+
+        struct SharedLog {
+            events: Vec<LifecycleEvent>,
+            synced_since_step: bool,
+            next_id: usize,
+        }
+
+        struct GraphCheckedPart {
+            id: usize,
+            cells: usize,
+            fed: usize,
+            graphs_invalidated: bool,
+            log: Rc<RefCell<SharedLog>>,
+        }
+
+        impl Drop for GraphCheckedPart {
+            fn drop(&mut self) {
+                let mut log = self.log.borrow_mut();
+                assert!(
+                    self.graphs_invalidated,
+                    "Part {} dropped without prior invalidate_part_graphs! events={:?}",
+                    self.id, log.events
+                );
+                assert!(
+                    log.synced_since_step,
+                    "Part {} dropped without prior sync_for_reclaim! events={:?}",
+                    self.id, log.events
+                );
+                log.events.push(LifecycleEvent::DropPart(self.id));
+            }
+        }
+
+        struct R4FakeHost {
+            running: GraphCheckedPart,
+            ceiling: usize,
+            log: Rc<RefCell<SharedLog>>,
+            tel: Arc<SessionParkTelemetry>,
+            saved_post_decode: HashMap<Vec<u32>, usize>,
+        }
+
+        impl Drop for R4FakeHost {
+            fn drop(&mut self) {
+                let _ = self.sync_for_reclaim();
+                Self::invalidate_part_graphs(&mut self.running);
+            }
+        }
+
+        impl TokenStepper for R4FakeHost {
+            const OPERATION: &'static str = "r4_fake";
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                self.log.borrow_mut().synced_since_step = false;
+                self.running.graphs_invalidated = false;
+                self.running.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+                self.log.borrow_mut().synced_since_step = false;
+                self.running.graphs_invalidated = false;
+                self.running.fed += 1;
+                let mut row = vec![0.0; VOCAB];
+                row[next_of(token) as usize] = 4.0;
+                Ok(row)
+            }
+            fn fed(&self) -> usize {
+                self.running.fed
+            }
+            fn reset(&mut self) -> Result<()> {
+                self.running.fed = 0;
+                Ok(())
+            }
+        }
+
+        impl ExecutorOps for R4FakeHost {
+            type Session = DecodeSession;
+            fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+                st.history()
+            }
+            fn reset(&mut self, st: &mut DecodeSession) -> Result<()> {
+                st.reset(self)
+            }
+            fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<()> {
+                let cells = self.running.cells;
+                st.prefill(self, toks, cells)
+            }
+            fn decode(
+                &mut self,
+                st: &mut DecodeSession,
+                generation: &mut GenerationState,
+            ) -> Result<DecodeBatch> {
+                let limits = Limits {
+                    eos: &[EOS],
+                    sampler_vocab: VOCAB,
+                    context_limit: self.running.cells,
+                };
+                st.decode(self, generation, &limits)
+            }
+            fn boundary(&mut self, _st: &mut DecodeSession) {}
+            fn save_prefix(
+                &mut self,
+                _st: &DecodeSession,
+                _key: &[u32],
+                _kind: SaveKind,
+            ) -> Result<bool> {
+                Ok(false)
+            }
+            fn restore_prefix(
+                &mut self,
+                _st: &mut DecodeSession,
+                _prompt: &[u32],
+            ) -> Result<usize> {
+                Ok(0)
+            }
+        }
+
+        impl PartHost for R4FakeHost {
+            type Part = GraphCheckedPart;
+            const LABEL: &'static str = "r4_fake";
+            fn check_sessions(&self) -> Result<()> {
+                Ok(())
+            }
+            fn context_cells(&self) -> usize {
+                self.running.cells
+            }
+            fn ceiling_cells(&self) -> usize {
+                self.ceiling
+            }
+            fn invalidate_part_graphs(part: &mut Self::Part) {
+                part.graphs_invalidated = true;
+                part.log
+                    .borrow_mut()
+                    .events
+                    .push(LifecycleEvent::InvalidateGraphs(part.id));
+            }
+            fn new_part(&mut self, cells: usize) -> Result<Self::Part> {
+                let id = {
+                    let mut log = self.log.borrow_mut();
+                    let id = log.next_id;
+                    log.next_id += 1;
+                    id
+                };
+                Ok(GraphCheckedPart {
+                    id,
+                    cells,
+                    fed: 0,
+                    graphs_invalidated: true,
+                    log: Rc::clone(&self.log),
+                })
+            }
+            fn swap_part(&mut self, part: &mut Self::Part) {
+                std::mem::swap(&mut self.running, part);
+            }
+            fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<()> {
+                Self::invalidate_part_graphs(part);
+                part.cells = cells;
+                Ok(())
+            }
+            fn part_cells(part: &Self::Part) -> usize {
+                part.cells
+            }
+            fn part_fed(part: &Self::Part) -> usize {
+                part.fed
+            }
+            fn part_bytes_at(&self, cells: usize) -> u64 {
+                50_503_680 + (cells as u64) * 8_064
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                None
+            }
+            fn sync_for_reclaim(&mut self) -> Result<()> {
+                let mut log = self.log.borrow_mut();
+                log.synced_since_step = true;
+                log.events.push(LifecycleEvent::Sync);
+                Ok(())
+            }
+            fn eos_ids(&self) -> Arc<[u32]> {
+                Arc::from([EOS])
+            }
+            fn sampler_vocab(&self) -> usize {
+                VOCAB
+            }
+            fn embedding_rows(&self) -> usize {
+                VOCAB
+            }
+            fn session_parking_armed(&self) -> bool {
+                true
+            }
+            fn semantic_anchors_armed(&self) -> bool {
+                false
+            }
+            fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+                Some(&self.tel)
+            }
+            fn save_semantic_anchor(
+                &mut self,
+                _st: &DecodeSession,
+                key: &[u32],
+                kind: AnchorKind,
+                _cancel: &AtomicBool,
+            ) -> Result<bool> {
+                assert_eq!(
+                    kind,
+                    AnchorKind::PostDecode,
+                    "R4 must never arm non-PostDecode anchors when semantic_anchors_armed == false"
+                );
+                let _ = self.tel.take_save_hint();
+                self.saved_post_decode
+                    .insert(key.to_vec(), self.running.fed);
+                Ok(true)
+            }
+            fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+                self.saved_post_decode
+                    .keys()
+                    .filter(|k| k.len() <= limit && prompt.starts_with(k))
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or(0)
+            }
+            fn restore_semantic_anchor(
+                &mut self,
+                st: &mut DecodeSession,
+                prompt: &[u32],
+                limit: usize,
+            ) -> Result<usize> {
+                let _ = self.tel.take_restore_skip_blocks();
+                let best = self
+                    .saved_post_decode
+                    .iter()
+                    .filter(|(k, _)| k.len() <= limit && prompt.starts_with(k))
+                    .max_by_key(|(k, _)| k.len())
+                    .map(|(k, &fed)| (k.clone(), fed));
+                let Some((key, fed)) = best else {
+                    return Ok(0);
+                };
+                self.running.fed = fed;
+                st.apply_restored_prefix(&key);
+                Ok(key.len())
+            }
+        }
+
+        let log = Rc::new(RefCell::new(SharedLog {
+            events: Vec::new(),
+            synced_since_step: true,
+            next_id: 1,
+        }));
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
+        let ceiling = 5 * INITIAL_CELLS; // 5120 cells
+        let host = R4FakeHost {
+            running: GraphCheckedPart {
+                id: 0,
+                cells: ceiling,
+                fed: 0,
+                graphs_invalidated: true,
+                log: Rc::clone(&log),
+            },
+            ceiling,
+            log: Rc::clone(&log),
+            tel: Arc::clone(&tel),
+            saved_post_decode: HashMap::new(),
+        };
+
+        {
+            let (mut engine, mut s_a) =
+                PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+            let cancel = AtomicBool::new(false);
+
+            // Session A (2048 cells) + Session B (2048 cells) -> 4096 / 5120 = 80% (stay warm!).
+            let prompt_a: Vec<u32> = (0..1400).map(|i| (i % 7) as u32).collect();
+            engine
+                .reset_for_request(&mut s_a, prompt_a.len(), Some(4), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_a).unwrap();
+            let mut ga = generation(1);
+            let ba = ExecutorOps::decode(&mut engine, &mut s_a, &mut ga).unwrap();
+            assert_eq!(ba.tokens.len(), 1);
+            let hist_a = ExecutorOps::history(&engine, &s_a).to_vec();
+            engine
+                .park_idle_session(&mut s_a, ParkReason::IdleTurnEnd, &cancel)
+                .unwrap();
+
+            let mut s_b = engine.new_session().unwrap();
+            let prompt_b: Vec<u32> = (0..1500).map(|i| ((i + 3) % 7) as u32).collect();
+            engine
+                .reset_for_request(&mut s_b, prompt_b.len(), Some(4), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_b).unwrap();
+            let mut gb = generation(1);
+            let bb = ExecutorOps::decode(&mut engine, &mut s_b, &mut gb).unwrap();
+            assert_eq!(bb.tokens.len(), 1);
+            engine
+                .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel)
+                .unwrap();
+            assert_eq!(engine.warm_idle_len(), 2);
+
+            // Cancelled Session D (1024 cells) -> exercises reclaim_slot_resources graph invalidation.
+            let mut s_d = engine.new_session().unwrap();
+            engine
+                .reset_for_request(&mut s_d, 64, Some(4), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_d, &[1, 2, 3, 4]).unwrap();
+            engine
+                .park_idle_session(&mut s_d, ParkReason::Cancelled, &AtomicBool::new(true))
+                .unwrap();
+
+            // Orphaned active Session E -> exercises force_deactivate graph invalidation on drop.
+            {
+                let mut s_e = engine.new_session().unwrap();
+                engine
+                    .reset_for_request(&mut s_e, 64, Some(4), false)
+                    .unwrap();
+                ExecutorOps::prefill(&mut engine, &mut s_e, &[2, 3, 4, 5]).unwrap();
+            }
+
+            // Session C (3072 cells) exceeds remaining free cells -> forces physical eviction
+            // of warm_idle (`evict_one_warm_idle`), saving PostDecode and invalidating graphs!
+            let mut s_c = engine.new_session().unwrap();
+            let prompt_c: Vec<u32> = (0..2500).map(|i| ((i + 5) % 7) as u32).collect();
+            engine
+                .reset_for_request(&mut s_c, prompt_c.len(), Some(4), false)
+                .unwrap();
+            assert_eq!(engine.warm_idle_len(), 0);
+            ExecutorOps::prefill(&mut engine, &mut s_c, &prompt_c).unwrap();
+            engine
+                .park_idle_session(&mut s_c, ParkReason::IdleTurnEnd, &cancel)
+                .unwrap();
+
+            // Resume evicted Session A on Turn 2: restores exact PostDecode history with R5 off!
+            let mut turn2_a = hist_a.clone();
+            turn2_a.extend([1, 2, 3, 4, 5, 6]);
+            engine
+                .reset_for_request(&mut s_a, turn2_a.len(), Some(4), true)
+                .unwrap();
+            let restored =
+                ExecutorOps::restore_prefix_under(&mut engine, &mut s_a, &turn2_a, hist_a.len())
+                    .unwrap();
+            assert_eq!(restored, hist_a.len());
+            ExecutorOps::prefill(&mut engine, &mut s_a, &turn2_a[restored..]).unwrap();
+            engine
+                .park_idle_session(&mut s_a, ParkReason::Cancelled, &AtomicBool::new(true))
+                .unwrap();
+            engine
+                .park_idle_session(&mut s_c, ParkReason::Cancelled, &AtomicBool::new(true))
+                .unwrap();
+
+            // Unbounded `restore_prefix` (`has_prefix_boundary == false`) adopting a smaller
+            // 1024-cell `warm_idle` entry for a 2200-token prompt must preserve the 3072-cell target!
+            let small_prompt: Vec<u32> = (0..128).map(|i| (i % 7) as u32).collect();
+            engine
+                .reset_for_request(&mut s_b, small_prompt.len(), Some(4), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_b, &small_prompt).unwrap();
+            let mut gs = generation(1);
+            let _ = ExecutorOps::decode(&mut engine, &mut s_b, &mut gs).unwrap();
+            let small_hist = ExecutorOps::history(&engine, &s_b).to_vec();
+            engine
+                .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel)
+                .unwrap();
+            assert_eq!(engine.warm_idle_len(), 1);
+
+            let mut long_unbounded = small_hist.clone();
+            long_unbounded.extend((0..2100).map(|i| ((i + 1) % 7) as u32));
+            engine
+                .reset_for_request(&mut s_a, long_unbounded.len(), Some(4), false)
+                .unwrap();
+            let ub_restored =
+                ExecutorOps::restore_prefix(&mut engine, &mut s_a, &long_unbounded).unwrap();
+            assert_eq!(ub_restored, small_hist.len());
+            assert!(
+                engine.held_cells(&s_a) >= 3 * INITIAL_CELLS,
+                "unbounded warm_idle adoption must grow adopted 1024-cell part to request target; got {}",
+                engine.held_cells(&s_a)
+            );
+            ExecutorOps::prefill(&mut engine, &mut s_a, &long_unbounded[ub_restored..]).unwrap();
+        }
+
+        // Verify every DropPart(id) in the event log was preceded by InvalidateGraphs(id) and Sync!
+        let events = &log.borrow().events;
+        let drops: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match *e {
+                LifecycleEvent::DropPart(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            drops.len() >= 6,
+            "expected >= 6 Part drops across init, resize, cancel, orphan, evict, and shutdown; got {events:?}"
+        );
+        for (idx, ev) in events.iter().enumerate() {
+            if let LifecycleEvent::DropPart(id) = *ev {
+                assert!(
+                    events[..idx].contains(&LifecycleEvent::InvalidateGraphs(id)),
+                    "DropPart({id}) lacked prior InvalidateGraphs({id}): {events:?}"
+                );
+            }
+        }
     }
 }

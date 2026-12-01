@@ -195,6 +195,18 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn device_ref(&self) -> &D {
+        self.stepper.device()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_park_anchors_for_test(&mut self) {
+        if let Some(park) = self.park.as_mut() {
+            park.clear_all_anchors_for_test();
+        }
+    }
 }
 
 impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
@@ -380,12 +392,27 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
             "cannot save prefix from a failed pooled session",
         )?;
         let fed = self.stepper.fed();
+        let bytes = self.stepper.device().snapshot_bytes(fed)?;
         let mut slot = std::mem::take(&mut self.prefix);
-        let admit = || {
-            let bytes = self.stepper.device().snapshot_bytes(fed)?;
-            Ok(crate::family::step::keep::admit(bytes).is_ok())
+        let held_bytes: u64 = slot.snapshots().map(StateSnapshot::payload_bytes).sum();
+        let (live_budget, live_spare) =
+            crate::family::host_store::live_snapshot_budget("a kept step state", held_bytes);
+        let budget = crate::family::session::SnapshotBudget {
+            limit: live_budget,
+            incoming: bytes as u64,
+            size: &StateSnapshot::payload_bytes,
         };
-        let saved = st.save_prefix_if(&mut slot, key, (), fed, kind, Some(&admit), || {
+        let mut logged_refusal = false;
+        let saved = st.save_prefix_budgeted(&mut slot, key, (), fed, kind, budget, || {
+            if let Err(err) = crate::family::step::keep::admit(bytes) {
+                logged_refusal = true;
+                eprintln!(
+                    "{}: prefix save skipped ({fed} positions, {bytes} B): {}",
+                    D::LABEL,
+                    err.describe()
+                );
+                return Err(err);
+            }
             self.stepper.device().export_snapshot(fed)?.ok_or_else(|| {
                 EngError::BadRequest(format!(
                     "{}: device returned no snapshot for prefix save",
@@ -393,6 +420,20 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
                 ))
             })
         });
+        if matches!(saved, Ok(false))
+            && !logged_refusal
+            && let Some(spare) = live_spare
+        {
+            let why = if (bytes as u64) > live_budget {
+                ""
+            } else {
+                "; the entries it may retire cannot make room"
+            };
+            eprintln!(
+                "{}: prefix save skipped ({fed} positions, {bytes} B): live budget {live_budget} B ({held_bytes} B held + {spare} B spare){why}",
+                D::LABEL
+            );
+        }
         self.prefix = slot;
         if matches!(saved, Ok(true)) {
             self.spill_after_save();
@@ -532,9 +573,11 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         pool_free_cells: usize,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        self.stepper
-            .device_mut()
-            .reclaim_experts_for_demand(deficit_bytes, pool_free_cells, prefill_active)
+        self.stepper.device_mut().reclaim_experts_for_demand(
+            deficit_bytes,
+            pool_free_cells,
+            prefill_active,
+        )
     }
 
     fn restore_experts_on_slack(
@@ -808,6 +851,33 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
         )?,
         _ => None,
     };
+    finish_pooled_step_host(
+        device,
+        eos,
+        vocab,
+        chunk,
+        max_seqs,
+        allow_single,
+        shape,
+        prefix_limits,
+        disk,
+        park,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_pooled_step_host<D: PooledDeviceStep>(
+    device: D,
+    eos: Vec<u32>,
+    vocab: usize,
+    chunk: usize,
+    max_seqs: usize,
+    allow_single: bool,
+    shape: SnapshotShape,
+    prefix_limits: StoreLimits,
+    disk: Option<HostStoreDisk>,
+    park: Option<SessionParkStore>,
+) -> Result<BuiltPooledStep<D>, EngError> {
     let mut host = PooledStepHost {
         stepper: DeviceStepper::over(device),
         eos: Arc::from(eos),
@@ -825,4 +895,446 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
         host.log_host_budget();
     }
     PooledSessions::new(host, DecodeSession::default(), max_seqs, allow_single)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        family::{
+            raon::raon1::cuda::{CHUNK, Raon1Device},
+            session_park::{ParkReason, SessionParkConfig, SessionParkMode},
+        },
+        kernels::cuda::device_present,
+        tokenizer::{IncrementalDecoder, TokenizerBundle},
+    };
+    use std::path::PathBuf;
+
+    fn temp_spill_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("fifi-raon-r4-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp spill dir");
+        dir
+    }
+
+    fn greedy_gen(bundle: &TokenizerBundle, max_tokens: u32) -> GenerationState {
+        GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(max_tokens)
+    }
+
+    fn make_prompt(seed: u32, len: usize) -> Vec<u32> {
+        // Keep token IDs strictly in regular text token range [256..4096), far away from EOS/control IDs.
+        (0..len)
+            .map(|i| 256 + ((seed.wrapping_mul(131).wrapping_add(i as u32 * 17)) % 3500))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
+    fn cuda_raon1_r4_physical_reclaim_graph_recapture_isolation_and_cancel() {
+        let path = PathBuf::from(
+            std::env::var("RAON_Q4_KM").expect("RAON_Q4_KM names the Raon-1 Q4_K_M GGUF file"),
+        );
+        assert!(
+            device_present("cuda_raon1_r4_physical_reclaim_graph_recapture_isolation_and_cancel"),
+            "needs a CUDA device"
+        );
+        let bundle =
+            crate::tokenizer::gguf::bundle_from_gguf_for(&path, crate::family::RAON1_PROTOCOL)
+                .expect("load Raon-1 tokenizer from GGUF");
+        let eos = bundle.eos_token_ids().to_vec();
+        let vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+        let text_identity = *bundle.identity();
+
+        let ceiling = 5_120usize; // 5 x 1024-cell granules
+        let model = Raon1Device::load_pooled(&path, Some(ceiling), &mut |_| {})
+            .expect("load_pooled Raon-1");
+        assert_eq!(model.ceiling_cells(), ceiling);
+        let header = model.weights_header().clone();
+        let pos_enc = model.position_encoding();
+        let shape = model.snapshot_shape();
+
+        let spill_dir = temp_spill_dir("gate");
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: false,
+            max_entries: 8,
+            gdn_budget_bytes: 256 * 1024 * 1024,
+            // Cap HostRAM block tier to 4 single-plane blocks (~576 KiB) so parked 1408/1536-token
+            // sessions spill most of their 7-layer single-plane MLA blocks to Samsung 990 PRO NVMe.
+            park_budget_bytes: 4 * 147_456,
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(256 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let park = {
+            let io = model.shortlist_io();
+            let (state, _) = model.step_state();
+            Some(
+                SessionParkStore::from_step_state_config(
+                    io.ctx,
+                    state,
+                    &header,
+                    &text_identity,
+                    &pos_enc,
+                    park_cfg,
+                )
+                .expect("open R4 SessionParkStore"),
+            )
+        };
+        let (mut engine, mut s_a) = finish_pooled_step_host(
+            model,
+            eos,
+            vocab,
+            CHUNK,
+            4,
+            false,
+            shape,
+            StoreLimits {
+                roots: 0,
+                entries: 0,
+            },
+            None,
+            park,
+        )
+        .expect("build pooled Raon-1 engine");
+
+        assert!(ExecutorOps::session_parking_armed(&engine));
+        assert!(
+            !ExecutorOps::semantic_anchors_armed(&engine),
+            "R4 physical parking must keep R5 mid-prompt semantic anchors unarmed"
+        );
+        // Under Auto mode, SeedIdle keeps the seed session's initial 1024-cell lease warm.
+        assert_eq!(engine.pool_free_cells(), ceiling - 1_024);
+
+        let prompt_a1 = make_prompt(11, 1_408);
+        let followup_a = make_prompt(101, 96);
+        let prompt_b1 = make_prompt(29, 1_536);
+        let followup_b = make_prompt(202, 96);
+        let prompt_c = make_prompt(53, 2_560);
+        let prompt_d = make_prompt(71, 640);
+        let decode_steps = 8u32;
+
+        // 0. Compute sequential solo multi-turn greedy goldens before multi-session stress.
+        let (ref_a1, hist_a1, ref_a2) = {
+            engine
+                .reset_for_request(&mut s_a, prompt_a1.len(), Some(decode_steps), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_a1).unwrap();
+            let mut g1 = greedy_gen(&bundle, decode_steps);
+            let mut out1 = Vec::new();
+            while out1.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g1).unwrap();
+                out1.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(out1.len(), decode_steps as usize);
+            let h1 = ExecutorOps::history(&engine, &s_a).to_vec();
+            assert_eq!(h1.len(), prompt_a1.len() + decode_steps as usize);
+            let mut full_a2 = h1.clone();
+            full_a2.extend_from_slice(&followup_a);
+            engine
+                .reset_for_request(&mut s_a, full_a2.len(), Some(decode_steps), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_a, &full_a2).unwrap();
+            let mut g2 = greedy_gen(&bundle, decode_steps);
+            let mut out2 = Vec::new();
+            while out2.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g2).unwrap();
+                out2.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(out2.len(), decode_steps as usize);
+            engine
+                .park_idle_session(&mut s_a, ParkReason::Cancelled, &AtomicBool::new(true))
+                .unwrap();
+            (out1, h1, out2)
+        };
+
+        let (ref_b1, hist_b1, ref_b2) = {
+            engine
+                .reset_for_request(&mut s_a, prompt_b1.len(), Some(decode_steps), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_b1).unwrap();
+            let mut g1 = greedy_gen(&bundle, decode_steps);
+            let mut out1 = Vec::new();
+            while out1.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g1).unwrap();
+                out1.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(out1.len(), decode_steps as usize);
+            let h1 = ExecutorOps::history(&engine, &s_a).to_vec();
+            let mut full_b2 = h1.clone();
+            full_b2.extend_from_slice(&followup_b);
+            engine
+                .reset_for_request(&mut s_a, full_b2.len(), Some(decode_steps), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_a, &full_b2).unwrap();
+            let mut g2 = greedy_gen(&bundle, decode_steps);
+            let mut out2 = Vec::new();
+            while out2.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g2).unwrap();
+                out2.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(out2.len(), decode_steps as usize);
+            engine
+                .park_idle_session(&mut s_a, ParkReason::Cancelled, &AtomicBool::new(true))
+                .unwrap();
+            (out1, h1, out2)
+        };
+
+        let ref_c = {
+            engine
+                .reset_for_request(&mut s_a, prompt_c.len(), Some(decode_steps), false)
+                .unwrap();
+            ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_c).unwrap();
+            let mut g = greedy_gen(&bundle, decode_steps);
+            let mut out = Vec::new();
+            while out.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g).unwrap();
+                out.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(out.len(), decode_steps as usize);
+            engine
+                .park_idle_session(&mut s_a, ParkReason::Cancelled, &AtomicBool::new(true))
+                .unwrap();
+            out
+        };
+
+        engine.step_mut().clear_park_anchors_for_test();
+        assert_eq!(engine.pool_free_cells(), ceiling);
+        let cancel_false = AtomicBool::new(false);
+
+        // 1. Multi-session Turn 1 interleaved decode_window + CUDA Graph capture.
+        let mut s_b = engine.new_session().expect("session B");
+        engine
+            .reset_for_request(&mut s_a, prompt_a1.len(), Some(decode_steps), false)
+            .unwrap();
+        engine
+            .reset_for_request(&mut s_b, prompt_b1.len(), Some(decode_steps), false)
+            .unwrap();
+        assert_eq!(engine.pool_free_cells(), ceiling - 4_096); // 1024 free cells (80% allocated)
+
+        ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_a1).unwrap();
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_b1).unwrap();
+        let (mut ga1, mut gb1) = (
+            greedy_gen(&bundle, decode_steps),
+            greedy_gen(&bundle, decode_steps),
+        );
+        let (mut got_a1, mut got_b1) = (Vec::new(), Vec::new());
+        while got_a1.len() < decode_steps as usize || got_b1.len() < decode_steps as usize {
+            let batches = ExecutorOps::decode_window(
+                &mut engine,
+                &mut [&mut s_a, &mut s_b],
+                &mut [&mut ga1, &mut gb1],
+            )
+            .expect("Turn 1 decode_window");
+            got_a1.extend_from_slice(&batches[0].as_ref().expect("row A1").tokens);
+            got_b1.extend_from_slice(&batches[1].as_ref().expect("row B1").tokens);
+        }
+        assert_eq!(got_a1, ref_a1, "Turn 1 interleaved session A parity");
+        assert_eq!(got_b1, ref_b1, "Turn 1 interleaved session B parity");
+        assert!(
+            engine.step_ref().device_ref().token_step_replayed(),
+            "Turn 1 decode must capture and replay single-token CUDA Graphs"
+        );
+
+        engine
+            .park_idle_session(&mut s_a, ParkReason::IdleTurnEnd, &cancel_false)
+            .unwrap();
+        engine
+            .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel_false)
+            .unwrap();
+        // 4096 / 5120 = 80% <= 85% high watermark -> A and B remain warm in VRAM under Auto!
+        assert_eq!(engine.warm_idle_len(), 2);
+        assert_eq!(engine.pool_free_cells(), 1_024);
+        let vram_with_two_warm = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("cuMemGetInfo with 2 warm parts");
+
+        // 2. Mid-decode cancellation on Session D + physical cuMemGetInfo & CellPool verification.
+        // Admitting D (1024 cells) pushes 4096 + 1024 = 5120 / 5120 (100% >= 85% high watermark),
+        // so PressureGate evicts one 2048-cell warm session (leaving 1 warm + D = 3072 allocated, 2048 free).
+        let mut s_d = engine.new_session().expect("session D");
+        engine
+            .reset_for_request(&mut s_d, prompt_d.len(), Some(decode_steps), false)
+            .unwrap();
+        assert_eq!(engine.warm_idle_len(), 1);
+        assert_eq!(engine.pool_free_cells(), 2_048);
+        ExecutorOps::prefill(&mut engine, &mut s_d, &prompt_d).unwrap();
+        let mut gd = greedy_gen(&bundle, 2);
+        let _ = ExecutorOps::decode(&mut engine, &mut s_d, &mut gd).unwrap();
+        let vram_before_cancel = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("cuMemGetInfo before cancel");
+        engine
+            .park_idle_session(&mut s_d, ParkReason::Cancelled, &AtomicBool::new(true))
+            .unwrap();
+        let vram_after_cancel = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("cuMemGetInfo after cancel");
+        let cancel_reclaimed_bytes = vram_after_cancel.saturating_sub(vram_before_cancel);
+        assert_eq!(engine.pool_free_cells(), 3_072);
+        assert!(
+            cancel_reclaimed_bytes >= 48 * 1024 * 1024,
+            "cancelling 1024-cell Raon1Part (~58.8 MiB) must physically return >= 48 MiB VRAM via cuMemGetInfo; got {cancel_reclaimed_bytes} B"
+        );
+
+        // 3. Pressure admission of Session C (2560 tokens -> 3072 cells) pushes 2048 + 3072 = 5120
+        // (100% >= 85% high watermark), forcing physical eviction of the second warm session too!
+        let mut s_c = engine.new_session().expect("session C");
+        engine
+            .reset_for_request(&mut s_c, prompt_c.len(), Some(decode_steps), false)
+            .expect("Session C must succeed via automatic physical eviction of A & B");
+        assert_eq!(engine.warm_idle_len(), 0);
+        assert_eq!(engine.pool_free_cells(), ceiling - 3_072);
+        let vram_during_c = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("cuMemGetInfo during C");
+        assert!(
+            vram_during_c > vram_with_two_warm + 40 * 1024 * 1024,
+            "evicting two 2048-cell Raon1Parts (~133.3 MiB) to fit one 3072-cell part (~74.7 MiB) must yield >40 MiB net higher free VRAM; warm={vram_with_two_warm} during_c={vram_during_c}"
+        );
+        let tel_after_evict = ExecutorOps::session_park_telemetry_arc(&engine)
+            .expect("park telemetry")
+            .snapshot();
+        assert!(tel_after_evict.park_memory_pressure >= 2);
+        assert!(tel_after_evict.reclaim_count_total >= 3);
+        assert!(
+            tel_after_evict.parked_blocks_nvme > 0,
+            "evicted single-plane MLA blocks must spill to NVMe: {tel_after_evict:?}"
+        );
+
+        ExecutorOps::prefill(&mut engine, &mut s_c, &prompt_c).unwrap();
+        let mut gc = greedy_gen(&bundle, decode_steps);
+        let mut got_c = Vec::new();
+        while got_c.len() < decode_steps as usize {
+            let b = ExecutorOps::decode(&mut engine, &mut s_c, &mut gc).unwrap();
+            got_c.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            got_c, ref_c,
+            "Session C exact parity after reclaiming A & B"
+        );
+        engine
+            .park_idle_session(&mut s_c, ParkReason::Cancelled, &AtomicBool::new(true))
+            .unwrap();
+        assert_eq!(engine.pool_free_cells(), ceiling);
+        let vram_all_reclaimed = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("cuMemGetInfo all reclaimed");
+        let two_part_reclaimed_bytes = vram_all_reclaimed.saturating_sub(vram_with_two_warm);
+        assert!(
+            two_part_reclaimed_bytes >= 110 * 1024 * 1024,
+            "evicting two 2048-cell Raon1Parts (~133.3 MiB) must return >= 110 MiB physical VRAM via cuMemGetInfo; got {two_part_reclaimed_bytes} B"
+        );
+
+        // 4. Cold NVMe restore of BOTH Session A & Session B into fresh Raon1Parts + safe CUDA
+        // Graph recapture + interleaved Turn 2 exact parity!
+        let mut prompt_a2 = hist_a1.clone();
+        prompt_a2.extend_from_slice(&followup_a);
+        let mut prompt_b2 = hist_b1.clone();
+        prompt_b2.extend_from_slice(&followup_b);
+
+        engine
+            .reset_for_request(&mut s_a, prompt_a2.len(), Some(decode_steps), true)
+            .unwrap();
+        let restored_a =
+            ExecutorOps::restore_prefix_under(&mut engine, &mut s_a, &prompt_a2, hist_a1.len())
+                .expect("cold NVMe restore Session A");
+        assert_eq!(restored_a, hist_a1.len());
+
+        engine
+            .reset_for_request(&mut s_b, prompt_b2.len(), Some(decode_steps), true)
+            .unwrap();
+        let restored_b =
+            ExecutorOps::restore_prefix_under(&mut engine, &mut s_b, &prompt_b2, hist_b1.len())
+                .expect("cold NVMe restore Session B");
+        assert_eq!(restored_b, hist_b1.len());
+
+        let tel_after_restore = ExecutorOps::session_park_telemetry_arc(&engine)
+            .expect("park telemetry")
+            .snapshot();
+        assert!(
+            tel_after_restore.restore_count_nvme > 0,
+            "Turn 2 restores must promote single-plane MLA blocks from NVMe: {tel_after_restore:?}"
+        );
+
+        ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_a2[restored_a..]).unwrap();
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_b2[restored_b..]).unwrap();
+        let (mut ga2, mut gb2) = (
+            greedy_gen(&bundle, decode_steps),
+            greedy_gen(&bundle, decode_steps),
+        );
+        let (mut got_a2, mut got_b2) = (Vec::new(), Vec::new());
+        while got_a2.len() < decode_steps as usize || got_b2.len() < decode_steps as usize {
+            let batches = ExecutorOps::decode_window(
+                &mut engine,
+                &mut [&mut s_a, &mut s_b],
+                &mut [&mut ga2, &mut gb2],
+            )
+            .expect("Turn 2 decode_window");
+            got_a2.extend_from_slice(&batches[0].as_ref().expect("row A2").tokens);
+            got_b2.extend_from_slice(&batches[1].as_ref().expect("row B2").tokens);
+        }
+        assert!(
+            engine.step_ref().device_ref().token_step_replayed(),
+            "Turn 2 decode on freshly restored Raon1Parts must safely recapture and replay CUDA Graphs"
+        );
+        assert_eq!(
+            got_a2, ref_a2,
+            "Session A Turn 2 output after cold NVMe restore + graph recapture must match solo golden"
+        );
+        assert_eq!(
+            got_b2, ref_b2,
+            "Session B Turn 2 output after cold NVMe restore + graph recapture must match solo golden"
+        );
+
+        eprintln!(
+            "raon1 r4 gate PASS: cancel_reclaimed_mib={:.2} two_part_reclaimed_mib={:.2} reclaim_count_total={} park_memory_pressure={} reclaimed_cells_total={} nvme_blocks_parked={} nvme_blocks_restored={} post_decode_hits={} graph_replayed={}",
+            cancel_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+            two_part_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+            tel_after_restore.reclaim_count_total,
+            tel_after_restore.park_memory_pressure,
+            tel_after_restore.reclaimed_cells_total,
+            tel_after_evict.parked_blocks_nvme,
+            tel_after_restore.restore_count_nvme,
+            tel_after_restore.anchor_hits_post_decode,
+            engine.step_ref().device_ref().token_step_replayed(),
+        );
+
+        engine.step_mut().clear_park_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
 }

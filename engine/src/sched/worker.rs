@@ -1589,7 +1589,7 @@ pub(super) fn run_save_point<E: ExecutorOps>(
     retried: bool,
     cancel: &AtomicBool,
 ) -> Result<(), EngError> {
-    if (!executor.session_parking_armed() || executor.has_disk_tier())
+    if (!executor.semantic_anchors_armed() || executor.has_disk_tier())
         && (kind != SaveKind::Root || executor.prefix_limits().roots > 0)
     {
         executor.save_prefix(session, span_toks, kind)?;
@@ -1641,7 +1641,7 @@ fn start<E: ExecutorOps>(
     let restore_started = std::time::Instant::now();
     let restored = if let Some(tip) = plan.boundary {
         executor.restore_prefix_under(session, plan.tokens, tip)?
-    } else if executor.semantic_anchors_armed() {
+    } else if executor.session_parking_armed() || executor.semantic_anchors_armed() {
         executor.restore_prefix(session, plan.tokens)?
     } else {
         0

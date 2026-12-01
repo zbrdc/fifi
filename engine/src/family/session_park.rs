@@ -609,6 +609,13 @@ impl SessionParkConfig {
     }
 
     pub(crate) fn from_env_with_default(default_mode: SessionParkMode) -> Result<Self, EngError> {
+        Self::from_env_with_options(default_mode, true)
+    }
+
+    pub(crate) fn from_env_with_options(
+        default_mode: SessionParkMode,
+        imply_semantic_anchors: bool,
+    ) -> Result<Self, EngError> {
         let park_raw = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?;
         let anchors_raw = parse_env_opt("FIFI_SEMANTIC_GDN_ANCHORS")?;
         let max_entries_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_ENTRIES")?;
@@ -621,8 +628,8 @@ impl SessionParkConfig {
         let idle_ms_raw = parse_env_opt("FIFI_HONEYCOMB_IDLE_TIMEOUT_MS")?;
         let lineage_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_PER_LINEAGE")?;
         let peer = PeerTierConfig::from_env()?;
-        let mut cfg = Self::from_raw_with_default(
-            default_mode,
+        let mut cfg = Self::from_raw_with_options(
+            (default_mode, imply_semantic_anchors),
             park_raw.as_deref(),
             anchors_raw.as_deref(),
             max_entries_raw.as_deref(),
@@ -685,9 +692,35 @@ impl SessionParkConfig {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_raw_with_default(
         default_mode: SessionParkMode,
+        session_park_raw: Option<&str>,
+        semantic_anchors_raw: Option<&str>,
+        max_entries_raw: Option<&str>,
+        gdn_mib_raw: Option<&str>,
+        park_mib_raw: Option<&str>,
+        nvme_dir_raw: Option<&str>,
+        nvme_max_mib_raw: Option<&str>,
+        peer: Option<PeerTierConfig>,
+    ) -> Result<Self, EngError> {
+        Self::from_raw_with_options(
+            (default_mode, true),
+            session_park_raw,
+            semantic_anchors_raw,
+            max_entries_raw,
+            gdn_mib_raw,
+            park_mib_raw,
+            nvme_dir_raw,
+            nvme_max_mib_raw,
+            peer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_raw_with_options(
+        (default_mode, imply_semantic_anchors): (SessionParkMode, bool),
         session_park_raw: Option<&str>,
         semantic_anchors_raw: Option<&str>,
         max_entries_raw: Option<&str>,
@@ -703,9 +736,12 @@ impl SessionParkConfig {
             default_mode,
         )?;
         let session_park = mode.is_armed();
-        let semantic_flag =
-            parse_bool_str("FIFI_SEMANTIC_GDN_ANCHORS", semantic_anchors_raw, false)?;
-        let semantic_anchors = session_park || semantic_flag;
+        let default_semantic = session_park && imply_semantic_anchors;
+        let semantic_anchors = parse_bool_str(
+            "FIFI_SEMANTIC_GDN_ANCHORS",
+            semantic_anchors_raw,
+            default_semantic,
+        )?;
 
         let max_entries = match max_entries_raw {
             None => DEFAULT_ANCHOR_MAX_ENTRIES,
@@ -774,6 +810,13 @@ impl SessionParkConfig {
 
     pub(crate) fn any_armed(&self) -> bool {
         self.effective_mode().is_armed() || self.semantic_anchors
+    }
+
+    pub(crate) fn accepts_anchor_kind(&self, kind: AnchorKind) -> bool {
+        match kind {
+            AnchorKind::PostDecode => self.any_armed(),
+            AnchorKind::Root | AnchorKind::TurnPreThink | AnchorKind::Fork => self.semantic_anchors,
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<(), EngError> {
@@ -2458,7 +2501,7 @@ impl SessionParkStore {
     }
 
     pub(crate) fn longest_match_len(&self, prompt: &[u32], limit: usize) -> usize {
-        if !self.config.semantic_anchors || prompt.len() < 2 {
+        if !self.config.any_armed() || prompt.len() < 2 {
             return 0;
         }
         let max_len = limit.min(prompt.len() - 1);
@@ -2845,18 +2888,23 @@ impl SessionParkStore {
         mut read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
         mut read_tail_and_gdn: impl FnMut() -> Result<Option<(Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
     ) -> Result<bool, EngError> {
-        if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
+        {
             return Ok(false);
         }
         let fed = key.len() - 1;
         let full_blocks = fed / self.config.block_tokens;
         let tail_rows = fed % self.config.block_tokens;
 
-        // Shared Root and Fork anchors always export missing blocks immediately so concurrent
-        // branching sessions can clone from HostRam/NVMe without touching the parent's VRAM slot.
-        let effective_hint = match (hint, kind) {
-            (SaveHint::DeferBlocks { .. }, AnchorKind::Root | AnchorKind::Fork) => SaveHint::Full,
-            (h, _) => h,
+        // Shared Root and Fork anchors, as well as R4 physical parking when mid-prompt semantic
+        // anchors are unarmed, always export missing blocks immediately so complete recurrent and
+        // attention state is preserved without deferred partial-block state.
+        let effective_hint = match (hint, kind, self.config.semantic_anchors) {
+            (SaveHint::DeferBlocks { .. }, _, false)
+            | (SaveHint::DeferBlocks { .. }, AnchorKind::Root | AnchorKind::Fork, _) => {
+                SaveHint::Full
+            }
+            (h, _, _) => h,
         };
         let export_blocks = match effective_hint {
             SaveHint::MaterializeBlocksOnly { max_blocks, .. } => max_blocks.min(full_blocks),
@@ -3062,7 +3110,7 @@ impl SessionParkStore {
         limit: usize,
     ) -> Result<Option<AnchorRestorePlan>, EngError> {
         let skip_blocks = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
-        if !self.config.semantic_anchors || prompt.len() < 2 {
+        if !self.config.any_armed() || prompt.len() < 2 {
             self.record_restore_miss();
             return Ok(None);
         }
@@ -3517,7 +3565,8 @@ impl SessionParkStore {
     }
 
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] when explicitly opted into via
-    /// environment variables (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`).
+    /// environment variables (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`, and R5
+    /// mid-prompt semantic anchors remain off unless `FIFI_SEMANTIC_GDN_ANCHORS=1`).
     pub(crate) fn from_step_state_env(
         ctx: &CudaContext,
         state: &State,
@@ -3525,7 +3574,7 @@ impl SessionParkStore {
         text_identity: &TokenizerIdentity,
         position_encoding: &PositionEncoding,
     ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env_with_default(DEFAULT_ENV_PARK_MODE)?;
+        let cfg = SessionParkConfig::from_env_with_options(DEFAULT_ENV_PARK_MODE, false)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
@@ -3693,7 +3742,8 @@ impl SessionParkStore {
         kind: AnchorKind,
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
-        if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
+        {
             let _ = self.telemetry.take_save_hint();
             return Ok(false);
         }
@@ -3941,6 +3991,11 @@ impl SessionParkStore {
                 self.gdn_buf_pool.push(buf);
             }
         }
+        if !matches!(res, Ok(true))
+            && let Some(cs) = &copy_stream
+        {
+            let _ = cs.synchronize();
+        }
         self.staging = Some(staging.into_inner());
         self.copy_stream = copy_stream;
         self.copy_fence = copy_fence;
@@ -3957,7 +4012,7 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
-        if !self.config.semantic_anchors || prompt.len() < 2 {
+        if !self.config.any_armed() || prompt.len() < 2 {
             let _ = self.telemetry.take_restore_skip_blocks();
             self.record_restore_miss();
             return Ok(0);
@@ -4207,7 +4262,8 @@ impl SessionParkStore {
         kind: AnchorKind,
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
-        if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
+        {
             let _ = self.telemetry.take_save_hint();
             return Ok(false);
         }
@@ -4374,6 +4430,11 @@ impl SessionParkStore {
             if self.gdn_buf_pool.len() < MAX_RECYCLED_GDN_BUFFERS {
                 self.gdn_buf_pool.push(buf);
             }
+        }
+        if !matches!(res, Ok(true))
+            && let Some(cs) = &copy_stream
+        {
+            let _ = cs.synchronize();
         }
         self.staging = Some(staging.into_inner());
         self.copy_stream = copy_stream;
@@ -6935,6 +6996,395 @@ mod tests {
 
         store.clear_all_anchors_for_test();
         assert_eq!(store.chunk_refcount_len(), 0);
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn r4_post_decode_parking_preserves_complete_state_while_r5_semantic_anchors_stay_off() {
+        // 1. Default-off when FIFI_HONEYCOMB_SESSION_PARK is unset on step-state families (Raon).
+        let default_off = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!default_off.session_park);
+        assert!(!default_off.semantic_anchors);
+        assert!(!default_off.any_armed());
+
+        // 2. R4 physical parking (`FIFI_HONEYCOMB_SESSION_PARK=auto`) keeps R5 semantic anchors OFF
+        // unless `FIFI_SEMANTIC_GDN_ANCHORS=1` is explicitly passed.
+        let r4_cfg = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, false),
+            Some("auto"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(r4_cfg.session_park);
+        assert!(!r4_cfg.semantic_anchors);
+        assert_eq!(r4_cfg.park_mode, Some(SessionParkMode::Auto));
+        assert!(r4_cfg.accepts_anchor_kind(AnchorKind::PostDecode));
+        assert!(!r4_cfg.accepts_anchor_kind(AnchorKind::Root));
+        assert!(!r4_cfg.accepts_anchor_kind(AnchorKind::TurnPreThink));
+        assert!(!r4_cfg.accepts_anchor_kind(AnchorKind::Fork));
+
+        let r5_cfg = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, false),
+            Some("auto"),
+            Some("1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(r5_cfg.session_park);
+        assert!(r5_cfg.semantic_anchors);
+        assert!(r5_cfg.accepts_anchor_kind(AnchorKind::Root));
+        assert!(r5_cfg.accepts_anchor_kind(AnchorKind::TurnPreThink));
+
+        // 3. With R4 armed and R5 unarmed, mid-prompt anchors are rejected while PostDecode forces
+        // SaveHint::Full (complete MLA + recurrent state, never deferred VRAM ownership).
+        let mla_slots = 7usize;
+        let delta_slots = 18usize;
+        let mla_dim = 576usize;
+        let rope_digest = RopeAndLayoutSpec {
+            k_format: KvFormat::F16,
+            v_format: KvFormat::F16,
+            heads_kv: 1,
+            head_dim: mla_dim,
+            block_tokens: 128,
+            attend_slots: mla_slots,
+            delta_slots,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000.0,
+            rope_factor: 1.0,
+            original_context: 0,
+        }
+        .digest_single_plane();
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x41; 32],
+            tokenizer_digest: [0x42; 32],
+            adapter_digest: [0x43; 32],
+            rope_and_layout_digest: rope_digest,
+            tenant_scope: [0x44; 32],
+        });
+        let ident = ParkIdentity {
+            model: [0x41; 32],
+            template: [0x42; 32],
+            cache_config: rope_digest,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::F16,
+            images: Vec::new(),
+        };
+        let spill_dir = temp_nvme_dir("r4-post-decode-only");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: false,
+            max_entries: 4,
+            gdn_budget_bytes: 8 * 1024 * 1024,
+            park_budget_bytes: 4 * 147_456,
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(16 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host_with_planes(
+            cfg,
+            ns,
+            ident,
+            mla_slots,
+            delta_slots,
+            1,
+            mla_dim,
+            false,
+            true,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let fed = 260usize; // 2x128 MLA blocks + 4 tail rows
+        let key: Vec<u32> = (10..=(10 + fed as u32)).collect();
+
+        for rejected in [AnchorKind::Root, AnchorKind::TurnPreThink, AnchorKind::Fork] {
+            let saved = store
+                .save_anchor_with_hint(
+                    &key,
+                    rejected,
+                    &cancel,
+                    SaveHint::Full,
+                    |_, _| panic!("must not read blocks for rejected anchor {rejected:?}"),
+                    || panic!("must not read GDN for rejected anchor {rejected:?}"),
+                )
+                .unwrap();
+            assert!(!saved, "{rejected:?} must stay unarmed in R4");
+        }
+        assert_eq!(store.longest_match_len(&key, key.len()), 0);
+
+        let saved_post = store
+            .save_anchor_with_hint(
+                &key,
+                AnchorKind::PostDecode,
+                &cancel,
+                SaveHint::DeferBlocks { slot_id: 77 },
+                |blk_idx, slot| {
+                    Ok(Some(vec![
+                        ((blk_idx * 17 + slot + 3) & 0xFF) as u8;
+                        147_456
+                    ]))
+                },
+                || {
+                    let tails = (0..mla_slots)
+                        .map(|s| vec![(s as u8) ^ 0x5A; 4 * mla_dim * 2])
+                        .collect();
+                    let gdn = GdnSnapshot {
+                        buffers: vec![vec![0xAB; 4096], vec![0xCD; 8192]],
+                    };
+                    Ok(Some((tails, gdn)))
+                },
+            )
+            .unwrap();
+        assert!(saved_post);
+        // Even though DeferBlocks was passed, R4 forced SaveHint::Full so all 14 blocks exported
+        // immediately and slot 77 holds zero deferred VRAM ownership!
+        assert_eq!(store.telemetry_arc().max_vram_owned_blocks(77), None);
+        assert_eq!(store.telemetry_arc().snapshot().block_writes_total, 14);
+        assert!(store.telemetry_arc().snapshot().parked_blocks_nvme > 0);
+
+        let mut followup = key.clone();
+        followup.push(999);
+        assert_eq!(
+            store.longest_match_len(&followup, followup.len() - 1),
+            key.len()
+        );
+        let (skip_blocks, anchor, blocks) = store
+            .find_and_load_longest(&followup, followup.len() - 1)
+            .unwrap()
+            .expect("R4 PostDecode restore plan");
+        assert_eq!(skip_blocks, 0);
+        assert_eq!(anchor.key.len(), key.len());
+        assert_eq!(blocks.len(), 14);
+        assert_eq!(anchor.gdn.buffers[0], vec![0xAB; 4096]);
+        assert_eq!(anchor.gdn.buffers[1], vec![0xCD; 8192]);
+
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_r4_single_plane_post_decode_only_and_copy_stream_cancel_safety() {
+        use crate::family::step::layout::{AttentionSpec, StepStateLayout};
+        use crate::family::step::scratch::OnDevice;
+        use crate::kernels::cuda::device_present;
+
+        const NAME: &str = "cuda_r4_single_plane_post_decode_only_and_copy_stream_cancel_safety";
+        if !device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let stream = ctx.stream().unwrap();
+        let rows = 320usize;
+        let mla_slots = 7usize;
+        let delta_slots = 18usize;
+        let mla_dim = 576usize;
+        let fed = 260usize;
+
+        let mla_spec = AttentionSpec::single_plane(
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: mla_dim as u64,
+            },
+            None,
+        );
+        let mut builder = StepStateLayout::builder(rows).recurrent(delta_slots, 384, 512);
+        for _ in 0..mla_slots {
+            builder = builder.push_attention(mla_spec);
+        }
+        let state_layout = builder.finalize().unwrap();
+        let state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+
+        let rope_digest = RopeAndLayoutSpec {
+            k_format: KvFormat::F16,
+            v_format: KvFormat::F16,
+            heads_kv: 1,
+            head_dim: mla_dim,
+            block_tokens: 128,
+            attend_slots: mla_slots,
+            delta_slots,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000.0,
+            rope_factor: 1.0,
+            original_context: 0,
+        }
+        .digest_single_plane();
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x51; 32],
+            tokenizer_digest: [0x52; 32],
+            adapter_digest: [0x53; 32],
+            rope_and_layout_digest: rope_digest,
+            tenant_scope: [0x54; 32],
+        });
+        let ident = ParkIdentity {
+            model: [0x51; 32],
+            template: [0x52; 32],
+            cache_config: rope_digest,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::F16,
+            images: Vec::new(),
+        };
+        let spill_dir = temp_nvme_dir("cuda-r4-mla-cancel");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: false,
+            max_entries: 8,
+            gdn_budget_bytes: 16 * 1024 * 1024,
+            park_budget_bytes: 4 * (147_456 + 512),
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(32 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_cuda_with_planes(
+            &ctx,
+            cfg,
+            ns,
+            ident,
+            mla_slots,
+            delta_slots,
+            1,
+            mla_dim,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(store.session_parking_armed());
+        assert!(!store.semantic_anchors_armed());
+
+        let cancel = AtomicBool::new(false);
+        let mut rw = PingPongStaging::new(&ctx, 64 * 1024).unwrap();
+        let plane_bytes = state.key_buffer(0).unwrap().bytes();
+        let mut expected_k = Vec::with_capacity(mla_slots);
+        for slot in 0..mla_slots {
+            let mut kb = vec![0u8; plane_bytes];
+            for r in 0..fed {
+                let off = r * mla_dim * 2;
+                kb[off..off + mla_dim * 2].fill(((slot * 23 + r + 9) & 0xFF) as u8);
+            }
+            rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &kb)
+                .unwrap();
+            expected_k.push(kb);
+        }
+        let (ring_buf, rec_buf) = state.delta_buffers_opt().unwrap();
+        let expected_ring: Vec<u8> = (0..ring_buf.bytes())
+            .map(|i| ((i * 7 + 11) & 0xFF) as u8)
+            .collect();
+        let expected_rec: Vec<u8> = (0..rec_buf.bytes())
+            .map(|i| ((i * 19 + 5) & 0xFF) as u8)
+            .collect();
+        rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &expected_ring)
+            .unwrap();
+        rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &expected_rec)
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let key: Vec<u32> = (100..=(100 + fed as u32)).collect();
+        // R5 mid-prompt anchors remain rejected on CUDA when semantic_anchors == false.
+        for rejected in [AnchorKind::Root, AnchorKind::TurnPreThink, AnchorKind::Fork] {
+            assert!(
+                !store
+                    .save_loop_step_anchor(&ctx, &stream, &state, &key, rejected, &cancel)
+                    .unwrap()
+            );
+        }
+        assert_eq!(store.telemetry_arc().snapshot().block_writes_total, 0);
+
+        // PostDecode forces SaveHint::Full even when DeferBlocks was hinted, spilling to NVMe.
+        let tel = Arc::clone(store.telemetry_arc());
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 3 });
+        assert!(
+            store
+                .save_loop_step_anchor(&ctx, &stream, &state, &key, AnchorKind::PostDecode, &cancel)
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(3), None);
+        assert_eq!(tel.snapshot().block_writes_total, 14);
+        assert!(tel.snapshot().parked_blocks_nvme >= 10);
+
+        // Exercise cancelled save on an ephemeral State that is immediately dropped afterward so
+        // compute-sanitizer verifies copy_stream is synchronized before buffer release.
+        {
+            let eph_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+            let cancelled = AtomicBool::new(true);
+            let eph_key: Vec<u32> = (900..=(900 + fed as u32)).collect();
+            assert!(
+                !store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &eph_state,
+                        &eph_key,
+                        AnchorKind::PostDecode,
+                        &cancelled,
+                    )
+                    .unwrap()
+            );
+        }
+
+        // Cold NVMe restore into fresh zeroed State recovers exact 7-layer MLA + 18-layer DeltaNet.
+        let cold_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+        let mut probe = key.clone();
+        probe.push(55_555);
+        let restored = store
+            .restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(restored, key.len());
+        assert!(tel.snapshot().restore_count_nvme >= 10);
+        for (slot, exp_k) in expected_k.iter().enumerate() {
+            let got = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    cold_state.key_buffer(slot).unwrap(),
+                    0,
+                    plane_bytes,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got, exp_k, "R4 cold NVMe restore MLA slot {slot}");
+        }
+        let (c_ring, c_rec) = cold_state.delta_buffers_opt().unwrap();
+        assert_eq!(
+            rw.read_device_chunked(&ctx, &stream, c_ring, 0, expected_ring.len(), &cancel)
+                .unwrap()
+                .unwrap(),
+            expected_ring
+        );
+        assert_eq!(
+            rw.read_device_chunked(&ctx, &stream, c_rec, 0, expected_rec.len(), &cancel)
+                .unwrap()
+                .unwrap(),
+            expected_rec
+        );
+
+        store.clear_all_anchors_for_test();
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }
