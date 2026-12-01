@@ -3,33 +3,58 @@
 use super::{ExpertId, residency::Residency};
 use crate::EngError;
 
-/// VRAM the tier leaves free after its resident experts and the family's dense weight cache.
+/// VRAM the tier leaves free after its resident experts and the family's dense weight cache
+/// on 24 GiB+ desktop GPUs (and when total VRAM is unknown).
 pub const VRAM_HEADROOM_BYTES: u64 = crate::family::mem::DEVICE.expert_tier_headroom;
+
+/// Capacity-aware expert-tier headroom derived from total device VRAM.
+/// Returns `3 GiB` on `>= 24 GiB` GPUs (or when `total_bytes == 0`), scaling at `total / 8`
+/// down to `512 MiB` on constrained GPUs.
+pub const fn vram_headroom_for_total(total_bytes: u64) -> u64 {
+    crate::family::mem::expert_tier_headroom_for_total(total_bytes)
+}
 
 /// How many MoE layers keep their routed experts on the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuLayerPlan {
-    /// As many as the free VRAM allows after the dense cache, leaving [`VRAM_HEADROOM_BYTES`].
+    /// As many as the free VRAM allows after the dense cache, leaving the store's headroom.
     Auto,
     /// Exactly this many (zero means every MoE layer runs on the CPU).
     Fixed(usize),
 }
 
 /// How many whole MoE layers fit: `free` VRAM minus what the dense weight cache will still take
-/// and the headroom, divided by one layer's measured footprint, capped at `max_layers`.
+/// and `headroom_bytes`, divided by one layer's measured footprint, capped at `max_layers`.
+pub fn auto_fit_gpu_layers_with_headroom(
+    free_bytes: u64,
+    reserved_bytes: u64,
+    headroom_bytes: u64,
+    layer_bytes: u64,
+    max_layers: usize,
+) -> usize {
+    let spare = free_bytes
+        .saturating_sub(reserved_bytes)
+        .saturating_sub(headroom_bytes);
+    if layer_bytes == 0 {
+        return 0;
+    }
+    usize::try_from(spare / layer_bytes).map_or(max_layers, |fit| fit.min(max_layers))
+}
+
+/// How many whole MoE layers fit leaving the default [`VRAM_HEADROOM_BYTES`].
 pub fn auto_fit_gpu_layers(
     free_bytes: u64,
     reserved_bytes: u64,
     layer_bytes: u64,
     max_layers: usize,
 ) -> usize {
-    let spare = free_bytes
-        .saturating_sub(reserved_bytes)
-        .saturating_sub(VRAM_HEADROOM_BYTES);
-    if layer_bytes == 0 {
-        return 0;
-    }
-    usize::try_from(spare / layer_bytes).map_or(max_layers, |fit| fit.min(max_layers))
+    auto_fit_gpu_layers_with_headroom(
+        free_bytes,
+        reserved_bytes,
+        VRAM_HEADROOM_BYTES,
+        layer_bytes,
+        max_layers,
+    )
 }
 
 /// Carve out an adaptive cache quota from an existing expert byte budget.
@@ -135,6 +160,13 @@ pub trait GpuExpertStore {
     /// Free device memory as the driver reports it.
     fn free_bytes(&self) -> Result<u64, EngError>;
 
+    /// Headroom kept free after resident experts and the dense weight cache.
+    /// Defaults to [`VRAM_HEADROOM_BYTES`]; implementations with access to total device VRAM
+    /// override this with [`vram_headroom_for_total`].
+    fn headroom_bytes(&self) -> Result<u64, EngError> {
+        Ok(VRAM_HEADROOM_BYTES)
+    }
+
     /// Device bytes the family still needs for its dense weight cache and staging; resident
     /// experts must leave them free. [`crate::expert_tier::StreamBankPlan::reserve`]
     /// includes pending streaming banks here until their allocation consumes the reservation.
@@ -167,17 +199,25 @@ pub fn place_gpu_layers<G: GpuExpertStore, S: ExpertPayloadSource>(
         GpuLayerPlan::Fixed(count) => count,
         GpuLayerPlan::Auto => moe_layers.len(),
     };
+    let headroom = gpu.headroom_bytes()?;
     let mut residency = Residency::default();
     let mut layer_bytes = nominal_layer_bytes;
     for &layer in moe_layers.iter().rev().take(wanted) {
         let before = gpu.free_bytes()?;
-        if auto_fit_gpu_layers(before, gpu.reserved_bytes(), layer_bytes, 1) == 0 {
+        if auto_fit_gpu_layers_with_headroom(
+            before,
+            gpu.reserved_bytes(),
+            headroom,
+            layer_bytes,
+            1,
+        ) == 0
+        {
             match plan {
                 GpuLayerPlan::Auto => break,
                 GpuLayerPlan::Fixed(_) => {
                     return Err(EngError::MemoryPlan(format!(
                         "{wanted} GPU-resident MoE layers do not fit: {before} bytes free, {} \
-                         reserved for the dense cache and staging, {VRAM_HEADROOM_BYTES} headroom, \
+                         reserved for the dense cache and staging, {headroom} headroom, \
                          {layer_bytes} per layer",
                         gpu.reserved_bytes()
                     )));
@@ -596,5 +636,25 @@ mod tests {
         assert_eq!(auto_fit_gpu_layers(GIB / 2, 0, layer, 40), 0);
         assert_eq!(auto_fit_gpu_layers(23 * GIB, 30 * GIB, layer, 40), 0);
         assert_eq!(auto_fit_gpu_layers(23 * GIB, 0, 0, 40), 0);
+    }
+
+    #[test]
+    fn capacity_aware_headroom_unlocks_6gib_card_and_preserves_24gib() {
+        let mib = 1u64 << 20;
+        let h6 = vram_headroom_for_total(6 * GIB);
+        let h24 = vram_headroom_for_total(24 * GIB);
+        assert_eq!(h6, 768 * mib);
+        assert_eq!(h24, VRAM_HEADROOM_BYTES);
+
+        // 6 GiB card with 4,800 MiB free after dense weights, 240 MiB/layer:
+        // flat 3 GiB headroom fits only (4800 - 3072) / 240 = 7 layers (leaving 3 GiB idle);
+        // capacity-aware 768 MiB headroom fits (4800 - 768) / 240 = 16 layers.
+        let free = 4800 * mib;
+        let layer = 240 * mib;
+        assert_eq!(auto_fit_gpu_layers(free, 0, layer, 24), 7);
+        assert_eq!(
+            auto_fit_gpu_layers_with_headroom(free, 0, h6, layer, 24),
+            16
+        );
     }
 }

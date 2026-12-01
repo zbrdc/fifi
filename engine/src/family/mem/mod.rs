@@ -43,7 +43,7 @@ pub(crate) mod unified;
 )]
 pub(crate) use unified::*;
 
-pub(crate) use device::DEVICE;
+pub(crate) use device::{DEVICE, expert_tier_headroom_for_total};
 
 /// The host memory one more stored prefix entry may take now, by the rule a save of one is
 /// admitted by ([`HostFacts::admit_payload`], which admits against [`HostFacts::payload_spare`]):

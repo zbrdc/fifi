@@ -1,6 +1,6 @@
 //! Pending two-bank transport reservations, charged through the existing placement store.
 
-use super::{ExpertId, ExpertPayload, GpuExpertStore, VRAM_HEADROOM_BYTES};
+use super::{ExpertId, ExpertPayload, GpuExpertStore};
 use crate::EngError;
 
 /// Two pinned banks, two device banks and the caller's bounded auxiliary storage.
@@ -57,7 +57,12 @@ impl StreamBankPlan {
                 self.host_bytes
             )));
         }
-        check_free(gpu.free_bytes()?, gpu.reserved_bytes(), self.device_bytes)?;
+        check_free(
+            gpu.free_bytes()?,
+            gpu.reserved_bytes(),
+            self.device_bytes,
+            gpu.headroom_bytes()?,
+        )?;
         Ok(ReservedStore {
             gpu,
             pending: self.device_bytes,
@@ -69,10 +74,10 @@ fn overflow() -> EngError {
     EngError::MemoryPlan("streaming bank reservation byte count overflow".into())
 }
 
-fn check_free(free: u64, reserved: u64, pending: u64) -> Result<(), EngError> {
+fn check_free(free: u64, reserved: u64, pending: u64, headroom: u64) -> Result<(), EngError> {
     let required = reserved
         .checked_add(pending)
-        .and_then(|bytes| bytes.checked_add(VRAM_HEADROOM_BYTES))
+        .and_then(|bytes| bytes.checked_add(headroom))
         .ok_or_else(overflow)?;
     if free < required {
         return Err(EngError::MemoryPlan(format!(
@@ -101,12 +106,21 @@ impl<G: GpuExpertStore> GpuExpertStore for ReservedStore<'_, G> {
         self.gpu.free_bytes()
     }
 
+    fn headroom_bytes(&self) -> Result<u64, EngError> {
+        self.gpu.headroom_bytes()
+    }
+
     fn reserved_bytes(&self) -> u64 {
         self.gpu.reserved_bytes().saturating_add(self.pending)
     }
 
     fn finish_placement(&mut self, free_bytes: u64) -> Result<(), EngError> {
-        check_free(free_bytes, self.gpu.reserved_bytes(), self.pending)?;
+        check_free(
+            free_bytes,
+            self.gpu.reserved_bytes(),
+            self.pending,
+            self.gpu.headroom_bytes()?,
+        )?;
         // The dense cache must not consume the banks' still-unallocated reservation.
         self.gpu.finish_placement(free_bytes - self.pending)
     }

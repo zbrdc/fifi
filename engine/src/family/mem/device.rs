@@ -84,6 +84,30 @@ pub(crate) const DEVICE: DevicePolicy = DevicePolicy {
     unified_pressure_margin: GIB,
 };
 
+/// Capacity-aware expert-tier VRAM headroom derived from effective CUDA-allocatable capacity
+/// (`cudaMemGetInfo().total`, which excludes driver/display/firmware reservations reported in
+/// `nvidia-smi`'s physical board total — e.g. `5,780.7 MiB` vs `6,141 MiB` on a 6 GiB RTX 4050).
+///
+/// GPUs with `>= 24 GiB` allocatable VRAM keep the full shipped [`DEVICE.expert_tier_headroom`]
+/// (`3 GiB`). Smaller cards scale at `total / 8` down to a floor of [`DEVICE.bolt_headroom`]
+/// (`512 MiB`), so constrained cards (e.g. 6 GiB -> ~723 MiB of 5,781 MiB CUDA-allocatable,
+/// 8 GiB -> 1 GiB) do not lose half their physical VRAM to a 24 GiB desktop reserve while still
+/// leaving well above `runtime_overhead_floor` for runtime allocations. Passing `0` (unknown
+/// total) fails safe to [`DEVICE.expert_tier_headroom`].
+pub(crate) const fn expert_tier_headroom_for_total(total_vram_bytes: u64) -> u64 {
+    if total_vram_bytes == 0 {
+        return DEVICE.expert_tier_headroom;
+    }
+    let scaled = total_vram_bytes / 8;
+    if scaled >= DEVICE.expert_tier_headroom {
+        DEVICE.expert_tier_headroom
+    } else if scaled <= DEVICE.bolt_headroom {
+        DEVICE.bolt_headroom
+    } else {
+        scaled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +133,18 @@ mod tests {
         assert_eq!(DEVICE.disk_free_reserve, 536_870_912);
         assert_eq!(DEVICE.embedding_table_reserve, 268_435_456);
         assert_eq!(DEVICE.unified_pressure_margin, 1_073_741_824);
+    }
+
+    #[test]
+    fn expert_tier_headroom_scales_for_small_cards_and_holds_3gib_at_24gib() {
+        assert_eq!(expert_tier_headroom_for_total(0), 3 * GIB);
+        assert_eq!(expert_tier_headroom_for_total(4 * GIB), 512 * MIB);
+        assert_eq!(expert_tier_headroom_for_total(6 * GIB), 768 * MIB);
+        assert_eq!(expert_tier_headroom_for_total(8 * GIB), GIB);
+        assert_eq!(expert_tier_headroom_for_total(12 * GIB), 1536 * MIB);
+        assert_eq!(expert_tier_headroom_for_total(16 * GIB), 2 * GIB);
+        assert_eq!(expert_tier_headroom_for_total(24 * GIB), 3 * GIB);
+        assert_eq!(expert_tier_headroom_for_total(48 * GIB), 3 * GIB);
     }
 
     fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {

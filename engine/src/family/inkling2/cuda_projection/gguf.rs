@@ -15,7 +15,7 @@ use super::{
 use crate::family::inkling2::cpu_weights::Projection;
 use crate::{
     EngError,
-    expert_tier::{ExpertId, ExpertPayloadSource, Placement, VRAM_HEADROOM_BYTES},
+    expert_tier::{ExpertId, ExpertPayloadSource, Placement},
     family::{
         mapped_file::MappedFile,
         mem::moe_evict::{
@@ -1304,6 +1304,7 @@ impl GgufCuda {
         let route_scratch = route_plan.map(|plan| plan.upload(&context)).transpose()?;
         let experts = spec.n_routed_experts as u32;
         let evict_cfg = MoeEvictConfig::from_env()?;
+        let device_headroom = residency::device_headroom(&context)?;
         let full_expert_fit = packed && residency::packed_model_fits(&context, &layers, budget)?;
         let mut batch_streamed = false;
         // Keep the exact resident placement when the model fits with the original banks, unless
@@ -1320,7 +1321,7 @@ impl GgufCuda {
                 spec.num_experts_per_tok as usize,
                 original,
             )?;
-            let free = (context.memory_info()?.free as u64).saturating_sub(VRAM_HEADROOM_BYTES);
+            let free = (context.memory_info()?.free as u64).saturating_sub(device_headroom);
             if plan.bank_bytes() <= free {
                 banks.replace_first(&context, plan)?;
                 stream_bytes = original.bank_bytes() + plan.bank_bytes();
@@ -1329,7 +1330,7 @@ impl GgufCuda {
         }
         optional.sort_by_key(|item| !item.matrix.name.ends_with(".mlp.gate.weight"));
         if !full_expert_fit {
-            upload_optional_projections(&context, &optional, &mut dense, VRAM_HEADROOM_BYTES)?;
+            upload_optional_projections(&context, &optional, &mut dense, device_headroom)?;
         }
         let routed_layers = spec.stored_layers();
         let mut layer_expert_bytes = vec![0u64; routed_layers];
@@ -1417,7 +1418,7 @@ impl GgufCuda {
                                             original,
                                         )?;
                                         let free_after_attn = (context.memory_info()?.free as u64)
-                                            .saturating_sub(VRAM_HEADROOM_BYTES);
+                                            .saturating_sub(device_headroom);
                                         if gplan.bank_bytes() <= free_after_attn {
                                             banks.replace_first(&context, gplan)?;
                                             stream_bytes =
@@ -1497,7 +1498,7 @@ impl GgufCuda {
         // Admit optional dense projections after persistent state and resident experts.
         if full_expert_fit {
             let headroom = resident_attention.as_ref().map_or(
-                VRAM_HEADROOM_BYTES,
+                device_headroom,
                 attention::ResidentAttention::projection_headroom,
             );
             upload_optional_projections(&context, &optional, &mut dense, headroom)?;

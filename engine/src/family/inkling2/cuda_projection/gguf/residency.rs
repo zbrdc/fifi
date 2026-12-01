@@ -10,8 +10,8 @@ use crate::{
     EngError,
     expert_tier::{
         ExpertId, ExpertPayload, ExpertPayloadSource, GpuExpertStore, GpuLayerPlan, Placement,
-        Residency, VRAM_HEADROOM_BYTES, auto_fit_gpu_layers, expert_cache_reserve,
-        place_gpu_layers,
+        Residency, auto_fit_gpu_layers_with_headroom, expert_cache_reserve, place_gpu_layers,
+        vram_headroom_for_total,
     },
     family::mapped_file::MappedFile,
     kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange},
@@ -91,10 +91,14 @@ pub(super) struct ResidentExperts {
     part_meta: BTreeMap<u32, PackedLayerMeta>,
 }
 
+pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
+    Ok(vram_headroom_for_total(ctx.memory_info()?.total as u64))
+}
+
 fn packed_capacity(ctx: &CudaContext, budget: u64) -> Result<u64, EngError> {
-    Ok((ctx.memory_info()?.free as u64)
-        .saturating_sub(VRAM_HEADROOM_BYTES)
-        .min(budget))
+    let info = ctx.memory_info()?;
+    let headroom = vram_headroom_for_total(info.total as u64);
+    Ok((info.free as u64).saturating_sub(headroom).min(budget))
 }
 
 pub(super) fn packed_model_fits(
@@ -188,17 +192,20 @@ impl ResidentExperts {
         if reserve > 0 {
             eprintln!("Inkling GGUF reserved {reserve} expert bytes for adaptive caching");
         }
+        let headroom = device_headroom(ctx)?;
         let mut remaining = budget.total.saturating_sub(reserve);
         for layer in layers {
             let bytes = layer_bytes(layer);
             let free = ctx.memory_info()?.free as u64;
-            if bytes > remaining || auto_fit_gpu_layers(free, reserve, bytes, 1) == 0 {
+            if bytes > remaining
+                || auto_fit_gpu_layers_with_headroom(free, reserve, headroom, bytes, 1) == 0
+            {
                 continue;
             }
             let [gate, down] = &layer.parts;
             let w13 = ctx.allocate(gate.bytes.len())?;
             let w2 = ctx.allocate(down.bytes.len())?;
-            if (ctx.memory_info()?.free as u64) < VRAM_HEADROOM_BYTES + reserve {
+            if (ctx.memory_info()?.free as u64) < headroom + reserve {
                 continue;
             }
             for (bank, part) in [(&w13, gate.bytes), (&w2, down.bytes)] {
@@ -690,6 +697,10 @@ impl GpuExpertStore for Store<'_> {
 
     fn free_bytes(&self) -> Result<u64, EngError> {
         Ok(self.ctx.memory_info()?.free as u64)
+    }
+
+    fn headroom_bytes(&self) -> Result<u64, EngError> {
+        device_headroom(self.ctx)
     }
 
     fn reserved_bytes(&self) -> u64 {

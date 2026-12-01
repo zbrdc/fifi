@@ -3,7 +3,7 @@ use super::{GgufCuda, bad, streaming::Matrix};
 use crate::family::inkling2::switches::Switch;
 use crate::{
     EngError,
-    expert_tier::{CudaBankLease, ExpertId, VRAM_HEADROOM_BYTES},
+    expert_tier::{CudaBankLease, ExpertId},
     family::{
         inkling2::TextSpec,
         qwen::qwen36::tiered::{PolicyMode, TieredConfig, policy::ExpertPolicy},
@@ -184,19 +184,20 @@ impl GgufCuda {
         spec: &TextSpec,
         expert_budget: u64,
     ) -> Result<(), EngError> {
-        let spare = (self.context.memory_info()?.free as u64).saturating_sub(VRAM_HEADROOM_BYTES);
+        let headroom = super::residency::device_headroom(&self.context)?;
+        let spare = (self.context.memory_info()?.free as u64).saturating_sub(headroom);
         let cap = spare.min(expert_budget.saturating_sub(self.resident.borrow().bytes()));
         let slots = slot_counts(&layout, cap as usize, spec.n_routed_experts as usize);
         let profile = Switch::Profile.on();
         let cache = self.cache.get_mut();
         for ((layer, parts), n) in layout.into_iter().zip(slots).filter(|(_, n)| *n > 0) {
             let free = self.context.memory_info()?.free as u64;
-            let fit = free.saturating_sub(VRAM_HEADROOM_BYTES) / (parts[0] + parts[1]) as u64;
+            let fit = free.saturating_sub(headroom) / (parts[0] + parts[1]) as u64;
             // The driver may round an allocation above the GGUF payload size.
             // Keep only banks whose measured allocation respects the shared floor.
             for slots in (1..=n.min(fit as usize)).rev() {
                 let bank = LayerCache::new(&self.context, spec, slots, parts, profile)?;
-                if self.context.memory_info()?.free as u64 >= VRAM_HEADROOM_BYTES {
+                if self.context.memory_info()?.free as u64 >= headroom {
                     cache.insert(layer, bank);
                     break;
                 }
@@ -204,11 +205,14 @@ impl GgufCuda {
         }
         let bytes: usize = cache.values().map(|c| c.arena.bytes()).sum();
         let count: usize = cache.values().map(|c| c.slots.len()).sum();
+        let info = self.context.memory_info()?;
         eprintln!(
             "Inkling GGUF expert cache {}",
             serde_json::json!({
                 "bytes":bytes,"slots":count,"layers":cache.len(),"budget_after_placement":cap,
-                "free_device_bytes": self.context.memory_info()?.free
+                "headroom_bytes": headroom,
+                "cuda_total_bytes": info.total,
+                "free_device_bytes": info.free
             })
         );
         Ok(())

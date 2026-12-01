@@ -45,7 +45,8 @@ pub use overlap::{Overlap, run_overlapped};
 pub(crate) use plan::expert_cache_reserve;
 pub use plan::{
     ExpertPayload, ExpertPayloadSource, ExpertPayloadView, GpuExpertStore, GpuLayerPlan,
-    VRAM_HEADROOM_BYTES, auto_fit_gpu_layers, place_gpu_layers,
+    VRAM_HEADROOM_BYTES, auto_fit_gpu_layers, auto_fit_gpu_layers_with_headroom, place_gpu_layers,
+    vram_headroom_for_total,
 };
 pub use report::{TierReport, TokenSplit};
 pub use residency::{Coverage, Placement, Residency};
