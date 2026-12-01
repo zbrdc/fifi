@@ -161,10 +161,11 @@ pub(crate) fn q8_quant_policy() -> crate::kernels::expert_cpu_q8g::Q8QuantPolicy
 
 pub(crate) fn numeric_switches() -> String {
     format!(
-        "exact transcendentals {}; rounded q8_1 sums {}; prefill q5k gemm_q {}; decode dq roles [{}]",
+        "exact transcendentals {}; rounded q8_1 sums {}; prefill q5k gemm_q {}; prefill codebook gemm_q {}; decode dq roles [{}]",
         native::resident::exact_transcendentals(),
         native::resident::rounded_q8_1(),
         prefill::gemm_q::q5k_prefill_enabled(),
+        prefill::gemm_q::codebook_prefill_enabled(),
         resident::matvec_dq::decode_dq_roles().join(","),
     )
 }

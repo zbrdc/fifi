@@ -56,6 +56,8 @@ fn blocks(ty: GgufType, rows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
         block[0..2].copy_from_slice(&d);
         if ty == GgufType::Q4K {
             block[2..4].copy_from_slice(&d);
+        } else if ty == GgufType::Q3K {
+            block[bb - 2..bb].copy_from_slice(&d);
         }
     }
     bytes
@@ -123,7 +125,7 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_gemm_q() {
     };
     let stream = ctx.stream().expect("stream");
     let mut rng = Rng(0x0051_07ed_2545_f491);
-    let (gate_ty, up_ty, down_ty) = (GgufType::Iq3Xxs, GgufType::Q4K, GgufType::Iq4Xs);
+    let (gate_ty, up_ty, down_ty) = (GgufType::Q3K, GgufType::Q4K, GgufType::Q3K);
     let gate_bytes = blocks(gate_ty, E * INTER, HIDDEN, &mut rng);
     let up_bytes = blocks(up_ty, E * INTER, HIDDEN, &mut rng);
     let down_bytes = blocks(down_ty, E * HIDDEN, INTER, &mut rng);

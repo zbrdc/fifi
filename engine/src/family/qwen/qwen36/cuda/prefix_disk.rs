@@ -143,7 +143,11 @@ fn load_identity_of(
         weights: identity.weights.to_string(),
         tokenizer: identity.tokenizer.to_string(),
         template: identity.template.to_string(),
-        numeric_path: format!("{:?}", CudaPrefillPath::Steps(layout.kv.mode)),
+        numeric_path: format!(
+            "{:?}; {}",
+            CudaPrefillPath::Steps(layout.kv.mode),
+            crate::kernels::cuda::numeric_switches()
+        ),
         family: CONTRACT,
         layout: format!(
             "{LAYOUT_TAG}; delta {} layers rec {} conv {}; kv {} layers {:?} {per_token} B/token/layer",
