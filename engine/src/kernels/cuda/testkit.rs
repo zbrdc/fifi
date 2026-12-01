@@ -167,16 +167,32 @@ pub(crate) fn device_present(test: &str) -> bool {
         println!("CUDA devices visible: {visible}");
     }
     match &probed.decision {
-        Presence::Present => true,
+        Presence::Present => {
+            println!(
+                "{}",
+                super::format_device_gate_receipt(super::DeviceGateReceipt::DeviceAdmitted, test)
+            );
+            true
+        }
         Presence::Skip => {
             let required = std::env::var("INFERENCE_CUDA_REQUIRE_DEVICE")
                 .is_ok_and(|value| !value.is_empty() && value != "0");
             assert!(!required, "{REQUIRE_DEVICE_MESSAGE}");
             println!("SKIPPED {test}: no CUDA device");
+            println!(
+                "{}",
+                super::format_device_gate_receipt(super::DeviceGateReceipt::SkippedNoDevice, test)
+            );
             false
         }
         Presence::Fail(message) => panic!("{message}"),
     }
+}
+
+/// Records a structured completion receipt after a CUDA device test finishes its GPU checks.
+#[allow(dead_code)]
+pub(crate) fn record_gpu_passed(test: &str) {
+    super::record_device_test_passed(test);
 }
 
 /// The environment marker of a latching test's child run (see `latching_test_in_child`).
@@ -1094,6 +1110,31 @@ mod presence_tests {
         assert_eq!(
             presence(recover_latched_status(Ok(1), Some(35)), false),
             Presence::Present
+        );
+    }
+
+    #[test]
+    fn device_gate_receipt_lines_match_inventory_parser_contract() {
+        assert_eq!(
+            super::super::format_device_gate_receipt(
+                super::super::DeviceGateReceipt::DeviceAdmitted,
+                "smoke::test_a"
+            ),
+            "FIFI_DEVICE_GATE device_admitted smoke::test_a"
+        );
+        assert_eq!(
+            super::super::format_device_gate_receipt(
+                super::super::DeviceGateReceipt::SkippedNoDevice,
+                "smoke::test_b"
+            ),
+            "FIFI_DEVICE_GATE skipped_no_device smoke::test_b"
+        );
+        assert_eq!(
+            super::super::format_device_gate_receipt(
+                super::super::DeviceGateReceipt::PassedWithGpu,
+                "smoke::test_c"
+            ),
+            "FIFI_DEVICE_GATE passed_with_gpu smoke::test_c"
         );
     }
 }

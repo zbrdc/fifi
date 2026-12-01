@@ -1039,7 +1039,7 @@ fn an_object_a_save_in_flight_installed_survives_the_eviction_of_the_entry_that_
 fn a_process_that_dies_midway_through_a_save_leaves_nothing_a_start_can_read() {
     let dir = tempfile::tempdir().unwrap();
     let cache_dir = dir.path().join("c");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "family::kv_disk::tests::die_midway_child",
@@ -1047,9 +1047,14 @@ fn a_process_that_dies_midway_through_a_save_leaves_nothing_a_start_can_read() {
             "--test-threads=1",
         ])
         .env("KV_DIE_DIR", &cache_dir)
-        .status()
+        .output()
         .unwrap();
-    assert!(!status.success(), "the child aborts mid-save");
+    assert!(
+        !output.status.success(),
+        "the child aborts mid-save (stdout: {}; stderr: {})",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(cache_dir.join("staging").exists(), "the child began a save");
     let (cache, report) = KvDisk::open(&cache_dir, 1 << 30, &load("w")).unwrap();
     assert_eq!(cache.entry_count(), 0);
@@ -1118,14 +1123,19 @@ fn a_write_that_fails_midway_is_a_failed_save_that_leaves_no_entry_and_no_object
     let dir = tempfile::tempdir().unwrap();
     let cache_dir = dir.path().join("c");
     let me = std::env::current_exe().unwrap();
-    let status = std::process::Command::new("bash")
+    let output = std::process::Command::new("bash")
         .arg("-c")
         .arg(r#"trap '' XFSZ; ulimit -f 12288; exec "$0" --exact family::kv_disk::tests::limited_write_child --ignored --test-threads=1"#)
         .arg(&me)
         .env("KV_LIMIT_DIR", &cache_dir)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "the child's own assertions held");
+    assert!(
+        output.status.success(),
+        "the child's own assertions held (stdout: {}; stderr: {})",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     let (cache, report) = KvDisk::open(&cache_dir, 1 << 30, &load("w")).unwrap();
     assert_eq!(cache.entry_count(), 0);
     assert_eq!(report.orphans, 0, "no object was left behind");

@@ -312,6 +312,41 @@ pub fn device_count() -> Result<usize, EngError> {
     )
 }
 
+/// Machine-readable device-gate receipt kinds printed for qualification accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceGateReceipt {
+    /// `device_present` confirmed a usable GPU and admitted the test to device execution.
+    DeviceAdmitted,
+    /// `device_present` skipped the test because no CUDA driver or GPU was visible.
+    SkippedNoDevice,
+    /// The test recorded completion after its hardware execution assertions succeeded.
+    PassedWithGpu,
+}
+
+impl DeviceGateReceipt {
+    /// Returns the token parsed by `scripts/qual_inventory.py`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeviceAdmitted => "device_admitted",
+            Self::SkippedNoDevice => "skipped_no_device",
+            Self::PassedWithGpu => "passed_with_gpu",
+        }
+    }
+}
+
+/// Formats one structured GPU device-gate receipt line for qualification logs.
+pub fn format_device_gate_receipt(kind: DeviceGateReceipt, test: &str) -> String {
+    format!("FIFI_DEVICE_GATE {} {test}", kind.as_str())
+}
+
+/// Records an explicit completion receipt after `test` passes its GPU assertions.
+pub fn record_device_test_passed(test: &str) {
+    println!(
+        "{}",
+        format_device_gate_receipt(DeviceGateReceipt::PassedWithGpu, test)
+    );
+}
+
 fn guarded_device_count<'a>(
     terminal: &'a AtomicBool,
     enter: impl FnOnce() -> guard::DispatchGuard<'a>,

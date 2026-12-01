@@ -6,7 +6,10 @@
 #![cfg(all(feature = "native-cuda", target_os = "linux"))]
 
 use inference_engine::EngError;
-use inference_engine::kernels::cuda::{device_count, vector_add_f32};
+use inference_engine::kernels::cuda::{
+    DeviceGateReceipt, device_count, format_device_gate_receipt, record_device_test_passed,
+    vector_add_f32,
+};
 
 #[test]
 fn mismatched_lengths_are_bad_requests() {
@@ -24,6 +27,10 @@ fn device_present(test: &str) -> bool {
     let count = device_count().expect("CUDA device count query");
     println!("CUDA devices visible: {count}");
     if count > 0 {
+        println!(
+            "{}",
+            format_device_gate_receipt(DeviceGateReceipt::DeviceAdmitted, test)
+        );
         return true;
     }
     let required = std::env::var("INFERENCE_CUDA_REQUIRE_DEVICE")
@@ -33,12 +40,18 @@ fn device_present(test: &str) -> bool {
         "INFERENCE_CUDA_REQUIRE_DEVICE is set but no CUDA device is visible"
     );
     println!("SKIPPED {test}: no CUDA device");
+    println!(
+        "{}",
+        format_device_gate_receipt(DeviceGateReceipt::SkippedNoDevice, test)
+    );
     false
 }
 
 #[test]
 fn device_count_query_succeeds() {
-    device_present("device_count_query_succeeds");
+    if device_present("device_count_query_succeeds") {
+        record_device_test_passed("device_count_query_succeeds");
+    }
 }
 
 #[test]
@@ -55,6 +68,7 @@ fn vector_add_matches_host_sum() {
     for len in [1_000_003_usize, 16_781_059] {
         check_vector_add(len);
     }
+    record_device_test_passed("vector_add_matches_host_sum");
 }
 
 fn check_vector_add(len: usize) {
