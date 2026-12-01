@@ -288,7 +288,9 @@ fn warm_and_build_metal_step_executor(
         Some(limits) => {
             let budget = metal_prefix_reuse_budget(working_set, live_bytes);
             let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
-            exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
+            exec = exec
+                .with_reuse_limits(max_chunk, budget, admit_metal_kept, limits)
+                .with_blocks_per_lineage();
             format!(
                 ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
                 limits.entries
@@ -1091,12 +1093,14 @@ pub(crate) fn start_inkling2_mini_entry(
                 let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
                 let max_kept_mib = max_kept as f64 / (1024.0 * 1024.0);
                 let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
-                exec = exec.with_reuse_limits(
-                    INKLING_METAL_PREFILL_CHUNK,
-                    budget,
-                    admit_metal_kept,
-                    KEPT_LIMITS,
-                );
+                exec = exec
+                    .with_reuse_limits(
+                        INKLING_METAL_PREFILL_CHUNK,
+                        budget,
+                        admit_metal_kept,
+                        KEPT_LIMITS,
+                    )
+                    .with_blocks_per_lineage();
                 format!(
                     ", prefix_reuse=true (entries={}, max_kept_mib={max_kept_mib:.1}, budget_mib={budget_mib:.1})",
                     KEPT_LIMITS.entries

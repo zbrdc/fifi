@@ -625,6 +625,21 @@ impl<S: TokenStepper> SerialDecode<S> {
         self
     }
 
+    /// Keeps one rolling `SaveKind::Block` checkpoint per conversation lineage within the
+    /// configured LRU `entries` limit instead of letting an unrelated conversation's `Block`
+    /// replace another active session's `Block`.
+    #[allow(
+        dead_code,
+        reason = "wired by native Metal serving executors and unit tests"
+    )]
+    pub(crate) fn with_blocks_per_lineage(mut self) -> Self {
+        if let Some(reuse) = self.reuse.as_mut() {
+            let store = std::mem::replace(&mut reuse.store, PrefixStore::with_limits(reuse.limits));
+            reuse.store = store.with_blocks_per_lineage();
+        }
+        self
+    }
+
     /// Overrides the rolling block spacing reported by [`ExecutorOps::prefix_block_spacing`] when
     /// prompt reuse is armed.
     #[allow(
@@ -3459,5 +3474,97 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn serial_decode_with_blocks_per_lineage_keeps_concurrent_sessions_independent() {
+        /// Full-state-in-RAM stepper (like Inkling `CpuForward`): `reset` never bumps generation.
+        #[derive(Default)]
+        struct FullStateStepper {
+            tokens: Vec<u32>,
+        }
+        impl TokenStepper for FullStateStepper {
+            const OPERATION: &'static str = "test_full_state_stepper";
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.tokens.push(token);
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.feed(token)?;
+                Ok(vec![1.0])
+            }
+            fn fed(&self) -> usize {
+                self.tokens.len()
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.tokens.clear();
+                Ok(())
+            }
+            fn keeps_full_state_in_ram(&self) -> bool {
+                true
+            }
+            fn kept_bytes(&self) -> Option<u64> {
+                Some(8)
+            }
+            fn keep(&mut self) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows: self.tokens.len(),
+                    parts: vec![(self.tokens.len() as u64).to_le_bytes().to_vec()],
+                })
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.tokens.resize(kept.rows, 0);
+                Ok(())
+            }
+        }
+
+        let limits = StoreLimits {
+            roots: 0,
+            entries: 2,
+        };
+        let mut exec = SerialDecode::new(FullStateStepper::default(), vec![], 8, 64)
+            .with_reuse_limits(2, None, |_| Ok(()), limits)
+            .with_blocks_per_lineage();
+        let mut st = DecodeSession::default();
+
+        let sess_a_block = [1u32, 2, 3, 4];
+        let sess_b_block = [5u32, 6, 7, 8];
+        let sess_c_block = [9u32, 10, 11, 12];
+
+        // Session A saves Block@4.
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &sess_a_block).unwrap();
+        assert!(
+            exec.save_prefix(&st, &sess_a_block, SaveKind::Block)
+                .unwrap()
+        );
+
+        // Session B saves Block@4 without replacing Session A's Block.
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &sess_b_block).unwrap();
+        assert!(
+            exec.save_prefix(&st, &sess_b_block, SaveKind::Block)
+                .unwrap()
+        );
+
+        // Both Session A and Session B restore independently on subsequent turns.
+        let sess_a_t2 = [1u32, 2, 3, 4, 20, 21];
+        let sess_b_t2 = [5u32, 6, 7, 8, 30, 31];
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &sess_a_t2).unwrap(), 4);
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &sess_b_t2).unwrap(), 4);
+
+        // A 3rd independent session evicts the LRU lineage (Session A) while keeping Session B.
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &sess_c_block).unwrap();
+        assert!(
+            exec.save_prefix(&st, &sess_c_block, SaveKind::Block)
+                .unwrap()
+        );
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &sess_a_t2).unwrap(), 0);
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &sess_b_t2).unwrap(), 4);
     }
 }
