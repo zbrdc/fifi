@@ -1089,33 +1089,11 @@ fn parse_vram_csv_line(line: &str) -> Option<VramReading> {
 }
 
 /// Returns whether this process is constrained by a numeric Linux cgroup v2 `memory.max` limit.
+/// The host facts read the cgroup tree: a payload room is `Some` only where a limit binds.
 #[cfg(target_os = "linux")]
 fn cgroup_is_memory_bounded() -> bool {
-    let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup") else {
-        return false;
-    };
-    let Some(rel) = proc_cg
-        .lines()
-        .find_map(|line| line.strip_prefix("0::").map(str::trim))
-    else {
-        return false;
-    };
-    let root = Path::new("/sys/fs/cgroup");
-    let mut cur = root.join(rel.trim_start_matches('/'));
-    loop {
-        if let Ok(raw) = std::fs::read_to_string(cur.join("memory.max"))
-            && raw.trim().parse::<u64>().is_ok()
-        {
-            return true;
-        }
-        if cur == root {
-            return false;
-        }
-        let Some(parent) = cur.parent() else {
-            return false;
-        };
-        cur = parent.to_path_buf();
-    }
+    crate::family::mem::HostFacts::read("the residency manager", "residency")
+        .is_ok_and(|host| host.cgroup_payload_room().is_some())
 }
 
 #[cfg(not(target_os = "linux"))]
