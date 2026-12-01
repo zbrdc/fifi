@@ -171,7 +171,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             let mgr = Arc::clone(&manager);
             let _lease = runtime
                 .block_on(mgr.ensure_resident(&initial))
-                .map_err(StartupError)?;
+                .map_err(|refusal| StartupError(refusal.message))?;
         }
         (Vec::new(), Vec::new(), Some(manager))
     } else {
@@ -2372,7 +2372,10 @@ mod tests {
             .await
             .expect("client");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        assert!(answer.contains(r#"{"status":"ok"}"#), "{answer}");
+        assert!(
+            answer.contains(r#"{"status":"ok","inference":{""#),
+            "{answer}"
+        );
         stop.send(()).expect("signal");
         let finished = tokio::time::timeout(Duration::from_secs(5), task).await;
         assert!(finished.is_ok(), "the server did not stop");

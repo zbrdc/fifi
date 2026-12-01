@@ -2617,6 +2617,26 @@ paths:
                   status:
                     type: string
                     enum: [ok]
+                  inference:
+                    description: Whether the configured engines can serve. The
+                      process stays alive after a failed load; that engine
+                      answers 503 until a later request reloads it.
+                    type: object
+                    required: [ready, not_serviceable, other]
+                    properties:
+                      ready:
+                        type: integer
+                        minimum: 0
+                        description: Engines that can serve now.
+                      not_serviceable:
+                        type: array
+                        items:
+                          type: string
+                        description: Ids of the engines whose load failed.
+                      other:
+                        type: integer
+                        minimum: 0
+                        description: Stopped, loading or draining engines.
   /ready:
     get:
       operationId: getReady

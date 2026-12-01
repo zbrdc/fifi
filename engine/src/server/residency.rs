@@ -30,6 +30,11 @@ const STDERR_TAIL_CAP: usize = 24;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const VRAM_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 const VRAM_SETTLE_POLL: Duration = Duration::from_millis(100);
+/// How long a failed slot answers its failure before a request may load it again. A failed load
+/// costs a worker start and the model's recovery window; a client that retries a 503 at once
+/// would repeat it for every request, so the requests inside the cooldown get the failure with
+/// `Retry-After`.
+const FAILED_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// GPU memory reading in MiB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -92,6 +97,15 @@ pub(crate) struct SwitchReceipt {
     pub(crate) vram_released_mib: Option<i64>,
     pub(crate) vram_within_baseline: Option<bool>,
     pub(crate) drain_outcome: Option<DrainOutcomeRecord>,
+}
+
+/// Why a request could not reach its managed engine. A failed load leaves the engine not
+/// serviceable until a later request reloads it; the answer carries the rest of the cooldown as
+/// `Retry-After` (`supervisor.rs` builds the response).
+#[derive(Debug)]
+pub(crate) struct ResidencyRefusal {
+    pub(crate) message: String,
+    pub(crate) retry_after_secs: Option<u64>,
 }
 
 /// Snapshot row of one managed engine for `/v1/engines` and `/v1/models`.
@@ -249,6 +263,8 @@ struct ManagedSlot {
     inflight: usize,
     load_count: u64,
     last_used_seq: u64,
+    /// When the phase became `Failed`; the cooldown starts there.
+    failed_at: Option<Instant>,
 }
 
 struct ResidencyInner {
@@ -332,6 +348,7 @@ impl ResidencyManager {
                 phase: SlotPhase::Dormant,
                 inflight: 0,
                 load_count: 0,
+                failed_at: None,
                 last_used_seq: 0,
             });
         }
@@ -486,6 +503,23 @@ impl ResidencyManager {
         (rows, summary)
     }
 
+    /// `/health`'s inference readiness: an alive worker set can hold a model that is not
+    /// serviceable after a failed load. Ids and counts only; the route is public.
+    pub(crate) fn readiness(&self) -> Value {
+        let inner = self.inner.lock().unwrap_or_else(poison);
+        let mut ready = 0;
+        let mut not_serviceable = Vec::new();
+        let mut other = 0;
+        for slot in &inner.slots {
+            match &slot.phase {
+                SlotPhase::Resident(_) => ready += 1,
+                SlotPhase::Failed(_) => not_serviceable.push(slot.spec.id.clone()),
+                _ => other += 1,
+            }
+        }
+        readiness_json(ready, not_serviceable, other)
+    }
+
     /// Ensures `target_id` is resident and returns an RAII [`ResidentLease`].
     ///
     /// If a residency switch is needed, the unload + load runs inside a detached
@@ -494,7 +528,7 @@ impl ResidencyManager {
     pub(crate) async fn ensure_resident(
         self: &Arc<Self>,
         target_id: &str,
-    ) -> Result<ResidentLease, String> {
+    ) -> Result<ResidentLease, ResidencyRefusal> {
         if let Some(lease) = self.try_lease_resident(target_id) {
             return Ok(lease);
         }
@@ -506,7 +540,27 @@ impl ResidencyManager {
             let _ = tx.send(result);
         });
         rx.await
-            .map_err(|_| "residency switch task aborted unexpectedly".to_string())?
+            .map_err(|_| "residency switch task aborted unexpectedly".to_string())
+            .and_then(|switched| switched)
+            .map_err(|message| self.failed_refusal(target_id, message))
+    }
+
+    /// A failed switch as the request's refusal: a slot in its cooldown says when a retry can
+    /// reload it.
+    fn failed_refusal(&self, target_id: &str, message: String) -> ResidencyRefusal {
+        let inner = self.inner.lock().unwrap_or_else(poison);
+        let retry_after_secs = inner
+            .slots
+            .iter()
+            .find(|s| s.spec.id == target_id)
+            .filter(|s| matches!(s.phase, SlotPhase::Failed(_)))
+            .and_then(|slot| slot.failed_at)
+            .and_then(cooldown_left)
+            .map(|left| left.as_secs().max(1));
+        ResidencyRefusal {
+            message,
+            retry_after_secs,
+        }
     }
 
     fn try_lease_resident(self: &Arc<Self>, target_id: &str) -> Option<ResidentLease> {
@@ -534,6 +588,24 @@ impl ResidencyManager {
             return Ok(lease);
         }
         let total_began = Instant::now();
+        // A failed slot is loaded again at most once per cooldown: the requests queued behind a
+        // failed load get its failure instead of another worker start.
+        let in_cooldown = {
+            let inner = self.inner.lock().unwrap_or_else(poison);
+            inner
+                .slots
+                .iter()
+                .find(|s| s.spec.id == target_id)
+                .and_then(|slot| match (&slot.phase, slot.failed_at) {
+                    (SlotPhase::Failed(message), Some(at)) => {
+                        cooldown_left(at).map(|_| message.clone())
+                    }
+                    _ => None,
+                })
+        };
+        if let Some(failure) = in_cooldown {
+            return Err(failure);
+        }
         // 1. Identify any resident victim(s) to unload (including dead resident workers).
         let victim = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
@@ -715,6 +787,7 @@ impl ResidencyManager {
                 let mut inner = self.inner.lock().unwrap_or_else(poison);
                 if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
                     slot.phase = SlotPhase::Failed(error.clone());
+                    slot.failed_at = Some(Instant::now());
                 }
                 return Err(error);
             }
@@ -816,6 +889,16 @@ fn worker_key(id: &str, seq: u64) -> String {
     second.write_u64(std::process::id() as u64);
     second.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     format!("{:016x}{:016x}", first.finish(), second.finish())
+}
+
+/// The rest of a failed slot's cooldown.
+fn cooldown_left(failed_at: Instant) -> Option<Duration> {
+    (failed_at + FAILED_COOLDOWN).checked_duration_since(Instant::now())
+}
+
+/// `/health`'s `inference` object: the engines by serviceability and the ids of the failed ones.
+pub(crate) fn readiness_json(ready: usize, not_serviceable: Vec<String>, other: usize) -> Value {
+    json!({"ready": ready, "not_serviceable": not_serviceable, "other": other})
 }
 
 /// Builds a standalone single-engine JSON config for a supervised residency worker,
@@ -1305,6 +1388,84 @@ mod tests {
             .arg("--version")
             .output()
             .is_ok_and(|out| out.status.success())
+    }
+
+    /// A load that fails leaves the slot in its cooldown: the next request gets the same
+    /// failure with `Retry-After`, and no second worker starts before the cooldown is over.
+    #[tokio::test]
+    async fn a_failed_load_is_not_repeated_inside_its_cooldown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("exits-at-once.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 3\n").expect("write failing worker");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+        let cfg_path = dir.path().join("failing.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": {
+                "max_resident": 1,
+                "drain_timeout_secs": 1,
+                "load_timeout_secs": 15,
+                "vram_tolerance_mib": 100
+              },
+              "engines": [
+                {"id": "failing", "family": "fake", "model": "failing", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"}
+              ]
+            }"#,
+        )
+        .expect("write cfg");
+        let config = Config::from_file(&cfg_path).expect("parse cfg");
+        let policy = config.residency.clone().expect("policy");
+        let probe: VramProbeFn = Arc::new(|| {
+            Some(VramReading {
+                used_mib: 1000,
+                total_mib: 24576,
+            })
+        });
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("manager"),
+        );
+
+        let first = manager
+            .ensure_resident("failing")
+            .await
+            .err()
+            .expect("the worker prints nothing and exits");
+        assert!(
+            first.message.contains("did not bind a listening address"),
+            "{}",
+            first.message
+        );
+        let retry_after = first
+            .retry_after_secs
+            .expect("a failed load asks for a retry later");
+
+        let second = manager
+            .ensure_resident("failing")
+            .await
+            .err()
+            .expect("inside the cooldown");
+        assert_eq!(second.message, first.message);
+        assert!(second.retry_after_secs.unwrap() <= retry_after);
+
+        let (rows, summary) = manager.snapshot();
+        assert_eq!(summary.total_switches, 0);
+        let row = rows.iter().find(|r| r.id == "failing").unwrap();
+        assert_eq!((row.state, row.residency_state), ("error", "failed"));
+        assert_eq!(
+            manager.readiness(),
+            json!({"ready": 0, "not_serviceable": ["failing"], "other": 0})
+        );
     }
 
     /// Real child-process swap test: two mock workers stand in for Qwen3.6 and Inkling-2.

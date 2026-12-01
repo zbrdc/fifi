@@ -34,6 +34,7 @@ use serde_json::Value;
 
 use super::config::Config;
 use super::model_serve::config_json;
+use super::residency::ResidencyRefusal;
 use super::state::AppState;
 
 /// The environment variable a worker reads its API key from: the one
@@ -744,7 +745,7 @@ pub(crate) async fn proxy_to_worker(
     {
         let lease = match residency.ensure_resident(&target_id).await {
             Ok(lease) => lease,
-            Err(error) => return worker_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+            Err(refusal) => return refusal.into_response(),
         };
         let view = lease.worker_view();
         return forward(&view, &parts, body, Some(lease)).await;
@@ -907,6 +908,56 @@ struct Forwarded {
 fn worker_error(status: StatusCode, message: &str) -> Response {
     let body = serde_json::json!({"error": {"message": message, "code": "worker_unavailable"}});
     (status, axum::Json(body)).into_response()
+}
+
+/// A managed engine that could not be made resident. A failed load leaves it not serviceable
+/// until a later request reloads it after the cooldown; that rest is the `Retry-After`.
+impl IntoResponse for ResidencyRefusal {
+    fn into_response(self) -> Response {
+        let mut response = worker_error(StatusCode::SERVICE_UNAVAILABLE, &self.message);
+        if let Some(secs) = self.retry_after_secs {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                axum::http::HeaderValue::from_str(&secs.to_string())
+                    .expect("a count of seconds is a valid header value"),
+            );
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+mod residency_refusal_tests {
+    use super::ResidencyRefusal;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    /// The failed engine's answer: 503, the cause, and when to ask again.
+    #[tokio::test]
+    async fn a_failed_engine_answers_503_with_its_cause_and_retry_after() {
+        let response = ResidencyRefusal {
+            message: "GPU relative attention is not admitted".to_string(),
+            retry_after_secs: Some(30),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry_after = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("Retry-After")
+            .to_str()
+            .unwrap();
+        assert_eq!(retry_after, "30");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "GPU relative attention is not admitted"
+        );
+        assert_eq!(body["error"]["code"], "worker_unavailable");
+    }
 }
 
 #[cfg(test)]

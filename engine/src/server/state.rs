@@ -583,6 +583,27 @@ impl AppState {
             .any(|entry| matches!(entry.handle.state(), EngineState::Ready | EngineState::Busy))
     }
 
+    /// `/health`'s inference readiness. An alive process can hold a model that is not
+    /// serviceable after a failed load. Ids and counts only: the route is public.
+    pub(crate) fn inference_readiness(&self) -> serde_json::Value {
+        if let Some(residency) = self.residency() {
+            return residency.readiness();
+        }
+        let mut ready = 0;
+        let mut not_serviceable = Vec::new();
+        let mut other = 0;
+        for entry in self.engines().iter() {
+            match entry.handle.state() {
+                EngineState::Ready | EngineState::Busy => ready += 1,
+                EngineState::Error | EngineState::NativeFailed => {
+                    not_serviceable.push(entry.id.clone())
+                }
+                EngineState::Loading | EngineState::Stopped => other += 1,
+            }
+        }
+        super::residency::readiness_json(ready, not_serviceable, other)
+    }
+
     /// The message of the `not_ready` answer: the state of every engine. It never shows the text
     /// of a failure, because the route is public. `log_new_failures` supplies that text for the log.
     pub(crate) fn not_ready_message(&self) -> String {

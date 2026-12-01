@@ -692,7 +692,7 @@ impl TokenStepper for CpuForward {
         let super::cpu_weights::Weights::Gguf(weights) = &self.weights else {
             return None;
         };
-        weights.cuda()?.unresident_projections().degradation()
+        weights.cuda()?.degradation()
     }
 }
 

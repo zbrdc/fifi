@@ -349,8 +349,10 @@ async fn require_messages_auth(
     }
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok"}))
+/// The liveness answer plus inference readiness: the process can be alive while the loaded
+/// models cannot serve (a failed load). Ids and counts only; the route is public.
+async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(json!({"status": "ok", "inference": state.inference_readiness()}))
 }
 
 /// Only this handler builds the `not_ready` body (the server design, "Error codes").
@@ -684,6 +686,10 @@ mod tests {
         assert_pointer(
             "/paths/~1health/get/responses/200/content/application~1json/schema",
             &testkit::json_of(&health_body),
+        );
+        assert_eq!(
+            testkit::json_of(&health_body)["inference"],
+            serde_json::json!({"ready": 1, "not_serviceable": [], "other": 0})
         );
         let (ready, _, ready_body) = testkit::send(&app, testkit::get("/ready", None)).await;
         assert_eq!(ready, StatusCode::OK);

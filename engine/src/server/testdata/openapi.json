@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "1e348532fb9147b2fd431d724ec06723bb1f4a96fb7c048c18a2423236a44c0e",
+ "x-source-sha256": "2e1ee342f10a22e76be33750745ce433d519bcf89e0337c2a8bbfa8ff3e1d95d",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -3770,6 +3770,34 @@
            "enum": [
             "ok"
            ]
+          },
+          "inference": {
+           "description": "Whether the configured engines can serve. The process stays alive after a failed load; that engine answers 503 until a later request reloads it.",
+           "type": "object",
+           "required": [
+            "ready",
+            "not_serviceable",
+            "other"
+           ],
+           "properties": {
+            "ready": {
+             "type": "integer",
+             "minimum": 0,
+             "description": "Engines that can serve now."
+            },
+            "not_serviceable": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             },
+             "description": "Ids of the engines whose load failed."
+            },
+            "other": {
+             "type": "integer",
+             "minimum": 0,
+             "description": "Stopped, loading or draining engines."
+            }
+           }
           }
          }
         }

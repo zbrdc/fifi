@@ -70,6 +70,8 @@ pub(in crate::family::inkling2) struct GgufCuda {
     token_controllers: Projections,
     /// The optional groups that no admission step placed on the device.
     unresident: UnresidentProjections,
+    /// Why prefill and decode run without GPU relative attention; `None` when they do not.
+    host_attention: Option<&'static str>,
     packed_gguf: bool,
     group_projections: bool,
     group_attention: bool,
@@ -596,12 +598,30 @@ impl UnresidentProjections {
     }
 }
 
-/// How long a load waits for the memory a transient consumer took before it gives up on the
-/// optional groups it left (`FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS`; the opt-in refusal
-/// `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` then fails the load).
-const PROJECTION_GRACE: Duration = Duration::from_secs(5);
-/// The pause before each round of placement attempts.
-const PROJECTION_POLL: Duration = Duration::from_millis(100);
+/// How long a load's recovery window lasts. The window opens when the first allocation that
+/// serving needs is found missing (GPU relative attention, or the optional projection groups
+/// under `FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS`); every later wait of the same load runs only
+/// until that instant, so a load never waits the grace twice. A load that still cannot admit the
+/// attention fails (`FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` permits the host path); the groups
+/// stay optional unless `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` refuses them.
+const RECOVERY_GRACE: Duration = Duration::from_secs(5);
+/// The pause before each retry in the window.
+const RECOVERY_POLL: Duration = Duration::from_millis(100);
+
+/// The load's one bounded recovery window ([`RECOVERY_GRACE`]).
+#[derive(Default)]
+struct RecoveryWindow {
+    deadline: Option<Instant>,
+}
+
+impl RecoveryWindow {
+    /// The instant every wait of this load shares; the first caller opens the window.
+    fn deadline(&mut self) -> Instant {
+        *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + RECOVERY_GRACE)
+    }
+}
 
 pub(in crate::family::inkling2) use super::dense::{
     ControlledAttentionInput, ControlledRows, PrefillProjection, ResidentController,
@@ -1107,6 +1127,7 @@ fn upload_optional_projections(
     matrices: &[GgufDenseUpload<'_>],
     dense: &mut Projections,
     headroom: u64,
+    window: &mut RecoveryWindow,
 ) -> Result<(), EngError> {
     // A controller needs all three matrices resident to use one upload and readback.
     for group in optional_groups(matrices) {
@@ -1124,7 +1145,7 @@ fn upload_optional_projections(
         context,
         dense,
         headroom,
-        deadline: started + PROJECTION_GRACE,
+        deadline: window.deadline(),
     };
     let attempts = wait_for_left_groups(&mut wait, &mut left)?;
     eprintln!(
@@ -1187,12 +1208,133 @@ impl ProjectionWait for DeviceWait<'_> {
     }
 
     fn pause(&mut self) {
-        std::thread::sleep(PROJECTION_POLL);
+        std::thread::sleep(RECOVERY_POLL);
     }
 
     fn try_place(&mut self, group: &[GgufDenseUpload<'_>]) -> Result<bool, EngError> {
         upload_group(self.context, group, self.dense, self.headroom)
     }
+}
+
+/// What the admission wait of the relative attention needs: whether the recovery window is over,
+/// the pause before each retry, and one admission attempt. The device supplies the real clock
+/// and memory; the tests a script.
+trait AdmissionWait {
+    fn expired(&self) -> bool;
+    fn pause(&mut self);
+    fn try_admit(&mut self) -> Result<bool, EngError>;
+}
+
+/// Retries an admission that did not fit until it fits, the window is over, or an attempt
+/// fails. Returns whether the allocation was admitted and how many attempts were made.
+fn wait_for_admission(wait: &mut impl AdmissionWait) -> Result<(bool, usize), EngError> {
+    let mut attempts = 0;
+    while !wait.expired() {
+        wait.pause();
+        attempts += 1;
+        if wait.try_admit()? {
+            return Ok((true, attempts));
+        }
+    }
+    Ok((false, attempts))
+}
+
+/// The device and the real clock behind [`wait_for_admission`].
+struct DeviceAdmission<'a> {
+    context: &'a CudaContext,
+    charge_reserve: bool,
+    /// The qualified progressive default of the attempt that left the plan unadmitted.
+    progressive_default: bool,
+    plan: Option<attention::Plan>,
+    attention: Option<attention::ResidentAttention>,
+    deadline: Instant,
+}
+
+impl AdmissionWait for DeviceAdmission<'_> {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(RECOVERY_POLL);
+    }
+
+    fn try_admit(&mut self) -> Result<bool, EngError> {
+        let plan = self
+            .plan
+            .take()
+            .expect("the plan of an unadmitted attention");
+        match plan.try_load_with_progressive_default(
+            self.context,
+            self.charge_reserve,
+            self.progressive_default,
+        )? {
+            Ok(attention) => {
+                self.attention = Some(attention);
+                Ok(true)
+            }
+            Err(plan) => {
+                self.plan = Some(plan);
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Waits in the recovery window for the memory the relative attention needs and retries its
+/// admission. Serving needs it: without it prefill and decode run on the host path, about two
+/// orders of magnitude slower, so a load that still cannot admit it fails. The opt-in
+/// `FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` serves on the host path instead and the row says so.
+/// The retry admits with the qualified progressive default of the attempt that left the plan
+/// unadmitted.
+fn recover_attention(
+    plan: attention::Plan,
+    context: &CudaContext,
+    charge_reserve: bool,
+    progressive_default: bool,
+    window: &mut RecoveryWindow,
+    host_attention: &mut Option<&'static str>,
+) -> Result<Option<attention::ResidentAttention>, EngError> {
+    let started = Instant::now();
+    let required = plan.min_required_free_bytes(charge_reserve)?;
+    let mut wait = DeviceAdmission {
+        context,
+        charge_reserve,
+        progressive_default,
+        plan: Some(plan),
+        attention: None,
+        deadline: window.deadline(),
+    };
+    let (admitted, attempts) = wait_for_admission(&mut wait)?;
+    let free = context.memory_info()?.free as u64;
+    eprintln!(
+        "Inkling CUDA attention wait: {} ms, {} attempts, relative attention {}; needs {required} B, \
+         {free} B free",
+        started.elapsed().as_millis(),
+        attempts,
+        if admitted {
+            "admitted"
+        } else {
+            "still not admitted"
+        }
+    );
+    if admitted {
+        return Ok(wait.attention);
+    }
+    if !Switch::AllowSlowFallback.on() {
+        return Err(EngError::MemoryPlan(format!(
+            "GPU relative attention is not admitted after a recovery wait of {} ms ({} attempts; \
+             it needs {required} B and {free} B is free). Without it the engine would serve on \
+             the host path, about two orders of magnitude slower, so it is not serviceable. \
+             Reload the engine when the memory returns, or set \
+             FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK=1 to serve on the host path",
+            started.elapsed().as_millis(),
+            attempts,
+        )));
+    }
+    *host_attention =
+        Some("GPU relative attention is not admitted; prefill and decode run on the host path");
+    Ok(None)
 }
 
 /// Uploads one group when free device memory covers it and leaves the headroom once it is
@@ -1245,7 +1387,7 @@ fn settle_projections(
     let bytes: u64 = left.iter().map(|group| projection_bytes(group)).sum();
     if !left.is_empty() && refuse {
         let later = if waited {
-            format!(" and {} s later", PROJECTION_GRACE.as_secs())
+            format!(" and {} s later", RECOVERY_GRACE.as_secs())
         } else {
             String::new()
         };
@@ -1310,8 +1452,17 @@ impl GgufCuda {
         &self.context
     }
 
-    pub(in crate::family::inkling2) fn unresident_projections(&self) -> UnresidentProjections {
-        self.unresident
+    /// The `/v1/engines` row's `degradation` text: what serving does without, `None` when
+    /// nothing.
+    pub(in crate::family::inkling2) fn degradation(&self) -> Option<String> {
+        let parts = [
+            self.host_attention.map(str::to_owned),
+            self.unresident.degradation(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     pub(in crate::family::inkling2) fn moe_heat_disables_graph(&self) -> bool {
@@ -2150,6 +2301,7 @@ impl GgufCuda {
         let t_gguf_cuda_start = std::time::Instant::now();
         let hidden = spec.hidden_size as usize;
         let ff = spec.intermediate_size as usize;
+        let mut window = RecoveryWindow::default();
         let rows = hidden.max(2 * ff);
         let shape = dense.iter().fold([rows, hidden.max(ff)], |[r, c], item| {
             [r.max(item.matrix.shape[0]), c.max(item.matrix.shape[1])]
@@ -2264,7 +2416,13 @@ impl GgufCuda {
         }
         optional.sort_by_key(|item| !item.matrix.name.ends_with(".mlp.gate.weight"));
         if !full_expert_fit {
-            upload_optional_projections(&context, &optional, &mut dense, device_headroom)?;
+            upload_optional_projections(
+                &context,
+                &optional,
+                &mut dense,
+                device_headroom,
+                &mut window,
+            )?;
         }
         let routed_layers = spec.stored_layers();
         let mut layer_expert_bytes = vec![0u64; routed_layers];
@@ -2299,17 +2457,24 @@ impl GgufCuda {
         let mut resident_attention_plan = resident_attention;
         let t_pre_attn = std::time::Instant::now();
         let mut pre_admitted_attention = None;
+        // The plan when no attempt admitted the attention; the recovery window retries it.
+        let mut unadmitted: Option<attention::Plan> = None;
+        // The qualified progressive default of the attempt that left the plan unadmitted.
+        let mut unadmitted_progressive = false;
         if !full_expert_fit
             && partial_resident_attention
             && let Some(plan) = resident_attention_plan.take()
         {
             let charge_reserve = Switch::ResidentAttentionReserve.on();
             // Qualified constrained partial-fit path: enable progressive physical KV by default
-            // unless explicitly disabled via `FIFI_PROGRESSIVE_KV=0`.
-            if let Ok(attn) =
-                plan.try_load_with_progressive_default(&context, charge_reserve, packed)?
-            {
-                pre_admitted_attention = Some(attn);
+            // unless explicitly disabled via `FIFI_PROGRESSIVE_KV=0`. A plan that this attempt
+            // does not admit goes to the recovery window, which retries it with the same default.
+            match plan.try_load_with_progressive_default(&context, charge_reserve, packed)? {
+                Ok(attn) => pre_admitted_attention = Some(attn),
+                Err(plan) => {
+                    unadmitted = Some(plan);
+                    unadmitted_progressive = true;
+                }
             }
         }
         let pre_attn_ms = if pre_admitted_attention.is_some() {
@@ -2335,6 +2500,7 @@ impl GgufCuda {
         let expert_upload_ms = t_experts.elapsed().as_secs_f64() * 1e3;
         let t_attn = std::time::Instant::now();
         let mut evicted_layers: Vec<u32> = Vec::new();
+        let mut host_attention: Option<&'static str> = None;
         let all_experts_at_attn = resident.placement().full_layers().len() == spec.stored_layers();
         let resident_attention = if let Some(attn) = pre_admitted_attention {
             let full = resident.placement().full_layers().len();
@@ -2430,7 +2596,7 @@ impl GgufCuda {
                                         evicted_layers = chosen;
                                         Some(attn)
                                     }
-                                    Err(_plan) => {
+                                    Err(plan) => {
                                         // Uncompensated eviction: reload dropped layers directly from
                                         // the mapped file so zero experts remain evicted on failure.
                                         for &l in &chosen {
@@ -2447,19 +2613,22 @@ impl GgufCuda {
                                             free_before as f64 / (1024.0 * 1024.0),
                                             required as f64 / (1024.0 * 1024.0),
                                         );
+                                        unadmitted = Some(plan);
                                         None
                                     }
                                 }
                             } else {
+                                unadmitted = Some(plan);
                                 None
                             }
                         }
-                        Err(_plan) => {
+                        Err(plan) => {
                             if evict_cfg.explicitly_disabled && packed && stream_banks.is_some() {
                                 eprintln!(
                                     "Inkling cuda: moe_evict skipped ResidentAttention fallback (explicitly disabled via FIFI_MOE_EVICT)"
                                 );
                             }
+                            unadmitted = Some(plan);
                             None
                         }
                     }
@@ -2476,15 +2645,32 @@ impl GgufCuda {
                             );
                             Some(attn)
                         }
-                        Err(_plan) => None,
+                        Err(plan) => {
+                            unadmitted = Some(plan);
+                            None
+                        }
                     }
                 }
                 (Some(_), ResidentAttentionAdmission::Rejected) => {
                     eprintln!("Inkling CUDA relative attention requires resident expert weights");
+                    host_attention = Some(
+                        "GPU relative attention is off: the expert weights are not all resident",
+                    );
                     None
                 }
                 (None, _) => None,
             }
+        };
+        let resident_attention = match unadmitted {
+            Some(plan) => recover_attention(
+                plan,
+                &context,
+                Switch::ResidentAttentionReserve.on(),
+                unadmitted_progressive,
+                &mut window,
+                &mut host_attention,
+            )?,
+            None => resident_attention,
         };
         let resident_attn_ms = pre_attn_ms + t_attn.elapsed().as_secs_f64() * 1e3;
         let t_opt = std::time::Instant::now();
@@ -2495,7 +2681,7 @@ impl GgufCuda {
                 device_headroom,
                 attention::ResidentAttention::projection_headroom,
             );
-            upload_optional_projections(&context, &optional, &mut dense, headroom)?;
+            upload_optional_projections(&context, &optional, &mut dense, headroom, &mut window)?;
             if allow_device_routing
                 && group_projections
                 && controller_residency::enabled()
@@ -2858,6 +3044,7 @@ impl GgufCuda {
             draft_head: None,
             dense,
             unresident,
+            host_attention,
             packed_gguf: packed,
             group_projections,
             group_attention,
@@ -3769,10 +3956,102 @@ fn batch_streamed_for_env(
 }
 
 #[cfg(test)]
+mod recovery_window_tests {
+    use super::{RECOVERY_GRACE, RECOVERY_POLL, RecoveryWindow};
+    use std::time::Instant;
+
+    #[test]
+    fn every_wait_of_a_load_shares_one_deadline() {
+        let mut window = RecoveryWindow::default();
+        let before = Instant::now();
+        let first = window.deadline();
+        assert!(first >= before + RECOVERY_GRACE);
+        std::thread::sleep(RECOVERY_POLL);
+        assert_eq!(
+            window.deadline(),
+            first,
+            "a later wait must not open a second window"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attention_admission_tests {
+    use super::{AdmissionWait, EngError, wait_for_admission};
+
+    /// `fits_after` attempts do not fit, then one does; each pause moves the clock one poll.
+    struct Script {
+        now: usize,
+        deadline: usize,
+        fits_after: usize,
+        attempts: usize,
+    }
+
+    impl AdmissionWait for Script {
+        fn expired(&self) -> bool {
+            self.now >= self.deadline
+        }
+
+        fn pause(&mut self) {
+            self.now += 1;
+        }
+
+        fn try_admit(&mut self) -> Result<bool, EngError> {
+            self.attempts += 1;
+            Ok(self.attempts > self.fits_after)
+        }
+    }
+
+    #[test]
+    fn memory_that_returns_inside_the_window_is_admitted() {
+        let mut script = Script {
+            now: 0,
+            deadline: 50,
+            fits_after: 2,
+            attempts: 0,
+        };
+        assert_eq!(wait_for_admission(&mut script).unwrap(), (true, 3));
+    }
+
+    #[test]
+    fn the_window_ends_the_wait_when_the_memory_stays_away() {
+        let mut script = Script {
+            now: 0,
+            deadline: 3,
+            fits_after: 100,
+            attempts: 0,
+        };
+        assert_eq!(wait_for_admission(&mut script).unwrap(), (false, 3));
+    }
+
+    #[test]
+    fn an_attempt_that_fails_ends_the_wait_with_its_error() {
+        struct Broken;
+
+        impl AdmissionWait for Broken {
+            fn expired(&self) -> bool {
+                false
+            }
+
+            fn pause(&mut self) {}
+
+            fn try_admit(&mut self) -> Result<bool, EngError> {
+                Err(EngError::MemoryPlan("the device reports an error".into()))
+            }
+        }
+
+        assert!(matches!(
+            wait_for_admission(&mut Broken),
+            Err(EngError::MemoryPlan(_))
+        ));
+    }
+}
+
+#[cfg(test)]
 mod projection_wait_tests {
     use super::{
-        DenseDtype, DenseUpload, EngError, GgufDenseUpload, PROJECTION_GRACE, PROJECTION_POLL,
-        ProjectionWait, UnresidentProjections, left_groups, projection_bytes, settle_projections,
+        DenseDtype, DenseUpload, EngError, GgufDenseUpload, ProjectionWait, RECOVERY_GRACE,
+        RECOVERY_POLL, UnresidentProjections, left_groups, projection_bytes, settle_projections,
         wait_for_left_groups,
     };
     use std::time::Duration;
@@ -3813,11 +4092,11 @@ mod projection_wait_tests {
 
     impl ProjectionWait for Script {
         fn expired(&self) -> bool {
-            self.clock >= PROJECTION_GRACE
+            self.clock >= RECOVERY_GRACE
         }
 
         fn pause(&mut self) {
-            self.clock += PROJECTION_POLL;
+            self.clock += RECOVERY_POLL;
             self.rounds += 1;
         }
 
@@ -3864,7 +4143,7 @@ mod projection_wait_tests {
         let attempts = wait_for_left_groups(&mut script, &mut left).unwrap();
         assert_eq!(
             (script.clock, script.rounds, attempts, left.len()),
-            (PROJECTION_GRACE, 50, 100, 2)
+            (RECOVERY_GRACE, 50, 100, 2)
         );
 
         let settled =

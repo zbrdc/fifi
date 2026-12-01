@@ -86,7 +86,7 @@ curl http://127.0.0.1:18791/ready
 {"status":"ready"}
 ```
 
-`/ready` answers once at least one engine loads. Without `--web`, `/ready` and `/health` are the two routes that need no API key (when `--web` or `web_dir` is set, static `/` and `/assets/*` are also public).
+`/ready` answers once at least one engine loads. Without `--web`, `/ready` and `/health` are the two routes that need no API key (when `--web` or `web_dir` is set, static `/` and `/assets/*` are also public). `/health` also reports whether the loaded models can serve: after a failed load under residency the server stays up, that engine answers 503 with the cause, and `inference.not_serviceable` lists its id until a later request loads it again.
 If every engine fails to load, the server exits with a non-zero code and prints the cause on standard error instead of waiting.
 
 ## 6. Send a chat request
