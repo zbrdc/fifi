@@ -2187,15 +2187,16 @@ impl MetalSafetensorsProjection {
                 drop(x_buf);
                 drop(y_buf);
 
-                let all_out: Vec<f32> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
+                let chunks = raw.as_chunks::<4>().0;
                 for t in 0..m {
                     if fused_mask[t] {
-                        results[t] = all_out[t * hidden..(t + 1) * hidden].to_vec();
+                        let dst = &mut results[t];
+                        for (d, c) in dst
+                            .iter_mut()
+                            .zip(&chunks[t * hidden..(t + 1) * hidden])
+                        {
+                            *d = f32::from_le_bytes(*c);
+                        }
                     }
                 }
             } else {
@@ -2252,15 +2253,16 @@ impl MetalSafetensorsProjection {
                 drop(x_buf);
                 drop(y_buf);
 
-                let all_out: Vec<f32> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
+                let chunks = raw.as_chunks::<4>().0;
                 for t in 0..m {
                     if fused_mask[t] {
-                        results[t] = all_out[t * hidden..(t + 1) * hidden].to_vec();
+                        let dst = &mut results[t];
+                        for (d, c) in dst
+                            .iter_mut()
+                            .zip(&chunks[t * hidden..(t + 1) * hidden])
+                        {
+                            *d = f32::from_le_bytes(*c);
+                        }
                     }
                 }
             }

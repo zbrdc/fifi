@@ -21,8 +21,10 @@ const KERNEL_MOE_REDUCE: &str = "fp_quant_moe_reduce";
 const KERNEL_MOE_W13_ROUTED: &str = "fp_quant_moe_w13_swiglu_routed";
 const KERNEL_MOE_W2_ROUTED: &str = "fp_quant_moe_w2_routed";
 const KERNEL_MOE_REDUCE_ROUTED: &str = "fp_quant_moe_reduce_routed";
-const KERNEL_MOE_W13_GROUPED: &str = "fp_quant_moe_w13_swiglu_grouped";
-const KERNEL_MOE_W2_GROUPED: &str = "fp_quant_moe_w2_grouped";
+const KERNEL_MOE_W13_GROUPED_NVFP4: &str = "fp_quant_moe_w13_swiglu_grouped_nvfp4";
+const KERNEL_MOE_W13_GROUPED_MXFP8: &str = "fp_quant_moe_w13_swiglu_grouped_mxfp8";
+const KERNEL_MOE_W2_GROUPED_NVFP4: &str = "fp_quant_moe_w2_grouped_nvfp4";
+const KERNEL_MOE_W2_GROUPED_MXFP8: &str = "fp_quant_moe_w2_grouped_mxfp8";
 const KERNEL_MOE_REDUCE_GROUPED: &str = "fp_quant_moe_reduce_grouped";
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP_WIDTH: usize = 256;
@@ -939,13 +941,35 @@ impl Frame {
             w2_cstride,
             w2_sstride,
         );
+        if call
+            .n_tokens
+            .checked_mul(call.hidden)
+            .is_none_or(|n| n > u32::MAX as usize)
+            || call
+                .total_pairs
+                .checked_mul(call.n_pairs)
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Err(EngError::BadRequest(
+                "Metal fp_quant_moe_grouped activation index exceeds u32".to_owned(),
+            ));
+        }
+
         let k_w13 = if call.n_groups > 0 {
-            Some(shared.kernel(KERNEL_MOE_W13_GROUPED, SOURCE)?)
+            let name = match call.w13_mode {
+                FpQuantMode::Nvfp4 => KERNEL_MOE_W13_GROUPED_NVFP4,
+                FpQuantMode::Mxfp8 => KERNEL_MOE_W13_GROUPED_MXFP8,
+            };
+            Some(shared.kernel(name, SOURCE)?)
         } else {
             None
         };
         let k_w2 = if call.n_groups > 0 {
-            Some(shared.kernel(KERNEL_MOE_W2_GROUPED, SOURCE)?)
+            let name = match call.w2_mode {
+                FpQuantMode::Nvfp4 => KERNEL_MOE_W2_GROUPED_NVFP4,
+                FpQuantMode::Mxfp8 => KERNEL_MOE_W2_GROUPED_MXFP8,
+            };
+            Some(shared.kernel(name, SOURCE)?)
         } else {
             None
         };
