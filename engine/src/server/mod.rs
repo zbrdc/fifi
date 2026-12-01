@@ -29,6 +29,8 @@ mod messages;
 mod metrics;
 mod model_serve;
 mod nvml;
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) use nvml::NvmlEnergyMeter;
 mod pieces;
 mod reply;
 mod reqlog;

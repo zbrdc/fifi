@@ -3166,18 +3166,34 @@ impl SessionParkStore {
             let bytes = match tier {
                 BlockTier::HostRam => {
                     let key = self.park_key_for(&cid);
-                    let payload = self.ram.restore_exact(&key).ok_or_else(|| {
-                        EngError::Checkpoint("session_park: HostRam block missing".into())
-                    })?;
+                    let Some(payload) = self.ram.restore_exact(&key) else {
+                        self.block_tier.remove(&cid);
+                        return Err(EngError::Checkpoint(
+                            "session_park: HostRam block missing".into(),
+                        ));
+                    };
                     payload.kv_rows.clone()
                 }
                 BlockTier::Nvme => {
-                    let nvme = self.nvme.as_mut().ok_or_else(|| {
-                        EngError::Checkpoint("session_park: NVMe store absent".into())
-                    })?;
-                    nvme.read_verified(&cid)?.ok_or_else(|| {
-                        EngError::Checkpoint("session_park: NVMe block missing".into())
-                    })?
+                    let Some(nvme) = self.nvme.as_mut() else {
+                        self.block_tier.remove(&cid);
+                        return Err(EngError::Checkpoint(
+                            "session_park: NVMe store absent".into(),
+                        ));
+                    };
+                    match nvme.read_verified(&cid) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => {
+                            self.block_tier.remove(&cid);
+                            return Err(EngError::Checkpoint(
+                                "session_park: NVMe block missing".into(),
+                            ));
+                        }
+                        Err(err) => {
+                            self.block_tier.remove(&cid);
+                            return Err(err);
+                        }
+                    }
                 }
                 BlockTier::Peer => {
                     return Err(EngError::Checkpoint(
@@ -7751,6 +7767,46 @@ mod tests {
             .unwrap();
         assert_eq!(restored, root.len());
         assert_eq!(tel.snapshot().anchor_hits_root, 1);
+
+        // Subsequent healing: re-saving `tpt` after the corrupt block was purged from `block_tier`
+        // must rewrite the missing block instead of skipping via stale dedup, spill cleanly to
+        // NVMe, and restore the full healed `TurnPreThink` anchor.
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &tpt,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(2)))),
+                )
+                .unwrap()
+        );
+        let mut pusher2 = root.clone();
+        pusher2.extend((0..256u32).map(|i| 11_000 + i));
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &pusher2,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(100)))),
+                )
+                .unwrap()
+        );
+        let healed = store
+            .restore_longest_prefix(&probe, probe.len() - 1, |anchor, loaded| {
+                assert_eq!(anchor.kind, AnchorKind::TurnPreThink);
+                assert_eq!(anchor.key.as_ref(), tpt.as_slice());
+                assert_eq!(loaded.len(), 28);
+                Ok(loaded
+                    .iter()
+                    .map(|(tier, b, ns)| (*tier, b.len() as u64, *ns))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(healed, tpt.len(), "healed TurnPreThink must restore in full");
 
         store.clear_all_anchors_for_test();
         assert_eq!(store.chunk_refcount_len(), 0);

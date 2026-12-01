@@ -245,6 +245,11 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
             .as_mut()
             .is_some_and(|p| p.corrupt_nvme_block_of_anchor_for_test(key, min_block_idx))
     }
+
+    #[cfg(test)]
+    pub(crate) fn park_store_anchor_count_for_test(&self) -> usize {
+        self.park.as_ref().map_or(0, |p| p.anchors().len())
+    }
 }
 
 impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
@@ -3344,5 +3349,1277 @@ mod tests {
 
         engine.step_mut().clear_park_anchors_for_test();
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    fn process_rss_mib() -> f64 {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return 0.0;
+        };
+        let kb: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|num| num.parse().ok())
+            .unwrap_or(0);
+        kb as f64 / 1024.0
+    }
+
+    fn slo_goodput_pct(samples: &[f64], budget_ms: f64) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let ok = samples.iter().filter(|&&ms| ms <= budget_ms).count();
+        (ok as f64) * 100.0 / (samples.len() as f64)
+    }
+
+    fn dir_bytes_recursive(path: &Path) -> u64 {
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_bytes_recursive(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
+    /// Full 256K Raon-1 R5 semantic-anchor soak qualification (configurable via
+    /// `FIFI_RAON_R5_SOAK_CTX_TOKENS`, default 8,192 for short driver verification; set to
+    /// `260096` for full RTX 3090 natural-pool 256K qualification).
+    ///
+    /// Covers:
+    /// - Natural RTX 3090 physical pool admission (no artificial pool enlargement) + pre-stream
+    ///   oversubscription refusal without OOM;
+    /// - Matched cold baseline TTFT, prefill throughput, and NVML hardware GPU energy;
+    /// - Above-watermark Auto physical VRAM reclamation and cold NVMe restoration;
+    /// - Root / Fork / TurnPreThink exact greedy parity and independent branch ownership;
+    /// - 3 repeated pressure/evict/restore cycles tracking VRAM and Host VmRSS drift;
+    /// - Concurrent Session A + 256K Session B ITL, aggregate decode throughput, and SLO goodput;
+    /// - Mid-lifecycle cancellation zero-leak verification;
+    /// - Targeted NVMe checkpoint corruption -> safe ancestor fallback -> healing -> re-restore.
+    #[test]
+    #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
+    fn cuda_raon1_r5_256k_soak_qual() {
+        use crate::sched::job::PrefixSource;
+        use crate::server::NvmlEnergyMeter;
+        use std::time::Instant;
+
+        let path = PathBuf::from(
+            std::env::var("RAON_Q4_KM").expect("RAON_Q4_KM names the Raon-1 Q4_K_M GGUF file"),
+        );
+        assert!(
+            device_present("cuda_raon1_r5_256k_soak_qual"),
+            "needs a CUDA device"
+        );
+        let requested_ctx: usize = std::env::var("FIFI_RAON_R5_SOAK_CTX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8_192);
+        assert!(
+            requested_ctx >= 4_096 && requested_ctx.is_multiple_of(CHUNK),
+            "FIFI_RAON_R5_SOAK_CTX_TOKENS={requested_ctx} must be >= 4096 and multiple of {CHUNK}"
+        );
+
+        let bundle =
+            crate::tokenizer::gguf::bundle_from_gguf_for(&path, crate::family::RAON1_PROTOCOL)
+                .expect("load Raon-1 tokenizer from GGUF");
+        let eos = bundle.eos_token_ids().to_vec();
+        let vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+        let text_identity = *bundle.identity();
+
+        let spill_dir = std::env::var("FIFI_RAON_R5_SOAK_NVME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| temp_spill_dir("r5-256k-soak"));
+        std::fs::create_dir_all(&spill_dir).expect("create r5 soak spill dir");
+
+        // For 256K qualification (>= 200K), use natural RTX 3090 admission (`None`) so the KV
+        // pool is never artificially enlarged beyond what the GPU physically admits. For smaller
+        // driver smoke runs, pick a tight ceiling so `requested_ctx` sits above the 85% watermark.
+        let requested_limit = if requested_ctx >= 200_000 {
+            None
+        } else {
+            Some((requested_ctx + 2_048).div_ceil(1_024) * 1_024)
+        };
+        let model = Raon1Device::load_pooled(&path, requested_limit, &mut |_| {})
+            .expect("load_pooled Raon-1 R5 soak");
+        let ceiling = model.ceiling_cells();
+        let vram_free_after_load = model.free_device_bytes().expect("free VRAM after load");
+        let vram_total = u64::try_from(
+            model
+                .shortlist_io()
+                .ctx
+                .memory_info()
+                .expect("VRAM memory_info")
+                .total,
+        )
+        .unwrap_or(0);
+        let header = model.weights_header().clone();
+        let pos_enc = model.position_encoding();
+        let shape = model.snapshot_shape();
+
+        // Reserve 1,024 cells for concurrent Session A (512 prompt + 64 decode) and 1,024 cells
+        // for Session B delta + decode so concurrent 256K fits exactly within natural `ceiling`.
+        let full_ctx = requested_ctx.min((ceiling.saturating_sub(2_048) / CHUNK) * CHUNK);
+        let root_tokens = 4_096usize.min(full_ctx / 4).max(CHUNK);
+        let fork_tokens = full_ctx
+            .saturating_sub(6 * CHUNK)
+            .max(root_tokens + CHUNK);
+        assert!(
+            root_tokens < fork_tokens && fork_tokens < full_ctx,
+            "invalid hierarchy root={root_tokens} fork={fork_tokens} full={full_ctx} ceiling={ceiling}"
+        );
+
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            max_anchors_per_lineage: 4,
+            gdn_budget_bytes: 512 * 1024 * 1024,
+            park_budget_bytes: 16 * 147_456,
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(8u64 << 30),
+            ..SessionParkConfig::default()
+        };
+        let park = {
+            let io = model.shortlist_io();
+            let (state, _) = model.step_state();
+            Some(
+                SessionParkStore::from_step_state_config(
+                    io.ctx,
+                    state,
+                    &header,
+                    &text_identity,
+                    &pos_enc,
+                    park_cfg,
+                )
+                .expect("open R5 soak SessionParkStore"),
+            )
+        };
+        let (mut engine, mut s_b) = finish_pooled_step_host(
+            model,
+            eos,
+            vocab,
+            CHUNK,
+            3,
+            false,
+            shape,
+            StoreLimits {
+                roots: 0,
+                entries: 0,
+            },
+            None,
+            park,
+        )
+        .expect("build Raon-1 R5 soak engine");
+        let tel = ExecutorOps::session_park_telemetry_arc(&engine).expect("r5 soak tel");
+        let energy_meter = NvmlEnergyMeter::open();
+
+        let decode_steps = 16u32;
+        let sibling_decode_steps = 64u32;
+        let cancel_false = AtomicBool::new(false);
+
+        let root = make_prompt(17, root_tokens + 1);
+        let mut fork_prefix = root.clone();
+        fork_prefix.extend_from_slice(&make_prompt(23, fork_tokens - root_tokens));
+        let mut prompt_t1 = fork_prefix.clone();
+        prompt_t1.extend_from_slice(&make_prompt(31, full_ctx - fork_tokens));
+        let mut prompt_t2_strip = prompt_t1.clone();
+        prompt_t2_strip.extend_from_slice(&make_prompt(47, 64));
+        let mut prompt_fork_a = fork_prefix.clone();
+        prompt_fork_a.extend_from_slice(&make_prompt(59, 64));
+        let mut prompt_fork_b = fork_prefix.clone();
+        prompt_fork_b.extend_from_slice(&make_prompt(71, 64));
+        let mut prompt_root_sib = root.clone();
+        prompt_root_sib.extend_from_slice(&make_prompt(83, 64));
+        let prompt_a = make_prompt(97, 512);
+
+        let mut peak_vram_used_bytes = vram_total.saturating_sub(vram_free_after_load);
+        let sample_peak = |eng: &PooledSessions<PooledStepHost<Raon1Device>>,
+                           peak: &mut u64| {
+            if let Some(free) = eng.step_ref().device_ref().free_device_bytes() {
+                *peak = (*peak).max(vram_total.saturating_sub(free));
+            }
+        };
+
+        // 1. Matched Cold Baseline: TTFT, throughput, NVML GPU energy, peak VRAM, exact golden.
+        let cold_e0 = energy_meter.energy_mj();
+        let cold_t0 = Instant::now();
+        engine
+            .reset_for_request(&mut s_b, prompt_t2_strip.len(), Some(decode_steps), false)
+            .expect("cold reset");
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip).expect("cold prefill");
+        let mut g_cold = greedy_gen(&bundle, decode_steps);
+        let first_cold = ExecutorOps::decode(&mut engine, &mut s_b, &mut g_cold).expect("cold tok1");
+        let cold_ttft_ms = cold_t0.elapsed().as_secs_f64() * 1_000.0;
+        let cold_energy_j = energy_meter.delta_joules(cold_e0);
+        let cold_prefill_tok_s = (prompt_t2_strip.len() as f64) / (cold_ttft_ms / 1_000.0).max(1e-6);
+        let cold_mean_power_w = cold_energy_j.map(|j| j / (cold_ttft_ms / 1_000.0).max(1e-6));
+        sample_peak(&engine, &mut peak_vram_used_bytes);
+        let mut ref_t2_strip = first_cold.tokens;
+        while ref_t2_strip.len() < decode_steps as usize {
+            let b = ExecutorOps::decode(&mut engine, &mut s_b, &mut g_cold).expect("cold decode");
+            ref_t2_strip.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        engine
+            .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("cold cancel reclaim");
+
+        // Independent matched cold goldens for Root sibling, Fork A, and Session A.
+        let ref_root_sib = run_solo_greedy(
+            &mut engine,
+            &mut s_b,
+            &bundle,
+            &[&root, &prompt_root_sib[root.len()..]],
+            decode_steps,
+        );
+        let ref_fork_a = run_solo_greedy(
+            &mut engine,
+            &mut s_b,
+            &bundle,
+            &[
+                &root,
+                &fork_prefix[root.len()..],
+                &prompt_fork_a[fork_prefix.len()..],
+            ],
+            decode_steps,
+        );
+        let ref_a = run_solo_greedy(
+            &mut engine,
+            &mut s_b,
+            &bundle,
+            &[&prompt_a],
+            sibling_decode_steps,
+        );
+        engine.step_mut().clear_park_anchors_for_test();
+        assert_eq!(engine.pool_free_cells(), ceiling);
+
+        // 2. Solo Session A decode baseline: ITL P50/P95/P99, solo tok/s, SLO goodput.
+        let mut s_a = engine.new_session().expect("session A");
+        engine
+            .reset_for_request(&mut s_a, prompt_a.len(), Some(sibling_decode_steps), false)
+            .expect("session A baseline reset");
+        ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_a).expect("session A baseline prefill");
+        let mut g_a_base = greedy_gen(&bundle, sibling_decode_steps);
+        let mut itl_solo_ms = Vec::new();
+        let mut got_a_base = Vec::new();
+        let mut solo_steady_t0: Option<Instant> = None;
+        while got_a_base.len() < sibling_decode_steps as usize {
+            let t0 = Instant::now();
+            let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g_a_base).expect("solo A decode");
+            let dt = t0.elapsed().as_secs_f64() * 1_000.0;
+            if !got_a_base.is_empty() {
+                if solo_steady_t0.is_none() {
+                    solo_steady_t0 = Some(t0);
+                }
+                itl_solo_ms.push(dt);
+            }
+            got_a_base.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        let solo_steady_s = solo_steady_t0
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+            .max(1e-6);
+        let solo_decode_tok_s = (itl_solo_ms.len() as f64) / solo_steady_s;
+        assert_eq!(got_a_base, ref_a, "solo Session A parity");
+        engine
+            .park_idle_session(&mut s_a, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("solo A reclaim");
+
+        let baseline_free_vram = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("baseline free VRAM");
+        let baseline_rss_mib = process_rss_mib();
+
+        // 3. Build Root + Fork + TurnPreThink in one pass and verify above-watermark Auto evict.
+        engine
+            .reset_for_request(&mut s_b, prompt_t1.len(), Some(decode_steps), true)
+            .expect("anchor build reset");
+        let full_alloc_pct = (ceiling - engine.pool_free_cells()) * 100 / ceiling;
+        assert!(
+            full_alloc_pct >= 85,
+            "full context must exercise above-watermark (>=85%) pressure; got {full_alloc_pct}%"
+        );
+        ExecutorOps::prefill(&mut engine, &mut s_b, &root).expect("prefill root");
+        let root_save_t0 = Instant::now();
+        assert!(
+            engine
+                .save_semantic_anchor(&s_b, &root, AnchorKind::Root, &cancel_false)
+                .expect("save Root")
+        );
+        let root_save_ms = root_save_t0.elapsed().as_secs_f64() * 1_000.0;
+
+        ExecutorOps::prefill(&mut engine, &mut s_b, &fork_prefix[root.len()..])
+            .expect("prefill fork_prefix");
+        let fork_save_t0 = Instant::now();
+        assert!(
+            engine
+                .save_semantic_anchor(&s_b, &fork_prefix, AnchorKind::Fork, &cancel_false)
+                .expect("save Fork")
+        );
+        let fork_save_ms = fork_save_t0.elapsed().as_secs_f64() * 1_000.0;
+
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t1[fork_prefix.len()..])
+            .expect("prefill TurnPreThink tail");
+        let tpt_save_t0 = Instant::now();
+        assert!(
+            engine
+                .save_semantic_anchor(&s_b, &prompt_t1, AnchorKind::TurnPreThink, &cancel_false)
+                .expect("save TurnPreThink")
+        );
+        let tpt_save_ms = tpt_save_t0.elapsed().as_secs_f64() * 1_000.0;
+        let _ = decode_exact_steps(&mut engine, &mut s_b, &bundle, 4);
+        sample_peak(&engine, &mut peak_vram_used_bytes);
+
+        let vram_live_before_evict = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("live free VRAM before evict");
+        let evict_t0 = Instant::now();
+        engine
+            .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel_false)
+            .expect("above-watermark IdleTurnEnd");
+        let auto_evict_ms = evict_t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(
+            engine.warm_idle_len(),
+            0,
+            "above-watermark Auto IdleTurnEnd must physically evict"
+        );
+        assert_eq!(engine.pool_free_cells(), ceiling);
+        let vram_after_evict = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("free VRAM after evict");
+        let physical_reclaimed_mib =
+            vram_after_evict.saturating_sub(vram_live_before_evict) as f64 / (1024.0 * 1024.0);
+        assert!(
+            physical_reclaimed_mib >= 48.0,
+            "expected >= 48 MiB physical VRAM reclamation; got {physical_reclaimed_mib:.2} MiB"
+        );
+        assert!(tel.snapshot().parked_blocks_nvme > 0);
+
+        // 4. Three repeated 256K pressure cycles:
+        //    - Cycle 1: solo NVMe restore + graph recapture + Auto eviction
+        //    - Cycle 2: concurrent Session A + 256K Session B NVMe restore + dual-window ITL /
+        //      aggregate throughput / SLO goodput + pre-stream admission refusal probe
+        //    - Cycle 3: NVMe restore + mid-lifecycle cancellation zero-leak verification
+        let mut cycle_metrics = Vec::new();
+        let mut itl_dual_ms = Vec::new();
+        let dual_agg_tok_s;
+        let mut concurrent_restore_ttft_ms = 0.0f64;
+        let mut concurrent_restore_energy_j: Option<f64> = None;
+        let admission_refused_busy;
+        let admission_refused_oversized;
+        let cancel_reclaimed_mib;
+
+        // Cycle 1: solo NVMe restore.
+        {
+            let e0 = energy_meter.energy_mj();
+            let t0 = Instant::now();
+            engine
+                .reset_for_request(&mut s_b, prompt_t2_strip.len(), Some(decode_steps), true)
+                .expect("cycle1 reset");
+            let r = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_t2_strip)
+                .expect("cycle1 restore");
+            let restore_only_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(r, prompt_t1.len());
+            assert_eq!(
+                ExecutorOps::prefix_report(&engine).expect("c1 rep").tier.source,
+                PrefixSource::Disk
+            );
+            ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r..]).expect("c1 delta");
+            let mut g = greedy_gen(&bundle, decode_steps);
+            let first = ExecutorOps::decode(&mut engine, &mut s_b, &mut g).expect("c1 tok1");
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let energy_j = energy_meter.delta_joules(e0);
+            sample_peak(&engine, &mut peak_vram_used_bytes);
+            let mut got = first.tokens;
+            while got.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_b, &mut g).expect("c1 dec");
+                got.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(got, ref_t2_strip, "cycle 1 exact parity");
+            assert!(
+                engine.step_ref().device_ref().token_step_replayed(),
+                "cycle 1 graph recapture"
+            );
+            engine
+                .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel_false)
+                .expect("cycle 1 auto evict");
+            assert_eq!(engine.warm_idle_len(), 0);
+            assert_eq!(engine.pool_free_cells(), ceiling);
+            let free_vram = engine
+                .step_ref()
+                .device_ref()
+                .free_device_bytes()
+                .expect("c1 free VRAM");
+            cycle_metrics.push(serde_json::json!({
+                "cycle": 1,
+                "mode": "solo_nvme_restore",
+                "restore_only_ms": restore_only_ms,
+                "ttft_ms": ttft_ms,
+                "energy_j": energy_j,
+                "post_free_vram_mib": free_vram as f64 / (1024.0 * 1024.0),
+                "post_rss_mib": process_rss_mib(),
+            }));
+        }
+
+        // Cycle 2: concurrent Session A + 256K Session B + admission refusal + dual-window.
+        {
+            engine
+                .reset_for_request(&mut s_a, prompt_a.len(), Some(sibling_decode_steps), false)
+                .expect("c2 A reset");
+            ExecutorOps::prefill(&mut engine, &mut s_a, &prompt_a).expect("c2 A prefill");
+            let mut g_a = greedy_gen(&bundle, sibling_decode_steps);
+            let mut got_a = Vec::new();
+            for _ in 0..8 {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g_a).expect("c2 A warm");
+                got_a.extend_from_slice(&b.tokens);
+            }
+
+            let e0 = energy_meter.energy_mj();
+            let t0 = Instant::now();
+            engine
+                .reset_for_request(&mut s_b, prompt_t2_strip.len(), Some(decode_steps), true)
+                .expect("c2 B reset");
+            let r = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_t2_strip)
+                .expect("c2 B restore");
+            let restore_only_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(r, prompt_t1.len());
+            assert_eq!(
+                ExecutorOps::prefix_report(&engine).expect("c2 rep").tier.source,
+                PrefixSource::Disk
+            );
+            ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r..]).expect("c2 B delta");
+            sample_peak(&engine, &mut peak_vram_used_bytes);
+
+            // Admission Gate 10: while Session A + 256K Session B fill the natural pool, a
+            // competing live session or request must refuse cleanly pre-stream without OOM.
+            admission_refused_busy = match engine.new_session() {
+                Err(_) => true,
+                Ok(mut s_c) => {
+                    let refused = engine
+                        .reset_for_request(&mut s_c, 2_048, Some(decode_steps), false)
+                        .is_err();
+                    drop(s_c);
+                    refused
+                }
+            };
+            admission_refused_oversized = engine.check_prompt(ceiling + 1_024).is_err();
+            assert!(
+                admission_refused_busy,
+                "competing request over exhausted pool must refuse pre-stream"
+            );
+            assert!(
+                admission_refused_oversized,
+                "prompt exceeding pool ceiling must refuse pre-stream"
+            );
+
+            let mut g_b = greedy_gen(&bundle, decode_steps);
+            let mut got_b = Vec::new();
+            let mut dual_steady_t0: Option<Instant> = None;
+            while got_b.len() < decode_steps as usize {
+                let step_t0 = Instant::now();
+                let batches = ExecutorOps::decode_window(
+                    &mut engine,
+                    &mut [&mut s_a, &mut s_b],
+                    &mut [&mut g_a, &mut g_b],
+                )
+                .expect("c2 decode_window");
+                let step_ms = step_t0.elapsed().as_secs_f64() * 1_000.0;
+                if got_b.is_empty() {
+                    concurrent_restore_ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                    concurrent_restore_energy_j = energy_meter.delta_joules(e0);
+                } else {
+                    if dual_steady_t0.is_none() {
+                        dual_steady_t0 = Some(step_t0);
+                    }
+                    itl_dual_ms.push(step_ms);
+                }
+                got_a.extend_from_slice(&batches[0].as_ref().expect("row A").tokens);
+                got_b.extend_from_slice(&batches[1].as_ref().expect("row B").tokens);
+            }
+            let dual_steady_s = dual_steady_t0
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+                .max(1e-6);
+            // Each steady-state dual_window step generates 2 decode tokens (1 for A + 1 for B).
+            dual_agg_tok_s = (2.0 * itl_dual_ms.len() as f64) / dual_steady_s;
+
+            while got_a.len() < sibling_decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g_a).expect("c2 A tail");
+                got_a.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(got_b, ref_t2_strip, "cycle 2 concurrent Session B parity");
+            assert_eq!(got_a, ref_a, "cycle 2 concurrent Session A parity");
+
+            engine
+                .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel_false)
+                .expect("c2 B auto evict");
+            engine
+                .park_idle_session(&mut s_a, ParkReason::Cancelled, &AtomicBool::new(true))
+                .expect("c2 A cancel reclaim");
+            assert_eq!(engine.warm_idle_len(), 0);
+            assert_eq!(engine.pool_free_cells(), ceiling);
+            let free_vram = engine
+                .step_ref()
+                .device_ref()
+                .free_device_bytes()
+                .expect("c2 free VRAM");
+            cycle_metrics.push(serde_json::json!({
+                "cycle": 2,
+                "mode": "concurrent_nvme_restore_and_dual_window",
+                "restore_only_ms": restore_only_ms,
+                "ttft_ms": concurrent_restore_ttft_ms,
+                "energy_j": concurrent_restore_energy_j,
+                "post_free_vram_mib": free_vram as f64 / (1024.0 * 1024.0),
+                "post_rss_mib": process_rss_mib(),
+            }));
+        }
+
+        // Cycle 3: NVMe restore + mid-lifecycle cancellation zero-leak verification (Gate 9).
+        {
+            let e0 = energy_meter.energy_mj();
+            let t0 = Instant::now();
+            engine
+                .reset_for_request(&mut s_b, prompt_t2_strip.len(), Some(decode_steps), true)
+                .expect("c3 reset");
+            let r = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_t2_strip)
+                .expect("c3 restore");
+            let restore_only_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(r, prompt_t1.len());
+            ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r..]).expect("c3 delta");
+            let partial = decode_exact_steps(&mut engine, &mut s_b, &bundle, 4);
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let energy_j = energy_meter.delta_joules(e0);
+            assert_eq!(partial, ref_t2_strip[..4], "cycle 3 pre-cancel exact parity");
+            assert!(engine.step_ref().device_ref().token_step_replayed());
+
+            let anchors_before_cancel = engine.step_ref().park_store_anchor_count_for_test();
+            let vram_before_cancel = engine
+                .step_ref()
+                .device_ref()
+                .free_device_bytes()
+                .expect("pre-cancel free VRAM");
+            engine
+                .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+                .expect("c3 cancel");
+            assert_eq!(engine.warm_idle_len(), 0);
+            assert_eq!(engine.pool_free_cells(), ceiling);
+            assert_eq!(
+                engine.step_ref().park_store_anchor_count_for_test(),
+                anchors_before_cancel,
+                "cancelled session must not leave a spurious anchor behind"
+            );
+            let vram_after_cancel = engine
+                .step_ref()
+                .device_ref()
+                .free_device_bytes()
+                .expect("post-cancel free VRAM");
+            cancel_reclaimed_mib =
+                vram_after_cancel.saturating_sub(vram_before_cancel) as f64 / (1024.0 * 1024.0);
+            assert!(
+                cancel_reclaimed_mib >= 48.0,
+                "cancelled 256K session must return physical VRAM; got {cancel_reclaimed_mib:.2} MiB"
+            );
+            cycle_metrics.push(serde_json::json!({
+                "cycle": 3,
+                "mode": "nvme_restore_and_mid_lifecycle_cancel",
+                "restore_only_ms": restore_only_ms,
+                "ttft_ms": ttft_ms,
+                "energy_j": energy_j,
+                "cancel_reclaimed_mib": cancel_reclaimed_mib,
+                "post_free_vram_mib": vram_after_cancel as f64 / (1024.0 * 1024.0),
+                "post_rss_mib": process_rss_mib(),
+            }));
+        }
+
+        // 5. Gate 6: Corrupt one TurnPreThink-only NVMe block -> verify safe fallback to intact
+        //    Fork ancestor -> exact parity -> heal/re-save TurnPreThink -> evict -> verify healed
+        //    TurnPreThink restores cleanly from NVMe with exact parity.
+        assert!(
+            engine
+                .step_mut()
+                .corrupt_park_nvme_block_for_test(&prompt_t1, fork_tokens / 128),
+            "must corrupt a TurnPreThink-only NVMe block above fork_tokens"
+        );
+        let fallback_t0 = Instant::now();
+        engine
+            .reset_for_request(&mut s_b, prompt_t2_strip.len(), Some(decode_steps), true)
+            .expect("corrupt fallback reset");
+        let r_fallback = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_t2_strip)
+            .expect("corrupt fallback restore");
+        assert_eq!(
+            r_fallback,
+            fork_prefix.len(),
+            "corrupt TurnPreThink must fall back cleanly to intact Fork ancestor"
+        );
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t1[r_fallback..])
+            .expect("fallback recompute delta to TurnPreThink");
+        assert!(
+            engine
+                .save_semantic_anchor(&s_b, &prompt_t1, AnchorKind::TurnPreThink, &cancel_false)
+                .expect("heal re-save TurnPreThink"),
+            "healed TurnPreThink save must succeed"
+        );
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[prompt_t1.len()..])
+            .expect("fallback suffix prefill");
+        let got_fallback = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
+        let corrupt_fallback_and_heal_ms = fallback_t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(got_fallback, ref_t2_strip, "corrupt fallback exact parity");
+        engine
+            .park_idle_session(&mut s_b, ParkReason::IdleTurnEnd, &cancel_false)
+            .expect("evict & materialize healed TurnPreThink to NVMe");
+        assert_eq!(engine.pool_free_cells(), ceiling);
+
+        let heal_t0 = Instant::now();
+        engine
+            .reset_for_request(&mut s_b, prompt_t2_strip.len(), Some(decode_steps), true)
+            .expect("healed restore reset");
+        let r_healed = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_t2_strip)
+            .expect("healed restore");
+        assert_eq!(
+            r_healed,
+            prompt_t1.len(),
+            "subsequent restore must hit newly healed TurnPreThink on NVMe"
+        );
+        assert_eq!(
+            ExecutorOps::prefix_report(&engine).expect("healed rep").tier.source,
+            PrefixSource::Disk
+        );
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r_healed..])
+            .expect("healed suffix");
+        let got_healed = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
+        let healed_restore_ttft_ms = heal_t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(got_healed, ref_t2_strip, "healed TurnPreThink exact parity");
+        engine
+            .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("healed reclaim");
+
+        // 6. Gate 4: Root sibling + independent Fork A & Fork B branch ownership & exact parity.
+        let root_t0 = Instant::now();
+        engine
+            .reset_for_request(&mut s_b, prompt_root_sib.len(), Some(decode_steps), true)
+            .expect("root sib reset");
+        let r_root = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_root_sib)
+            .expect("root sib restore");
+        assert_eq!(r_root, root.len());
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_root_sib[r_root..]).expect("root delta");
+        let got_root = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
+        let root_nvme_ttft_ms = root_t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(got_root, ref_root_sib, "Root sibling exact parity");
+        engine
+            .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("root reclaim");
+
+        let fork_a_t0 = Instant::now();
+        engine
+            .reset_for_request(&mut s_b, prompt_fork_a.len(), Some(decode_steps), true)
+            .expect("fork A reset");
+        let r_fa = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_fork_a)
+            .expect("fork A restore");
+        assert_eq!(r_fa, fork_prefix.len());
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_fork_a[r_fa..]).expect("fork A delta");
+        let got_fa_1 = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
+        let fork_a_nvme_ttft_ms = fork_a_t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(got_fa_1, ref_fork_a, "Fork A exact cold parity");
+        engine
+            .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("fork A reclaim");
+
+        engine
+            .reset_for_request(&mut s_b, prompt_fork_b.len(), Some(decode_steps), true)
+            .expect("fork B reset");
+        let r_fb = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_fork_b)
+            .expect("fork B restore");
+        assert_eq!(r_fb, fork_prefix.len());
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_fork_b[r_fb..]).expect("fork B delta");
+        let got_fb = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
+        assert_ne!(
+            got_fb, ref_fork_a,
+            "Fork B divergent continuation must differ from Fork A"
+        );
+        engine
+            .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("fork B reclaim");
+
+        // Re-restore Fork A after Fork B to verify zero cross-branch state mutation.
+        engine
+            .reset_for_request(&mut s_b, prompt_fork_a.len(), Some(decode_steps), true)
+            .expect("fork A replay reset");
+        let r_fa2 = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_fork_a)
+            .expect("fork A replay restore");
+        assert_eq!(r_fa2, fork_prefix.len());
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_fork_a[r_fa2..])
+            .expect("fork A replay delta");
+        let got_fa_2 = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
+        assert_eq!(
+            got_fa_2, ref_fork_a,
+            "Fork A re-restore after Fork B must remain bit-identical"
+        );
+        engine
+            .park_idle_session(&mut s_b, ParkReason::Cancelled, &AtomicBool::new(true))
+            .expect("fork A2 reclaim");
+        assert_eq!(engine.pool_free_cells(), ceiling);
+
+        let final_free_vram = engine
+            .step_ref()
+            .device_ref()
+            .free_device_bytes()
+            .expect("final free VRAM");
+        let final_rss_mib = process_rss_mib();
+        let vram_drift_mib =
+            baseline_free_vram.abs_diff(final_free_vram) as f64 / (1024.0 * 1024.0);
+        let cycle1_rss = cycle_metrics[0]["post_rss_mib"].as_f64().unwrap_or(0.0);
+        let cycle3_rss = cycle_metrics[2]["post_rss_mib"].as_f64().unwrap_or(0.0);
+        let cycle_rss_drift_mib = (cycle3_rss - cycle1_rss).max(0.0);
+        assert!(
+            vram_drift_mib <= 16.0,
+            "final VRAM drift {vram_drift_mib:.2} MiB exceeds 16 MiB bound"
+        );
+        assert!(
+            cycle_rss_drift_mib <= 256.0,
+            "cycle 1->3 host VmRSS drift {cycle_rss_drift_mib:.2} MiB exceeds 256 MiB bound"
+        );
+
+        let snap = tel.snapshot();
+        let solo_nvme_ttft_ms = cycle_metrics[0]["ttft_ms"].as_f64().unwrap_or(0.0);
+        let solo_nvme_energy_j = cycle_metrics[0]["energy_j"].as_f64();
+        let report = serde_json::json!({
+            "config": {
+                "requested_ctx": requested_ctx,
+                "full_ctx": full_ctx,
+                "root_tokens": root_tokens,
+                "fork_tokens": fork_tokens,
+                "natural_ceiling_cells": ceiling,
+                "full_alloc_pct": full_alloc_pct,
+                "vram_total_mib": vram_total as f64 / (1024.0 * 1024.0),
+                "vram_free_after_load_mib": vram_free_after_load as f64 / (1024.0 * 1024.0),
+                "peak_vram_used_mib": peak_vram_used_bytes as f64 / (1024.0 * 1024.0),
+            },
+            "cold_baseline": {
+                "cold_ttft_ms": cold_ttft_ms,
+                "cold_prefill_tok_s": cold_prefill_tok_s,
+                "cold_energy_j": cold_energy_j,
+                "cold_mean_power_w": cold_mean_power_w,
+            },
+            "pressure_and_restore": {
+                "root_save_ms": root_save_ms,
+                "fork_save_ms": fork_save_ms,
+                "tpt_save_ms": tpt_save_ms,
+                "auto_evict_ms": auto_evict_ms,
+                "physical_reclaimed_mib": physical_reclaimed_mib,
+                "solo_nvme_ttft_ms": solo_nvme_ttft_ms,
+                "solo_nvme_speedup": cold_ttft_ms / solo_nvme_ttft_ms.max(0.001),
+                "solo_nvme_energy_j": solo_nvme_energy_j,
+                "concurrent_nvme_ttft_ms": concurrent_restore_ttft_ms,
+                "concurrent_nvme_speedup": cold_ttft_ms / concurrent_restore_ttft_ms.max(0.001),
+                "concurrent_nvme_energy_j": concurrent_restore_energy_j,
+                "root_nvme_ttft_ms": root_nvme_ttft_ms,
+                "fork_a_nvme_ttft_ms": fork_a_nvme_ttft_ms,
+                "corrupt_fallback_and_heal_ms": corrupt_fallback_and_heal_ms,
+                "healed_restore_ttft_ms": healed_restore_ttft_ms,
+                "cancel_reclaimed_mib": cancel_reclaimed_mib,
+                "admission_refused_busy": admission_refused_busy,
+                "admission_refused_oversized": admission_refused_oversized,
+            },
+            "concurrent_slo": {
+                "solo_itl_p50_ms": percentile_ms(&itl_solo_ms, 50.0),
+                "solo_itl_p95_ms": percentile_ms(&itl_solo_ms, 95.0),
+                "solo_itl_p99_ms": percentile_ms(&itl_solo_ms, 99.0),
+                "solo_decode_tok_s": solo_decode_tok_s,
+                "solo_slo_goodput_15ms_pct": slo_goodput_pct(&itl_solo_ms, 15.0),
+                "solo_slo_goodput_20ms_pct": slo_goodput_pct(&itl_solo_ms, 20.0),
+                "solo_slo_goodput_30ms_pct": slo_goodput_pct(&itl_solo_ms, 30.0),
+                "solo_slo_goodput_50ms_pct": slo_goodput_pct(&itl_solo_ms, 50.0),
+                "dual_itl_p50_ms": percentile_ms(&itl_dual_ms, 50.0),
+                "dual_itl_p95_ms": percentile_ms(&itl_dual_ms, 95.0),
+                "dual_itl_p99_ms": percentile_ms(&itl_dual_ms, 99.0),
+                "dual_aggregate_tok_s": dual_agg_tok_s,
+                "dual_slo_goodput_15ms_pct": slo_goodput_pct(&itl_dual_ms, 15.0),
+                "dual_slo_goodput_20ms_pct": slo_goodput_pct(&itl_dual_ms, 20.0),
+                "dual_slo_goodput_30ms_pct": slo_goodput_pct(&itl_dual_ms, 30.0),
+                "dual_slo_goodput_50ms_pct": slo_goodput_pct(&itl_dual_ms, 50.0),
+            },
+            "memory_and_telemetry": {
+                "cycles": cycle_metrics,
+                "baseline_rss_mib": baseline_rss_mib,
+                "final_rss_mib": final_rss_mib,
+                "cycle_1_to_3_rss_drift_mib": cycle_rss_drift_mib,
+                "vram_drift_mib": vram_drift_mib,
+                "parked_blocks_nvme": snap.parked_blocks_nvme,
+                "restore_count_nvme": snap.restore_count_nvme,
+                "block_dedup_reused_total": snap.block_dedup_reused_total,
+                "anchor_hits_root": snap.anchor_hits_root,
+                "anchor_hits_fork": snap.anchor_hits_fork,
+                "anchor_hits_turn_pre_think": snap.anchor_hits_turn_pre_think,
+            },
+        });
+        if let Ok(out_path) = std::env::var("FIFI_RAON_R5_SOAK_REPORT_JSON") {
+            std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+                .expect("write R5 256K soak JSON report");
+        }
+        eprintln!(
+            "=== Raon-1 R5 256K Soak PASS (full_ctx={full_ctx}, ceiling={ceiling}) ===\n{}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+
+        engine.step_mut().clear_park_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    /// Natural-pool below-watermark warm-VRAM continuation (without artificially enlarging the
+    /// RTX 3090 KV pool) + full 256K R5 + `step-state-v2` NVMe cross-restart qualification
+    /// (configurable via `FIFI_RAON_R5_RESTART_CTX_TOKENS`, default 8,192; set to `260096` for
+    /// full 256K qualification).
+    #[test]
+    #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
+    fn cuda_raon1_r5_256k_below_wm_and_restart_qual() {
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::SaveKind;
+        use crate::sched::job::PrefixSource;
+        use crate::server::NvmlEnergyMeter;
+        use std::time::Instant;
+
+        let path = PathBuf::from(
+            std::env::var("RAON_Q4_KM").expect("RAON_Q4_KM names the Raon-1 Q4_K_M GGUF file"),
+        );
+        assert!(
+            device_present("cuda_raon1_r5_256k_below_wm_and_restart_qual"),
+            "needs a CUDA device"
+        );
+        let requested_ctx: usize = std::env::var("FIFI_RAON_R5_RESTART_CTX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8_192);
+        assert!(
+            requested_ctx >= 4_096 && requested_ctx.is_multiple_of(CHUNK),
+            "FIFI_RAON_R5_RESTART_CTX_TOKENS={requested_ctx} must be >= 4096 and multiple of {CHUNK}"
+        );
+
+        let bundle =
+            crate::tokenizer::gguf::bundle_from_gguf_for(&path, crate::family::RAON1_PROTOCOL)
+                .expect("load Raon-1 tokenizer from GGUF");
+        let eos = bundle.eos_token_ids().to_vec();
+        let vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+        let text_identity = *bundle.identity();
+        let decode_steps = 16u32;
+        let cancel_false = AtomicBool::new(false);
+        let energy_meter = NvmlEnergyMeter::open();
+
+        let base_nvme = std::env::var("FIFI_RAON_R5_RESTART_NVME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| temp_spill_dir("r5-256k-restart"));
+        std::fs::create_dir_all(&base_nvme).expect("create restart base dir");
+        let bw_spill_dir = base_nvme.join("park-bw");
+        let run1_park_dir = base_nvme.join("park-run1");
+        let run2_park_dir = base_nvme.join("park-run2");
+        // Leave `kv_disk_dir` uncreated so `open_gguf_host_store_disk` creates it 0700 owner-only.
+        let kv_disk_dir = base_nvme.join("kv-disk");
+        let _ = std::fs::remove_dir_all(&kv_disk_dir);
+        std::fs::create_dir_all(&bw_spill_dir).expect("create bw spill dir");
+        std::fs::create_dir_all(&run1_park_dir).expect("create run1 park dir");
+        std::fs::create_dir_all(&run2_park_dir).expect("create run2 park dir");
+
+        let requested_limit = if requested_ctx >= 200_000 {
+            None
+        } else {
+            Some((requested_ctx + 2_048).div_ceil(1_024) * 1_024)
+        };
+
+        // Part A: Below-watermark warm-VRAM continuation inside the unmodified natural pool.
+        let (
+            natural_ceiling,
+            full_ctx,
+            full_256k_alloc_pct,
+            below_wm_ctx,
+            below_wm_alloc_pct,
+            cold_bw_ttft_ms,
+            cold_bw_prefill_tok_s,
+            cold_bw_energy_j,
+            warm_skip_ttft_ms,
+            warm_skip_energy_j,
+            tpt_defer_save_ms,
+        );
+        {
+            let model = Raon1Device::load_pooled(&path, requested_limit, &mut |_| {})
+                .expect("load_pooled Part A below-watermark");
+            natural_ceiling = model.ceiling_cells();
+            full_ctx = requested_ctx.min((natural_ceiling.saturating_sub(2_048) / CHUNK) * CHUNK);
+            full_256k_alloc_pct = (full_ctx + CHUNK) * 100 / natural_ceiling;
+            // Largest chunk-aligned context sitting comfortably below Auto's 85% watermark (~76-78%)
+            // inside the unmodified natural pool.
+            below_wm_ctx = (((natural_ceiling * 78) / 100) / CHUNK * CHUNK).max(2 * CHUNK);
+            let root_tokens = 4_096usize.min(below_wm_ctx / 2).max(CHUNK);
+            let header = model.weights_header().clone();
+            let pos_enc = model.position_encoding();
+            let shape = model.snapshot_shape();
+            let park_cfg = SessionParkConfig {
+                session_park: true,
+                park_mode: Some(SessionParkMode::Auto),
+                semantic_anchors: true,
+                max_entries: 8,
+                gdn_budget_bytes: 512 * 1024 * 1024,
+                park_budget_bytes: 16 * 147_456,
+                nvme_dir: Some(bw_spill_dir.clone()),
+                nvme_max_bytes: Some(8u64 << 30),
+                ..SessionParkConfig::default()
+            };
+            let park = {
+                let io = model.shortlist_io();
+                let (state, _) = model.step_state();
+                Some(
+                    SessionParkStore::from_step_state_config(
+                        io.ctx,
+                        state,
+                        &header,
+                        &text_identity,
+                        &pos_enc,
+                        park_cfg,
+                    )
+                    .expect("open Part A SessionParkStore"),
+                )
+            };
+            let (mut engine, mut s1) = finish_pooled_step_host(
+                model,
+                eos.clone(),
+                vocab,
+                CHUNK,
+                2,
+                false,
+                shape,
+                StoreLimits {
+                    roots: 0,
+                    entries: 0,
+                },
+                None,
+                park,
+            )
+            .expect("build Part A engine");
+
+            let root = make_prompt(13, root_tokens + 1);
+            let mut prompt_bw_t1 = root.clone();
+            prompt_bw_t1.extend_from_slice(&make_prompt(29, below_wm_ctx - root_tokens));
+            let mut prompt_bw_t2 = prompt_bw_t1.clone();
+            prompt_bw_t2.extend_from_slice(&make_prompt(43, 64));
+
+            // Cold below-watermark baseline.
+            let e0 = energy_meter.energy_mj();
+            let t0 = Instant::now();
+            engine
+                .reset_for_request(&mut s1, prompt_bw_t2.len(), Some(decode_steps), false)
+                .expect("bw cold reset");
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_bw_t2).expect("bw cold prefill");
+            let mut g_cold = greedy_gen(&bundle, decode_steps);
+            let first = ExecutorOps::decode(&mut engine, &mut s1, &mut g_cold).expect("bw cold tok1");
+            cold_bw_ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            cold_bw_energy_j = energy_meter.delta_joules(e0);
+            cold_bw_prefill_tok_s =
+                (prompt_bw_t2.len() as f64) / (cold_bw_ttft_ms / 1_000.0).max(1e-6);
+            let mut ref_bw = first.tokens;
+            while ref_bw.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g_cold).expect("bw cold dec");
+                ref_bw.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            engine
+                .park_idle_session(&mut s1, ParkReason::Cancelled, &AtomicBool::new(true))
+                .expect("bw cold reclaim");
+            engine.step_mut().clear_park_anchors_for_test();
+
+            // Save Root + TurnPreThink (Auto DeferBlocks), decode 4 <think> tokens, park warm.
+            engine
+                .reset_for_request(&mut s1, prompt_bw_t1.len(), Some(decode_steps), true)
+                .expect("bw save reset");
+            below_wm_alloc_pct = (natural_ceiling - engine.pool_free_cells()) * 100 / natural_ceiling;
+            assert!(
+                below_wm_alloc_pct < 85,
+                "below-watermark test must sit < 85%; got {below_wm_alloc_pct}%"
+            );
+            ExecutorOps::prefill(&mut engine, &mut s1, &root).expect("bw root prefill");
+            assert!(
+                engine
+                    .save_semantic_anchor(&s1, &root, AnchorKind::Root, &cancel_false)
+                    .expect("bw save Root")
+            );
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_bw_t1[root.len()..])
+                .expect("bw t1 prefill");
+            let defer_t0 = Instant::now();
+            assert!(
+                engine
+                    .save_semantic_anchor(
+                        &s1,
+                        &prompt_bw_t1,
+                        AnchorKind::TurnPreThink,
+                        &cancel_false
+                    )
+                    .expect("bw save TurnPreThink")
+            );
+            tpt_defer_save_ms = defer_t0.elapsed().as_secs_f64() * 1_000.0;
+            let _ = decode_exact_steps(&mut engine, &mut s1, &bundle, 4);
+            engine
+                .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel_false)
+                .expect("bw warm park");
+            assert_eq!(
+                engine.warm_idle_len(),
+                1,
+                "below-watermark Auto IdleTurnEnd must retain warm VRAM"
+            );
+
+            // Warm-VRAM skip_blocks <think>-strip continuation (zero MLA block H2D).
+            let we0 = energy_meter.energy_mj();
+            let wt0 = Instant::now();
+            engine
+                .reset_for_request(&mut s1, prompt_bw_t2.len(), Some(decode_steps), true)
+                .expect("bw warm reset");
+            let r_warm =
+                ExecutorOps::restore_prefix(&mut engine, &mut s1, &prompt_bw_t2).expect("bw warm");
+            assert_eq!(r_warm, prompt_bw_t1.len());
+            assert_eq!(
+                ExecutorOps::prefix_report(&engine)
+                    .expect("bw warm rep")
+                    .tier
+                    .source,
+                PrefixSource::Device
+            );
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_bw_t2[r_warm..]).expect("bw delta");
+            let mut g_warm = greedy_gen(&bundle, decode_steps);
+            let first_warm =
+                ExecutorOps::decode(&mut engine, &mut s1, &mut g_warm).expect("bw warm tok1");
+            warm_skip_ttft_ms = wt0.elapsed().as_secs_f64() * 1_000.0;
+            warm_skip_energy_j = energy_meter.delta_joules(we0);
+            let mut got_warm = first_warm.tokens;
+            while got_warm.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g_warm).expect("bw warm dec");
+                got_warm.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(got_warm, ref_bw, "below-watermark warm skip_blocks parity");
+            engine.step_mut().clear_park_anchors_for_test();
+        }
+
+        // Part B: Full 256K R5 + `step-state-v2` NVMe durable drain + simulated restart.
+        let open_composed = |park_dir: &Path| {
+            let model = Raon1Device::load_pooled(&path, requested_limit, &mut |_| {})
+                .expect("load_pooled composed restart");
+            let header = model.weights_header().clone();
+            let pos_enc = model.position_encoding();
+            let shape = model.snapshot_shape();
+            let slots = POOLED_PREFIX_LIMITS.roots + POOLED_PREFIX_LIMITS.entries;
+            let kv_settings = KvCacheSettings {
+                enabled: Some(true),
+                dir: Some(kv_disk_dir.clone()),
+                quota_bytes: Some(8u64 << 30),
+            };
+            let disk = open_gguf_host_store_disk(
+                "raon1",
+                "raon1",
+                "step.raon1",
+                Some(&kv_settings),
+                true,
+                &path,
+                &header,
+                &text_identity,
+                &shape,
+                &pos_enc,
+                format!(
+                    "raon1-cuda-f16-mla; {}",
+                    crate::kernels::cuda::numeric_switches()
+                ),
+                slots,
+            )
+            .expect("open 256K step-state-v2 disk tier");
+            assert!(disk.is_some(), "step-state-v2 disk tier must open");
+            let park_cfg = SessionParkConfig {
+                session_park: true,
+                park_mode: Some(SessionParkMode::Auto),
+                semantic_anchors: true,
+                max_entries: 8,
+                gdn_budget_bytes: 512 * 1024 * 1024,
+                park_budget_bytes: 16 * 147_456,
+                nvme_dir: Some(park_dir.to_path_buf()),
+                nvme_max_bytes: Some(8u64 << 30),
+                ..SessionParkConfig::default()
+            };
+            let park = {
+                let io = model.shortlist_io();
+                let (state, _) = model.step_state();
+                Some(
+                    SessionParkStore::from_step_state_config(
+                        io.ctx,
+                        state,
+                        &header,
+                        &text_identity,
+                        &pos_enc,
+                        park_cfg,
+                    )
+                    .expect("open composed restart SessionParkStore"),
+                )
+            };
+            finish_pooled_step_host(
+                model,
+                eos.clone(),
+                vocab,
+                CHUNK,
+                2,
+                false,
+                shape,
+                POOLED_PREFIX_LIMITS,
+                disk,
+                park,
+            )
+            .expect("build composed 256K restart engine")
+        };
+
+        let prompt_r1 = make_prompt(151, full_ctx + 1);
+        let mut prompt_r2 = prompt_r1.clone();
+        prompt_r2.extend_from_slice(&make_prompt(163, 64));
+
+        let ref_restart_t2;
+        let restart_drain_ms;
+        let restart_disk_bytes;
+        {
+            let (mut engine, mut s1) = open_composed(&run1_park_dir);
+            assert!(ExecutorOps::has_disk_tier(&engine));
+            assert!(ExecutorOps::session_parking_armed(&engine));
+            assert!(ExecutorOps::semantic_anchors_armed(&engine));
+
+            engine
+                .reset_for_request(&mut s1, prompt_r2.len(), Some(decode_steps), true)
+                .expect("restart run1 reset");
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_r1).expect("restart run1 prefill");
+            assert!(
+                engine
+                    .save_semantic_anchor(&s1, &prompt_r1, AnchorKind::TurnPreThink, &cancel_false)
+                    .expect("restart run1 save TurnPreThink")
+            );
+            assert!(
+                ExecutorOps::save_prefix(&mut engine, &s1, &prompt_r1, SaveKind::Tip)
+                    .expect("restart run1 save step-state-v2 Tip")
+            );
+            let drain_t0 = Instant::now();
+            ExecutorOps::background_drain(&mut engine);
+            restart_drain_ms = drain_t0.elapsed().as_secs_f64() * 1_000.0;
+            restart_disk_bytes = dir_bytes_recursive(&kv_disk_dir);
+            assert!(
+                restart_disk_bytes > 0,
+                "step-state-v2 durable drain must persist snapshot bytes to NVMe"
+            );
+
+            // Compute exact un-restored continuous golden directly from live prefilled state.
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_r2[prompt_r1.len()..])
+                .expect("restart run1 suffix prefill");
+            ref_restart_t2 = decode_exact_steps(&mut engine, &mut s1, &bundle, decode_steps);
+            engine.step_mut().clear_park_anchors_for_test();
+        }
+
+        // Simulated process restart: empty R5 park store, same durable step-state-v2 NVMe dir.
+        let (restart_restore_only_ms, restart_ttft_ms, restart_energy_j);
+        {
+            let (mut engine, mut s1) = open_composed(&run2_park_dir);
+            let re0 = energy_meter.energy_mj();
+            let rt0 = Instant::now();
+            engine
+                .reset_for_request(&mut s1, prompt_r2.len(), Some(decode_steps), true)
+                .expect("restart run2 reset");
+            let r_rest =
+                ExecutorOps::restore_prefix(&mut engine, &mut s1, &prompt_r2).expect("restart load");
+            restart_restore_only_ms = rt0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(
+                r_rest,
+                prompt_r1.len(),
+                "cross-restart must restore full 256K durable step-state-v2 checkpoint from NVMe"
+            );
+            assert_eq!(
+                ExecutorOps::prefix_report(&engine)
+                    .expect("restart rep")
+                    .tier
+                    .source,
+                PrefixSource::Disk
+            );
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_r2[r_rest..])
+                .expect("restart delta prefill");
+            let mut g_rest = greedy_gen(&bundle, decode_steps);
+            let first_rest =
+                ExecutorOps::decode(&mut engine, &mut s1, &mut g_rest).expect("restart tok1");
+            restart_ttft_ms = rt0.elapsed().as_secs_f64() * 1_000.0;
+            restart_energy_j = energy_meter.delta_joules(re0);
+            let mut got_rest = first_rest.tokens;
+            while got_rest.len() < decode_steps as usize {
+                let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g_rest)
+                    .expect("restart dec");
+                got_rest.extend_from_slice(&b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                got_rest, ref_restart_t2,
+                "cross-restart 256K verified NVMe continuation must match golden exactly"
+            );
+            assert!(
+                engine.step_ref().device_ref().token_step_replayed(),
+                "cross-restart restored session must replay CUDA graphs"
+            );
+            engine.step_mut().clear_park_anchors_for_test();
+        }
+
+        let report = serde_json::json!({
+            "requested_ctx": requested_ctx,
+            "natural_ceiling_cells": natural_ceiling,
+            "full_ctx": full_ctx,
+            "full_256k_alloc_pct": full_256k_alloc_pct,
+            "full_256k_fits_below_watermark": full_256k_alloc_pct < 85,
+            "below_wm_ctx": below_wm_ctx,
+            "below_wm_alloc_pct": below_wm_alloc_pct,
+            "cold_bw_ttft_ms": cold_bw_ttft_ms,
+            "cold_bw_prefill_tok_s": cold_bw_prefill_tok_s,
+            "cold_bw_energy_j": cold_bw_energy_j,
+            "tpt_defer_save_ms": tpt_defer_save_ms,
+            "warm_skip_ttft_ms": warm_skip_ttft_ms,
+            "warm_skip_speedup": cold_bw_ttft_ms / warm_skip_ttft_ms.max(0.001),
+            "warm_skip_energy_j": warm_skip_energy_j,
+            "restart_ctx": full_ctx,
+            "restart_drain_ms": restart_drain_ms,
+            "restart_disk_bytes": restart_disk_bytes,
+            "restart_disk_mib": restart_disk_bytes as f64 / (1024.0 * 1024.0),
+            "restart_restore_only_ms": restart_restore_only_ms,
+            "restart_ttft_ms": restart_ttft_ms,
+            "restart_energy_j": restart_energy_j,
+        });
+        if let Ok(out_path) = std::env::var("FIFI_RAON_R5_RESTART_REPORT_JSON") {
+            std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+                .expect("write R5 256K restart JSON report");
+        }
+        eprintln!(
+            "=== Raon-1 R5 Below-WM & Restart PASS (below_wm={below_wm_ctx}, restart_ctx={full_ctx}, ceiling={natural_ceiling}) ===\n{}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&base_nvme);
     }
 }

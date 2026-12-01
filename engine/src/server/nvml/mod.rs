@@ -758,6 +758,33 @@ impl Drop for NvmlSampler {
     }
 }
 
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) struct NvmlEnergyMeter {
+    backend: Option<(Box<dyn NvmlBackend>, u32)>,
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+impl NvmlEnergyMeter {
+    pub(crate) fn open() -> Self {
+        let backend = ffi::open_system_nvml().ok().and_then(|b| {
+            let idx = b.device_identities().first()?.index;
+            Some((b, idx))
+        });
+        Self { backend }
+    }
+
+    pub(crate) fn energy_mj(&self) -> Option<u64> {
+        let (b, idx) = self.backend.as_ref()?;
+        b.poll_device(*idx).total_energy_mj
+    }
+
+    pub(crate) fn delta_joules(&self, start_mj: Option<u64>) -> Option<f64> {
+        let s = start_mj?;
+        let e = self.energy_mj()?;
+        Some(e.saturating_sub(s) as f64 / 1_000.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
