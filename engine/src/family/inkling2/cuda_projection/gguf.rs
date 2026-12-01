@@ -22,7 +22,7 @@ use crate::{
             EvictPlan, EvictPlanReason, ExpertMigration, MoeEvictConfig, MoeEvictController,
             MoeEvictReport,
         },
-        mem::moe_heat::{MoeHeatGeometry, MoeHeatReport},
+        mem::moe_heat::{MoeHeatConfig, MoeHeatGeometry, MoeHeatReport},
         step::moe_heat_gpu::StepMoeHeat,
     },
     kernels::cuda::{
@@ -1053,7 +1053,11 @@ impl GgufCuda {
                 let charge_reserve = Switch::ResidentAttentionReserve.on();
                 match plan.try_load(&context, charge_reserve)? {
                     Ok(attn) => Some(attn),
-                    Err(plan) if evict_cfg.enabled && packed && stream_banks.is_some() => {
+                    Err(plan)
+                        if evict_cfg.allows_conditional_default()
+                            && packed
+                            && stream_banks.is_some() =>
+                    {
                         let free_before = context.memory_info()?.free as u64;
                         let required = plan.min_required_free_bytes(charge_reserve)?;
                         let deficit_bytes = required.saturating_sub(free_before).max(1);
@@ -1109,8 +1113,13 @@ impl GgufCuda {
                                                 .unwrap_or(0)
                                         })
                                         .collect();
+                                    let trigger = if evict_cfg.enabled {
+                                        "explicit"
+                                    } else {
+                                        "conditional-default; FIFI_MOE_EVICT=0 disables"
+                                    };
                                     eprintln!(
-                                        "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
+                                        "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB, trigger={trigger}) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
                                         chosen.len() * experts as usize,
                                         chosen.len(),
                                         freed_bytes as f64 / (1024.0 * 1024.0),
@@ -1144,7 +1153,14 @@ impl GgufCuda {
                             None
                         }
                     }
-                    Err(_plan) => None,
+                    Err(_plan) => {
+                        if evict_cfg.explicitly_disabled && packed && stream_banks.is_some() {
+                            eprintln!(
+                                "Inkling cuda: moe_evict skipped ResidentAttention fallback (explicitly disabled via FIFI_MOE_EVICT)"
+                            );
+                        }
+                        None
+                    }
                 }
             }
             Some(_) => {
@@ -1332,20 +1348,25 @@ impl GgufCuda {
                 kv_bytes_per_cell,
             )
             .with_routed_visits_per_token(routed_visits);
-            let heat = StepMoeHeat::from_env_or_gpu(&context, "inkling2", geom, evict_cfg.enabled)?;
-            let evict = if evict_cfg.enabled && routed_layers > 0 {
+            let evict_active = evict_cfg.enabled || !evicted_layers.is_empty();
+            let force_gpu_heat =
+                evict_cfg.enabled || (!evicted_layers.is_empty() && MoeHeatConfig::from_env()?.is_none());
+            let heat = StepMoeHeat::from_env_or_gpu(&context, "inkling2", geom, force_gpu_heat)?;
+            let evict = if evict_active && routed_layers > 0 {
                 let per_layer: Vec<u64> = layer_expert_bytes
                     .iter()
                     .map(|&b| if b > 0 { b } else { mean_expert_bytes })
                     .collect();
-                let mut ctrl = MoeEvictController::with_layer_bytes(geom, evict_cfg, per_layer)?;
+                let mut active_cfg = evict_cfg;
+                active_cfg.enabled = true;
+                let mut ctrl = MoeEvictController::with_layer_bytes(geom, active_cfg, per_layer)?;
                 if !evicted_layers.is_empty() {
                     let mut migrations =
                         Vec::with_capacity(evicted_layers.len() * experts_per_layer);
                     let mut gross = 0u64;
                     let mut projected_decode_bytes_per_tok = 0u64;
                     let mut projected_prefill_bytes_per_k_tok = 0u64;
-                    let nominal_bytes_per_us = (evict_cfg.nominal_pcie_gb_s * 1_000.0).max(1.0);
+                    let nominal_bytes_per_us = (active_cfg.nominal_pcie_gb_s * 1_000.0).max(1.0);
                     for &l in &evicted_layers {
                         let li = l as usize;
                         let eb = layer_expert_bytes
@@ -1391,17 +1412,22 @@ impl GgufCuda {
                         to_evict: migrations,
                         to_restore: Vec::new(),
                         resulting_net_reclaimed_bytes: gross
-                            .saturating_sub(evict_cfg.staging_reserve_bytes),
+                            .saturating_sub(active_cfg.staging_reserve_bytes),
                         projected_decode_reload_us_per_tok,
                         projected_prefill_bytes_per_k_tok,
                     };
                     ctrl.commit_plan(&plan);
                 }
+                let mode = if evict_cfg.enabled {
+                    "FIFI_MOE_EVICT=1"
+                } else {
+                    "conditional-default"
+                };
                 eprintln!(
-                    "inkling2 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
-                    evict_cfg.decode_reload_budget_us_per_token,
-                    evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
-                    evict_cfg.max_evict_pct,
+                    "inkling2 cuda: moe_evict armed ({mode}, layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                    active_cfg.decode_reload_budget_us_per_token,
+                    active_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+                    active_cfg.max_evict_pct,
                 );
                 Some(RefCell::new(ctrl))
             } else {

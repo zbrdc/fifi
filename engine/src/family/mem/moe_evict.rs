@@ -63,11 +63,15 @@ fn bad_request(msg: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("moe_evict: {}", msg.into()))
 }
 
-/// Configuration for [`MoeEvictController`]. Default-off until qualified.
+/// Configuration for [`MoeEvictController`]. Default-off except narrowly qualified conditional
+/// fallbacks (e.g., Inkling-2 `ResidentAttention` admission fallback, rolled back via `FIFI_MOE_EVICT=0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MoeEvictConfig {
     /// Master opt-in switch (`FIFI_MOE_EVICT=1` enables; `0` or unset disables).
     pub(crate) enabled: bool,
+    /// True only when the operator explicitly disabled eviction (`FIFI_MOE_EVICT=0|false|off|no`),
+    /// unconditionally suppressing even qualified conditional defaults.
+    pub(crate) explicitly_disabled: bool,
     /// Maximum cumulative projected decode reload latency (`us/token`) allowed for the evicted set.
     pub(crate) decode_reload_budget_us_per_token: f64,
     /// Maximum cumulative projected prefill PCIe reload bytes per 1,000 prefill tokens.
@@ -97,6 +101,7 @@ impl Default for MoeEvictConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            explicitly_disabled: false,
             decode_reload_budget_us_per_token: DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN,
             prefill_pcie_budget_bytes_per_k_tokens: DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS,
             max_evict_pct: DEFAULT_MAX_EVICT_PCT,
@@ -143,15 +148,25 @@ impl MoeEvictConfig {
         let mut cfg = Self::default();
         if let Some(raw) = enable {
             let trimmed = raw.trim().to_ascii_lowercase();
-            cfg.enabled = match trimmed.as_str() {
-                "" | "0" | "false" | "off" | "no" => false,
-                "1" | "true" | "on" | "yes" => true,
+            match trimmed.as_str() {
+                "" => {
+                    cfg.enabled = false;
+                    cfg.explicitly_disabled = false;
+                }
+                "0" | "false" | "off" | "no" => {
+                    cfg.enabled = false;
+                    cfg.explicitly_disabled = true;
+                }
+                "1" | "true" | "on" | "yes" => {
+                    cfg.enabled = true;
+                    cfg.explicitly_disabled = false;
+                }
                 other => {
                     return Err(bad_request(format!(
                         "{ENV_EVICT_ENABLE}={other:?} is invalid (use 0 or 1)"
                     )));
                 }
-            };
+            }
         }
         if let Some(raw) = decode_budget_us {
             let v: f64 = raw.trim().parse().map_err(|_| {
@@ -187,6 +202,13 @@ impl MoeEvictConfig {
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// True when a narrowly qualified conditional default (such as Inkling-2's `ResidentAttention`
+    /// fallback) is permitted: `FIFI_MOE_EVICT` is either explicitly enabled (`1`) or unset, and
+    /// NOT explicitly rolled back via `FIFI_MOE_EVICT=0|false|off|no`.
+    pub(crate) fn allows_conditional_default(&self) -> bool {
+        self.enabled || !self.explicitly_disabled
     }
 
     pub(crate) fn validate(&self) -> Result<(), EngError> {
@@ -1599,8 +1621,25 @@ mod tests {
         // Env parsing validation
         let def = MoeEvictConfig::parse_env(None, None, None, None, None).unwrap();
         assert!(!def.enabled);
+        assert!(!def.explicitly_disabled);
+        assert!(def.allows_conditional_default());
         assert_eq!(def.prefill_pcie_budget_bytes_per_k_tokens, 192 << 20);
         assert_eq!(def.max_evicted_layers_pct, 25);
+
+        // Empty string behaves as unset; explicit 0/false/off/no unconditionally disables
+        // conditional defaults (rollback guard).
+        let empty = MoeEvictConfig::parse_env(Some(""), None, None, None, None).unwrap();
+        assert!(!empty.enabled && !empty.explicitly_disabled && empty.allows_conditional_default());
+        for off_val in ["0", "false", "OFF", "no"] {
+            let off = MoeEvictConfig::parse_env(Some(off_val), None, None, None, None).unwrap();
+            assert!(!off.enabled, "{off_val} must keep enabled=false");
+            assert!(off.explicitly_disabled, "{off_val} must mark explicitly_disabled=true");
+            assert!(
+                !off.allows_conditional_default(),
+                "{off_val} must block conditional defaults unconditionally"
+            );
+        }
+
         let custom = MoeEvictConfig::parse_env(
             Some("1"),
             Some("120"),
@@ -1610,6 +1649,8 @@ mod tests {
         )
         .unwrap();
         assert!(custom.enabled);
+        assert!(!custom.explicitly_disabled);
+        assert!(custom.allows_conditional_default());
         assert_eq!(custom.max_evicted_layers_pct, 30);
         assert!(MoeEvictConfig::parse_env(Some("maybe"), None, None, None, None).is_err());
         assert!(MoeEvictConfig::parse_env(Some("1"), Some("-5"), None, None, None).is_err());
