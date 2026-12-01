@@ -337,7 +337,22 @@ impl GgufTextWeights {
         self.cuda.as_ref()?.moe_evict_report()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn runtime_per_expert_evict_armed(&self) -> bool {
+        self.cuda
+            .as_ref()
+            .is_some_and(|cuda| cuda.runtime_per_expert_evict_armed())
+    }
+
+    pub(in crate::family::inkling2) fn has_evicted_experts(&self) -> bool {
+        self.cuda
+            .as_ref()
+            .is_some_and(|cuda| cuda.has_evicted_experts())
+    }
+
+    pub(in crate::family::inkling2) fn free_vram_bytes(&self) -> Option<u64> {
+        self.cuda.as_ref()?.free_vram_bytes()
+    }
+
     pub(in crate::family::inkling2) fn reclaim_experts_for_demand(
         &self,
         spec: &super::TextSpec,
@@ -351,7 +366,6 @@ impl GgufTextWeights {
         cuda.reclaim_experts_for_demand(&layers, &self.mapping, deficit_bytes, prefill_active)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::family::inkling2) fn restore_experts_on_slack(
         &self,
         spec: &super::TextSpec,

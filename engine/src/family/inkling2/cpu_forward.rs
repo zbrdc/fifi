@@ -171,6 +171,10 @@ pub(crate) struct CpuForward {
     grouped_draft_prefill: bool,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     resident_visit: std::cell::RefCell<Option<resident_visit::Workspace>>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    decode_pressure_probe_tick: u32,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    last_idle_restore_probe: Option<std::time::Instant>,
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     resident_pair: [std::cell::RefCell<Option<resident_visit::Pair>>; 2],
 }
@@ -610,6 +614,10 @@ impl CpuForward {
             prefill_pool: Default::default(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             shared_embed: Default::default(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            decode_pressure_probe_tick: 0,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            last_idle_restore_probe: None,
             #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
             resident_pair: Default::default(),
         })

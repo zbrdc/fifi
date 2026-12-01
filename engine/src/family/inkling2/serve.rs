@@ -398,6 +398,8 @@ impl TokenStepper for CpuForward {
     const OPERATION: &'static str = "inkling2_text";
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        self.maybe_probe_decode_vram_pressure()?;
         self.token(token, false).map(|_| ())
     }
 
@@ -435,6 +437,8 @@ impl TokenStepper for CpuForward {
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        self.maybe_probe_decode_vram_pressure()?;
         let step = self
             .phase_profile
             .as_ref()
@@ -460,6 +464,7 @@ impl TokenStepper for CpuForward {
     ) -> Result<u32, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if sampler.is_greedy() && !sampler.capture_armed() {
+            self.maybe_probe_decode_vram_pressure()?;
             let step = self
                 .phase_profile
                 .as_ref()
@@ -661,6 +666,21 @@ impl TokenStepper for CpuForward {
             super::cpu_weights::Weights::Gguf(weights) => weights.moe_evict_report(),
             _ => None,
         }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn on_turn_end(&mut self, _aborted: bool) {
+        self.on_serve_turn_end();
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn idle_work_pending(&self) -> bool {
+        self.idle_moe_evict_pending()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn idle_work_step(&mut self) {
+        self.idle_moe_evict_step();
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

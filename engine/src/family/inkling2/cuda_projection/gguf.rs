@@ -97,6 +97,10 @@ pub(in crate::family::inkling2) struct GgufCuda {
     prefill_report: Option<RefCell<PrefillBankReport>>,
     moe_heat: Option<StepMoeHeat>,
     moe_evict: Option<RefCell<MoeEvictController>>,
+    /// True only when opt-in `FIFI_MOE_EVICT=1` enabled runtime per-expert compaction.
+    /// Kept false for `FIFI_MOE_EVICT` unset (even if the conditional startup whole-layer
+    /// `ResidentAttention` fallback fired) and for explicit `FIFI_MOE_EVICT=0` rollback.
+    runtime_per_expert_evict: bool,
     stream_banks: Option<RefCell<crate::expert_tier::CudaStreamBanks>>,
     expert_codes: DeviceBuffer,
     expert_scales: DeviceBuffer,
@@ -898,6 +902,21 @@ impl GgufCuda {
         }
     }
 
+    pub(in crate::family::inkling2) fn runtime_per_expert_evict_armed(&self) -> bool {
+        self.runtime_per_expert_evict
+            && self.packed_gguf
+            && self.stream_banks.is_some()
+            && self.moe_evict.is_some()
+            && self.moe_heat.is_some()
+    }
+
+    pub(in crate::family::inkling2) fn free_vram_bytes(&self) -> Option<u64> {
+        self.context
+            .memory_info()
+            .ok()
+            .map(|info| info.free as u64)
+    }
+
     pub(in crate::family::inkling2) fn has_evicted_experts(&self) -> bool {
         #[cfg(test)]
         if !self.forced_host_route_layers.borrow().is_empty() {
@@ -916,7 +935,6 @@ impl GgufCuda {
 
     /// Runtime per-expert physical compaction driven by `MoeEvictController::plan`
     /// and live `StepMoeHeat` telemetry. Returns `(evicted_experts_delta, bytes_freed)`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::family::inkling2) fn reclaim_experts_for_demand(
         &self,
         layers: &[residency::ExpertLayer<'_>],
@@ -926,7 +944,11 @@ impl GgufCuda {
     ) -> Result<(usize, u64), EngError> {
         use crate::family::mem::moe_evict::MemoryPressureDemand;
         use std::collections::BTreeSet;
-        if !self.packed_gguf || self.stream_banks.is_none() || deficit_bytes == 0 {
+        if !self.runtime_per_expert_evict
+            || !self.packed_gguf
+            || self.stream_banks.is_none()
+            || deficit_bytes == 0
+        {
             return Ok((0, 0));
         }
         let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
@@ -941,6 +963,8 @@ impl GgufCuda {
             allow_cold_boot: false,
             force_restore_all: false,
         };
+        let started = std::time::Instant::now();
+        let free_before = self.free_vram_bytes().unwrap_or(0);
         crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
             operation: "inkling2_compact_sync",
             message: format!("CUDA synchronize failed before eviction plan: {err:?}"),
@@ -1006,6 +1030,23 @@ impl GgufCuda {
                 .borrow_mut()
                 .commit_plan_with_heat(&committed, tracker, 512);
         });
+        if evicted_count > 0 {
+            let free_after = self.free_vram_bytes().unwrap_or(0);
+            let rep = ctrl_cell.borrow().report();
+            eprintln!(
+                "inkling2 cuda: moe_evict compacted {evicted_count} experts across {} layers (total {}/{}, freed {:.1} MiB, net {:.1} MiB, free {:.1} -> {:.1} MiB, elapsed {:.1} ms, proj {:.3} ms/tok, pcie {:.1} GB/s)",
+                compacted_layers.len(),
+                rep.evicted_experts,
+                rep.total_experts,
+                total_freed as f64 / (1024.0 * 1024.0),
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                free_before as f64 / (1024.0 * 1024.0),
+                free_after as f64 / (1024.0 * 1024.0),
+                started.elapsed().as_secs_f64() * 1_000.0,
+                rep.projected_decode_reload_us_per_tok / 1_000.0,
+                rep.observed_pcie_gb_s,
+            );
+        }
         Ok((evicted_count, total_freed))
     }
 
@@ -1013,7 +1054,6 @@ impl GgufCuda {
     /// `MoeEvictController::plan`. Restores compacted/evicted layers back to
     /// contiguous `whole_layer` residency when all experts of a layer return to GPU, enabling
     /// `ResidentToken` CUDA Graph re-entry. Returns `(restored_experts_delta, bytes_restored)`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::family::inkling2) fn restore_experts_on_slack(
         &self,
         layers: &[residency::ExpertLayer<'_>],
@@ -1023,7 +1063,7 @@ impl GgufCuda {
     ) -> Result<(usize, u64), EngError> {
         use crate::family::mem::moe_evict::MemoryPressureDemand;
         use std::collections::BTreeSet;
-        if !self.packed_gguf || slack_bytes == 0 {
+        if !self.runtime_per_expert_evict || !self.packed_gguf || slack_bytes == 0 {
             return Ok((0, 0));
         }
         let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
@@ -1038,6 +1078,8 @@ impl GgufCuda {
             allow_cold_boot: false,
             force_restore_all: false,
         };
+        let started = std::time::Instant::now();
+        let free_before = self.free_vram_bytes().unwrap_or(0);
         crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
             operation: "inkling2_compact_sync",
             message: format!("CUDA synchronize failed before eviction plan: {err:?}"),
@@ -1103,6 +1145,21 @@ impl GgufCuda {
                 .borrow_mut()
                 .commit_plan_with_heat(&committed, tracker, 512);
         });
+        if restored_count > 0 {
+            let free_after = self.free_vram_bytes().unwrap_or(0);
+            let rep = ctrl_cell.borrow().report();
+            eprintln!(
+                "inkling2 cuda: moe_evict restored {restored_count} experts across {} layers (remaining {}/{}, restored {:.1} MiB, free {:.1} -> {:.1} MiB, elapsed {:.1} ms, pcie {:.1} GB/s)",
+                restored_layers.len(),
+                rep.evicted_experts,
+                rep.total_experts,
+                total_restored as f64 / (1024.0 * 1024.0),
+                free_before as f64 / (1024.0 * 1024.0),
+                free_after as f64 / (1024.0 * 1024.0),
+                started.elapsed().as_secs_f64() * 1_000.0,
+                rep.observed_pcie_gb_s,
+            );
+        }
         Ok((restored_count, total_restored))
     }
 
@@ -1748,6 +1805,7 @@ impl GgufCuda {
             prefill_report: profile.then(RefCell::default),
             moe_heat,
             moe_evict,
+            runtime_per_expert_evict: evict_cfg.enabled,
             stream_banks: stream_banks.map(RefCell::new),
             expert_codes,
             expert_scales,

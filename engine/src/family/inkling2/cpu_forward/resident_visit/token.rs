@@ -8,6 +8,7 @@
 //! [`TokenWorkspace::materialize`].
 mod admission;
 mod shadow;
+pub(in crate::family::inkling2) use shadow::PREFILL_WORKSPACE_HEADROOM_BYTES;
 use super::*;
 use crate::family::inkling2::switches::Switch;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};

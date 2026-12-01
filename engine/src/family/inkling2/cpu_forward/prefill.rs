@@ -253,7 +253,17 @@ impl CpuForward {
         // Prefill reads the host conv histories, which a chain token left on the device. The
         // K/V of a ring-only visit stay in the ring until a host visit needs them.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        self.materialize_token_rows()?;
+        {
+            self.materialize_token_rows()?;
+            if self.runtime_per_expert_evict_armed() {
+                let prefill_need = if self.prefill_pool.borrow().is_empty() {
+                    super::resident_visit::PREFILL_WORKSPACE_HEADROOM_BYTES
+                } else {
+                    0
+                };
+                let _ = self.maybe_reclaim_for_vram_pressure(prefill_need, true)?;
+            }
+        }
         if tokens.len() < 2
             || tokens.len() > self.context.saturating_sub(self.position)
             || tokens

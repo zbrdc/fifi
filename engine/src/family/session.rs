@@ -162,6 +162,13 @@ pub(crate) trait TokenStepper {
     /// Called once when a decode turn finishes (`aborted = false`) or ends by cancellation/error
     /// (`aborted = true`) so steppers with per-turn diagnostics can emit or discard open counters.
     fn on_turn_end(&mut self, _aborted: bool) {}
+    /// Whether this stepper has bounded idle maintenance work (such as MoE expert slack
+    /// restoration) that should be polled while the worker is otherwise idle.
+    fn idle_work_pending(&self) -> bool {
+        false
+    }
+    /// Runs one bounded idle maintenance step while no request is in flight.
+    fn idle_work_step(&mut self) {}
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`

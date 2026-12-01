@@ -1870,9 +1870,11 @@ fn run_unified_chunk_inner(
         .is_some_and(|existing| existing.controls.is_some());
     // When a pooled `UnifiedPrefill` already fits `rows` (and `resident_mlp` fits when banked),
     // every layer's immutable resident weights, controllers, and expert stacks were already
-    // validated on initial allocation — skip repeating the 48-visit / 3072-expert pre-flight scan.
-    let already_admitted =
-        pooled.is_some() && (!has_banked || resident_mlp.fits([rows, width, gate_rank]));
+    // validated on initial allocation — skip repeating the 48-visit / 3072-expert pre-flight scan,
+    // unless runtime per-expert eviction has compacted any layer since admission.
+    let already_admitted = !weights.has_evicted_experts()
+        && pooled.is_some()
+        && (!has_banked || resident_mlp.fits([rows, width, gate_rank]));
     if !already_admitted
         && !can_admit_all_visits(forward, weights, resident_mlp, rows, device_conv)?
     {

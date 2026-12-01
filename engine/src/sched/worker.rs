@@ -952,6 +952,8 @@ fn work<E, F>(
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => {
                     executor.background_step();
+                    shared.update_moe_heat(executor.moe_heat_report());
+                    shared.update_moe_evict(executor.moe_evict_report());
                     if !executor.background_pending() {
                         sync_prefix_catalog(shared, &executor);
                     }
@@ -1817,7 +1819,11 @@ fn reset_state<E: ExecutorOps>(
     shared: &Shared,
 ) -> EngineState {
     match executor.reset(session) {
-        Ok(()) => EngineState::Ready,
+        Ok(()) => {
+            shared.update_moe_heat(executor.moe_heat_report());
+            shared.update_moe_evict(executor.moe_evict_report());
+            EngineState::Ready
+        }
         Err(error) => {
             shared.record_failure(EngineFailure::from_error(
                 &error,

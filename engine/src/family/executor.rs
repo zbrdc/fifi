@@ -825,6 +825,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             .as_ref()
             .and_then(|reuse| reuse.disk_tier.as_ref())
             .is_some_and(StepDiskTier::pending)
+            || self.step.idle_work_pending()
     }
 
     fn background_step(&mut self) {
@@ -835,6 +836,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         {
             disk_tier.pump_background(PUMP_IDLE_BYTES);
         }
+        self.step.idle_work_step();
     }
 
     fn background_drain(&mut self) {
@@ -1263,7 +1265,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch> {
-        self.speculator.decode(
+        let batch = self.speculator.decode(
             st,
             &mut self.model,
             generation,
@@ -1272,7 +1274,16 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
                 sampler_vocab: self.sampler_vocab,
                 context_limit: self.context_limit,
             },
-        )
+        );
+        match &batch {
+            Ok(b) => match b.finish {
+                Some(crate::tokenizer::DecodeFinish::Cancelled) => self.model.on_turn_end(true),
+                Some(_) => self.model.on_turn_end(false),
+                None => {}
+            },
+            Err(_) => self.model.on_turn_end(true),
+        }
+        batch
     }
 
     fn after_emit(&mut self) -> Result<()> {
@@ -1312,6 +1323,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             .as_ref()
             .and_then(|reuse| reuse.disk_tier.as_ref())
             .is_some_and(StepDiskTier::pending)
+            || self.model.idle_work_pending()
     }
 
     fn background_step(&mut self) {
@@ -1322,6 +1334,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         {
             disk_tier.pump_background(PUMP_IDLE_BYTES);
         }
+        self.model.idle_work_step();
     }
 
     fn background_drain(&mut self) {
