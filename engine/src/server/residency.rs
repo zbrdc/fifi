@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -554,7 +554,7 @@ impl ResidencyManager {
                     SlotPhase::Resident(w) => w,
                     _ => unreachable!("filtered on Resident"),
                 };
-                (slot.spec.id.clone(), worker)
+                (slot.spec.id.clone(), slot.spec.model_dir.clone(), worker)
             })
         };
 
@@ -568,7 +568,7 @@ impl ResidencyManager {
         let mut vram_within_baseline = None;
         let mut drain_outcome = None;
 
-        if let Some((victim_id, victim_worker)) = victim {
+        if let Some((victim_id, victim_model_dir, victim_worker)) = victim {
             from_engine = Some(victim_id.clone());
             // Wait for any in-flight proxied requests to finish before stopping the victim.
             let wait_began = Instant::now();
@@ -612,6 +612,23 @@ impl ResidencyManager {
                     .await
                     .map_err(|e| format!("victim {victim_id} drain task failed: {e}"))?;
             drain_and_unload_ms = drain_began.elapsed().as_secs_f64() * 1000.0;
+
+            // Inside a memory-bounded cgroup, drop the unloaded model's weight page cache so
+            // stale `active_file` pages from the dead worker do not starve the next worker's
+            // cgroup host-memory budget. Uncapped hosts keep warm weight pages intact.
+            if cgroup_is_memory_bounded() {
+                let dir = victim_model_dir.clone();
+                let id_for_log = victim_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let files = reclaim_model_file_page_cache(&dir);
+                    if files > 0 {
+                        eprintln!(
+                            "residency: reclaimed cgroup page cache for unloaded {id_for_log} ({files} weight file(s))"
+                        );
+                    }
+                })
+                .await;
+            }
 
             if outcome.forced_kill || (outcome.observed && !outcome.complete) {
                 eprintln!(
@@ -1069,6 +1086,84 @@ fn parse_vram_csv_line(line: &str) -> Option<VramReading> {
         used_mib,
         total_mib,
     })
+}
+
+/// Returns whether this process is constrained by a numeric Linux cgroup v2 `memory.max` limit.
+#[cfg(target_os = "linux")]
+fn cgroup_is_memory_bounded() -> bool {
+    let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let Some(rel) = proc_cg
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+    else {
+        return false;
+    };
+    let root = Path::new("/sys/fs/cgroup");
+    let mut cur = root.join(rel.trim_start_matches('/'));
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(cur.join("memory.max"))
+            && raw.trim().parse::<u64>().is_ok()
+        {
+            return true;
+        }
+        if cur == root {
+            return false;
+        }
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent.to_path_buf();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_is_memory_bounded() -> bool {
+    false
+}
+
+/// Advises the kernel to evict clean file page cache for the unloaded model's weight file(s).
+/// Returns the number of files advised.
+#[cfg(target_os = "linux")]
+fn reclaim_model_file_page_cache(model_path: &Path) -> usize {
+    use std::fs::File;
+    let advise_one = |p: &Path| -> bool {
+        let Ok(file) = File::open(p) else {
+            return false;
+        };
+        rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).is_ok()
+    };
+    if model_path.is_file() {
+        return usize::from(advise_one(model_path));
+    }
+    let Ok(entries) = std::fs::read_dir(model_path) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_weight = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("gguf")
+                    || ext.eq_ignore_ascii_case("safetensors")
+                    || ext.eq_ignore_ascii_case("bin")
+            });
+        if is_weight && advise_one(&path) {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reclaim_model_file_page_cache(_model_path: &Path) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -1573,5 +1668,23 @@ httpd.serve_forever()
         let ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["qwen36", "inkling2", "raon1"]);
         assert_eq!(cfg.raw_engines.len(), 3);
+    }
+
+    #[test]
+    fn reclaim_model_file_page_cache_handles_file_dir_and_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf = dir.path().join("model.gguf");
+        let note = dir.path().join("README.md");
+        std::fs::write(&gguf, vec![0u8; 4096]).expect("write gguf");
+        std::fs::write(&note, b"ignore me").expect("write note");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(reclaim_model_file_page_cache(&gguf), 1);
+            assert_eq!(reclaim_model_file_page_cache(dir.path()), 1);
+        }
+        assert_eq!(
+            reclaim_model_file_page_cache(&dir.path().join("does-not-exist")),
+            0
+        );
     }
 }

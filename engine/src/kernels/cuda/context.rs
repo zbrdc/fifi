@@ -159,6 +159,21 @@ pub(crate) struct QuantTensor<'a> {
 /// byte offset. The upload asks for whole 8-row groups, in order.
 pub(crate) type BlockReader<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<(), EngError>;
 
+/// Phase breakdown accumulated by [`CudaContext::upload_native`] when `FIFI_LOAD_PROFILE=1`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NativeUploadProfile {
+    pub(crate) tensors: usize,
+    pub(crate) bytes: u64,
+    pub(crate) chunks: usize,
+    pub(crate) drains: usize,
+    pub(crate) ring_init_ns: u64,
+    pub(crate) alloc_ns: u64,
+    pub(crate) wait_ns: u64,
+    pub(crate) read_ns: u64,
+    pub(crate) h2d_ns: u64,
+    pub(crate) drain_ns: u64,
+}
+
 /// One CUDA adapter lease on one device (device 0 unless built with
 /// [`CudaContext::with_admission_on`]).
 pub(crate) struct CudaContext {
@@ -167,6 +182,8 @@ pub(crate) struct CudaContext {
     pinned_stage: RefCell<Option<pinned_stage::Stage>>,
     /// The page-locked double buffer of the native weight upload, kept for the next tensor.
     upload_ring: RefCell<Option<native_weight::UploadRing>>,
+    /// Per-phase native upload timings accumulated when `FIFI_LOAD_PROFILE=1`.
+    pub(crate) native_upload_profile: Cell<NativeUploadProfile>,
     /// Whether a call larger than the workspace may grow it.
     growth: Growth,
     /// Static native device attributes of this context's device, read at most once.
@@ -460,6 +477,7 @@ impl CudaContext {
             #[cfg(test)]
             exl3_indexed_options: std::cell::Cell::new(None),
             pinned_stage_admission: None,
+            native_upload_profile: Cell::new(NativeUploadProfile::default()),
         }
     }
 

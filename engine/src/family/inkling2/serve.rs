@@ -58,11 +58,15 @@ pub(crate) fn start_engine(
         ready_note,
         "Inkling",
         move |stages, announce| {
+            let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+            let t_all = std::time::Instant::now();
             stages.begin("weights");
             let context = settings.resolve_context(&model_dir, backend)?;
             announce(context);
             let mut draft = super::configured_draft(context as usize)?;
+            let t_open = std::time::Instant::now();
             let mut forward = CpuForward::open(&model_dir, context as usize)?;
+            let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
             let draft_workspace = draft.as_ref().map_or(0, |draft| draft.workspace_bytes);
             if let Some(draft) = &mut draft {
                 if draft.width != forward.hidden() || draft.vocab != vocab_size as usize {
@@ -99,6 +103,7 @@ pub(crate) fn start_engine(
             )?;
             let limits = settings.prefix_limits();
             forward.validate_tokenizer(vocab_size, &eos)?;
+            let t_cuda = std::time::Instant::now();
             let mut forward = match backend {
                 TextBackend::Cpu => forward,
                 TextBackend::Cuda => {
@@ -106,6 +111,7 @@ pub(crate) fn start_engine(
                     cuda_forward(forward, plan.host_reserve)?
                 }
             };
+            let cuda_forward_ms = t_cuda.elapsed().as_secs_f64() * 1e3;
             if device_only_kv && !forward.has_resident_attention() {
                 return Err(EngError::MemoryPlan(
                     "Inkling device-only KV requires CUDA resident attention".into(),
@@ -179,13 +185,16 @@ pub(crate) fn start_engine(
                         quota_bytes: None,
                     };
                     let kv_cfg = settings.kv_cache.as_ref().or(Some(&fallback_kv));
+                    let t_digest = std::time::Instant::now();
                     let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
+                    let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
                     let numeric_path = forward.disk_numeric_path(backend, draft_digest.as_deref());
                     let backend_tag = match backend {
                         TextBackend::Cpu => "cpu.reference",
                         TextBackend::Cuda => "cuda.single-card",
                     };
-                    open_serial_disk_tier(
+                    let t_disk = std::time::Instant::now();
+                    let tier = open_serial_disk_tier(
                         "inkling2",
                         "inkling2",
                         "inkling2.text",
@@ -200,7 +209,23 @@ pub(crate) fn start_engine(
                         1,
                         numeric_path,
                         false,
-                    )?
+                    )?;
+                    if profile_on {
+                        let r = |v: f64| (v * 10.0).round() / 10.0;
+                        eprintln!(
+                            "fifi: load_profile {}",
+                            serde_json::json!({
+                                "family": "inkling2",
+                                "phase": "serve_ready",
+                                "gguf_open_ms": r(gguf_open_ms),
+                                "cuda_forward_ms": r(cuda_forward_ms),
+                                "weights_digest_ms": r(weights_digest_ms),
+                                "kv_disk_open_ms": r(t_disk.elapsed().as_secs_f64() * 1e3),
+                                "total_ms": r(t_all.elapsed().as_secs_f64() * 1e3),
+                            })
+                        );
+                    }
+                    tier
                 }
             } else {
                 None

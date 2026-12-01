@@ -891,6 +891,8 @@ impl GgufCuda {
             context_limit,
         }: Options,
     ) -> Result<Self, EngError> {
+        let load_profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+        let t_gguf_cuda_start = std::time::Instant::now();
         let hidden = spec.hidden_size as usize;
         let ff = spec.intermediate_size as usize;
         let rows = hidden.max(2 * ff);
@@ -933,7 +935,10 @@ impl GgufCuda {
             .partition(|item| item.dtype != DenseDtype::F32);
         let tensors = projection_bytes(&required);
         let (admission, _) = CudaContext::fixed_projection_plan(shape)?;
+        let t_ctx = std::time::Instant::now();
         let context = CudaContext::with_admission_cache(&admission, Switch::AllocCache.on())?;
+        let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
+        let t_dense = std::time::Instant::now();
         context.set_dense_group_policy(super::dense_group_policy());
         let prefill_resident = packed && Switch::ResidentPrefill.on();
         let device_prefill = packed && Switch::DeviceExpertPrefill.on();
@@ -1024,6 +1029,8 @@ impl GgufCuda {
             .flat_map(|layer| layer.parts.iter())
             .map(|part| part.bytes.len() as u64)
             .sum();
+        let dense_and_scratch_ms = t_dense.elapsed().as_secs_f64() * 1e3;
+        let t_experts = std::time::Instant::now();
         let mut resident = if packed {
             ResidentExperts::load_packed(
                 &context,
@@ -1038,6 +1045,8 @@ impl GgufCuda {
         } else {
             ResidentExperts::load_nvfp4(&context, experts, &layers, file, direct)?
         };
+        let expert_upload_ms = t_experts.elapsed().as_secs_f64() * 1e3;
+        let t_attn = std::time::Instant::now();
         let mut evicted_layers: Vec<u32> = Vec::new();
         let resident_attention = match resident_attention {
             Some(plan) if resident.placement().full_layers().len() == spec.stored_layers() => {
@@ -1144,6 +1153,8 @@ impl GgufCuda {
             }
             None => None,
         };
+        let resident_attn_ms = t_attn.elapsed().as_secs_f64() * 1e3;
+        let t_opt = std::time::Instant::now();
         let all_experts_resident = resident.placement().full_layers().len() == spec.stored_layers();
         // Admit optional dense projections after persistent state and resident experts.
         if full_expert_fit {
@@ -1194,6 +1205,25 @@ impl GgufCuda {
             eprintln!(
                 "Inkling GGUF CUDA device routing {}",
                 serde_json::json!({"layers": layers, "visits": visits})
+            );
+        }
+        if load_profile_on {
+            let opt_proj_ms = t_opt.elapsed().as_secs_f64() * 1e3;
+            let r = |v: f64| (v * 10.0).round() / 10.0;
+            eprintln!(
+                "fifi: load_profile {}",
+                serde_json::json!({
+                    "family": "inkling2",
+                    "phase": "gguf_cuda",
+                    "cuda_ctx_ms": r(cuda_ctx_ms),
+                    "dense_and_scratch_ms": r(dense_and_scratch_ms),
+                    "expert_upload_ms": r(expert_upload_ms),
+                    "resident_attn_ms": r(resident_attn_ms),
+                    "optional_proj_ms": r(opt_proj_ms),
+                    "resident_dense_bytes": sum_bytes(None),
+                    "resident_expert_bytes": resident.bytes(),
+                    "total_ms": r(t_gguf_cuda_start.elapsed().as_secs_f64() * 1e3),
+                })
             );
         }
         eprintln!(

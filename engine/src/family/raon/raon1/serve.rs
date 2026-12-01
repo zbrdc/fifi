@@ -451,7 +451,9 @@ mod device {
         let wanted = context_limit.map(|limit| limit as usize);
         let (engine, context) =
             spawn_planned_engine(CHUNK, ready_note, "raon1", move |_, announce| {
+                let t_all = std::time::Instant::now();
                 let model = Raon1Device::load(&path, wanted, &mut |_| {})?;
+                let device_load_ms = t_all.elapsed().as_secs_f64() * 1e3;
                 validate_vocab(&model, &eos, vocab)?;
                 let (cells, header, pos_enc) = (
                     model.cells(),
@@ -459,7 +461,8 @@ mod device {
                     model.position_encoding(),
                 );
                 announce(u32::try_from(cells).unwrap_or(u32::MAX));
-                serial_reuse_gguf_disk(
+                let t_disk = std::time::Instant::now();
+                let res = serial_reuse_gguf_disk(
                     model,
                     eos,
                     vocab,
@@ -477,7 +480,21 @@ mod device {
                         "raon1-cuda-f16-mla; {}",
                         crate::kernels::cuda::numeric_switches()
                     ),
-                )
+                );
+                if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
+                    let r = |v: f64| (v * 10.0).round() / 10.0;
+                    eprintln!(
+                        "fifi: load_profile {}",
+                        serde_json::json!({
+                            "family": "raon1",
+                            "phase": "serve_ready",
+                            "device_load_ms": r(device_load_ms),
+                            "kv_disk_open_ms": r(t_disk.elapsed().as_secs_f64() * 1e3),
+                            "total_ms": r(t_all.elapsed().as_secs_f64() * 1e3),
+                        })
+                    );
+                }
+                res
             })?;
         Ok(StartedEngine {
             engine,

@@ -1667,6 +1667,10 @@ fn transfer(
         index,
         times: LoadTimes::default(),
     };
+    let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+    if profile_on {
+        knobs.context.native_upload_profile.set(Default::default());
+    }
     let upload_began = Instant::now();
     let mut fused_at: HashMap<usize, [usize; 3]> = fused.into_iter().collect();
     let mut skip: HashSet<usize> = fused_at.values().flatten().copied().collect();
@@ -1732,9 +1736,43 @@ fn transfer(
             cuda::drop_page_cache(file, tensor.abs_offset(), tensor.byte_len())?;
         }
     }
+    let upload_elapsed = upload_began.elapsed();
+    if profile_on {
+        let p = knobs.context.native_upload_profile.get();
+        let ms = |ns: u64| (ns as f64 / 1e6 * 10.0).round() / 10.0;
+        let total_ms = (upload_elapsed.as_secs_f64() * 1e3 * 10.0).round() / 10.0;
+        let native_sum_ms = ms(p
+            .ring_init_ns
+            .saturating_add(p.alloc_ns)
+            .saturating_add(p.wait_ns)
+            .saturating_add(p.read_ns)
+            .saturating_add(p.h2d_ns)
+            .saturating_add(p.drain_ns));
+        let other_ms = ((total_ms - native_sum_ms).max(0.0) * 10.0).round() / 10.0;
+        eprintln!(
+            "fifi: load_profile {}",
+            serde_json::json!({
+                "phase": "borrowed_loader",
+                "total_tensors": tensors.len(),
+                "native_tensors": p.tensors,
+                "native_bytes": p.bytes,
+                "native_chunks": p.chunks,
+                "native_drains": p.drains,
+                "scan_ms": (scan.as_secs_f64() * 1e3 * 10.0).round() / 10.0,
+                "ring_init_ms": ms(p.ring_init_ns),
+                "alloc_ms": ms(p.alloc_ns),
+                "read_ms": ms(p.read_ns),
+                "wait_ms": ms(p.wait_ns),
+                "h2d_ms": ms(p.h2d_ns),
+                "drain_ms": ms(p.drain_ns),
+                "raw_and_other_ms": other_ms,
+                "total_ms": total_ms,
+            })
+        );
+    }
     loaded.times = LoadTimes {
         scan,
-        upload: upload_began.elapsed(),
+        upload: upload_elapsed,
     };
     Ok(loaded)
 }

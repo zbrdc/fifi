@@ -416,6 +416,9 @@ impl Raon1Device {
         pooled: bool,
         announce: &mut dyn FnMut(usize),
     ) -> Result<Self, EngError> {
+        let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+        let t_start = std::time::Instant::now();
+        let t_open = std::time::Instant::now();
         let model = open_raon_1_mini_preview(path, None)?;
         let spec = model.spec();
         let hy = hyper(&model, spec)?;
@@ -425,9 +428,12 @@ impl Raon1Device {
                     .into(),
             ));
         }
+        let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
         let vocab = spec.vocab as usize;
+        let t_ctx = std::time::Instant::now();
         let ctx = CudaContext::with_admission(&served_admission())?;
         let stream = ctx.stream()?;
+        let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
         let names: Vec<String> = spec
             .inventory()
             .into_iter()
@@ -504,6 +510,7 @@ impl Raon1Device {
             work: mla_factor_bytes + scratch_bytes + state_bytes(spec)? + routed_bytes,
             headroom: DEVICE.raon_headroom,
         };
+        let t_weights = std::time::Instant::now();
         let loader = BorrowedLoader::new(&ctx)?;
         let weights = loader.load_sliced_dense(
             model.weights(),
@@ -545,6 +552,8 @@ impl Raon1Device {
         } else {
             None
         };
+        let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
+        let t_mla = std::time::Instant::now();
         let mut mla = Vec::new();
         for &layer in spec.mla_layers {
             let upload = |name: &str| -> Result<DeviceBuffer, EngError> {
@@ -599,6 +608,8 @@ impl Raon1Device {
         } else {
             None
         };
+        let mla_conv_ms = t_mla.elapsed().as_secs_f64() * 1e3;
+        let t_tail = std::time::Instant::now();
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
         let ceiling = cells;
         let initial_cells = if pooled {
@@ -713,6 +724,22 @@ impl Raon1Device {
         } else {
             ceiling
         };
+        if profile_on {
+            let r = |v: f64| (v * 10.0).round() / 10.0;
+            eprintln!(
+                "fifi: load_profile {}",
+                serde_json::json!({
+                    "family": "raon1",
+                    "phase": "device_load",
+                    "gguf_open_ms": r(gguf_open_ms),
+                    "cuda_ctx_ms": r(cuda_ctx_ms),
+                    "weights_upload_ms": r(weights_upload_ms),
+                    "mla_conv_ms": r(mla_conv_ms),
+                    "scratch_state_embed_ms": r(t_tail.elapsed().as_secs_f64() * 1e3),
+                    "total_ms": r(t_start.elapsed().as_secs_f64() * 1e3),
+                })
+            );
+        }
         Ok(Self {
             decode_replay: Replay::default(),
             tail_replay: Replay::default(),

@@ -166,6 +166,7 @@ impl CudaContext {
         capacity: usize,
         run: impl FnOnce(&mut UploadRing) -> Result<R, EngError>,
     ) -> Result<Option<R>, EngError> {
+        let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
         let mut held = self.upload_ring.borrow_mut();
         if held.as_ref().is_some_and(|ring| ring.capacity < capacity) {
             // A wider chunk than the ring was made for: the old ring goes first.
@@ -174,8 +175,18 @@ impl CudaContext {
             }
         }
         if held.is_none() {
+            let t0 = profile.then(std::time::Instant::now);
             match UploadRing::new(self, capacity) {
-                Ok(ring) => *held = Some(ring),
+                Ok(ring) => {
+                    if let Some(t0) = t0 {
+                        let mut p = self.native_upload_profile.get();
+                        p.ring_init_ns = p
+                            .ring_init_ns
+                            .saturating_add(t0.elapsed().as_nanos() as u64);
+                        self.native_upload_profile.set(p);
+                    }
+                    *held = Some(ring);
+                }
                 Err(EngError::MemoryPlan(_)) => return Ok(None),
                 Err(error) => return Err(error),
             }
@@ -184,7 +195,16 @@ impl CudaContext {
             return Ok(None);
         };
         let result = run(ring);
+        let t_drain = profile.then(std::time::Instant::now);
         let drained = ring.drain();
+        if let Some(t_drain) = t_drain {
+            let mut p = self.native_upload_profile.get();
+            p.drains += 1;
+            p.drain_ns = p
+                .drain_ns
+                .saturating_add(t_drain.elapsed().as_nanos() as u64);
+            self.native_upload_profile.set(p);
+        }
         result.and_then(|value| drained.map(|()| Some(value)))
     }
 
@@ -220,16 +240,35 @@ impl CudaContext {
         bytes: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), EngError>,
     ) -> Result<(), EngError> {
+        let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
         let slot = &mut ring.slots[ring.next];
         ring.next ^= 1;
         if slot.in_flight {
             slot.in_flight = false;
+            let t_wait = profile.then(std::time::Instant::now);
             slot.buffer.wait(&slot.copied)?;
+            if let Some(t_wait) = t_wait {
+                let mut p = self.native_upload_profile.get();
+                p.wait_ns = p
+                    .wait_ns
+                    .saturating_add(t_wait.elapsed().as_nanos() as u64);
+                self.native_upload_profile.set(p);
+            }
         }
+        let t_read = profile.then(std::time::Instant::now);
         slot.buffer.fill(bytes, fill)?;
+        if let Some(t_read) = t_read {
+            let mut p = self.native_upload_profile.get();
+            p.read_ns = p
+                .read_ns
+                .saturating_add(t_read.elapsed().as_nanos() as u64);
+            p.chunks += 1;
+            self.native_upload_profile.set(p);
+        }
         if let Some(cache) = &buffer.alloc_cache {
             cache.settle()?;
         }
+        let t_h2d = profile.then(std::time::Instant::now);
         self.copy_from_pinned(
             &ring.stream,
             &mut slot.buffer,
@@ -237,6 +276,13 @@ impl CudaContext {
             buffer.range(offset, bytes)?,
         )?;
         ring.stream.record(&slot.copied)?;
+        if let Some(t_h2d) = t_h2d {
+            let mut p = self.native_upload_profile.get();
+            p.h2d_ns = p
+                .h2d_ns
+                .saturating_add(t_h2d.elapsed().as_nanos() as u64);
+            self.native_upload_profile.set(p);
+        }
         slot.in_flight = true;
         Ok(())
     }
@@ -269,8 +315,19 @@ impl CudaContext {
                 tensor.k
             ))
         })?;
+        let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
         let plan = RowChunkPlan::new(tensor.n_rows, row_bytes, chunk_limit);
+        let t_alloc = profile.then(std::time::Instant::now);
         let buffer = self.alloc(tensor.source_len)?;
+        if let Some(t_alloc) = t_alloc {
+            let mut p = self.native_upload_profile.get();
+            p.tensors += 1;
+            p.bytes = p.bytes.saturating_add(tensor.source_len as u64);
+            p.alloc_ns = p
+                .alloc_ns
+                .saturating_add(t_alloc.elapsed().as_nanos() as u64);
+            self.native_upload_profile.set(p);
+        }
         let raw = self.owned(&buffer)?;
         let chunk_bytes = plan.per_chunk * row_bytes;
         if !self.upload_through_ring(&buffer, &plan, row_bytes, chunk_bytes, read)? {

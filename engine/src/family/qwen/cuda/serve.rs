@@ -121,10 +121,17 @@ fn load_card_step(
     dflash2: bool,
     guard: &mut SingleEngineGuard,
 ) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
+    let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+    let t_start = Instant::now();
     let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
+    let t_ctx = Instant::now();
     let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
+    let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
+    let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
     let (model, routing) = model_of(&gguf)?;
+    let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    let t_weights = Instant::now();
     let (loaded, mut expert_store) = if evict_cfg.enabled
         && !dflash2
         && let Some((experts, used)) = model.experts
@@ -163,6 +170,8 @@ fn load_card_step(
         (load_model(&ctx, &gguf, &model)?, None)
     };
     guard.commit();
+    let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
+    let t_step = Instant::now();
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let table = (!dflash2)
         .then(|| gguf.header().tensor("token_embd.weight"))
@@ -199,6 +208,22 @@ fn load_card_step(
         Err(error) => return Err(error),
     };
     step.configure_dormant_identity(gguf.header(), true)?;
+    if profile_on {
+        let step_init_ms = t_step.elapsed().as_secs_f64() * 1e3;
+        let r = |v: f64| (v * 10.0).round() / 10.0;
+        eprintln!(
+            "fifi: load_profile {}",
+            serde_json::json!({
+                "family": "qwen36",
+                "phase": "load_card_step",
+                "cuda_ctx_ms": r(cuda_ctx_ms),
+                "gguf_open_ms": r(gguf_open_ms),
+                "weights_upload_ms": r(weights_upload_ms),
+                "step_init_ms": r(step_init_ms),
+                "total_ms": r(t_start.elapsed().as_secs_f64() * 1e3),
+            })
+        );
+    }
     Ok((ctx, gguf, model, step))
 }
 
@@ -290,8 +315,10 @@ pub(crate) fn start_with_sessions(
             let kv_fmt = step.kv_format_label();
             let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
             let head_dim = model.shape.head_dim;
+            let t_card = Instant::now();
             let park = step.open_session_park()?;
             let card = CardStep::new(step, &gguf, &model)?;
+            let card_step_ms = t_card.elapsed().as_secs_f64() * 1e3;
             let batched = card.device().step.can_batch_window();
             let shape = card.device().step.snapshot_shape();
             let mut host = CardHost {
@@ -307,11 +334,29 @@ pub(crate) fn start_with_sessions(
                 park,
                 active_h2d: None,
             };
+            let t_disk = Instant::now();
             if let Some(plan) = &disk {
                 host.open_disk(plan, &model.rope);
             }
+            let kv_disk_open_ms = t_disk.elapsed().as_secs_f64() * 1e3;
+            let t_pool = Instant::now();
             let (pooled, session) =
                 PooledSessions::new(host, DecodeSession::default(), seqs, allow_single)?;
+            let pooled_init_ms = t_pool.elapsed().as_secs_f64() * 1e3;
+            if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
+                let r = |v: f64| (v * 10.0).round() / 10.0;
+                eprintln!(
+                    "fifi: load_profile {}",
+                    serde_json::json!({
+                        "family": "qwen36",
+                        "phase": "serve_ready",
+                        "card_step_ms": r(card_step_ms),
+                        "kv_disk_open_ms": r(kv_disk_open_ms),
+                        "pooled_init_ms": r(pooled_init_ms),
+                        "total_ms": r(began.elapsed().as_secs_f64() * 1e3),
+                    })
+                );
+            }
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
                 "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
