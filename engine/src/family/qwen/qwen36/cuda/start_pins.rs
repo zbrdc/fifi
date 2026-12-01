@@ -135,6 +135,26 @@ fn make_takes_the_step_layout_from_the_loaded_weights() {
 }
 
 #[test]
+fn the_shared_start_checks_the_flags_and_reports_the_ignored_keys_before_the_tokenizer() {
+    // The twin of the plan-before-tokenizer pin above, for the default route. The shared start
+    // makes the same startup checks and prints the ignored-key lines before it reads the
+    // tokenizer, so the tokenizer pin's failure can shadow neither. Mutants "check moved after
+    // the load" and "report moved after the load" break this order pin.
+    let start = pinned(fn_section("fn start_shared_step("));
+    let checked = start
+        .find("check_start(settings)?")
+        .expect("the shared start checks the start");
+    let reported = start
+        .find("ignored_mlx_line(key))")
+        .expect("the shared start reports the ignored keys");
+    let tokenizer = start.find("TokenizerBundle::load").unwrap();
+    assert!(
+        checked < reported && reported < tokenizer,
+        "check {checked}, report {reported}, tokenizer {tokenizer}"
+    );
+}
+
+#[test]
 fn the_cuda_step_reports_the_admitted_pinned_store_limits() {
     let limits = pinned(section_of(
         include_str!("executor.rs"),

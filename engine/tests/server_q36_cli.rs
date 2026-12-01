@@ -349,6 +349,54 @@ fn a_complete_entry_starts_on_the_cuda_arm_and_stops_at_the_tokenizer_pin() {
     );
 }
 
+/// The order of the default CUDA start (the shared `LoopStep`), pinned on the position of the
+/// lines and not only on their presence: the ignored MLX keys are reported BEFORE the tokenizer
+/// pin's failure. The route line proves which path ran, so routing the same entry back to the
+/// specialist cannot pass this by accident.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn the_shared_step_start_reports_the_ignored_keys_before_the_tokenizer_pin() {
+    let options = serde_json::json!({"cache_limit_bytes": 1024, "prefill_chunk": 0});
+    let output = run(&config("127.0.0.1:0", Some(options)), &[]);
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let at = |line: &str| {
+        text.find(line)
+            .unwrap_or_else(|| panic!("{line:?} is absent: {text}"))
+    };
+    let route = at("execution path shared LoopStep");
+    let allocator = at("q36 cuda: cache_limit_bytes is an MLX allocator key and is ignored");
+    let chunk = at("q36 cuda: prefill_chunk is an MLX chunked-prefill key and is ignored");
+    let tokenizer = at("tokenizer.json is missing from the checkpoint directory");
+    assert!(
+        route < allocator && route < chunk && allocator < tokenizer && chunk < tokenizer,
+        "route {route}, allocator {allocator}, chunk {chunk}, tokenizer {tokenizer}"
+    );
+}
+
+/// The other half of that order: a misspelled admission flag stops the default CUDA start with
+/// its own message BEFORE the tokenizer is read. From 11-29, when the shared `LoopStep` became
+/// the default route, the tokenizer pin's failure shadowed the refusal.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn the_shared_step_start_refuses_a_bad_admission_flag_before_the_tokenizer_pin() {
+    let options = serde_json::json!({"kv_dtype": "q8", "capture": false});
+    let output = run(
+        &config("127.0.0.1:0", Some(options)),
+        &[("Q36_CUDA_KV8_STAGE_CONTEXT", "invalid")],
+    );
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let route = text
+        .find("execution path shared LoopStep")
+        .unwrap_or_else(|| panic!("no route line: {text}"));
+    let refused = text
+        .find("Q36_CUDA_KV8_STAGE_CONTEXT must be")
+        .unwrap_or_else(|| panic!("no refusal line: {text}"));
+    assert!(route < refused, "route {route}, refusal {refused}");
+    assert!(!text.contains("tokenizer.json is missing"), "{text}");
+}
+
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn a_complete_entry_with_a_missing_tokenizer_directory_stops_startup_and_names_the_file() {

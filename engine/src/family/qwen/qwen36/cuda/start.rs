@@ -1024,6 +1024,12 @@ pub(crate) fn start_shared_step(
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
     let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
+    // The specialist `start` makes the same checks and report before its tokenizer load: a
+    // misspelled admission flag is refused and an ignored MLX key named on either path.
+    check_start(settings)?;
+    for key in &settings.ignored_mlx_keys {
+        eprintln!("{}", ignored_mlx_line(key));
+    }
     let bundle =
         TokenizerBundle::load_for(&settings.tokenizer_dir, &tokenizer_pin()?, QWEN_PROTOCOL)?;
     let (gguf, _, note) = select_gguf_noted(&settings.artifact, allow_unpinned)?;
@@ -1951,6 +1957,13 @@ fn card_fit(
     Ok(Some((choice.variant, choice.plan)))
 }
 
+/// The startup checks both CUDA starts make before the tokenizer is read: a setting no CUDA
+/// start serves, or a misspelled admission flag, stops either path with the same message.
+fn check_start(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
+    check_cuda_serves(settings)?;
+    runtime_modes(settings)
+}
+
 /// The startup plan of settings: the same one `start` builds before it reads the card, so `start`
 /// and `check` refuse an EXL3 pack or a speculative window with the same message, before any
 /// weight is read.
@@ -1959,8 +1972,7 @@ fn startup_plan_of(
     verify: bool,
     allow_unpinned: bool,
 ) -> Result<StartupPlan, EngError> {
-    check_cuda_serves(settings)?;
-    let modes = runtime_modes(settings)?;
+    let modes = check_start(settings)?;
     let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
     if device_first {
         StartupPlan::new_device_first(settings, verify, allow_unpinned, modes)
