@@ -324,6 +324,125 @@ impl GgufWeights {
         self.check_len(tensor.shard())
     }
 
+    /// Default worker count for [`Self::read_range_parallel`].
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    pub(crate) const DEFAULT_READ_THREADS: usize = 4;
+
+    /// Upper bound on worker threads for [`Self::read_range_parallel`].
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    pub(crate) const MAX_READ_THREADS: usize = 8;
+
+    /// Minimum chunk size before [`Self::read_range_parallel`] spawns scoped worker threads.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    const PARALLEL_READ_MIN_BYTES: usize = 4 << 20;
+
+    /// Page-aligned stripe boundary for [`Self::read_range_parallel`].
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    const PARALLEL_READ_ALIGN: usize = 4096;
+
+    /// Like [`Self::read_range`], splitting large buffers across up to `threads` scoped workers
+    /// issuing concurrent `pread` (`read_exact_at`) calls against the same open shard descriptor.
+    ///
+    /// Falls back directly to [`Self::read_range`] when `threads <= 1` or `buf.len()` is below
+    /// `PARALLEL_READ_MIN_BYTES` (4 MiB). Preserves identical bounds checks and before/after
+    /// file-length validation.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    pub(crate) fn read_range_parallel(
+        &self,
+        name: &str,
+        offset: u64,
+        buf: &mut [u8],
+        threads: usize,
+    ) -> Result<(), EngError> {
+        self.read_range_parallel_with_min(name, offset, buf, threads, Self::PARALLEL_READ_MIN_BYTES)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    fn read_range_parallel_with_min(
+        &self,
+        name: &str,
+        offset: u64,
+        buf: &mut [u8],
+        threads: usize,
+        min_bytes: usize,
+    ) -> Result<(), EngError> {
+        let workers = threads.min(Self::MAX_READ_THREADS);
+        if workers <= 1 || buf.len() < min_bytes {
+            return self.read_range(name, offset, buf);
+        }
+        let tensor = self.tensor(name)?;
+        let len = buf.len() as u64;
+        let end = offset.checked_add(len);
+        if end.is_none_or(|end| end > tensor.byte_len()) {
+            return Err(EngError::BadRequest(format!(
+                "gguf: range of {len} bytes at offset {offset} lies outside tensor {name} of {} bytes",
+                tensor.byte_len()
+            )));
+        }
+        let at = tensor.abs_offset().checked_add(offset).ok_or_else(|| {
+            checkpoint(format!("tensor {name} offset {offset} overflows the file"))
+        })?;
+        self.check_len(tensor.shard())?;
+        let raw_chunk = buf.len().div_ceil(workers);
+        let chunk_size = raw_chunk
+            .div_ceil(Self::PARALLEL_READ_ALIGN)
+            .saturating_mul(Self::PARALLEL_READ_ALIGN)
+            .max(Self::PARALLEL_READ_ALIGN);
+        let file = &self.files[tensor.shard()];
+        if chunk_size >= buf.len() {
+            file.read_exact_at(buf, at)
+                .map_err(|e| read_error(name, &e))?;
+            return self.check_len(tensor.shard());
+        }
+        let mut pieces = buf.chunks_mut(chunk_size);
+        let first = pieces.next().expect("non-empty buffer");
+        let mut cur_at = at + first.len() as u64;
+        let read_err: Result<(), std::io::Error> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for piece in pieces {
+                let piece_at = cur_at;
+                cur_at += piece.len() as u64;
+                handles.push(scope.spawn(move || file.read_exact_at(piece, piece_at)));
+            }
+            let mut outcome = file.read_exact_at(first, at);
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => {
+                        if outcome.is_ok() {
+                            outcome = res;
+                        }
+                    }
+                    Err(_) => {
+                        if outcome.is_ok() {
+                            outcome = Err(std::io::Error::other("parallel reader thread panicked"));
+                        }
+                    }
+                }
+            }
+            outcome
+        });
+        read_err.map_err(|e| read_error(name, &e))?;
+        self.check_len(tensor.shard())
+    }
+
     /// Fills each buffer from its shard file at the given absolute offset, as `reads` lists
     /// `(shard, file offset, buffer)`. Every range must lie inside its shard's length when
     /// opened (`EngError::BadRequest` before any read otherwise). Each distinct shard's length
@@ -1157,6 +1276,65 @@ mod tests {
         expect_checkpoint::<()>(Err(read_error("w", &error)), "tensor w ends past");
         let error = std::io::Error::other("disk");
         expect_checkpoint::<()>(Err(read_error("w", &error)), "cannot read tensor w");
+    }
+
+    #[test]
+    fn read_range_parallel_matches_read_range_across_thread_counts_and_checks_errors() {
+        // 5 MiB + 140 bytes (valid F32 length) crosses PARALLEL_READ_MIN_BYTES (4 MiB) and leaves
+        // a non-page-aligned tail stripe.
+        let total: usize = (5 << 20) + 140;
+        let payload: Vec<u8> = (0..total)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write(&dir, &gguf(&[], &[entry("big", GgufType::F32, &payload)]));
+        let limits = GgufLimits {
+            max_header_bytes: 1 << 20,
+            max_tensor_bytes: 16 << 20,
+        };
+        let weights = GgufWeights::open(&path, limits, None).expect("open");
+
+        let mut baseline = vec![0u8; total];
+        weights.read_range("big", 0, &mut baseline).expect("serial");
+        assert_eq!(baseline, payload);
+
+        for threads in [0, 1, 2, GgufWeights::DEFAULT_READ_THREADS, GgufWeights::MAX_READ_THREADS, 16] {
+            let mut got = vec![0u8; total];
+            weights
+                .read_range_parallel("big", 0, &mut got, threads)
+                .unwrap_or_else(|e| panic!("threads={threads} failed: {e:?}"));
+            assert_eq!(got, baseline, "full read mismatch at threads={threads}");
+        }
+
+        // Unaligned sub-range with forced small min_bytes so multiple stripes run on small slices.
+        for (offset, len) in [(0u64, 9_001usize), (1_337, 25_003), (total as u64 - 16_385, 16_385)]
+        {
+            let mut want = vec![0u8; len];
+            weights.read_range("big", offset, &mut want).expect("serial sub");
+            for threads in [1, 2, 4, 8] {
+                let mut got = vec![0u8; len];
+                weights
+                    .read_range_parallel_with_min("big", offset, &mut got, threads, 8192)
+                    .expect("parallel sub");
+                assert_eq!(got, want, "offset={offset} len={len} threads={threads}");
+            }
+        }
+
+        // Out-of-bounds range is BadRequest, unknown tensor is Checkpoint.
+        let oob = weights.read_range_parallel_with_min("big", total as u64 - 10, &mut [0u8; 32], 4, 1);
+        assert!(matches!(oob, Err(EngError::BadRequest(_))), "{oob:?}");
+        expect_checkpoint(
+            weights.read_range_parallel_with_min("missing", 0, &mut [0u8; 16], 4, 1),
+            "tensor missing is not in the file",
+        );
+
+        // File truncation after open fails with Checkpoint, matching read_range.
+        let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        truncated.set_len(64).unwrap();
+        expect_checkpoint(
+            weights.read_range_parallel("big", 0, &mut vec![0u8; total], 4),
+            "file length changed",
+        );
     }
 
     /// Per-tensor type inventory of a real file, for the kernel-routing

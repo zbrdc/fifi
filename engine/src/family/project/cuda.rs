@@ -460,15 +460,27 @@ pub(crate) struct CudaProjector {
     oom_retries: Cell<u32>,
 }
 
+/// Parallel `pread` worker count for large weight chunks (`FIFI_LOAD_READ_THREADS`, clamped
+/// `1..=8`, default `4`). `1` forces single-threaded `read_range`.
+fn load_read_threads() -> usize {
+    std::env::var("FIFI_LOAD_READ_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, GgufWeights::MAX_READ_THREADS))
+        .unwrap_or(GgufWeights::DEFAULT_READ_THREADS)
+}
+
 /// What the weight load path reads from its owner: the context that
-/// allocates, the upload chunk limit, the device's load policy flag, and
-/// the out-of-memory retry budget. [`CudaProjector`] supplies its own; a
-/// [`BorrowedLoader`] runs the same functions over a caller's context.
+/// allocates, the upload chunk limit, the device's load policy flag,
+/// the out-of-memory retry budget, and the parallel read thread count.
+/// [`CudaProjector`] supplies its own; a [`BorrowedLoader`] runs the same
+/// functions over a caller's context.
 pub(crate) struct LoadKnobs<'a> {
     context: &'a CudaContext,
     chunk_limit: usize,
     integrated: bool,
     oom_retries: &'a Cell<u32>,
+    read_threads: usize,
 }
 
 /// One sliced load over a borrowed context: the per-card loads of the
@@ -497,6 +509,7 @@ impl<'a> BorrowedLoader<'a> {
             chunk_limit: self.chunk_limit,
             integrated: self.integrated,
             oom_retries: &self.oom_retries,
+            read_threads: load_read_threads(),
         }
     }
 
@@ -682,6 +695,7 @@ impl CudaProjector {
             chunk_limit: self.chunk_limit,
             integrated: self.integrated,
             oom_retries: &self.oom_retries,
+            read_threads: load_read_threads(),
         }
     }
 
@@ -1763,6 +1777,7 @@ fn transfer(
             "fifi: load_profile {}",
             serde_json::json!({
                 "phase": "borrowed_loader",
+                "read_threads": knobs.read_threads,
                 "total_tensors": tensors.len(),
                 "native_tensors": p.tensors,
                 "native_bytes": p.bytes,
@@ -1858,7 +1873,12 @@ fn upload_fused_inproj(
                 // take is bounded by the REMAINING destination, not buf.len(): a chunk
                 // that crosses into a later source must not overrun the slice (F2).
                 let take = (buf.len() - filled).min((len - offset) as usize);
-                weights.read_range(name, offset, &mut buf[filled..filled + take])?;
+                weights.read_range_parallel(
+                    name,
+                    offset,
+                    &mut buf[filled..filled + take],
+                    knobs.read_threads,
+                )?;
                 filled += take;
                 if filled == buf.len() {
                     return Ok(());
@@ -1961,7 +1981,7 @@ fn upload_quant(
             let weight = knobs
                 .context
                 .upload_tiled(quant, knobs.chunk_limit, &mut |at, buf| {
-                    weights.read_range(name, at as u64, buf)
+                    weights.read_range_parallel(name, at as u64, buf, knobs.read_threads)
                 })?;
             Ok(CudaWeight::Tiled {
                 name: name.to_owned(),
@@ -1974,7 +1994,7 @@ fn upload_quant(
             let weight = knobs
                 .context
                 .upload_native(quant, knobs.chunk_limit, &mut |at, buf| {
-                    weights.read_range(name, at as u64, buf)
+                    weights.read_range_parallel(name, at as u64, buf, knobs.read_threads)
                 })?
                 .with_experts(experts);
             Ok(CudaWeight::Native {
@@ -2027,7 +2047,7 @@ fn upload_quant_sliced(
     let reader = SliceReader::new(&slice.segments);
     let mut fill = |at, buf: &mut [u8]| {
         reader.fill(at as u64, buf, &mut |offset, part| {
-            weights.read_range(name, offset, part)
+            weights.read_range_parallel(name, offset, part, knobs.read_threads)
         })
     };
     let weight = if mapped {
