@@ -75,18 +75,19 @@ fn l2_den(
 /// Whether the flash-delta gated rule replaces the recurrent kernel. DEFAULT ON
 /// since the gates passed (cohort: dNLL -0.000281, top-1 98.534%, KL 0.003540; robust
 /// depths: KL 2-4e-6, top-1 8/8; the T >= 16 threshold keeps decode identical): set
-/// `Q36_FLASH_DELTA=0` as the kill switch. The chunked WY-form kernel (4.1x) runs for
-/// T >= 16; the recurrent kernel serves decode.
+/// `Q36_FLASH_DELTA=0` / `false` / `off` / `no` as the kill switch. The chunked WY-form kernel
+/// (4.1x) runs for T >= 16; the recurrent kernel serves decode.
 fn flash_delta_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("Q36_FLASH_DELTA").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| crate::env_switch::rollback_default_on("Q36_FLASH_DELTA"))
 }
 
 /// Whether the fused prefill kernels replace the composite ops. Default ON (every kernel is
-/// bit-exact in isolation, and all gates passed); `Q36_FUSED_PREFILL=0` is the kill switch.
-pub(super) fn fused_prefill_enabled() -> bool {
+/// bit-exact in isolation, and all gates passed); `Q36_FUSED_PREFILL=0` / `false` / `off` / `no`
+/// is the kill switch.
+pub(in crate::family::qwen::qwen36::resident) fn fused_prefill_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("Q36_FUSED_PREFILL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::env_switch::rollback_default_on("Q36_FUSED_PREFILL"))
 }
 
 /// The gated delta rule over a chunk of `T` tokens as one call of the gated delta kernel.

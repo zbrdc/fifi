@@ -40,12 +40,12 @@ pub(crate) type ControllerBatchOutputs = Vec<[[Vec<f32>; 2]; 3]>;
 
 pub(crate) fn batch_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_BATCH").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_METAL_INKLING_BATCH"))
 }
 
 pub(crate) fn fused_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_FUSED_MOE").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_METAL_INKLING_FUSED_MOE"))
 }
 
 /// Expert-grouped multi-row MoE prefill (default-on for qualified native Metal prefill;

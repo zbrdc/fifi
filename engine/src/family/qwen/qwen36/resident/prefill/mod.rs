@@ -10,6 +10,7 @@
 mod attn;
 mod conv;
 mod delta;
+pub(super) use delta::fused_prefill_enabled;
 mod moe;
 #[cfg(test)]
 mod parity;

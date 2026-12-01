@@ -35,8 +35,9 @@ pub(crate) type ExportedVisitConvs = Vec<[Vec<Vec<f32>>; 4]>;
 
 pub(crate) fn resident_decode_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_RESIDENT_DECODE").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| {
+        crate::env_switch::rollback_default_on("FIFI_METAL_INKLING_RESIDENT_DECODE")
+    })
 }
 
 /// Model geometry and math constants passed from `CpuForward` into the resident Metal decode step.

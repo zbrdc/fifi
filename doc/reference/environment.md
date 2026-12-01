@@ -53,9 +53,9 @@ Read by `enginesrv serve` when `--model` is a name, and by the model page of the
 | `FIFI_INKLING2_MINI_MLX` | off | Set to `1` for experimental [Inkling 2 Mini text serving](../how-to/inkling.md) on Apple Silicon. |
 | `FIFI_Q36_MLX_DISK_EXPERTS` | automatic | Where Qwen3.6 keeps routed experts (`1` forces disk streaming, `0` forces residency, unset chooses automatically from the budget). |
 | `Q36_CACHE_LIMIT` | none | Fallback for `cache_limit_bytes`, in bytes. |
-| `Q36_FUSED_PREFILL` | on | Fused kernels for prompt processing. Only `0` turns them off. |
+| `Q36_FUSED_PREFILL` | on | Fused kernels for prompt processing (`0`, `false`, `off`, or `no` turn them off). |
 | `Q36_FLASH_PREFILL` | on | Fused flash-prefill kernel for composite prefix attention. `0` turns it off. |
-| `Q36_FLASH_DELTA` | on | Flash-delta chunked WY-form kernel for prefill chunks >= 16 rows. `0` turns it off. |
+| `Q36_FLASH_DELTA` | on | Flash-delta chunked WY-form kernel for prefill chunks >= 16 rows (`0`, `false`, `off`, or `no` turn it off). |
 
 ## NVIDIA CUDA (Qwen3.6, Flash-Next, Bolt)
 

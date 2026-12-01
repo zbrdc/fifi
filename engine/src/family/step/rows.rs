@@ -1862,10 +1862,7 @@ impl Device for Cuda {
     }
 
     fn moe_fused_swiglu_serves(io: &StepIo<'_, Cuda>, gate: &str, up: &str) -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED
-            .get_or_init(|| std::env::var("FIFI_CUDA_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
-        if !enabled {
+        if !super::moe::fused_moe_swiglu_enabled() {
             return false;
         }
         let (Ok(g), Ok(u)) = (io.native(gate), io.native(up)) else {

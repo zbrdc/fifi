@@ -667,14 +667,17 @@ pub(super) fn run_shared_cuda(
 
 /// Whether `gate` and `up` native stacks support the fused in-house SwiGLU expert matvec.
 #[cfg(feature = "native-cuda")]
+pub(super) fn fused_moe_swiglu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_FUSED_MOE_SWIGLU"))
+}
+
+#[cfg(feature = "native-cuda")]
 pub(super) fn fused_swiglu_serves_weights(
     gate: &crate::kernels::cuda::NativeWeight,
     up: &crate::kernels::cuda::NativeWeight,
 ) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled =
-        *ENABLED.get_or_init(|| std::env::var("FIFI_CUDA_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
-    enabled
+    fused_moe_swiglu_enabled()
         && gate.quant() == up.quant()
         && gate.k() == up.k()
         && gate.n_rows() == up.n_rows()

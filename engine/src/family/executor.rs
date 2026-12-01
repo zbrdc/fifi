@@ -104,13 +104,7 @@ pub(crate) enum PrefillPairOutcome {
 pub(crate) const ASYNC_DISK_PROMOTE_VAR: &str = "FIFI_ASYNC_DISK_PROMOTE";
 
 pub(crate) fn async_disk_promote_enabled() -> bool {
-    match std::env::var(ASYNC_DISK_PROMOTE_VAR).ok().as_deref() {
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        None => true,
-    }
+    crate::env_switch::rollback_default_on(ASYNC_DISK_PROMOTE_VAR)
 }
 
 /// Opt-in per-request prefix save/restore timing trace (`FIFI_PREFIX_RESTORE_TIMING=1`).

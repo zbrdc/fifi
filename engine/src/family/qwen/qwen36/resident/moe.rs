@@ -66,10 +66,9 @@ pub(super) fn dense_rows(
 }
 
 /// Whether the fused prefill kernels replace the composite ops. Default ON after their gate
-/// passed; Q36_FUSED_PREFILL=0 is the kill switch.
+/// passed; `Q36_FUSED_PREFILL=0` / `false` / `off` / `no` is the kill switch.
 pub(super) fn fused_prefill() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("Q36_FUSED_PREFILL").is_none_or(|v| v != "0"))
+    super::prefill::fused_prefill_enabled()
 }
 
 /// The shared expert of one row `[1, H]` or of a whole row stack `[B, H]`: the
