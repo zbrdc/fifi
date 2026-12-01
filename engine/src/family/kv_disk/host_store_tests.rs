@@ -127,12 +127,16 @@ const PATIENT: fn(u64, Option<f64>) -> std::time::Duration =
     |_, _| std::time::Duration::from_secs(300);
 
 fn open(dir: &std::path::Path, retained: usize) -> HostStoreDisk {
+    use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, with_test_probe_rate};
     let resolved = Resolved {
         dir: dir.join("cache"),
         quota_bytes: 1 << 30,
         host_bytes: None,
     };
-    HostStoreDisk::open("fake", &resolved, "test", &load(), retained).expect("the tier opens")
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        HostStoreDisk::open("fake", &resolved, "test", &load(), retained)
+    })
+    .expect("the tier opens")
 }
 
 fn pump_until_idle(disk: &mut HostStoreDisk) {
@@ -405,7 +409,11 @@ fn an_opened_tier_takes_the_bound_the_plan_resolved() {
             quota_bytes: 1 << 30,
             host_bytes: bound,
         };
-        let disk = HostStoreDisk::open("fake", &resolved, "test", &load(), 2).unwrap();
+        let disk = crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || HostStoreDisk::open("fake", &resolved, "test", &load(), 2),
+        )
+        .unwrap();
         assert_eq!(disk.host_bytes, bound);
     }
 }

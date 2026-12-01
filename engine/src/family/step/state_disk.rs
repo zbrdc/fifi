@@ -1364,12 +1364,15 @@ mod tests {
     const NUMERIC: &str = "card-step kv int8-g32; rope test";
 
     fn open_with_load(dir: &Path, load: &LoadIdentity) -> Option<HostStoreDisk> {
+        use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, with_test_probe_rate};
         let resolved = Resolved {
             dir: dir.join("cache"),
             quota_bytes: 1 << 30,
             host_bytes: None,
         };
-        let mut disk = HostStoreDisk::open(TIER_LABEL, &resolved, "test", load, 2)?;
+        let mut disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+            HostStoreDisk::open(TIER_LABEL, &resolved, "test", load, 2)
+        })?;
         disk.tier.cache.set_min_free(0);
         Some(disk)
     }

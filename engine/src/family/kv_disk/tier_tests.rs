@@ -56,7 +56,11 @@ fn load() -> LoadIdentity {
 }
 
 fn tier(dir: &std::path::Path) -> DiskTier {
-    let (cache, _) = KvDisk::open(&dir.join("cache"), 1 << 30, &load()).unwrap();
+    let (cache, _) =
+        super::super::with_test_probe_rate(super::super::HEALTHY_TEST_PROBE_RATE_BPS, || {
+            KvDisk::open(&dir.join("cache"), 1 << 30, &load())
+        })
+        .unwrap();
     DiskTier::new("test engine", cache, 2)
 }
 
@@ -488,7 +492,11 @@ fn anti_thrash_eviction_storm_triggers_cooldown_and_blocks_background_spills() {
     let dir = tempfile::tempdir().unwrap();
     // Tight quota (~64 KiB = room for ~1-2 entries of ~30 KiB each incl. manifest/envelopes)
     // triggers evictions on every new distinct entry written after the first 1-2.
-    let (cache, _) = KvDisk::open(&dir.path().join("tight"), 64 * 1024, &load()).unwrap();
+    let (cache, _) =
+        super::super::with_test_probe_rate(super::super::HEALTHY_TEST_PROBE_RATE_BPS, || {
+            KvDisk::open(&dir.path().join("tight"), 64 * 1024, &load())
+        })
+        .unwrap();
     let mut tier = DiskTier::new("tight engine", cache, 2);
     // Write up to 8 distinct entries -> causes >= 4 evictions and > quota/2 bytes written in < 60 s.
     for seed in 1u32..=8 {
@@ -525,7 +533,11 @@ fn anti_thrash_high_quota_occupancy_drops_periodic_spills_only() {
     // fit comfortably under the per-write reservation bound while occupying ~80% (>= 75% threshold).
     let measure_dir = dir.path().join("measure");
     let entry_bytes = {
-        let (cache, _) = KvDisk::open(&measure_dir, 1 << 20, &load()).unwrap();
+        let (cache, _) =
+            super::super::with_test_probe_rate(super::super::HEALTHY_TEST_PROBE_RATE_BPS, || {
+                KvDisk::open(&measure_dir, 1 << 20, &load())
+            })
+            .unwrap();
         let mut t = DiskTier::new("measure", cache, 2);
         t.enqueue(held(key(1_100, 1), Capture::Tip, Reason::Watermark, 1));
         pump_until_idle(&mut t);
@@ -533,7 +545,11 @@ fn anti_thrash_high_quota_occupancy_drops_periodic_spills_only() {
     };
     assert!(entry_bytes > 0);
     let tight_quota = entry_bytes * 2 + entry_bytes / 2;
-    let (cache, _) = KvDisk::open(&dir.path().join("full"), tight_quota, &load()).unwrap();
+    let (cache, _) =
+        super::super::with_test_probe_rate(super::super::HEALTHY_TEST_PROBE_RATE_BPS, || {
+            KvDisk::open(&dir.path().join("full"), tight_quota, &load())
+        })
+        .unwrap();
     let mut tier = DiskTier::new("full engine", cache, 2);
     tier.enqueue(held(key(1_100, 1), Capture::Tip, Reason::Watermark, 1));
     pump_until_idle(&mut tier);
@@ -575,4 +591,75 @@ fn recent_hits_preserve_distinct_concurrent_disk_restores() {
     assert_eq!(h1.bytes, 100);
     assert_eq!(h2.bytes, 200);
     assert!(tier.take_hit(33_000).is_none());
+}
+
+#[test]
+fn slow_disk_probe_throttles_periodic_only_while_healthy_probe_admits_all_and_reports_health() {
+    use super::super::{
+        CONCURRENT_READ_RATE_FLOOR, HEALTHY_TEST_PROBE_RATE_BPS, with_test_probe_rate,
+    };
+    use super::{HEALTHY_DEFAULT_PROBE_FLOOR_BPS, SLOW_DISK_PERIODIC_FLOOR_BPS};
+
+    // 1. Sub-50 MiB/s probe throttles background Periodic spills (the failure mode under
+    //    ambient disk contention) while still admitting Watermark Tips and marking drive unhealthy.
+    let dir_slow = tempfile::tempdir().unwrap();
+    let (cache_slow, _) = with_test_probe_rate(SLOW_DISK_PERIODIC_FLOOR_BPS - 1.0, || {
+        KvDisk::open(&dir_slow.path().join("cache"), 1 << 30, &load())
+    })
+    .unwrap();
+    let mut slow_tier = DiskTier::new("slow engine", cache_slow, 2);
+    assert!(!slow_tier.is_healthy_for_default_enable());
+    assert_eq!(slow_tier.cache.max_concurrent_async_reads(), 1);
+    slow_tier.enqueue(held(key(1_100, 1), Capture::Periodic, Reason::Watermark, 1));
+    assert!(slow_tier.queued.is_empty());
+    assert_eq!(slow_tier.counters.throttled, 1);
+    slow_tier.enqueue(held(key(1_100, 2), Capture::Tip, Reason::Watermark, 2));
+    assert_eq!(slow_tier.queued.len(), 1);
+
+    // 2. Between 50 MiB/s and 100 MiB/s: Periodic spills run, default-on health remains false.
+    let dir_mid = tempfile::tempdir().unwrap();
+    let (cache_mid, _) = with_test_probe_rate(HEALTHY_DEFAULT_PROBE_FLOOR_BPS - 1.0, || {
+        KvDisk::open(&dir_mid.path().join("cache"), 1 << 30, &load())
+    })
+    .unwrap();
+    let mut mid_tier = DiskTier::new("mid engine", cache_mid, 2);
+    assert!(!mid_tier.is_healthy_for_default_enable());
+    assert_eq!(mid_tier.cache.max_concurrent_async_reads(), 1);
+    mid_tier.enqueue(held(key(1_100, 3), Capture::Periodic, Reason::Watermark, 3));
+    assert_eq!(mid_tier.queued.len(), 1);
+
+    // 3. Concurrent-read threshold boundary (250 MiB/s) & full healthy test rate (500 MiB/s).
+    let dir_sub_read = tempfile::tempdir().unwrap();
+    let (cache_sub_read, _) = with_test_probe_rate(CONCURRENT_READ_RATE_FLOOR - 1.0, || {
+        KvDisk::open(&dir_sub_read.path().join("cache"), 1 << 30, &load())
+    })
+    .unwrap();
+    let mut sub_read_tier = DiskTier::new("sub-read engine", cache_sub_read, 2);
+    assert!(sub_read_tier.is_healthy_for_default_enable());
+    assert_eq!(sub_read_tier.cache.max_concurrent_async_reads(), 1);
+
+    let dir_fast = tempfile::tempdir().unwrap();
+    let (cache_fast, _) = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        KvDisk::open(&dir_fast.path().join("cache"), 1 << 30, &load())
+    })
+    .unwrap();
+    let mut fast_tier = DiskTier::new("fast engine", cache_fast, 2);
+    assert!(fast_tier.is_healthy_for_default_enable());
+    assert_eq!(fast_tier.cache.max_concurrent_async_reads(), 2);
+    fast_tier.enqueue(held(key(1_100, 4), Capture::Periodic, Reason::Watermark, 4));
+    assert_eq!(fast_tier.queued.len(), 1);
+}
+
+#[test]
+fn with_test_probe_rate_restores_previous_value_even_on_panic() {
+    use super::super::{TEST_PROBE_RATE, with_test_probe_rate};
+    assert_eq!(TEST_PROBE_RATE.with(|cell| cell.get()), None);
+    let panicked = std::panic::catch_unwind(|| {
+        with_test_probe_rate(123.0 * 1024.0 * 1024.0, || {
+            assert!(TEST_PROBE_RATE.with(|cell| cell.get()).is_some());
+            panic!("simulated failure inside test closure");
+        });
+    });
+    assert!(panicked.is_err());
+    assert_eq!(TEST_PROBE_RATE.with(|cell| cell.get()), None);
 }

@@ -2605,21 +2605,26 @@ mod query_scale_tests {
         );
 
         // Open with explicit kv_cache, spill Periodic checkpoint, drain cleanly.
-        let mut tier = open_serial_disk_tier(
-            "inkling2",
-            "inkling2",
-            "inkling2.text",
-            "cpu.reference",
-            Some(&kv_cfg),
-            true,
-            "weights-a".into(),
-            &text_id,
-            &shape,
-            spec.context,
-            &PositionEncoding::Relative,
-            512,
-            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
-            false,
+        let mut tier = crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || {
+                open_serial_disk_tier(
+                    "inkling2",
+                    "inkling2",
+                    "inkling2.text",
+                    "cpu.reference",
+                    Some(&kv_cfg),
+                    true,
+                    "weights-a".into(),
+                    &text_id,
+                    &shape,
+                    spec.context,
+                    &PositionEncoding::Relative,
+                    512,
+                    "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
+                    false,
+                )
+            },
         )
         .expect("open tier")
         .expect("tier on");
@@ -2630,21 +2635,26 @@ mod query_scale_tests {
         drop(tier);
 
         // Reopen with mismatched DSpark draft digest -> must NOT hit.
-        let mut wrong_draft = open_serial_disk_tier(
-            "inkling2",
-            "inkling2",
-            "inkling2.text",
-            "cpu.reference",
-            Some(&kv_cfg),
-            true,
-            "weights-a".into(),
-            &text_id,
-            &shape,
-            spec.context,
-            &PositionEncoding::Relative,
-            512,
-            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d2".into(),
-            false,
+        let mut wrong_draft = crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || {
+                open_serial_disk_tier(
+                    "inkling2",
+                    "inkling2",
+                    "inkling2.text",
+                    "cpu.reference",
+                    Some(&kv_cfg),
+                    true,
+                    "weights-a".into(),
+                    &text_id,
+                    &shape,
+                    spec.context,
+                    &PositionEncoding::Relative,
+                    512,
+                    "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d2".into(),
+                    false,
+                )
+            },
         )
         .expect("open wrong draft")
         .expect("tier on");
@@ -2652,21 +2662,26 @@ mod query_scale_tests {
         drop(wrong_draft);
 
         // Reopen with matching identity -> bit-exact restore of visits + convs + DSpark features.
-        let mut reopened = open_serial_disk_tier(
-            "inkling2",
-            "inkling2",
-            "inkling2.text",
-            "cpu.reference",
-            Some(&kv_cfg),
-            true,
-            "weights-a".into(),
-            &text_id,
-            &shape,
-            spec.context,
-            &PositionEncoding::Relative,
-            512,
-            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
-            false,
+        let mut reopened = crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || {
+                open_serial_disk_tier(
+                    "inkling2",
+                    "inkling2",
+                    "inkling2.text",
+                    "cpu.reference",
+                    Some(&kv_cfg),
+                    true,
+                    "weights-a".into(),
+                    &text_id,
+                    &shape,
+                    spec.context,
+                    &PositionEncoding::Relative,
+                    512,
+                    "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
+                    false,
+                )
+            },
         )
         .expect("reopen")
         .expect("tier on");

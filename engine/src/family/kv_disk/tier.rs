@@ -43,9 +43,9 @@ const THRASH_COOLDOWN: Duration = Duration::from_secs(30);
 const THRASH_EVICTION_THRESHOLD: u64 = 4;
 /// Minimum write throughput (50 MiB/s) required to allow background `Periodic` spills; slower or
 /// severely throttled drives skip periodic intermediates and persist tips only.
-const SLOW_DISK_PERIODIC_FLOOR_BPS: f64 = 50.0 * 1024.0 * 1024.0;
+pub(super) const SLOW_DISK_PERIODIC_FLOOR_BPS: f64 = 50.0 * 1024.0 * 1024.0;
 /// Minimum startup probe throughput (100 MiB/s) required to report a drive healthy for default-on.
-const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
+pub(super) const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
 
 #[derive(Default)]
 struct ThrashGuard {
@@ -275,7 +275,7 @@ impl DiskTier {
     }
 
     /// Whether this drive meets the healthy throughput and state thresholds for default-on
-    /// disk caching (probe rate >= 150 MiB/s, non-zero quota, not paused or thrash-throttled).
+    /// disk caching (probe rate >= 100 MiB/s, non-zero quota, not paused or thrash-throttled).
     pub(crate) fn is_healthy_for_default_enable(&mut self) -> bool {
         let now = Instant::now();
         self.cache.quota_bytes() > 0
@@ -786,7 +786,7 @@ impl DiskTier {
             if quota > 0 && used.saturating_mul(4) >= quota.saturating_mul(3) {
                 return true;
             }
-            // 3. Slow/nearly-full drive filter: skip periodic spills below 100 MiB/s write rate.
+            // 3. Slow/nearly-full drive filter: skip periodic spills below 50 MiB/s write rate.
             if self.cache.write_rate().0 < SLOW_DISK_PERIODIC_FLOOR_BPS {
                 return true;
             }

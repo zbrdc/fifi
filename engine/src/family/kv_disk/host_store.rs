@@ -1362,7 +1362,11 @@ mod async_promote_tests {
             quota_bytes: 64 * 1024 * 1024,
             host_bytes: None,
         };
-        HostStoreDisk::open("async-test", &resolved, "test", &load_id(), 4).expect("open disk")
+        crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || HostStoreDisk::open("async-test", &resolved, "test", &load_id(), 4),
+        )
+        .expect("open disk")
     }
 
     fn seed_entry(

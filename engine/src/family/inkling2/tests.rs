@@ -215,21 +215,26 @@ fn inkling_latency_aware_restore_selects_cold_on_short_prompt_and_nvme_on_long_c
         dir: Some(dir.path().join("full-kv")),
         quota_bytes: Some(4 << 30),
     };
-    let mut full_tier = open_serial_disk_tier(
-        "inkling2",
-        "inkling2",
-        "inkling2.text",
-        "cuda.single-card",
-        Some(&kv_cfg),
-        true,
-        "inkling-weights".into(),
-        &text_id,
-        &full_shape,
-        65_536,
-        &PositionEncoding::Relative,
-        1,
-        "inkling2-cuda".into(),
-        false,
+    let mut full_tier = crate::family::kv_disk::with_test_probe_rate(
+        crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+        || {
+            open_serial_disk_tier(
+                "inkling2",
+                "inkling2",
+                "inkling2.text",
+                "cuda.single-card",
+                Some(&kv_cfg),
+                true,
+                "inkling-weights".into(),
+                &text_id,
+                &full_shape,
+                65_536,
+                &PositionEncoding::Relative,
+                1,
+                "inkling2-cuda".into(),
+                false,
+            )
+        },
     )
     .unwrap()
     .expect("explicit tier opens");
@@ -274,21 +279,26 @@ fn inkling_latency_aware_restore_selects_cold_on_short_prompt_and_nvme_on_long_c
         dir: Some(dir.path().join("scaled-kv")),
         quota_bytes: Some(1 << 30),
     };
-    let mut tier = open_serial_disk_tier(
-        "inkling2",
-        "inkling2",
-        "inkling2.text",
-        "cuda.single-card",
-        Some(&scaled_kv_cfg),
-        true,
-        "inkling-scaled".into(),
-        &text_id,
-        &scaled_shape,
-        8_192,
-        &PositionEncoding::Relative,
-        1,
-        "inkling2-cuda-scaled".into(),
-        false,
+    let mut tier = crate::family::kv_disk::with_test_probe_rate(
+        crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+        || {
+            open_serial_disk_tier(
+                "inkling2",
+                "inkling2",
+                "inkling2.text",
+                "cuda.single-card",
+                Some(&scaled_kv_cfg),
+                true,
+                "inkling-scaled".into(),
+                &text_id,
+                &scaled_shape,
+                8_192,
+                &PositionEncoding::Relative,
+                1,
+                "inkling2-cuda-scaled".into(),
+                false,
+            )
+        },
     )
     .unwrap()
     .expect("scaled tier opens");
@@ -303,7 +313,7 @@ fn inkling_latency_aware_restore_selects_cold_on_short_prompt_and_nvme_on_long_c
         StateSnapshot::from_parts(scaled_shape.clone(), 4_499, vec![0xA5u8; long_bytes]).unwrap();
     assert!(tier.spill_snapshot(&short_prompt[..1_200], SaveKind::Tip, short_snap));
     assert!(tier.spill_snapshot(&long_prompt[..4_500], SaveKind::Tip, long_snap.clone()));
-    let drain = tier.drain_pending();
+    let drain = tier.drain_pending_with_bound(&|_, _| std::time::Duration::from_secs(240));
     assert!(drain.persisted && !drain.failed_or_timed_out);
 
     // Calibrate prefill (4.0 tok/ms) and restore (10,000 B/ms): on the 1,280-token prompt, fixed

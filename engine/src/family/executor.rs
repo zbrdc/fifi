@@ -2623,8 +2623,11 @@ mod tests {
             template: format!("tpl-{tag}").into(),
         };
         let identity = load_identity(&prefix_id, &shape, contract, format!("step-{tag}"));
-        let mut disk = HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4)
-            .expect("disk tier opens");
+        let mut disk = crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4),
+        )
+        .expect("disk tier opens");
         disk.tier.cache.set_min_free(0);
         StepDiskTier::new(disk, layout, plan, part_lengths).expect("step disk tier")
     }

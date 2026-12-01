@@ -793,6 +793,37 @@ fn probe_direct_io_with(dir: &Path, now_secs: u64, ttl_secs: u64) -> Result<(f64
     Ok((rate, false))
 }
 
+/// Synthetic startup direct-I/O probe rate (500 MiB/s) representing healthy NVMe when unit tests
+/// inject deterministic probe throughput instead of benchmarking shared-host NVMe write speed.
+#[cfg(test)]
+pub(crate) const HEALTHY_TEST_PROBE_RATE_BPS: f64 = 500.0 * 1024.0 * 1024.0;
+
+#[cfg(test)]
+thread_local! {
+    /// Optional synthetic `probe_rate` (`bytes/sec`) injected for deterministic `#[cfg(test)]` runs.
+    static TEST_PROBE_RATE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `body` with an injected startup `probe_rate` (`bytes/sec`), avoiding live `O_DIRECT`
+/// scratch-write benchmarking in [`KvDisk::open`] while preserving all production thresholds.
+#[cfg(test)]
+pub(crate) fn with_test_probe_rate<T>(rate_bps: f64, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<f64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PROBE_RATE.with(|cell| cell.set(self.0));
+        }
+    }
+    let clamped = if rate_bps.is_finite() {
+        rate_bps.max(WRITE_RATE_FLOOR)
+    } else {
+        WRITE_RATE_FLOOR
+    };
+    let prev = TEST_PROBE_RATE.with(|cell| cell.replace(Some(clamped)));
+    let _guard = Reset(prev);
+    body()
+}
+
 impl KvDisk {
     /// Opens (or creates) the cache under `dir` for this load. Entries of other loads stay and
     /// age out by use order; entries that fail to parse or lack an object are removed.
@@ -809,7 +840,16 @@ impl KvDisk {
         let lock = lock_dir(dir)?;
         let dir =
             std::fs::canonicalize(dir).map_err(|e| io_err("resolving the cache directory", e))?;
-        let probe_rate = probe_direct_io_cached(&dir)?;
+        let probe_rate = {
+            #[cfg(test)]
+            let fake = TEST_PROBE_RATE.with(|cell| cell.get());
+            #[cfg(not(test))]
+            let fake: Option<f64> = None;
+            match fake {
+                Some(rate) => rate,
+                None => probe_direct_io_cached(&dir)?,
+            }
+        };
         let root = DiskRoot::open_or_create(&dir, credential_scope(), billing_engine())
             .map_err(|e| format!("opening the cache root: {e}"))?;
         let identity = load.record();
