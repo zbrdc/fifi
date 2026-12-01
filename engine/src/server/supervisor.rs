@@ -585,12 +585,21 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
     true
 }
 
-/// A shared agent for the worker polls and the proxy: loopback only,
-/// short connect timeout, so a wedged worker answers failure instead
-/// of holding a health task.
+/// A shared agent for the worker polls: loopback only, short connect
+/// timeout, so a wedged worker answers failure instead of holding a health task.
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(5)))
+        .build()
+        .into()
+}
+
+/// Forwarding agent for proxied HTTP requests: keeps worker 4xx/5xx responses
+/// intact instead of turning them into transport errors (HTTP 502).
+fn proxy_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
         .build()
         .into()
 }
@@ -790,7 +799,7 @@ async fn forward(
             key,
             body,
         } = request_line;
-        let agent = agent();
+        let agent = proxy_agent();
         let mut request = agent.post(&url);
         if let Some(value) = &content_type {
             request = request.header("content-type", value.as_str());
@@ -815,14 +824,20 @@ async fn forward(
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         Ok::<_, String>((
             status,
             content_type,
+            retry_after,
             Box::new(response.into_body().into_reader()) as Box<dyn Read + Send>,
         ))
     })
     .await;
-    let (status, content_type, reader) = match answer {
+    let (status, content_type, retry_after, reader) = match answer {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) => {
             return worker_error(
@@ -869,6 +884,9 @@ async fn forward(
     let mut response = Response::builder().status(status);
     if let Some(value) = content_type {
         response = response.header(header::CONTENT_TYPE, value);
+    }
+    if let Some(value) = retry_after {
+        response = response.header(header::RETRY_AFTER, value);
     }
     response
         .body(Body::from_stream(stream))
@@ -1290,6 +1308,125 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
         // The bound session rebound: its binding dropped with the stop.
         assert_eq!(state.session_binding("s1"), None);
+    }
+
+    /// Starts a tiny loopback stub that answers every POST with a fixed status,
+    /// optional `Retry-After` header, and JSON body so proxy error forwarding can
+    /// be verified independently of worker business logic.
+    async fn status_stub_worker(
+        status: StatusCode,
+        retry_after: Option<&'static str>,
+        body: Value,
+    ) -> String {
+        use axum::{Router, routing::post};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let body = body.clone();
+                async move {
+                    let mut builder = Response::builder()
+                        .status(status)
+                        .header(header::CONTENT_TYPE, "application/json");
+                    if let Some(ra) = retry_after {
+                        builder = builder.header(header::RETRY_AFTER, ra);
+                    }
+                    builder
+                        .body(Body::from(body.to_string()))
+                        .expect("stub response")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind status stub");
+        let addr = listener.local_addr().expect("stub addr").to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_worker_4xx_validation_error_is_forwarded_verbatim_not_502() {
+        let addr = worker_server(testkit::script("unused")).await;
+        let state = front_with_worker(&addr);
+        let (status, text) = chat(
+            &state,
+            json!({
+                "model": "fake-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 0,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains("worker_unavailable"), "{text}");
+        assert!(text.contains("max_tokens"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn worker_refusals_preserve_status_body_and_retry_after_while_transport_failure_is_502() {
+        let cases = [
+            (
+                StatusCode::CONFLICT,
+                None,
+                json!({"error": {"code": "session_conflict", "message": "session busy"}}),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("7"),
+                json!({"error": {"code": "rate_limited", "message": "slow down"}}),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("15"),
+                json!({"error": {"code": "vram_admission_refused", "message": "insufficient free VRAM"}}),
+            ),
+        ];
+
+        for (expected_status, expected_retry, expected_body) in cases {
+            let addr =
+                status_stub_worker(expected_status, expected_retry, expected_body.clone()).await;
+            let state = front_with_worker(&addr);
+            let app = router(Arc::clone(&state));
+            let (status, headers, bytes) = testkit::send(
+                &app,
+                testkit::post_json(
+                    "/v1/chat/completions",
+                    &json!({
+                        "model": "fake-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }),
+                ),
+            )
+            .await;
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, expected_status, "body={text}");
+            let parsed: Value = serde_json::from_str(&text).expect("worker json body");
+            assert_eq!(parsed, expected_body);
+            let actual_retry = headers
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(actual_retry, expected_retry, "status={expected_status}");
+        }
+
+        // Actual transport failure (unreachable loopback port) must still yield HTTP 502.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let dead_addr = closed.local_addr().expect("local addr").to_string();
+        drop(closed);
+        let state = front_with_worker(&dead_addr);
+        let (status, text) = chat(
+            &state,
+            json!({
+                "model": "fake-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+        assert!(text.contains("worker_unavailable"), "{text}");
     }
 
     #[tokio::test]
