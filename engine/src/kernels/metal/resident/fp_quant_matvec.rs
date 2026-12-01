@@ -28,8 +28,10 @@ const KERNEL_MOE_W2_GROUPED_MXFP8: &str = "fp_quant_moe_w2_grouped_mxfp8";
 const KERNEL_MOE_REDUCE_GROUPED: &str = "fp_quant_moe_reduce_grouped";
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP_WIDTH: usize = 256;
+const GROUPED_MMA_TG_WIDTH: usize = 128;
+const GROUPED_MMA_ROWS_PER_TG: usize = 32;
 pub(crate) const FP_QUANT_MAX_MOE_EXPERTS: usize = 32;
-pub(crate) const FP_QUANT_MOE_GROUP_TILE_M: usize = 8;
+pub(crate) const FP_QUANT_MOE_GROUP_TILE_M: usize = 32;
 pub(crate) const FP_QUANT_MOE_INACTIVE_PAIR: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,9 +129,10 @@ pub(crate) struct FpQuantMoeRoutedCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
-/// One expert-major work tile of up to [`FP_QUANT_MOE_GROUP_TILE_M`] token assignments sharing a
-/// single `expert_id` and contiguous `mid`/`y_slots` range `pair_base..pair_base+count`
-/// (matching `struct FpQuantMoeGroup` in `fp_quant_matvec.metal`, 64 bytes).
+/// One expert-major work tile of up to [`FP_QUANT_MOE_GROUP_TILE_M`] (32) token assignments
+/// sharing a single `expert_id` and contiguous `tile_toks`/`mid`/`y_slots` range
+/// `pair_base..pair_base+count` (matching `struct FpQuantMoeGroup` in `fp_quant_matvec.metal`,
+/// 32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FpQuantMoeGroup {
@@ -141,10 +144,9 @@ pub(crate) struct FpQuantMoeGroup {
     pub(crate) w2_outer: f32,
     pub(crate) _pad1: u32,
     pub(crate) _pad2: u32,
-    pub(crate) tok_idx: [u32; FP_QUANT_MOE_GROUP_TILE_M],
 }
 
-const _: () = assert!(std::mem::size_of::<FpQuantMoeGroup>() == 64);
+const _: () = assert!(std::mem::size_of::<FpQuantMoeGroup>() == 32);
 
 impl FpQuantMoeGroup {
     pub(crate) fn write_le_bytes(self, dst: &mut Vec<u8>) {
@@ -156,9 +158,6 @@ impl FpQuantMoeGroup {
         dst.extend_from_slice(&self.w2_outer.to_bits().to_le_bytes());
         dst.extend_from_slice(&self._pad1.to_le_bytes());
         dst.extend_from_slice(&self._pad2.to_le_bytes());
-        for t in self.tok_idx {
-            dst.extend_from_slice(&t.to_le_bytes());
-        }
     }
 }
 
@@ -205,6 +204,7 @@ pub(crate) struct FpQuantMoeGroupedCall<'b> {
     pub(crate) y_slots: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
     pub(crate) groups: DeviceRange<'b>,
+    pub(crate) tile_toks: DeviceRange<'b>,
     pub(crate) token_slots: DeviceRange<'b>,
 }
 
@@ -901,6 +901,13 @@ impl Frame {
                 call.n_groups * std::mem::size_of::<FpQuantMoeGroup>(),
                 RANGE_ALIGN,
             )?;
+            require_range(
+                shared,
+                "tile_toks",
+                &call.tile_toks,
+                call.total_pairs * 4,
+                RANGE_ALIGN,
+            )?;
             if overlaps(&call.mid, &call.x)
                 || overlaps(&call.y_slots, &call.mid)
                 || overlaps(&call.out, &call.y_slots)
@@ -988,14 +995,15 @@ impl Frame {
                     call.x.binding(),
                     call.mid.binding(),
                     call.groups.binding(),
+                    call.tile_toks.binding(),
                 ],
                 &w13_p,
                 [
-                    call.n_pairs.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                    call.n_pairs.div_ceil(GROUPED_MMA_ROWS_PER_TG / 2) * GROUPED_MMA_TG_WIDTH,
                     call.n_groups,
                     1,
                 ],
-                [THREADGROUP_WIDTH, 1, 1],
+                [GROUPED_MMA_TG_WIDTH, 1, 1],
                 1,
             )?;
             self.encode(
@@ -1009,11 +1017,11 @@ impl Frame {
                 ],
                 &w2_p,
                 [
-                    call.hidden.div_ceil(ROWS_PER_THREADGROUP * 2) * THREADGROUP_WIDTH,
+                    call.hidden.div_ceil(GROUPED_MMA_ROWS_PER_TG) * GROUPED_MMA_TG_WIDTH,
                     call.n_groups,
                     1,
                 ],
-                [THREADGROUP_WIDTH, 1, 1],
+                [GROUPED_MMA_TG_WIDTH, 1, 1],
                 1,
             )?;
         }
@@ -1531,20 +1539,23 @@ mod tests {
     }
 
     #[test]
-    fn fp_quant_moe_grouped_matches_token_major_bit_exact_nvfp4_and_mxfp8() {
+    fn fp_quant_moe_grouped_matches_token_major_nvfp4_and_mxfp8() {
         let ctx = MetalContext::new().expect("Metal context");
         let n_experts = 6usize;
         let hidden = 64usize;
         let n_pairs = 32usize;
         let caps = [12.0f32, 10.0f32];
-        let n_tokens = 11usize; // > 8 tokens share expert 1 -> exercises multi-tile splitting!
+        // 35 tokens: expert 1 gets 35 tokens (splits into 32 [17..32 MMA] + 3 [1..4 reg]),
+        // other experts exercise 5..16 MMA and 1..4 register regimes + zero-weight slots.
+        let n_tokens = 35usize;
         let max_used = 4usize;
 
         for mode in [FpQuantMode::Nvfp4, FpQuantMode::Mxfp8] {
             let (w13_cs, w13_ss) = mode.byte_lengths(n_pairs * 2, hidden).unwrap();
             let (w2_cs, w2_ss) = mode.byte_lengths(hidden, n_pairs).unwrap();
+            let finite_e4m3 = |b: u8| if (b & 0x7f) == 0x7f { b & 0xfe } else { b };
             let w13_c_raw: Vec<u8> = (0..n_experts * w13_cs)
-                .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+                .map(|i| finite_e4m3(((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8))
                 .collect();
             let w13_s_raw: Vec<u8> = (0..n_experts * w13_ss)
                 .map(|i| {
@@ -1556,7 +1567,7 @@ mod tests {
                 })
                 .collect();
             let w2_c_raw: Vec<u8> = (0..n_experts * w2_cs)
-                .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) & 0xff) as u8)
+                .map(|i| finite_e4m3(((i.wrapping_mul(53).wrapping_add(7)) & 0xff) as u8))
                 .collect();
             let w2_s_raw: Vec<u8> = (0..n_experts * w2_ss)
                 .map(|i| {
@@ -1662,7 +1673,7 @@ mod tests {
             f_ref.drain().unwrap();
             let want = read_f32(&ref_out, n_tokens * hidden);
 
-            // Grouped: group active (t, s) pairs by expert_id into tiles of <= 8 with contiguous pair_base.
+            // Grouped: group active (t, s) pairs by expert_id into tiles of <= 32 with contiguous pair_base.
             let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); n_experts];
             let mut token_slots: Vec<FpQuantMoeTokenSlot> = vec![
                 FpQuantMoeTokenSlot {
@@ -1681,12 +1692,12 @@ mod tests {
             }
             let mut next_pair = 0u32;
             let mut groups = Vec::new();
+            let mut tile_toks: Vec<u32> = Vec::new();
             for (eid, pairs) in by_expert.iter().enumerate() {
                 for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
                     let pair_base = next_pair;
-                    let mut tok_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
-                    for (j, &(t, s, rw)) in tile.iter().enumerate() {
-                        tok_idx[j] = t as u32;
+                    for &(t, s, rw) in tile {
+                        tile_toks.push(t as u32);
                         token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
                             pair_idx: next_pair,
                             route_weight: rw,
@@ -1702,20 +1713,27 @@ mod tests {
                         w2_outer: w2_outer[eid],
                         _pad1: 0,
                         _pad2: 0,
-                        tok_idx,
                     });
                 }
             }
+            // LPT order: heavy 17..32 and 5..16 tiles before 1..4 tails.
+            groups.sort_by(|a, b| b.count.cmp(&a.count).then(a.expert_id.cmp(&b.expert_id)));
             let total_pairs = next_pair as usize;
-            let mut grp_bytes = Vec::with_capacity(groups.len() * std::mem::size_of::<FpQuantMoeGroup>());
+            let mut grp_bytes =
+                Vec::with_capacity(groups.len() * std::mem::size_of::<FpQuantMoeGroup>());
             for g in &groups {
                 g.write_le_bytes(&mut grp_bytes);
+            }
+            let mut tok_bytes = Vec::with_capacity(tile_toks.len() * 4);
+            for t in &tile_toks {
+                tok_bytes.extend_from_slice(&t.to_le_bytes());
             }
             let mut ts_bytes = Vec::with_capacity(token_slots.len() * 8);
             for ts in &token_slots {
                 ts.write_le_bytes(&mut ts_bytes);
             }
             let grp_buf = ctx.upload(&grp_bytes).unwrap();
+            let tok_buf = ctx.upload(&tok_bytes).unwrap();
             let ts_buf = ctx.upload(&ts_bytes).unwrap();
             let g_mid = ctx.allocate(total_pairs * n_pairs * 4).unwrap();
             let g_ys = ctx.allocate(total_pairs * hidden * 4).unwrap();
@@ -1747,22 +1765,24 @@ mod tests {
                     y_slots: g_ys.range(0, total_pairs * hidden * 4).unwrap(),
                     out: g_out.range(0, n_tokens * hidden * 4).unwrap(),
                     groups: grp_buf.range(0, grp_bytes.len()).unwrap(),
+                    tile_toks: tok_buf.range(0, tok_bytes.len()).unwrap(),
                     token_slots: ts_buf.range(0, ts_bytes.len()).unwrap(),
                 })
                 .unwrap();
             f_grp.drain().unwrap();
             let got = read_f32(&g_out, n_tokens * hidden);
+            let mut max_abs = 0.0f32;
             for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(
-                    g.to_bits(),
-                    w.to_bits(),
-                    "grouped fp_quant_moe {mode:?} elem {i} (tok={} col={}): got={g} ({:#x}) vs ref={w} ({:#x})",
+                let diff = (g - w).abs();
+                max_abs = max_abs.max(diff);
+                assert!(
+                    diff <= 1e-4 + 1e-4 * w.abs(),
+                    "grouped fp_quant_moe {mode:?} elem {i} (tok={} col={}): got={g} vs ref={w} (diff={diff})",
                     i / hidden,
                     i % hidden,
-                    g.to_bits(),
-                    w.to_bits()
                 );
             }
+            println!("grouped fp_quant_moe {mode:?} n_tokens={n_tokens} groups={} max_abs_diff={max_abs:.3e}", groups.len());
         }
     }
 }

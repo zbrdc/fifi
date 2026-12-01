@@ -2083,6 +2083,7 @@ impl MetalSafetensorsProjection {
                 let mut next_pair = 0u32;
                 let mut unique_experts = 0usize;
                 let mut groups: Vec<FpQuantMoeGroup> = Vec::with_capacity(max_fused_experts);
+                let mut tile_toks: Vec<u32> = Vec::with_capacity(m * max_used);
                 for (eid, pairs) in by_expert.iter().enumerate() {
                     if pairs.is_empty() {
                         continue;
@@ -2090,9 +2091,8 @@ impl MetalSafetensorsProjection {
                     unique_experts += 1;
                     for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
                         let pair_base = next_pair;
-                        let mut tok_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
-                        for (j, &(t, s, rw)) in tile.iter().enumerate() {
-                            tok_idx[j] = t as u32;
+                        for &(t, s, rw) in tile {
+                            tile_toks.push(t as u32);
                             token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
                                 pair_idx: next_pair,
                                 route_weight: rw,
@@ -2108,18 +2108,21 @@ impl MetalSafetensorsProjection {
                             w2_outer: w2.outer_scales[eid],
                             _pad1: 0,
                             _pad2: 0,
-                            tok_idx,
                         });
                     }
                 }
+                // LPT ordering: schedule heavy 17..32 and 5..16 MMA tiles before 1..4 tails.
+                groups.sort_by(|a, b| b.count.cmp(&a.count).then(a.expert_id.cmp(&b.expert_id)));
                 let total_pairs = next_pair as usize;
                 grouped_moe_stats::record(total_pairs, unique_experts, groups.len());
 
                 let group_bytes = groups.len() * std::mem::size_of::<FpQuantMoeGroup>();
+                let groups_padded = group_bytes.next_multiple_of(64).max(64);
+                let tok_bytes = (total_pairs * 4).max(4);
                 let slot_bytes = token_slots.len() * std::mem::size_of::<FpQuantMoeTokenSlot>();
                 self.ensure_scratch(m * hidden, total_pairs.max(1) * hidden)?;
                 self.ensure_aux(total_pairs.max(1) * n_pairs, m * hidden)?;
-                self.ensure_moe_meta(group_bytes, slot_bytes)?;
+                self.ensure_moe_meta(groups_padded + tok_bytes, slot_bytes)?;
                 {
                     let mut st = self.scratch_bytes.borrow_mut();
                     st.clear();
@@ -2133,9 +2136,13 @@ impl MetalSafetensorsProjection {
 
                     if !groups.is_empty() {
                         st.clear();
-                        st.reserve(group_bytes);
+                        st.reserve(groups_padded + tok_bytes);
                         for g in &groups {
                             g.write_le_bytes(&mut st);
+                        }
+                        st.resize(groups_padded, 0);
+                        for &t in &tile_toks {
+                            st.extend_from_slice(&t.to_le_bytes());
                         }
                         self.moe_group_buf.borrow().write(0, &st)?;
                     }
@@ -2181,6 +2188,7 @@ impl MetalSafetensorsProjection {
                         0,
                         group_bytes.max(std::mem::size_of::<FpQuantMoeGroup>()),
                     )?,
+                    tile_toks: grp_buf.range(groups_padded, tok_bytes)?,
                     token_slots: ts_buf.range(0, slot_bytes)?,
                 })?;
                 frame.drain()?;

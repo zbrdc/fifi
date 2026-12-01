@@ -1926,8 +1926,16 @@ fn inkling_grouped_moe_checkpoint_digest() {
                 h = h.wrapping_mul(0x100000001b3);
             }
         }
+        let mut greedy = vec![top_id];
+        let mut next = top_id;
+        for _ in 1..16 {
+            let l = forward.logits(next).expect("decode logits");
+            let (id, _) = argmax_low_id(&l);
+            greedy.push(id);
+            next = id;
+        }
         println!(
-            "MOE_DIGEST grouped={} m={m} vocab={} top_id={top_id} top_v={top_v:.6} fnv1a={h:#018x}",
+            "MOE_DIGEST grouped={} m={m} vocab={} top_id={top_id} top_v={top_v:.6} fnv1a={h:#018x} greedy16={greedy:?}",
             crate::family::step::inkling_metal::grouped_moe_enabled(),
             logits.len()
         );
