@@ -14,14 +14,17 @@ use std::sync::OnceLock;
 use crate::EngError;
 use crate::kernels::metal::{
     DenseDtype, DenseGemvCall, DenseGemvShape, DeviceBuffer, FP_QUANT_MAX_MOE_EXPERTS,
-    FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall, FpQuantMoeSlot, GEMM_MAX_M, MetalContext,
-    RelativeAttentionCall, RelativeAttentionShape,
+    FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR, FpQuantMatvecCall, FpQuantMode,
+    FpQuantMoeCall, FpQuantMoeGroup, FpQuantMoeGroupedCall, FpQuantMoeSlot, FpQuantMoeTokenSlot,
+    GEMM_MAX_M, MetalContext, RelativeAttentionCall, RelativeAttentionShape,
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
 const INITIAL_X_FLOATS: usize = 16_384;
 const INITIAL_Y_FLOATS: usize = 204_800;
 const INITIAL_MID_FLOATS: usize = 32_768;
+const INITIAL_MOE_GROUP_BYTES: usize = 65_536;
+const INITIAL_MOE_SLOT_BYTES: usize = 16_384;
 
 /// Per-token `[Query, Key, Value]` cross-pass controller `(gate, bias)` outputs.
 pub(crate) type ControllerBatchOutputs = Vec<[[Vec<f32>; 2]; 3]>;
@@ -34,6 +37,48 @@ pub(crate) fn batch_enabled() -> bool {
 pub(crate) fn fused_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_FUSED_MOE").as_deref() != Ok("0"))
+}
+
+/// Expert-grouped multi-row MoE prefill (`FIFI_METAL_INKLING_GROUPED_MOE=0` opts out to
+/// token-major `fp_quant_moe`).
+pub(crate) fn grouped_moe_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_GROUPED_MOE").as_deref() != Ok("0"))
+}
+
+/// Empirical expert-reuse counters for profiling grouped MoE prefill traffic.
+pub(crate) mod grouped_moe_stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ASSIGNMENTS: AtomicU64 = AtomicU64::new(0);
+    static UNIQUE_EXPERTS: AtomicU64 = AtomicU64::new(0);
+    static TILED_GROUPS: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        ASSIGNMENTS.store(0, Ordering::Relaxed);
+        UNIQUE_EXPERTS.store(0, Ordering::Relaxed);
+        TILED_GROUPS.store(0, Ordering::Relaxed);
+        CALLS.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn record(assignments: usize, unique_experts: usize, tiled_groups: usize) {
+        ASSIGNMENTS.fetch_add(assignments as u64, Ordering::Relaxed);
+        UNIQUE_EXPERTS.fetch_add(unique_experts as u64, Ordering::Relaxed);
+        TILED_GROUPS.fetch_add(tiled_groups as u64, Ordering::Relaxed);
+        CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot() -> (u64, u64, u64, u64) {
+        (
+            ASSIGNMENTS.load(Ordering::Relaxed),
+            UNIQUE_EXPERTS.load(Ordering::Relaxed),
+            TILED_GROUPS.load(Ordering::Relaxed),
+            CALLS.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// Cached 3D safetensors expert weight stack descriptor (populated once per layer).
@@ -115,6 +160,8 @@ pub(crate) struct MetalSafetensorsProjection {
     y_buf: RefCell<DeviceBuffer>,
     mid_buf: RefCell<DeviceBuffer>,
     acc_buf: RefCell<DeviceBuffer>,
+    moe_group_buf: RefCell<DeviceBuffer>,
+    moe_slot_buf: RefCell<DeviceBuffer>,
     pub(super) attn_pos_buf: RefCell<DeviceBuffer>,
     pub(super) attn_status_buf: RefCell<DeviceBuffer>,
     pub(super) resident_decode: RefCell<Option<super::inkling_metal_decode::InklingResidentDecode>>,
@@ -138,6 +185,8 @@ impl MetalSafetensorsProjection {
         let y_buf = ctx.allocate(INITIAL_Y_FLOATS * 4)?;
         let mid_buf = ctx.allocate(INITIAL_MID_FLOATS * 4)?;
         let acc_buf = ctx.allocate(INITIAL_MID_FLOATS * 4)?;
+        let moe_group_buf = ctx.allocate(INITIAL_MOE_GROUP_BYTES)?;
+        let moe_slot_buf = ctx.allocate(INITIAL_MOE_SLOT_BYTES)?;
         let attn_pos_buf = ctx.allocate(256 * 4)?;
         let attn_status_buf = ctx.upload(&0i32.to_le_bytes())?;
         Ok(Self {
@@ -153,6 +202,8 @@ impl MetalSafetensorsProjection {
             y_buf: RefCell::new(y_buf),
             mid_buf: RefCell::new(mid_buf),
             acc_buf: RefCell::new(acc_buf),
+            moe_group_buf: RefCell::new(moe_group_buf),
+            moe_slot_buf: RefCell::new(moe_slot_buf),
             attn_pos_buf: RefCell::new(attn_pos_buf),
             attn_status_buf: RefCell::new(attn_status_buf),
             resident_decode: RefCell::new(None),
@@ -176,6 +227,18 @@ impl MetalSafetensorsProjection {
         let y_need = y_len * 4;
         if self.y_buf.borrow().bytes() < y_need {
             *self.y_buf.borrow_mut() = self.ctx.allocate(y_need)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_moe_meta(&self, group_bytes: usize, slot_bytes: usize) -> Result<(), EngError> {
+        let g_need = group_bytes.max(80);
+        if self.moe_group_buf.borrow().bytes() < g_need {
+            *self.moe_group_buf.borrow_mut() = self.ctx.allocate(g_need)?;
+        }
+        let s_need = slot_bytes.max(8);
+        if self.moe_slot_buf.borrow().bytes() < s_need {
+            *self.moe_slot_buf.borrow_mut() = self.ctx.allocate(s_need)?;
         }
         Ok(())
     }
@@ -1989,31 +2052,107 @@ impl MetalSafetensorsProjection {
             let c2_span = (c2_off + max_fused_experts * c2_stride).next_multiple_of(4);
             let s2_span = (s2_off + max_fused_experts * s2_stride).next_multiple_of(4);
 
-            self.ensure_scratch(m * hidden, max_used * hidden)?;
-            self.ensure_aux(max_used * n_pairs, m * hidden)?;
-            {
-                let mut x_bytes = self.scratch_bytes.borrow_mut();
-                x_bytes.clear();
-                x_bytes.reserve(m * hidden * 4);
-                for inp in inputs {
-                    for &v in *inp {
-                        x_bytes.extend_from_slice(&v.to_le_bytes());
+            if m >= 2 && grouped_moe_enabled() {
+                // Expert-grouped multi-row MoE: group active (token, slot) assignments by
+                // expert_id into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (8) tokens so each
+                // active expert's quantized weight matrix is read once per tile while preserving
+                // exact per-token slot order in the reduction pass.
+                let mut by_expert: Vec<Vec<(u32, u32)>> = vec![Vec::new(); max_fused_experts];
+                let mut token_slots: Vec<FpQuantMoeTokenSlot> = vec![
+                    FpQuantMoeTokenSlot {
+                        pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
+                        route_weight: 0.0,
+                    };
+                    m * max_used
+                ];
+                let mut next_pair = 0u32;
+                for (t, slots) in all_slots.iter().enumerate() {
+                    if !fused_mask[t] {
+                        continue;
+                    }
+                    for (s, slot) in slots.iter().enumerate() {
+                        if slot.w13_outer == 0.0
+                            || slot.w2_outer == 0.0
+                            || slot.route_weight == 0.0
+                        {
+                            continue;
+                        }
+                        let pidx = next_pair;
+                        next_pair += 1;
+                        by_expert[slot.expert_id as usize].push((t as u32, pidx));
+                        token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
+                            pair_idx: pidx,
+                            route_weight: slot.route_weight,
+                        };
                     }
                 }
-                self.x_buf.borrow().write(0, &x_bytes)?;
-            }
-
-            let x_buf = self.x_buf.borrow();
-            let y_buf = self.y_buf.borrow();
-            let mid_buf = self.mid_buf.borrow();
-            let acc_buf = self.acc_buf.borrow();
-            let mut frame = self.ctx.frame();
-            for (t, slots) in all_slots.iter().enumerate() {
-                if !fused_mask[t] {
-                    continue;
+                let total_pairs = next_pair as usize;
+                let mut unique_experts = 0usize;
+                let mut groups: Vec<FpQuantMoeGroup> = Vec::with_capacity(max_fused_experts);
+                for (eid, pairs) in by_expert.iter().enumerate() {
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    unique_experts += 1;
+                    for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
+                        let mut tok_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
+                        let mut pair_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
+                        for (j, &(t, p)) in tile.iter().enumerate() {
+                            tok_idx[j] = t;
+                            pair_idx[j] = p;
+                        }
+                        groups.push(FpQuantMoeGroup {
+                            expert_id: eid as u32,
+                            count: tile.len() as u32,
+                            w13_outer: w13.outer_scales[eid],
+                            w2_outer: w2.outer_scales[eid],
+                            tok_idx,
+                            pair_idx,
+                        });
+                    }
                 }
-                let n_used = slots.len();
-                frame.fp_quant_moe(FpQuantMoeCall {
+                grouped_moe_stats::record(total_pairs, unique_experts, groups.len());
+
+                let group_bytes = groups.len() * std::mem::size_of::<FpQuantMoeGroup>();
+                let slot_bytes = token_slots.len() * std::mem::size_of::<FpQuantMoeTokenSlot>();
+                self.ensure_scratch(m * hidden, total_pairs.max(1) * hidden)?;
+                self.ensure_aux(total_pairs.max(1) * n_pairs, m * hidden)?;
+                self.ensure_moe_meta(group_bytes, slot_bytes)?;
+                {
+                    let mut st = self.scratch_bytes.borrow_mut();
+                    st.clear();
+                    st.reserve(m * hidden * 4);
+                    for inp in inputs {
+                        for &v in *inp {
+                            st.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    self.x_buf.borrow().write(0, &st)?;
+
+                    if !groups.is_empty() {
+                        st.clear();
+                        st.reserve(group_bytes);
+                        for g in &groups {
+                            g.write_le_bytes(&mut st);
+                        }
+                        self.moe_group_buf.borrow().write(0, &st)?;
+                    }
+                    st.clear();
+                    st.reserve(slot_bytes);
+                    for ts in &token_slots {
+                        ts.write_le_bytes(&mut st);
+                    }
+                    self.moe_slot_buf.borrow().write(0, &st)?;
+                }
+
+                let x_buf = self.x_buf.borrow();
+                let y_buf = self.y_buf.borrow();
+                let mid_buf = self.mid_buf.borrow();
+                let acc_buf = self.acc_buf.borrow();
+                let grp_buf = self.moe_group_buf.borrow();
+                let ts_buf = self.moe_slot_buf.borrow();
+                let mut frame = self.ctx.frame();
+                frame.fp_quant_moe_grouped(FpQuantMoeGroupedCall {
                     w13_mode: w13.mode,
                     w13_codes: self.pages.range(c13_base, c13_span)?,
                     w13_codes_off: c13_off,
@@ -2025,32 +2164,104 @@ impl MetalSafetensorsProjection {
                     w2_scales: self.pages.range(s2_base, s2_span)?,
                     w2_scales_off: s2_off,
                     n_experts: max_fused_experts,
+                    n_tokens: m,
+                    max_used,
                     n_pairs,
                     hidden,
+                    n_groups: groups.len(),
+                    total_pairs,
                     caps,
-                    slots,
-                    x: x_buf.range(t * hidden * 4, hidden * 4)?,
-                    mid: mid_buf.range(0, n_used * n_pairs * 4)?,
-                    y_slots: y_buf.range(0, n_used * hidden * 4)?,
-                    out: acc_buf.range(t * hidden * 4, hidden * 4)?,
+                    x: x_buf.range(0, m * hidden * 4)?,
+                    mid: mid_buf.range(0, total_pairs.max(1) * n_pairs * 4)?,
+                    y_slots: y_buf.range(0, total_pairs.max(1) * hidden * 4)?,
+                    out: acc_buf.range(0, m * hidden * 4)?,
+                    groups: grp_buf.range(0, group_bytes.max(80))?,
+                    token_slots: ts_buf.range(0, slot_bytes)?,
                 })?;
-            }
-            frame.drain()?;
-            let raw = acc_buf.read(0, m * hidden * 4)?;
-            drop(acc_buf);
-            drop(mid_buf);
-            drop(x_buf);
-            drop(y_buf);
+                frame.drain()?;
+                let raw = acc_buf.read(0, m * hidden * 4)?;
+                drop(ts_buf);
+                drop(grp_buf);
+                drop(acc_buf);
+                drop(mid_buf);
+                drop(x_buf);
+                drop(y_buf);
 
-            let all_out: Vec<f32> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            for t in 0..m {
-                if fused_mask[t] {
-                    results[t] = all_out[t * hidden..(t + 1) * hidden].to_vec();
+                let all_out: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                for t in 0..m {
+                    if fused_mask[t] {
+                        results[t] = all_out[t * hidden..(t + 1) * hidden].to_vec();
+                    }
+                }
+            } else {
+                self.ensure_scratch(m * hidden, max_used * hidden)?;
+                self.ensure_aux(max_used * n_pairs, m * hidden)?;
+                {
+                    let mut x_bytes = self.scratch_bytes.borrow_mut();
+                    x_bytes.clear();
+                    x_bytes.reserve(m * hidden * 4);
+                    for inp in inputs {
+                        for &v in *inp {
+                            x_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    self.x_buf.borrow().write(0, &x_bytes)?;
+                }
+
+                let x_buf = self.x_buf.borrow();
+                let y_buf = self.y_buf.borrow();
+                let mid_buf = self.mid_buf.borrow();
+                let acc_buf = self.acc_buf.borrow();
+                let mut frame = self.ctx.frame();
+                for (t, slots) in all_slots.iter().enumerate() {
+                    if !fused_mask[t] {
+                        continue;
+                    }
+                    let n_used = slots.len();
+                    frame.fp_quant_moe(FpQuantMoeCall {
+                        w13_mode: w13.mode,
+                        w13_codes: self.pages.range(c13_base, c13_span)?,
+                        w13_codes_off: c13_off,
+                        w13_scales: self.pages.range(s13_base, s13_span)?,
+                        w13_scales_off: s13_off,
+                        w2_mode: w2.mode,
+                        w2_codes: self.pages.range(c2_base, c2_span)?,
+                        w2_codes_off: c2_off,
+                        w2_scales: self.pages.range(s2_base, s2_span)?,
+                        w2_scales_off: s2_off,
+                        n_experts: max_fused_experts,
+                        n_pairs,
+                        hidden,
+                        caps,
+                        slots,
+                        x: x_buf.range(t * hidden * 4, hidden * 4)?,
+                        mid: mid_buf.range(0, n_used * n_pairs * 4)?,
+                        y_slots: y_buf.range(0, n_used * hidden * 4)?,
+                        out: acc_buf.range(t * hidden * 4, hidden * 4)?,
+                    })?;
+                }
+                frame.drain()?;
+                let raw = acc_buf.read(0, m * hidden * 4)?;
+                drop(acc_buf);
+                drop(mid_buf);
+                drop(x_buf);
+                drop(y_buf);
+
+                let all_out: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                for t in 0..m {
+                    if fused_mask[t] {
+                        results[t] = all_out[t * hidden..(t + 1) * hidden].to_vec();
+                    }
                 }
             }
         }

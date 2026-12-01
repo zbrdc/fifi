@@ -1830,22 +1830,33 @@ fn inkling_short_suffix_profile() {
     }
 
     // Sweep 1: true uninstrumented wall time + 7-stage wall breakdown across all 9 suffix lengths x 4 contexts.
+    use crate::family::step::inkling_metal::grouped_moe_stats;
     let retained_ctxs = [0usize, 4_096, 16_384, 30_720];
     let suffix_lens = [1usize, 4, 16, 32, 43, 64, 128, 256, 512];
     let resident_lens = [1usize, 4, 16, 32, 43, 64];
 
-    println!("=== SWEEP 1A: prefill_metal_grouped (wall + 7-stage breakdown) ===");
+    let (live_b, live_n) = forward.metal_stats();
+    println!(
+        "=== SWEEP 1A: prefill_metal_grouped (grouped_moe={}, metal_live_mib={:.2}, buffers={live_n}) ===",
+        crate::family::step::inkling_metal::grouped_moe_enabled(),
+        live_b as f64 / (1024.0 * 1024.0),
+    );
     for &retained in &retained_ctxs {
         for &m in &suffix_lens {
             forward.seed_metal_context_for_bench(retained).expect("seed");
             stp::reset();
+            grouped_moe_stats::reset();
             let t0 = Instant::now();
             forward.prefill_metal_grouped(&seed_ids[..m]).expect("grouped");
             let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
             let s = stp::snapshot();
+            let (asgn, uniq, grps, calls) = grouped_moe_stats::snapshot();
+            let reuse = if grps > 0 { asgn as f64 / grps as f64 } else { 1.0 };
+            let avg_uniq = if calls > 0 { uniq as f64 / calls as f64 } else { 0.0 };
+            let avg_grps = if calls > 0 { grps as f64 / calls as f64 } else { 0.0 };
             let tok_s = (m as f64) / (wall_ms / 1e3);
             println!(
-                "GROUPED ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2} | ctrl={:6.1} proj={:6.1} attn_wo={:7.1} mlp_ctrl={:5.1} router={:5.1} experts={:7.1} finish={:5.1}",
+                "GROUPED ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2} | ctrl={:6.1} proj={:6.1} attn_wo={:7.1} mlp_ctrl={:5.1} router={:5.1} experts={:7.1} finish={:5.1} | reuse={reuse:4.2}x uniq={avg_uniq:5.1} grp={avg_grps:5.1}",
                 wall_ms / m as f64,
                 s.attn_ctrl_us as f64 / 1e3,
                 s.attn_proj_us as f64 / 1e3,
@@ -1856,6 +1867,15 @@ fn inkling_short_suffix_profile() {
                 s.finish_us as f64 / 1e3,
             );
         }
+    }
+    let (live_b2, live_n2) = forward.metal_stats();
+    println!(
+        "AFTER_SWEEP metal_live_mib={:.2} buffers={live_n2}",
+        live_b2 as f64 / (1024.0 * 1024.0)
+    );
+
+    if std::env::var("SKIP_RESIDENT_SWEEP").as_deref() == Ok("1") {
+        return;
     }
 
     println!("=== SWEEP 1B: single-frame resident_token loop (1 MetalFrame/tok) ===");
@@ -1873,5 +1893,43 @@ fn inkling_short_suffix_profile() {
                 wall_ms / m as f64,
             );
         }
+    }
+}
+
+/// Emits deterministic FNV-1a digest + argmax of full Inkling 2 Mini logits after 43- and 64-token
+/// grouped prefill so token-major (`FIFI_METAL_INKLING_GROUPED_MOE=0`) and expert-grouped (`=1`)
+/// can be compared bit-for-bit on the real checkpoint.
+#[test]
+#[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
+fn inkling_grouped_moe_checkpoint_digest() {
+    use crate::family::inkling2::CpuForward;
+    use crate::family::session::TokenStepper;
+
+    let model_dir = default_inkling_dir();
+    let mut forward = CpuForward::open(&model_dir, 4_096).expect("open inkling");
+    forward.enable_metal().expect("enable metal");
+    let seed_ids: Vec<u32> = (0..65)
+        .map(|i| {
+            let base = [371u32, 151_451, 149_879, 151_194, 149_884, 1205, 8821, 4419];
+            base[i % base.len()] + ((i * 17) as u32 % 500)
+        })
+        .collect();
+    for &m in &[43usize, 64] {
+        forward.reset().expect("reset");
+        forward.prefill_metal_grouped(&seed_ids[..m - 1]).expect("prefill");
+        let logits = forward.logits(seed_ids[m - 1]).expect("logits");
+        let (top_id, top_v) = argmax_low_id(&logits);
+        let mut h = 0xcbf29ce484222325u64;
+        for &v in &logits {
+            for b in v.to_bits().to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        println!(
+            "MOE_DIGEST grouped={} m={m} vocab={} top_id={top_id} top_v={top_v:.6} fnv1a={h:#018x}",
+            crate::family::step::inkling_metal::grouped_moe_enabled(),
+            logits.len()
+        );
     }
 }

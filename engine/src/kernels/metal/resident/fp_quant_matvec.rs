@@ -21,9 +21,14 @@ const KERNEL_MOE_REDUCE: &str = "fp_quant_moe_reduce";
 const KERNEL_MOE_W13_ROUTED: &str = "fp_quant_moe_w13_swiglu_routed";
 const KERNEL_MOE_W2_ROUTED: &str = "fp_quant_moe_w2_routed";
 const KERNEL_MOE_REDUCE_ROUTED: &str = "fp_quant_moe_reduce_routed";
+const KERNEL_MOE_W13_GROUPED: &str = "fp_quant_moe_w13_swiglu_grouped";
+const KERNEL_MOE_W2_GROUPED: &str = "fp_quant_moe_w2_grouped";
+const KERNEL_MOE_REDUCE_GROUPED: &str = "fp_quant_moe_reduce_grouped";
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP_WIDTH: usize = 256;
 pub(crate) const FP_QUANT_MAX_MOE_EXPERTS: usize = 32;
+pub(crate) const FP_QUANT_MOE_GROUP_TILE_M: usize = 8;
+pub(crate) const FP_QUANT_MOE_INACTIVE_PAIR: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FpQuantMode {
@@ -118,6 +123,82 @@ pub(crate) struct FpQuantMoeRoutedCall<'b> {
     pub(crate) mid: DeviceRange<'b>,
     pub(crate) y_slots: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
+}
+
+/// One expert-major work tile of up to [`FP_QUANT_MOE_GROUP_TILE_M`] token assignments sharing a
+/// single `expert_id` (matching `struct FpQuantMoeGroup` in `fp_quant_matvec.metal`, 80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FpQuantMoeGroup {
+    pub(crate) expert_id: u32,
+    pub(crate) count: u32,
+    pub(crate) w13_outer: f32,
+    pub(crate) w2_outer: f32,
+    pub(crate) tok_idx: [u32; FP_QUANT_MOE_GROUP_TILE_M],
+    pub(crate) pair_idx: [u32; FP_QUANT_MOE_GROUP_TILE_M],
+}
+
+const _: () = assert!(std::mem::size_of::<FpQuantMoeGroup>() == 80);
+
+impl FpQuantMoeGroup {
+    pub(crate) fn write_le_bytes(self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(&self.expert_id.to_le_bytes());
+        dst.extend_from_slice(&self.count.to_le_bytes());
+        dst.extend_from_slice(&self.w13_outer.to_bits().to_le_bytes());
+        dst.extend_from_slice(&self.w2_outer.to_bits().to_le_bytes());
+        for t in self.tok_idx {
+            dst.extend_from_slice(&t.to_le_bytes());
+        }
+        for p in self.pair_idx {
+            dst.extend_from_slice(&p.to_le_bytes());
+        }
+    }
+}
+
+/// Per-(token, slot) reduction descriptor preserving the original slot order (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FpQuantMoeTokenSlot {
+    pub(crate) pair_idx: u32,
+    pub(crate) route_weight: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<FpQuantMoeTokenSlot>() == 8);
+
+impl FpQuantMoeTokenSlot {
+    pub(crate) fn write_le_bytes(self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(&self.pair_idx.to_le_bytes());
+        dst.extend_from_slice(&self.route_weight.to_bits().to_le_bytes());
+    }
+}
+
+/// Expert-grouped multi-row MoE call across `n_tokens` tokens in 3 Metal dispatches total.
+#[derive(Clone, Copy)]
+pub(crate) struct FpQuantMoeGroupedCall<'b> {
+    pub(crate) w13_mode: FpQuantMode,
+    pub(crate) w13_codes: DeviceRange<'b>,
+    pub(crate) w13_codes_off: usize,
+    pub(crate) w13_scales: DeviceRange<'b>,
+    pub(crate) w13_scales_off: usize,
+    pub(crate) w2_mode: FpQuantMode,
+    pub(crate) w2_codes: DeviceRange<'b>,
+    pub(crate) w2_codes_off: usize,
+    pub(crate) w2_scales: DeviceRange<'b>,
+    pub(crate) w2_scales_off: usize,
+    pub(crate) n_experts: usize,
+    pub(crate) n_tokens: usize,
+    pub(crate) max_used: usize,
+    pub(crate) n_pairs: usize,
+    pub(crate) hidden: usize,
+    pub(crate) n_groups: usize,
+    pub(crate) total_pairs: usize,
+    pub(crate) caps: [f32; 2],
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) mid: DeviceRange<'b>,
+    pub(crate) y_slots: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) groups: DeviceRange<'b>,
+    pub(crate) token_slots: DeviceRange<'b>,
 }
 
 const MOE_PARAMS_BYTES: usize = 48 + FP_QUANT_MAX_MOE_EXPERTS * 16;
@@ -700,6 +781,227 @@ impl Frame {
             1,
         )
     }
+
+    /// Encodes expert-grouped multi-row MoE (`w13+softcap_swiglu`, `w2`, `reduce`) across
+    /// `n_tokens` tokens in 3 Metal dispatches total, reading each active expert tile's quantized
+    /// weights once for up to [`FP_QUANT_MOE_GROUP_TILE_M`] tokens.
+    pub(crate) fn fp_quant_moe_grouped(
+        &mut self,
+        call: FpQuantMoeGroupedCall<'_>,
+    ) -> Result<(), EngError> {
+        if call.n_tokens == 0
+            || call.max_used == 0
+            || call.n_experts == 0
+            || call.n_pairs == 0
+            || call.hidden == 0
+            || !call.caps[0].is_finite()
+            || call.caps[0] <= 0.0
+            || !call.caps[1].is_finite()
+            || call.caps[1] <= 0.0
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe_grouped geometry: n_tokens={} max_used={} n_experts={} n_pairs={} hidden={} caps={:?}",
+                call.n_tokens, call.max_used, call.n_experts, call.n_pairs, call.hidden, call.caps
+            )));
+        }
+        let Some((w13_cstride, w13_sstride)) =
+            call.w13_mode.byte_lengths(call.n_pairs * 2, call.hidden)
+        else {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe_grouped w13 geometry {:?} {}x{}",
+                call.w13_mode,
+                call.n_pairs * 2,
+                call.hidden
+            )));
+        };
+        let Some((w2_cstride, w2_sstride)) = call.w2_mode.byte_lengths(call.hidden, call.n_pairs)
+        else {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe_grouped w2 geometry {:?} {}x{}",
+                call.w2_mode, call.hidden, call.n_pairs
+            )));
+        };
+
+        let shared = self.shared();
+        require_range(
+            shared,
+            "w13_codes",
+            &call.w13_codes,
+            call.w13_codes_off + w13_cstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w13_scales",
+            &call.w13_scales,
+            call.w13_scales_off + w13_sstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w2_codes",
+            &call.w2_codes,
+            call.w2_codes_off + w2_cstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w2_scales",
+            &call.w2_scales,
+            call.w2_scales_off + w2_sstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "x",
+            &call.x,
+            call.n_tokens * call.hidden * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "out",
+            &call.out,
+            call.n_tokens * call.hidden * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "token_slots",
+            &call.token_slots,
+            call.n_tokens * call.max_used * std::mem::size_of::<FpQuantMoeTokenSlot>(),
+            RANGE_ALIGN,
+        )?;
+        if call.n_groups > 0 {
+            require_range(
+                shared,
+                "mid",
+                &call.mid,
+                call.total_pairs * call.n_pairs * 4,
+                RANGE_ALIGN,
+            )?;
+            require_range(
+                shared,
+                "y_slots",
+                &call.y_slots,
+                call.total_pairs * call.hidden * 4,
+                RANGE_ALIGN,
+            )?;
+            require_range(
+                shared,
+                "groups",
+                &call.groups,
+                call.n_groups * std::mem::size_of::<FpQuantMoeGroup>(),
+                RANGE_ALIGN,
+            )?;
+            if overlaps(&call.mid, &call.x)
+                || overlaps(&call.y_slots, &call.mid)
+                || overlaps(&call.out, &call.y_slots)
+            {
+                return Err(EngError::BadRequest(
+                    "Metal fp_quant_moe_grouped scratch/output buffers overlap".to_owned(),
+                ));
+            }
+        }
+
+        let pack_header = |mode: u32, coff: usize, soff: usize, cstr: usize, sstr: usize| {
+            let mut out = [0u8; 48];
+            let words = [
+                call.n_pairs as u32,
+                call.hidden as u32,
+                call.n_groups as u32,
+                mode,
+                coff as u32,
+                soff as u32,
+                cstr as u32,
+                sstr as u32,
+                call.caps[0].to_bits(),
+                call.caps[1].to_bits(),
+                call.n_tokens as u32,
+                call.max_used as u32,
+            ];
+            for (i, w) in words.into_iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let w13_p = pack_header(
+            call.w13_mode.code(),
+            call.w13_codes_off,
+            call.w13_scales_off,
+            w13_cstride,
+            w13_sstride,
+        );
+        let w2_p = pack_header(
+            call.w2_mode.code(),
+            call.w2_codes_off,
+            call.w2_scales_off,
+            w2_cstride,
+            w2_sstride,
+        );
+        let k_w13 = if call.n_groups > 0 {
+            Some(shared.kernel(KERNEL_MOE_W13_GROUPED, SOURCE)?)
+        } else {
+            None
+        };
+        let k_w2 = if call.n_groups > 0 {
+            Some(shared.kernel(KERNEL_MOE_W2_GROUPED, SOURCE)?)
+        } else {
+            None
+        };
+        let k_red = shared.kernel(KERNEL_MOE_REDUCE_GROUPED, SOURCE)?;
+        if let (Some(k_w13), Some(k_w2)) = (k_w13, k_w2) {
+            self.encode(
+                &k_w13,
+                &[
+                    call.w13_codes.binding(),
+                    call.w13_scales.binding(),
+                    call.x.binding(),
+                    call.mid.binding(),
+                    call.groups.binding(),
+                ],
+                &w13_p,
+                [
+                    call.n_pairs.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                    call.n_groups,
+                    1,
+                ],
+                [THREADGROUP_WIDTH, 1, 1],
+                1,
+            )?;
+            self.encode(
+                &k_w2,
+                &[
+                    call.w2_codes.binding(),
+                    call.w2_scales.binding(),
+                    call.mid.binding(),
+                    call.y_slots.binding(),
+                    call.groups.binding(),
+                ],
+                &w2_p,
+                [
+                    call.hidden.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                    call.n_groups,
+                    1,
+                ],
+                [THREADGROUP_WIDTH, 1, 1],
+                1,
+            )?;
+        }
+        let tg_red = 256usize.min(call.hidden.next_multiple_of(32));
+        self.encode(
+            &k_red,
+            &[
+                call.y_slots.binding(),
+                call.out.binding(),
+                call.token_slots.binding(),
+            ],
+            &w2_p,
+            [call.hidden.div_ceil(tg_red) * tg_red, call.n_tokens, 1],
+            [tg_red, 1, 1],
+            1,
+        )
+    }
 }
 
 fn plan_fp_quant_matvec(shared: &Shared, call: FpQuantMatvecCall<'_>) -> Result<Plan, EngError> {
@@ -1192,6 +1494,241 @@ mod tests {
                     g.to_bits(),
                     w.to_bits(),
                     "routed fp_quant_moe {mode:?} row {i}: got={g} ({:#x}) vs ref={w} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fp_quant_moe_grouped_matches_token_major_bit_exact_nvfp4_and_mxfp8() {
+        let ctx = MetalContext::new().expect("Metal context");
+        let n_experts = 6usize;
+        let hidden = 64usize;
+        let n_pairs = 32usize;
+        let caps = [12.0f32, 10.0f32];
+        let n_tokens = 11usize; // > 8 tokens share expert 1 -> exercises multi-tile splitting!
+        let max_used = 4usize;
+
+        for mode in [FpQuantMode::Nvfp4, FpQuantMode::Mxfp8] {
+            let (w13_cs, w13_ss) = mode.byte_lengths(n_pairs * 2, hidden).unwrap();
+            let (w2_cs, w2_ss) = mode.byte_lengths(hidden, n_pairs).unwrap();
+            let w13_c_raw: Vec<u8> = (0..n_experts * w13_cs)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+                .collect();
+            let w13_s_raw: Vec<u8> = (0..n_experts * w13_ss)
+                .map(|i| {
+                    if mode == FpQuantMode::Nvfp4 {
+                        ((i % 7) + 48) as u8
+                    } else {
+                        (125 + (i % 5)) as u8
+                    }
+                })
+                .collect();
+            let w2_c_raw: Vec<u8> = (0..n_experts * w2_cs)
+                .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) & 0xff) as u8)
+                .collect();
+            let w2_s_raw: Vec<u8> = (0..n_experts * w2_ss)
+                .map(|i| {
+                    if mode == FpQuantMode::Nvfp4 {
+                        ((i % 7) + 48) as u8
+                    } else {
+                        (125 + (i % 5)) as u8
+                    }
+                })
+                .collect();
+            let w13_outer: Vec<f32> = (0..n_experts).map(|e| 0.25 + 0.05 * e as f32).collect();
+            let w2_outer: Vec<f32> = (0..n_experts).map(|e| 0.30 + 0.04 * e as f32).collect();
+
+            let mut w13_c_pad = vec![0u8; 3];
+            w13_c_pad.extend_from_slice(&w13_c_raw);
+            w13_c_pad.resize(w13_c_pad.len().next_multiple_of(4), 0);
+            let mut w13_s_pad = vec![0u8; 1];
+            w13_s_pad.extend_from_slice(&w13_s_raw);
+            w13_s_pad.resize(w13_s_pad.len().next_multiple_of(4), 0);
+            let mut w2_c_pad = vec![0u8; 2];
+            w2_c_pad.extend_from_slice(&w2_c_raw);
+            w2_c_pad.resize(w2_c_pad.len().next_multiple_of(4), 0);
+            let mut w2_s_pad = vec![0u8; 3];
+            w2_s_pad.extend_from_slice(&w2_s_raw);
+            w2_s_pad.resize(w2_s_pad.len().next_multiple_of(4), 0);
+            let w13_c = ctx.upload(&w13_c_pad).unwrap();
+            let w13_s = ctx.upload(&w13_s_pad).unwrap();
+            let w2_c = ctx.upload(&w2_c_pad).unwrap();
+            let w2_s = ctx.upload(&w2_s_pad).unwrap();
+
+            let x_all: Vec<f32> = (0..n_tokens * hidden)
+                .map(|i| ((i % 29) as f32 - 14.0) * 0.07)
+                .collect();
+            let x_bytes: Vec<u8> = x_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x_buf = ctx.upload(&x_bytes).unwrap();
+
+            // Build diverse routing: expert 1 hit by all 11 tokens (splits into 8 + 3 tiles),
+            // some zero-weight slots, and varying slot counts (3 or 4).
+            let mut per_tok_slots: Vec<Vec<FpQuantMoeSlot>> = Vec::with_capacity(n_tokens);
+            for t in 0..n_tokens {
+                let mut slots = vec![
+                    FpQuantMoeSlot {
+                        expert_id: 1,
+                        w13_outer: w13_outer[1],
+                        w2_outer: w2_outer[1],
+                        route_weight: 0.45 - 0.02 * t as f32,
+                    },
+                    FpQuantMoeSlot {
+                        expert_id: ((t + 2) % n_experts) as u32,
+                        w13_outer: w13_outer[(t + 2) % n_experts],
+                        w2_outer: w2_outer[(t + 2) % n_experts],
+                        route_weight: if t == 5 { 0.0 } else { 0.30 },
+                    },
+                    FpQuantMoeSlot {
+                        expert_id: ((t * 3) % n_experts) as u32,
+                        w13_outer: w13_outer[(t * 3) % n_experts],
+                        w2_outer: w2_outer[(t * 3) % n_experts],
+                        route_weight: 0.25,
+                    },
+                ];
+                if t % 2 == 0 {
+                    let e = (t + 4) % n_experts;
+                    slots.push(FpQuantMoeSlot {
+                        expert_id: e as u32,
+                        w13_outer: w13_outer[e],
+                        w2_outer: w2_outer[e],
+                        route_weight: 0.12,
+                    });
+                }
+                per_tok_slots.push(slots);
+            }
+
+            // Reference: run existing token-major fp_quant_moe per token.
+            let ref_mid = ctx.allocate(max_used * n_pairs * 4).unwrap();
+            let ref_ys = ctx.allocate(max_used * hidden * 4).unwrap();
+            let ref_out = ctx.allocate(n_tokens * hidden * 4).unwrap();
+            let mut f_ref = ctx.frame();
+            for (t, slots) in per_tok_slots.iter().enumerate() {
+                f_ref
+                    .fp_quant_moe(FpQuantMoeCall {
+                        w13_mode: mode,
+                        w13_codes: w13_c.range(0, w13_c.bytes()).unwrap(),
+                        w13_codes_off: 3,
+                        w13_scales: w13_s.range(0, w13_s.bytes()).unwrap(),
+                        w13_scales_off: 1,
+                        w2_mode: mode,
+                        w2_codes: w2_c.range(0, w2_c.bytes()).unwrap(),
+                        w2_codes_off: 2,
+                        w2_scales: w2_s.range(0, w2_s.bytes()).unwrap(),
+                        w2_scales_off: 3,
+                        n_experts,
+                        n_pairs,
+                        hidden,
+                        caps,
+                        slots,
+                        x: x_buf.range(t * hidden * 4, hidden * 4).unwrap(),
+                        mid: ref_mid.range(0, slots.len() * n_pairs * 4).unwrap(),
+                        y_slots: ref_ys.range(0, slots.len() * hidden * 4).unwrap(),
+                        out: ref_out.range(t * hidden * 4, hidden * 4).unwrap(),
+                    })
+                    .unwrap();
+            }
+            f_ref.drain().unwrap();
+            let want = read_f32(&ref_out, n_tokens * hidden);
+
+            // Grouped: group active (t, s) pairs by expert_id into tiles of <= 8.
+            let mut by_expert: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_experts];
+            let mut token_slots: Vec<FpQuantMoeTokenSlot> = vec![
+                FpQuantMoeTokenSlot {
+                    pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
+                    route_weight: 0.0,
+                };
+                n_tokens * max_used
+            ];
+            let mut next_pair = 0u32;
+            for (t, slots) in per_tok_slots.iter().enumerate() {
+                for (s, slot) in slots.iter().enumerate() {
+                    if slot.w13_outer == 0.0 || slot.w2_outer == 0.0 || slot.route_weight == 0.0 {
+                        continue;
+                    }
+                    let pidx = next_pair;
+                    next_pair += 1;
+                    by_expert[slot.expert_id as usize].push((t as u32, pidx));
+                    token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
+                        pair_idx: pidx,
+                        route_weight: slot.route_weight,
+                    };
+                }
+            }
+            let total_pairs = next_pair as usize;
+            let mut groups = Vec::new();
+            for (eid, pairs) in by_expert.iter().enumerate() {
+                for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
+                    let mut tok_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
+                    let mut pair_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
+                    for (j, &(t, p)) in tile.iter().enumerate() {
+                        tok_idx[j] = t;
+                        pair_idx[j] = p;
+                    }
+                    groups.push(FpQuantMoeGroup {
+                        expert_id: eid as u32,
+                        count: tile.len() as u32,
+                        w13_outer: w13_outer[eid],
+                        w2_outer: w2_outer[eid],
+                        tok_idx,
+                        pair_idx,
+                    });
+                }
+            }
+            let mut grp_bytes = Vec::with_capacity(groups.len() * 80);
+            for g in &groups {
+                g.write_le_bytes(&mut grp_bytes);
+            }
+            let mut ts_bytes = Vec::with_capacity(token_slots.len() * 8);
+            for ts in &token_slots {
+                ts.write_le_bytes(&mut ts_bytes);
+            }
+            let grp_buf = ctx.upload(&grp_bytes).unwrap();
+            let ts_buf = ctx.upload(&ts_bytes).unwrap();
+            let g_mid = ctx.allocate(total_pairs * n_pairs * 4).unwrap();
+            let g_ys = ctx.allocate(total_pairs * hidden * 4).unwrap();
+            let g_out = ctx.allocate(n_tokens * hidden * 4).unwrap();
+
+            let mut f_grp = ctx.frame();
+            f_grp
+                .fp_quant_moe_grouped(FpQuantMoeGroupedCall {
+                    w13_mode: mode,
+                    w13_codes: w13_c.range(0, w13_c.bytes()).unwrap(),
+                    w13_codes_off: 3,
+                    w13_scales: w13_s.range(0, w13_s.bytes()).unwrap(),
+                    w13_scales_off: 1,
+                    w2_mode: mode,
+                    w2_codes: w2_c.range(0, w2_c.bytes()).unwrap(),
+                    w2_codes_off: 2,
+                    w2_scales: w2_s.range(0, w2_s.bytes()).unwrap(),
+                    w2_scales_off: 3,
+                    n_experts,
+                    n_tokens,
+                    max_used,
+                    n_pairs,
+                    hidden,
+                    n_groups: groups.len(),
+                    total_pairs,
+                    caps,
+                    x: x_buf.range(0, n_tokens * hidden * 4).unwrap(),
+                    mid: g_mid.range(0, total_pairs * n_pairs * 4).unwrap(),
+                    y_slots: g_ys.range(0, total_pairs * hidden * 4).unwrap(),
+                    out: g_out.range(0, n_tokens * hidden * 4).unwrap(),
+                    groups: grp_buf.range(0, grp_bytes.len()).unwrap(),
+                    token_slots: ts_buf.range(0, ts_bytes.len()).unwrap(),
+                })
+                .unwrap();
+            f_grp.drain().unwrap();
+            let got = read_f32(&g_out, n_tokens * hidden);
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "grouped fp_quant_moe {mode:?} elem {i} (tok={} col={}): got={g} ({:#x}) vs ref={w} ({:#x})",
+                    i / hidden,
+                    i % hidden,
                     g.to_bits(),
                     w.to_bits()
                 );

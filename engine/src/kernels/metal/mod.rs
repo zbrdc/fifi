@@ -61,8 +61,9 @@ pub(crate) use resident::depth_attention::{
     States as DepthStates, StreamShape as DepthStreamShape,
 };
 pub(crate) use resident::fp_quant_matvec::{
-    FP_QUANT_MAX_MOE_EXPERTS, FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall,
-    FpQuantMoeRoutedCall, FpQuantMoeSlot,
+    FP_QUANT_MAX_MOE_EXPERTS, FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR,
+    FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall, FpQuantMoeGroup, FpQuantMoeGroupedCall,
+    FpQuantMoeRoutedCall, FpQuantMoeSlot, FpQuantMoeTokenSlot,
 };
 pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
 pub(crate) use resident::gdn_delta::{

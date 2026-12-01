@@ -577,12 +577,14 @@ pub(crate) mod metal_prefill_stage_profile {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn reset() {
         if let Ok(mut g) = ACC.get_or_init(|| Mutex::new(StageUs::default())).lock() {
             *g = StageUs::default();
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot() -> StageUs {
         ACC.get_or_init(|| Mutex::new(StageUs::default()))
             .lock()
