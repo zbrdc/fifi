@@ -2,7 +2,7 @@
 
 This document consolidates the live HTTP serving (`enginesrv`) and out-of-band `IOReport` energy qualification measurements for the unified native Metal backend (`family/step` + shared `kernels/metal`) on Apple Silicon, compared against the existing MLX serving path.
 
-On `main`, **Qwen3.6-35B-A3B routed MoE GGUF** (`context_limit <= 262,144`, `44a27319d`) and **Mellum 2.1 GGUF** (`context_limit <= 32,768`, `a81853911`) are **default-ON** on the qualified Apple M4 Max profile (`MTLDevice.name` contains `"M4 Max"` and `recommendedMaxWorkingSetSize >= 28 GiB`), with explicit rollback via `FIFI_Q36_METAL=0` and `FIFI_MELLUM_METAL=0`. Qwen3.6 512K/YaRN, Mellum 2.1 above `32,768` context, other Apple Silicon SKUs, MLX-only checkpoints, dense Qwen3.8, and Inkling 2 Mini (`FIFI_INKLING2_MINI_METAL=1`) remain **default-OFF** (explicit opt-in) with MLX as the default fallback on macOS builds.
+On `main`, **Qwen3.6-35B-A3B routed MoE GGUF** (`context_limit <= 262,144`, `44a27319d`), **Mellum 2.1 GGUF** (`context_limit <= 32,768`, `a81853911`), and **qualified Inkling 2 Mini safetensors** (`context_limit <= 32,768`, `471fc2d28`) are **default-ON** on the qualified Apple M4 Max profile (`MTLDevice.name` contains `"M4 Max"` and `recommendedMaxWorkingSetSize >= 28 GiB`), with explicit rollback via `FIFI_Q36_METAL=0`, `FIFI_MELLUM_METAL=0`, and `FIFI_INKLING2_MINI_METAL=0`. Qwen3.6 512K/YaRN, Mellum 2.1 or Inkling 2 Mini above `32,768` context, other Apple Silicon SKUs, unsupported checkpoint formats or geometries (including Inkling GGUF), MLX-only checkpoints, and dense Qwen3.8 remain **default-OFF** (explicit opt-in) with MLX as the default fallback on macOS builds.
 
 ## Hardware, Build, and Measurement Method
 
@@ -20,9 +20,9 @@ Merged, measured, qualified, and enabled-by-default are tracked as separate stat
 | Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) — `<= 262,144` routed MoE GGUF | `FIFI_Q36_METAL` (`0` = MLX rollback) | Yes (`5de6a87c8`, `1f6d70795`, `12a884c5d`, `4eba3a066`, `028286ce4`, `44a27319d`) | Yes (4K, 32K, 128K, 250K, concurrent, cancel, rollback) | Yes (M4 Max `>= 28 GiB` working set, Q4_K_M; broader SKU & quality suite pending) | **Yes** (`44a27319d`, qualified M4 Max `<= 262,144` only; `FIFI_Q36_METAL=0` rolls back to MLX) |
 | Qwen3.6-35B-A3B — 512K YaRN (`factor=2.0`) | `FIFI_Q36_METAL=1`, `FIFI_STEP_YARN_FACTOR=2.0` | Yes (`12a884c5d`, `028286ce4`) | Yes (493K cold + 494K warm T2) | Partial (cold needle exact; warm T2 reused 99.6% but hit 64-tok cap mid-think; single-needle only) | No (default-OFF; explicit opt-in) |
 | Mellum 2.1 (`mellum2_1`, 12B-A2.5B-Thinking-Q8_0) — `<= 32,768` GGUF | `FIFI_MELLUM_METAL` (`0` = rollback) | Yes (`3a0fbda87`, `a81853911`) | Yes (short, 4K cold/warm, concurrent burst, cancel, 32K cold/warm, default-on & rollback live gates) | Yes (M4 Max `>= 28 GiB` working set: 4K + 32K cold/warm, concurrency, cancellation, greedy parity, needles) | **Yes** (`a81853911`, qualified M4 Max `<= 32,768` only; `FIFI_MELLUM_METAL=0` rolls back; `> 32,768` / other SKUs require `FIFI_MELLUM_METAL=1`) |
-| Inkling 2 Mini (`inkling2_mini`, safetensors) — `<= 32,768` | `FIFI_INKLING2_MINI_METAL=1` | Yes (`3a0fbda87`, `92b65ebef`, `5e39d164e`) | Yes (short, ~500-tok, 2K, 4K, 8K, 16K, 32K, raw `/v1/completions`, matched MLX, concurrent burst, cancel, 6× stability, `> 8,192` cross-path parity) | **Yes** (M4 Max `>= 28 GiB` working set, `<= 32,768`: 100% greedy & needle parity across `log_scaling_n_floor = 8,192`, concurrency, cancellation, stability, flat raw ITL) | No (default-OFF; awaiting explicit default-flip approval by Dan) |
+| Inkling 2 Mini (`inkling2_mini`, safetensors) — `<= 32,768` | `FIFI_INKLING2_MINI_METAL` (`0` = MLX rollback) | Yes (`3a0fbda87`, `92b65ebef`, `5e39d164e`, `471fc2d28`) | Yes (short, ~500-tok, 2K, 4K, 8K, 16K, 32K, raw `/v1/completions`, matched MLX, concurrent burst, cancel, 6× stability, `> 8,192` cross-path parity, default-on & rollback live gates) | **Yes** (M4 Max `>= 28 GiB` working set, `<= 32,768`: 100% greedy & needle parity across `log_scaling_n_floor = 8,192`, concurrency, cancellation, stability, flat raw ITL) | **Yes** (`471fc2d28`, qualified M4 Max `<= 32,768` safetensors only; `FIFI_INKLING2_MINI_METAL=0` rolls back to MLX; `> 32,768`, other SKUs, or non-safetensors/unsupported geometries keep existing default) |
 
-### Default-On Verification (`44a27319d`, `a81853911`, M4 Max)
+### Default-On Verification (`44a27319d`, `a81853911`, `471fc2d28`, M4 Max)
 
 Live verification on M4 Max confirmed all selection and rollback rules:
 - **Qwen3.6 (`44a27319d`):**
@@ -34,6 +34,11 @@ Live verification on M4 Max confirmed all selection and rollback rules:
   - Unset `FIFI_MELLUM_METAL` at `context_limit = 32,768` auto-selected native Metal (`selection=default-on [qualified M4 Max; set FIFI_MELLUM_METAL=0 to disable]`, `0.31 s` warm load, HTTP 200 exact response).
   - `FIFI_MELLUM_METAL=0` at `context_limit = 32,768` refused native Metal with `disabled by FIFI_MELLUM_METAL=0`.
   - Unset `FIFI_MELLUM_METAL` at `context_limit = 65,536` did not auto-promote (`above 32,768 context requires FIFI_MELLUM_METAL=1`).
+- **Inkling 2 Mini (`471fc2d28`):**
+  - Unset `FIFI_INKLING2_MINI_METAL` on qualified safetensors at `context_limit = 32,768` auto-selected native Metal (`selection=default-on [qualified M4 Max; set FIFI_INKLING2_MINI_METAL=0 to roll back to MLX]`, `0.50–0.56 s` warm load, `2.13–2.18 s` wall) on both `--features native-metal,native-mlx` and `--features native-metal`.
+  - `FIFI_INKLING2_MINI_METAL=0` at `context_limit = 32,768` logged explicit rollback and served via MLX (`17.77 s` wall) with 100% character-exact greedy parity against default-on Metal.
+  - Unset `FIFI_INKLING2_MINI_METAL` at `context_limit = 65,536` logged the `> 32,768` guardrail and stayed on MLX (`16.32 s` wall, exact greedy parity).
+  - Unset `FIFI_INKLING2_MINI_METAL` on a GGUF checkpoint directory did not promote to Metal (retained MLX requirement).
 
 ## Qwen3.6-35B-A3B: 4K Performance, Decode Tail, and Concurrency vs MLX
 
@@ -111,7 +116,7 @@ Mellum 2.1 concurrency and cancellation gates (all passed on M4 Max):
 - **Mid-prefill TCP abort:** **`40.7 ms`** recovery after abort, `/health = 200`, exact greedy output on follow-up.
 - **Mid-decode TCP abort:** **`39.4 ms`** recovery TTFT, `/health = 200`, exact greedy output on follow-up.
 
-## Unified Metal Serving: Inkling 2 Mini (`3a0fbda87` → `92b65ebef` → `5e39d164e`)
+## Unified Metal Serving: Inkling 2 Mini (`3a0fbda87` → `92b65ebef` → `5e39d164e`, default-ON `471fc2d28`)
 
 Inkling 2 Mini's native Metal path evolved in two stages over the initial CPU-attention hybrid baseline (`3a0fbda87`):
 1. **Resident Metal KV rings + grouped prefill (`92b65ebef`):** Replaced single-row CPU attention with 48 persistent Metal F16 relative-attention KV rings (`kernels/metal/resident/relative_attention`, `metal_live_mib`: `18,622.5 → 18,928.3 MiB`, `129` buffers) and visit-major grouped Metal prefill (`prefill_metal_grouped`, `chunk = 64`).
@@ -168,5 +173,6 @@ All operational and long-context gates ran inside `enginesrv` (`FIFI_INKLING2_MI
    - **Qualification basis:** 4K (`1,692.9 tok/s` raw prefill, `103–115 tok/s` decode, `9.63 / 9.87 ms` P50/P99 raw ITL), 32K (`1,291.1 tok/s` cold, `0.933 s` / `26.0×` warm T2, `80.4 tok/s` decode), concurrent 3-request burst (`9.71 / 9.76 ms` ITL), mid-prefill (`40.7 ms`) and mid-decode (`39.4 ms`) cancellation recovery, greedy parity, and cold/warm needle accuracy.
    - **Remaining for broader rollout:** Multi-SKU check and `> 32,768` qualification before widening scope.
 3. **Inkling 2 Mini (`FIFI_INKLING2_MINI_METAL`):**
-   - **Qualified on M4 Max 36 GiB through `32,768` (`5e39d164e`, `d45b359bf`):** Outperforms matched MLX by `10.73×–16.89×` on prefill, `5.94×–10.41×` on decode, `2.37×–4.99×` on total energy per token, and `16.43×` on `phys_footprint`; passes concurrent 3-request burst, mid-prefill (`1.14 s`) & mid-decode (`0.59 s`) cancellation recovery, 6× stability (`0.002 GiB` footprint range), exact needle retrieval across `4K / 8K / 16K / 32K`, flat raw ITL (`0.20 ms` spread at 4K, `0.12 ms` at 16K, `1.34 ms` at 32K), and character-exact cross-path greedy parity across `log_scaling_n_floor = 8,192`.
-   - **Remaining before default-flip:** Explicit default-flip decision by Dan for the hardware-gated M4 Max profile (`recommendedMaxWorkingSetSize >= 28 GiB`, `context_limit <= 32,768`, with explicit `FIFI_INKLING2_MINI_METAL=0` MLX rollback and `> 32,768` / other SKUs remaining explicit `FIFI_INKLING2_MINI_METAL=1` opt-in).
+   - **Default-ON (`471fc2d28`)** for qualified Inkling 2 Mini safetensors (`inkling2_loop` / `head_dim = swa_head_dim = 128` fixed-loop geometry) at `context_limit <= 32,768` on qualified M4 Max (`recommendedMaxWorkingSetSize >= 28 GiB`), with verified `FIFI_INKLING2_MINI_METAL=0` MLX rollback and explicit guardrails keeping `> 32,768`, other SKUs, and unsupported formats/geometries (including GGUF) on the existing default backend unless explicitly opted in.
+   - **Qualification basis (`5e39d164e`, `d45b359bf`):** Outperforms matched MLX by `10.73×–16.89×` on prefill, `5.94×–10.41×` on decode, `2.37×–4.99×` on total energy per token, and `16.43×` on `phys_footprint`; passes concurrent 3-request burst, mid-prefill (`1.14 s`) & mid-decode (`0.59 s`) cancellation recovery, 6× stability (`0.002 GiB` footprint range), exact needle retrieval across `4K / 8K / 16K / 32K`, flat raw ITL (`0.20 ms` spread at 4K, `0.12 ms` at 16K, `1.34 ms` at 32K), and character-exact cross-path greedy parity across `log_scaling_n_floor = 8,192`.
+   - **Remaining for broader rollout:** Multi-SKU verification, `> 32,768` qualification, and GGUF/alternate-geometry qualification before widening scope.
