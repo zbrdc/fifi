@@ -316,8 +316,8 @@ impl HostStoreDisk {
                         super::HOST_BYTES_ENV
                     );
                 }
-                let warmup_read_bytes_per_ms = ((cache.probe_rate() / 1_000.0) * 2.2)
-                    .clamp(600_000.0, 1_800_000.0);
+                let warmup_read_bytes_per_ms =
+                    ((cache.probe_rate() / 1_000.0) * 2.2).clamp(600_000.0, 1_800_000.0);
                 let mut disk = Self {
                     tier: DiskTier::new(label, cache, retained),
                     label,
@@ -803,7 +803,11 @@ impl HostStoreDisk {
         let mut finished = Vec::with_capacity(completed.len());
         let label = self.label;
         for (read_id, candidate, result) in completed {
-            let Some(pos) = self.async_promotes.iter().position(|j| j.read_id == read_id) else {
+            let Some(pos) = self
+                .async_promotes
+                .iter()
+                .position(|j| j.read_id == read_id)
+            else {
                 continue;
             };
             let mut job = self.async_promotes.remove(pos);
@@ -823,8 +827,7 @@ impl HostStoreDisk {
                             continue;
                         }
                     };
-                    let Some(&pending) =
-                        job.prompt.get(..candidate.key_len).and_then(|s| s.last())
+                    let Some(&pending) = job.prompt.get(..candidate.key_len).and_then(|s| s.last())
                     else {
                         finished.push((job.job_id, false));
                         continue;
@@ -843,7 +846,8 @@ impl HostStoreDisk {
                                 bytes: stats.bytes,
                                 ms: stats.ms,
                             });
-                            let wall_ms = (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
+                            let wall_ms =
+                                (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
                             eprintln!(
                                 "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
                                 stats.bytes, stats.ms, wall_ms
@@ -993,6 +997,10 @@ pub(crate) trait VecFamily {
     fn longest_entry(&self) -> usize;
     /// The bytes of each part (a layer) of an entry of `positions`, in order.
     fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError>;
+    /// The slab layout of an entry of `positions`; defaults to one `Pages` object per part.
+    fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+        Ok(object_per_part(&self.part_bytes(positions)?))
+    }
     /// What the disk may take of a snapshot, as [`HostFamily::view`].
     fn view_of(&self, snapshot: &Self::Snapshot) -> Option<SnapshotView>;
     /// The snapshot a filled landing becomes.
@@ -1055,7 +1063,7 @@ impl<T: VecFamily> HostFamily for T {
                 "a kv disk entry of {positions} positions is longer than the {longest} this load can hold"
             )));
         }
-        Ok(object_per_part(&self.part_bytes(positions)?))
+        self.slab_layout(positions)
     }
 
     fn begin_landing(
@@ -1515,7 +1523,10 @@ mod async_promote_tests {
                 }
             }
             if !got1 || !got2 {
-                assert!(Instant::now() < deadline, "concurrent async promotes timed out");
+                assert!(
+                    Instant::now() < deadline,
+                    "concurrent async promotes timed out"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
         }

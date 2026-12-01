@@ -833,11 +833,26 @@ fn failed_durability_drain_does_not_claim_completion_or_persistence() {
     put(&mut store1, ENTRY, 11, SaveKind::Tip);
     disk1.drain_within(&FailingReadFamily, &store1, &PATIENT);
     let out1 = disk1.last_drain_outcome().expect("drain outcome recorded");
-    assert!(!out1.complete, "failed drain must not report complete=true: {out1:?}");
-    assert_eq!(out1.persisted_entries, 0, "no entries persisted on failure: {out1:?}");
-    assert_eq!(out1.disk_entries, 0, "disk cache must stay empty on failure: {out1:?}");
-    assert_eq!(out1.unwritten, 1, "failed tip must be counted as unwritten: {out1:?}");
-    assert_eq!(out1.failed, 1, "failed counter must record the error: {out1:?}");
+    assert!(
+        !out1.complete,
+        "failed drain must not report complete=true: {out1:?}"
+    );
+    assert_eq!(
+        out1.persisted_entries, 0,
+        "no entries persisted on failure: {out1:?}"
+    );
+    assert_eq!(
+        out1.disk_entries, 0,
+        "disk cache must stay empty on failure: {out1:?}"
+    );
+    assert_eq!(
+        out1.unwritten, 1,
+        "failed tip must be counted as unwritten: {out1:?}"
+    );
+    assert_eq!(
+        out1.failed, 1,
+        "failed counter must record the error: {out1:?}"
+    );
 
     // 2. Skipped layout during drain must likewise mark drain incomplete and unwritten.
     let dir2 = tempfile::tempdir().unwrap();
@@ -846,10 +861,16 @@ fn failed_durability_drain_does_not_claim_completion_or_persistence() {
     put(&mut store2, ENTRY, 12, SaveKind::Tip);
     disk2.drain_within(&FailingLayoutFamily, &store2, &PATIENT);
     let out2 = disk2.last_drain_outcome().expect("drain outcome recorded");
-    assert!(!out2.complete, "skipped drain must not report complete=true: {out2:?}");
+    assert!(
+        !out2.complete,
+        "skipped drain must not report complete=true: {out2:?}"
+    );
     assert_eq!(out2.persisted_entries, 0, "{out2:?}");
     assert_eq!(out2.disk_entries, 0, "{out2:?}");
-    assert_eq!(out2.unwritten, 1, "skipped tip must be counted as unwritten: {out2:?}");
+    assert_eq!(
+        out2.unwritten, 1,
+        "skipped tip must be counted as unwritten: {out2:?}"
+    );
 
     // 3. Control: healthy drain records complete=true, unwritten=0, persisted_entries=1.
     let dir3 = tempfile::tempdir().unwrap();

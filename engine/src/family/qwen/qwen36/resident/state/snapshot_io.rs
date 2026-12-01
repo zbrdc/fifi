@@ -98,18 +98,77 @@ pub(in crate::family::qwen::qwen36::resident) fn step_state_layout(
 }
 
 /// Derives the canonical [`SnapshotShape`] for a Qwen3.6 MLX model from [`step_state_layout`].
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "canonical MLX snapshot path pending default promotion"
-    )
-)]
 pub(in crate::family::qwen::qwen36::resident) fn canonical_snapshot_shape(
     weights: &ResidentWeights,
 ) -> Result<SnapshotShape, EngError> {
     let layout = step_state_layout(weights, 1)?;
     SnapshotShape::from_layout(&layout, 0)
+}
+
+/// Losslessly converts a verified legacy `qwen36.resident-state.v1` contiguous payload
+/// (`[per-layer Delta(rec, ring) or Attn(K, V)]`) into a canonical `step-state-v2`
+/// [`StateSnapshot`] (`[all Delta rings, all Delta records, per-Attn-visit (K, V)]`) without any
+/// device round-trip. Fails closed on any byte-length mismatch.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "validated v1-to-v2 byte migration converter")
+)]
+pub(in crate::family::qwen::qwen36::resident) fn v1_payload_to_canonical_snapshot(
+    weights: &ResidentWeights,
+    positions: usize,
+    v1_payload: &[u8],
+) -> Result<StateSnapshot, EngError> {
+    let sizes = object_bytes(weights, positions)?;
+    let expected_total: usize = sizes.iter().sum();
+    if v1_payload.len() != expected_total {
+        return Err(EngError::BadRequest(format!(
+            "q36 v1 migration: payload holds {} B, expected {expected_total} B for {positions} positions",
+            v1_payload.len()
+        )));
+    }
+    let layout = step_state_layout(weights, positions)?;
+    let rec_bytes = layout.recurrent().record_slot_bytes;
+    let ring_bytes = layout.recurrent().ring_slot_bytes;
+    let mut rings: Vec<&[u8]> = Vec::with_capacity(layout.recurrent().slots);
+    let mut records: Vec<&[u8]> = Vec::with_capacity(layout.recurrent().slots);
+    let mut attn: Vec<&[u8]> = Vec::with_capacity(layout.attention().len());
+
+    let mut cursor = 0usize;
+    for (layer, &obj_len) in weights.layers.iter().zip(&sizes) {
+        let slice = &v1_payload[cursor..cursor + obj_len];
+        cursor += obj_len;
+        match layer.mixer {
+            RMixer::Delta(_) => {
+                if obj_len != rec_bytes + ring_bytes {
+                    return Err(EngError::BadRequest(
+                        "q36 v1 migration: DeltaNet object size mismatch".into(),
+                    ));
+                }
+                records.push(&slice[..rec_bytes]);
+                rings.push(&slice[rec_bytes..]);
+            }
+            RMixer::Attn(_) => attn.push(slice),
+        }
+    }
+
+    let shape = canonical_snapshot_shape(weights)?;
+    let total = shape.bytes(positions)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| {
+        EngError::MemoryPlan(format!(
+            "q36 v1 migration: {total} B do not fit in host memory"
+        ))
+    })?;
+    for ring in rings {
+        out.extend_from_slice(ring);
+    }
+    for rec in records {
+        out.extend_from_slice(rec);
+    }
+    for kv in attn {
+        out.extend_from_slice(kv);
+    }
+    StateSnapshot::from_parts(shape, positions, out)
 }
 
 /// The width and element type of each tensor of one attention layer's cache, in the order
@@ -180,7 +239,10 @@ impl HostCopy {
     }
 
     fn set(&self, bytes: Vec<u8>) -> Rc<Vec<u8>> {
-        let bytes = Rc::new(bytes);
+        self.set_rc(Rc::new(bytes))
+    }
+
+    fn set_rc(&self, bytes: Rc<Vec<u8>>) -> Rc<Vec<u8>> {
         *self.0.borrow_mut() = Rc::downgrade(&bytes);
         bytes
     }
@@ -198,6 +260,21 @@ fn host(tensor: &Tensor) -> Result<&[u8], EngError> {
 }
 
 impl ResidentSnapshot {
+    /// The snapshot's canonical `StateSnapshot` host copy: the one a queued write already holds,
+    /// or one exported on demand via [`Self::to_canonical_snapshot`]. Keeps only a weak handle so
+    /// host memory is released as soon as the disk writer finishes streaming.
+    pub(in crate::family::qwen::qwen36::resident) fn make_canonical_host_copy(
+        &self,
+        kernels: &mut MlxKernels,
+        weights: &ResidentWeights,
+    ) -> Result<Rc<Vec<u8>>, EngError> {
+        if let Some(held) = self.host.get() {
+            return Ok(held);
+        }
+        let snapshot = self.to_canonical_snapshot(kernels, weights)?;
+        Ok(self.host.set_rc(snapshot.hold()))
+    }
+
     /// The snapshot's host copy: the one a queued write already holds, or one read back from the
     /// device now into a single buffer sized by the layout the weights give a snapshot of this
     /// length. Reads every array back, so it synchronizes.
@@ -234,13 +311,6 @@ impl ResidentSnapshot {
     /// Exports this device-authoritative MLX snapshot into a canonical [`StateSnapshot`] ordered
     /// by [`SnapshotShape`] (`[all DeltaNet rings, all DeltaNet records, per-visit K/V planes]`).
     /// Reads arrays back on demand without retaining a permanent duplicate host copy.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "canonical MLX snapshot path pending default promotion"
-        )
-    )]
     pub(in crate::family::qwen::qwen36::resident) fn to_canonical_snapshot(
         &self,
         kernels: &mut MlxKernels,
@@ -399,13 +469,6 @@ impl LoadShape {
 
     /// Imports a canonical [`StateSnapshot`] into a device-resident [`ResidentSnapshot`],
     /// rejecting any incompatible layout, format, or position encoding fail-closed.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "canonical MLX snapshot path pending default promotion"
-        )
-    )]
     pub(in crate::family::qwen::qwen36::resident) fn snapshot_from_canonical(
         &self,
         kernels: &mut MlxKernels,

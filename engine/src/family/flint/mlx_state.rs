@@ -264,6 +264,26 @@ mod native {
         kernels::MlxKernels,
         tensor::{Dtype, ExecutionTensor, Tensor},
     };
+    use std::{
+        cell::RefCell,
+        rc::{Rc, Weak},
+    };
+
+    /// Weak reference to an in-flight canonical host snapshot buffer while the disk writer
+    /// streams it out; releases immediately when the writer drops its strong `Rc`.
+    #[derive(Default)]
+    pub(in crate::family::flint) struct HostCopy(RefCell<Weak<Vec<u8>>>);
+
+    impl HostCopy {
+        pub(in crate::family::flint) fn get(&self) -> Option<Rc<Vec<u8>>> {
+            self.0.borrow().upgrade()
+        }
+
+        fn set_rc(&self, bytes: Rc<Vec<u8>>) -> Rc<Vec<u8>> {
+            *self.0.borrow_mut() = Rc::downgrade(&bytes);
+            bytes
+        }
+    }
 
     pub(in crate::family::flint) struct Plane {
         key: ExecutionTensor,
@@ -338,6 +358,7 @@ mod native {
                 planes: share_planes(&self.planes),
                 pos: self.pos,
                 full_capacity: self.full_capacity,
+                host: HostCopy::default(),
             }
         }
 
@@ -361,6 +382,7 @@ mod native {
         planes: Vec<Option<Plane>>,
         pos: u32,
         full_capacity: u32,
+        host: HostCopy,
     }
 
     /// The charged KV bytes of this snapshot for `prefix_report`: the
@@ -381,8 +403,29 @@ mod native {
     }
 
     impl PrefixSnapshot {
+        pub(in crate::family::flint) fn pos(&self) -> u32 {
+            self.pos
+        }
+
         pub(in crate::family::flint) fn charged_bytes(&self) -> u64 {
             snapshot_charged_bytes(self)
+        }
+
+        pub(in crate::family::flint) fn host_copy(&self) -> &HostCopy {
+            &self.host
+        }
+
+        /// Exports a canonical `StateSnapshot` host buffer on demand for the disk writer without
+        /// keeping a permanent strong duplicate host copy.
+        pub(in crate::family::flint) fn make_canonical_host_copy(
+            &self,
+            k: &mut MlxKernels,
+        ) -> Result<Rc<Vec<u8>>, EngError> {
+            if let Some(held) = self.host.get() {
+                return Ok(held);
+            }
+            let snapshot = self.to_canonical_snapshot(k)?;
+            Ok(self.host.set_rc(snapshot.hold()))
         }
 
         /// Exports this device-authoritative Flint MLX snapshot into a canonical [`StateSnapshot`]
@@ -516,6 +559,7 @@ mod native {
                     planes: (0..LAYERS).map(|_| None).collect(),
                     pos: 0,
                     full_capacity: 0,
+                    host: HostCopy::default(),
                 });
             }
             if full_capacity < pos {
@@ -609,6 +653,7 @@ mod native {
                 planes,
                 pos,
                 full_capacity,
+                host: HostCopy::default(),
             })
         }
     }

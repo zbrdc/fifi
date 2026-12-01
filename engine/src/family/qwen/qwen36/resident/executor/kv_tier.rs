@@ -10,17 +10,22 @@ use crate::{
     EngError,
     family::{
         kv_disk::{
-            DiskOwner, DiskParts, FamilyContract, HostStoreDisk, LoadIdentity, SlotBytes,
-            SnapshotView, VecFamily, bounded_by_cap, default_host_budget, plan_tier,
+            DiskOwner, DiskParts, FamilyContract, HostStoreDisk, LoadIdentity, SlabLayout,
+            SlotBytes, SnapshotView, VecFamily, bounded_by_cap, default_host_budget, plan_tier,
         },
         qwen::qwen36::{
             resident::{
-                state::{LoadShape, ResidentSnapshot, object_bytes},
+                state::{LoadShape, ResidentSnapshot, canonical_snapshot_shape, object_bytes},
                 weights::ResidentWeights,
             },
             settings::{Q36Settings, tokenizer_pin_for_spec},
         },
         session::PrefixIdentity,
+        step::{
+            layout::PositionEncoding,
+            snapshot::StateSnapshot,
+            state_disk::{self, mlx_canonical_snapshot_flagged},
+        },
     },
     kernels::MlxKernels,
     sched::SessionBudget,
@@ -51,6 +56,9 @@ pub(crate) struct MlxFamily<'a> {
     pub(super) weights: &'a ResidentWeights,
     pub(super) budget: &'a mut SessionBudget,
     pub(super) context_limit: usize,
+    /// When true (`FIFI_MLX_CANONICAL_SNAPSHOT=1`), persist and restore through canonical
+    /// `StepStateLayout` / `StateSnapshot` (`step-state-v2`). Default `false` preserves v1 ABI.
+    pub(super) canonical: bool,
     /// What a disk read needs of the session it restores into; absent when only writes are in
     /// play.
     pub(super) restore: Option<Restore>,
@@ -81,21 +89,50 @@ impl VecFamily for MlxFamily<'_> {
     }
 
     fn part_bytes(&self, positions: usize) -> Result<Vec<usize>> {
+        if self.canonical {
+            let shape = canonical_snapshot_shape(self.weights)?;
+            return Ok(shape
+                .parts(positions)?
+                .into_iter()
+                .filter(|p| p.bytes > 0)
+                .map(|p| p.bytes)
+                .collect());
+        }
         object_bytes(self.weights, positions)
     }
 
+    fn slab_layout(&self, positions: usize) -> Result<SlabLayout> {
+        if self.canonical {
+            let shape = canonical_snapshot_shape(self.weights)?;
+            return state_disk::entry_layout(&shape, positions);
+        }
+        Ok(crate::family::kv_disk::object_per_part(
+            &self.part_bytes(positions)?,
+        ))
+    }
+
     fn prepare_slot(&self, snapshot: &ResidentSnapshot) -> Result<Option<Rc<dyn SlotBytes>>> {
-        let copy = snapshot.make_host_copy(&mut self.kernels.borrow_mut(), self.weights)?;
+        let mut kernels = self.kernels.borrow_mut();
+        let copy = if self.canonical {
+            snapshot.make_canonical_host_copy(&mut kernels, self.weights)?
+        } else {
+            snapshot.make_host_copy(&mut kernels, self.weights)?
+        };
         Ok(Some(copy))
     }
 
     fn view_of(&self, snapshot: &ResidentSnapshot) -> Option<SnapshotView> {
         let positions = snapshot.pos() as usize;
-        let bytes = object_bytes(self.weights, positions)
-            .ok()?
-            .iter()
-            .map(|&bytes| bytes as u64)
-            .sum();
+        let bytes: u64 = if self.canonical {
+            let shape = canonical_snapshot_shape(self.weights).ok()?;
+            shape.bytes(positions).ok()? as u64
+        } else {
+            object_bytes(self.weights, positions)
+                .ok()?
+                .iter()
+                .map(|&bytes| bytes as u64)
+                .sum()
+        };
         let slot: Rc<Vec<u8>> = snapshot
             .host_copy()
             .get()
@@ -147,6 +184,16 @@ impl VecFamily for MlxFamily<'_> {
         let restore = self
             .restore
             .ok_or_else(|| EngError::MemoryPlan("no session to restore into".into()))?;
+        if self.canonical {
+            let shape = canonical_snapshot_shape(self.weights)?;
+            let snapshot = StateSnapshot::from_parts(shape, positions, landing)?;
+            return restore.shape.snapshot_from_canonical(
+                self.kernels.get_mut(),
+                self.weights,
+                self.budget,
+                &snapshot,
+            );
+        }
         let mut at = 0;
         let mut parts: Vec<&[u8]> = Vec::new();
         for bytes in object_bytes(self.weights, positions)? {
@@ -171,17 +218,36 @@ pub(super) fn load_identity(
     identity: &PrefixIdentity,
     weights: &ResidentWeights,
     path: PrefillPath,
-) -> LoadIdentity {
+    canonical: bool,
+) -> Result<LoadIdentity> {
+    let numeric_path = format!(
+        "mlx {path:?} act {:?} kv {:?}",
+        weights.consts.act, weights.kv
+    );
+    if canonical {
+        let shape = canonical_snapshot_shape(weights)?;
+        let pos_enc = shape
+            .position_encoding
+            .as_ref()
+            .unwrap_or(&PositionEncoding::None);
+        let family =
+            state_disk::family_contract("qwen36.mlx", "mlx.apple-silicon", &shape, pos_enc, "chat");
+        return Ok(LoadIdentity {
+            weights: identity.weights.to_string(),
+            tokenizer: identity.tokenizer.to_string(),
+            template: identity.template.to_string(),
+            numeric_path,
+            family,
+            layout: format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
+        });
+    }
     let d = &weights.shape.delta;
     let a = &weights.shape.attn;
-    LoadIdentity {
+    Ok(LoadIdentity {
         weights: identity.weights.to_string(),
         tokenizer: identity.tokenizer.to_string(),
         template: identity.template.to_string(),
-        numeric_path: format!(
-            "mlx {path:?} act {:?} kv {:?}",
-            weights.consts.act, weights.kv
-        ),
+        numeric_path,
         family: CONTRACT,
         layout: format!(
             "{LAYOUT_TAG}; {} layers; delta heads {} value {} key {} conv {} kernel {}; \
@@ -195,7 +261,7 @@ pub(super) fn load_identity(
             a.heads_kv,
             a.head_dim,
         ),
-    }
+    })
 }
 
 /// What names this load's weights, tokenizer and template to an entry kept outside the process.
@@ -230,8 +296,15 @@ impl Q36Executor {
                 return Ok(());
             }
         };
+        let canonical = mlx_canonical_snapshot_flagged();
         let limits = self.prefix.limits();
-        let load = load_identity(&identity, &self.decoder.weights, self.prefill_path());
+        let load = load_identity(
+            &identity,
+            &self.decoder.weights,
+            self.prefill_path(),
+            canonical,
+        )?;
+        self.canonical_disk = canonical;
         self.disk = HostStoreDisk::open(
             TIER_LABEL,
             &resolved,
@@ -239,6 +312,16 @@ impl Q36Executor {
             &load,
             limits.roots + limits.entries,
         );
+        if self.disk.is_some() {
+            eprintln!(
+                "{TIER_LABEL}: kv disk snapshot format: {}",
+                if canonical {
+                    "step-state-v2 (canonical)"
+                } else {
+                    "qwen36.resident-state.v1 (legacy)"
+                }
+            );
+        }
         self.log_host_budget();
         Ok(())
     }
@@ -273,6 +356,7 @@ impl DiskOwner for Q36Executor {
                 weights: &decoder.weights,
                 budget: &mut decoder.budget,
                 context_limit: self.context_limit,
+                canonical: self.canonical_disk,
                 restore,
                 room: self.prefix_room,
                 held,

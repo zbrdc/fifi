@@ -175,6 +175,8 @@ pub(crate) struct Q36Executor {
     /// The on-disk tier behind the prefix store, when it runs. Declared beside the store so its
     /// write queue, which holds host copies only, drops before the decoder does.
     disk: Option<crate::family::kv_disk::HostStoreDisk>,
+    /// Whether the on-disk tier uses canonical `step-state-v2` (`FIFI_MLX_CANONICAL_SNAPSHOT=1`).
+    canonical_disk: bool,
     /// The tier facts of the last restore, for `prefix_report`.
     prefix_tier: PrefixTier,
     decoder: ResidentDecoder<'static>,
@@ -1127,6 +1129,7 @@ impl Q36Executor {
         let mut executor = Self {
             prefix: PrefixSlot::with_limits(rules.prefix_store),
             disk: None,
+            canonical_disk: false,
             prefix_tier: PrefixTier::default(),
             decoder,
             eos: rules.eos,
@@ -6036,6 +6039,7 @@ mod tests {
             weights: &decoder.weights,
             budget: &mut decoder.budget,
             context_limit,
+            canonical: false,
             restore: Some(Restore { shape, charged: 0 }),
             room: None,
             held: 0,
@@ -6101,6 +6105,140 @@ mod tests {
                 .logits
                 .unwrap();
             assert_eq!(bits(&row), bits(&want.rows[n]), "logits row {n}");
+        }
+    }
+
+    #[test]
+    fn a_canonical_snapshot_through_the_family_adapter_restores_bit_for_bit_and_isolates_v1() {
+        use super::kv_tier::{MlxFamily, Restore, load_identity};
+        use crate::family::kv_disk::{HostFamily, ObjectRole};
+        let _serial = crate::native_test_lock();
+        let (mut executor, mut session) = build(prefix_rules());
+        let want = run_job(&mut executor, &mut session, &PREFIX_PROMPT, 6);
+        assert!(
+            save_key(&mut executor, &mut session),
+            "the save was refused"
+        );
+
+        // Canonical and legacy disk identities must never collide.
+        let pid = crate::family::session::PrefixIdentity {
+            weights: "w".into(),
+            tokenizer: "t".into(),
+            template: "p".into(),
+        };
+        let id_v1 = load_identity(
+            &pid,
+            &executor.decoder.weights,
+            executor.prefill_path(),
+            false,
+        )
+        .unwrap();
+        let id_v2 = load_identity(
+            &pid,
+            &executor.decoder.weights,
+            executor.prefill_path(),
+            true,
+        )
+        .unwrap();
+        assert_ne!(id_v1.family.snapshot_schema, id_v2.family.snapshot_schema);
+        assert_ne!(id_v1.layout, id_v2.layout);
+
+        let snapshot = executor.decoder.snapshot(&session.state).unwrap();
+        let positions = snapshot.pos() as usize;
+        let context_limit = executor.context_limit;
+        let shape = session.state.load_shape();
+        let decoder = &mut executor.decoder;
+        let mut family = MlxFamily {
+            kernels: std::cell::RefCell::new(&mut decoder.kernels),
+            weights: &decoder.weights,
+            budget: &mut decoder.budget,
+            context_limit,
+            canonical: true,
+            restore: Some(Restore { shape, charged: 0 }),
+            room: None,
+            held: 0,
+            cap: None,
+        };
+        let copy = family
+            .prepare(&snapshot)
+            .unwrap()
+            .expect("canonical host copy for the write");
+        let mut view = family.view(&snapshot).unwrap();
+        view.slot = copy;
+        let mut bytes = vec![0u8; view.bytes as usize];
+        view.slot.read(0, &mut bytes).unwrap();
+        let layout = family.layout(positions).unwrap();
+        assert_eq!(layout.object_bytes().iter().sum::<u64>(), view.bytes);
+        assert!(
+            layout
+                .roles
+                .iter()
+                .any(|role| matches!(role, ObjectRole::FixedState { kind: "deltanet" })),
+            "canonical slab layout must tag DeltaNet fixed state"
+        );
+        let mut landing = vec![0u8; view.bytes as usize];
+        for run in layout.flat() {
+            family
+                .place(
+                    &mut landing,
+                    run.slab,
+                    &bytes[run.slab..run.slab + run.bytes],
+                )
+                .unwrap();
+        }
+        let loaded = family.finish_landing(landing, positions).unwrap();
+        assert!(snapshot.host_copy().get().is_some());
+        drop(view);
+        assert!(
+            snapshot.host_copy().get().is_none(),
+            "canonical host copy must release immediately when the writer drops it"
+        );
+        // Verified legacy v1 payload migrates bit-identically into canonical step-state-v2 bytes.
+        let v1_bytes = snapshot
+            .make_host_copy(&mut decoder.kernels, &decoder.weights)
+            .unwrap();
+        let migrated = super::super::state::v1_payload_to_canonical_snapshot(
+            &decoder.weights,
+            positions,
+            &v1_bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            migrated.buffer(),
+            bytes.as_slice(),
+            "v1-to-v2 byte migration must match canonical export bit-for-bit"
+        );
+        assert!(
+            super::super::state::v1_payload_to_canonical_snapshot(
+                &decoder.weights,
+                positions,
+                &v1_bytes[..v1_bytes.len() - 1],
+            )
+            .is_err(),
+            "truncated v1 payload must fail closed"
+        );
+        drop(v1_bytes);
+        drop(snapshot);
+        executor.reset(&mut session).unwrap();
+        executor
+            .decoder
+            .restore(&mut session.state, &loaded)
+            .unwrap();
+        for &token in &PREFIX_PROMPT[positions..PREFIX_PROMPT.len() - 1] {
+            executor
+                .decoder
+                .step(&mut session.state, token, StepMode::Prompt)
+                .unwrap();
+        }
+        let last = *PREFIX_PROMPT.last().unwrap();
+        for (n, token) in std::iter::once(last).chain(FORCED).enumerate() {
+            let row = executor
+                .decoder
+                .step(&mut session.state, token, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+            assert_eq!(bits(&row), bits(&want.rows[n]), "canonical logits row {n}");
         }
     }
 
@@ -6176,7 +6314,9 @@ mod tests {
             &identity,
             &executor.decoder.weights,
             executor.prefill_path(),
-        );
+            false,
+        )
+        .unwrap();
         let resolved = Resolved {
             dir: dir.path().join("cache"),
             quota_bytes: 1 << 30,

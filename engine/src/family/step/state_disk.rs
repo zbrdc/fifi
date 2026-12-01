@@ -43,6 +43,31 @@ pub(crate) const LAYOUT_TAG: &str = "step-state-v2";
 /// Versioned snapshot schema carried inside [`FamilyContract::snapshot_schema`].
 pub(crate) const SNAPSHOT_SCHEMA: &str = "step.state-snapshot.v2";
 
+/// Pure policy resolver for [`mlx_canonical_snapshot_flagged`]: canonical `step-state-v2` MLX
+/// disk snapshots are enabled by default; explicit rollback values (`0`, `false`, `off`) restore
+/// legacy v1 persistence.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn mlx_canonical_snapshot_enabled(setting: Option<&str>) -> bool {
+    !matches!(
+        setting.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Default-on gate for canonical `step-state-v2` MLX disk persistence (Qwen3.6 and Flint MLX).
+/// Rollback: `FIFI_MLX_CANONICAL_SNAPSHOT=0` (read once per process; restart to change).
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mlx_canonical_snapshot_flagged() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        let raw = std::env::var_os("FIFI_MLX_CANONICAL_SNAPSHOT");
+        mlx_canonical_snapshot_enabled(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
 /// Builds the dynamic [`FamilyContract`] for a load on the shared step, deriving `payload_abi`
 /// from `shape` and `position_policy` from `position_encoding`.
 pub(crate) fn family_contract(
@@ -2596,5 +2621,18 @@ mod tests {
         assert_eq!(restored_len, 1_088);
         assert_eq!(restored_snap.buffer(), snap.buffer());
         assert_eq!(live.disk_stats().promotions, 1);
+    }
+
+    #[test]
+    fn mlx_canonical_snapshot_flag_defaults_on_and_honors_rollback() {
+        assert!(mlx_canonical_snapshot_enabled(None));
+        assert!(mlx_canonical_snapshot_enabled(Some("1")));
+        assert!(mlx_canonical_snapshot_enabled(Some("true")));
+        assert!(mlx_canonical_snapshot_enabled(Some("")));
+        assert!(!mlx_canonical_snapshot_enabled(Some("0")));
+        assert!(!mlx_canonical_snapshot_enabled(Some(" 0 ")));
+        assert!(!mlx_canonical_snapshot_enabled(Some("false")));
+        assert!(!mlx_canonical_snapshot_enabled(Some("OFF")));
+        assert!(!mlx_canonical_snapshot_enabled(Some("no")));
     }
 }

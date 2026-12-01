@@ -7,11 +7,12 @@ use super::{
     mlx_state::PrefixSnapshot,
     mlx_state::State,
 };
-use crate::sched::job::{PrefixHit, PrefixReport};
+use crate::sched::job::{PrefixHit, PrefixReport, PrefixTier};
 use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
+        kv_disk::{DiskOwner, HostStoreDisk, PUMP_IDLE_BYTES},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
@@ -36,11 +37,13 @@ pub(super) const PREFIX_STORE_LIMITS: StoreLimits = StoreLimits {
 };
 
 pub(super) struct FlintExecutor {
-    // Declared first so the STORE drops before the model and its kernels
+    // Declared first so the STORE and DISK queue drop before the model and its kernels
     // (the Flash/Q36 field order).
-    prefix: PrefixStore<PrefixSnapshot, FlintPath>,
-    model: Model,
-    prefill_piece: usize,
+    pub(super) prefix: PrefixStore<PrefixSnapshot, FlintPath>,
+    pub(super) disk: Option<HostStoreDisk>,
+    prefix_tier: PrefixTier,
+    pub(super) model: Model,
+    pub(super) prefill_piece: usize,
     mlx_plan: MlxExecutionPlan,
     request_sized_kv: bool,
     request_prefill: bool,
@@ -51,11 +54,10 @@ pub(super) struct FlintExecutor {
     cancel_prefill_pair: bool,
     eos: Vec<u32>,
     pub(super) vocab: usize,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     /// The pinned chat-template digest threaded from the factory: the
     /// park-identity `template` field.
-    #[allow(dead_code)] // read by the park hooks once they exist
-    template_sha: [u8; 32],
+    pub(super) template_sha: [u8; 32],
     /// The restore fact of the CURRENT job for `prefix_report` (cleared on
     /// reset so a job without a restore never reports the job before it).
     prefix_hit: PrefixHit,
@@ -237,28 +239,32 @@ impl FlintExecutor {
             reason,
             memory,
         );
+        let mut executor = Self {
+            model,
+            prefill_piece,
+            mlx_plan,
+            request_sized_kv,
+            request_prefill,
+            flash_prefill,
+            prefill_pair,
+            cancel_prefill_pair: std::env::var_os("FIFI_FLINT_MLX_CANCEL_PREFILL_PAIR")
+                .is_some_and(|value| value == "1"),
+            eos,
+            vocab,
+            root: root.to_path_buf(),
+            template_sha,
+            // The store: one tip entry, no roots.
+            prefix: PrefixStore::with_limits(PREFIX_STORE_LIMITS),
+            disk: None,
+            prefix_tier: PrefixTier::default(),
+            prefix_hit: PrefixHit::Miss,
+            prefix_uncached_shared: 0,
+            prefix_budget_refusals: 0,
+            prefix_retention_cap: retention_cap,
+        };
+        executor.enable_canonical_disk_tier()?;
         Ok((
-            Self {
-                model,
-                prefill_piece,
-                mlx_plan,
-                request_sized_kv,
-                request_prefill,
-                flash_prefill,
-                prefill_pair,
-                cancel_prefill_pair: std::env::var_os("FIFI_FLINT_MLX_CANCEL_PREFILL_PAIR")
-                    .is_some_and(|value| value == "1"),
-                eos,
-                vocab,
-                root: root.to_path_buf(),
-                template_sha,
-                // The store: one tip entry, no roots.
-                prefix: PrefixStore::with_limits(PREFIX_STORE_LIMITS),
-                prefix_hit: PrefixHit::Miss,
-                prefix_uncached_shared: 0,
-                prefix_budget_refusals: 0,
-                prefix_retention_cap: retention_cap,
-            },
+            executor,
             FlintSession {
                 state: State::new(),
                 core: DecodeSession::default(),
@@ -723,6 +729,7 @@ impl ExecutorOps for FlintExecutor {
         // a restore never reports the job before it.
         self.prefix_hit = PrefixHit::Miss;
         self.prefix_uncached_shared = 0;
+        self.prefix_tier = PrefixTier::default();
         st.request_prefill_piece = None;
         st.prefill_pair = false;
         st.core
@@ -886,14 +893,20 @@ impl ExecutorOps for FlintExecutor {
         }
         let path = FlintPath::now(&self.root, self.prefill_piece);
         let fed = st.state.pos as usize;
-        st.core
+        let saved = st
+            .core
             .save_prefix(&mut self.prefix, key, path, fed, kind, || {
                 Ok(st.state.snapshot_prefix())
-            })
+            })?;
+        if saved {
+            self.spill_after_save();
+        }
+        Ok(saved)
     }
 
     fn restore_prefix(&mut self, st: &mut FlintSession, prompt: &[u32]) -> Result<usize> {
         let path = FlintPath::now(&self.root, self.prefill_piece);
+        self.promote_from_disk((), prompt);
         let state = &mut st.state;
         let restored = st
             .core
@@ -912,8 +925,29 @@ impl ExecutorOps for FlintExecutor {
                 PrefixHit::Miss
             };
             self.prefix_uncached_shared = self.prefix.uncached_shared(prompt, n);
+            self.prefix_tier = if self.disk.is_some() {
+                self.restore_tier_of(n, None)
+            } else {
+                PrefixTier::default()
+            };
         }
         restored
+    }
+
+    fn background_pending(&self) -> bool {
+        self.disk_pending()
+    }
+
+    fn background_step(&mut self) {
+        self.pump_disk(PUMP_IDLE_BYTES);
+    }
+
+    fn background_drain(&mut self) {
+        self.drain_disk();
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        self.disk.is_some()
     }
 
     /// The prefix-store facts of one job: entries and their charged KV bytes
@@ -943,7 +977,7 @@ impl ExecutorOps for FlintExecutor {
             restore_drops: self.prefix.restore_drop_count(),
             evictions: self.prefix.eviction_count(),
             save_side,
-            tier: Default::default(),
+            tier: self.prefix_tier,
         })
     }
 }
@@ -989,7 +1023,7 @@ fn weights_charge(root: &Path) -> std::result::Result<u64, String> {
 /// `FIFI_FLINT_MLX_COALESCE_RESIDUAL` ARE bound (the chain flag gates the
 /// ring-view and prefill-chain routes, so it moves numerics). Grouped so the
 /// pure constructor stays at three arguments (clippy::too_many_arguments).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FlintEnv {
     pub(super) batch_prefill: usize,
     pub(super) decode_attn: bool,
@@ -1007,7 +1041,7 @@ pub(super) struct FlintEnv {
 /// A restore under any other fingerprint is refused by the store's path
 /// comparison, so a snapshot can never serve numerics it was not built
 /// under.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FlintPath {
     limit: u32,
     env: FlintEnv,
