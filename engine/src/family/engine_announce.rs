@@ -410,6 +410,11 @@ pub(crate) fn fit_grouped_verify(
 }
 
 /// Fits a grouped prefill row width into the remaining host payload capacity.
+///
+/// Preserves the exact `requested.min(context)` geometry whenever host memory can afford it.
+/// When host memory constrains the width below that target, quantizes down to the largest
+/// power-of-two bucket (`<= fit`) so small host/cgroup memory fluctuations across restarts do not
+/// shift GEMM chunk boundaries row-by-row. Never rounds upward beyond `fit`.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn fit_prefill(
     requested: usize,
@@ -418,13 +423,21 @@ pub(crate) fn fit_prefill(
     bytes_per_row: u64,
     capacity: u64,
 ) -> (usize, u64) {
-    let fit = capacity
-        .saturating_sub(state_bytes)
-        .checked_div(bytes_per_row)
-        .unwrap_or(0);
-    let rows = requested
-        .min(context)
-        .min(usize::try_from(fit).unwrap_or(usize::MAX));
+    let target = requested.min(context);
+    let fit = usize::try_from(
+        capacity
+            .saturating_sub(state_bytes)
+            .checked_div(bytes_per_row)
+            .unwrap_or(0),
+    )
+    .unwrap_or(usize::MAX);
+    let rows = if fit >= target {
+        target
+    } else if fit < 2 {
+        1
+    } else {
+        1usize << (usize::BITS - 1 - fit.leading_zeros())
+    };
     if rows < 2 {
         return (1, state_bytes);
     }
@@ -1065,13 +1078,44 @@ mod tests {
     fn grouped_prefill_fits_requested_width_and_context() {
         assert_eq!(fit_prefill(512, 768, 100, 20, 20_000), (512, 10_340));
         assert_eq!(fit_prefill(usize::MAX, 128, 100, 20, 20_000), (128, 2_660));
+        // Explicit non-power-of-two user request is preserved verbatim when affordable.
+        assert_eq!(fit_prefill(300, 8_192, 100, 20, 20_000), (300, 6_100));
     }
 
     #[test]
-    fn grouped_prefill_reserves_workspace_and_falls_back_under_pressure() {
-        assert_eq!(fit_prefill(512, 768, 200, 80, 2_999), (34, 2_920));
+    fn grouped_prefill_reserves_workspace_and_quantizes_under_pressure() {
+        // 2,799 / 80 = 34 affordable rows (< 512 requested) -> quantized down to 32 (never up).
+        assert_eq!(fit_prefill(512, 768, 200, 80, 2_999), (32, 2_760));
         assert_eq!(fit_prefill(512, 768, 200, 80, 359), (1, 200));
         assert_eq!(fit_prefill(512, 768, 200, 80, 199), (1, 200));
+        // Canonical power-of-two ladder across host-constrained boundaries (never exceeds budget).
+        let state = 1_000u64;
+        let per_row = 100u64;
+        for (affordable, expected) in [
+            (513usize, 512usize),
+            (512, 512),
+            (511, 256),
+            (281, 256),
+            (257, 256),
+            (256, 256),
+            (255, 128),
+            (240, 128),
+            (128, 128),
+            (127, 64),
+            (3, 2),
+            (2, 2),
+            (1, 1),
+        ] {
+            let cap = state + (affordable as u64) * per_row;
+            let (rows, reserve) = fit_prefill(1_024, 8_192, state, per_row, cap);
+            assert_eq!(rows, expected, "affordable={affordable}");
+            assert!(reserve <= cap, "reserve {reserve} exceeded budget {cap}");
+        }
+        // Constrained below an explicit non-power-of-two request quantizes down without exceeding.
+        assert_eq!(
+            fit_prefill(300, 8_192, state, per_row, state + 280 * per_row),
+            (256, state + 256 * per_row)
+        );
     }
 
     #[test]
