@@ -114,8 +114,8 @@ pub(crate) struct Config {
     /// construction: on for the two qualified reuse paths (the Flash-Next CUDA resume and
     /// the Qwen3.6 CUDA serve, both default on since the 2026-11-13 qualification), off for
     /// every other family - the marking would only split their prefill. Set true or false
-    /// explicitly to override for all engines; false serves every turn as a full prefill.
-    /// One value serves every engine of the process.
+    /// explicitly to override the default for every engine; false serves every turn as a full
+    /// prefill. An engine's own `prefix_reuse` key overrides this value for that entry.
     #[serde(default)]
     pub(crate) prefix_reuse: Option<bool>,
     /// True when requests may arm sampler-trace capture with the
@@ -216,6 +216,11 @@ pub(crate) struct EngineConfig {
     /// on; `false` renders demoted notices plain for this entry only.
     /// Like `think_replay`, the flag can only opt out: `true` is rejected.
     pub(crate) notice_toolwrap: Option<bool>,
+    /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry
+    /// only: `true` marks the prompt boundary so the engine can save and restore a prefix
+    /// state, `false` serves every turn as a full prefill. Unset takes the file flag when
+    /// it is set, else the family default (`run::default_prefix_reuse`).
+    pub(crate) prefix_reuse: Option<bool>,
     /// The on-disk prefix cache of this engine: the one object every family that keeps saved
     /// prefixes in memory takes (`dir`, `quota_bytes`, `enabled`). A family whose options object
     /// also names it (`qwen36.kv_cache`, `gemma4.kv_cache`) is refused when both are set.
@@ -1095,6 +1100,33 @@ mod tests {
         let number = VALID.replace(r#""listen""#, r#""prefix_reuse": 1, "listen""#);
         assert!(
             message(load(&number)).contains("expected a boolean"),
+            "a number"
+        );
+    }
+
+    #[test]
+    fn prefix_reuse_of_an_engine_is_an_optional_boolean() {
+        let key = |value: &str| {
+            VALID.replace(
+                r#""family": "fake""#,
+                &format!(r#""family": "fake", "prefix_reuse": {value}"#),
+            )
+        };
+        let engine = |text: &str| load(text).expect("valid").engines.remove(0);
+        assert_eq!(engine(VALID).prefix_reuse, None, "absent by default");
+        assert_eq!(engine(&key("false")).prefix_reuse, Some(false));
+        assert_eq!(engine(&key("true")).prefix_reuse, Some(true));
+        assert_eq!(
+            engine(&key("null")).prefix_reuse,
+            None,
+            "null reads as unset"
+        );
+        assert!(
+            message(load(&key(r#""yes""#))).contains("expected a boolean"),
+            "a string"
+        );
+        assert!(
+            message(load(&key("1"))).contains("expected a boolean"),
             "a number"
         );
     }

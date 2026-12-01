@@ -734,6 +734,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            prefix_reuse: None,
             slo: (args.slo_mode.is_some()
                 || args.slo_ttft_ms.is_some()
                 || args.slo_tpot_ms.is_some()

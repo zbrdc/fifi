@@ -11,7 +11,7 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | --- | --- | --- | --- |
 | `listen` | yes | | Loopback address and port, for example `127.0.0.1:18791` (`127.0.0.1` or `::1` only). Startup refuses port 8788. |
 | `api_key_env` | yes | | Name of the environment variable holding the API key. Startup fails if unset or empty. |
-| `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset turns on for Flash-Next, Qwen3.6, and Bolt on CUDA, and for Qwen3.6 on Apple Silicon when host memory fits. Off elsewhere. `true` or `false` overrides all engines. See [How conversation reuse works](../explanation/prefix-reuse.md). |
+| `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset turns on for Flash-Next, Qwen3.6, and Bolt on CUDA, and for Qwen3.6 on Apple Silicon when host memory fits. Off elsewhere. `true` or `false` sets every engine that has no `prefix_reuse` of its own. See [How conversation reuse works](../explanation/prefix-reuse.md). |
 | `residency` | no | off | Opt-in single-GPU dynamic model residency. Swaps supervised worker processes on demand while persisting each model's prefixes on disk. See [`residency`](#residency) and [Share one GPU across multiple models](../how-to/single-gpu-residency.md). |
 | `web_dir` | no | | Path to built web frontend (`web/dist`). Serves `GET /` (`index.html`) and `GET /assets/...`. Requires `index.html`. |
 | `engines` | yes | | Array of engine objects to serve. |
@@ -32,6 +32,7 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | `flash_next` | no | [Flash-Next options](#flash_next), including [MLX prefill](#flash-next-mlx-prefill). |
 | `think_replay` | no | `false` drops prior assistant reasoning from the prompt for this engine. `true` fails startup. |
 | `notice_toolwrap` | no | `false` renders system messages after assistant turns as plain system text. `true` fails startup. |
+| `prefix_reuse` | no | `true` or `false` for this engine only, in place of the file's [`prefix_reuse`](#top-level) and the family default. Unset takes the file value, else the family default. |
 
 ### Local storage
 

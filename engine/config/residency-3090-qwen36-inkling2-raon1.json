@@ -29,6 +29,7 @@
       "model": "inkling2",
       "model_dir": "/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf",
       "tokenizer_dir": "/path/to/Inkling-2-Mini-tokenizer",
+      "prefix_reuse": false,
       "context_limit": 8192,
       "kv_cache": {
         "dir": "/var/cache/fifi/kv",

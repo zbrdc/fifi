@@ -492,6 +492,7 @@ pub(crate) fn start_one(
     let flint_opt_in = config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled();
     let prefix_reuse = entry_prefix_reuse(config, file_prefix_reuse, flint_opt_in);
     if file_prefix_reuse.is_none()
+        && config.prefix_reuse.is_none()
         && config.family == q36_factory::FAMILY
         && cfg!(all(
             feature = "native-mlx",
@@ -1027,13 +1028,17 @@ pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
 }
 
 /// The per-entry prefix-reuse decision, pure in its inputs so the family
-/// exclusion is testable without an engine: an unset flag resolves to the
-/// family default (on only for the two qualified reuse paths, and only on
-/// the CUDA build); an explicit flag overrides for every family. Flint
-/// additionally needs the env opt-in (FIFI_FLINT_PREFIX_REUSE, read once at
-/// load) because its snapshots are not qualified yet.
+/// exclusion is testable without an engine. The engine's own key wins over the
+/// file flag; with both unset the flag resolves to the family default (on only
+/// for the qualified reuse paths, and only on the CUDA build). Either explicit
+/// flag overrides for every family. Flint additionally needs the env opt-in
+/// (FIFI_FLINT_PREFIX_REUSE, read once at load) because its snapshots are not
+/// qualified yet.
 fn entry_prefix_reuse(engine: &EngineConfig, file_flag: Option<bool>, flint_opt_in: bool) -> bool {
-    let flag = file_flag.unwrap_or_else(|| default_prefix_reuse(engine));
+    let flag = engine
+        .prefix_reuse
+        .or(file_flag)
+        .unwrap_or_else(|| default_prefix_reuse(engine));
     flag && engine.family != inkling2_mini::FAMILY
         && (engine.family != flint::FAMILY || flint_opt_in)
 }
@@ -1326,6 +1331,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            prefix_reuse: None,
             slo: None,
             model: Some("demo".to_string()),
             context_limit: Some(512),
@@ -1400,6 +1406,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            prefix_reuse: None,
             slo: None,
             model: None,
             context_limit: None,
@@ -1495,6 +1502,28 @@ mod tests {
     /// qualification A/B so both arms run the same ELF. The entry flag
     /// resolves against the engine's kv profile (a q8 engine logs and arms
     /// OFF, not on).
+    #[test]
+    fn the_engine_key_overrides_the_file_flag_both_ways() {
+        let mut on = engine_of(q36_factory::FAMILY, None);
+        on.prefix_reuse = Some(true);
+        assert!(
+            entry_prefix_reuse(&on, Some(false), false),
+            "the engine's true beats the file's false"
+        );
+        let mut off = engine_of(q36_factory::FAMILY, None);
+        off.prefix_reuse = Some(false);
+        assert!(
+            !entry_prefix_reuse(&off, Some(true), false),
+            "the engine's false beats the file's true"
+        );
+        let mut mini = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        mini.prefix_reuse = Some(true);
+        assert!(
+            !entry_prefix_reuse(&mini, None, false),
+            "the family exclusions keep the last word"
+        );
+    }
+
     #[test]
     fn flint_prefix_reuse_needs_the_env_opt_in() {
         let flint = &engine_of(crate::family::flint::FAMILY, None);

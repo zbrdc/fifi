@@ -25,6 +25,8 @@ Create the parent directory and let `enginesrv` create the leaf cache directory 
 
 A ready-to-edit copy lives at [`engine/config/residency-3090-qwen36-inkling2-raon1.json`](../../engine/config/residency-3090-qwen36-inkling2-raon1.json).
 
+The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 entry turns it off for itself: its CUDA path holds each saved prefix as a full copy of its state in host memory, four copies with reuse on, which at a long context exceeds the host's memory. An engine's own `prefix_reuse` overrides the file value for that engine.
+
 ```json
 {
   "listen": "127.0.0.1:18791",
@@ -57,6 +59,7 @@ A ready-to-edit copy lives at [`engine/config/residency-3090-qwen36-inkling2-rao
       "model": "inkling2",
       "model_dir": "/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf",
       "tokenizer_dir": "/path/to/Inkling-2-Mini-tokenizer",
+      "prefix_reuse": false,
       "context_limit": 8192,
       "kv_cache": {
         "dir": "/var/cache/fifi/kv",

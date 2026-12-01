@@ -3,7 +3,7 @@
 Chat clients send the whole conversation with every request.
 Without reuse, the engine processes every token of that history again on each turn, so replies take longer to start as the conversation grows.
 
-With `"prefix_reuse": true` in the configuration file, the engine saves its state after each finished turn through the shared `PrefixStore` / `DecodeSession` layer (`engine/src/family/session.rs`). An omitted key resolves per family at startup: on for qualified default-on CUDA paths (Flash-Next CUDA, Qwen3.6 CUDA, and Bolt on CUDA, plus Qwen3.6 MLX when the Mac session cap fits), off for others. Marking boundaries alone would only split prefill and change outputs. On Bolt, the engine also checks host memory at startup and before every save. See [Bolt](memory.md#bolt).
+With `"prefix_reuse": true` in the configuration file, the engine saves its state after each finished turn through the shared `PrefixStore` / `DecodeSession` layer (`engine/src/family/session.rs`). An omitted key resolves per family at startup: on for qualified default-on CUDA paths (Flash-Next CUDA, Qwen3.6 CUDA, and Bolt on CUDA, plus Qwen3.6 MLX when the Mac session cap fits), off for others. An engine entry's own `prefix_reuse` overrides the file value for that engine. Marking boundaries alone would only split prefill and change outputs. On Bolt, the engine also checks host memory at startup and before every save. See [Bolt](memory.md#bolt).
 When the next request starts with the same tokens, the engine restores that state and processes only the new part.
 On a long conversation, this cuts prompt processing from tens of seconds to a few seconds.
 

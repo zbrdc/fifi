@@ -817,6 +817,9 @@ fn build_worker_config_json(
             if let Some(limit) = engine.context_limit {
                 obj["context_limit"] = json!(limit);
             }
+            if let Some(prefix_reuse) = engine.prefix_reuse {
+                obj["prefix_reuse"] = json!(prefix_reuse);
+            }
             obj
         }
     };
@@ -1091,6 +1094,60 @@ mod tests {
         assert_eq!(parsed.unwritten, 0);
         assert_eq!(parsed.elapsed_ms, 145);
         assert!(parse_drain_outcome_line("unrelated stderr line").is_none());
+    }
+
+    #[test]
+    fn the_engine_prefix_key_reaches_the_worker_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("residency.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "prefix_reuse": true,
+              "residency": {
+                "max_resident": 1,
+                "drain_timeout_secs": 30,
+                "load_timeout_secs": 60,
+                "initial_engine": "alpha",
+                "vram_tolerance_mib": 128
+              },
+              "engines": [
+                {
+                  "id": "alpha",
+                  "family": "fake",
+                  "model": "model-alpha",
+                  "model_dir": "/tmp/a",
+                  "tokenizer_dir": "/tmp/t",
+                  "context_limit": 2048
+                },
+                {
+                  "id": "beta",
+                  "family": "fake",
+                  "model": "model-beta",
+                  "model_dir": "/tmp/b",
+                  "tokenizer_dir": "/tmp/t",
+                  "context_limit": 4096,
+                  "prefix_reuse": false
+                }
+              ]
+            }"#,
+        )
+        .expect("write config");
+        let config = Config::from_file(&cfg_path).expect("valid residency config");
+        assert_eq!(config.engines[0].prefix_reuse, None);
+        assert_eq!(config.engines[1].prefix_reuse, Some(false));
+        // The shipped path copies the raw entry; the rebuilt path must keep the key too.
+        for raw in [config.raw_engines.get(1), None] {
+            let worker_json = build_worker_config_json(&config, &config.engines[1], raw);
+            let parsed: Value = serde_json::from_str(&worker_json).expect("worker json");
+            assert_eq!(parsed["prefix_reuse"], true, "the file flag still travels");
+            assert_eq!(parsed["engines"][0]["prefix_reuse"], false);
+        }
+        let rebuilt = build_worker_config_json(&config, &config.engines[0], None);
+        let parsed: Value = serde_json::from_str(&rebuilt).expect("worker json");
+        assert!(parsed["engines"][0].get("prefix_reuse").is_none());
     }
 
     #[test]
