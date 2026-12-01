@@ -21,6 +21,11 @@ use crate::kernels::metal::{
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
+use super::inkling_metal_bounds::{
+    MoeExtentCheck, checked_aligned_span, checked_bf16_byte_len, checked_file_slice,
+    checked_moe_stack_extents, checked_strided_aligned_span, checked_tensor_subrange,
+};
+
 const INITIAL_X_FLOATS: usize = 16_384;
 const INITIAL_Y_FLOATS: usize = 204_800;
 const INITIAL_MID_FLOATS: usize = 32_768;
@@ -282,10 +287,7 @@ impl MetalSafetensorsProjection {
         cols: usize,
         x: &[f32],
     ) -> Result<Vec<f32>, EngError> {
-        let weight_bytes = rows
-            .checked_mul(cols)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| EngError::BadRequest("BF16 projection size overflows".to_owned()))?;
+        let weight_bytes = checked_bf16_byte_len(rows, cols, "BF16 projection size")?;
         let abs_end = abs_start
             .checked_add(weight_bytes)
             .filter(|&e| e <= self.file_len)
@@ -312,7 +314,9 @@ impl MetalSafetensorsProjection {
         } else {
             let key = (abs_start, weight_bytes);
             if !self.copies.borrow().contains_key(&key) {
-                let mut padded = file_bytes[abs_start..abs_end].to_vec();
+                let mut padded =
+                    checked_file_slice(file_bytes, abs_start, weight_bytes, "BF16 tensor")?
+                        .to_vec();
                 let aligned = padded.len().next_multiple_of(4);
                 padded.resize(aligned, 0);
                 let uploaded = self.ctx.upload(&padded)?;
@@ -365,12 +369,10 @@ impl MetalSafetensorsProjection {
         self.ensure_scratch(cols, rows)?;
         self.write_x(x)?;
 
-        let c_base = codes_abs & !3usize;
-        let c_off = codes_abs & 3usize;
-        let c_span = (c_off + code_bytes).next_multiple_of(4);
-        let s_base = scales_abs & !3usize;
-        let s_off = scales_abs & 3usize;
-        let s_span = (s_off + scale_bytes).next_multiple_of(4);
+        let (c_base, c_off, c_span) =
+            checked_aligned_span(codes_abs, code_bytes, "fp_quant codes")?;
+        let (s_base, s_off, s_span) =
+            checked_aligned_span(scales_abs, scale_bytes, "fp_quant scales")?;
 
         let c_in_pages = c_base + c_span <= self.pages.bytes();
         let s_in_pages = s_base + s_span <= self.pages.bytes();
@@ -396,9 +398,13 @@ impl MetalSafetensorsProjection {
                 y: y_range,
             })?;
         } else {
-            let mut c_copy = file_bytes[codes_abs..codes_end].to_vec();
+            let _ = (codes_end, scales_end);
+            let mut c_copy =
+                checked_file_slice(file_bytes, codes_abs, code_bytes, "fp_quant codes")?.to_vec();
             c_copy.resize(c_copy.len().next_multiple_of(4), 0);
-            let mut s_copy = file_bytes[scales_abs..scales_end].to_vec();
+            let mut s_copy =
+                checked_file_slice(file_bytes, scales_abs, scale_bytes, "fp_quant scales")?
+                    .to_vec();
             s_copy.resize(s_copy.len().next_multiple_of(4), 0);
             let c_dev = self.ctx.upload(&c_copy)?;
             let s_dev = self.ctx.upload(&s_copy)?;
@@ -447,7 +453,8 @@ impl MetalSafetensorsProjection {
         }
         let key = (abs_start, weight_bytes);
         if !self.copies.borrow().contains_key(&key) {
-            let mut padded = file_bytes[abs_start..abs_end].to_vec();
+            let mut padded =
+                checked_file_slice(file_bytes, abs_start, weight_bytes, "BF16 tensor")?.to_vec();
             padded.resize(padded.len().next_multiple_of(4), 0);
             let uploaded = self.ctx.upload(&padded)?;
             self.copies.borrow_mut().insert(key, uploaded);
@@ -472,13 +479,8 @@ impl MetalSafetensorsProjection {
         let mut y_floats = 0usize;
         for (i, item) in items.iter().enumerate() {
             if let Some(it) = item {
-                let w_bytes = it
-                    .rows
-                    .checked_mul(it.cols)
-                    .and_then(|n| n.checked_mul(2))
-                    .ok_or_else(|| {
-                        EngError::BadRequest("BF16 batch projection size overflows".to_owned())
-                    })?;
+                let w_bytes =
+                    checked_bf16_byte_len(it.rows, it.cols, "BF16 batch projection size")?;
                 self.ensure_bf16_copy(file_bytes, it.abs_start, w_bytes)?;
                 out_offs[i] = y_floats;
                 y_floats += it.rows;
@@ -874,10 +876,8 @@ impl MetalSafetensorsProjection {
         let range = metadata
             .absolute_range(name)
             .ok_or_else(|| EngError::BadRequest(format!("missing range for {name}")))?;
-        let off = range.start + idx * width;
-        let slice = file_bytes
-            .get(off..off + width)
-            .ok_or_else(|| EngError::BadRequest(format!("{name}[{idx}] escapes shard")))?;
+        let off = checked_tensor_subrange(&range, idx, width, file_bytes.len(), name)?;
+        let slice = checked_file_slice(file_bytes, off, width, name)?;
         Ok(if width == 2 {
             f32::from_bits(u32::from(u16::from_le_bytes([slice[0], slice[1]])) << 16)
         } else {
@@ -926,7 +926,10 @@ impl MetalSafetensorsProjection {
                         "invalid NVFP4 outer scale for {name}"
                     )));
                 }
-                (FpQuantMode::Nvfp4, (*stored_cols as usize) * 2, scale)
+                let cols = (*stored_cols as usize)
+                    .checked_mul(2)
+                    .ok_or_else(|| EngError::BadRequest(format!("{name} NVFP4 width overflows")))?;
+                (FpQuantMode::Nvfp4, cols, scale)
             }
             "F8_E4M3" => (FpQuantMode::Mxfp8, *stored_cols as usize, 1.0),
             _ => {
@@ -941,16 +944,21 @@ impl MetalSafetensorsProjection {
                 "invalid packed expert geometry for {name}"
             )));
         };
-        let codes_abs = metadata
+        let codes_range = metadata
             .absolute_range(name)
-            .ok_or_else(|| EngError::BadRequest(format!("missing {name}")))?
-            .start
-            + expert * code_len;
-        let scales_abs = metadata
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}")))?;
+        let scales_range = metadata
             .absolute_range(&format!("{name}_scale"))
-            .ok_or_else(|| EngError::BadRequest(format!("missing {name}_scale")))?
-            .start
-            + expert * scale_len;
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}_scale")))?;
+        let codes_abs =
+            checked_tensor_subrange(&codes_range, expert, code_len, file_bytes.len(), name)?;
+        let scales_abs = checked_tensor_subrange(
+            &scales_range,
+            expert,
+            scale_len,
+            file_bytes.len(),
+            &format!("{name}_scale"),
+        )?;
         Ok((mode, codes_abs, scales_abs, rows, cols, outer))
     }
 
@@ -1019,7 +1027,10 @@ impl MetalSafetensorsProjection {
                     }
                     scales.push(scale);
                 }
-                (FpQuantMode::Nvfp4, (*stored_cols as usize) * 2, scales)
+                let cols = (*stored_cols as usize)
+                    .checked_mul(2)
+                    .ok_or_else(|| EngError::BadRequest(format!("{name} NVFP4 width overflows")))?;
+                (FpQuantMode::Nvfp4, cols, scales)
             }
             "F8_E4M3" => (
                 FpQuantMode::Mxfp8,
@@ -1037,23 +1048,31 @@ impl MetalSafetensorsProjection {
                 "invalid packed expert geometry for {name}"
             )));
         };
-        let codes_abs = metadata
+        let codes_range = metadata
             .absolute_range(name)
-            .ok_or_else(|| EngError::BadRequest(format!("missing {name}")))?
-            .start;
-        let scales_abs = metadata
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}")))?;
+        let scales_range = metadata
             .absolute_range(&format!("{name}_scale"))
-            .ok_or_else(|| EngError::BadRequest(format!("missing {name}_scale")))?
-            .start;
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}_scale")))?;
+        let (codes_abs, code_bytes_total, scales_abs, scale_bytes_total) =
+            checked_moe_stack_extents(MoeExtentCheck {
+                n_experts,
+                code_len,
+                scale_len,
+                codes: &codes_range,
+                scales: &scales_range,
+                file_len: file_bytes.len().min(self.file_len),
+                name,
+            })?;
         let meta = MoeStackMeta {
             mode,
             n_experts,
             rows,
             cols,
             codes_abs,
-            code_bytes_total: n_experts * code_len,
+            code_bytes_total,
             scales_abs,
-            scale_bytes_total: n_experts * scale_len,
+            scale_bytes_total,
             outer_scales,
         };
         self.moe_cache
@@ -1191,18 +1210,30 @@ impl MetalSafetensorsProjection {
             let s13_stride = w13.scale_bytes_total / w13.n_experts;
             let c2_stride = w2.code_bytes_total / w2.n_experts;
             let s2_stride = w2.scale_bytes_total / w2.n_experts;
-            let c13_base = w13.codes_abs & !3usize;
-            let c13_off = w13.codes_abs & 3usize;
-            let c13_span = (c13_off + eff_experts * c13_stride).next_multiple_of(4);
-            let s13_base = w13.scales_abs & !3usize;
-            let s13_off = w13.scales_abs & 3usize;
-            let s13_span = (s13_off + eff_experts * s13_stride).next_multiple_of(4);
-            let c2_base = w2.codes_abs & !3usize;
-            let c2_off = w2.codes_abs & 3usize;
-            let c2_span = (c2_off + eff_experts * c2_stride).next_multiple_of(4);
-            let s2_base = w2.scales_abs & !3usize;
-            let s2_off = w2.scales_abs & 3usize;
-            let s2_span = (s2_off + eff_experts * s2_stride).next_multiple_of(4);
+            let (c13_base, c13_off, c13_span) = checked_strided_aligned_span(
+                w13.codes_abs,
+                eff_experts,
+                c13_stride,
+                "batched w13 codes",
+            )?;
+            let (s13_base, s13_off, s13_span) = checked_strided_aligned_span(
+                w13.scales_abs,
+                eff_experts,
+                s13_stride,
+                "batched w13 scales",
+            )?;
+            let (c2_base, c2_off, c2_span) = checked_strided_aligned_span(
+                w2.codes_abs,
+                eff_experts,
+                c2_stride,
+                "batched w2 codes",
+            )?;
+            let (s2_base, s2_off, s2_span) = checked_strided_aligned_span(
+                w2.scales_abs,
+                eff_experts,
+                s2_stride,
+                "batched w2 scales",
+            )?;
             let pb = self.pages.bytes();
             if c13_base + c13_span <= pb
                 && s13_base + s13_span <= pb
@@ -2074,21 +2105,33 @@ impl MetalSafetensorsProjection {
         let s13_stride = w13.scale_bytes_total / w13.n_experts;
         let c2_stride = w2.code_bytes_total / w2.n_experts;
         let s2_stride = w2.scale_bytes_total / w2.n_experts;
-        let c13_base = w13.codes_abs & !3usize;
-        let c13_off = w13.codes_abs & 3usize;
-        let s13_base = w13.scales_abs & !3usize;
-        let s13_off = w13.scales_abs & 3usize;
-        let c2_base = w2.codes_abs & !3usize;
-        let c2_off = w2.codes_abs & 3usize;
-        let s2_base = w2.scales_abs & !3usize;
-        let s2_off = w2.scales_abs & 3usize;
+        let (c13_base, c13_off, _) = checked_aligned_span(w13.codes_abs, 0, "multi w13 codes")?;
+        let (s13_base, s13_off, _) = checked_aligned_span(w13.scales_abs, 0, "multi w13 scales")?;
+        let (c2_base, c2_off, _) = checked_aligned_span(w2.codes_abs, 0, "multi w2 codes")?;
+        let (s2_base, s2_off, _) = checked_aligned_span(w2.scales_abs, 0, "multi w2 scales")?;
         let pb = self.pages.bytes();
         // Largest expert count whose 4 weight/scale stacks all sit within the zero-copy pages.
         let fits_experts = |n_exp: usize| -> bool {
-            let c13_span = (c13_off + n_exp * c13_stride).next_multiple_of(4);
-            let s13_span = (s13_off + n_exp * s13_stride).next_multiple_of(4);
-            let c2_span = (c2_off + n_exp * c2_stride).next_multiple_of(4);
-            let s2_span = (s2_off + n_exp * s2_stride).next_multiple_of(4);
+            let Ok((_, _, c13_span)) =
+                checked_strided_aligned_span(w13.codes_abs, n_exp, c13_stride, "multi w13 codes")
+            else {
+                return false;
+            };
+            let Ok((_, _, s13_span)) =
+                checked_strided_aligned_span(w13.scales_abs, n_exp, s13_stride, "multi w13 scales")
+            else {
+                return false;
+            };
+            let Ok((_, _, c2_span)) =
+                checked_strided_aligned_span(w2.codes_abs, n_exp, c2_stride, "multi w2 codes")
+            else {
+                return false;
+            };
+            let Ok((_, _, s2_span)) =
+                checked_strided_aligned_span(w2.scales_abs, n_exp, s2_stride, "multi w2 scales")
+            else {
+                return false;
+            };
             c13_base + c13_span <= pb
                 && s13_base + s13_span <= pb
                 && c2_base + c2_span <= pb
@@ -2126,10 +2169,30 @@ impl MetalSafetensorsProjection {
 
         let mut results: Vec<Vec<f32>> = vec![vec![0.0; hidden]; m];
         if max_fused_experts > 0 {
-            let c13_span = (c13_off + max_fused_experts * c13_stride).next_multiple_of(4);
-            let s13_span = (s13_off + max_fused_experts * s13_stride).next_multiple_of(4);
-            let c2_span = (c2_off + max_fused_experts * c2_stride).next_multiple_of(4);
-            let s2_span = (s2_off + max_fused_experts * s2_stride).next_multiple_of(4);
+            let (_, _, c13_span) = checked_strided_aligned_span(
+                w13.codes_abs,
+                max_fused_experts,
+                c13_stride,
+                "multi w13 codes",
+            )?;
+            let (_, _, s13_span) = checked_strided_aligned_span(
+                w13.scales_abs,
+                max_fused_experts,
+                s13_stride,
+                "multi w13 scales",
+            )?;
+            let (_, _, c2_span) = checked_strided_aligned_span(
+                w2.codes_abs,
+                max_fused_experts,
+                c2_stride,
+                "multi w2 codes",
+            )?;
+            let (_, _, s2_span) = checked_strided_aligned_span(
+                w2.scales_abs,
+                max_fused_experts,
+                s2_stride,
+                "multi w2 scales",
+            )?;
 
             if m >= 2 && grouped_moe_enabled() {
                 // Expert-grouped multi-row MoE: group active (token, slot) assignments by
@@ -2436,21 +2499,19 @@ fn encode_fp_quant<'a>(
     x: crate::kernels::metal::DeviceRange<'a>,
     y: crate::kernels::metal::DeviceRange<'a>,
 ) -> Result<(), EngError> {
-    let codes_end = codes_abs
+    let _codes_end = codes_abs
         .checked_add(code_bytes)
         .filter(|&e| e <= file_len)
         .ok_or_else(|| EngError::BadRequest("fp_quant codes escape mapped file".to_owned()))?;
-    let scales_end = scales_abs
+    let _scales_end = scales_abs
         .checked_add(scale_bytes)
         .filter(|&e| e <= file_len)
         .ok_or_else(|| EngError::BadRequest("fp_quant scales escape mapped file".to_owned()))?;
 
-    let c_base = codes_abs & !3usize;
-    let c_off = codes_abs & 3usize;
-    let c_span = (c_off + code_bytes).next_multiple_of(4);
-    let s_base = scales_abs & !3usize;
-    let s_off = scales_abs & 3usize;
-    let s_span = (s_off + scale_bytes).next_multiple_of(4);
+    let (c_base, c_off, c_span) =
+        checked_aligned_span(codes_abs, code_bytes, "fp_quant codes")?;
+    let (s_base, s_off, s_span) =
+        checked_aligned_span(scales_abs, scale_bytes, "fp_quant scales")?;
 
     if c_base + c_span <= pages.bytes() && s_base + s_span <= pages.bytes() {
         frame.fp_quant_matvec(FpQuantMatvecCall {
@@ -2466,9 +2527,11 @@ fn encode_fp_quant<'a>(
             y,
         })
     } else {
-        let mut c_copy = file_bytes[codes_abs..codes_end].to_vec();
+        let mut c_copy =
+            checked_file_slice(file_bytes, codes_abs, code_bytes, "fp_quant codes")?.to_vec();
         c_copy.resize(c_copy.len().next_multiple_of(4), 0);
-        let mut s_copy = file_bytes[scales_abs..scales_end].to_vec();
+        let mut s_copy =
+            checked_file_slice(file_bytes, scales_abs, scale_bytes, "fp_quant scales")?.to_vec();
         s_copy.resize(s_copy.len().next_multiple_of(4), 0);
         let c_dev = ctx.upload(&c_copy)?;
         let s_dev = ctx.upload(&s_copy)?;

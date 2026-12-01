@@ -125,6 +125,14 @@ pub(crate) mod host_state;
     reason = "staged Metal projection accelerator for safetensors families"
 )]
 pub(crate) mod inkling_metal;
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "checked Metal safetensors bounds helpers shared with macOS Metal builds and tested across host targets"
+    )
+)]
+pub(crate) mod inkling_metal_bounds;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod inkling_metal_decode;
 #[cfg(feature = "native-cuda")]

@@ -20,6 +20,9 @@ use crate::kernels::metal::{
 use crate::weights::nemotron_shards::NemotronShardReader;
 
 use super::inkling_metal::{MetalSafetensorsProjection, MoeStackMeta};
+use super::inkling_metal_bounds::{
+    checked_aligned_span, checked_bf16_byte_len, checked_file_slice,
+};
 
 const MAX_STREAM_BLOCKS: usize = 32;
 const MIX_EPS: f32 = 1e-6;
@@ -274,15 +277,13 @@ impl InklingResidentDecode {
             (meta.codes_abs, meta.code_bytes_total),
             (meta.scales_abs, meta.scale_bytes_total),
         ] {
-            let base = abs & !3usize;
-            let off = abs & 3usize;
-            let span = (off + len).next_multiple_of(4);
+            let (base, _, span) = checked_aligned_span(abs, len, "MoE stack resident span")?;
             if base + span <= pages.bytes() {
                 continue;
             }
             let key = (abs, len);
             if let std::collections::hash_map::Entry::Vacant(entry) = self.moe_copies.entry(key) {
-                let mut copy = file_bytes[abs..abs + len].to_vec();
+                let mut copy = checked_file_slice(file_bytes, abs, len, "MoE stack")?.to_vec();
                 copy.resize(copy.len().next_multiple_of(4), 0);
                 let buf = ctx.upload(&copy)?;
                 entry.insert(buf);
@@ -297,16 +298,14 @@ impl InklingResidentDecode {
         abs: usize,
         len: usize,
     ) -> Result<(DeviceRange<'a>, usize), EngError> {
-        let base = abs & !3usize;
-        let off = abs & 3usize;
-        let span = (off + len).next_multiple_of(4);
+        let (base, off, span) = checked_aligned_span(abs, len, "MoE stack range")?;
         if base + span <= pages.bytes() {
             Ok((pages.range(base, span)?, off))
         } else {
             let buf = self
                 .moe_copies
                 .get(&(abs, len))
-                .expect("cached MoE stack copy");
+                .ok_or_else(|| EngError::BadRequest("missing cached MoE stack copy".to_owned()))?;
             Ok((buf.range(0, buf.bytes())?, 0))
         }
     }
@@ -433,7 +432,8 @@ impl MetalSafetensorsProjection {
                 let Some(abs) = self.cached_bf16_start(metadata, name, rows, cols)? else {
                     return Ok(false);
                 };
-                self.ensure_bf16_copy(file_bytes, abs, rows * cols * 2)?;
+                let weight_bytes = checked_bf16_byte_len(rows, cols, "resident BF16 weight")?;
+                self.ensure_bf16_copy(file_bytes, abs, weight_bytes)?;
                 Ok(true)
             };
 
