@@ -104,6 +104,10 @@ const SCOPE_SEED: &[u8] = b"fifi-kv-scope-v1\0";
 const BILLING_SEED: &[u8] = b"fifi-kv-billing-v1\0";
 const LOCK_FILE: &str = "LOCK";
 const MARKER_FILE: &str = "CACHE.json";
+const PROBE_CACHE_FILE: &str = ".direct-probe-cache.json";
+const PROBE_CACHE_TTL_VAR: &str = "FIFI_KV_CACHE_PROBE_TTL_SECS";
+const DEFAULT_PROBE_CACHE_TTL_SECS: u64 = 900;
+const PROBE_CACHE_VERSION: u32 = 1;
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -574,28 +578,166 @@ fn probe_direct_io(_dir: &Path) -> Result<f64, String> {
     Err("uncached I/O is not available on this platform, which the verified reads need".into())
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn probe_direct_io_cached(dir: &Path) -> Result<f64, String> {
+    probe_direct_io(dir)
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn probe_direct_io(dir: &Path) -> Result<f64, String> {
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
-    let sector = SECTOR as usize;
-    let path = dir.join(format!(".direct-probe-{}", std::process::id()));
-    let outcome = (|| -> Result<f64, String> {
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .read(true)
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DirectProbeCache {
+    v: u32,
+    dev: u64,
+    ino: u64,
+    rate_bps: f64,
+    ts: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_cache_ttl_secs() -> u64 {
+    std::env::var(PROBE_CACHE_TTL_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PROBE_CACHE_TTL_SECS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn dir_dev_ino(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn read_probe_cache(dir: &Path, now_secs: u64, ttl_secs: u64) -> Option<f64> {
+    if ttl_secs == 0 {
+        return None;
+    }
+    let path = dir.join(PROBE_CACHE_FILE);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let cached: DirectProbeCache = serde_json::from_slice(&bytes).ok()?;
+    if cached.v != PROBE_CACHE_VERSION {
+        return None;
+    }
+    let (dev, ino) = dir_dev_ino(dir)?;
+    if cached.dev != dev || cached.ino != ino {
+        return None;
+    }
+    let age = now_secs.checked_sub(cached.ts)?;
+    if age > ttl_secs {
+        return None;
+    }
+    if !cached.rate_bps.is_finite() || cached.rate_bps < WRITE_RATE_FLOOR {
+        return None;
+    }
+    Some(cached.rate_bps)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn write_probe_cache(dir: &Path, rate_bps: f64, now_secs: u64) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some((dev, ino)) = dir_dev_ino(dir) else {
+        return;
+    };
+    let payload = DirectProbeCache {
+        v: PROBE_CACHE_VERSION,
+        dev,
+        ino,
+        rate_bps,
+        ts: now_secs,
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = dir.join(format!(".direct-probe-cache.tmp-{}", std::process::id()));
+    let wrote = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        options.custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32);
-        let file = options
-            .open(&path)
-            .map_err(|e| io_err("opening an uncached file", e))?;
-        // Apple platforms have no open flag: the descriptor turns data caching off after the open.
-        #[cfg(target_vendor = "apple")]
-        rustix::fs::fcntl_nocache(&file, true)
-            .map_err(|e| io_err("turning data caching off", e))?;
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        drop(file);
+        std::fs::rename(&tmp, dir.join(PROBE_CACHE_FILE))?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn open_direct_probe_file(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    options.custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32);
+    let file = options
+        .open(path)
+        .map_err(|e| io_err("opening an uncached file", e))?;
+    // Apple platforms have no open flag: the descriptor turns data caching off after the open.
+    #[cfg(target_vendor = "apple")]
+    rustix::fs::fcntl_nocache(&file, true).map_err(|e| io_err("turning data caching off", e))?;
+    Ok(file)
+}
+
+/// Fast single-sector uncached open + write + readback (without `sync_all`) used when reusing a
+/// cached probe rate: confirms the filesystem still supports direct I/O without paying the full
+/// `PROBE_BYTES` + `fsync` cost on every model switch.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn verify_direct_io_sector(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    let sector = SECTOR as usize;
+    let path = dir.join(format!(".direct-probe-check-{}", std::process::id()));
+    let outcome = (|| -> Result<(), String> {
+        let file = open_direct_probe_file(&path)?;
+        let mut backing = vec![0u8; sector * 2];
+        let skip = (sector - backing.as_ptr() as usize % sector) % sector;
+        let buffer = &mut backing[skip..skip + sector];
+        for (at, byte) in buffer.iter_mut().enumerate() {
+            *byte = (at % 251) as u8;
+        }
+        let expected = buffer.to_vec();
+        file.write_all_at(buffer, 0)
+            .map_err(|e| io_err("an uncached write", e))?;
+        buffer.fill(0);
+        file.read_exact_at(buffer, 0)
+            .map_err(|e| io_err("an uncached read", e))?;
+        if buffer != expected.as_slice() {
+            return Err("an uncached read returned other bytes than were written".into());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&path);
+    outcome
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_direct_io(dir: &Path) -> Result<f64, String> {
+    use std::os::unix::fs::FileExt;
+    let sector = SECTOR as usize;
+    let path = dir.join(format!(".direct-probe-{}", std::process::id()));
+    let outcome = (|| -> Result<f64, String> {
+        let file = open_direct_probe_file(&path)?;
         // An uncached buffer must be sector-aligned.
         let mut backing = vec![0u8; PROBE_BYTES + sector];
         let skip = (sector - backing.as_ptr() as usize % sector) % sector;
@@ -627,6 +769,30 @@ fn probe_direct_io(dir: &Path) -> Result<f64, String> {
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_direct_io_cached(dir: &Path) -> Result<f64, String> {
+    probe_direct_io_with(dir, now_unix_secs(), probe_cache_ttl_secs()).map(|(rate, _)| rate)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_direct_io_with(dir: &Path, now_secs: u64, ttl_secs: u64) -> Result<(f64, bool), String> {
+    if let Some(cached_rate) = read_probe_cache(dir, now_secs, ttl_secs) {
+        return verify_direct_io_sector(dir)
+            .map(|()| (cached_rate, true))
+            .map_err(|reason| {
+                format!(
+                    "{} does not support direct I/O ({reason}), which the verified reads need",
+                    dir.display()
+                )
+            });
+    }
+    let rate = probe_direct_io(dir)?;
+    if ttl_secs > 0 {
+        write_probe_cache(dir, rate, now_secs);
+    }
+    Ok((rate, false))
+}
+
 impl KvDisk {
     /// Opens (or creates) the cache under `dir` for this load. Entries of other loads stay and
     /// age out by use order; entries that fail to parse or lack an object are removed.
@@ -643,7 +809,7 @@ impl KvDisk {
         let lock = lock_dir(dir)?;
         let dir =
             std::fs::canonicalize(dir).map_err(|e| io_err("resolving the cache directory", e))?;
-        let probe_rate = probe_direct_io(&dir)?;
+        let probe_rate = probe_direct_io_cached(&dir)?;
         let root = DiskRoot::open_or_create(&dir, credential_scope(), billing_engine())
             .map_err(|e| format!("opening the cache root: {e}"))?;
         let identity = load.record();
@@ -1995,6 +2161,7 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
         std::fs::remove_file(&marker).map_err(|e| io_err("removing the cache marker", e))?;
     }
     // The lock is released when `_lock` drops; the file goes first, so the directory is empty.
+    let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
     let _ = std::fs::remove_file(dir.join(LOCK_FILE));
     Ok(report)
 }

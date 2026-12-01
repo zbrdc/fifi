@@ -1197,3 +1197,86 @@ fn the_host_byte_bound_is_a_byte_count_or_the_start_is_refused() {
         other => panic!("{other:?}"),
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("kv");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Cold probe writes the cache file and reports a fresh measurement.
+    let (rate1, cached1) = probe_direct_io_with(&root, 1_000, 900).unwrap();
+    assert!(!cached1, "first probe must measure fresh");
+    assert!(rate1 >= WRITE_RATE_FLOOR);
+    assert!(root.join(PROBE_CACHE_FILE).is_file());
+
+    // Within TTL on the same directory dev/ino: reuses the exact cached rate.
+    let (rate2, cached2) = probe_direct_io_with(&root, 1_500, 900).unwrap();
+    assert!(cached2, "second probe inside TTL must hit cache");
+    assert_eq!(rate2, rate1);
+
+    // TTL=0 disables cache reuse and forces a fresh probe.
+    let (_, cached_zero) = probe_direct_io_with(&root, 1_500, 0).unwrap();
+    assert!(!cached_zero, "ttl=0 must bypass probe cache");
+
+    // Expired TTL re-probes and refreshes the cache timestamp.
+    let (_, cached_expired) = probe_direct_io_with(&root, 2_000, 900).unwrap();
+    assert!(!cached_expired, "expired cache entry must re-probe");
+
+    // Backward clock jump (now < ts) invalidates the cache entry.
+    let (_, cached_backwards) = probe_direct_io_with(&root, 1_999, 900).unwrap();
+    assert!(!cached_backwards, "future cache timestamp must re-probe");
+
+    // Mismatched dev/ino invalidates the cache entry.
+    let (dev, ino) = dir_dev_ino(&root).unwrap();
+    let stale_ino = serde_json::to_vec(&DirectProbeCache {
+        v: PROBE_CACHE_VERSION,
+        dev,
+        ino: ino.wrapping_add(1),
+        rate_bps: 123_456_789.0,
+        ts: 2_500,
+    })
+    .unwrap();
+    std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
+    let (_, cached_wrong_ino) = probe_direct_io_with(&root, 2_501, 900).unwrap();
+    assert!(!cached_wrong_ino, "mismatched inode must invalidate cache");
+
+    // Corrupt JSON or below-floor rate falls back cleanly to a fresh probe.
+    std::fs::write(root.join(PROBE_CACHE_FILE), b"{corrupt").unwrap();
+    let (_, cached_corrupt) = probe_direct_io_with(&root, 2_600, 900).unwrap();
+    assert!(!cached_corrupt, "corrupt probe cache must re-probe");
+
+    let low_rate = serde_json::to_vec(&DirectProbeCache {
+        v: PROBE_CACHE_VERSION,
+        dev,
+        ino,
+        rate_bps: WRITE_RATE_FLOOR * 0.5,
+        ts: 2_700,
+    })
+    .unwrap();
+    std::fs::write(root.join(PROBE_CACHE_FILE), &low_rate).unwrap();
+    let (_, cached_low) = probe_direct_io_with(&root, 2_701, 900).unwrap();
+    assert!(!cached_low, "below-floor cached rate must re-probe");
+
+    // `KvDisk::open` + `purge` cleans up the probe cache file along with the rest of the dir.
+    let cache_dir = dir.path().join("kv_open");
+    let (cache, _) = KvDisk::open(&cache_dir, 1 << 30, &load("w")).unwrap();
+    drop(cache);
+    assert!(cache_dir.join(PROBE_CACHE_FILE).is_file());
+    assert_eq!(
+        held_bytes(&cache_dir),
+        0,
+        "probe cache must not count as held KV bytes"
+    );
+    purge(&cache_dir).unwrap();
+    assert!(
+        !cache_dir.join(PROBE_CACHE_FILE).exists(),
+        "purge must remove the probe cache file"
+    );
+    assert_eq!(
+        std::fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "purge must leave the cache directory empty"
+    );
+}
