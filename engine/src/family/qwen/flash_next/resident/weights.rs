@@ -554,7 +554,14 @@ mod tests {
         );
         assert_eq!(weights.ple.shards.len(), 1, "ple shard count");
         assert_eq!(weights.ple.key.logical_shape(), &[128, 64][..], "ple key");
-        assert_eq!(weights.byte_len().unwrap(), 152_172, "resident bytes");
+        // 86,636 B of synthetic packed/plain weights + small constants, plus two F32 QSA
+        // block-index vectors (`block_ids` and `rank_keep`) of length `MAX_POSITIONS / 4`.
+        let qsa_block_const_bytes = 2 * 4 * u64::from(super::super::qsa::MAX_POSITIONS / 4);
+        assert_eq!(
+            weights.byte_len().unwrap(),
+            86_636 + qsa_block_const_bytes,
+            "resident bytes"
+        );
     }
 
     #[test]
