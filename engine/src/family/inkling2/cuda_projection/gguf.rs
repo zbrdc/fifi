@@ -584,9 +584,23 @@ pub(in crate::family::inkling2) struct UnresidentProjections {
     bytes: u64,
 }
 
-/// How long the opt-in refusal waits for the memory a transient consumer took before it
-/// fails the load (`FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS`).
+impl UnresidentProjections {
+    /// The `/v1/engines` row's `degradation` text; `None` when every optional group is resident.
+    pub(in crate::family::inkling2) fn degradation(self) -> Option<String> {
+        (self.groups > 0).then(|| {
+            format!(
+                "{} of {} projection groups stayed on the host; prefill stages them on every tile",
+                self.groups, self.of
+            )
+        })
+    }
+}
+
+/// How long a load waits for the memory a transient consumer took before it gives up on the
+/// optional groups it left (`FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS`; the opt-in refusal
+/// `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` then fails the load).
 const PROJECTION_GRACE: Duration = Duration::from_secs(5);
+/// The pause before each round of placement attempts.
 const PROJECTION_POLL: Duration = Duration::from_millis(100);
 
 pub(in crate::family::inkling2) use super::dense::{
@@ -1098,29 +1112,87 @@ fn upload_optional_projections(
     for group in optional_groups(matrices) {
         upload_group(context, group, dense, headroom)?;
     }
-    wait_for_left_groups(context, matrices, dense, headroom)
-}
-
-/// Under the opt-in refusal, waits for the memory a transient consumer took and places the
-/// groups the first pass left. It runs before the admission steps that read `dense` and free
-/// memory to decide the prefill path: a wait at the end of the load recovers the groups and
-/// keeps the slow decisions.
-fn wait_for_left_groups(
-    context: &CudaContext,
-    optional: &[GgufDenseUpload<'_>],
-    dense: &mut Projections,
-    headroom: u64,
-) -> Result<(), EngError> {
-    if !Switch::RequireResidentProjections.on() {
+    if !Switch::WaitForProjections.on() {
         return Ok(());
     }
-    let (_, mut left) = left_groups(optional, |name| dense.contains_key(name));
-    let deadline = Instant::now() + PROJECTION_GRACE;
-    while !left.is_empty() && Instant::now() < deadline {
-        std::thread::sleep(PROJECTION_POLL);
-        place_left_groups(context, &mut left, dense, headroom)?;
+    let (of, mut left) = left_groups(matrices, |name| dense.contains_key(name));
+    if left.is_empty() {
+        return Ok(());
     }
+    let started = Instant::now();
+    let mut wait = DeviceWait {
+        context,
+        dense,
+        headroom,
+        deadline: started + PROJECTION_GRACE,
+    };
+    let attempts = wait_for_left_groups(&mut wait, &mut left)?;
+    eprintln!(
+        "Inkling CUDA projection wait: {} ms, {} placement attempts, {} of {} projection \
+         groups resident, {} left on the host",
+        started.elapsed().as_millis(),
+        attempts,
+        of - left.len(),
+        of,
+        left.len()
+    );
     Ok(())
+}
+
+/// What the wait needs: whether its grace is over, the pause before each round of attempts,
+/// and one attempt at a group. `upload_optional_projections` supplies the device and the real
+/// clock; the tests a script.
+trait ProjectionWait {
+    fn expired(&self) -> bool;
+    fn pause(&mut self);
+    fn try_place(&mut self, group: &[GgufDenseUpload<'_>]) -> Result<bool, EngError>;
+}
+
+/// Waits for the memory a transient consumer took and places the groups the first pass left,
+/// until none is left, the grace is over, or an attempt fails. It runs before the admission
+/// steps that read `dense` and free memory to decide the prefill path: a wait here recovers
+/// the groups and keeps the fast decisions.
+/// Returns the number of placement attempts.
+fn wait_for_left_groups(
+    wait: &mut impl ProjectionWait,
+    left: &mut Vec<&[GgufDenseUpload<'_>]>,
+) -> Result<usize, EngError> {
+    let mut attempts = 0;
+    while !left.is_empty() && !wait.expired() {
+        wait.pause();
+        let mut index = 0;
+        while index < left.len() {
+            attempts += 1;
+            if wait.try_place(left[index])? {
+                left.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+    Ok(attempts)
+}
+
+/// The device and the real clock behind [`wait_for_left_groups`].
+struct DeviceWait<'a> {
+    context: &'a CudaContext,
+    dense: &'a mut Projections,
+    headroom: u64,
+    deadline: Instant,
+}
+
+impl ProjectionWait for DeviceWait<'_> {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(PROJECTION_POLL);
+    }
+
+    fn try_place(&mut self, group: &[GgufDenseUpload<'_>]) -> Result<bool, EngError> {
+        upload_group(self.context, group, self.dense, self.headroom)
+    }
 }
 
 /// Uploads one group when free device memory covers it and leaves the headroom once it is
@@ -1160,24 +1232,31 @@ fn left_groups<'a, 'm>(
     (of, left)
 }
 
-/// Accounts the optional groups that no admission step placed. Under the opt-in refusal it
-/// fails the load when any is left: nothing else would say that this engine stages its
-/// controllers on every prefill tile for its whole life.
+/// Accounts the optional groups that no admission step placed, so that the `/v1/engines`
+/// row says when this engine stages its controllers on every prefill tile for its whole
+/// life. `refuse` fails the load instead; `waited` says whether the load waited first.
 fn settle_projections(
     optional: &[GgufDenseUpload<'_>],
-    dense: &Projections,
+    placed: impl Fn(&str) -> bool,
+    refuse: bool,
+    waited: bool,
 ) -> Result<UnresidentProjections, EngError> {
-    let (of, left) = left_groups(optional, |name| dense.contains_key(name));
+    let (of, left) = left_groups(optional, placed);
     let bytes: u64 = left.iter().map(|group| projection_bytes(group)).sum();
-    if !left.is_empty() && Switch::RequireResidentProjections.on() {
+    if !left.is_empty() && refuse {
+        let later = if waited {
+            format!(" and {} s later", PROJECTION_GRACE.as_secs())
+        } else {
+            String::new()
+        };
         return Err(EngError::MemoryPlan(format!(
             "{} of {} projection groups ({} B) are not on the device when the load \
-                 reaches them and {} s later: free device memory does not cover them, and \
-                 the engine would stage them on every prefill tile",
+             reaches them{}: free device memory does not cover them, and the engine \
+             would stage them on every prefill tile",
             left.len(),
             of,
             bytes,
-            PROJECTION_GRACE.as_secs(),
+            later,
         )));
     }
     let unresident = UnresidentProjections {
@@ -1193,24 +1272,6 @@ fn settle_projections(
         );
     }
     Ok(unresident)
-}
-
-/// One attempt at each group the load left on the host.
-fn place_left_groups(
-    context: &CudaContext,
-    left: &mut Vec<&[GgufDenseUpload<'_>]>,
-    dense: &mut Projections,
-    headroom: u64,
-) -> Result<(), EngError> {
-    let mut index = 0;
-    while index < left.len() {
-        if upload_group(context, left[index], dense, headroom)? {
-            left.swap_remove(index);
-        } else {
-            index += 1;
-        }
-    }
-    Ok(())
 }
 
 pub(in crate::family::inkling2) struct Options {
@@ -2784,7 +2845,12 @@ impl GgufCuda {
                 None
             }
         };
-        let unresident = settle_projections(&optional, &dense)?;
+        let unresident = settle_projections(
+            &optional,
+            |name| dense.contains_key(name),
+            Switch::RequireResidentProjections.on(),
+            Switch::WaitForProjections.on(),
+        )?;
         Ok(Self {
             step,
             token_controllers,
@@ -3699,6 +3765,176 @@ fn batch_streamed_for_env(
         switch_on && (!full_expert_fit || evict_active)
     } else {
         !full_expert_fit || evict_active
+    }
+}
+
+#[cfg(test)]
+mod projection_wait_tests {
+    use super::{
+        DenseDtype, DenseUpload, EngError, GgufDenseUpload, PROJECTION_GRACE, PROJECTION_POLL,
+        ProjectionWait, UnresidentProjections, left_groups, projection_bytes, settle_projections,
+        wait_for_left_groups,
+    };
+    use std::time::Duration;
+
+    const STAGED: &str = "stayed on the host; prefill stages them on every tile";
+
+    fn upload<'a>(name: &'static str, codes: &'a [u8]) -> GgufDenseUpload<'a> {
+        GgufDenseUpload {
+            matrix: DenseUpload {
+                name,
+                codes,
+                shape: [1, 1],
+            },
+            dtype: DenseDtype::F32,
+        }
+    }
+
+    /// Free device memory per round (the last value repeats) and the clock each pause advances.
+    struct Script {
+        free: Vec<u64>,
+        fail_on: Option<usize>,
+        rounds: usize,
+        attempts: usize,
+        clock: Duration,
+    }
+
+    impl Script {
+        fn new(free: Vec<u64>) -> Self {
+            Self {
+                free,
+                fail_on: None,
+                rounds: 0,
+                attempts: 0,
+                clock: Duration::ZERO,
+            }
+        }
+    }
+
+    impl ProjectionWait for Script {
+        fn expired(&self) -> bool {
+            self.clock >= PROJECTION_GRACE
+        }
+
+        fn pause(&mut self) {
+            self.clock += PROJECTION_POLL;
+            self.rounds += 1;
+        }
+
+        fn try_place(&mut self, group: &[GgufDenseUpload<'_>]) -> Result<bool, EngError> {
+            self.attempts += 1;
+            if self.fail_on == Some(self.rounds) {
+                return Err(EngError::MemoryPlan("scripted failure".to_string()));
+            }
+            let round = self.rounds - 1;
+            Ok(self.free[round.min(self.free.len() - 1)] >= projection_bytes(group))
+        }
+    }
+
+    /// Memory that returns during the wait places every group, and the row then says nothing.
+    #[test]
+    fn memory_returning_during_the_wait_places_every_group() {
+        let (a, b) = (vec![0u8; 4], vec![0u8; 8]);
+        let optional = [
+            upload("blk.0.attn_q_clip.weight", &a),
+            upload("blk.1.attn_q_clip.weight", &b),
+        ];
+        let (of, mut left) = left_groups(&optional, |_| false);
+        assert_eq!((of, left.len()), (2, 2));
+        let mut script = Script::new(vec![3, 3, 5, 12]);
+        let attempts = wait_for_left_groups(&mut script, &mut left).unwrap();
+        assert_eq!(
+            (left.len(), script.rounds, attempts, script.clock),
+            (0, 4, 7, Duration::from_millis(400))
+        );
+        let settled = settle_projections(&optional, |_| true, true, true).unwrap();
+        assert_eq!(settled.degradation(), None);
+    }
+
+    /// Memory that does not return ends the wait at the grace; the row then carries the text.
+    #[test]
+    fn memory_that_never_returns_ends_the_wait_at_the_grace() {
+        let (a, b) = (vec![0u8; 4], vec![0u8; 8]);
+        let optional = [
+            upload("blk.0.attn_q_clip.weight", &a),
+            upload("blk.1.attn_q_clip.weight", &b),
+        ];
+        let (_, mut left) = left_groups(&optional, |_| false);
+        let mut script = Script::new(vec![3]);
+        let attempts = wait_for_left_groups(&mut script, &mut left).unwrap();
+        assert_eq!(
+            (script.clock, script.rounds, attempts, left.len()),
+            (PROJECTION_GRACE, 50, 100, 2)
+        );
+
+        let settled =
+            settle_projections(&optional, |name| name.starts_with("blk.1"), false, true).unwrap();
+        assert_eq!((settled.groups, settled.of), (1, 2));
+        assert_eq!(
+            settled.degradation(),
+            Some(format!("1 of 2 projection groups {STAGED}"))
+        );
+        assert_eq!(UnresidentProjections::default().degradation(), None);
+    }
+
+    /// An attempt that fails ends the wait with its error at once.
+    #[test]
+    fn a_failing_attempt_ends_the_wait_with_its_error() {
+        let (a, b) = (vec![0u8; 4], vec![0u8; 8]);
+        let optional = [
+            upload("blk.0.attn_q_clip.weight", &a),
+            upload("blk.1.attn_q_clip.weight", &b),
+        ];
+        let (_, mut left) = left_groups(&optional, |_| false);
+        let mut script = Script::new(vec![3]);
+        script.fail_on = Some(2);
+        let error = wait_for_left_groups(&mut script, &mut left).unwrap_err();
+        assert!(matches!(error, EngError::MemoryPlan(text) if text == "scripted failure"));
+        assert_eq!((script.rounds, script.attempts, left.len()), (2, 3, 2));
+    }
+
+    /// Nothing waits when every projection is resident.
+    #[test]
+    fn no_wait_when_every_projection_is_resident() {
+        let mut script = Script::new(vec![]);
+        let mut left = Vec::new();
+        let attempts = wait_for_left_groups(&mut script, &mut left).unwrap();
+        assert_eq!(
+            (script.rounds, attempts, script.clock),
+            (0, 0, Duration::ZERO)
+        );
+    }
+
+    /// The opt-in refusal fails the load with or without the wait and names the wait only
+    /// when it ran; without the refusal the same load settles as a degraded engine.
+    #[test]
+    fn the_refusal_names_the_wait_only_when_it_ran() {
+        let (a, b) = (vec![0u8; 4], vec![0u8; 8]);
+        let optional = [
+            upload("blk.0.attn_q_clip.weight", &a),
+            upload("blk.1.attn_q_clip.weight", &b),
+        ];
+        let text = |waited: bool| match settle_projections(&optional, |_| false, true, waited) {
+            Err(EngError::MemoryPlan(text)) => text,
+            other => panic!("expected a memory plan error, got {other:?}"),
+        };
+        assert_eq!(
+            text(true),
+            "2 of 2 projection groups (12 B) are not on the device when the load reaches them \
+             and 5 s later: free device memory does not cover them, and the engine would \
+             stage them on every prefill tile"
+        );
+        assert_eq!(
+            text(false),
+            "2 of 2 projection groups (12 B) are not on the device when the load reaches them: \
+             free device memory does not cover them, and the engine would stage them on \
+             every prefill tile"
+        );
+        let settled = settle_projections(&optional, |_| false, false, true).unwrap();
+        assert_eq!(
+            settled.degradation(),
+            Some(format!("2 of 2 projection groups {STAGED}"))
+        );
     }
 }
 

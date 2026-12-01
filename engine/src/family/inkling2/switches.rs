@@ -79,6 +79,7 @@ crate::family::switch_table::switch_table! {
         StagePrefillControllers = "FIFI_INKLING_CUDA_STAGE_PREFILL_CONTROLLERS", true;
         StreamExperts = "FIFI_INKLING_CUDA_STREAM_EXPERTS", true;
         VocabSoftcap = "FIFI_INKLING_CUDA_VOCAB_SOFTCAP", true;
+        WaitForProjections = "FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS", true;
     }
 }
 
@@ -111,6 +112,12 @@ mod tests {
     }
 
     #[test]
+    fn a_load_waits_for_the_projections_by_default_and_refuses_only_on_request() {
+        assert!(TABLE[Switch::WaitForProjections as usize].2);
+        assert!(!TABLE[Switch::RequireResidentProjections as usize].2);
+    }
+
+    #[test]
     fn retired_five_stream_prefill_switches_are_removed() {
         let names: Vec<_> = TABLE.iter().map(|row| row.1).collect();
         for retired in [
@@ -118,7 +125,10 @@ mod tests {
             "FIFI_INKLING_CUDA_PREFILL_DEVICE_BANKED",
             "FIFI_INKLING_CUDA_PREFILL_EVENT_SYNC",
         ] {
-            assert!(!names.contains(&retired), "retired switch still present: {retired}");
+            assert!(
+                !names.contains(&retired),
+                "retired switch still present: {retired}"
+            );
         }
     }
 }
