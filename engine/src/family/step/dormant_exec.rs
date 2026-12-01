@@ -3671,21 +3671,143 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
         let count = Count::default();
         let layout = spec.state_layout(rows, q8)?;
         State::from_layout(&count, &layout)?;
-        Ok(count.total() + (rows as u64) * sparse_per_pos)
+        let rows_u64 = u64::try_from(rows).map_err(|_| {
+            EngError::MemoryPlan(format!("{}: row count overflow ({rows})", spec.family))
+        })?;
+        let sparse = rows_u64.checked_mul(sparse_per_pos).ok_or_else(|| {
+            EngError::MemoryPlan(format!(
+                "{}: sparse per-position byte overflow ({rows_u64} * {sparse_per_pos})",
+                spec.family
+            ))
+        })?;
+        count.total().checked_add(sparse).ok_or_else(|| {
+            EngError::MemoryPlan(format!(
+                "{}: step per-position total byte overflow",
+                spec.family
+            ))
+        })
     };
-    Ok(counted(2)? - counted(1)?)
+    let at_one = counted(1)?;
+    let at_two = counted(2)?;
+    at_two.checked_sub(at_one).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: canonical state layout byte count was non-monotonic ({at_one} -> {at_two})",
+            spec.family
+        ))
+    })
+}
+
+/// Total device bytes of a single [`State`] at `rows` KV positions, derived directly from
+/// [`StepPlanSpec::state_layout`] and [`State::from_layout`].
+fn count_state_bytes(spec: &StepPlanSpec, rows: usize, q8_kv: bool) -> Result<u64, EngError> {
+    let count = Count::default();
+    let layout = spec.state_layout(rows, q8_kv)?;
+    State::from_layout(&count, &layout)?;
+    Ok(count.total())
+}
+
+/// Fixed device bytes per [`State`] independent of KV cache row count (e.g., DeltaNet recurrent
+/// rings and records), derived directly from [`StepPlanSpec::state_layout`] and
+/// [`State::from_layout`].
+pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
+    let at_one = count_state_bytes(spec, 1, q8_kv)?;
+    let at_two = count_state_bytes(spec, 2, q8_kv)?;
+    let per_pos = at_two.checked_sub(at_one).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: canonical state layout byte count was non-monotonic ({at_one} -> {at_two})",
+            spec.family
+        ))
+    })?;
+    at_one.checked_sub(per_pos).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: canonical state layout fixed-byte underflow ({at_one} < {per_pos})",
+            spec.family
+        ))
+    })
+}
+
+/// Decomposed multi-session device reserve: `(total_reserve, per_session_fixed, idle_kv_bytes)`.
+///
+/// Multi-session serving (`sessions > 1`) can hold up to `sessions + 1` resident [`State`]
+/// buffers simultaneously (`1` executing in the step, `sessions - 1` parked in other slots, plus
+/// `1` separate idle part whose `INITIAL_CELLS` KV planes are never leased from `CellPool`).
+/// Because `probe_open` already accounts for one [`State`], this delegates the fixed-state count
+/// to [`crate::family::card_fit::session_reserve_bytes`] with `idle_parts = 1` (adding
+/// `(sessions - 1) + 1 = sessions` fixed-state footprints plus shared
+/// [`crate::family::card_fit::SESSION_PLAN_SLACK_BYTES`]) and adds the idle part's canonical
+/// `INITIAL_CELLS` KV plane footprint so deep full-attention families do not eat growth slack.
+fn step_pooled_session_reserve_parts(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    sessions: usize,
+) -> Result<(u64, u64, u64), EngError> {
+    if sessions <= 1 {
+        return Ok((0, 0, 0));
+    }
+    let per_session_fixed = step_session_fixed_bytes(spec, q8_kv)?;
+    let idle_total = count_state_bytes(spec, crate::family::cell_pool::INITIAL_CELLS, q8_kv)?;
+    let idle_kv_bytes = idle_total.checked_sub(per_session_fixed).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: idle state layout underflow ({idle_total} < {per_session_fixed})",
+            spec.family
+        ))
+    })?;
+    let fixed_reserve =
+        crate::family::card_fit::session_reserve_bytes(per_session_fixed, sessions, 1).ok_or_else(
+            || {
+                EngError::MemoryPlan(format!(
+                    "{}: pooled session fixed-state reserve overflow for {sessions} sessions ({per_session_fixed} B/session)",
+                    spec.family
+                ))
+            },
+        )?;
+    let total = fixed_reserve.checked_add(idle_kv_bytes).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: pooled session reserve overflow ({fixed_reserve} + {idle_kv_bytes})",
+            spec.family
+        ))
+    })?;
+    Ok((total, per_session_fixed, idle_kv_bytes))
+}
+
+/// Additional device bytes that must stay free beyond the single-session probe [`State`] when
+/// hosting `sessions` concurrent sessions in [`crate::family::pooled_sessions::PooledSessions`].
+/// Single-session serving (`sessions <= 1`) builds no `PooledSessions` and no idle part (`0` B).
+pub(crate) fn step_pooled_session_reserve(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    sessions: usize,
+) -> Result<u64, EngError> {
+    Ok(step_pooled_session_reserve_parts(spec, q8_kv, sessions)?.0)
+}
+
+/// Outcome of pure shared-planner admission for a `StepPlanSpec` step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepSessionPlan {
+    pub(crate) rows: usize,
+    pub(crate) funded_sessions: usize,
+    pub(crate) session_reserve: u64,
+    pub(crate) per_session_fixed: u64,
+    pub(crate) idle_kv_bytes: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_step_rows<P>(
-    ctx: &CudaContext,
+pub(crate) fn plan_step_rows_for_free(
     spec: &StepPlanSpec,
+    q8_kv: bool,
+    per_position: u64,
+    dormant_fixed: u64,
+    free: u64,
+    keep_free: u64,
     trained: usize,
     requested: Option<usize>,
-    keep_free: u64,
     floor: usize,
-    probe_open: impl FnOnce(bool) -> Result<P, EngError>,
-) -> Result<(usize, bool, Option<DormantExecConfig>), EngError> {
+    sessions: usize,
+    exact_sessions: bool,
+    multi_session_supported: bool,
+) -> Result<StepSessionPlan, EngError> {
+    // Validate static bounds (`BadRequest`) once up front so invalid context arguments are never
+    // masked by a `MemoryPlan` session step-down.
     plan_context(
         spec.family,
         ContextBudget {
@@ -3698,6 +3820,94 @@ pub(crate) fn plan_step_rows<P>(
             align: 1,
         },
     )?;
+    let target = if !multi_session_supported && !exact_sessions {
+        1
+    } else {
+        sessions.max(1)
+    };
+    let try_plan = |candidate: usize| -> Result<StepSessionPlan, EngError> {
+        let (session_reserve, per_session_fixed, idle_kv_bytes) =
+            step_pooled_session_reserve_parts(spec, q8_kv, candidate)?;
+        let fixed = keep_free
+            .checked_add(dormant_fixed)
+            .and_then(|v| v.checked_add(session_reserve))
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{}: reserved memory budget overflow ({keep_free} + {dormant_fixed} + {session_reserve})",
+                    spec.family
+                ))
+            })?;
+        let effective_floor = if candidate > 1 {
+            let min_pool = candidate
+                .checked_mul(crate::family::cell_pool::INITIAL_CELLS)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!(
+                        "{}: pooled session minimum KV cell count overflow for {candidate} sessions",
+                        spec.family
+                    ))
+                })?;
+            let ceiling_cap = requested.map_or(trained, |req| req.min(trained));
+            if min_pool > ceiling_cap {
+                return Err(EngError::MemoryPlan(format!(
+                    "{}: {candidate} concurrent sessions require at least {min_pool} initial KV cells, exceeding context limit {ceiling_cap}",
+                    spec.family
+                )));
+            }
+            if requested.is_none() {
+                floor.max(min_pool)
+            } else {
+                floor
+            }
+        } else {
+            floor
+        };
+        let rows = plan_context(
+            spec.family,
+            ContextBudget {
+                free,
+                fixed,
+                per_position,
+                trained,
+                requested,
+                floor: effective_floor,
+                align: 1,
+            },
+        )?;
+        Ok(StepSessionPlan {
+            rows,
+            funded_sessions: candidate,
+            session_reserve,
+            per_session_fixed,
+            idle_kv_bytes,
+        })
+    };
+    if exact_sessions || target <= 1 {
+        return try_plan(target);
+    }
+    let ceiling_cap = requested.map_or(trained, |req| req.min(trained));
+    let start = target.min(ceiling_cap / crate::family::cell_pool::INITIAL_CELLS);
+    for candidate in (2..=start).rev() {
+        match try_plan(candidate) {
+            Ok(plan) => return Ok(plan),
+            Err(EngError::MemoryPlan(_)) => continue,
+            Err(other) => return Err(other),
+        }
+    }
+    try_plan(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_step_rows<P>(
+    ctx: &CudaContext,
+    spec: &StepPlanSpec,
+    trained: usize,
+    requested: Option<usize>,
+    keep_free: u64,
+    floor: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
+) -> Result<(usize, usize, bool, Option<DormantExecConfig>), EngError> {
     let per_position = step_bytes_per_position(spec)?;
     let q8 = attend::step_q8_kv_enabled_with_default(
         spec.heads_q,
@@ -3713,22 +3923,56 @@ pub(crate) fn plan_step_rows<P>(
             StepDormantExecutor::fixed_bytes(spec.heads_kv, spec.head_dim, c)
         }
     });
-    let probe = probe_open(q8)?;
+    let dormant_allows_sessions = dormant.as_ref().is_none_or(|c| c.mode == DormantMode::Exact);
+    // Validate static bounds, arithmetic, and cell-floor constraints before touching the device.
+    let _ = plan_step_rows_for_free(
+        spec,
+        q8,
+        0,
+        dormant_fixed,
+        u64::MAX,
+        keep_free,
+        trained,
+        requested,
+        floor,
+        sessions,
+        exact_sessions,
+        dormant_allows_sessions,
+    )?;
+    let (probe, probe_supports_sessions) = probe_open(q8)?;
     let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
     drop(probe);
-    let rows = plan_context(
-        spec.family,
-        ContextBudget {
-            free,
-            fixed: keep_free.saturating_add(dormant_fixed),
-            per_position,
-            trained,
-            requested,
-            floor,
-            align: 1,
-        },
+    let multi_session_supported = probe_supports_sessions && dormant_allows_sessions;
+    let plan = plan_step_rows_for_free(
+        spec,
+        q8,
+        per_position,
+        dormant_fixed,
+        free,
+        keep_free,
+        trained,
+        requested,
+        floor,
+        sessions,
+        exact_sessions,
+        multi_session_supported,
     )?;
-    Ok((rows, q8, dormant))
+    if plan.funded_sessions > 1 {
+        eprintln!(
+            "{}: pooled session admission reserved {:.1} MiB ({} extra/idle states x {:.1} MiB + {:.1} MiB idle KV + {:.1} MiB growth headroom) from {:.1} MiB free -> {} KV positions (funded {}/{} sessions)",
+            spec.family,
+            plan.session_reserve as f64 / (1024.0 * 1024.0),
+            plan.funded_sessions,
+            plan.per_session_fixed as f64 / (1024.0 * 1024.0),
+            plan.idle_kv_bytes as f64 / (1024.0 * 1024.0),
+            crate::family::card_fit::SESSION_PLAN_SLACK_BYTES as f64 / (1024.0 * 1024.0),
+            free as f64 / (1024.0 * 1024.0),
+            plan.rows,
+            plan.funded_sessions,
+            sessions.max(1),
+        );
+    }
+    Ok((plan.rows, plan.funded_sessions, q8, dormant))
 }
 
 pub(crate) fn open_step_state_and_dormant(
@@ -4047,5 +4291,414 @@ mod tests {
         drop(exec_a);
         drop(exec_b);
         assert_eq!(shared_pool.budget().allocated_bytes(), 0);
+    }
+
+    fn qwen36_plan_spec() -> StepPlanSpec {
+        // Canonical Qwen3.6-35B-A3B geometry: 30 DeltaNet slots (conv_dim=8192, conv_kernel=4 ->
+        // 24576 ring floats; 32 * 128 * 128 = 524288 record floats) + 10 full-attention slots
+        // (16 Q heads, 2 KV heads, head_dim=256).
+        StepPlanSpec::with_geometry(
+            "qwen3.6",
+            30,
+            8192 * 3,
+            32 * 128 * 128,
+            10,
+            16,
+            2,
+            256,
+            true,
+            (64, [11, 11, 10, 0], 10_000_000.0, 1.0, 262_144),
+        )
+    }
+
+    #[test]
+    fn step_session_fixed_bytes_matches_canonical_recurrent_layout_across_cells_and_kv_formats() {
+        let spec = qwen36_plan_spec();
+        let expected_recurrent = (30u64) * ((8192 * 3 + 32 * 128 * 128) as u64) * 4;
+        assert_eq!(expected_recurrent, 65_863_680);
+
+        for q8_kv in [false, true] {
+            let fixed = step_session_fixed_bytes(&spec, q8_kv).expect("fixed bytes");
+            assert_eq!(fixed, expected_recurrent);
+
+            // Verify idle and active State footprints share the exact same canonical recurrent
+            // layout regardless of KV cell count.
+            let per_pos = {
+                let c1 = Count::default();
+                State::from_layout(&c1, &spec.state_layout(1, q8_kv).unwrap()).unwrap();
+                let c2 = Count::default();
+                State::from_layout(&c2, &spec.state_layout(2, q8_kv).unwrap()).unwrap();
+                c2.total() - c1.total()
+            };
+            for cells in [1usize, 2, crate::family::cell_pool::INITIAL_CELLS, 32_768] {
+                let layout = spec.state_layout(cells, q8_kv).expect("state layout");
+                let rec = layout.recurrent();
+                assert_eq!(
+                    (rec.rings.bytes + rec.records.bytes) as u64,
+                    fixed,
+                    "recurrent layout bytes must match fixed bytes at cells={cells} q8_kv={q8_kv}"
+                );
+                let count = Count::default();
+                State::from_layout(&count, &layout).expect("count state");
+                assert_eq!(
+                    count.total(),
+                    fixed + (cells as u64) * per_pos,
+                    "total state bytes must decompose cleanly at cells={cells} q8_kv={q8_kv}"
+                );
+            }
+        }
+
+        // Pure-attention StepPlanSpec (zero recurrent slots) has zero fixed recurrent bytes.
+        let attn_only = StepPlanSpec::with_geometry(
+            "attn-only",
+            0,
+            0,
+            0,
+            10,
+            16,
+            2,
+            256,
+            true,
+            (64, [11, 11, 10, 0], 1_000_000.0, 1.0, 32_768),
+        );
+        assert_eq!(step_session_fixed_bytes(&attn_only, false).unwrap(), 0);
+        assert_eq!(step_session_fixed_bytes(&attn_only, true).unwrap(), 0);
+    }
+
+    #[test]
+    fn step_pooled_session_reserve_preserves_single_session_and_scales_multi_session() {
+        let spec = qwen36_plan_spec();
+        let per_session = step_session_fixed_bytes(&spec, true).unwrap();
+        let slack = crate::family::card_fit::SESSION_PLAN_SLACK_BYTES;
+
+        for q8_kv in [false, true] {
+            // Single-session serving reserves 0 additional bytes (no PooledSessions, no idle part).
+            assert_eq!(step_pooled_session_reserve(&spec, q8_kv, 0).unwrap(), 0);
+            assert_eq!(step_pooled_session_reserve(&spec, q8_kv, 1).unwrap(), 0);
+
+            let per_pos = count_state_bytes(&spec, 2, q8_kv).unwrap()
+                - count_state_bytes(&spec, 1, q8_kv).unwrap();
+            let idle_kv = (crate::family::cell_pool::INITIAL_CELLS as u64) * per_pos;
+
+            // Multi-session serving reserves (sessions - 1) extra states + 1 idle state
+            // (including its unleased INITIAL_CELLS KV planes) + shared growth slack.
+            for sessions in [2usize, 4, 8] {
+                let expected = per_session * (sessions as u64) + slack + idle_kv;
+                assert_eq!(
+                    step_pooled_session_reserve(&spec, q8_kv, sessions).unwrap(),
+                    expected
+                );
+            }
+
+            let free = 3_000u64 << 20;
+            let keep_free = 512u64 << 20;
+            let trained = 262_144;
+            let floor = 512;
+
+            let p1 = plan_step_rows_for_free(
+                &spec, q8_kv, per_pos, 0, free, keep_free, trained, None, floor, 1, true, true,
+            )
+            .unwrap();
+            let p2 = plan_step_rows_for_free(
+                &spec, q8_kv, per_pos, 0, free, keep_free, trained, None, floor, 2, true, true,
+            )
+            .unwrap();
+            let p4 = plan_step_rows_for_free(
+                &spec, q8_kv, per_pos, 0, free, keep_free, trained, None, floor, 4, true, true,
+            )
+            .unwrap();
+            let p8 = plan_step_rows_for_free(
+                &spec, q8_kv, per_pos, 0, free, keep_free, trained, None, floor, 8, true, true,
+            )
+            .unwrap();
+
+            assert_eq!(p1.session_reserve, 0);
+            assert_eq!(p1.funded_sessions, 1);
+            assert_eq!(
+                p1.rows,
+                ((free - keep_free) / per_pos) as usize,
+                "single-session context capacity must be unchanged"
+            );
+            assert_eq!((p2.funded_sessions, p4.funded_sessions, p8.funded_sessions), (2, 4, 8));
+            assert!(
+                p1.session_reserve < p2.session_reserve
+                    && p2.session_reserve < p4.session_reserve
+                    && p4.session_reserve < p8.session_reserve
+            );
+            assert!(
+                p1.rows > p2.rows && p2.rows > p4.rows && p4.rows > p8.rows,
+                "planned KV positions must decrease monotonically with session count"
+            );
+        }
+
+        // Deep pure-attention family (zero recurrent slots) still budgets its idle INITIAL_CELLS
+        // KV planes separately from SESSION_PLAN_SLACK_BYTES.
+        let deep_attn = StepPlanSpec::with_geometry(
+            "deep-attn",
+            0,
+            0,
+            0,
+            64,
+            32,
+            8,
+            128,
+            false,
+            (128, [0; 4], 1_000_000.0, 1.0, 32_768),
+        );
+        let idle_kv_deep = (crate::family::cell_pool::INITIAL_CELLS as u64) * (64 * 2 * 8 * 128 * 2);
+        assert_eq!(
+            step_pooled_session_reserve(&deep_attn, false, 4).unwrap(),
+            slack + idle_kv_deep
+        );
+    }
+
+    #[test]
+    fn plan_step_rows_for_free_refuses_pre_stream_on_insufficient_vram_and_overflow() {
+        let spec = qwen36_plan_spec();
+        let q8_kv = true;
+        let per_pos = 10_880u64;
+        let keep_free = 256u64 << 20;
+        let trained = 262_144;
+        let floor = 512;
+        let res_8 = step_pooled_session_reserve(&spec, q8_kv, 8).unwrap();
+
+        // 1. Free VRAM below keep_free + session_reserve (exact) -> explicit MemoryPlan refusal.
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            keep_free + res_8 - 1,
+            keep_free,
+            trained,
+            None,
+            floor,
+            8,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 2. Free VRAM leaves room for < 8 * INITIAL_CELLS (exact) -> explicit MemoryPlan refusal.
+        let too_few_cells = 8 * crate::family::cell_pool::INITIAL_CELLS - 1;
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            keep_free + res_8 + (too_few_cells as u64) * per_pos,
+            keep_free,
+            trained,
+            None,
+            floor,
+            8,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 3. Explicit requested context exceeding post-reserve room -> MemoryPlan refusal.
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            keep_free + res_8 + 4096 * per_pos,
+            keep_free,
+            trained,
+            Some(8192),
+            floor,
+            8,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 4. Explicit max_seqs=8 with requested=Some(4096) < 8*INITIAL_CELLS -> MemoryPlan refusal.
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            4_000u64 << 20,
+            keep_free,
+            trained,
+            Some(4096),
+            floor,
+            8,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 5. Requested sessions * INITIAL_CELLS exceeds model trained context (exact) -> MemoryPlan.
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            u64::MAX / 2,
+            keep_free,
+            4096,
+            None,
+            floor,
+            8,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 6. Checked-arithmetic overflow on keep_free + session_reserve -> MemoryPlan.
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            u64::MAX,
+            u64::MAX,
+            trained,
+            None,
+            floor,
+            8,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 7. Checked-arithmetic overflow on huge session count -> MemoryPlan.
+        let err = step_pooled_session_reserve(&spec, q8_kv, usize::MAX).unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn plan_step_rows_for_free_steps_down_under_allow_single_and_sparse_dormant() {
+        let spec = qwen36_plan_spec();
+        let q8_kv = true;
+        let per_pos = 10_880u64;
+        let keep_free = 256u64 << 20;
+        let trained = 262_144;
+        let floor = 512;
+
+        // 1. allow_single (exact_sessions=false) with requested=Some(4096) steps down from 8 -> 4
+        //    and reserves only for 4 sessions (not 8).
+        let plan_req4k = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            4_000u64 << 20,
+            keep_free,
+            trained,
+            Some(4096),
+            floor,
+            8,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_req4k.funded_sessions, 4);
+        assert_eq!(plan_req4k.rows, 4096);
+        assert_eq!(
+            plan_req4k.session_reserve,
+            step_pooled_session_reserve(&spec, q8_kv, 4).unwrap()
+        );
+
+        // 2. allow_single with tight VRAM steps down from 8 -> 4 -> 1 (single-session reserve = 0).
+        let res_4 = step_pooled_session_reserve(&spec, q8_kv, 4).unwrap();
+        let free_for_4 = keep_free + res_4 + (4 * crate::family::cell_pool::INITIAL_CELLS as u64) * per_pos;
+        let plan_vram4 = plan_step_rows_for_free(
+            &spec, q8_kv, per_pos, 0, free_for_4, keep_free, trained, None, floor, 8, false, true,
+        )
+        .unwrap();
+        assert_eq!(plan_vram4.funded_sessions, 4);
+        assert_eq!(plan_vram4.session_reserve, res_4);
+
+        let free_for_1_only = keep_free + (2048u64) * per_pos;
+        let plan_vram1 = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            free_for_1_only,
+            keep_free,
+            trained,
+            None,
+            floor,
+            8,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_vram1.funded_sessions, 1);
+        assert_eq!(plan_vram1.session_reserve, 0);
+        assert_eq!(plan_vram1.rows, 2048);
+
+        // 3. DormantMode::Sparse (multi_session_supported=false) + allow_single plans 1 session
+        //    with 0 reserve instead of holding back multi-session VRAM.
+        let free_unclamped = 2_000u64 << 20;
+        let plan_sparse = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            free_unclamped,
+            keep_free,
+            trained,
+            None,
+            floor,
+            8,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan_sparse.funded_sessions, 1);
+        assert_eq!(plan_sparse.session_reserve, 0);
+        assert_eq!(
+            plan_sparse.rows,
+            ((free_unclamped - keep_free) / per_pos) as usize
+        );
+
+        // 4. Huge session target under allow_single clamps the step-down loop to
+        //    ceiling_cap / INITIAL_CELLS and resolves in bounded steps.
+        let plan_huge = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            free_for_4,
+            keep_free,
+            trained,
+            None,
+            floor,
+            usize::MAX,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_huge.funded_sessions, 4);
+
+        // 5. Static BadRequest (requested > trained) is never masked by allow_single step-down.
+        let err = plan_step_rows_for_free(
+            &spec,
+            q8_kv,
+            per_pos,
+            0,
+            4_000u64 << 20,
+            keep_free,
+            trained,
+            Some(trained + 1),
+            floor,
+            8,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
     }
 }

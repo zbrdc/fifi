@@ -119,6 +119,8 @@ fn load_card_step(
     effective_trained: u32,
     requested: Option<usize>,
     dflash2: bool,
+    sessions: usize,
+    exact_sessions: bool,
     guard: &mut SingleEngineGuard,
 ) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
@@ -182,7 +184,14 @@ fn load_card_step(
     let base_free = dev_mem
         .runtime_overhead_floor
         .max(dev_mem.embedding_table_reserve)
-        + if dflash2 { 2 << 30 } else { 0 };
+        .checked_add(if dflash2 { 2 << 30 } else { 0 })
+        .ok_or_else(|| EngError::MemoryPlan(format!("{}: base reserve overflow", model.family)))?;
+    let keep_with_table = base_free.checked_add(table).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: startup reserve overflow ({base_free} + {table})",
+            model.family
+        ))
+    })?;
     let trained = (effective_trained as usize).min(model.shape.context);
     let mut step = match LoopStep::open_planned_with_experts(
         Rc::clone(&ctx),
@@ -191,7 +200,9 @@ fn load_card_step(
         routing,
         trained,
         requested,
-        base_free.saturating_add(table),
+        keep_with_table,
+        sessions,
+        exact_sessions,
         &mut expert_store,
     ) {
         Ok(step) => step,
@@ -203,6 +214,8 @@ fn load_card_step(
             trained,
             requested,
             dev_mem.runtime_overhead_floor,
+            sessions,
+            exact_sessions,
             &mut expert_store,
         )?,
         Err(error) => return Err(error),
@@ -309,15 +322,19 @@ pub(crate) fn start_with_sessions(
                 effective_trained,
                 requested,
                 false,
+                seqs,
+                !allow_single,
                 &mut guard,
             )?;
             let rows = step.cache_rows();
+            let funded = step.funded_sessions().unwrap_or(seqs);
             let kv_fmt = step.kv_format_label();
             let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
             let head_dim = model.shape.head_dim;
             let t_card = Instant::now();
             let park = step.open_session_park()?;
-            let card = CardStep::new(step, &gguf, &model)?;
+            let session_reserve = step.pooled_session_reserve(funded)?;
+            let card = CardStep::new_with_reserve(step, &gguf, &model, session_reserve)?;
             let card_step_ms = t_card.elapsed().as_secs_f64() * 1e3;
             let batched = card.device().step.can_batch_window();
             let shape = card.device().step.snapshot_shape();
@@ -341,7 +358,7 @@ pub(crate) fn start_with_sessions(
             let kv_disk_open_ms = t_disk.elapsed().as_secs_f64() * 1e3;
             let t_pool = Instant::now();
             let (pooled, session) =
-                PooledSessions::new(host, DecodeSession::default(), seqs, allow_single)?;
+                PooledSessions::new(host, DecodeSession::default(), funded, allow_single)?;
             let pooled_init_ms = t_pool.elapsed().as_secs_f64() * 1e3;
             if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
                 let r = |v: f64| (v * 10.0).round() / 10.0;
@@ -357,9 +374,10 @@ pub(crate) fn start_with_sessions(
                     })
                 );
             }
+            let admitted_seqs = crate::family::executor::ExecutorOps::max_seqs(&pooled);
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {admitted_seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 prefix_limits.roots,
@@ -376,6 +394,8 @@ pub(crate) fn start_with_sessions(
             effective_trained,
             requested,
             dflash2.is_some(),
+            1,
+            true,
             &mut guard,
         )?;
         let rows = step.cache_rows();
@@ -839,6 +859,7 @@ impl PartHost for CardHost {
     const LABEL: &'static str = "qwen cuda";
     fwd_field!(step_ref =>
         fn check_sessions(&self) -> Result<(), EngError> => check_sessions;
+        fn funded_sessions(&self) -> Option<usize> => funded_sessions;
         fn context_cells(&self) -> usize => cache_rows;
         fn ceiling_cells(&self) -> usize => ceiling_cells;
         fn trained_ceiling_cells(&self) -> usize => trained_ceiling_cells;
@@ -1067,18 +1088,28 @@ pub(crate) type CardStep = DeviceStepper<CardDevice>;
 
 impl CardStep {
     pub(crate) fn new(
+        step: LoopStep<'static>,
+        file: &Arc<GgufWeights>,
+        model: &Model,
+    ) -> Result<Self, EngError> {
+        Self::new_with_reserve(step, file, model, 0)
+    }
+
+    pub(crate) fn new_with_reserve(
         mut step: LoopStep<'static>,
         file: &Arc<GgufWeights>,
         model: &Model,
+        extra_reserve: u64,
     ) -> Result<Self, EngError> {
         let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
         // With the table on the device a greedy step picks its token there and the host reads
         // eight bytes; without it the host gathers the row and reads the logits.
-        if let Some(table) = crate::family::step::tail::device_table(
+        if let Some(table) = crate::family::step::tail::device_table_with_reserve(
             step.context(),
             file,
             "token_embd.weight",
             (vocab, hidden),
+            extra_reserve,
         )? {
             step.set_embedding(table)?;
         }

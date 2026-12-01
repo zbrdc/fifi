@@ -35,14 +35,33 @@ pub(crate) fn device_table(
     name: &str,
     (rows, k): (usize, usize),
 ) -> Result<Option<EmbedTable>, EngError> {
+    device_table_with_reserve(ctx, file, name, (rows, k), 0)
+}
+
+/// Like [`device_table`], keeping `extra_reserve` additional device bytes free beyond
+/// [`DEVICE.embedding_table_reserve`] (e.g., pooled multi-session recurrent-state reserves) so
+/// uploading an optional device embedding table never eats into another planner's reservation.
+pub(crate) fn device_table_with_reserve(
+    ctx: &CudaContext,
+    file: &GgufWeights,
+    name: &str,
+    (rows, k): (usize, usize),
+    extra_reserve: u64,
+) -> Result<Option<EmbedTable>, EngError> {
     let Some(tensor) = file.header().tensor(name) else {
         return Ok(None);
     };
-    let (kind, len) = (tensor.ggml_type(), tensor.byte_len() as usize);
-    let reserve = DEVICE.embedding_table_reserve as usize;
-    if !EmbedTable::gathers(kind) || ctx.memory_info()?.free.saturating_sub(len) < reserve {
+    let (kind, len_u64) = (tensor.ggml_type(), tensor.byte_len());
+    let Some(reserve) = DEVICE.embedding_table_reserve.checked_add(extra_reserve) else {
+        return Ok(None);
+    };
+    let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
+    if !EmbedTable::gathers(kind) || free.checked_sub(len_u64).is_none_or(|left| left < reserve) {
         return Ok(None);
     }
+    let Ok(len) = usize::try_from(len_u64) else {
+        return Ok(None);
+    };
     let mut bytes = vec![0u8; len];
     file.read_range(name, 0, &mut bytes)?;
     EmbedTable::upload(ctx, name, (kind, rows, k), &bytes).map(Some)

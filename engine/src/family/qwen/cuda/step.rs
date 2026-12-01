@@ -56,7 +56,7 @@ use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
 use crate::family::step::dormant_exec::{
     DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
-    open_step_moe, open_step_state_and_dormant, plan_step_rows,
+    open_step_moe, open_step_state_and_dormant, plan_step_rows, step_pooled_session_reserve,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -124,6 +124,8 @@ pub(crate) struct LoopStep<'a> {
     ceiling_cells: usize,
     /// Upper bound for elastic KV pool growth (model trained context or explicit `--context-limit`).
     trained_ceiling_cells: usize,
+    /// Session count funded by `open_planned_with_experts`, if planned (`None` for direct opens).
+    funded_sessions: Option<usize>,
     /// Monotonic generation bumped whenever `expert_store` reallocates or compacts any bank,
     /// forcing stale graphs on inactive [`LoopPart`]s to invalidate on swap.
     expert_generation: u64,
@@ -343,13 +345,18 @@ impl<'a> LoopStep<'a> {
             trained,
             requested,
             keep_free,
+            1,
+            true,
             &mut none_store,
         )
     }
 
     /// Like [`Self::open_planned`], optionally attaching an already-loaded [`CompactedExpertStore`]
     /// so `open_planned` probes free VRAM accurately with the store resident and moves it into the
-    /// final step on success.
+    /// final step on success. `sessions` is the target concurrent session count hosted in
+    /// [`crate::family::pooled_sessions::PooledSessions`] (`1` for single-session serving); when
+    /// `exact_sessions` is `false` (`allow_single = true`), admission steps down to the largest
+    /// session count funded by the card and context limit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_planned_with_experts(
         ctx: Rc<CudaContext>,
@@ -359,16 +366,26 @@ impl<'a> LoopStep<'a> {
         trained: usize,
         requested: Option<usize>,
         keep_free: u64,
+        sessions: usize,
+        exact_sessions: bool,
         expert_store: &mut Option<CompactedExpertStore>,
     ) -> Result<Self, EngError> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
         let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
         let spec = Self::plan_spec(model);
-        let (rows, q8, dormant) =
-            plan_step_rows(&ctx, &spec, trained, requested, keep_free, floor, |q8| {
+        let (rows, funded_sessions, q8, dormant) = plan_step_rows(
+            &ctx,
+            &spec,
+            trained,
+            requested,
+            keep_free,
+            floor,
+            sessions,
+            exact_sessions,
+            |q8| {
                 let mut probe_none = None;
-                Self::open_model_with(
+                let probe = Self::open_model_with(
                     Rc::clone(&ctx),
                     weights,
                     model,
@@ -379,9 +396,12 @@ impl<'a> LoopStep<'a> {
                     &mut probe_none,
                     has_external_routed,
                     max_ceiling,
-                )
-            })?;
-        Self::open_model_with(
+                )?;
+                let supports_sessions = probe.check_sessions().is_ok();
+                Ok((probe, supports_sessions))
+            },
+        )?;
+        let mut step = Self::open_model_with(
             ctx,
             weights,
             model,
@@ -392,7 +412,20 @@ impl<'a> LoopStep<'a> {
             expert_store,
             has_external_routed,
             max_ceiling,
-        )
+        )?;
+        step.funded_sessions = Some(funded_sessions);
+        Ok(step)
+    }
+
+    /// Session count funded by [`Self::open_planned_with_experts`], if planned.
+    pub(crate) fn funded_sessions(&self) -> Option<usize> {
+        self.funded_sessions
+    }
+
+    /// Canonical additional device bytes that must remain free for `sessions` concurrent pooled
+    /// sessions (`0` for single-session serving).
+    pub(crate) fn pooled_session_reserve(&self, sessions: usize) -> Result<u64, EngError> {
+        step_pooled_session_reserve(&self.spec, self.q8_kv, sessions)
     }
 
     /// The positions the step's cache holds.
@@ -612,6 +645,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             ceiling_cells: cache_rows,
             trained_ceiling_cells: trained_ceiling_cells.max(cache_rows),
+            funded_sessions: None,
             expert_generation: 0,
             q8_kv,
             batched_window: sessions::step_batched_window_from_env(),

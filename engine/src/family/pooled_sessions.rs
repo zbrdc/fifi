@@ -338,9 +338,14 @@ impl<E: PartHost> PooledSessions<E> {
         let max_seqs = step
             .funded_sessions()
             .map_or(max_seqs, |funded| max_seqs.min(funded.max(1)));
-        // A start that named no session count and whose step cannot host sessions serves one
-        // session; a named count above one is refused by the step, as it asked for more.
-        let single = allow_single && step.check_sessions().is_err();
+        // A start that named no session count and whose step cannot host sessions (or whose
+        // admission stepped down to 1 session on a step whose planes already cover `ceiling_cells`)
+        // serves one session directly on the step's planes without allocating an extra idle part.
+        // On-demand growing hosts (`context_cells() < ceiling_cells()`) stay `!single` so
+        // `grow_part` still expands past `INITIAL_CELLS`.
+        let single = allow_single
+            && (step.check_sessions().is_err()
+                || (max_seqs <= 1 && step.context_cells() >= step.ceiling_cells()));
         if !single {
             step.check_sessions()?;
         }
@@ -3018,6 +3023,8 @@ mod tests {
         evict_max_cells: usize,
         evicted_cells: usize,
         evict_trained_ceiling: Option<usize>,
+        ceiling_override: Option<usize>,
+        new_parts: usize,
         async_h2d_report: Option<crate::sched::job::PrefixReport>,
     }
 
@@ -3049,6 +3056,8 @@ mod tests {
                 evict_max_cells: 0,
                 evicted_cells: 0,
                 evict_trained_ceiling: None,
+                ceiling_override: None,
+                new_parts: 0,
                 async_h2d_report: None,
             }
         }
@@ -3177,8 +3186,13 @@ mod tests {
             self.running.cells
         }
 
+        fn ceiling_cells(&self) -> usize {
+            self.ceiling_override.unwrap_or(self.running.cells)
+        }
+
         fn trained_ceiling_cells(&self) -> usize {
-            self.evict_trained_ceiling.unwrap_or(self.running.cells)
+            self.evict_trained_ceiling
+                .unwrap_or_else(|| self.ceiling_cells())
         }
 
         fn invalidate_part_graphs(part: &mut FakePart) {
@@ -3231,6 +3245,7 @@ mod tests {
         }
 
         fn new_part(&mut self, cells: usize) -> Result<FakePart> {
+            self.new_parts += 1;
             Ok(FakePart {
                 cells,
                 fed: 0,
@@ -6302,5 +6317,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn allow_single_with_one_session_reuses_full_planes_but_preserves_on_demand_growth() {
+        // 1. Full-context host (`context_cells == ceiling_cells`) stepped down to 1 session with
+        //    `allow_single = true` enters `single = true` and allocates zero extra/idle parts.
+        let (full_engine, _s1) =
+            PooledSessions::new(Fake::new(false), DecodeSession::default(), 1, true)
+                .expect("full-context single fallback");
+        assert!(full_engine.single);
+        assert_eq!(full_engine.step.new_parts, 0);
+        assert_eq!(full_engine.max_seqs, 1);
+
+        // 2. On-demand host (`context_cells < ceiling_cells`, e.g. QwenResidentStep on-demand or
+        //    Raon1Device) stays `!single` even at `max_seqs = 1, allow_single = true` so a prompt
+        //    larger than `INITIAL_CELLS` grows its physical planes past `INITIAL_CELLS`.
+        let mut on_demand = Fake::new(false);
+        on_demand.running.cells = INITIAL_CELLS;
+        on_demand.ceiling_override = Some(8 * INITIAL_CELLS);
+        let (mut od_engine, mut s2) =
+            PooledSessions::new(on_demand, DecodeSession::default(), 1, true)
+                .expect("on-demand single session");
+        assert!(!od_engine.single);
+        assert!(od_engine.step.new_parts > 0);
+        let long_prompt: Vec<u32> = (0..(3 * INITIAL_CELLS) as u32).map(|i| i % 32).collect();
+        od_engine
+            .reset_for_request(&mut s2, long_prompt.len(), None, false)
+            .expect("admit long prompt");
+        od_engine.prefill(&mut s2, &long_prompt).expect("prefill");
+        assert!(
+            od_engine.step.context_cells() >= 3 * INITIAL_CELLS,
+            "on-demand host must grow physical planes past INITIAL_CELLS; got {}",
+            od_engine.step.context_cells()
+        );
     }
 }
