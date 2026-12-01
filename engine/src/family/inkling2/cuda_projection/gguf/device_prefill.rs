@@ -467,7 +467,7 @@ impl GgufCuda {
             && !self
                 .step
                 .uses_q8_activations(DenseDtype::PackedGguf(crate::weights::GgufType::Q80))
-            && self.resident.placement().full_layers().len() == layers
+            && self.resident.borrow().placement().full_layers().len() == layers
     }
 
     /// Sizes the device expert prefill scratch for prompt chunks, automatically scaling up when
@@ -485,8 +485,9 @@ impl GgufCuda {
             return Ok(rows);
         };
         let mut admitted = rows;
-        let fully_resident = self.resident.placement().full_layers().len() == spec.stored_layers()
-            && self.resident_attention.is_some();
+        let fully_resident =
+            self.resident.borrow().placement().full_layers().len() == spec.stored_layers()
+                && self.resident_attention.is_some();
         if let Some(req) = auto.filter(|r| r.max_rows > rows && fully_resident)
             && let Some(shape) = spec_geometry(
                 spec,
@@ -539,11 +540,11 @@ impl GgufCuda {
     pub(in crate::family::inkling2) fn supports_grouped_prefill(&self) -> bool {
         self.has_stream_banks()
             || (self.device_prefill.is_some()
-                && !self.resident.placement().full_layers().is_empty())
+                && !self.resident.borrow().placement().full_layers().is_empty())
     }
 
     pub(in crate::family::inkling2) fn prefills_device_layer(&self, layer: u32) -> bool {
-        self.device_prefill.is_some() && !self.resident.placement().has_cold(layer)
+        self.device_prefill.is_some() && !self.resident.borrow().placement().has_cold(layer)
     }
 
     /// Validate every routable expert and reserve scratch before a device-only input is produced.
@@ -558,14 +559,22 @@ impl GgufCuda {
         let Some(workspace) = &self.device_prefill else {
             return Ok(false);
         };
-        if !self.resident.placement().full_layers().contains(&layer)
+        let resident = self.resident.borrow();
+        if !resident.placement().full_layers().contains(&layer)
             || experts == 0
             || !self.valid_device_prefill(rows, rank, dtypes, caps)
         {
             return Ok(false);
         }
-        let Some(projections) =
-            self.prepare_device_experts(source, layer, 0..experts, [rank, hidden], dtypes, caps)?
+        let Some(projections) = self.prepare_device_experts(
+            &resident,
+            source,
+            layer,
+            0..experts,
+            [rank, hidden],
+            dtypes,
+            caps,
+        )?
         else {
             return Ok(false);
         };
@@ -619,7 +628,9 @@ impl GgufCuda {
         {
             return Ok(None);
         }
+        let resident = self.resident.borrow();
         let Some(projections) = self.prepare_device_experts(
+            &resident,
             source,
             layer,
             routes.ids().flatten().copied().collect::<BTreeSet<_>>(),
@@ -734,8 +745,16 @@ impl GgufCuda {
                 "incorrect CUDA expert output destination extent or alignment",
             ));
         }
-        let Some(mut projections) =
-            self.prepare_device_experts(source, layer, 0..experts, [rank, hidden], dtypes, caps)?
+        let resident = self.resident.borrow();
+        let Some(mut projections) = self.prepare_device_experts(
+            &resident,
+            source,
+            layer,
+            0..experts,
+            [rank, hidden],
+            dtypes,
+            caps,
+        )?
         else {
             return Ok(None);
         };
@@ -886,8 +905,10 @@ impl GgufCuda {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_device_experts<'a>(
         &'a self,
+        resident: &'a super::residency::ResidentExperts,
         source: &mut impl ExpertPayloadSource,
         layer: u32,
         experts: impl IntoIterator<Item = usize>,
@@ -902,7 +923,7 @@ impl GgufCuda {
                 layer,
                 expert: expert as u32,
             };
-            let [gate, down] = self.resident_prefill_matrices(source, id)?;
+            let [gate, down] = Self::resident_prefill_matrices(resident, source, id)?;
             let width = down.shape[1];
             if width == 0
                 || gate.scale == 0.0
@@ -926,13 +947,13 @@ impl GgufCuda {
             .device_prefill_grouped_dq
             && self.device_prefill_wmma
         {
-            let stacks = self.resident.original_layer(layer)?;
+            let stacks = resident.original_layer(layer)?;
             let weights = std::array::from_fn(|stage| {
                 grouped_weight(dtypes[stage], shapes[stage], stacks[stage])
             });
             let ampere = self.context.is_ampere().unwrap_or(false);
             let whole = (ampere && Switch::PrefillTensorCoreExperts.on())
-                .then(|| self.resident.whole_layer(layer))
+                .then(|| resident.whole_layer(layer))
                 .flatten();
             let tc = std::array::from_fn(|stage| {
                 whole.and_then(|stacks| {

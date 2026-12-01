@@ -185,7 +185,7 @@ impl GgufCuda {
         expert_budget: u64,
     ) -> Result<(), EngError> {
         let spare = (self.context.memory_info()?.free as u64).saturating_sub(VRAM_HEADROOM_BYTES);
-        let cap = spare.min(expert_budget.saturating_sub(self.resident.bytes()));
+        let cap = spare.min(expert_budget.saturating_sub(self.resident.borrow().bytes()));
         let slots = slot_counts(&layout, cap as usize, spec.n_routed_experts as usize);
         let profile = Switch::Profile.on();
         let cache = self.cache.get_mut();

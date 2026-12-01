@@ -23,7 +23,7 @@ struct ResidentPrefill<'a, 'b> {
 
 impl GgufCuda {
     pub(in crate::family::inkling2) fn prefills_resident_layer(&self, layer: u32) -> bool {
-        self.prefill_resident && !self.resident.placement().has_cold(layer)
+        self.prefill_resident && !self.resident.borrow().placement().has_cold(layer)
     }
 
     pub(in crate::family::inkling2) fn prefill_resident_experts(
@@ -38,7 +38,8 @@ impl GgufCuda {
         let Some((&first, _)) = groups.first_key_value() else {
             return Ok(None);
         };
-        let views = self.resident_prefill_matrices(source, first)?;
+        let resident = self.resident.borrow();
+        let views = Self::resident_prefill_matrices(&resident, source, first)?;
         let shapes = views.each_ref().map(|matrix| matrix.shape);
         let tile_rows = self
             .step
@@ -49,7 +50,7 @@ impl GgufCuda {
         }
         let mut matrices = BTreeMap::from([(first, views)]);
         for &id in groups.keys().skip(1) {
-            matrices.insert(id, self.resident_prefill_matrices(source, id)?);
+            matrices.insert(id, Self::resident_prefill_matrices(&resident, source, id)?);
         }
         // A zero factor skips projection entirely in the per-row path.
         if matrices
@@ -83,14 +84,14 @@ impl GgufCuda {
     }
 
     pub(super) fn resident_prefill_matrices<'a>(
-        &'a self,
+        resident: &'a super::residency::ResidentExperts,
         source: &mut impl ExpertPayloadSource,
         id: ExpertId,
     ) -> Result<[Matrix<'a>; 2], EngError> {
         let mut part = |index| {
             source.with_payload(id, index, |view| {
                 let Some(Weight::Original(data)) =
-                    self.resident.ranges(id, index, [view.data.len(), 0])?
+                    resident.ranges(id, index, [view.data.len(), 0])?
                 else {
                     return Err(bad("resident GGUF prefill has no original packed expert"));
                 };

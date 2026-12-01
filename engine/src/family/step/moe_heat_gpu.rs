@@ -37,6 +37,9 @@ struct EpochSlot {
     in_flight_seq: Option<u64>,
     /// CUDA stream ID that recorded `event` for the in-flight snapshot.
     stream_id: u64,
+    /// Snapshot of monotonic host-routed decode/prefill totals captured alongside `pinned`.
+    host_decode_snap: Vec<u32>,
+    host_prefill_snap: Vec<u32>,
 }
 
 /// Model-agnostic CUDA routed-MoE counter observer owned by a resident step (`LoopStep`).
@@ -55,6 +58,10 @@ pub(crate) struct GpuMoeHeatObserver {
     scratch_bytes: Vec<u8>,
     scratch_decode: Vec<u32>,
     scratch_prefill: Vec<u32>,
+    /// Monotonic wrapping host-routed hit totals (folded into GPU snapshots so layers running on
+    /// host-routed streamed/compacted paths still feed `epoch_tracker`).
+    host_decode_total: Vec<u32>,
+    host_prefill_total: Vec<u32>,
     pending_decode_steps: usize,
     epochs_enqueued: u64,
     epochs_completed: u64,
@@ -91,12 +98,16 @@ impl GpuMoeHeatObserver {
             event: ctx.event()?,
             in_flight_seq: None,
             stream_id: 0,
+            host_decode_snap: vec![0u32; total_experts],
+            host_prefill_snap: vec![0u32; total_experts],
         };
         let slot1 = EpochSlot {
             pinned: ctx.pinned_buf(total_bytes)?,
             event: ctx.event()?,
             in_flight_seq: None,
             stream_id: 0,
+            host_decode_snap: vec![0u32; total_experts],
+            host_prefill_snap: vec![0u32; total_experts],
         };
         Ok(Self {
             geom,
@@ -112,6 +123,8 @@ impl GpuMoeHeatObserver {
             scratch_bytes: vec![0u8; total_bytes],
             scratch_decode: vec![0u32; total_experts],
             scratch_prefill: vec![0u32; total_experts],
+            host_decode_total: vec![0u32; total_experts],
+            host_prefill_total: vec![0u32; total_experts],
             pending_decode_steps: 0,
             epochs_enqueued: 0,
             epochs_completed: 0,
@@ -160,6 +173,33 @@ impl GpuMoeHeatObserver {
         }
     }
 
+    /// Accumulates host-routed expert hits for one routed layer pass (used when a layer runs on
+    /// a host-routed streamed/compacted path instead of GPU-routed `tally_layer`).
+    pub(crate) fn observe_host_ids(
+        &mut self,
+        routed_layer: usize,
+        is_prefill: bool,
+        ids: &[i32],
+    ) {
+        if routed_layer >= self.geom.layers || ids.is_empty() {
+            return;
+        }
+        let base = routed_layer * self.geom.experts_per_layer;
+        let totals = if is_prefill {
+            &mut self.host_prefill_total
+        } else {
+            &mut self.host_decode_total
+        };
+        for &raw_id in ids {
+            if let Ok(eid) = usize::try_from(raw_id)
+                && eid < self.geom.experts_per_layer
+            {
+                let slot = &mut totals[base + eid];
+                *slot = slot.wrapping_add(1);
+            }
+        }
+    }
+
     /// Non-blocking harvest of completed pinned snapshots in strict FIFO submission order.
     pub(crate) fn harvest_ready(&mut self) -> Result<usize, EngError> {
         let mut harvested = 0usize;
@@ -187,19 +227,22 @@ impl GpuMoeHeatObserver {
             self.slots[idx].in_flight_seq = None;
 
             let (dec_bytes, pre_bytes) = self.scratch_bytes.split_at(self.phase_bytes);
-            for (dst, chunk) in self
+            let slot = &self.slots[idx];
+            for ((dst, chunk), &host) in self
                 .scratch_decode
                 .iter_mut()
                 .zip(dec_bytes.as_chunks::<4>().0)
+                .zip(&slot.host_decode_snap)
             {
-                *dst = u32::from_le_bytes(*chunk);
+                *dst = u32::from_le_bytes(*chunk).wrapping_add(host);
             }
-            for (dst, chunk) in self
+            for ((dst, chunk), &host) in self
                 .scratch_prefill
                 .iter_mut()
                 .zip(pre_bytes.as_chunks::<4>().0)
+                .zip(&slot.host_prefill_snap)
             {
-                *dst = u32::from_le_bytes(*chunk);
+                *dst = u32::from_le_bytes(*chunk).wrapping_add(host);
             }
             let (dec_delta, pre_delta) = self
                 .differ
@@ -257,6 +300,12 @@ impl GpuMoeHeatObserver {
         let src = self.dev_counters.range(0, self.total_bytes)?;
         ctx.copy_to_pinned(stream, src, &mut self.slots[idx].pinned, 0)?;
         stream.record(&self.slots[idx].event)?;
+        self.slots[idx]
+            .host_decode_snap
+            .copy_from_slice(&self.host_decode_total);
+        self.slots[idx]
+            .host_prefill_snap
+            .copy_from_slice(&self.host_prefill_total);
         self.slots[idx].in_flight_seq = Some(self.next_seq);
         self.slots[idx].stream_id = stream.id();
         self.next_seq = self.next_seq.saturating_add(1);
@@ -302,6 +351,12 @@ impl GpuMoeHeatObserver {
         let src = self.dev_counters.range(0, self.total_bytes)?;
         ctx.copy_to_pinned(stream, src, &mut self.slots[idx].pinned, 0)?;
         stream.record(&self.slots[idx].event)?;
+        self.slots[idx]
+            .host_decode_snap
+            .copy_from_slice(&self.host_decode_total);
+        self.slots[idx]
+            .host_prefill_snap
+            .copy_from_slice(&self.host_prefill_total);
         self.slots[idx].in_flight_seq = Some(self.next_seq);
         self.next_seq += 1;
         self.next_slot ^= 1;
@@ -554,11 +609,17 @@ impl StepMoeHeat {
         n_tokens: usize,
         ids: &[i32],
     ) {
-        if let Self::Host(host_cell) = self {
-            host_cell
-                .borrow_mut()
-                .tracker
-                .observe_layer(routed_idx, is_prefill, n_tokens, ids);
+        match self {
+            Self::Host(host_cell) => {
+                host_cell
+                    .borrow_mut()
+                    .tracker
+                    .observe_layer(routed_idx, is_prefill, n_tokens, ids);
+            }
+            Self::Gpu(obs) => {
+                obs.borrow_mut()
+                    .observe_host_ids(routed_idx, is_prefill, ids);
+            }
         }
     }
 

@@ -40,12 +40,55 @@ pub(super) enum Weight<'a> {
     Converted([DeviceRange<'a>; 2]),
 }
 
+struct PackedLayerMeta {
+    strides: [usize; 2],
+    shapes: [[usize; 2]; 2],
+    scales: [Vec<f32>; 2],
+}
+
+impl PackedLayerMeta {
+    fn from_layer(layer: &ExpertLayer<'_>, experts: u32) -> Result<Self, EngError> {
+        let n = experts as usize;
+        if n == 0 {
+            return Err(bad("GGUF packed layer requires non-zero experts"));
+        }
+        let [gate, down] = &layer.parts;
+        let strides = [gate.bytes.len() / n, down.bytes.len() / n];
+        let shapes = [
+            gate.shape.map(|d| d as usize),
+            down.shape.map(|d| d as usize),
+        ];
+        let mut s0 = Vec::with_capacity(n);
+        let mut s1 = Vec::with_capacity(n);
+        for e in 0..n {
+            s0.push(crate::family::inkling2::gguf_weights::expert_scale(
+                gate.tensor_scales,
+                e,
+            )?);
+            s1.push(crate::family::inkling2::gguf_weights::expert_scale(
+                down.tensor_scales,
+                e,
+            )?);
+        }
+        Ok(Self {
+            strides,
+            shapes,
+            scales: [s0, s1],
+        })
+    }
+}
+
 pub(super) struct ResidentExperts {
     placement: Residency,
     banks: BTreeMap<u32, [Option<Bank>; 2]>,
     /// The layers whose two original stacks were uploaded whole at load (not filled slot by slot
     /// through the expert cache).
     whole: BTreeSet<u32>,
+    /// Per-layer compacted slot map (`expert_id -> Some(compact_slot)`) for layers physically
+    /// compacted to a subset of resident experts via `apply_layer_mask`. Absent for full layers.
+    compacted_slots: BTreeMap<u32, Vec<Option<usize>>>,
+    /// Per-layer packed geometry and scalar tensor scales for direct compacted GPU dispatch.
+    part_meta: BTreeMap<u32, PackedLayerMeta>,
 }
 
 fn packed_capacity(ctx: &CudaContext, budget: u64) -> Result<u64, EngError> {
@@ -81,6 +124,8 @@ impl ResidentExperts {
                 placement: Residency::default(),
                 banks,
                 whole: BTreeSet::new(),
+                compacted_slots: BTreeMap::new(),
+                part_meta: BTreeMap::new(),
             });
         };
         let bytes = layer_bytes(first);
@@ -113,6 +158,8 @@ impl ResidentExperts {
             placement,
             banks,
             whole: BTreeSet::new(),
+            compacted_slots: BTreeMap::new(),
+            part_meta: BTreeMap::new(),
         })
     }
 
@@ -129,6 +176,8 @@ impl ResidentExperts {
             placement: Residency::default(),
             banks: BTreeMap::new(),
             whole: BTreeSet::new(),
+            compacted_slots: BTreeMap::new(),
+            part_meta: BTreeMap::new(),
         };
         let reserve = if budget.cache != Some(0) {
             let capacity = packed_capacity(ctx, budget.total)?;
@@ -162,6 +211,11 @@ impl ResidentExperts {
                 [Some(Bank::Original(w13)), Some(Bank::Original(w2))],
             );
             residency.whole.insert(layer.layer);
+            if experts > 0 {
+                residency
+                    .part_meta
+                    .insert(layer.layer, PackedLayerMeta::from_layer(layer, experts)?);
+            }
             for expert in 0..experts {
                 residency
                     .placement
@@ -176,6 +230,7 @@ impl ResidentExperts {
     /// non-resident (`Placement::Nvme`), returning the exact device bytes freed.
     pub(super) fn evict_whole_layer(&mut self, layer: u32) -> u64 {
         self.whole.remove(&layer);
+        self.compacted_slots.remove(&layer);
         self.placement.evict_layer(layer);
         let Some(parts) = self.banks.remove(&layer) else {
             return 0;
@@ -191,7 +246,8 @@ impl ResidentExperts {
     }
 
     /// Re-uploads both packed expert stacks of `layer` directly from the mapped file (used for
-    /// startup rollback if a cold-eviction unlock attempt still could not fit its target).
+    /// startup rollback if a cold-eviction unlock attempt still could not fit its target, and for
+    /// full layer restoration after per-expert compaction).
     pub(super) fn reload_whole_layer(
         &mut self,
         ctx: &CudaContext,
@@ -206,15 +262,224 @@ impl ResidentExperts {
         ctx.upload_at(&w2, 0, down.bytes)?;
         file.drop_cache(gate.file_range.clone())?;
         file.drop_cache(down.file_range.clone())?;
+        self.compacted_slots.remove(&layer.layer);
         self.banks.insert(
             layer.layer,
             [Some(Bank::Original(w13)), Some(Bank::Original(w2))],
         );
         self.whole.insert(layer.layer);
+        if experts > 0 {
+            self.part_meta
+                .insert(layer.layer, PackedLayerMeta::from_layer(layer, experts)?);
+        }
         for expert in 0..experts {
             self.placement.mark_expert(layer.layer, expert, experts);
         }
         Ok(())
+    }
+
+    /// Physically compacts or restores `layer`'s packed expert stacks to hold exactly the experts
+    /// marked `true` in `resident_mask`, returning the signed VRAM delta (`new_bytes - old_bytes`,
+    /// negative when VRAM was freed).
+    ///
+    /// - All `false`: delegates to [`Self::evict_whole_layer`].
+    /// - All `true`: restores the contiguous full layer (re-enabling `whole_layer` / CUDA Graphs).
+    /// - Partial subset (`0 < keep < experts`): compacts kept experts into tighter `DeviceBuffer`s
+    ///   using zero-PCIe GPU device-to-device copy when VRAM headroom permits, falling back to
+    ///   drop-then-upload of only the kept experts from `layer.parts` when VRAM is tight.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn apply_layer_mask(
+        &mut self,
+        ctx: &CudaContext,
+        experts: u32,
+        layer: &ExpertLayer<'_>,
+        file: &MappedFile,
+        resident_mask: &[bool],
+    ) -> Result<i64, EngError> {
+        let n_exp = experts as usize;
+        if n_exp == 0 || resident_mask.len() != n_exp {
+            return Err(bad("GGUF per-expert compaction mask length mismatch"));
+        }
+        let lid = layer.layer;
+        let old_bytes = self.layer_vram_bytes(lid);
+        let keep_ids: Vec<usize> = resident_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &keep)| keep.then_some(idx))
+            .collect();
+
+        // Wait for any in-flight GPU compute before reallocating or freeing expert buffers.
+        crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+            operation: "inkling2_moe_compact_sync",
+            message: format!("CUDA synchronize failed before expert compaction: {err:?}"),
+        })?;
+
+        if keep_ids.is_empty() {
+            let freed = self.evict_whole_layer(lid);
+            return Ok(-(freed as i64));
+        }
+
+        if keep_ids.len() == n_exp {
+            if self.whole.contains(&lid) && !self.compacted_slots.contains_key(&lid) {
+                return Ok(0);
+            }
+            // Drop any compacted buffers first so restoring does not peak at old + full VRAM.
+            let _ = self.evict_whole_layer(lid);
+            self.reload_whole_layer(ctx, experts, layer, file)?;
+            let new_bytes = self.layer_vram_bytes(lid);
+            return Ok(new_bytes as i64 - old_bytes as i64);
+        }
+
+        let [gate, down] = &layer.parts;
+        if gate.bytes.len() % n_exp != 0 || down.bytes.len() % n_exp != 0 {
+            return Err(bad("GGUF expert stack bytes not divisible by expert count"));
+        }
+        let strides = [gate.bytes.len() / n_exp, down.bytes.len() / n_exp];
+        let new_sizes = [keep_ids.len() * strides[0], keep_ids.len() * strides[1]];
+
+        // Fast path: zero-PCIe GPU D2D compaction when every kept expert is already resident on GPU
+        // and both compacted allocations fit alongside the old buffers.
+        let all_kept_currently_resident = keep_ids.iter().all(|&e| {
+            self.placement.placement(ExpertId {
+                layer: lid,
+                expert: e as u32,
+            }) == Placement::Gpu
+        });
+        let compacted_pair: Option<[DeviceBuffer; 2]> = if all_kept_currently_resident
+            && let Some([Some(Bank::Original(old_g)), Some(Bank::Original(old_d))]) =
+                self.banks.get(&lid)
+            && let Ok(new_g) = ctx.allocate(new_sizes[0])
+            && let Ok(new_d) = ctx.allocate(new_sizes[1])
+        {
+            let stream = ctx.stream()?;
+            let old_map = self.compacted_slots.get(&lid);
+            for (dst_slot, &exp) in keep_ids.iter().enumerate() {
+                let src_slot = old_map
+                    .and_then(|m| m.get(exp).copied().flatten())
+                    .unwrap_or(exp);
+                ctx.copy_device(
+                    &stream,
+                    old_g.range(src_slot * strides[0], strides[0])?,
+                    new_g.range(dst_slot * strides[0], strides[0])?,
+                )?;
+                ctx.copy_device(
+                    &stream,
+                    old_d.range(src_slot * strides[1], strides[1])?,
+                    new_d.range(dst_slot * strides[1], strides[1])?,
+                )?;
+            }
+            stream.synchronize()?;
+            Some([new_g, new_d])
+        } else {
+            None
+        };
+
+        let [new_g, new_d] = match compacted_pair {
+            Some(pair) => pair,
+            None => {
+                // Tight-VRAM or cold-reload path: release old buffers first, then upload only the
+                // kept experts from the mapped GGUF file.
+                let _ = self.evict_whole_layer(lid);
+                let new_g = ctx.allocate(new_sizes[0])?;
+                let new_d = ctx.allocate(new_sizes[1])?;
+                for (dst_slot, &exp) in keep_ids.iter().enumerate() {
+                    let g_src = &gate.bytes[exp * strides[0]..][..strides[0]];
+                    let d_src = &down.bytes[exp * strides[1]..][..strides[1]];
+                    ctx.upload_at(&new_g, dst_slot * strides[0], g_src)?;
+                    ctx.upload_at(&new_d, dst_slot * strides[1], d_src)?;
+                }
+                file.drop_cache(gate.file_range.clone())?;
+                file.drop_cache(down.file_range.clone())?;
+                [new_g, new_d]
+            }
+        };
+
+        let slot_map = build_compacted_slot_map(n_exp, &keep_ids);
+        let meta = PackedLayerMeta::from_layer(layer, experts)?;
+        self.whole.remove(&lid);
+        self.banks
+            .insert(lid, [Some(Bank::Original(new_g)), Some(Bank::Original(new_d))]);
+        self.compacted_slots.insert(lid, slot_map);
+        self.part_meta.insert(lid, meta);
+        self.placement.evict_layer(lid);
+        for &exp in &keep_ids {
+            self.placement.mark_expert(lid, exp as u32, experts);
+        }
+        let new_bytes = self.layer_vram_bytes(lid);
+        Ok(new_bytes as i64 - old_bytes as i64)
+    }
+
+    fn slot_of(&self, id: ExpertId) -> Result<usize, EngError> {
+        if let Some(map) = self.compacted_slots.get(&id.layer) {
+            map.get(id.expert as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| bad("GGUF compacted layer missing slot for resident expert"))
+        } else {
+            Ok(id.expert as usize)
+        }
+    }
+
+    /// Returns the `[gate_up, down]` device ranges of `id` when it is currently resident in an
+    /// original packed bank (full or compacted), or `Ok(None)` when `id` is evicted (`Nvme`).
+    pub(super) fn original_expert_pair(
+        &self,
+        id: ExpertId,
+    ) -> Result<Option<[DeviceRange<'_>; 2]>, EngError> {
+        if self.placement.placement(id) != Placement::Gpu {
+            return Ok(None);
+        }
+        let Some([Some(Bank::Original(gate)), Some(Bank::Original(down))]) =
+            self.banks.get(&id.layer)
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = self.part_meta.get(&id.layer) else {
+            return Ok(None);
+        };
+        let slot = self.slot_of(id)?;
+        let [s0, s1] = meta.strides;
+        Ok(Some([
+            gate.range(slot * s0, s0)?,
+            down.range(slot * s1, s1)?,
+        ]))
+    }
+
+    /// Returns `[gate_up, down]` streaming [`super::streaming::Matrix`] views directly into `id`'s
+    /// GPU-resident packed buffers (zero PCIe DMA), or `Ok(None)` when `id` is evicted (`Nvme`).
+    pub(super) fn original_expert_matrices(
+        &self,
+        id: ExpertId,
+    ) -> Result<Option<[super::streaming::Matrix<'_>; 2]>, EngError> {
+        if self.placement.placement(id) != Placement::Gpu {
+            return Ok(None);
+        }
+        let Some([Some(Bank::Original(gate)), Some(Bank::Original(down))]) =
+            self.banks.get(&id.layer)
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = self.part_meta.get(&id.layer) else {
+            return Ok(None);
+        };
+        let slot = self.slot_of(id)?;
+        let e = id.expert as usize;
+        let (Some(&scale0), Some(&scale1)) = (meta.scales[0].get(e), meta.scales[1].get(e)) else {
+            return Err(bad("GGUF packed layer missing expert tensor scale"));
+        };
+        let [s0, s1] = meta.strides;
+        Ok(Some([
+            super::streaming::Matrix {
+                data: gate.range(slot * s0, s0)?,
+                shape: meta.shapes[0],
+                scale: scale0,
+            },
+            super::streaming::Matrix {
+                data: down.range(slot * s1, s1)?,
+                shape: meta.shapes[1],
+                scale: scale1,
+            },
+        ]))
     }
 
     /// Device bytes currently held by `layer`'s resident expert stacks (`0` if not resident).
@@ -271,7 +536,7 @@ impl ResidentExperts {
             .and_then(|bank| bank.get(part))
             .and_then(Option::as_ref)
             .ok_or_else(|| bad("GGUF tier assigned an expert without a device bank"))?;
-        let index = id.expert as usize;
+        let index = self.slot_of(id)?;
         Ok(Some(match buffers {
             Bank::Original(raw) => {
                 let len = lengths[0] + lengths[1];
@@ -296,6 +561,16 @@ impl ResidentExperts {
             })
             .sum()
     }
+}
+
+fn build_compacted_slot_map(experts: usize, keep_ids: &[usize]) -> Vec<Option<usize>> {
+    let mut map = vec![None; experts];
+    for (slot, &exp) in keep_ids.iter().enumerate() {
+        if exp < experts {
+            map[exp] = Some(slot);
+        }
+    }
+    map
 }
 
 fn layer_bytes(layer: &ExpertLayer<'_>) -> u64 {
@@ -424,5 +699,24 @@ impl GpuExpertStore for Store<'_> {
 
     fn finish_placement(&mut self, _: u64) -> Result<(), EngError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::build_compacted_slot_map;
+
+    #[test]
+    fn compacted_slot_map_tracks_kept_and_evicted_experts() {
+        let map = build_compacted_slot_map(8, &[1, 3, 6]);
+        assert_eq!(
+            map,
+            vec![None, Some(0), None, Some(1), None, None, Some(2), None]
+        );
+        assert_eq!(build_compacted_slot_map(4, &[]), vec![None; 4]);
+        assert_eq!(
+            build_compacted_slot_map(4, &[0, 1, 2, 3]),
+            vec![Some(0), Some(1), Some(2), Some(3)]
+        );
     }
 }

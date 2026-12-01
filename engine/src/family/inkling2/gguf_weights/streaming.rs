@@ -277,6 +277,44 @@ impl GgufTextWeights {
         Ok(())
     }
 
+    pub(in crate::family::inkling2) fn on_host_moe_heat_step_end(
+        &self,
+        is_prefill: bool,
+    ) -> Result<(), EngError> {
+        if let Some(cuda) = self.cuda.as_ref() {
+            cuda.on_host_moe_heat_step_end(is_prefill)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn evict_whole_layer_for_test(&self, layer: u32) -> u64 {
+        self.cuda
+            .as_ref()
+            .map_or(0, |cuda| cuda.evict_whole_layer_for_test(layer))
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn cold_layers_for_test(&self) -> Vec<u32> {
+        self.cuda
+            .as_ref()
+            .map_or_else(Vec::new, |cuda| cuda.cold_layers_for_test())
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn set_forced_host_route_layers_for_test(&self, layers: &[u32]) {
+        if let Some(cuda) = self.cuda.as_ref() {
+            cuda.set_forced_host_route_layers_for_test(layers);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn batch_streamed_for_test(&self) -> bool {
+        self.cuda
+            .as_ref()
+            .is_some_and(|cuda| cuda.batch_streamed_for_test())
+    }
+
     pub(in crate::family::inkling2) fn fence_moe_heat_stream(
         &self,
         stream: &crate::kernels::cuda::DeviceStream,
@@ -297,6 +335,34 @@ impl GgufTextWeights {
         &self,
     ) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.cuda.as_ref()?.moe_evict_report()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn reclaim_experts_for_demand(
+        &self,
+        spec: &super::TextSpec,
+        deficit_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<(usize, u64), EngError> {
+        let Some(cuda) = self.cuda.as_ref() else {
+            return Ok((0, 0));
+        };
+        let layers = self.expert_layers(spec, u64::MAX, false, true)?;
+        cuda.reclaim_experts_for_demand(&layers, &self.mapping, deficit_bytes, prefill_active)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn restore_experts_on_slack(
+        &self,
+        spec: &super::TextSpec,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<(usize, u64), EngError> {
+        let Some(cuda) = self.cuda.as_ref() else {
+            return Ok((0, 0));
+        };
+        let layers = self.expert_layers(spec, u64::MAX, false, true)?;
+        cuda.restore_experts_on_slack(&layers, &self.mapping, slack_bytes, prefill_active)
     }
 
     pub(in crate::family::inkling2) fn batched_experts(

@@ -124,7 +124,7 @@ fn aligned_group_bytes(stack_bytes: [usize; 2], experts: usize, count: usize) ->
 
 impl GgufCuda {
     pub(in crate::family::inkling2) fn streams_layer(&self, layer: u32) -> bool {
-        self.stream_banks.is_some() && self.resident.placement().has_cold(layer)
+        self.stream_banks.is_some() && self.resident.borrow().placement().has_cold(layer)
     }
 
     pub(super) fn stream_expert_group(
@@ -141,19 +141,40 @@ impl GgufCuda {
                 expert: pick.expert,
             })
             .collect();
+        self.observe_host_moe_ids(layer, false, 1, &ids);
+        let resident = self.resident.borrow();
+        let is_resident: Vec<bool> = ids
+            .iter()
+            .map(|&id| resident.placement().placement(id) == Placement::Gpu)
+            .collect();
+        let cold_ids: Vec<ExpertId> = ids
+            .iter()
+            .zip(&is_resident)
+            .filter_map(|(&id, &res)| (!res).then_some(id))
+            .collect();
         let mut caches = self.cache.borrow_mut();
         let mut cache = caches.get_mut(&layer);
-        if let Some(c) = cache.as_deref_mut() {
-            c.observe(&ids)?;
+        if let Some(c) = cache.as_deref_mut()
+            && !cold_ids.is_empty()
+        {
+            c.observe(&cold_ids)?;
         }
-        let slots: Vec<_> = ids
+        let slots: Vec<Option<usize>> = ids
             .iter()
-            .map(|id| cache.as_ref().and_then(|c| c.hit(id.expert)))
+            .zip(&is_resident)
+            .map(|(id, &res)| {
+                if res {
+                    None
+                } else {
+                    cache.as_ref().and_then(|c| c.hit(id.expert))
+                }
+            })
             .collect();
         let misses: Vec<_> = ids
             .iter()
+            .zip(&is_resident)
             .zip(&slots)
-            .filter_map(|(&id, slot)| slot.is_none().then_some(id))
+            .filter_map(|((&id, &res), slot)| (!res && slot.is_none()).then_some(id))
             .collect();
         let mut banks = self
             .stream_banks
@@ -171,10 +192,17 @@ impl GgufCuda {
             staged
         };
         let stream = lease.as_ref().map(CudaBankLease::stream);
-        let matrices = gather_matrices(&ids, &slots, cache.as_deref(), lease.as_ref())?;
+        let matrices = gather_matrices(
+            &ids,
+            &is_resident,
+            &slots,
+            &resident,
+            cache.as_deref(),
+            lease.as_ref(),
+        )?;
         let output = self.run_expert_group(stream, group, GgufMoeWeights::Separate(&matrices))?;
         let transfers = StreamTransfers {
-            hits: ids.len() - misses.len(),
+            hits: cold_ids.len().saturating_sub(misses.len()),
             uploads: misses.len(),
             bytes: lease.as_ref().map_or(0, |bank| bank.bytes() as u64),
             dma_us,
@@ -189,8 +217,10 @@ impl GgufCuda {
         if transfers.bytes > 0 {
             self.record_moe_evict_reload(transfers.bytes, transfers.dma_us.max(1));
         }
-        if let Some(c) = cache {
-            c.record(layer, ids.len(), transfers.hits);
+        if let Some(c) = cache
+            && !cold_ids.is_empty()
+        {
+            c.record(layer, cold_ids.len(), transfers.hits);
         }
         self.record_transfer(&transfers, std::iter::repeat_n(1, ids.len()));
         Ok(output)
@@ -209,10 +239,22 @@ impl GgufCuda {
         if !self.can_stream(route.ids) {
             return Ok(false);
         }
+        self.observe_host_moe_ids(layer, false, 1, route.ids);
         let mut caches = self.cache.borrow_mut();
         let mut cache = caches.get_mut(&layer);
-        if let Some(c) = cache.as_deref_mut() {
-            c.observe(route.ids)?;
+        let cold_ids: Vec<ExpertId> = {
+            let resident = self.resident.borrow();
+            route
+                .ids
+                .iter()
+                .copied()
+                .filter(|&id| resident.placement().placement(id) == Placement::Nvme)
+                .collect()
+        };
+        if let Some(c) = cache.as_deref_mut()
+            && !cold_ids.is_empty()
+        {
+            c.observe(&cold_ids)?;
         }
         let transfers =
             self.visit_experts(source, route.ids, cache.as_deref_mut(), |id, matrices| {
@@ -223,8 +265,10 @@ impl GgufCuda {
         if transfers.bytes > 0 {
             self.record_moe_evict_reload(transfers.bytes, transfers.dma_us.max(1));
         }
-        if let Some(c) = cache {
-            c.record(layer, route.ids.len(), transfers.hits);
+        if let Some(c) = cache
+            && !cold_ids.is_empty()
+        {
+            c.record(layer, cold_ids.len(), transfers.hits);
         }
         self.record_transfer(&transfers, std::iter::repeat_n(1, route.ids.len()));
         Ok(true)
@@ -235,10 +279,18 @@ impl GgufCuda {
     }
 
     fn can_stream(&self, ids: &[ExpertId]) -> bool {
-        self.has_stream_banks()
-            && ids
-                .iter()
-                .all(|&id| self.resident.placement().placement(id) == Placement::Nvme)
+        if !self.has_stream_banks() || ids.is_empty() {
+            return false;
+        }
+        let resident = self.resident.borrow();
+        let has_cold_layer = ids
+            .iter()
+            .any(|&id| resident.placement().has_cold(id.layer));
+        has_cold_layer
+            && ids.iter().all(|&id| {
+                resident.placement().placement(id) == Placement::Nvme
+                    || resident.original_expert_matrices(id).ok().flatten().is_some()
+            })
     }
 
     pub(in crate::family::inkling2) fn prefill_experts(
@@ -254,19 +306,33 @@ impl GgufCuda {
         if !self.can_stream(&ids) {
             return Ok(None);
         }
+        let all_routed: Vec<ExpertId> = routes
+            .iter()
+            .flat_map(|route| {
+                route.ids.iter().map(|&expert| ExpertId {
+                    layer,
+                    expert: expert as u32,
+                })
+            })
+            .collect();
+        self.observe_host_moe_ids(layer, true, routes.len(), &all_routed);
         let mut cache = self.cache.borrow_mut();
         let mut cache = cache.get_mut(&layer);
         if let Some(c) = cache.as_deref_mut() {
+            let resident = self.resident.borrow();
             for route in routes {
-                let ids = route
+                let cold: Vec<_> = route
                     .ids
                     .iter()
                     .map(|&expert| ExpertId {
                         layer,
                         expert: expert as u32,
                     })
-                    .collect::<Vec<_>>();
-                c.observe(&ids)?;
+                    .filter(|&id| resident.placement().placement(id) == Placement::Nvme)
+                    .collect();
+                if !cold.is_empty() {
+                    c.observe(&cold)?;
+                }
             }
         }
         // Store each result at its routing rank so each token adds contributions
@@ -341,6 +407,20 @@ impl GgufCuda {
         mut cache: Option<&mut LayerCache>,
         mut execute: impl FnMut(ExpertId, ExpertMatrices<'_>) -> Result<(), EngError>,
     ) -> Result<StreamTransfers, EngError> {
+        let mut cold_ids = Vec::with_capacity(ids.len());
+        {
+            let resident = self.resident.borrow();
+            for &id in ids {
+                if let Some(parts) = resident.original_expert_matrices(id)? {
+                    execute(id, ExpertMatrices { stream: None, parts })?;
+                } else {
+                    cold_ids.push(id);
+                }
+            }
+        }
+        if cold_ids.is_empty() {
+            return Ok(StreamTransfers::default());
+        }
         let mut banks = self
             .stream_banks
             .as_ref()
@@ -348,7 +428,7 @@ impl GgufCuda {
             .borrow_mut();
         let (first, next) = banks.slots_mut();
         let mut transfers = StreamTransfers::default();
-        for pair in ids.chunks(2) {
+        for pair in cold_ids.chunks(2) {
             let hit = |id: &ExpertId| cache.as_ref().and_then(|c| c.hit(id.expert));
             let slots = [hit(&pair[0]), pair.get(1).and_then(hit)];
             let a = if slots[0].is_some() {
@@ -457,14 +537,21 @@ impl GgufCuda {
 
 fn gather_matrices<'a>(
     ids: &[ExpertId],
+    is_resident: &[bool],
     slots: &[Option<usize>],
+    resident: &'a super::residency::ResidentExperts,
     cache: Option<&'a LayerCache>,
     lease: Option<&'a CudaBankLease<'_>>,
 ) -> Result<Vec<[DeviceRange<'a>; 2]>, EngError> {
     ids.iter()
+        .zip(is_resident)
         .zip(slots)
-        .map(|(&id, &slot)| {
-            if let Some(slot) = slot {
+        .map(|((&id, &res), &slot)| {
+            if res {
+                resident
+                    .original_expert_pair(id)?
+                    .ok_or_else(|| bad("missing GGUF compacted resident expert"))
+            } else if let Some(slot) = slot {
                 let c = cache.ok_or_else(|| bad("missing GGUF expert cache"))?;
                 Ok([c.part(slot, 0)?.data, c.part(slot, 1)?.data])
             } else {

@@ -191,10 +191,14 @@ impl RouteScratch {
 
 impl GgufCuda {
     pub(in crate::family::inkling2) fn has_resident_route(&self, layer: u32) -> bool {
+        #[cfg(test)]
+        if self.forced_host_route_layers.borrow().contains(&layer) {
+            return false;
+        }
         self.route_scratch
             .as_ref()
             .is_some_and(|scratch| scratch.has_layer(layer))
-            && !self.resident.placement().has_cold(layer)
+            && !self.resident.borrow().placement().has_cold(layer)
     }
 
     pub(in crate::family::inkling2) fn routed_expert_group<'a>(
@@ -226,7 +230,8 @@ impl GgufCuda {
             return Err(bad("CUDA GGUF routing shape differs"));
         }
         let w = router.codes.range(0, router.codes.bytes())?;
-        let stacks = self.resident.original_layer(route.layer)?;
+        let resident = self.resident.borrow();
+        let stacks = resident.original_layer(route.layer)?;
         let scales = work.scale_ranges(route.layer)?;
         let scratch = moe.scratch.range(0, moe.scratch.bytes())?;
         let enqueue = |stream: &DeviceStream, [x, bias, status, y]: [DeviceRange<'_>; 4]| {

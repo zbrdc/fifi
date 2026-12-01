@@ -68,7 +68,11 @@ fn require_packed(dtypes: [DenseDtype; 2]) -> Result<(), EngError> {
 }
 
 impl GgufCuda {
-    fn routed(&self, layer: u32) -> Result<Routed<'_>, EngError> {
+    fn routed<'a>(
+        &'a self,
+        resident: &'a super::residency::ResidentExperts,
+        layer: u32,
+    ) -> Result<Routed<'a>, EngError> {
         let name = format!("model.llm.layers.{layer}.mlp.gate.weight");
         let Some((router, DenseDtype::F32)) = self.dense.get(&name) else {
             return Err(bad(format!("no resident F32 CUDA router {name}")));
@@ -89,7 +93,7 @@ impl GgufCuda {
             layer,
             shape,
             w: router.codes.range(0, router.codes.bytes())?,
-            stacks: self.resident.original_layer(layer)?,
+            stacks: resident.original_layer(layer)?,
             scales: work.scale_ranges(layer)?,
             scratch: moe.scratch.range(0, moe.scratch.bytes())?,
             moe: moe.shape,
@@ -106,8 +110,11 @@ impl GgufCuda {
         names: [&str; 3],
         [rank, hidden]: [usize; 2],
     ) -> bool {
-        self.has_resident_route(layer)
-            && self.routed(layer).is_ok_and(|routed| {
+        if !self.has_resident_route(layer) {
+            return false;
+        }
+        let resident = self.resident.borrow();
+        self.routed(&resident, layer).is_ok_and(|routed| {
                 routed.shape.hidden == hidden
                     && self
                         .resolve_controller_weights(names, 2 * hidden, [rank, hidden], true)
@@ -149,7 +156,8 @@ impl GgufCuda {
             status,
         } = request;
         require_packed(dtypes)?;
-        let routed = self.routed(layer)?;
+        let resident = self.resident.borrow();
+        let routed = self.routed(&resident, layer)?;
         let weights = self
             .resolve_controller_weights(
                 controller,
@@ -192,7 +200,12 @@ impl GgufCuda {
         layer: u32,
         hidden: usize,
     ) -> bool {
-        self.has_resident_route(layer) && self.routed(layer).is_ok_and(|r| r.shape.hidden == hidden)
+        if !self.has_resident_route(layer) {
+            return false;
+        }
+        let resident = self.resident.borrow();
+        self.routed(&resident, layer)
+            .is_ok_and(|r| r.shape.hidden == hidden)
     }
 
     /// Unbanked MLP: the unused message row is the norm target. The caller
@@ -203,7 +216,8 @@ impl GgufCuda {
         r: ResidentMlpRequest<'_>,
     ) -> Result<(), EngError> {
         require_packed(r.dtypes)?;
-        let routed = self.routed(r.layer)?;
+        let resident = self.resident.borrow();
+        let routed = self.routed(&resident, r.layer)?;
         self.context.enqueue_row_weighted_norm(
             stream,
             [r.input, r.gamma, r.message, r.health],

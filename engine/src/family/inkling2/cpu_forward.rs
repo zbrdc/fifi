@@ -1362,6 +1362,10 @@ impl CpuForward {
         if let Some((cuda, start)) = profile {
             cuda.end_token(start, self.position, collect_logits);
         }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Weights::Gguf(w) = &self.weights {
+            w.on_host_moe_heat_step_end(!collect_logits)?;
+        }
         self.position += 1;
         self.state = state;
         self.features.extend(row.features);

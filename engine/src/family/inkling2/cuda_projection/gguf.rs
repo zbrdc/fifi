@@ -90,7 +90,9 @@ pub(in crate::family::inkling2) struct GgufCuda {
     /// Prompt rows route on the device and only their expert grouping comes back.
     device_prompt_routing: bool,
     cold_controller: Option<cold_controller::Staging>,
-    resident: ResidentExperts,
+    resident: RefCell<ResidentExperts>,
+    routed_layers: usize,
+    experts_per_layer: u32,
     cache: RefCell<BTreeMap<u32, cache::LayerCache>>,
     prefill_report: Option<RefCell<PrefillBankReport>>,
     moe_heat: Option<StepMoeHeat>,
@@ -99,6 +101,8 @@ pub(in crate::family::inkling2) struct GgufCuda {
     expert_codes: DeviceBuffer,
     expert_scales: DeviceBuffer,
     packed: RefCell<Packed>,
+    #[cfg(test)]
+    forced_host_route_layers: RefCell<std::collections::BTreeSet<u32>>,
     context: CudaContext,
 }
 
@@ -816,6 +820,43 @@ impl GgufCuda {
         Ok(())
     }
 
+    pub(in crate::family::inkling2) fn on_host_moe_heat_step_end(
+        &self,
+        is_prefill: bool,
+    ) -> Result<(), EngError> {
+        if let Some(heat) = self.moe_heat.as_ref()
+            && let Some(attn) = self.resident_attention.as_ref()
+        {
+            heat.on_step_end(&self.context, attn.stream(), is_prefill)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn evict_whole_layer_for_test(&self, layer: u32) -> u64 {
+        self.resident.borrow_mut().evict_whole_layer(layer)
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn cold_layers_for_test(&self) -> Vec<u32> {
+        let resident = self.resident.borrow();
+        (0..self.routed_layers as u32)
+            .filter(|&l| resident.placement().has_cold(l))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn set_forced_host_route_layers_for_test(&self, layers: &[u32]) {
+        let mut set = self.forced_host_route_layers.borrow_mut();
+        set.clear();
+        set.extend(layers.iter().copied());
+    }
+
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn batch_streamed_for_test(&self) -> bool {
+        self.batch_streamed
+    }
+
     pub(in crate::family::inkling2) fn fence_moe_heat_stream(
         &self,
         stream: &DeviceStream,
@@ -840,6 +881,229 @@ impl GgufCuda {
         if let Some(ctrl) = self.moe_evict.as_ref() {
             ctrl.borrow_mut().record_physical_reload(bytes, elapsed_us);
         }
+    }
+
+    pub(super) fn observe_host_moe_ids(
+        &self,
+        layer: u32,
+        is_prefill: bool,
+        n_tokens: usize,
+        ids: &[crate::expert_tier::ExpertId],
+    ) {
+        if let Some(heat) = self.moe_heat.as_ref()
+            && !ids.is_empty()
+        {
+            let raw: Vec<i32> = ids.iter().map(|id| id.expert as i32).collect();
+            heat.observe_host_ids(layer as usize, is_prefill, n_tokens, &raw);
+        }
+    }
+
+    pub(in crate::family::inkling2) fn has_evicted_experts(&self) -> bool {
+        #[cfg(test)]
+        if !self.forced_host_route_layers.borrow().is_empty() {
+            return true;
+        }
+        if self
+            .moe_evict
+            .as_ref()
+            .is_some_and(|ctrl| ctrl.borrow().has_evicted())
+        {
+            return true;
+        }
+        let resident = self.resident.borrow();
+        (0..self.routed_layers as u32).any(|l| resident.placement().has_cold(l))
+    }
+
+    /// Runtime per-expert physical compaction driven by `MoeEvictController::plan`
+    /// and live `StepMoeHeat` telemetry. Returns `(evicted_experts_delta, bytes_freed)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn reclaim_experts_for_demand(
+        &self,
+        layers: &[residency::ExpertLayer<'_>],
+        file: &MappedFile,
+        deficit_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<(usize, u64), EngError> {
+        use crate::family::mem::moe_evict::MemoryPressureDemand;
+        use std::collections::BTreeSet;
+        if !self.packed_gguf || self.stream_banks.is_none() || deficit_bytes == 0 {
+            return Ok((0, 0));
+        }
+        let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
+        else {
+            return Ok((0, 0));
+        };
+        let demand = MemoryPressureDemand {
+            deficit_bytes,
+            slack_bytes: 0,
+            prefill_active,
+            prefill_chunk_tokens: 512,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+            operation: "inkling2_compact_sync",
+            message: format!("CUDA synchronize failed before eviction plan: {err:?}"),
+        })?;
+        let plan = heat.with_epoch_tracker(|tracker| ctrl_cell.borrow().plan(tracker, demand));
+        let Some(plan) = plan else {
+            return Ok((0, 0));
+        };
+        if plan.to_evict.is_empty() {
+            return Ok((0, 0));
+        }
+        let n_exp = self.experts_per_layer as usize;
+        let mut by_layer: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for mig in &plan.to_evict {
+            by_layer
+                .entry(mig.layer as u32)
+                .or_default()
+                .push(mig.expert);
+        }
+        let mut resident = self.resident.borrow_mut();
+        let mut total_freed = 0u64;
+        let mut compacted_layers = BTreeSet::new();
+        for (&lid, evict_exps) in &by_layer {
+            let Some(layer) = layers.iter().find(|l| l.layer == lid) else {
+                continue;
+            };
+            let mut mask: Vec<bool> = (0..n_exp)
+                .map(|e| {
+                    resident.placement().placement(crate::expert_tier::ExpertId {
+                        layer: lid,
+                        expert: e as u32,
+                    }) == Placement::Gpu
+                })
+                .collect();
+            for &e in evict_exps {
+                if e < n_exp {
+                    mask[e] = false;
+                }
+            }
+            let delta = resident.apply_layer_mask(
+                &self.context,
+                self.experts_per_layer,
+                layer,
+                file,
+                &mask,
+            )?;
+            if delta < 0 {
+                total_freed = total_freed.saturating_add((-delta) as u64);
+            }
+            compacted_layers.insert(lid);
+        }
+        drop(resident);
+        if compacted_layers.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut committed = plan;
+        committed
+            .to_evict
+            .retain(|m| compacted_layers.contains(&(m.layer as u32)));
+        let evicted_count = committed.to_evict.len();
+        let _ = heat.with_epoch_tracker(|tracker| {
+            ctrl_cell
+                .borrow_mut()
+                .commit_plan_with_heat(&committed, tracker, 512);
+        });
+        Ok((evicted_count, total_freed))
+    }
+
+    /// Runtime per-expert restoration on idle VRAM slack driven by
+    /// `MoeEvictController::plan`. Restores compacted/evicted layers back to
+    /// contiguous `whole_layer` residency when all experts of a layer return to GPU, enabling
+    /// `ResidentToken` CUDA Graph re-entry. Returns `(restored_experts_delta, bytes_restored)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn restore_experts_on_slack(
+        &self,
+        layers: &[residency::ExpertLayer<'_>],
+        file: &MappedFile,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<(usize, u64), EngError> {
+        use crate::family::mem::moe_evict::MemoryPressureDemand;
+        use std::collections::BTreeSet;
+        if !self.packed_gguf || slack_bytes == 0 {
+            return Ok((0, 0));
+        }
+        let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
+        else {
+            return Ok((0, 0));
+        };
+        let demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes,
+            prefill_active,
+            prefill_chunk_tokens: 512,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+            operation: "inkling2_compact_sync",
+            message: format!("CUDA synchronize failed before eviction plan: {err:?}"),
+        })?;
+        let plan = heat.with_epoch_tracker(|tracker| ctrl_cell.borrow().plan(tracker, demand));
+        let Some(plan) = plan else {
+            return Ok((0, 0));
+        };
+        if plan.to_restore.is_empty() {
+            return Ok((0, 0));
+        }
+        let n_exp = self.experts_per_layer as usize;
+        let mut by_layer: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for mig in &plan.to_restore {
+            by_layer
+                .entry(mig.layer as u32)
+                .or_default()
+                .push(mig.expert);
+        }
+        let mut resident = self.resident.borrow_mut();
+        let mut total_restored = 0u64;
+        let mut restored_layers = BTreeSet::new();
+        for (&lid, add_exps) in &by_layer {
+            let Some(layer) = layers.iter().find(|l| l.layer == lid) else {
+                continue;
+            };
+            let mut mask: Vec<bool> = (0..n_exp)
+                .map(|e| {
+                    resident.placement().placement(crate::expert_tier::ExpertId {
+                        layer: lid,
+                        expert: e as u32,
+                    }) == Placement::Gpu
+                })
+                .collect();
+            for &e in add_exps {
+                if e < n_exp {
+                    mask[e] = true;
+                }
+            }
+            let delta = resident.apply_layer_mask(
+                &self.context,
+                self.experts_per_layer,
+                layer,
+                file,
+                &mask,
+            )?;
+            if delta > 0 {
+                total_restored = total_restored.saturating_add(delta as u64);
+            }
+            restored_layers.insert(lid);
+        }
+        drop(resident);
+        if restored_layers.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut committed = plan;
+        committed
+            .to_restore
+            .retain(|m| restored_layers.contains(&(m.layer as u32)));
+        let restored_count = committed.to_restore.len();
+        let _ = heat.with_epoch_tracker(|tracker| {
+            ctrl_cell
+                .borrow_mut()
+                .commit_plan_with_heat(&committed, tracker, 512);
+        });
+        Ok((restored_count, total_restored))
     }
 
     pub(in crate::family::inkling2) fn resident_attention(
@@ -982,13 +1246,15 @@ impl GgufCuda {
             .transpose()?;
         let route_scratch = route_plan.map(|plan| plan.upload(&context)).transpose()?;
         let experts = spec.n_routed_experts as u32;
+        let evict_cfg = MoeEvictConfig::from_env()?;
         let full_expert_fit = packed && residency::packed_model_fits(&context, &layers, budget)?;
         let mut batch_streamed = false;
-        // Keep the exact resident placement when the model fits with the original banks.
+        // Keep the exact resident placement when the model fits with the original banks, unless
+        // opt-in FIFI_MOE_EVICT=1 is armed so compacted layers execute through the same batched
+        // `gguf_moe` kernel (mixed resident VRAM + DMA-staged evicted experts) as full layers.
         // A streamed group needs one larger slot; the second still serves serial prefill.
         if batch_experts
-            && !full_expert_fit
-            && Switch::BatchStreamedExperts.on()
+            && batch_streamed_allowed(full_expert_fit, evict_cfg.enabled)
             && let (Some(banks), Some(original)) = (&mut stream_banks, stream_plan)
         {
             let plan = streaming::group_plan(
@@ -1008,7 +1274,6 @@ impl GgufCuda {
         if !full_expert_fit {
             upload_optional_projections(&context, &optional, &mut dense, VRAM_HEADROOM_BYTES)?;
         }
-        let evict_cfg = MoeEvictConfig::from_env()?;
         let routed_layers = spec.stored_layers();
         let mut layer_expert_bytes = vec![0u64; routed_layers];
         for layer in &layers {
@@ -1084,7 +1349,7 @@ impl GgufCuda {
                                     // the evicted layers when VRAM headroom admits.
                                     if batch_experts
                                         && !batch_streamed
-                                        && Switch::BatchStreamedExperts.on()
+                                        && batch_streamed_allowed(false, true)
                                         && let (Some(banks), Some(original)) =
                                             (&mut stream_banks, stream_plan)
                                     {
@@ -1476,7 +1741,9 @@ impl GgufCuda {
                     .device_attributes()
                     .is_ok_and(|attrs| attrs.compute_capability >= (7, 5)),
             cold_controller,
-            resident,
+            resident: RefCell::new(resident),
+            routed_layers,
+            experts_per_layer: experts,
             cache: RefCell::default(),
             prefill_report: profile.then(RefCell::default),
             moe_heat,
@@ -1488,6 +1755,8 @@ impl GgufCuda {
                 codes: vec![0; elements / 2],
                 scales: vec![0; elements / 16],
             }),
+            #[cfg(test)]
+            forced_host_route_layers: Default::default(),
             context,
         })
     }
@@ -1621,7 +1890,7 @@ impl GgufCuda {
         // The cold path interleaves route observation with prediction for the
         // next token. Keep its existing ordering.
         self.batch_router
-            && !self.resident.placement().has_cold(layer)
+            && !self.resident.borrow().placement().has_cold(layer)
             && self
                 .dense
                 .get(name)
@@ -1995,13 +2264,13 @@ impl GgufCuda {
     ) -> Option<Result<Vec<f32>, EngError>> {
         if self.packed_gguf {
             let dtype = self.expert_dtype(expert.kind)?;
-            return (self.resident.placement().placement(expert.id) == Placement::Gpu)
-                .then(|| self.resident_packed_expert(expert, dtype, x));
+            let is_gpu = self.resident.borrow().placement().placement(expert.id) == Placement::Gpu;
+            return is_gpu.then(|| self.resident_packed_expert(expert, dtype, x));
         }
         match expert.kind {
             GgufType::Bf16 => Some(self.bf16_expert(expert, x)),
             GgufType::Nvfp4 => {
-                if self.resident.placement().placement(expert.id) != Placement::Gpu
+                if self.resident.borrow().placement().placement(expert.id) != Placement::Gpu
                     && !can_repack(expert.bytes)
                 {
                     return None;
@@ -2018,7 +2287,7 @@ impl GgufCuda {
         dtypes: [DenseDtype; 2],
     ) -> bool {
         self.moe_scratch.is_some()
-            && (!self.resident.placement().has_cold(layer)
+            && (!self.resident.borrow().placement().has_cold(layer)
                 || (self.batch_streamed
                     && self.streams_layer(layer)
                     && !dtypes
@@ -2034,7 +2303,18 @@ impl GgufCuda {
         if self.streams_layer(group.route.layer) {
             return self.stream_expert_group(source, &group);
         }
-        let stacks = self.resident.original_layer(group.route.layer)?;
+        let ids: Vec<ExpertId> = group
+            .route
+            .ids
+            .iter()
+            .map(|&expert| ExpertId {
+                layer: group.route.layer,
+                expert: expert as u32,
+            })
+            .collect();
+        self.observe_host_moe_ids(group.route.layer, false, 1, &ids);
+        let resident = self.resident.borrow();
+        let stacks = resident.original_layer(group.route.layer)?;
         self.run_expert_group(None, &group, GgufMoeWeights::Stacks(stacks))
     }
 
@@ -2076,9 +2356,9 @@ impl GgufCuda {
         dtype: DenseDtype,
         x: &[f32],
     ) -> Result<Vec<f32>, EngError> {
+        let resident = self.resident.borrow();
         let Some(residency::Weight::Original(raw)) =
-            self.resident
-                .ranges(expert.id, expert.part, [expert.bytes.len(), 0])?
+            resident.ranges(expert.id, expert.part, [expert.bytes.len(), 0])?
         else {
             return Err(bad("resident GGUF expert has no original packed weight"));
         };
@@ -2109,10 +2389,8 @@ impl GgufCuda {
             return Ok(vec![0.0; expert.shape[0]]);
         }
         let n = expert.shape[0] * expert.shape[1];
-        if let Some(buffers) = self
-            .resident
-            .ranges(expert.id, expert.part, [n / 2, n / 16])?
-        {
+        let resident = self.resident.borrow();
+        if let Some(buffers) = resident.ranges(expert.id, expert.part, [n / 2, n / 16])? {
             return match buffers {
                 residency::Weight::Original(raw) => self.step.project_gguf(
                     &self.context,
@@ -2236,6 +2514,52 @@ mod moe_evict_tests {
             select_whole_layers_for_deficit(&whole, &bytes, &visits, 25, 5_000_000_000),
             None
         );
+    }
+
+    #[test]
+    fn batch_streamed_follows_effective_eviction_policy_and_honors_explicit_rollback() {
+        use super::batch_streamed_for_env;
+        // No-pressure full-resident load with default unset switch: stays off (zero extra VRAM).
+        assert!(!batch_streamed_for_env(false, false, true, false));
+        // Eviction active (explicit FIFI_MOE_EVICT=1 or conditional-default fallback), switch unset:
+        // auto-arms batched gguf_moe execution for compacted/evicted layers.
+        assert!(batch_streamed_for_env(false, false, true, true));
+        assert!(batch_streamed_for_env(false, false, false, true));
+        // Explicit FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0 rollback: always disables even when
+        // eviction is active.
+        assert!(!batch_streamed_for_env(true, false, true, true));
+        assert!(!batch_streamed_for_env(true, false, false, true));
+        // Explicit FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=1 opt-in: enables when partial-fit or
+        // eviction active; keeps full-resident no-pressure loads untouched.
+        assert!(batch_streamed_for_env(true, true, false, false));
+        assert!(batch_streamed_for_env(true, true, true, true));
+        assert!(!batch_streamed_for_env(true, true, true, false));
+    }
+}
+
+/// Resolves whether `stream_banks` upgrades to batched `gguf_moe` staging (`batch_streamed`).
+/// Auto-arms when the effective eviction policy (`evict_active`) is engaged (either explicit
+/// `FIFI_MOE_EVICT=1` or conditional-default `ResidentAttention` fallback), while always honoring
+/// an explicit `FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0/1` override for clean rollback.
+fn batch_streamed_allowed(full_expert_fit: bool, evict_active: bool) -> bool {
+    batch_streamed_for_env(
+        std::env::var_os("FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS").is_some(),
+        Switch::BatchStreamedExperts.on(),
+        full_expert_fit,
+        evict_active,
+    )
+}
+
+fn batch_streamed_for_env(
+    explicit_override: bool,
+    switch_on: bool,
+    full_expert_fit: bool,
+    evict_active: bool,
+) -> bool {
+    if explicit_override {
+        switch_on && (!full_expert_fit || evict_active)
+    } else {
+        evict_active
     }
 }
 

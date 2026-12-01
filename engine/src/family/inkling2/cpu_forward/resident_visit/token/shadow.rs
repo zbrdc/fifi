@@ -4,6 +4,42 @@ use super::*;
 use crate::family::inkling2::switches::Switch;
 
 impl CpuForward {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn reclaim_experts_for_demand(
+        &mut self,
+        deficit_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<(usize, u64), EngError> {
+        let Weights::Gguf(w) = &self.weights else {
+            return Ok((0, 0));
+        };
+        let (evicted, freed) =
+            w.reclaim_experts_for_demand(&self.spec, deficit_bytes, prefill_active)?;
+        if evicted > 0 {
+            self.resident_token = None;
+            self.release_prefill_pool();
+        }
+        Ok((evicted, freed))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::inkling2) fn restore_experts_on_slack(
+        &mut self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<(usize, u64), EngError> {
+        let Weights::Gguf(w) = &self.weights else {
+            return Ok((0, 0));
+        };
+        let (restored, bytes) =
+            w.restore_experts_on_slack(&self.spec, slack_bytes, prefill_active)?;
+        if restored > 0 {
+            self.resident_token = None;
+            self.release_prefill_pool();
+        }
+        Ok((restored, bytes))
+    }
+
     pub(in crate::family::inkling2::cpu_forward) fn admit_resident_token(
         &mut self,
     ) -> Result<bool, EngError> {
@@ -16,6 +52,10 @@ impl CpuForward {
         let Some(cuda) = w.cuda() else {
             return Ok(false);
         };
+        if cuda.has_evicted_experts() {
+            self.resident_token = None;
+            return Ok(false);
+        }
         if let Some(ws) = &self.resident_token {
             let ready = ws.ready(cuda, &self.state, self.position);
             self.release_prefill_pool_if_tight(false);
