@@ -3,7 +3,7 @@
 use crate::EngError;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
@@ -50,7 +50,31 @@ struct State {
     demand_active: bool,
     active: Option<ActiveRead>,
     stop: bool,
+    poisoned: bool,
     counters: Counters,
+}
+
+fn backend_err(message: impl Into<String>) -> EngError {
+    EngError::Backend {
+        operation: "Flash-Next disk prefetch",
+        message: message.into(),
+    }
+}
+
+fn lock_state(mutex: &Mutex<State>) -> Result<MutexGuard<'_, State>, EngError> {
+    let state = mutex
+        .lock()
+        .map_err(|_| backend_err("prefetch state lock poisoned"))?;
+    if state.poisoned {
+        return Err(backend_err(
+            state
+                .counters
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "prefetch worker failed unexpectedly".to_string()),
+        ));
+    }
+    Ok(state)
 }
 
 #[derive(Default)]
@@ -78,11 +102,19 @@ impl DiskPrefetch {
             .name("flash-next-disk-prefetch".into())
             .spawn(move || {
                 while let Some((generation, layer, expert)) = work.next() {
-                    let record = read(layer, expert);
-                    let mut state = work.state.lock().expect("disk prefetch state");
-                    let active = state.active.take().expect("one active speculative read");
-                    match record {
-                        Ok(bytes) => {
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        read(layer, expert)
+                    }));
+                    let Ok(mut state) = work.state.lock() else {
+                        break;
+                    };
+                    let active = state.active.take();
+                    match caught {
+                        Ok(Ok(bytes)) => {
+                            let Some(active) = active else {
+                                state.counters.failed += 1;
+                                continue;
+                            };
                             if let Some(sender) = active.handoff {
                                 let _ = sender.send(bytes);
                             } else if let Some(plan) =
@@ -91,9 +123,18 @@ impl DiskPrefetch {
                                 plan.ready.push((expert, bytes));
                             }
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
+                            drop(active);
                             state.counters.failed += 1;
                             state.counters.last_error = Some(error.describe());
+                        }
+                        Err(_) => {
+                            drop(active);
+                            state.counters.failed += 1;
+                            state.counters.last_error = Some("prefetch worker panicked".into());
+                            state.poisoned = true;
+                            work.wake.notify_all();
+                            break;
                         }
                     }
                 }
@@ -119,7 +160,12 @@ impl DiskPrefetch {
         if pending.is_empty() {
             return;
         }
-        let mut state = self.shared.state.lock().expect("disk prefetch state");
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
+        if state.poisoned {
+            return;
+        }
         state.generation += 1;
         let generation = state.generation;
         state
@@ -140,7 +186,9 @@ impl DiskPrefetch {
     }
 
     pub(super) fn cancel(&self) {
-        let mut state = self.shared.state.lock().expect("disk prefetch state");
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
         state.plans.clear();
     }
 
@@ -153,8 +201,18 @@ impl DiskPrefetch {
         experts: &[u16],
         mut read: impl FnMut(&[u16]) -> Result<Vec<Vec<u8>>, EngError>,
     ) -> Result<Vec<Vec<u8>>, EngError> {
+        struct DemandGuard<'a>(&'a Shared);
+        impl Drop for DemandGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut state) = self.0.state.lock() {
+                    state.demand_active = false;
+                }
+                self.0.wake.notify_one();
+            }
+        }
+
         let (mut ready, handoff) = {
-            let mut state = self.shared.state.lock().expect("disk prefetch state");
+            let mut state = lock_state(&self.shared.state)?;
             state.demand_active = true;
             let plan = state
                 .plans
@@ -179,6 +237,8 @@ impl DiskPrefetch {
             }
             (plan.map_or_else(Vec::new, |plan| plan.ready), handoff)
         };
+        let _demand = DemandGuard(&self.shared);
+
         let held_index = handoff.as_ref().map(|(index, _)| *index);
         let mut missing = Vec::new();
         let mut ready_hits = 0;
@@ -198,7 +258,7 @@ impl DiskPrefetch {
             })
             .collect();
         {
-            let mut state = self.shared.state.lock().expect("disk prefetch state");
+            let mut state = lock_state(&self.shared.state)?;
             state.counters.demand += missing.len() as u64;
             state.counters.ready_hits += ready_hits;
         }
@@ -206,46 +266,52 @@ impl DiskPrefetch {
         drop(ready);
         // Dispatch the rest of the exact misses first. The adopted read gets
         // only a short grace period after that batch returns.
-        let result = (|| {
-            let mut fetched = read(&missing)?.into_iter();
-            if let Some((index, receiver)) = handoff {
-                let started = Instant::now();
-                let bytes = receiver.recv_timeout(HANDOFF_GRACE).ok();
-                {
-                    let mut state = self.shared.state.lock().expect("disk prefetch state");
-                    state.counters.join_wait_ns += started.elapsed().as_nanos() as u64;
-                    if bytes.is_some() {
-                        state.counters.joined += 1;
-                    } else {
-                        state.counters.join_fallback += 1;
-                        state.counters.demand += 1;
-                    }
+        let mut fetched = read(&missing)?.into_iter();
+        if let Some((index, receiver)) = handoff {
+            let started = Instant::now();
+            let bytes = receiver.recv_timeout(HANDOFF_GRACE).ok();
+            {
+                let mut state = lock_state(&self.shared.state)?;
+                state.counters.join_wait_ns += started.elapsed().as_nanos() as u64;
+                if bytes.is_some() {
+                    state.counters.joined += 1;
+                } else {
+                    state.counters.join_fallback += 1;
+                    state.counters.demand += 1;
                 }
-                ordered[index] = Some(match bytes {
-                    Some(bytes) => bytes,
-                    None => read(&[experts[index]])?
-                        .pop()
-                        .expect("one requested record"),
-                });
             }
-            Ok(ordered
-                .into_iter()
-                .map(|record| {
-                    record.unwrap_or_else(|| fetched.next().expect("one record per miss"))
-                })
-                .collect())
-        })();
-        self.shared
-            .state
-            .lock()
-            .expect("disk prefetch state")
-            .demand_active = false;
-        self.shared.wake.notify_one();
-        result
+            ordered[index] = Some(match bytes {
+                Some(bytes) => bytes,
+                None => read(&[experts[index]])?.pop().ok_or_else(|| {
+                    backend_err(format!(
+                        "demand fallback read for expert {} returned no record",
+                        experts[index]
+                    ))
+                })?,
+            });
+        }
+        let expected_missing = missing.len();
+        let mut resolved = Vec::with_capacity(ordered.len());
+        for record in ordered {
+            match record {
+                Some(bytes) => resolved.push(bytes),
+                None => {
+                    let bytes = fetched.next().ok_or_else(|| {
+                        backend_err(format!(
+                            "demand read returned fewer than {expected_missing} requested records"
+                        ))
+                    })?;
+                    resolved.push(bytes);
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     pub(super) fn report(&self) -> String {
-        let state = self.shared.state.lock().expect("disk prefetch state");
+        let Ok(state) = self.shared.state.lock() else {
+            return "disk prefetch cumulative: state lock poisoned".to_string();
+        };
         let stats = &state.counters;
         format!(
             "disk prefetch cumulative: issued {} failed {} ready hits {} late {} demand {} active {} joined {} join fallback {} join wait ns {}{}",
@@ -268,9 +334,9 @@ impl DiskPrefetch {
 
 impl Shared {
     fn next(&self) -> Option<(u64, usize, u16)> {
-        let mut state = self.state.lock().expect("disk prefetch state");
+        let mut state = self.state.lock().ok()?;
         loop {
-            if state.stop {
+            if state.stop || state.poisoned {
                 return None;
             }
             if !state.demand_active
@@ -287,15 +353,21 @@ impl Shared {
                 state.counters.issued += 1;
                 return Some((generation, layer, expert));
             }
-            state = self.wake.wait(state).expect("disk prefetch state");
+            state = self.wake.wait(state).ok()?;
         }
     }
 }
 
 impl Drop for DiskPrefetch {
     fn drop(&mut self) {
-        self.shared.state.lock().expect("disk prefetch state").stop = true;
-        self.shared.wake.notify_one();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stop = true;
+        self.shared.wake.notify_all();
+        drop(state);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -556,5 +628,51 @@ mod tests {
         assert!(report.contains("failed 1"), "{report}");
         assert!(report.contains("last error: "), "{report}");
         assert!(report.contains("record 3 unreadable"), "{report}");
+    }
+
+    #[test]
+    fn short_demand_read_returns_backend_error_instead_of_panicking() {
+        let prefetch = DiskPrefetch::spawn(2, false, |_, _| Ok(Vec::new())).unwrap();
+        let err = prefetch
+            .read_demand(target(), &[1, 2], |_| Ok(vec![vec![10]]))
+            .unwrap_err();
+        assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn worker_panic_and_poisoned_mutex_return_backend_errors_safely() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let prefetch = DiskPrefetch::spawn(2, false, move |_, id| {
+            let _ = started_tx.send(id);
+            panic!("boom inside speculative worker");
+        })
+        .unwrap();
+        prefetch.submit(target(), [9].into_iter());
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 9);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !prefetch.report().contains("failed 1") {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(prefetch.report().contains("prefetch worker panicked"));
+        let err = prefetch
+            .read_demand(target(), &[9], |_| Ok(vec![vec![1]]))
+            .unwrap_err();
+        assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+
+        // Also poison the state mutex directly; submit/cancel/report/read_demand/Drop stay safe.
+        let shared = Arc::clone(&prefetch.shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.state.lock().unwrap();
+            panic!("poison prefetch state mutex");
+        })
+        .join();
+        prefetch.submit(target(), [1, 2].into_iter());
+        prefetch.cancel();
+        assert!(prefetch.report().contains("poisoned"));
+        let err = prefetch
+            .read_demand(target(), &[1], |_| Ok(vec![vec![1]]))
+            .unwrap_err();
+        assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
     }
 }

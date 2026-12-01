@@ -26,7 +26,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -177,97 +177,127 @@ struct ReadPool {
     outcome_rx: Mutex<Receiver<Outcome>>,
 }
 
+fn backend_err(message: impl Into<String>) -> EngError {
+    EngError::Backend {
+        operation: "expert record read",
+        message: message.into(),
+    }
+}
+
+fn lock_backend<'a, T>(
+    mutex: &'a Mutex<T>,
+    what: &'static str,
+) -> Result<MutexGuard<'a, T>, EngError> {
+    mutex
+        .lock()
+        .map_err(|_| backend_err(format!("{what} lock poisoned")))
+}
+
 impl ReadPool {
-    fn spawn(depth: usize) -> Self {
+    fn spawn(depth: usize) -> Result<Self, EngError> {
         let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
         let (outcome_tx, outcome_rx) = std::sync::mpsc::channel::<Outcome>();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        let workers = (0..depth)
-            .map(|_| {
-                let job_rx = Arc::clone(&job_rx);
-                let outcome_tx = outcome_tx.clone();
-                std::thread::Builder::new()
-                    .name("expert-record-read".into())
-                    .spawn(move || {
-                        // Per-worker, for the worker's life: the staging
-                        // scratch of the span path (sector-aligned, grown
-                        // once to the largest window any job asks for) and
-                        // the cached shard handles — positioned reads never
-                        // move a shared offset.
-                        let mut scratch = AlignedScratch::default();
-                        let mut shards: std::collections::HashMap<PathBuf, File> =
-                            std::collections::HashMap::new();
-                        loop {
-                            let job = {
-                                let guard = job_rx.lock().expect("job channel");
-                                guard.recv()
+        let mut workers = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let job_rx = Arc::clone(&job_rx);
+            let worker_outcome_tx = outcome_tx.clone();
+            let worker = std::thread::Builder::new()
+                .name("expert-record-read".into())
+                .spawn(move || {
+                    // Per-worker, for the worker's life: the staging
+                    // scratch of the span path (sector-aligned, grown
+                    // once to the largest window any job asks for) and
+                    // the cached shard handles — positioned reads never
+                    // move a shared offset.
+                    let mut scratch = AlignedScratch::default();
+                    let mut shards: std::collections::HashMap<PathBuf, File> =
+                        std::collections::HashMap::new();
+                    loop {
+                        let job = {
+                            let Ok(guard) = job_rx.lock() else {
+                                break;
                             };
-                            let job = match job {
-                                Ok(job) => job,
-                                // The store is gone: nothing more to serve.
-                                Err(_) => break,
-                            };
-                            match job {
-                                Job::Flat {
-                                    file,
-                                    slot,
-                                    span,
-                                    start,
-                                    total,
-                                } => {
-                                    let got = pread_at_most(&file, &mut span[..total], start)
-                                        .map_err(|e| {
-                                            format!("io: read at byte {start} failed: {e}")
-                                        });
-                                    if finish(&outcome_tx, slot, span, got) {
-                                        break;
-                                    }
+                            guard.recv()
+                        };
+                        let job = match job {
+                            Ok(job) => job,
+                            // The store is gone: nothing more to serve.
+                            Err(_) => break,
+                        };
+                        match job {
+                            Job::Flat {
+                                file,
+                                slot,
+                                span,
+                                start,
+                                total,
+                            } => {
+                                let got = pread_at_most(&file, &mut span[..total], start)
+                                    .map_err(|e| format!("io: read at byte {start} failed: {e}"));
+                                if finish(&worker_outcome_tx, slot, span, got) {
+                                    break;
                                 }
-                                Job::Spans {
-                                    slot,
+                            }
+                            Job::Spans {
+                                slot,
+                                span,
+                                reads,
+                                max_window,
+                                mode,
+                            } => {
+                                let got = read_spans_into(
+                                    &mut scratch,
+                                    &mut shards,
                                     span,
-                                    reads,
+                                    &reads,
                                     max_window,
                                     mode,
-                                } => {
-                                    let got = read_spans_into(
-                                        &mut scratch,
-                                        &mut shards,
-                                        span,
-                                        &reads,
-                                        max_window,
-                                        mode,
-                                    );
-                                    if finish(&outcome_tx, slot, span, got) {
-                                        break;
-                                    }
+                                );
+                                if finish(&worker_outcome_tx, slot, span, got) {
+                                    break;
                                 }
                             }
                         }
-                    })
-                    .expect("spawn an expert record read worker")
-            })
-            .collect();
+                    }
+                });
+            match worker {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    drop(job_tx);
+                    drop(outcome_tx);
+                    let mut partial = Self {
+                        workers,
+                        job_tx: None,
+                        outcome_rx: Mutex::new(outcome_rx),
+                    };
+                    partial.shutdown();
+                    return Err(backend_err(format!("spawn expert read worker: {e}")));
+                }
+            }
+        }
         // The pool holds no outcome sender: the channel closes when the
         // last worker exits, which is the drain signal a dropping store
         // relies on.
         drop(outcome_tx);
-        Self {
+        Ok(Self {
             workers,
             job_tx: Some(job_tx),
             outcome_rx: Mutex::new(outcome_rx),
-        }
+        })
     }
 
     fn send(&self, job: Job) -> Result<(), std::sync::mpsc::SendError<Job>> {
-        self.job_tx
-            .as_ref()
-            .expect("the pool outlives every fill_batch call")
-            .send(job)
+        match self.job_tx.as_ref() {
+            Some(tx) => tx.send(job),
+            None => Err(std::sync::mpsc::SendError(job)),
+        }
     }
 
-    fn recv(&self) -> Result<Outcome, std::sync::mpsc::RecvError> {
-        self.outcome_rx.lock().expect("outcome channel").recv()
+    fn recv(&self) -> Result<Outcome, EngError> {
+        lock_backend(&self.outcome_rx, "outcome channel")?
+            .recv()
+            .map_err(|_| backend_err("a pooled read never answered"))
     }
 
     /// Drops the job channel and joins every worker. Called by the
@@ -467,7 +497,7 @@ impl RingRecords {
             // open mode never applies to it.
             shard_open: ShardOpen::Direct,
             max_wait,
-            pool: ReadPool::spawn(slots.get()),
+            pool: ReadPool::spawn(slots.get())?,
             fill_lock: Mutex::new(()),
         })
     }
@@ -547,7 +577,7 @@ impl RingRecords {
             slots: slots.get(),
             shard_open: mode,
             max_wait,
-            pool: ReadPool::spawn(slots.get()),
+            pool: ReadPool::spawn(slots.get())?,
             fill_lock: Mutex::new(()),
         })
     }
@@ -571,7 +601,7 @@ impl RingRecords {
         let deadline = Instant::now() + self.max_wait;
         loop {
             let gathered = {
-                let mut ring = self.ring.lock().expect("ring lock");
+                let mut ring = lock_backend(&self.ring, "ring")?;
                 let mut got: Vec<RingSlot> = Vec::with_capacity(wanted);
                 while got.len() < wanted {
                     match ring.acquire() {
@@ -643,8 +673,7 @@ impl ExpertRecordStore for RingRecords {
             // reached. The already-leased slots go back through their own
             // drops — AFTER this guard ends, because a lease's drop takes
             // the same mutex.
-            {
-                let mut ring = self.ring.lock().expect("ring lock");
+            if let Ok(mut ring) = lock_backend(&self.ring, "ring") {
                 for &s in &slots[leases.len()..] {
                     if ring.release(s).is_err() {
                         let _ = ring.abandon(s);
@@ -684,7 +713,7 @@ impl RingRecords {
             slots: 1,
             shard_open: self.shard_open,
             max_wait: self.max_wait,
-            pool: ReadPool::spawn(1),
+            pool: ReadPool::spawn(1)?,
             fill_lock: Mutex::new(()),
         })
     }
@@ -702,7 +731,7 @@ impl RingRecords {
         leases: &mut Vec<SlotLease>,
     ) -> Result<(), EngError> {
         debug_assert_eq!(slots.len(), offsets.len());
-        let _fill = self.fill_lock.lock().expect("fill lock");
+        let _fill = lock_backend(&self.fill_lock, "fill")?;
         match self.addressing.as_ref() {
             Addressing::Flat { file } => self.fill_flat(file, slots, offsets, leases),
             Addressing::Spans { sites, max_window } => {
@@ -740,11 +769,10 @@ impl RingRecords {
                 let file = match file.try_clone() {
                     Ok(file) => file,
                     Err(e) => {
-                        self.return_loan(slot, span);
-                        return Err(EngError::Backend {
-                            operation: "expert record read",
-                            message: format!("the handle cannot serve a pooled read: {e}"),
-                        });
+                        let _ = self.return_loan(slot, span);
+                        return Err(backend_err(format!(
+                            "the handle cannot serve a pooled read: {e}"
+                        )));
                     }
                 };
                 self.send_job(Job::Flat {
@@ -773,7 +801,7 @@ impl RingRecords {
         for &(slot, offset, start, _total) in &batch {
             let got = landed
                 .remove(&slot)
-                .expect("every dispatched read landed")?;
+                .ok_or_else(|| backend_err("dispatched slot missing from reaped outcomes"))??;
             let want_start = (offset - start) as usize;
             if got < want_start + self.record_bytes as usize {
                 return Err(EngError::Checkpoint(format!(
@@ -781,22 +809,16 @@ impl RingRecords {
                 )));
             }
             let (ptr, len) = {
-                let mut ring = self.ring.lock().expect("ring lock");
+                let mut ring = lock_backend(&self.ring, "ring")?;
                 if want_start != 0
                     && let Err(e) = ring.place(slot, want_start as u64, 0, self.record_bytes)
                 {
-                    return Err(EngError::Backend {
-                        operation: "expert record read",
-                        message: e,
-                    });
+                    return Err(backend_err(e));
                 }
                 let window = ring
                     .begin_copy(slot, Arc::new(HostBytesFinal))
                     .and_then(|()| ring.slot_window(slot, 0, self.record_bytes))
-                    .map_err(|e| EngError::Backend {
-                        operation: "expert record read",
-                        message: e,
-                    })?;
+                    .map_err(backend_err)?;
                 (window.as_ptr(), window.len())
             };
             leases.push(SlotLease {
@@ -826,10 +848,10 @@ impl RingRecords {
             .zip(offsets.iter())
             .map(|(&slot, &offset)| {
                 let index = usize::try_from(offset / self.record_bytes)
-                    .expect("read_records built the offset from a site index");
-                (slot, index)
+                    .map_err(|_| index_arithmetic_overflow("site index"))?;
+                Ok((slot, index))
             })
-            .collect();
+            .collect::<Result<_, EngError>>()?;
         let mut sent = 0usize;
         let dispatch = (|| -> Result<(), EngError> {
             for &(slot, index) in &batch {
@@ -859,17 +881,14 @@ impl RingRecords {
         for &(slot, index) in &batch {
             landed
                 .remove(&slot)
-                .expect("every dispatched read landed")?;
+                .ok_or_else(|| backend_err("dispatched slot missing from reaped outcomes"))??;
             let raw: u64 = sites[index].iter().map(|read| read.len).sum();
             let (ptr, len) = {
-                let ring = self.ring.lock().expect("ring lock");
+                let ring = lock_backend(&self.ring, "ring")?;
                 let window = ring
                     .begin_copy(slot, Arc::new(HostBytesFinal))
                     .and_then(|()| ring.slot_window(slot, 0, raw))
-                    .map_err(|e| EngError::Backend {
-                        operation: "expert record read",
-                        message: e,
-                    })?;
+                    .map_err(backend_err)?;
                 (window.as_ptr(), window.len())
             };
             leases.push(SlotLease {
@@ -884,11 +903,8 @@ impl RingRecords {
 
     /// Loans one slot's span out for a pooled read.
     fn loan_for_pool(&self, slot: RingSlot) -> Result<&'static mut [u8], EngError> {
-        let mut ring = self.ring.lock().expect("ring lock");
-        ring.loan_span(slot).map_err(|e| EngError::Backend {
-            operation: "expert record read",
-            message: e,
-        })
+        let mut ring = lock_backend(&self.ring, "ring")?;
+        ring.loan_span(slot).map_err(backend_err)
     }
 
     fn send_job(&self, job: Job) -> Result<(), EngError> {
@@ -896,23 +912,18 @@ impl RingRecords {
             // The loan never reached a worker; return it before the error
             // leaves, or the slot sits abandoned for the next batch to
             // double-loan.
-            let error = EngError::Backend {
-                operation: "expert record read",
-                message: "the read pool is gone".into(),
-            };
-            self.return_loan(failed.0.slot(), failed.0.into_span());
+            let error = backend_err("the read pool is gone");
+            let _ = self.return_loan(failed.0.slot(), failed.0.into_span());
             error
         })
     }
 
     /// Returns a loan that never reached the pool (the send or the
     /// handle clone failed after the loan).
-    fn return_loan(&self, slot: RingSlot, span: &'static mut [u8]) {
-        self.ring
-            .lock()
-            .expect("ring lock")
+    fn return_loan(&self, slot: RingSlot, span: &'static mut [u8]) -> Result<(), EngError> {
+        lock_backend(&self.ring, "ring")?
             .return_span(slot, span)
-            .expect("an unsent loan returns")
+            .map_err(backend_err)
     }
 
     /// Reaps `count` outcomes: spans back under the lock as they land,
@@ -927,28 +938,18 @@ impl RingRecords {
     ) -> Result<std::collections::HashMap<RingSlot, Result<usize, EngError>>, EngError> {
         let mut landed = std::collections::HashMap::with_capacity(count);
         for _ in 0..count {
-            let outcome = self.pool.recv().map_err(|_| EngError::Backend {
-                operation: "expert record read",
-                message: "a pooled read never answered".into(),
-            })?;
+            let outcome = self.pool.recv()?;
             let got = outcome.got.map_err(|message| {
                 if let Some(rest) = message.strip_prefix("short: ") {
                     EngError::Checkpoint(rest.to_string())
                 } else {
-                    EngError::Backend {
-                        operation: "expert record read",
-                        message: message.strip_prefix("io: ").unwrap_or(&message).to_string(),
-                    }
+                    backend_err(message.strip_prefix("io: ").unwrap_or(&message))
                 }
             });
             let slot = outcome.slot;
             {
-                let mut ring = self.ring.lock().expect("ring lock");
-                ring.return_span(slot, outcome.span)
-                    .map_err(|e| EngError::Backend {
-                        operation: "expert record read",
-                        message: e,
-                    })?;
+                let mut ring = lock_backend(&self.ring, "ring")?;
+                ring.return_span(slot, outcome.span).map_err(backend_err)?;
             }
             landed.insert(slot, got);
         }
@@ -1168,7 +1169,7 @@ mod tests {
             Duration::from_millis(250),
         )
         .expect("the span store builds");
-        store.pool = ReadPool::spawn(0);
+        store.pool = ReadPool::spawn(0).expect("spawn zero-worker pool");
         let err = store
             .read_records(&[site(0, 0), site(0, 1)])
             .err_of("the send fails after the loan");
@@ -1188,7 +1189,7 @@ mod tests {
         };
         // A live pool again: the returned loan serves — an abandoned
         // span would double-loan on this batch.
-        store.pool = ReadPool::spawn(2);
+        store.pool = ReadPool::spawn(2).expect("spawn 2-worker pool");
         let clean = store
             .read_records(&[site(0, 0), site(0, 1)])
             .expect("the returned span serves the next batch");
@@ -1204,7 +1205,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (grid, file) = grid_file(&dir, 5);
         let mut records = store(file, 5);
-        records.pool = ReadPool::spawn(0);
+        records.pool = ReadPool::spawn(0).expect("spawn zero-worker pool");
         let err = records
             .read_records(&[site(0, 0), site(1, 0)])
             .err_of("the send fails after the loan");
@@ -1212,7 +1213,7 @@ mod tests {
             matches!(&err, EngError::Backend { message, .. } if message.contains("the read pool is gone")),
             "the failure is the dead pool: {err:?}"
         );
-        records.pool = ReadPool::spawn(5);
+        records.pool = ReadPool::spawn(5).expect("spawn 5-worker pool");
         let clean = records
             .read_records(&[site(0, 0), site(1, 0)])
             .expect("the returned span serves the next batch");
@@ -1659,5 +1660,58 @@ mod tests {
             1,
             "one Send impl, no more"
         );
+    }
+
+    #[test]
+    fn poisoned_ring_and_fill_mutexes_return_backend_error_instead_of_panicking() {
+        let dir = TempDir::new().expect("tempdir");
+        let (_bytes, file) = grid_file(&dir, 0);
+        let ring_store = store(file, 2);
+
+        // Poison the ring mutex from a separate thread.
+        let ring_mutex = Arc::clone(&ring_store.ring);
+        let _ = std::thread::spawn(move || {
+            let _guard = ring_mutex.lock().unwrap();
+            panic!("poison ring mutex");
+        })
+        .join();
+
+        let err = ring_store
+            .read_records(&[site(0, 0)])
+            .err_of("poisoned ring");
+        assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+
+        // Build a fresh store and poison fill_lock cleanly via drop? `fill_lock` is owned
+        // directly, so `std::sync::Mutex` poisoning runs across threads using a scoped thread.
+        let dir2 = TempDir::new().expect("tempdir");
+        let (_bytes2, file2) = grid_file(&dir2, 0);
+        let fill_store = store(file2, 2);
+        std::thread::scope(|scope| {
+            let fill_ref = &fill_store.fill_lock;
+            let handle = scope.spawn(move || {
+                let _guard = fill_ref.lock().unwrap();
+                panic!("poison fill lock");
+            });
+            let _ = handle.join();
+        });
+        let err = fill_store
+            .read_records(&[site(0, 0)])
+            .err_of("poisoned fill lock");
+        assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+
+        // Outcome receiver poison too:
+        let dir3 = TempDir::new().expect("tempdir");
+        let (_bytes3, file3) = grid_file(&dir3, 0);
+        let recv_store = store(file3, 2);
+        std::thread::scope(|scope| {
+            let rx_ref = &recv_store.pool.outcome_rx;
+            let handle = scope.spawn(move || {
+                let _guard = rx_ref.lock().unwrap();
+                panic!("poison outcome receiver");
+            });
+            let _ = handle.join();
+        });
+        let err = recv_store.pool.recv().err_of("poisoned outcome rx");
+        assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
     }
 }
