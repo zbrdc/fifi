@@ -2429,4 +2429,169 @@ mod tests {
         assert!(on.is_some());
         assert!(kv_dir.is_dir());
     }
+
+    #[test]
+    fn inkling_breakeven_band_tracks_nvme_contention_and_preserves_checkpoints() {
+        // Pin the exact Inkling 2 Mini 48-visit snapshot geometry (40 SWA w=1024 + 8 global F32
+        // visits + 3,833,856 B causal conv fixed slab) around its empirical 1,088/1,184-token
+        // breakeven boundary under varying NVMe contention.
+        let mut visits = Vec::with_capacity(48);
+        let row_shape = KvRowShape {
+            heads_kv: 8,
+            head_dim: 128,
+        };
+        for idx in 0..48usize {
+            let window = (idx < 40).then_some(WindowSnapshotSpec {
+                window: 1_024,
+                rollback_slack: 0,
+            });
+            visits.push(VisitSnapshotShape {
+                row_shape,
+                k_format: KvFormat::F32,
+                v_format: Some(KvFormat::F32),
+                window,
+                indexer: None,
+            });
+        }
+        let inkling_shape = SnapshotShape::from_visits(Some(3_833_856), None, visits)
+            .with_recurrent_kind(RecurrentKind::Conv)
+            .with_position_encoding(PositionEncoding::Relative);
+
+        assert_eq!(inkling_shape.bytes(1_087).unwrap(), 410_615_808);
+        assert_eq!(inkling_shape.bytes(3_071).unwrap(), 540_639_232);
+        assert_eq!(inkling_shape.bytes(6_143).unwrap(), 741_965_824);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan = CheckpointPlan::new(1, 2, true, None, 1).expect("plan");
+        let disk = open(dir.path(), &inkling_shape, NUMERIC).expect("open inkling");
+        let mut tier =
+            StepDiskTier::with_shape(disk, inkling_shape.clone(), 8_192, plan, Vec::new());
+
+        // Calibrate two-regime MoE rates matching measured RTX 3090 Inkling 2 behavior:
+        // bulk prefill (~2.69 tok/ms) + slow weight-bound 96-row delta (~0.405 tok/ms).
+        tier.record_prefill_sample(1_088, 404.0);
+        tier.record_prefill_sample(96, 237.3);
+
+        // 1. Contended NVMe (~352.7 MB/s -> 1,164.3 ms restore for 410.6 MB):
+        //    short (1,088/1,184) must select COLD, while long (6,144/6,240) selects RESTORE.
+        tier.record_restore_sample(410_615_808, 1_164.3);
+        let contended_short = tier
+            .estimate_restore_cost(1_184, 0, 1_088)
+            .expect("contended short");
+        let contended_long = tier
+            .estimate_restore_cost(6_240, 0, 6_144)
+            .expect("contended long");
+        assert!(
+            !contended_short.favors_restore(),
+            "contended NVMe short (1,088/1,184) must choose cold: {contended_short:?}"
+        );
+        assert!(
+            (contended_short.cold_prefill_ms - 641.3).abs() < 5.0,
+            "two-regime cold prefill estimate must stay near 641 ms, got {:.1}",
+            contended_short.cold_prefill_ms
+        );
+        assert!(
+            contended_long.favors_restore(),
+            "contended NVMe long (6,144/6,240) must still favor restore: {contended_long:?}"
+        );
+        drop(tier);
+
+        // 2. Sweep across the ~1,040 MB/s breakeven band for short (1,088/1,184):
+        //    800 MB/s stays COLD while medium/long favor RESTORE; 1,500 MB/s flips short to RESTORE.
+        for (rate_bytes_per_ms, expect_short_restore) in [(800_000.0, false), (1_500_000.0, true)] {
+            let disk = open(dir.path(), &inkling_shape, NUMERIC).expect("reopen inkling");
+            let mut sweep =
+                StepDiskTier::with_shape(disk, inkling_shape.clone(), 8_192, plan, Vec::new());
+            sweep.record_prefill_sample(1_088, 404.0);
+            sweep.record_prefill_sample(96, 237.3);
+            sweep.record_restore_sample(410_615_808, 410_615_808.0 / rate_bytes_per_ms);
+            let short = sweep.estimate_restore_cost(1_184, 0, 1_088).unwrap();
+            let medium = sweep.estimate_restore_cost(3_168, 0, 3_072).unwrap();
+            let long = sweep.estimate_restore_cost(6_240, 0, 6_144).unwrap();
+            assert_eq!(
+                short.favors_restore(),
+                expect_short_restore,
+                "breakeven flip mismatch at {rate_bytes_per_ms} B/ms: {short:?}"
+            );
+            assert!(
+                medium.favors_restore(),
+                "medium must favor restore at {rate_bytes_per_ms} B/ms: {medium:?}"
+            );
+            assert!(
+                long.favors_restore(),
+                "long must favor restore at {rate_bytes_per_ms} B/ms: {long:?}"
+            );
+
+            // Repeated slow 96-row MoE deltas must never contaminate bypassed bulk cold prefill.
+            let cold_before = short.cold_prefill_ms - short.delta_prefill_ms;
+            sweep.record_prefill_sample(96, 240.0);
+            let short_after = sweep.estimate_restore_cost(1_184, 0, 1_088).unwrap();
+            let cold_after = short_after.cold_prefill_ms - short_after.delta_prefill_ms;
+            assert!(
+                (cold_after - cold_before).abs() < 1e-6,
+                "small delta polluted bulk bypassed prefill: before={cold_before}, after={cold_after}"
+            );
+        }
+
+        // 3. Live promote recovery: a valid on-disk 1,088-token checkpoint skipped during NVMe
+        //    contention must remain intact and promote once storage bandwidth recovers.
+        //    Size the live snapshot (~17.5 MiB) so a 600 ms contended restore (~29 MB/s) stays
+        //    above MIN_RESTORE_BYTES_PER_MS (20 MB/s) without clamping.
+        let compact_shape = SnapshotShape::from_visits(
+            Some(4 << 20),
+            None,
+            vec![
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    k_format: KvFormat::F32,
+                    v_format: Some(KvFormat::F32),
+                    window: None,
+                    indexer: None,
+                };
+                12
+            ],
+        )
+        .with_recurrent_kind(RecurrentKind::Conv)
+        .with_position_encoding(PositionEncoding::Relative);
+        let compact_dir = tempfile::tempdir().expect("compact tempdir");
+        let compact_disk = open(compact_dir.path(), &compact_shape, NUMERIC).expect("open compact");
+        let mut live =
+            StepDiskTier::with_shape(compact_disk, compact_shape.clone(), 4_096, plan, Vec::new());
+        let prompt = key(1_184, 51);
+        let snap = snapshot(&compact_shape, 1_087, 73);
+        let bytes = snap.buffer().len() as u64;
+        assert!(bytes >= 16_000_000, "live snapshot too small: {bytes}");
+        assert!(live.spill_snapshot(&prompt[..1_088], SaveKind::Tip, snap.clone()));
+        let outcome = live.drain_pending_with_bound(&PATIENT);
+        assert!(outcome.persisted && !outcome.failed_or_timed_out);
+
+        live.record_prefill_sample(1_088, 404.0);
+        live.record_prefill_sample(96, 237.3);
+        // Slow contended restore (600 ms > 404 ms bypassed bulk prefill): skip & preserve entry.
+        live.record_restore_sample(bytes, 600.0);
+        assert!(
+            live.promote_snapshot_for_prompt(&prompt, 1_184, 0, 1)
+                .is_none(),
+            "contended NVMe must skip short restore"
+        );
+        assert_eq!(live.disk_stats().cost_skipped_promotions, 1);
+        assert!(
+            live.has_exact(&prompt[..1_088]),
+            "skipped checkpoint must remain durable on disk"
+        );
+
+        // Once NVMe recovers well above breakeven, the preserved checkpoint promotes cleanly.
+        for _ in 0..8 {
+            live.record_restore_sample(bytes, 40.0);
+        }
+        let (restored_len, restored_snap) = live
+            .promote_snapshot_for_prompt(&prompt, 1_184, 0, 1)
+            .expect("recovered NVMe must promote preserved checkpoint");
+        assert_eq!(restored_len, 1_088);
+        assert_eq!(restored_snap.buffer(), snap.buffer());
+        assert_eq!(live.disk_stats().promotions, 1);
+    }
 }
