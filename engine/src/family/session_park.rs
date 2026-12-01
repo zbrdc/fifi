@@ -2199,6 +2199,10 @@ fn same_conversation_chain(a: &[u32], b: &[u32]) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
 #[cfg(any(feature = "native-cuda", test))]
 fn take_recycled_buf(pool: &mut Vec<Vec<u8>>, len: usize) -> Result<Vec<u8>, EngError> {
     if len == 0 {
@@ -2788,10 +2792,49 @@ impl SessionParkStore {
         let existing = self
             .anchors
             .iter()
-            .filter(|a| a.kind != AnchorKind::Root && same_conversation_chain(&a.key, key))
+            .filter(|a| {
+                matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode)
+                    && same_conversation_chain(&a.key, key)
+            })
             .count();
         let extra = usize::from(incoming_key.is_some_and(|inc| same_conversation_chain(inc, key)));
         existing + extra
+    }
+
+    /// Promotes the deepest stored [`AnchorKind::TurnPreThink`] ancestor shared by two mutually
+    /// diverging non-`PostDecode` keys (`incoming_key` and an existing `TurnPreThink`/`Fork`
+    /// anchor) to [`AnchorKind::Fork`]. Sequential `<think>`-stripped turns never false-trigger
+    /// promotion because their `TurnPreThink` anchors remain on a single prefix chain.
+    fn promote_fork_ancestor_for_key(&mut self, incoming_key: &[u32]) -> bool {
+        let mut promote_indices = Vec::new();
+        for other in &self.anchors {
+            if !matches!(other.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
+                || same_conversation_chain(&other.key, incoming_key)
+            {
+                continue;
+            }
+            let lcp = common_prefix_len(&other.key, incoming_key);
+            if lcp < 2 {
+                continue;
+            }
+            let best_ancestor = self
+                .anchors
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.key.len() <= lcp && incoming_key.starts_with(&a.key))
+                .max_by_key(|(_, a)| a.key.len());
+            if let Some((idx, anc)) = best_ancestor
+                && anc.kind == AnchorKind::TurnPreThink
+                && !promote_indices.contains(&idx)
+            {
+                promote_indices.push(idx);
+            }
+        }
+        let promoted = !promote_indices.is_empty();
+        for idx in promote_indices {
+            self.anchors[idx].kind = AnchorKind::Fork;
+        }
+        promoted
     }
 
     fn pick_anchor_victim(&self, incoming_key: Option<&[u32]>) -> Option<usize> {
@@ -2804,26 +2847,34 @@ impl SessionParkStore {
                 .map(|(i, _)| i)
         };
         let lineage_cap = self.config.max_anchors_per_lineage;
-        oldest_of(&|a| a.kind == AnchorKind::PostDecode)
-            .or_else(|| {
-                // First evict from conversation chains exceeding `max_anchors_per_lineage`.
-                oldest_of(&|a| {
-                    matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
-                        && self.non_root_chain_count(&a.key, incoming_key) > lineage_cap
-                })
+        // 1. Drop redundant PostDecode anchors whose chain still retains another non-Root anchor
+        //    (e.g., TurnPreThink for <think> stripping) before touching any sole surviving anchor.
+        oldest_of(&|a| {
+            a.kind == AnchorKind::PostDecode && self.non_root_chain_count(&a.key, incoming_key) > 1
+        })
+        .or_else(|| {
+            // 2. Evict leaf TurnPreThink anchors from chains exceeding `max_anchors_per_lineage`.
+            oldest_of(&|a| {
+                a.kind == AnchorKind::TurnPreThink
+                    && self.non_root_chain_count(&a.key, incoming_key) > lineage_cap
             })
-            .or_else(|| {
-                // Next evict from chains holding multiple non-Root anchors so sibling users keep
-                // at least one TurnPreThink anchor under multi-client contention.
-                oldest_of(&|a| {
-                    matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
-                        && self.non_root_chain_count(&a.key, incoming_key) > 1
-                })
+        })
+        .or_else(|| {
+            // 3. Evict from chains holding multiple leaf anchors so sibling users keep at least
+            //    one anchor under multi-client contention.
+            oldest_of(&|a| {
+                matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode)
+                    && self.non_root_chain_count(&a.key, incoming_key) > 1
             })
-            .or_else(|| {
-                oldest_of(&|a| matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork))
-            })
-            .or_else(|| oldest_of(&|a| a.kind == AnchorKind::Root))
+        })
+        .or_else(|| {
+            // 4. Once every remaining chain holds a single leaf anchor, evict pure LRU across
+            //    TurnPreThink and PostDecode so a freshly parked PostDecode is not evicted behind
+            //    a stale TurnPreThink belonging to another user.
+            oldest_of(&|a| matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode))
+        })
+        .or_else(|| oldest_of(&|a| a.kind == AnchorKind::Fork))
+        .or_else(|| oldest_of(&|a| a.kind == AnchorKind::Root))
     }
 
     fn clear_satisfied_vram_owners(&mut self) {
@@ -2856,10 +2907,18 @@ impl SessionParkStore {
         {
             if self.anchors[pos].kind == AnchorKind::Root {
                 anchor.kind = AnchorKind::Root;
+            } else if self.anchors[pos].kind == AnchorKind::Fork
+                && anchor.kind == AnchorKind::TurnPreThink
+            {
+                anchor.kind = AnchorKind::Fork;
             }
             let old = self.anchors.remove(pos);
             self.release_anchor_chunks(&old.block_chunks);
             recycle_gdn_snapshot(&mut self.gdn_buf_pool, old.gdn);
+        }
+
+        if matches!(anchor.kind, AnchorKind::TurnPreThink | AnchorKind::Fork) {
+            self.promote_fork_ancestor_for_key(&anchor.key);
         }
 
         if anchor.kind == AnchorKind::PostDecode {
@@ -3158,6 +3217,9 @@ impl SessionParkStore {
                 self.record_restore_miss();
                 return Ok(None);
             };
+            if self.promote_fork_ancestor_for_key(prompt) {
+                self.sync_tier_gauges();
+            }
             let anchor_snapshot = self.anchors[idx].clone();
             match self.load_verified_blocks(&anchor_snapshot, allow_skip) {
                 Ok(blocks) => return Ok(Some((idx, anchor_snapshot, blocks))),
@@ -3593,8 +3655,10 @@ impl SessionParkStore {
     }
 
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] when explicitly opted into via
-    /// environment variables (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`, and R5
-    /// mid-prompt semantic anchors remain off unless `FIFI_SEMANTIC_GDN_ANCHORS=1`).
+    /// environment variables (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`). When
+    /// session parking is opted into (`FIFI_HONEYCOMB_SESSION_PARK=auto|eager`), R5 semantic
+    /// anchors arm together with R4 parking unless explicitly rolled back via
+    /// `FIFI_SEMANTIC_GDN_ANCHORS=0`.
     pub(crate) fn from_step_state_env(
         ctx: &CudaContext,
         state: &State,
@@ -3602,7 +3666,7 @@ impl SessionParkStore {
         text_identity: &TokenizerIdentity,
         position_encoding: &PositionEncoding,
     ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env_with_options(DEFAULT_ENV_PARK_MODE, false)?;
+        let cfg = SessionParkConfig::from_env_with_options(DEFAULT_ENV_PARK_MODE, true)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
@@ -7609,9 +7673,9 @@ mod tests {
         assert_eq!(tel.snapshot().block_writes_total, 35);
 
         // Force spill of tpt blocks 2..4 to NVMe by adding sibling turns that fill the 8-block RAM
-        // tier, then verify Root protection and lineage eviction under max_entries=6.
+        // tier, then verify Root protection and redundant PostDecode eviction under max_entries=6.
         for turn in 0..4u32 {
-            let mut sib = root.clone();
+            let mut sib = if turn == 0 { tpt.clone() } else { root.clone() };
             sib.extend((0..256u32).map(|i| 5_000 + turn * 500 + i));
             let kind = if turn == 0 {
                 AnchorKind::PostDecode
@@ -7691,5 +7755,602 @@ mod tests {
         store.clear_all_anchors_for_test();
         assert_eq!(store.chunk_refcount_len(), 0);
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn r5_fork_promotion_protects_shared_milestone_and_rollback_flags_work() {
+        // 1. Default-off (Raon/step-state contract): opt-in with semantic_anchors enabled by
+        // default once parking is opted into, and explicit FIFI_SEMANTIC_GDN_ANCHORS=0 rollback.
+        let default_off = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!default_off.session_park);
+        assert!(!default_off.semantic_anchors);
+        assert!(!default_off.any_armed());
+
+        let r4_rollback = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, true),
+            Some("auto"),
+            Some("0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(r4_rollback.session_park);
+        assert!(!r4_rollback.semantic_anchors);
+        assert!(r4_rollback.accepts_anchor_kind(AnchorKind::PostDecode));
+        assert!(!r4_rollback.accepts_anchor_kind(AnchorKind::TurnPreThink));
+
+        let r5_armed = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, true),
+            Some("auto"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(r5_armed.session_park);
+        assert!(r5_armed.semantic_anchors);
+        assert!(r5_armed.accepts_anchor_kind(AnchorKind::Root));
+        assert!(r5_armed.accepts_anchor_kind(AnchorKind::TurnPreThink));
+        assert!(r5_armed.accepts_anchor_kind(AnchorKind::Fork));
+        assert!(r5_armed.accepts_anchor_kind(AnchorKind::PostDecode));
+
+        // 2. Dynamic Fork promotion and eviction protection under tight max_entries = 4.
+        let (ns, ident) = test_ns_and_ident();
+        let gdn_size = 2_048u64;
+        let blk_bytes = 128 * 576 * 2;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            max_anchors_per_lineage: 2,
+            gdn_budget_bytes: 16 * gdn_size,
+            park_budget_bytes: 64 * 1024 * 1024,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host_with_planes(cfg, ns, ident, 1, 1, 1, 576, false, true)
+                .unwrap();
+        let cancel = AtomicBool::new(false);
+        let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
+            store
+                .save_anchor_with_blocks(
+                    key,
+                    kind,
+                    &cancel,
+                    |b, _| Ok(Some(vec![(b as u8).wrapping_add(1); blk_bytes])),
+                    || {
+                        Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![0x5A; gdn_size as usize]],
+                            },
+                        )))
+                    },
+                )
+                .unwrap()
+        };
+
+        let root: Vec<u32> = (0..129).collect();
+        let turn1: Vec<u32> = (0..257).collect();
+        let post1: Vec<u32> = (0..257).chain(900..960).collect();
+        let turn2_seq: Vec<u32> = (0..257).chain(1000..1128).collect();
+        let fork_a: Vec<u32> = turn2_seq.iter().copied().chain(2000..2128).collect();
+        let fork_b_prompt: Vec<u32> = turn2_seq.iter().copied().chain(3000..3128).collect();
+        let fork_c: Vec<u32> = turn2_seq.iter().copied().chain(4000..4128).collect();
+
+        assert!(save(&mut store, &root, AnchorKind::Root));
+        assert!(save(&mut store, &turn1, AnchorKind::TurnPreThink));
+        assert!(save(&mut store, &post1, AnchorKind::PostDecode));
+
+        // Sequential <think>-stripped Turn 2 extends turn1 (diverges only from PostDecode post1):
+        // turn1 must stay TurnPreThink (no false Fork promotion).
+        let r_seq = store
+            .restore_longest_prefix(&turn2_seq, turn2_seq.len() - 1, |a, _| {
+                assert_eq!(a.kind, AnchorKind::TurnPreThink);
+                Ok(vec![(BlockTier::HostRam, blk_bytes as u64, 1_000)])
+            })
+            .unwrap();
+        assert_eq!(r_seq, turn1.len());
+        assert!(save(&mut store, &turn2_seq, AnchorKind::TurnPreThink));
+        assert_eq!(
+            store
+                .anchors()
+                .iter()
+                .find(|a| a.key.as_ref() == turn1.as_slice())
+                .unwrap()
+                .kind,
+            AnchorKind::TurnPreThink
+        );
+
+        // Branch A commits TurnPreThink after turn2_seq; Branch B restores against turn2_seq and
+        // diverges from Branch A -> turn2_seq promotes immediately to AnchorKind::Fork!
+        assert!(save(&mut store, &fork_a, AnchorKind::TurnPreThink));
+        let r_fork_b = store
+            .restore_longest_prefix(&fork_b_prompt, fork_b_prompt.len() - 1, |a, _| {
+                assert_eq!(a.key.as_ref(), turn2_seq.as_slice());
+                assert_eq!(a.kind, AnchorKind::Fork);
+                Ok(vec![(BlockTier::HostRam, blk_bytes as u64, 1_000)])
+            })
+            .unwrap();
+        assert_eq!(r_fork_b, turn2_seq.len());
+        assert_eq!(store.telemetry_arc().snapshot().anchor_hits_fork, 1);
+
+        // Committing fork_b and fork_c under max_entries = 4 must evict leaf TurnPreThink entries
+        // while preserving Root and the promoted Fork milestone turn2_seq!
+        assert!(save(&mut store, &fork_b_prompt, AnchorKind::TurnPreThink));
+        assert!(save(&mut store, &fork_c, AnchorKind::TurnPreThink));
+        assert_eq!(store.anchors().len(), 4);
+        assert!(store.anchors().iter().any(|a| a.kind == AnchorKind::Root));
+        assert!(
+            store
+                .anchors()
+                .iter()
+                .any(|a| a.key.as_ref() == turn2_seq.as_slice() && a.kind == AnchorKind::Fork),
+            "promoted Fork milestone must survive leaf TurnPreThink churn"
+        );
+
+        store.clear_all_anchors_for_test();
+        assert!(store.anchors().is_empty());
+        assert!(store.chunk_refcount.is_empty());
+    }
+
+    #[test]
+    fn r5_sole_post_decode_survives_over_stale_other_user_pre_think() {
+        let (ns, ident) = test_ns_and_ident();
+        let gdn_size = 2_048u64;
+        let blk_bytes = 128 * 576 * 2;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 3,
+            max_anchors_per_lineage: 2,
+            gdn_budget_bytes: 16 * gdn_size,
+            park_budget_bytes: 64 * 1024 * 1024,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host_with_planes(cfg, ns, ident, 1, 1, 1, 576, false, true)
+                .unwrap();
+        let cancel = AtomicBool::new(false);
+        let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
+            store
+                .save_anchor_with_blocks(
+                    key,
+                    kind,
+                    &cancel,
+                    |b, _| Ok(Some(vec![(b as u8).wrapping_add(1); blk_bytes])),
+                    || {
+                        Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![0x3C; gdn_size as usize]],
+                            },
+                        )))
+                    },
+                )
+                .unwrap()
+        };
+
+        let stale_b: Vec<u32> = (1000..1129).collect();
+        let mid_c: Vec<u32> = (2000..2129).collect();
+        let fresh_a_post: Vec<u32> = (3000..3145).collect();
+        let incoming_d: Vec<u32> = (4000..4129).collect();
+
+        // User B (stale) and User C hold TurnPreThink; User A parks a fresh sole PostDecode.
+        assert!(save(&mut store, &stale_b, AnchorKind::TurnPreThink));
+        assert!(save(&mut store, &mid_c, AnchorKind::TurnPreThink));
+        assert!(save(&mut store, &fresh_a_post, AnchorKind::PostDecode));
+
+        // Incoming User D must evict stale User B's TurnPreThink (oldest sole leaf), NOT User A's
+        // freshly parked sole PostDecode!
+        assert!(save(&mut store, &incoming_d, AnchorKind::TurnPreThink));
+        assert!(
+            store
+                .anchors()
+                .iter()
+                .any(|a| a.key.as_ref() == fresh_a_post.as_slice()
+                    && a.kind == AnchorKind::PostDecode),
+            "fresh sole PostDecode must survive over stale TurnPreThink from another user"
+        );
+        assert!(
+            !store
+                .anchors()
+                .iter()
+                .any(|a| a.key.as_ref() == stale_b.as_slice()),
+            "oldest single-anchor TurnPreThink must be evicted first under pure leaf LRU"
+        );
+
+        store.clear_all_anchors_for_test();
+        assert!(store.chunk_refcount.is_empty());
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_r5_single_plane_defer_materialize_warm_skip_fork_and_cancel_safety() {
+        use crate::family::step::{
+            layout::{AttentionSpec, StepStateLayout},
+            scratch::OnDevice,
+            state::State,
+        };
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present(
+            "cuda_r5_single_plane_defer_materialize_warm_skip_fork_and_cancel_safety",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let cancel = AtomicBool::new(false);
+
+        let mla_slots = 7usize;
+        let delta_slots = 18usize;
+        let mla_dim = 576usize;
+        let capacity = 512usize;
+
+        for q8_kv in [false, true] {
+            let spill_dir = temp_nvme_dir(if q8_kv { "r5-q8" } else { "r5-f16" });
+            let k_fmt = if q8_kv {
+                KvFormat::Int8 {
+                    group: 32,
+                    scale_bytes: 2,
+                }
+            } else {
+                KvFormat::F16
+            };
+            let mla_spec = AttentionSpec::single_plane(
+                k_fmt,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: mla_dim as u64,
+                },
+                None,
+            );
+            let mut builder = StepStateLayout::builder(capacity).recurrent(delta_slots, 384, 512);
+            for _ in 0..mla_slots {
+                builder = builder.push_attention(mla_spec);
+            }
+            let state_layout = builder.finalize().unwrap();
+            let src_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+            let plane_bytes = src_state.key_buffer(0).unwrap().bytes();
+            let (ring_buf, rec_buf) = src_state.delta_buffers_opt().unwrap();
+            let ring_bytes_total = ring_buf.bytes();
+            let rec_bytes_total = rec_buf.bytes();
+
+            let blk_bytes = if q8_kv {
+                q8_block_layout_with_planes(1, mla_dim, capacity, 128, true)
+                    .unwrap()
+                    .block_payload_bytes(128)
+                    .unwrap()
+            } else {
+                128 * mla_dim * 2
+            };
+            let rope_digest = RopeAndLayoutSpec {
+                k_format: k_fmt,
+                v_format: k_fmt,
+                heads_kv: 1,
+                head_dim: mla_dim,
+                block_tokens: 128,
+                attend_slots: mla_slots,
+                delta_slots,
+                rot_dims: 64,
+                rope_sections: [0; 4],
+                freq_base: 10_000.0,
+                rope_factor: 1.0,
+                original_context: 0,
+            }
+            .digest_single_plane();
+            let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                model_digest: [if q8_kv { 0xE2 } else { 0xE1 }; 32],
+                tokenizer_digest: [0x22; 32],
+                adapter_digest: [0x33; 32],
+                rope_and_layout_digest: rope_digest,
+                tenant_scope: [0x44; 32],
+            });
+            let ident = ParkIdentity {
+                model: [if q8_kv { 0xE2 } else { 0xE1 }; 32],
+                template: [0x22; 32],
+                cache_config: rope_digest,
+                format: PARK_FORMAT_VERSION,
+                profile: if q8_kv {
+                    ParkProfile::Q8
+                } else {
+                    ParkProfile::F16
+                },
+                images: Vec::new(),
+            };
+            let cfg = SessionParkConfig {
+                session_park: true,
+                park_mode: Some(SessionParkMode::Auto),
+                semantic_anchors: true,
+                max_entries: 6,
+                gdn_budget_bytes: 32 * 1024 * 1024,
+                // Fit only 4 single-plane blocks in HostRAM so materializing 2x7=14 blocks spills to NVMe.
+                park_budget_bytes: (4 * (blk_bytes + 512)) as u64,
+                nvme_dir: Some(spill_dir.clone()),
+                nvme_max_bytes: Some(32 * 1024 * 1024),
+                ..SessionParkConfig::default()
+            };
+            let mut store = SessionParkStore::new_cuda_with_planes(
+                &ctx,
+                cfg,
+                ns,
+                ident,
+                mla_slots,
+                delta_slots,
+                1,
+                mla_dim,
+                q8_kv,
+                true,
+            )
+            .unwrap();
+            let mut rw = PingPongStaging::new(&ctx, 1024 * 1024).unwrap();
+            let tel = Arc::clone(store.telemetry_arc());
+
+            // Fill 260 committed rows (2 full 128-token blocks + 4 tail rows) + 18-layer DeltaNet.
+            let fed_root = 128usize;
+            let fed_tip = 260usize;
+            let mut root_k = Vec::with_capacity(mla_slots);
+            let mut tip_k = Vec::with_capacity(mla_slots);
+            for slot in 0..mla_slots {
+                let mut host = vec![0u8; plane_bytes];
+                for (i, b) in host.iter_mut().enumerate() {
+                    *b = ((slot * 41 + i * 17 + usize::from(q8_kv) * 7) % 251 + 1) as u8;
+                }
+                rw.write_device_chunked(
+                    &ctx,
+                    &stream,
+                    src_state.key_buffer(slot).unwrap(),
+                    0,
+                    &host,
+                )
+                .unwrap();
+                root_k.push(host.clone());
+                tip_k.push(host);
+            }
+            let tip_ring: Vec<u8> = (0..ring_bytes_total)
+                .map(|i| ((i * 19 + 5) % 251 + 1) as u8)
+                .collect();
+            let tip_rec: Vec<u8> = (0..rec_bytes_total)
+                .map(|i| ((i * 23 + 11) % 251 + 1) as u8)
+                .collect();
+            rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &tip_ring)
+                .unwrap();
+            rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &tip_rec)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            // 1. Save Root (always Full even if DeferBlocks was hinted).
+            let key_root: Vec<u32> = (100..=(100 + fed_root as u32)).collect();
+            tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 77 });
+            assert!(
+                store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &src_state,
+                        &key_root,
+                        AnchorKind::Root,
+                        &cancel
+                    )
+                    .unwrap()
+            );
+            assert_eq!(tel.max_vram_owned_blocks(77), None);
+            assert_eq!(tel.snapshot().block_writes_total, mla_slots as u64);
+
+            // 2. Save TurnPreThink with DeferBlocks (slot_id = 77): block 0 reused, block 1 deferred!
+            let key_tip: Vec<u32> = (100..=(100 + fed_tip as u32)).collect();
+            tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 77 });
+            assert!(
+                store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &src_state,
+                        &key_tip,
+                        AnchorKind::TurnPreThink,
+                        &cancel,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(tel.max_vram_owned_blocks(77), Some(2));
+            assert_eq!(tel.snapshot().block_writes_total, mla_slots as u64);
+
+            // 3. Simulate warm-skip rewind on src_state: mutate rows >= 256 and DeltaNet to garbage,
+            // then restore with skip_blocks = 2 -> zero_loop_step_kv_from_row + tail + DeltaNet only!
+            let mut mutated_ring = vec![0xEEu8; ring_bytes_total];
+            let mut mutated_rec = vec![0xDDu8; rec_bytes_total];
+            rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &mutated_ring)
+                .unwrap();
+            rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &mutated_rec)
+                .unwrap();
+            mutated_ring.clear();
+            mutated_rec.clear();
+            stream.synchronize().unwrap();
+
+            let mut prompt_stripped = key_tip.clone();
+            prompt_stripped.extend(9_000..9_016);
+            tel.set_restore_skip_blocks(Some(2));
+            let warm_n = store
+                .restore_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &src_state,
+                    &prompt_stripped,
+                    prompt_stripped.len() - 1,
+                )
+                .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(warm_n, key_tip.len());
+            assert_eq!(
+                rw.read_device_chunked(&ctx, &stream, ring_buf, 0, ring_bytes_total, &cancel)
+                    .unwrap()
+                    .unwrap(),
+                tip_ring
+            );
+            assert_eq!(
+                rw.read_device_chunked(&ctx, &stream, rec_buf, 0, rec_bytes_total, &cancel)
+                    .unwrap()
+                    .unwrap(),
+                tip_rec
+            );
+            // Verify rows [260..512) are zeroed and rows [0..260) match tip_k!
+            for (slot, exp_k) in tip_k.iter().enumerate() {
+                let got = rw
+                    .read_device_chunked(
+                        &ctx,
+                        &stream,
+                        src_state.key_buffer(slot).unwrap(),
+                        0,
+                        plane_bytes,
+                        &cancel,
+                    )
+                    .unwrap()
+                    .unwrap();
+                if !q8_kv {
+                    let valid_bytes = fed_tip * mla_dim * 2;
+                    assert_eq!(&got[..valid_bytes], &exp_k[..valid_bytes]);
+                    assert!(got[valid_bytes..].iter().all(|&b| b == 0));
+                } else {
+                    let bl = q8_block_layout_with_planes(1, mla_dim, capacity, 128, true).unwrap();
+                    let spec = src_state.visit_spec(slot).unwrap();
+                    for b in 0..2 {
+                        for slice in bl.slice_ranges(b, 128).unwrap() {
+                            let base = if slice.plane_idx == 0 {
+                                0
+                            } else {
+                                spec.k_scales_offset
+                            };
+                            let off = base + slice.byte_offset;
+                            assert_eq!(
+                                &got[off..off + slice.byte_len],
+                                &exp_k[off..off + slice.byte_len]
+                            );
+                        }
+                    }
+                    for slice in bl.slice_ranges(2, 4).unwrap() {
+                        let base = if slice.plane_idx == 0 {
+                            0
+                        } else {
+                            spec.k_scales_offset
+                        };
+                        let off = base + slice.byte_offset;
+                        assert_eq!(
+                            &got[off..off + slice.byte_len],
+                            &exp_k[off..off + slice.byte_len]
+                        );
+                    }
+                }
+            }
+
+            // 4. Materialize deferred block 1 from src_state -> spills to Samsung 990 PRO NVMe,
+            // clearing vram_owner_slot = None!
+            tel.set_save_hint(SaveHint::MaterializeBlocksOnly {
+                slot_id: 77,
+                max_blocks: 2,
+            });
+            assert!(
+                store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &src_state,
+                        &key_tip,
+                        AnchorKind::TurnPreThink,
+                        &cancel,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(tel.max_vram_owned_blocks(77), None);
+            assert!(tel.snapshot().parked_blocks_nvme >= 10);
+
+            // 5. Commit Fork A leaf, then cold NVMe restore Fork B into a fresh State -> promotes
+            // key_tip to AnchorKind::Fork and restores byte-exact MLA + 18-layer DeltaNet!
+            let mut key_fork_a = key_tip.clone();
+            key_fork_a.extend(11_000..11_032);
+            assert!(
+                store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &src_state,
+                        &key_fork_a,
+                        AnchorKind::TurnPreThink,
+                        &cancel,
+                    )
+                    .unwrap()
+            );
+            let cold_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+            let mut prompt_fork_b = key_tip.clone();
+            prompt_fork_b.extend(22_000..22_032);
+            let cold_n = store
+                .restore_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &cold_state,
+                    &prompt_fork_b,
+                    prompt_fork_b.len() - 1,
+                )
+                .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(cold_n, key_tip.len());
+            assert_eq!(tel.snapshot().anchor_hits_fork, 1);
+            assert!(tel.snapshot().restore_count_nvme > 0);
+            let (c_ring, c_rec) = cold_state.delta_buffers_opt().unwrap();
+            assert_eq!(
+                rw.read_device_chunked(&ctx, &stream, c_ring, 0, ring_bytes_total, &cancel)
+                    .unwrap()
+                    .unwrap(),
+                tip_ring
+            );
+            assert_eq!(
+                rw.read_device_chunked(&ctx, &stream, c_rec, 0, rec_bytes_total, &cancel)
+                    .unwrap()
+                    .unwrap(),
+                tip_rec
+            );
+            // Cancelled save on ephemeral State must synchronize copy_stream before drop.
+            {
+                let eph = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+                let cancelled = AtomicBool::new(true);
+                let eph_key: Vec<u32> = (500..=(500 + fed_tip as u32)).collect();
+                assert!(
+                    !store
+                        .save_loop_step_anchor(
+                            &ctx,
+                            &stream,
+                            &eph,
+                            &eph_key,
+                            AnchorKind::TurnPreThink,
+                            &cancelled,
+                        )
+                        .unwrap()
+                );
+            }
+
+            let _ = root_k;
+            store.clear_all_anchors_for_test();
+            assert!(store.chunk_refcount.is_empty());
+            let _ = std::fs::remove_dir_all(&spill_dir);
+        }
     }
 }

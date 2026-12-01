@@ -583,6 +583,23 @@ impl<E: PartHost> PooledSessions<E> {
         self.pool.free()
     }
 
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn final_pending_logits_for_test(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+    ) -> Result<Vec<f32>> {
+        self.ensure_sized_if_pending(st)?;
+        let hist_len = st.core.history().len();
+        let last_tok = *st
+            .core
+            .history()
+            .last()
+            .ok_or_else(|| EngError::BadRequest("empty session history".into()))?;
+        self.make_room(st, hist_len)?;
+        self.activate(&st.slot)?;
+        TokenStepper::logits(&mut self.step, last_tok)
+    }
+
     #[cfg(test)]
     pub(crate) fn warm_idle_len(&self) -> usize {
         self.warm_idle.len()
