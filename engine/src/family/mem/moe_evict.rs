@@ -27,6 +27,7 @@ const ENV_DECODE_BUDGET_US: &str = "FIFI_MOE_EVICT_DECODE_BUDGET_US";
 const ENV_PREFILL_BUDGET_MIB_PER_K: &str = "FIFI_MOE_EVICT_PREFILL_BUDGET_MIB_PER_K";
 const ENV_MAX_PCT: &str = "FIFI_MOE_EVICT_MAX_PCT";
 const ENV_MAX_LAYERS_PCT: &str = "FIFI_MOE_EVICT_MAX_LAYERS_PCT";
+const ENV_USE_MAILBOX: &str = "FIFI_MOE_EVICT_MAILBOX";
 
 /// Default decode reload latency budget (`150 us/token` = `0.15 ms/token`).
 pub(crate) const DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN: f64 = 150.0;
@@ -95,6 +96,11 @@ pub(crate) struct MoeEvictConfig {
     pub(crate) nominal_pcie_gb_s: f64,
     /// EWMA weight `(0.0, 1.0]` applied to observed physical reload throughput samples.
     pub(crate) pcie_ewma_alpha: f64,
+    /// Opt-in CPU `Mailbox` (`ExpertKernel::Q8g`) decode-miss path for `n == 1` CUDA-graphed
+    /// decode while layers are compacted (`FIFI_MOE_EVICT_MAILBOX=1`). Default-off so compacted
+    /// `n == 1` misses execute through the bit-exact GPU `Q8_1` single-pass combine path instead
+    /// of CPU `Q8g` (~`5e-4` FP16 scale divergence) + split `tiered_wait_add`.
+    pub(crate) use_mailbox: bool,
 }
 
 impl Default for MoeEvictConfig {
@@ -113,6 +119,7 @@ impl Default for MoeEvictConfig {
             staging_reserve_bytes: DEFAULT_STAGING_RESERVE_BYTES,
             nominal_pcie_gb_s: 16.0,
             pcie_ewma_alpha: DEFAULT_PCIE_EWMA_ALPHA,
+            use_mailbox: false,
         }
     }
 }
@@ -129,21 +136,41 @@ impl MoeEvictConfig {
                 }
             }
         };
-        Self::parse_env(
+        Self::parse_env_all(
             read(ENV_EVICT_ENABLE)?.as_deref(),
             read(ENV_DECODE_BUDGET_US)?.as_deref(),
             read(ENV_PREFILL_BUDGET_MIB_PER_K)?.as_deref(),
             read(ENV_MAX_PCT)?.as_deref(),
             read(ENV_MAX_LAYERS_PCT)?.as_deref(),
+            read(ENV_USE_MAILBOX)?.as_deref(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_env(
         enable: Option<&str>,
         decode_budget_us: Option<&str>,
         prefill_budget_mib: Option<&str>,
         max_pct: Option<&str>,
         max_layers_pct: Option<&str>,
+    ) -> Result<Self, EngError> {
+        Self::parse_env_all(
+            enable,
+            decode_budget_us,
+            prefill_budget_mib,
+            max_pct,
+            max_layers_pct,
+            None,
+        )
+    }
+
+    pub(crate) fn parse_env_all(
+        enable: Option<&str>,
+        decode_budget_us: Option<&str>,
+        prefill_budget_mib: Option<&str>,
+        max_pct: Option<&str>,
+        max_layers_pct: Option<&str>,
+        use_mailbox: Option<&str>,
     ) -> Result<Self, EngError> {
         let mut cfg = Self::default();
         if let Some(raw) = enable {
@@ -199,6 +226,18 @@ impl MoeEvictConfig {
                 .parse()
                 .map_err(|_| bad_request(format!("{ENV_MAX_LAYERS_PCT}={raw:?} is not a u8")))?;
             cfg.max_evicted_layers_pct = pct;
+        }
+        if let Some(raw) = use_mailbox {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "" | "0" | "false" | "off" | "no" => cfg.use_mailbox = false,
+                "1" | "true" | "on" | "yes" => cfg.use_mailbox = true,
+                other => {
+                    return Err(bad_request(format!(
+                        "{ENV_USE_MAILBOX}={other:?} is invalid (use 0 or 1)"
+                    )));
+                }
+            }
         }
         cfg.validate()?;
         Ok(cfg)
@@ -1662,6 +1701,17 @@ mod tests {
         assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("0")).is_err());
         assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("101")).is_err());
         assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("abc")).is_err());
+        assert!(!def.use_mailbox, "CPU mailbox must stay default-off for 0-ULP GPU exact parity");
+        let mb_on =
+            MoeEvictConfig::parse_env_all(Some("1"), None, None, None, None, Some("1")).unwrap();
+        assert!(mb_on.use_mailbox);
+        let mb_off =
+            MoeEvictConfig::parse_env_all(Some("1"), None, None, None, None, Some("0")).unwrap();
+        assert!(!mb_off.use_mailbox);
+        assert!(
+            MoeEvictConfig::parse_env_all(Some("1"), None, None, None, None, Some("maybe"))
+                .is_err()
+        );
 
         // Partial restore guard: staging = 64 MB, expert = 10 MB, 8 evicted (gross 80 MB, net 16 MB).
         let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, 10_000_000, 10_000);

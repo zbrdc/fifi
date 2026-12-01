@@ -683,23 +683,21 @@ pub(super) fn fused_swiglu_serves_weights(
             == crate::kernels::cuda::resident::matvec_expert::ExpertKernel::InHouse
 }
 
-/// Runs an explicit `[gate, up, down]` native expert stack triple (either full `n_experts` or
-/// compacted `bank.slots_of()`) with caller-supplied `ids_buf` and `weights_buf`, then combines
-/// into `out`. Matches [`forward_on`] launch-for-launch.
+/// Runs the routed gate/up/activation/down expert projections into `sc.down` without calling
+/// `moe_combine`. Shared by [`run_stacks_cuda`] (full-resident) and
+/// [`super::expert_store::CompactedExpertStore`] (so small-`n` cold-staged passes can overwrite
+/// missed slots in `sc.down` and run `moe_combine` once in exact original pick order).
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_stacks_cuda(
+pub(super) fn run_stacks_down_cuda(
     io: &StepIo<'_>,
     stacks: [&crate::kernels::cuda::NativeWeight; 3],
     n_expert: usize,
     (d, join): (Dims, ffn::Join),
     sc: &Scratch,
     ids_buf: &crate::kernels::cuda::DeviceBuffer,
-    weights_buf: &crate::kernels::cuda::DeviceBuffer,
-    gated: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
     x: Rows<'_>,
     n: usize,
-    out: &crate::kernels::cuda::DeviceBuffer,
 ) -> Result<(), EngError> {
     use super::experts::{self, Picks};
     use super::rows::Cuda as CudaDev;
@@ -904,6 +902,28 @@ pub(super) fn run_stacks_cuda(
             )?;
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stacks_cuda(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: &crate::kernels::cuda::DeviceBuffer,
+    gated: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+    x: Rows<'_>,
+    n: usize,
+    out: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    use super::rows::Cuda as CudaDev;
+
+    run_stacks_down_cuda(io, stacks, n_expert, (d, join), sc, ids_buf, x, n)?;
+    let (hidden, used) = (d.hidden, d.used);
     let shared_rows = sc.shared.range(0, n * hidden * 4)?;
     CudaDev::moe_combine(
         io,

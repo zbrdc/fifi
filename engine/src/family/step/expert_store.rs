@@ -37,7 +37,7 @@ use crate::family::step::ffn;
 use crate::family::step::moe::{
     self, CombineDims, ExpertInput, ExpertStep, GROUPED_FROM, Names, Scratch,
     fused_swiglu_serves_weights, product_q8_bytes, run_router_cuda, run_shared_cuda,
-    run_stacks_cuda,
+    run_stacks_cuda, run_stacks_down_cuda,
 };
 use crate::family::step::recipe::{Forward, Layer};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out, Rows, StepIo, q8};
@@ -46,7 +46,6 @@ use crate::kernels::cuda::prefill::gemm_q::{
 };
 use crate::kernels::cuda::prefill::grouped::{Q8Cursor, RoutedQuant, RoutedX, routed_gemm, routed_serves};
 use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
-use crate::kernels::cuda::resident::moe_combine::{CombineCall, CombineOut, CombineShape};
 use crate::kernels::cuda::resident::tiered_classify::{
     BASE_PICKS, CTRL_BYTES, ClassifyCall, ClassifyShape, LOG_BYTES_PER_PICK, REQUEST_BYTES,
 };
@@ -346,17 +345,14 @@ struct EvictScratch {
     bounds: DeviceBuffer,
     /// Tiny per-token scratch for small-`n` (`n < GROUPED_FROM`) cold expert passes.
     cold_ids: DeviceBuffer,
-    cold_weights: DeviceBuffer,
     cold_act: DeviceBuffer,
     cold_act_q8: DeviceBuffer,
     cold_down: DeviceBuffer,
-    /// Pinned host staging for overlapped route (`ids`, `weights`) D2H readback.
+    /// Pinned host staging for overlapped route `ids` D2H readback.
     ids_pinned: RefCell<PinnedBuf>,
-    weights_pinned: RefCell<PinnedBuf>,
     read_event: DeviceEvent,
-    /// Reusable host scratch vectors to avoid per-layer heap churn.
+    /// Reusable host scratch vector to avoid per-layer heap churn.
     host_ids_bytes: RefCell<Vec<u8>>,
-    host_weights_bytes: RefCell<Vec<u8>>,
 }
 
 impl EvictScratch {
@@ -380,15 +376,12 @@ impl EvictScratch {
             dummy_mbox_row: ctx.upload(&vec![0u8; dims.hidden * size_of::<f32>()])?,
             bounds: ctx.upload(&vec![0u8; bounds_ints * size_of::<i32>()])?,
             cold_ids: ctx.upload(&vec![0u8; dims.used * size_of::<i32>()])?,
-            cold_weights: ctx.upload(&vec![0u8; dims.used * size_of::<f32>()])?,
             cold_act: ctx.upload(&vec![0u8; dims.used * dims.inner * size_of::<f32>()])?,
             cold_act_q8: ctx.upload(&vec![0u8; q8(dims.inner, dims.used)])?,
             cold_down: ctx.upload(&vec![0u8; dims.used * dims.hidden * size_of::<f32>()])?,
             ids_pinned: RefCell::new(ctx.pinned_buf(ids_bytes)?),
-            weights_pinned: RefCell::new(ctx.pinned_buf(weights_bytes)?),
             read_event: ctx.host_sync_event()?,
             host_ids_bytes: RefCell::new(vec![0u8; ids_bytes]),
-            host_weights_bytes: RefCell::new(vec![0u8; weights_bytes]),
         })
     }
 }
@@ -456,6 +449,7 @@ fn encode_i32s(ints: &[i32]) -> Vec<u8> {
     bytes
 }
 
+#[cfg(test)]
 fn encode_f32s(vals: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -465,13 +459,9 @@ fn encode_f32s(vals: &[f32]) -> Vec<u8> {
 }
 
 /// Assigns distinct unused bank slots (`0..slots`) to missed picks (`-1`) so every row has `top_k`
-/// distinct valid slot indices (required by `matvec_expert` / `gemm_q_ids_guard`), while setting
-/// their weights to `0.0`.
-fn fill_unused_slots_for_row(
-    row_slot_ids: &mut [i32],
-    row_weights: &mut [f32],
-    slots: usize,
-) -> Result<(), EngError> {
+/// distinct valid slot indices (required by `matvec_expert` / `gemm_q_ids_guard`); the missed
+/// slots in `sc.down` are overwritten by the cold-staged GPU passes before the single `moe_combine`.
+fn fill_unused_slots_for_row(row_slot_ids: &mut [i32], slots: usize) -> Result<(), EngError> {
     let mut used = Vec::with_capacity(row_slot_ids.len());
     for &s in row_slot_ids.iter() {
         if s >= 0 {
@@ -481,7 +471,7 @@ fn fill_unused_slots_for_row(
     let mut next_dummy = 0i32;
     let slots_i32 = i32::try_from(slots)
         .map_err(|_| EngError::BadRequest("expert_store: slots overflow i32".into()))?;
-    for (slot_id, weight) in row_slot_ids.iter_mut().zip(row_weights.iter_mut()) {
+    for slot_id in row_slot_ids.iter_mut() {
         if *slot_id < 0 {
             while next_dummy < slots_i32 && used.contains(&next_dummy) {
                 next_dummy += 1;
@@ -493,7 +483,6 @@ fn fill_unused_slots_for_row(
                 )));
             }
             *slot_id = next_dummy;
-            *weight = 0.0;
             used.push(next_dummy);
             next_dummy += 1;
         }
@@ -718,8 +707,9 @@ impl CompactedExpertStore {
         )
     }
 
-    /// True if single-token CUDA Graph capture must be disabled (only when compacted AND no
-    /// host-mapped `Mailbox` server is available, e.g., sharded GGUF or unsupported device).
+    /// True if single-token CUDA Graph capture must be disabled: any layer is compacted and the
+    /// opt-in CPU `Mailbox` (`FIFI_MOE_EVICT_MAILBOX=1`) is not active (either disabled by default
+    /// for 0-ULP GPU-staged parity, or unavailable on sharded GGUF / unsupported devices).
     pub(crate) fn disables_graph(&self) -> bool {
         self.any_compacted() && self.mailbox.is_none()
     }
@@ -854,7 +844,9 @@ impl CompactedExpertStore {
                 .then_some(idx)
             })
             .collect();
-        if self.mailbox.is_none()
+        let use_mailbox = self.controller.borrow().config().use_mailbox;
+        if use_mailbox
+            && self.mailbox.is_none()
             && self.dims.used <= BASE_PICKS
             && let Some(block_indices) = standard_block_indices
             && let Some(region) = self.region.as_ref()
@@ -1709,56 +1701,40 @@ impl CompactedExpertStore {
     ) -> Result<(), EngError> {
         let total_picks = n * d.used;
         let pick_bytes = total_picks * size_of::<i32>();
-        if pick_bytes > self.scratch.slot_ids.bytes() || pick_bytes > self.scratch.weights.bytes() {
+        if pick_bytes > self.scratch.slot_ids.bytes() {
             return Err(EngError::BadRequest(format!(
                 "expert_store: chunk picks ({pick_bytes} B) exceed scratch capacity ({} B)",
                 self.scratch.slot_ids.bytes()
             )));
         }
 
-        // Enqueue pinned D2H of `sc.ids` + `sc.weights`, overlap with shared expert on GPU!
+        // Enqueue pinned D2H of `sc.ids`, overlap with shared expert on GPU!
+        // `sc.weights` stays untouched on device and is consumed directly by the single `moe_combine`.
         {
             let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
-            let mut w_pin = self.scratch.weights_pinned.borrow_mut();
             if let Err(err) = io.ctx.copy_to_pinned(io.stream, sc.ids.range(0, pick_bytes)?, &mut ids_pin, 0) {
                 let _ = ids_pin.synchronize(io.stream);
                 return Err(err);
             }
-            if let Err(err) = io.ctx.copy_to_pinned(io.stream, sc.weights.range(0, pick_bytes)?, &mut w_pin, 0) {
-                let _ = ids_pin.synchronize(io.stream);
-                let _ = w_pin.synchronize(io.stream);
-                return Err(err);
-            }
             if let Err(err) = io.stream.record(&self.scratch.read_event) {
                 let _ = ids_pin.synchronize(io.stream);
-                let _ = w_pin.synchronize(io.stream);
                 return Err(err);
             }
         }
         let shared_res = run_shared_cuda(io, names, join, sc, shared, x, n);
 
-        // Wait on route readback event for BOTH pinned buffers (even if `run_shared_cuda` failed,
-        // so neither `PinnedBuf` is ever left in-flight) and decode picks on host.
+        // Wait on route readback event (even if `run_shared_cuda` failed, so `ids_pin` is never
+        // left in-flight) and decode picked expert IDs on host.
         let mut host_ids = vec![0i32; total_picks];
-        let mut host_weights = vec![0.0f32; total_picks];
         {
             let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
-            let mut w_pin = self.scratch.weights_pinned.borrow_mut();
-            let wait_res = PinnedBuf::wait_all(&mut [&mut ids_pin, &mut w_pin], &self.scratch.read_event);
+            let wait_res = PinnedBuf::wait_all(&mut [&mut ids_pin], &self.scratch.read_event);
             shared_res?;
             wait_res?;
             let mut ib = self.scratch.host_ids_bytes.borrow_mut();
-            let mut wb = self.scratch.host_weights_bytes.borrow_mut();
             ids_pin.read(0, &mut ib[..pick_bytes])?;
-            w_pin.read(0, &mut wb[..pick_bytes])?;
             for (dst, chunk) in host_ids.iter_mut().zip(ib[..pick_bytes].as_chunks::<4>().0) {
                 *dst = i32::from_le_bytes(*chunk);
-            }
-            for (dst, chunk) in host_weights
-                .iter_mut()
-                .zip(wb[..pick_bytes].as_chunks::<4>().0)
-            {
-                *dst = f32::from_le_bytes(*chunk);
             }
         }
 
@@ -1834,36 +1810,39 @@ impl CompactedExpertStore {
             );
         }
 
-        // Small-`n` path (`1 <= n < GROUPED_FROM` or `io.exact`, e.g. batched window `n = 2..=8`):
-        // 1. Run resident bank pass (hits + shared expert -> `out`) with dummy unused slots (weight 0).
-        let mut hit_slot_ids = slot_ids;
-        let mut hit_weights = host_weights.clone();
-        for t in 0..n {
-            let r = t * d.used..(t + 1) * d.used;
-            fill_unused_slots_for_row(&mut hit_slot_ids[r.clone()], &mut hit_weights[r], bank_slots)?;
+        // Small-`n` path (`1 <= n < GROUPED_FROM` or `io.exact`, e.g. decode `n = 1` or batched
+        // window `n = 2..=8`):
+        // 1. Run resident bank projections ONLY into `sc.down` (no premature `moe_combine`).
+        //    Skip if every pick across all `n` tokens was a cold miss (or `bank_slots == 0`).
+        let has_any_hit = slot_ids.iter().any(|&s| s >= 0);
+        let has_any_fault = slot_ids
+            .iter()
+            .zip(&cold_idx_of_pick)
+            .any(|(&s, &c)| s < 0 && c < 0);
+        if (has_any_hit || has_any_fault) && bank_slots > 0 {
+            let mut hit_slot_ids = slot_ids;
+            for t in 0..n {
+                let r = t * d.used..(t + 1) * d.used;
+                fill_unused_slots_for_row(&mut hit_slot_ids[r], bank_slots)?;
+            }
+            self.scratch
+                .slot_ids
+                .write_at_enqueue(io.stream, 0, &encode_i32s(&hit_slot_ids))?;
+            run_stacks_down_cuda(
+                io,
+                [bank.gate(), bank.up(), bank.down()],
+                bank_slots,
+                (d, join),
+                sc,
+                &self.scratch.slot_ids,
+                x,
+                n,
+            )?;
         }
-        self.scratch
-            .slot_ids
-            .write_at_enqueue(io.stream, 0, &encode_i32s(&hit_slot_ids))?;
-        self.scratch
-            .weights
-            .write_at_enqueue(io.stream, 0, &encode_f32s(&hit_weights))?;
-        run_stacks_cuda(
-            io,
-            [bank.gate(), bank.up(), bank.down()],
-            bank_slots,
-            (d, join),
-            sc,
-            &self.scratch.slot_ids,
-            &self.scratch.weights,
-            gated,
-            x,
-            n,
-            out,
-        )?;
 
         // 2. Stage cold experts in batches of `self.cold_cap`, run exact GPU matvec on ONLY the
-        // missed picks of tokens that hit this batch, and accumulate in-place via `moe_combine`.
+        //    missed picks of tokens that hit this batch, and write each missed expert's down
+        //    projection directly into its original `(t, k)` slot of `sc.down`.
         let (hidden, inner, used) = (d.hidden, d.inner, d.used);
         let mut stages = self.cold_stages.borrow_mut();
         let stage = stages
@@ -1896,17 +1875,18 @@ impl CompactedExpertStore {
             let (c_gate, c_up, c_down) = (stage.bank.gate(), stage.bank.up(), stage.bank.down());
             let fused = !io.exact
                 && matches!(join, ffn::Join::Swiglu)
+                && n * used <= 64
                 && inner >= 32
                 && inner.is_multiple_of(32)
                 && fused_swiglu_serves_weights(c_gate, c_up);
             for t in 0..n {
                 let mut t_ids = Vec::with_capacity(used);
-                let mut t_weights = Vec::with_capacity(used);
+                let mut t_orig_k = Vec::with_capacity(used);
                 for k in 0..used {
                     let c = cold_idx_of_pick[t * used + k];
                     if c >= 0 && (c as usize) >= b0 && (c as usize) < b1 {
                         t_ids.push((c as usize - b0) as i32);
-                        t_weights.push(host_weights[t * used + k]);
+                        t_orig_k.push(k);
                     }
                 }
                 if t_ids.is_empty() {
@@ -1916,9 +1896,6 @@ impl CompactedExpertStore {
                 self.scratch
                     .cold_ids
                     .write_at_enqueue(io.stream, 0, &encode_i32s(&t_ids))?;
-                self.scratch
-                    .cold_weights
-                    .write_at_enqueue(io.stream, 0, &encode_f32s(&t_weights))?;
                 let c_ids_range = self.scratch.cold_ids.range(0, c_used * 4)?;
                 let c_act_bytes = c_used * inner * 4;
                 if fused {
@@ -1991,40 +1968,71 @@ impl CompactedExpertStore {
                 } else {
                     ExpertInput::Q8(self.scratch.cold_act_q8.range(0, q8(inner, c_used))?)
                 };
-                CudaDev::matvec_expert(
-                    io,
-                    c_down,
-                    down_in,
-                    c_ids_range,
-                    self.scratch.cold_down.range(0, c_used * hidden * 4)?,
-                    ExpertStep {
-                        x_per_slot: true,
-                        y_slot_stride: hidden,
-                        rows: hidden,
-                        k: inner,
-                        n_expert: stage_cap,
-                        n_used: c_used,
-                    },
-                )?;
-                io.ctx.moe_combine(
-                    io.stream,
-                    CombineCall {
-                        shape: CombineShape {
-                            m: 1,
-                            n: hidden,
-                            top_k: c_used,
-                            ld_down: hidden,
+                if c_used == 1 {
+                    let dst_off = (t * used + t_orig_k[0]) * hidden * 4;
+                    CudaDev::matvec_expert(
+                        io,
+                        c_down,
+                        down_in,
+                        c_ids_range,
+                        sc.down.range(dst_off, hidden * 4)?,
+                        ExpertStep {
+                            x_per_slot: true,
+                            y_slot_stride: hidden,
+                            rows: hidden,
+                            k: inner,
+                            n_expert: stage_cap,
+                            n_used: 1,
                         },
-                        res: out.range(t * hidden * 4, hidden * 4)?,
-                        down: self.scratch.cold_down.range(0, c_used * hidden * 4)?,
-                        weights: self.scratch.cold_weights.range(0, c_used * 4)?,
-                        shared: None,
-                        out: CombineOut::InPlace,
-                    },
-                )?;
+                    )?;
+                } else {
+                    CudaDev::matvec_expert(
+                        io,
+                        c_down,
+                        down_in,
+                        c_ids_range,
+                        self.scratch.cold_down.range(0, c_used * hidden * 4)?,
+                        ExpertStep {
+                            x_per_slot: true,
+                            y_slot_stride: hidden,
+                            rows: hidden,
+                            k: inner,
+                            n_expert: stage_cap,
+                            n_used: c_used,
+                        },
+                    )?;
+                    for (j, &orig_k) in t_orig_k.iter().enumerate() {
+                        let dst_off = (t * used + orig_k) * hidden * 4;
+                        io.ctx.copy_device(
+                            io.stream,
+                            self.scratch.cold_down.range(j * hidden * 4, hidden * 4)?,
+                            sc.down.range(dst_off, hidden * 4)?,
+                        )?;
+                    }
+                }
             }
         }
-        Ok(())
+
+        // 3. Single `moe_combine` over `sc.down` with unmodified `sc.weights` and `shared` in
+        //    exact original pick order `0..used` -> 0-ULP bit-exact with `LayerResidency::Full`!
+        let shared_rows = sc.shared.range(0, n * hidden * 4)?;
+        CudaDev::moe_combine(
+            io,
+            CombineDims {
+                m: n,
+                n: hidden,
+                top_k: used,
+                ld_down: hidden,
+            },
+            match gated {
+                Some((_, zero)) => zero,
+                None => shared_rows,
+            },
+            sc.down.range(0, n * used * hidden * 4)?,
+            sc.weights.range(0, n * used * 4)?,
+            gated.map(|(gate, _)| (gate, shared_rows)),
+            out.range(0, n * hidden * 4)?,
+        )
     }
 
     /// Grouped GPU-exact prefill/chunk path for compacted layers (`n >= GROUPED_FROM`).
@@ -2488,6 +2496,7 @@ mod tests {
         };
         let cfg = MoeEvictConfig {
             enabled: true,
+            use_mailbox: true,
             decode_reload_budget_us_per_token: 500.0,
             prefill_pcie_budget_bytes_per_k_tokens: 512 << 20,
             max_evict_pct: 25,
@@ -2827,6 +2836,7 @@ mod tests {
         let max_rows = 16usize;
         let cfg = MoeEvictConfig {
             enabled: true,
+            use_mailbox: true,
             decode_reload_budget_us_per_token: 2000.0,
             prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
             max_evict_pct: 50,
@@ -2986,17 +2996,26 @@ mod tests {
             err_n1 < 2e-2,
             "n=1 Mailbox compacted vs Full diverged: max_rel_err={err_n1}"
         );
-        assert!(
-            err_n4 < 1e-4,
-            "n=4 small-n GPU staged vs Full diverged: max_rel_err={err_n4}"
+        assert_eq!(
+            ref_n4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cmp_n4_staged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "n=4 small-n GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4})"
         );
-        assert!(
-            err_n4_rep < 1e-4,
-            "n=4 repeat GPU staged vs Full diverged: max_rel_err={err_n4_rep}"
+        assert_eq!(
+            ref_n4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cmp_n4_staged_repeat
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "n=4 repeat GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4_rep})"
         );
-        assert!(
-            err_n12 < 1e-4,
-            "n=12 grouped GPU staged vs Full diverged: max_rel_err={err_n12}"
+        assert_eq!(
+            ref_n12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cmp_n12_grouped
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "n=12 grouped GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n12})"
         );
 
         // Verify live telemetry recorded BOTH mailbox decode misses AND real PCIe H2D staging!
@@ -3237,6 +3256,7 @@ mod tests {
         let max_rows = 16usize;
         let cfg = MoeEvictConfig {
             enabled: true,
+            use_mailbox: true,
             decode_reload_budget_us_per_token: 2000.0,
             prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
             max_evict_pct: 50,
@@ -3397,13 +3417,18 @@ mod tests {
             err_n1 < 2e-2,
             "Raon SiTU n=1 Mailbox vs Full diverged: max_rel_err={err_n1}"
         );
-        assert!(
-            err_n4 < 1e-4,
-            "Raon SiTU n=4 staged vs Full diverged: max_rel_err={err_n4}"
+        assert_eq!(
+            ref_n4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cmp_n4_staged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Raon SiTU n=4 staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4})"
         );
-        assert!(
-            err_n12 < 1e-4,
-            "Raon SiTU n=12 grouped vs Full diverged: max_rel_err={err_n12}"
+        assert_eq!(
+            ref_n12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cmp_n12_grouped
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "Raon SiTU n=12 grouped vs Full must be 0-ULP bit-exact (max_rel_err={err_n12})"
         );
         let rep = store.report();
         assert!(
@@ -3414,6 +3439,700 @@ mod tests {
             rep.physical_reload_bytes_total > 0,
             "Raon SiTU n=4/n=12 GPU staging must record real PCIe H2D reload bytes"
         );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn isolate_compacted_expert_parity_factors() {
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::{Alloc, OnDevice};
+        use crate::kernels::expert_cpu::{ExpertActivation, ExpertShape, ExpertSlices};
+        use crate::kernels::expert_cpu_q8g::{
+            ExpertScratchQ8g, expert_forward_q8g_with_activation,
+        };
+        use std::rc::Rc;
+
+        if !crate::kernels::cuda::device_present("isolate_compacted_expert_parity_factors") {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_s5_parity_iso_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // Match Qwen3.6-35B-A3B exact MoE geometry (`hidden=2048, inter=512, top_k=8`, Q4_K).
+        // Use small realistic f16 scales (d=0.015625, dmin=0.0078125) and positive-biased varied
+        // activations so SwiGLU stays active (non-zero RMS) across every expert and channel.
+        let (layers, n_experts, hidden, inter, top_k) = (1usize, 32usize, 2048usize, 512usize, 8usize);
+        let mut seed = 0x5BE2_9001u64;
+        let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
+            let mut buf = random_q4k_weight(rows, k, seed);
+            for blk in buf.as_chunks_mut::<144>().0 {
+                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes()); // f16 0.015625
+                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes()); // f16 0.0078125
+            }
+            buf
+        };
+        let g = scaled_q4k(n_experts * inter, hidden, &mut seed);
+        let u = scaled_q4k(n_experts * inter, hidden, &mut seed);
+        let d = scaled_q4k(n_experts * hidden, inter, &mut seed);
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
+            (
+                "blk.0.ffn_gate_exps.weight".into(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                g.clone(),
+            ),
+            (
+                "blk.0.ffn_up_exps.weight".into(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                u.clone(),
+            ),
+            (
+                "blk.0.ffn_down_exps.weight".into(),
+                vec![inter as u64, hidden as u64, n_experts as u64],
+                12,
+                d.clone(),
+            ),
+        ];
+
+        // Engineer router logits across 4 orthogonal one-hot columns (0..4) so we can exercise
+        // every compacted routing regime deterministically on the exact same GGUF & store:
+        // - col 0 (mixed): interleaved hot/cold [0, 24, 1, 25, 2, 26, 3, 27] (4 hot, 4 cold)
+        // - col 1 (c_used=1): single cold miss  [0, 1, 2, 3, 4, 5, 6, 24]    (7 hot, 1 cold)
+        // - col 2 (all_cold_a): all cold A      [16, 17, 18, 19, 20, 21, 22, 23] (0 hot, 8 cold)
+        // - col 3 (all_cold_b): all cold B      [24, 25, 26, 27, 28, 29, 30, 31] (0 hot, 8 cold)
+        // Combining cols 2 & 3 across tokens in a batch hits 16 unique cold experts > stage_cap(8).
+        let mut router_f32 = vec![0.0f32; n_experts * hidden];
+        let patterns: [(usize, [(usize, f32); 8]); 4] = [
+            (
+                0,
+                [
+                    (0, 4.0),
+                    (24, 3.8),
+                    (1, 3.6),
+                    (25, 3.4),
+                    (2, 3.2),
+                    (26, 3.0),
+                    (3, 2.8),
+                    (27, 2.6),
+                ],
+            ),
+            (
+                1,
+                [
+                    (0, 4.0),
+                    (1, 3.8),
+                    (2, 3.6),
+                    (3, 3.4),
+                    (4, 3.2),
+                    (5, 3.0),
+                    (6, 2.8),
+                    (24, 2.6),
+                ],
+            ),
+            (
+                2,
+                [
+                    (16, 4.0),
+                    (17, 3.8),
+                    (18, 3.6),
+                    (19, 3.4),
+                    (20, 3.2),
+                    (21, 3.0),
+                    (22, 2.8),
+                    (23, 2.6),
+                ],
+            ),
+            (
+                3,
+                [
+                    (24, 4.0),
+                    (25, 3.8),
+                    (26, 3.6),
+                    (27, 3.4),
+                    (28, 3.2),
+                    (29, 3.0),
+                    (30, 2.8),
+                    (31, 2.6),
+                ],
+            ),
+        ];
+        for (col, biases) in patterns {
+            for (e, bias) in biases {
+                router_f32[e * hidden + col] = bias;
+            }
+        }
+        entries.push((
+            "blk.0.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            encode_f32s(&router_f32),
+        ));
+        // Non-zero gated shared-expert vector matching Qwen3.6 (`Router::Softmax { shared_gate }`).
+        let mut shared_gate_f32 = vec![0.0f32; hidden];
+        shared_gate_f32[0..4].fill(0.75);
+        entries.push((
+            "blk.0.ffn_gate_inp_shexp.weight".into(),
+            vec![hidden as u64],
+            0,
+            encode_f32s(&shared_gate_f32),
+        ));
+        let sg = scaled_q4k(inter, hidden, &mut seed);
+        let su = scaled_q4k(inter, hidden, &mut seed);
+        let sd = scaled_q4k(hidden, inter, &mut seed);
+        entries.push((
+            "blk.0.ffn_gate_shexp.weight".into(),
+            vec![hidden as u64, inter as u64],
+            12,
+            sg,
+        ));
+        entries.push((
+            "blk.0.ffn_up_shexp.weight".into(),
+            vec![hidden as u64, inter as u64],
+            12,
+            su,
+        ));
+        entries.push((
+            "blk.0.ffn_down_shexp.weight".into(),
+            vec![inter as u64, hidden as u64],
+            12,
+            sd,
+        ));
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims, ty, _), &off) in entries.iter().zip(&offsets) {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        let data_start = out.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if out.len() < at + payload.len() {
+                out.resize(at + payload.len(), 0);
+            }
+            out[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, out).expect("write parity gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let non_routed_names = vec![
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            "blk.0.ffn_gate_inp_shexp.weight".to_string(),
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            "blk.0.ffn_down_shexp.weight".to_string(),
+        ];
+        let dense_names = vec![
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            "blk.0.ffn_down_shexp.weight".to_string(),
+        ];
+        let weights =
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names)
+                .expect("load non-routed");
+        let make_moe_names = || Names {
+            router: "blk.0.ffn_gate_inp.weight".into(),
+            rule: moe::Router::Softmax {
+                shared_gate: "blk.0.ffn_gate_inp_shexp.weight".into(),
+            },
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [
+                "blk.0.ffn_gate_shexp.weight".into(),
+                "blk.0.ffn_up_shexp.weight".into(),
+                "blk.0.ffn_down_shexp.weight".into(),
+            ],
+        };
+        let moe_names = make_moe_names();
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    stem: "blk.0".into(),
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(make_moe_names()),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: true,
+        };
+        let max_rows = 16usize;
+        // `staging_reserve_bytes: 1` clamps `cold_cap` to `top_k` (8), forcing multi-batch
+        // staging (`cold_unique.len() == 16 > stage_cap == 8`) in the multi-batch test below.
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            decode_reload_budget_us_per_token: 2000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 50,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            staging_reserve_bytes: 1,
+            ..MoeEvictConfig::default()
+        };
+        let mut store = CompactedExpertStore::from_gguf(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            max_rows,
+            10_880,
+            cfg,
+        )
+        .expect("store");
+        assert_eq!(store.cold_cap, top_k, "cold_cap must clamp to top_k for multi-batch test");
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let shared_gu = alloc.floats(max_rows * 2 * inter).expect("shared_gu");
+        let shared_act = alloc.floats(max_rows * inter).expect("shared_act");
+        let shared_act_q8 = alloc.zeroed(q8(inter, max_rows)).expect("shared_act_q8");
+
+        let io = StepIo {
+            family: "iso_moe",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let make_x_host = |row_cols: &[usize]| -> Vec<f32> {
+            let n = row_cols.len();
+            let mut x_host = vec![0.0f32; n * hidden];
+            for (r, &col) in row_cols.iter().enumerate() {
+                x_host[r * hidden + col] = 1.0; // drives router & shared_gate cleanly
+                for j in 4..hidden {
+                    // Signed varied activations with slight positive mean so Q4_K (q*d - dmin)
+                    // produces realistic mixed-sign gate/up pre-activations with active SwiGLU.
+                    let v = ((r * 37 + j * 131 + (j / 32) * 19) % 200) as f32 / 100.0 - 0.75;
+                    x_host[r * hidden + j] = v * (0.2 + ((j / 32) % 5) as f32 * 0.25);
+                }
+            }
+            x_host
+        };
+
+        let read_f32s = |buf: &DeviceBuffer, count: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; count * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read f32s");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        let run_case =
+            |store: &CompactedExpertStore, row_cols: &[usize], use_mailbox: bool| -> Vec<f32> {
+                let n = row_cols.len();
+                let x_host = make_x_host(row_cols);
+                let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+                let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+                CudaDev::quantize_q8_1_rows(
+                    &io,
+                    x_f32.range(0, n * hidden * 4).unwrap(),
+                    &x_q8,
+                    hidden,
+                    n,
+                )
+                .expect("quantize x");
+                let out_buf = alloc.floats(n * hidden).expect("out");
+                let shared_sc = ffn::Scratch {
+                    gate: Out {
+                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                        ld: 2 * inter,
+                        col_off: 0,
+                    },
+                    up: Out {
+                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                        ld: 2 * inter,
+                        col_off: inter,
+                    },
+                    act: Rows::both(&shared_act_q8, &shared_act),
+                };
+                if use_mailbox {
+                    store.prepare_decode_step();
+                }
+                store
+                    .forward_routed(
+                        &io,
+                        0,
+                        &moe_names,
+                        (dims, ffn::Join::Swiglu),
+                        &sc,
+                        Some(shared_sc),
+                        Rows::both(&x_q8, &x_f32),
+                        n,
+                        &out_buf,
+                        use_mailbox,
+                    )
+                    .expect("forward_routed");
+                stream.synchronize().expect("sync");
+                if use_mailbox {
+                    store
+                        .finish_decode_after_sync(&stream)
+                        .expect("finish mailbox");
+                }
+                read_f32s(&out_buf, n * hidden)
+            };
+
+        let assert_bit_exact = |label: &str, expected: &[f32], actual: &[f32]| {
+            let exp_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+            let act_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(exp_bits, act_bits, "{label}: must be 0-ULP bit-exact with Full");
+        };
+
+        // Row routing schedules covering every compacted edge case:
+        let mixed_1 = [0usize];
+        let mixed_4 = [0usize; 4];
+        let mixed_12 = [0usize; 12];
+        let single_miss_1 = [1usize];
+        let single_miss_4 = [1usize; 4];
+        let single_miss_12 = [1usize; 12];
+        let all_cold_1 = [2usize];
+        let all_cold_4 = [2usize; 4];
+        let all_cold_12 = [2usize; 12];
+        // Multi-batch schedules: rows hit cold [16..24) + [24..32) + mixed + single-miss
+        // -> 16 unique cold experts > stage_cap(8) -> 2 staging batches!
+        let multibatch_4 = [2usize, 3, 0, 1];
+        let multibatch_12 = [2usize, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1];
+
+        // Capture Full-resident references AND capture per-expert GPU `sc.down` + router
+        // `ids/weights` + gated `shared` at n=1!
+        let ref_n1 = run_case(&store, &mixed_1, false);
+        let ref_down_n1 = read_f32s(&sc.down, top_k * hidden);
+        let ref_shared_n1 = read_f32s(&sc.shared, hidden);
+        let ref_shared_gate_n1 = read_f32s(&sc.gated.as_ref().expect("gated").0, 1)[0];
+        let mut ids_raw = vec![0u8; top_k * 4];
+        sc.ids.read_at(&stream, 0, &mut ids_raw).expect("read ids");
+        let ref_ids: Vec<i32> = ids_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let ref_weights = read_f32s(&sc.weights, top_k);
+        let rms = |xs: &[f32]| {
+            (xs.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / xs.len() as f64).sqrt()
+        };
+        let down_rms = rms(&ref_down_n1);
+        let shared_rms = rms(&ref_shared_n1);
+        let out_rms = rms(&ref_n1);
+        eprintln!(
+            "ISO_PARITY | ref_down_n1 rms={down_rms:.6e} ref_shared_n1 rms={shared_rms:.6e} shared_gate={ref_shared_gate_n1:.6} ref_n1 rms={out_rms:.6e}"
+        );
+        assert!(down_rms > 1e-2, "ref_down_n1 must be non-trivial (got rms={down_rms})");
+        assert!(shared_rms > 1e-2, "ref_shared_n1 must be non-trivial (got rms={shared_rms})");
+        assert!(ref_shared_gate_n1 > 0.5 && ref_shared_gate_n1 < 0.9, "unexpected shared_gate={ref_shared_gate_n1}");
+        assert!(out_rms > 1e-2, "ref_n1 must be non-trivial (got rms={out_rms})");
+
+        let ref_n4 = run_case(&store, &mixed_4, false);
+        let ref_n12 = run_case(&store, &mixed_12, false);
+        let ref_single_1 = run_case(&store, &single_miss_1, false);
+        let ref_single_4 = run_case(&store, &single_miss_4, false);
+        let ref_single_12 = run_case(&store, &single_miss_12, false);
+        let ref_all_cold_1 = run_case(&store, &all_cold_1, false);
+        let ref_all_cold_4 = run_case(&store, &all_cold_4, false);
+        let ref_all_cold_12 = run_case(&store, &all_cold_12, false);
+        let ref_multibatch_4 = run_case(&store, &multibatch_4, false);
+        let ref_multibatch_12 = run_case(&store, &multibatch_12, false);
+
+        // Evict cold experts [16..32) (keeping [0..16) resident).
+        let geom = MoeHeatGeometry::with_default_granule(
+            layers,
+            n_experts,
+            top_k,
+            store.layers[0].expert_bytes(),
+            10_880,
+        );
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut dec = vec![0u32; n_experts];
+        dec[..16].fill(100);
+        heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        let plan = store.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 32 << 20,
+                ..Default::default()
+            },
+        );
+        let (mig, err) = store.apply_plan(&ctx, &stream, &heat, &plan).expect("evict");
+        assert!(err.is_none() && mig.evicted_delta >= 8);
+
+        // With `use_mailbox = false` (default), Mailbox is NOT armed (`disables_graph() == true`).
+        assert!(store.mailbox.is_none());
+        assert!(store.disables_graph());
+
+        let cmp_n1_mailbox = run_case(&store, &mixed_1, true);
+        let cmp_n1_staged = run_case(&store, &mixed_1, false);
+        let cmp_n4_staged = run_case(&store, &mixed_4, false);
+        let cmp_n12_grouped = run_case(&store, &mixed_12, false);
+
+        // Emulate exact `moe_combine` pick-order accumulation on host (matching moe_combine.cu):
+        // s = w[0]*d[0]; for i in 1..top_k { s += w[i]*d[i]; } s += shared_gate * shared; out = 0 + s.
+        let exact_combine = |downs: &[Vec<f32>]| -> Vec<f32> {
+            let mut out = vec![0.0f32; hidden];
+            for col in 0..hidden {
+                let mut s = ref_weights[0] * downs[0][col];
+                for k in 1..top_k {
+                    s += ref_weights[k] * downs[k][col];
+                }
+                s += ref_shared_gate_n1 * ref_shared_n1[col];
+                out[col] = 0.0f32 + s;
+            }
+            out
+        };
+
+        // Compute CPU Q8g outputs for the 4 missed experts independently, then combine with GPU hits
+        // in EXACT pick order to isolate Factor 1 (CPU Q8g arithmetic) with ZERO split-combine noise!
+        let x1 = make_x_host(&mixed_1);
+        let gate_stride = g.len() / n_experts;
+        let up_stride = u.len() / n_experts;
+        let down_stride = d.len() / n_experts;
+        let shape = ExpertShape { hidden, inter };
+        let mut q8g_scratch = ExpertScratchQ8g::new(shape);
+        let downs_gpu: Vec<Vec<f32>> = (0..top_k)
+            .map(|k| ref_down_n1[k * hidden..(k + 1) * hidden].to_vec())
+            .collect();
+        let mut downs_factor1 = downs_gpu.clone();
+
+        let stats = |name: &str, a: &[f32], b: &[f32]| {
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            let mut max_ulp = 0u32;
+            let mut exact_bits = 0usize;
+            for (&x, &y) in a.iter().zip(b) {
+                let diff = (x - y).abs();
+                let rel = diff / x.abs().max(y.abs()).max(1e-3);
+                if diff > max_abs {
+                    max_abs = diff;
+                }
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+                if x.to_bits() == y.to_bits() {
+                    exact_bits += 1;
+                } else if x.signum() == y.signum() {
+                    let ulp = x.to_bits().abs_diff(y.to_bits());
+                    if ulp > max_ulp {
+                        max_ulp = ulp;
+                    }
+                } else {
+                    max_ulp = u32::MAX;
+                }
+            }
+            eprintln!(
+                "ISO_PARITY | {name:44} | max_abs={max_abs:.6e} | max_rel={max_rel:.6e} | max_ulp={max_ulp:>10} | exact_bits={exact_bits}/{total}",
+                total = a.len()
+            );
+        };
+
+        eprintln!("ISO_PARITY | router picks={ref_ids:?} weights={ref_weights:?}");
+        for k in 0..top_k {
+            let eid = ref_ids[k] as usize;
+            if eid >= 16 {
+                let mut cpu_out = vec![0.0f32; hidden];
+                expert_forward_q8g_with_activation(
+                    DotBackend::detect(),
+                    shape,
+                    &ExpertSlices {
+                        gate: &g[eid * gate_stride..(eid + 1) * gate_stride],
+                        up: &u[eid * up_stride..(eid + 1) * up_stride],
+                        down: &d[eid * down_stride..(eid + 1) * down_stride],
+                    },
+                    &x1,
+                    ExpertActivation::Swiglu,
+                    &mut q8g_scratch,
+                    &mut cpu_out,
+                )
+                .expect("q8g");
+                stats(
+                    &format!("PER_EXPERT_Q8G_vs_GPU (pick={k}, eid={eid})"),
+                    &downs_gpu[k],
+                    &cpu_out,
+                );
+                downs_factor1[k] = cpu_out;
+            }
+        }
+
+        // Emulate Factor 2 ALONE on host using EXACT GPU downs (old split order: (hits + shared) + misses).
+        let host_exact_gpu = exact_combine(&downs_gpu);
+        let host_factor1_only = exact_combine(&downs_factor1);
+        let mut host_factor2_only = vec![0.0f32; hidden];
+        for col in 0..hidden {
+            let mut hit_sum = 0.0f32;
+            let mut first_hit = true;
+            for k in 0..top_k {
+                let prod = if (ref_ids[k] as usize) < 16 {
+                    ref_weights[k] * downs_gpu[k][col]
+                } else {
+                    0.0f32
+                };
+                if first_hit {
+                    hit_sum = prod;
+                    first_hit = false;
+                } else {
+                    hit_sum += prod;
+                }
+            }
+            let mut acc = hit_sum + ref_shared_gate_n1 * ref_shared_n1[col];
+            let mut miss_sum = 0.0f32;
+            let mut first_miss = true;
+            for k in 0..top_k {
+                if (ref_ids[k] as usize) >= 16 {
+                    let prod = ref_weights[k] * downs_gpu[k][col];
+                    if first_miss {
+                        miss_sum = prod;
+                        first_miss = false;
+                    } else {
+                        miss_sum += prod;
+                    }
+                }
+            }
+            acc += miss_sum;
+            host_factor2_only[col] = acc;
+        }
+
+        stats("0_CONTROL_host_exact_combine_vs_GPU_Full_n1", &ref_n1, &host_exact_gpu);
+        stats("1_GROUPED_n12_vs_Full_n12", &ref_n12, &cmp_n12_grouped);
+        stats("2a_DEFAULT_GPU_staged_n1_vs_Full", &ref_n1, &cmp_n1_staged);
+        stats("2b_DEFAULT_GPU_staged_n4_vs_Full", &ref_n4, &cmp_n4_staged);
+        stats("2c_HOST_OLD_SPLIT_vs_Full_n1", &ref_n1, &host_factor2_only);
+        stats("3_FACTOR1_ONLY_CPU_Q8g_exact_combine_n1", &ref_n1, &host_factor1_only);
+        stats("4_DEFAULT_n1_allow_mailbox_flag_true", &ref_n1, &cmp_n1_mailbox);
+
+        // Scenario A: mixed interleaved hot/cold -> 0-ULP bit-exact across n=1, n=4, n=12.
+        assert_bit_exact("0_CONTROL host exact combine", &ref_n1, &host_exact_gpu);
+        assert_bit_exact("mixed n=1 staged", &ref_n1, &cmp_n1_staged);
+        assert_bit_exact("mixed n=1 allow_mailbox_graph=true", &ref_n1, &cmp_n1_mailbox);
+        assert_bit_exact("mixed n=4 staged", &ref_n4, &cmp_n4_staged);
+        assert_bit_exact("mixed n=12 grouped", &ref_n12, &cmp_n12_grouped);
+
+        // Scenario B: single cold miss (`c_used == 1` zero-copy direct write into `sc.down`).
+        let cmp_single_1 = run_case(&store, &single_miss_1, false);
+        let cmp_single_4 = run_case(&store, &single_miss_4, false);
+        let cmp_single_12 = run_case(&store, &single_miss_12, false);
+        stats("5a_SINGLE_MISS_c_used_1_n1", &ref_single_1, &cmp_single_1);
+        stats("5b_SINGLE_MISS_c_used_1_n4", &ref_single_4, &cmp_single_4);
+        stats("5c_SINGLE_MISS_c_used_1_n12", &ref_single_12, &cmp_single_12);
+        assert_bit_exact("single_miss c_used=1 n=1", &ref_single_1, &cmp_single_1);
+        assert_bit_exact("single_miss c_used=1 n=4", &ref_single_4, &cmp_single_4);
+        assert_bit_exact("single_miss c_used=1 n=12", &ref_single_12, &cmp_single_12);
+
+        // Scenario C: all selected experts cold (`has_any_hit == false`, Step 1 skipped).
+        let cmp_all_cold_1 = run_case(&store, &all_cold_1, false);
+        let cmp_all_cold_4 = run_case(&store, &all_cold_4, false);
+        let cmp_all_cold_12 = run_case(&store, &all_cold_12, false);
+        stats("6a_ALL_COLD_n1", &ref_all_cold_1, &cmp_all_cold_1);
+        stats("6b_ALL_COLD_n4", &ref_all_cold_4, &cmp_all_cold_4);
+        stats("6c_ALL_COLD_n12", &ref_all_cold_12, &cmp_all_cold_12);
+        assert_bit_exact("all_cold n=1", &ref_all_cold_1, &cmp_all_cold_1);
+        assert_bit_exact("all_cold n=4", &ref_all_cold_4, &cmp_all_cold_4);
+        assert_bit_exact("all_cold n=12", &ref_all_cold_12, &cmp_all_cold_12);
+
+        // Scenario D: multi-batch cold staging (`cold_unique.len() == 16 > stage_cap == 8`).
+        let reloads_before = store.report().physical_reloads_total;
+        let cmp_multibatch_4 = run_case(&store, &multibatch_4, false);
+        let reloads_after_4 = store.report().physical_reloads_total;
+        assert!(
+            reloads_after_4 >= reloads_before + 2,
+            "multi-batch n=4 must stage at least 2 batches (before={reloads_before}, after={reloads_after_4})"
+        );
+        let cmp_multibatch_12 = run_case(&store, &multibatch_12, false);
+        let reloads_after_12 = store.report().physical_reloads_total;
+        assert!(
+            reloads_after_12 >= reloads_after_4 + 2,
+            "multi-batch n=12 must stage at least 2 batches (before={reloads_after_4}, after={reloads_after_12})"
+        );
+        stats("7a_MULTIBATCH_16_cold_n4", &ref_multibatch_4, &cmp_multibatch_4);
+        stats("7b_MULTIBATCH_16_cold_n12", &ref_multibatch_12, &cmp_multibatch_12);
+        assert_bit_exact("multibatch 16 cold n=4", &ref_multibatch_4, &cmp_multibatch_4);
+        assert_bit_exact("multibatch 16 cold n=12", &ref_multibatch_12, &cmp_multibatch_12);
+
+        // Scenario E: compaction -> full restoration -> 0-ULP exact continuation + graph re-enabled.
+        let restore_plan = store.plan(
+            &heat,
+            MemoryPressureDemand {
+                force_restore_all: true,
+                ..Default::default()
+            },
+        );
+        let (r_mig, r_err) = store
+            .apply_plan(&ctx, &stream, &heat, &restore_plan)
+            .expect("restore");
+        assert!(r_err.is_none() && r_mig.layers_changed > 0);
+        assert!(!store.any_compacted(), "store must be uncompacted after restore");
+        assert!(
+            !store.disables_graph(),
+            "CUDA Graph must re-enable after full restoration"
+        );
+        let post_n1 = run_case(&store, &mixed_1, true);
+        let post_n4 = run_case(&store, &mixed_4, false);
+        let post_n12 = run_case(&store, &mixed_12, false);
+        stats("8a_POST_RESTORE_n1", &ref_n1, &post_n1);
+        stats("8b_POST_RESTORE_n4", &ref_n4, &post_n4);
+        stats("8c_POST_RESTORE_n12", &ref_n12, &post_n12);
+        assert_bit_exact("post_restore n=1", &ref_n1, &post_n1);
+        assert_bit_exact("post_restore n=4", &ref_n4, &post_n4);
+        assert_bit_exact("post_restore n=12", &ref_n12, &post_n12);
 
         let _ = std::fs::remove_file(&tmp);
     }
