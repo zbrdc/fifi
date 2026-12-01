@@ -397,6 +397,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/matvec_dq.h",
     "src/kernels/cuda/native/resident/matvec_expert_q.h",
     "src/kernels/cuda/native/resident/matvec_gguf.h",
+    "src/kernels/cuda/native/resident/matvec_q3k.h",
     "src/kernels/cuda/native/resident/matvec_q5k.h",
     "src/kernels/cuda/native/resident/matvec_q40.h",
     "src/kernels/cuda/native/resident/matvec_q80.h",
@@ -498,6 +499,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/relative_attention_tile.h",
     "src/kernels/cuda/native/resident/qsa_select.h",
     "src/kernels/cuda/native/quant_blocks.h",
+    "src/kernels/cuda/native/iq4_nl_values.cuh",
     "src/kernels/cuda/native/resident/iq_tables.cuh",
 ];
 
