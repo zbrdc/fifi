@@ -106,7 +106,17 @@ const MARKER_FILE: &str = "CACHE.json";
 const PROBE_CACHE_FILE: &str = ".direct-probe-cache.json";
 const PROBE_CACHE_TTL_VAR: &str = "FIFI_KV_CACHE_PROBE_TTL_SECS";
 const DEFAULT_PROBE_CACHE_TTL_SECS: u64 = 900;
-const PROBE_CACHE_VERSION: u32 = 1;
+const PROBE_DEGRADED_COOLDOWN_VAR: &str = "FIFI_KV_CACHE_DEGRADED_COOLDOWN_SECS";
+const DEFAULT_PROBE_DEGRADED_COOLDOWN_SECS: u64 = 60;
+const PROBE_SECTOR_WARN_MS_VAR: &str = "FIFI_KV_CACHE_SECTOR_WARN_MS";
+/// Experimental starting threshold (ms) for single-sector O_DIRECT verification latency before
+/// invalidating a healthy cached probe and re-measuring live storage. Override with
+/// `FIFI_KV_CACHE_SECTOR_WARN_MS` (`0` disables latency-triggered re-probing).
+const DEFAULT_PROBE_SECTOR_WARN_MS: f64 = 50.0;
+const PROBE_CACHE_VERSION: u32 = 2;
+/// Minimum startup probe throughput (100 MiB/s) required to report a drive healthy for default-on
+/// and to persist a healthy startup seed in `.direct-probe-cache.json`.
+pub(super) const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -570,6 +580,9 @@ pub(crate) struct KvDisk {
     saved_total: std::sync::atomic::AtomicU64,
     /// The write rate the start-up probe measured, in bytes per second.
     probe_rate: f64,
+    /// Set when runtime write failures or sustained read degradation are observed on this handle,
+    /// tightening live admission/concurrency without waiting for a restart.
+    runtime_degraded: AtomicBool,
     /// The directory, for the free-space check before a write.
     dir: PathBuf,
     /// Free space a write must leave behind (`MIN_FREE_RESERVE`; a test sets another).
@@ -666,7 +679,21 @@ struct DirectProbeCache {
     dev: u64,
     ino: u64,
     rate_bps: f64,
+    /// True only when `rate_bps >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS` at measurement time.
+    /// Degraded entries are never treated as a healthy startup seed; they only carry a bounded
+    /// re-probe cooldown to prevent probe storms under sustained contention.
+    healthy: bool,
     ts: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[derive(Clone, Copy, Debug)]
+struct ProbeOutcome {
+    rate_bps: f64,
+    from_cache: bool,
+    healthy: bool,
+    sector_verify_ms: Option<f64>,
+    slow_reprobe: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -675,6 +702,23 @@ fn probe_cache_ttl_secs() -> u64 {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_PROBE_CACHE_TTL_SECS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_degraded_cooldown_secs() -> u64 {
+    std::env::var(PROBE_DEGRADED_COOLDOWN_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PROBE_DEGRADED_COOLDOWN_SECS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_sector_warn_ms() -> f64 {
+    std::env::var(PROBE_SECTOR_WARN_MS_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_PROBE_SECTOR_WARN_MS)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -692,7 +736,12 @@ fn dir_dev_ino(dir: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn read_probe_cache(dir: &Path, now_secs: u64, ttl_secs: u64) -> Option<f64> {
+fn read_probe_cache(
+    dir: &Path,
+    now_secs: u64,
+    ttl_secs: u64,
+    degraded_cooldown_secs: u64,
+) -> Option<(f64, bool)> {
     if ttl_secs == 0 {
         return None;
     }
@@ -711,17 +760,21 @@ fn read_probe_cache(dir: &Path, now_secs: u64, ttl_secs: u64) -> Option<f64> {
         return None;
     }
     let age = now_secs.checked_sub(cached.ts)?;
-    if age > ttl_secs {
-        return None;
-    }
     if !cached.rate_bps.is_finite() || cached.rate_bps < WRITE_RATE_FLOOR {
         return None;
     }
-    Some(cached.rate_bps)
+    if cached.healthy {
+        if cached.rate_bps < HEALTHY_DEFAULT_PROBE_FLOOR_BPS || age > ttl_secs {
+            return None;
+        }
+    } else if degraded_cooldown_secs == 0 || age > degraded_cooldown_secs {
+        return None;
+    }
+    Some((cached.rate_bps, cached.healthy))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn write_probe_cache(dir: &Path, rate_bps: f64, now_secs: u64) {
+fn write_probe_cache(dir: &Path, rate_bps: f64, healthy: bool, now_secs: u64) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let Some((dev, ino)) = dir_dev_ino(dir) else {
@@ -732,6 +785,7 @@ fn write_probe_cache(dir: &Path, rate_bps: f64, now_secs: u64) {
         dev,
         ino,
         rate_bps,
+        healthy,
         ts: now_secs,
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
@@ -778,13 +832,14 @@ fn open_direct_probe_file(path: &Path) -> Result<std::fs::File, String> {
 
 /// Fast single-sector uncached open + write + readback (without `sync_all`) used when reusing a
 /// cached probe rate: confirms the filesystem still supports direct I/O without paying the full
-/// `PROBE_BYTES` + `fsync` cost on every model switch.
+/// `PROBE_BYTES` + `fsync` cost on every model switch, returning wall latency in milliseconds.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn verify_direct_io_sector(dir: &Path) -> Result<(), String> {
+fn verify_direct_io_sector(dir: &Path) -> Result<f64, String> {
     use std::os::unix::fs::FileExt;
     let sector = SECTOR as usize;
     let path = dir.join(format!(".direct-probe-check-{}", std::process::id()));
-    let outcome = (|| -> Result<(), String> {
+    let began = Instant::now();
+    let outcome = (|| -> Result<f64, String> {
         let file = open_direct_probe_file(&path)?;
         let mut backing = vec![0u8; sector * 2];
         let skip = (sector - backing.as_ptr() as usize % sector) % sector;
@@ -801,7 +856,7 @@ fn verify_direct_io_sector(dir: &Path) -> Result<(), String> {
         if buffer != expected.as_slice() {
             return Err("an uncached read returned other bytes than were written".into());
         }
-        Ok(())
+        Ok(began.elapsed().as_secs_f64() * 1000.0)
     })();
     let _ = std::fs::remove_file(&path);
     outcome
@@ -847,26 +902,113 @@ fn probe_direct_io(dir: &Path) -> Result<f64, String> {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn probe_direct_io_cached(dir: &Path) -> Result<f64, String> {
-    probe_direct_io_with(dir, now_unix_secs(), probe_cache_ttl_secs()).map(|(rate, _)| rate)
+    let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+    let began = profile.then(Instant::now);
+    let outcome = probe_direct_io_with(
+        dir,
+        now_unix_secs(),
+        probe_cache_ttl_secs(),
+        probe_degraded_cooldown_secs(),
+        probe_sector_warn_ms(),
+    )?;
+    if let Some(began) = began {
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        eprintln!(
+            "fifi: load_profile {}",
+            serde_json::json!({
+                "phase": "kv_disk_probe",
+                "from_cache": outcome.from_cache,
+                "healthy": outcome.healthy,
+                "probe_mib_s": r(outcome.rate_bps / (1024.0 * 1024.0)),
+                "sector_verify_ms": outcome.sector_verify_ms.map(r),
+                "slow_reprobe": outcome.slow_reprobe,
+                "elapsed_ms": r(began.elapsed().as_secs_f64() * 1000.0),
+            })
+        );
+    }
+    Ok(outcome.rate_bps)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn probe_direct_io_with(dir: &Path, now_secs: u64, ttl_secs: u64) -> Result<(f64, bool), String> {
-    if let Some(cached_rate) = read_probe_cache(dir, now_secs, ttl_secs) {
-        return verify_direct_io_sector(dir)
-            .map(|()| (cached_rate, true))
-            .map_err(|reason| {
-                format!(
+fn probe_direct_io_with(
+    dir: &Path,
+    now_secs: u64,
+    ttl_secs: u64,
+    degraded_cooldown_secs: u64,
+    sector_warn_ms: f64,
+) -> Result<ProbeOutcome, String> {
+    probe_direct_io_core(
+        dir,
+        now_secs,
+        ttl_secs,
+        degraded_cooldown_secs,
+        sector_warn_ms,
+        verify_direct_io_sector,
+        probe_direct_io,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_direct_io_core(
+    dir: &Path,
+    now_secs: u64,
+    ttl_secs: u64,
+    degraded_cooldown_secs: u64,
+    sector_warn_ms: f64,
+    sector_check: impl Fn(&Path) -> Result<f64, String>,
+    full_probe: impl Fn(&Path) -> Result<f64, String>,
+) -> Result<ProbeOutcome, String> {
+    let mut sector_verify_ms = None;
+    let mut slow_reprobe = false;
+    if let Some((cached_rate, cached_healthy)) =
+        read_probe_cache(dir, now_secs, ttl_secs, degraded_cooldown_secs)
+    {
+        match sector_check(dir) {
+            Ok(ms) => {
+                sector_verify_ms = Some(ms);
+                if cached_healthy && sector_warn_ms > 0.0 && ms >= sector_warn_ms {
+                    // Healthy seed showed unexpectedly high sector latency: invalidate and
+                    // re-measure live storage. Degraded entries stay on their bounded cooldown
+                    // to avoid probe storms under sustained contention.
+                    let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
+                    slow_reprobe = true;
+                } else {
+                    return Ok(ProbeOutcome {
+                        rate_bps: cached_rate,
+                        from_cache: true,
+                        healthy: cached_healthy,
+                        sector_verify_ms: Some(ms),
+                        slow_reprobe: false,
+                    });
+                }
+            }
+            Err(reason) => {
+                let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
+                return Err(format!(
                     "{} does not support direct I/O ({reason}), which the verified reads need",
                     dir.display()
-                )
-            });
+                ));
+            }
+        }
     }
-    let rate = probe_direct_io(dir)?;
+    let rate = full_probe(dir)?;
+    let healthy = rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS;
     if ttl_secs > 0 {
-        write_probe_cache(dir, rate, now_secs);
+        if healthy {
+            write_probe_cache(dir, rate, true, now_secs);
+        } else if degraded_cooldown_secs > 0 {
+            write_probe_cache(dir, rate, false, now_secs);
+        } else {
+            let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
+        }
     }
-    Ok((rate, false))
+    Ok(ProbeOutcome {
+        rate_bps: rate,
+        from_cache: false,
+        healthy,
+        sector_verify_ms,
+        slow_reprobe,
+    })
 }
 
 /// Synthetic startup direct-I/O probe rate (500 MiB/s) representing healthy NVMe when unit tests
@@ -1082,6 +1224,7 @@ impl KvDisk {
                 recent_saves: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 saved_total: std::sync::atomic::AtomicU64::new(0),
                 probe_rate,
+                runtime_degraded: AtomicBool::new(false),
                 min_free: MIN_FREE_RESERVE,
                 dir,
                 _lock: lock,
@@ -1099,6 +1242,23 @@ impl KvDisk {
         self.probe_rate
     }
 
+    /// Records or clears runtime storage degradation observed on this open handle (write failures
+    /// or sustained slow reads), immediately tightening live concurrency and health reporting.
+    pub(crate) fn set_runtime_degraded(&self, degraded: bool) {
+        self.runtime_degraded.store(degraded, Ordering::Relaxed);
+    }
+
+    /// Whether runtime storage degradation is currently active on this open handle.
+    pub(crate) fn is_runtime_degraded(&self) -> bool {
+        self.runtime_degraded.load(Ordering::Relaxed)
+    }
+
+    /// Removes the persisted `.direct-probe-cache.json` so the next open re-measures live storage
+    /// throughput rather than trusting a stale cached estimate.
+    pub(crate) fn invalidate_probe_cache(&self) {
+        let _ = std::fs::remove_file(self.dir.join(PROBE_CACHE_FILE));
+    }
+
     /// Maximum concurrent background NVMe readers permitted for this drive (`1` on slow/degraded
     /// drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2) on healthy NVMe,
     /// or `1..=READ_WORKERS` when explicitly overridden via `FIFI_ASYNC_DISK_MAX_READERS`).
@@ -1108,7 +1268,7 @@ impl KvDisk {
         {
             return n.clamp(1, READ_WORKERS);
         }
-        if self.probe_rate >= CONCURRENT_READ_RATE_FLOOR {
+        if !self.is_runtime_degraded() && self.probe_rate >= CONCURRENT_READ_RATE_FLOOR {
             DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS)
         } else {
             1

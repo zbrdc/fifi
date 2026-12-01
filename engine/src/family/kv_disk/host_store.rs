@@ -288,6 +288,16 @@ pub(crate) fn plan_tier_explicit(
 const WARMUP_DISK_READ_BYTES_PER_MS: f64 = 400_000.0;
 const DISK_READ_BASE_OVERHEAD_MS: f64 = 12.0;
 const DISK_READ_EWMA_ALPHA: f64 = 0.30;
+/// Faster downward EWMA adaptation applied once sustained read degradation is detected.
+const DEGRADED_READ_EWMA_ALPHA: f64 = 0.50;
+/// Read throughput floor (220 MB/s, corresponding to `HEALTHY_DEFAULT_PROBE_FLOOR_BPS * 2.2`)
+/// below which consecutive slow restores are classified as sustained storage degradation.
+const DEGRADED_READ_BYTES_PER_MS: f64 = 220_000.0;
+/// Consecutive degraded reads required before invalidating the persisted probe cache and
+/// stepping down live concurrency (hysteresis against single transient blips).
+const DEGRADED_READ_STREAK_TRIGGER: u32 = 2;
+/// Consecutive healthy reads required to clear runtime storage degradation on a running engine.
+const HEALTHY_READ_STREAK_RECOVERY: u32 = 2;
 const MIN_DISK_READ_BYTES_PER_MS: f64 = 50_000.0;
 const MAX_DISK_READ_BYTES_PER_MS: f64 = 20_000_000.0;
 
@@ -330,6 +340,10 @@ pub(crate) struct HostStoreDisk {
     cost: super::cost::RestoreCostModel,
     /// Number of disk promotion lookups skipped because recomputation was estimated faster.
     cost_skipped: u64,
+    /// Consecutive slow reads observed below `DEGRADED_READ_BYTES_PER_MS` (hysteresis).
+    degraded_read_streak: u32,
+    /// Consecutive healthy reads observed at or above `DEGRADED_READ_BYTES_PER_MS`.
+    healthy_read_streak: u32,
     /// Active off-thread NVMe promotions (bounded by drive health + host RAM admission).
     async_promotes: Vec<AsyncPromoteJob>,
     next_promote_id: u64,
@@ -368,8 +382,8 @@ impl HostStoreDisk {
                         super::HOST_BYTES_ENV
                     );
                 }
-                let warmup_read_bytes_per_ms =
-                    ((cache.probe_rate() / 1_000.0) * 2.2).clamp(600_000.0, 1_800_000.0);
+                let warmup_read_bytes_per_ms = ((cache.probe_rate() / 1_000.0) * 2.2)
+                    .clamp(MIN_DISK_READ_BYTES_PER_MS, 1_800_000.0);
                 let mut disk = Self {
                     tier: DiskTier::new(label, cache, retained),
                     label,
@@ -378,6 +392,8 @@ impl HostStoreDisk {
                     ewma_read_bytes_per_ms: None,
                     cost: super::cost::RestoreCostModel::default(),
                     cost_skipped: 0,
+                    degraded_read_streak: 0,
+                    healthy_read_streak: 0,
                     async_promotes: Vec::new(),
                     next_promote_id: 1,
                 };
@@ -410,26 +426,72 @@ impl HostStoreDisk {
 
     /// Estimates end-to-end NVMe promotion latency (ms, including landing allocation and
     /// verified read) for an entry of `bytes`, using observed wall throughput when calibrated
-    /// or the startup probe-seeded prior beforehand.
+    /// or the startup probe-seeded prior beforehand (capped conservatively if runtime write
+    /// failures have degraded this handle).
     pub(crate) fn estimate_read_ms(&self, bytes: u64) -> f64 {
-        let rate = self
-            .ewma_read_bytes_per_ms
-            .unwrap_or(self.warmup_read_bytes_per_ms)
-            .clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
+        let base_rate = match self.ewma_read_bytes_per_ms {
+            Some(ewma) => ewma,
+            None if self.tier.cache.is_runtime_degraded() => {
+                self.warmup_read_bytes_per_ms.min(DEGRADED_READ_BYTES_PER_MS)
+            }
+            None => self.warmup_read_bytes_per_ms,
+        };
+        let rate = base_rate.clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
         DISK_READ_BASE_OVERHEAD_MS + (bytes as f64) / rate
     }
 
-    fn record_read_sample(&mut self, bytes: u64, ms: f64) {
+    pub(super) fn record_read_sample(&mut self, bytes: u64, ms: f64) {
         self.cost.record_restore_sample(bytes, ms);
         if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
             return;
         }
+        let predicted_ms = self.estimate_read_ms(bytes);
         let sample =
             ((bytes as f64) / ms).clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
-        self.ewma_read_bytes_per_ms = Some(match self.ewma_read_bytes_per_ms {
-            Some(prev) => DISK_READ_EWMA_ALPHA * sample + (1.0 - DISK_READ_EWMA_ALPHA) * prev,
+        let mut invalidated = false;
+        let alpha = if sample < DEGRADED_READ_BYTES_PER_MS {
+            self.degraded_read_streak = self.degraded_read_streak.saturating_add(1);
+            self.healthy_read_streak = 0;
+            if self.degraded_read_streak >= DEGRADED_READ_STREAK_TRIGGER {
+                self.tier.cache.set_runtime_degraded(true);
+                self.tier.cache.invalidate_probe_cache();
+                invalidated = true;
+                DEGRADED_READ_EWMA_ALPHA
+            } else {
+                DISK_READ_EWMA_ALPHA
+            }
+        } else {
+            self.degraded_read_streak = 0;
+            self.healthy_read_streak = self.healthy_read_streak.saturating_add(1);
+            if self.healthy_read_streak >= HEALTHY_READ_STREAK_RECOVERY
+                && self.tier.cache.is_runtime_degraded()
+            {
+                self.tier.cache.set_runtime_degraded(false);
+            }
+            DISK_READ_EWMA_ALPHA
+        };
+        let updated = match self.ewma_read_bytes_per_ms {
+            Some(prev) => alpha * sample + (1.0 - alpha) * prev,
             None => sample,
-        });
+        };
+        self.ewma_read_bytes_per_ms = Some(updated);
+        if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
+            let r = |v: f64| (v * 100.0).round() / 100.0;
+            eprintln!(
+                "fifi: restore_estimator {}",
+                serde_json::json!({
+                    "label": self.label,
+                    "bytes": bytes,
+                    "predicted_ms": r(predicted_ms),
+                    "actual_ms": r(ms),
+                    "error_ms": r(ms - predicted_ms),
+                    "sample_mb_s": r(sample / 1_000.0),
+                    "ewma_mb_s": r(updated / 1_000.0),
+                    "runtime_degraded": self.tier.cache.is_runtime_degraded(),
+                    "cache_invalidated": invalidated,
+                })
+            );
+        }
     }
 
     /// Records an observed prefill throughput sample (`rows` tokens fed in `ms` milliseconds) for

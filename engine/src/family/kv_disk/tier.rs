@@ -44,8 +44,7 @@ const THRASH_EVICTION_THRESHOLD: u64 = 4;
 /// Minimum write throughput (50 MiB/s) required to allow background `Periodic` spills; slower or
 /// severely throttled drives skip periodic intermediates and persist tips only.
 pub(super) const SLOW_DISK_PERIODIC_FLOOR_BPS: f64 = 50.0 * 1024.0 * 1024.0;
-/// Minimum startup probe throughput (100 MiB/s) required to report a drive healthy for default-on.
-pub(super) const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
+pub(super) use super::HEALTHY_DEFAULT_PROBE_FLOOR_BPS;
 
 #[derive(Default)]
 struct ThrashGuard {
@@ -277,11 +276,13 @@ impl DiskTier {
     }
 
     /// Whether this drive meets the healthy throughput and state thresholds for default-on
-    /// disk caching (probe rate >= 100 MiB/s, non-zero quota, not paused or thrash-throttled).
+    /// disk caching (probe rate >= 100 MiB/s, non-zero quota, not paused, runtime-degraded,
+    /// or thrash-throttled).
     pub(crate) fn is_healthy_for_default_enable(&mut self) -> bool {
         let now = Instant::now();
         self.cache.quota_bytes() > 0
             && self.cache.probe_rate() >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS
+            && !self.cache.is_runtime_degraded()
             && !self.paused(now)
             && !self.thrash.in_cooldown(now)
     }
@@ -294,6 +295,9 @@ impl DiskTier {
             Some(_) => {
                 self.paused_until = None;
                 self.failures = 0;
+                if self.cache.probe_rate() >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS {
+                    self.cache.set_runtime_degraded(false);
+                }
                 eprintln!("{label}: kv disk writes resume after the pause");
                 false
             }
@@ -301,12 +305,15 @@ impl DiskTier {
         }
     }
 
-    /// Records one failed write; after `WRITE_FAILURES_BEFORE_PAUSE` in a row drops what waits and
-    /// pauses, with one line instead of one per save.
+    /// Records one failed write; invalidates any cached healthy probe and marks runtime storage
+    /// degraded immediately, and after `WRITE_FAILURES_BEFORE_PAUSE` in a row drops what waits
+    /// and pauses, with one line instead of one per save.
     pub(crate) fn note_failure(&mut self, now: Instant) {
         let label = self.label;
         self.counters.failed += 1;
         self.failures += 1;
+        self.cache.invalidate_probe_cache();
+        self.cache.set_runtime_degraded(true);
         if self.failures >= WRITE_FAILURES_BEFORE_PAUSE && self.paused_until.is_none() {
             self.paused_until = Some(now + WRITE_PAUSE);
             let waiting = self.queued.drain(..).count();

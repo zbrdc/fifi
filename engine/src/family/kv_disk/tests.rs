@@ -1219,27 +1219,28 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
     std::fs::create_dir_all(&root).unwrap();
 
     // Cold probe writes the cache file and reports a fresh measurement.
-    let (rate1, cached1) = probe_direct_io_with(&root, 1_000, 900).unwrap();
-    assert!(!cached1, "first probe must measure fresh");
-    assert!(rate1 >= WRITE_RATE_FLOOR);
+    // Use sector_warn_ms=0 here so real-drive latency spikes don't confound TTL/mismatch checks.
+    let first = probe_direct_io_with(&root, 1_000, 900, 60, 0.0).unwrap();
+    assert!(!first.from_cache, "first probe must measure fresh");
+    assert!(first.rate_bps >= WRITE_RATE_FLOOR);
     assert!(root.join(PROBE_CACHE_FILE).is_file());
 
-    // Within TTL on the same directory dev/ino: reuses the exact cached rate.
-    let (rate2, cached2) = probe_direct_io_with(&root, 1_500, 900).unwrap();
-    assert!(cached2, "second probe inside TTL must hit cache");
-    assert_eq!(rate2, rate1);
+    // Within TTL (and degraded cooldown if scratch disk is momentarily slow): reuses cached rate.
+    let second = probe_direct_io_with(&root, 1_030, 900, 60, 0.0).unwrap();
+    assert!(second.from_cache, "second probe inside window must hit cache");
+    assert_eq!(second.rate_bps, first.rate_bps);
 
     // TTL=0 disables cache reuse and forces a fresh probe.
-    let (_, cached_zero) = probe_direct_io_with(&root, 1_500, 0).unwrap();
-    assert!(!cached_zero, "ttl=0 must bypass probe cache");
+    let zero_ttl = probe_direct_io_with(&root, 1_030, 0, 60, 0.0).unwrap();
+    assert!(!zero_ttl.from_cache, "ttl=0 must bypass probe cache");
 
     // Expired TTL re-probes and refreshes the cache timestamp.
-    let (_, cached_expired) = probe_direct_io_with(&root, 2_000, 900).unwrap();
-    assert!(!cached_expired, "expired cache entry must re-probe");
+    let expired = probe_direct_io_with(&root, 2_000, 900, 60, 0.0).unwrap();
+    assert!(!expired.from_cache, "expired cache entry must re-probe");
 
     // Backward clock jump (now < ts) invalidates the cache entry.
-    let (_, cached_backwards) = probe_direct_io_with(&root, 1_999, 900).unwrap();
-    assert!(!cached_backwards, "future cache timestamp must re-probe");
+    let backwards = probe_direct_io_with(&root, 1_999, 900, 60, 0.0).unwrap();
+    assert!(!backwards.from_cache, "future cache timestamp must re-probe");
 
     // Mismatched dev/ino invalidates the cache entry.
     let (dev, ino) = dir_dev_ino(&root).unwrap();
@@ -1247,30 +1248,32 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         v: PROBE_CACHE_VERSION,
         dev,
         ino: ino.wrapping_add(1),
-        rate_bps: 123_456_789.0,
+        rate_bps: 300.0 * 1024.0 * 1024.0,
+        healthy: true,
         ts: 2_500,
     })
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
-    let (_, cached_wrong_ino) = probe_direct_io_with(&root, 2_501, 900).unwrap();
-    assert!(!cached_wrong_ino, "mismatched inode must invalidate cache");
+    let wrong_ino = probe_direct_io_with(&root, 2_501, 900, 60, 0.0).unwrap();
+    assert!(!wrong_ino.from_cache, "mismatched inode must invalidate cache");
 
     // Corrupt JSON or below-floor rate falls back cleanly to a fresh probe.
     std::fs::write(root.join(PROBE_CACHE_FILE), b"{corrupt").unwrap();
-    let (_, cached_corrupt) = probe_direct_io_with(&root, 2_600, 900).unwrap();
-    assert!(!cached_corrupt, "corrupt probe cache must re-probe");
+    let corrupt = probe_direct_io_with(&root, 2_600, 900, 60, 0.0).unwrap();
+    assert!(!corrupt.from_cache, "corrupt probe cache must re-probe");
 
     let low_rate = serde_json::to_vec(&DirectProbeCache {
         v: PROBE_CACHE_VERSION,
         dev,
         ino,
         rate_bps: WRITE_RATE_FLOOR * 0.5,
+        healthy: true,
         ts: 2_700,
     })
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &low_rate).unwrap();
-    let (_, cached_low) = probe_direct_io_with(&root, 2_701, 900).unwrap();
-    assert!(!cached_low, "below-floor cached rate must re-probe");
+    let low = probe_direct_io_with(&root, 2_701, 900, 60, 0.0).unwrap();
+    assert!(!low.from_cache, "below-floor cached rate must re-probe");
 
     // `KvDisk::open` + `purge` cleans up the probe cache file along with the rest of the dir.
     let cache_dir = dir.path().join("kv_open");
@@ -1291,5 +1294,176 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         std::fs::read_dir(&cache_dir).unwrap().count(),
         0,
         "purge must leave the cache directory empty"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn probe_cache_adaptive_invalidation_cooldown_and_recovery_policy() {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("kv_policy");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mib = 1024.0 * 1024.0;
+    let probes = Cell::new(0usize);
+    let current_rate = Cell::new(400.0 * mib);
+    let sector_ms = Cell::new(1.5f64);
+    let sector_fail = Cell::new(false);
+
+    let run = |now: u64, cooldown: u64| {
+        probe_direct_io_core(
+            &root,
+            now,
+            900,
+            cooldown,
+            50.0,
+            |_| {
+                if sector_fail.get() {
+                    Err("simulated EIO".into())
+                } else {
+                    Ok(sector_ms.get())
+                }
+            },
+            |_| {
+                probes.set(probes.get() + 1);
+                Ok(current_rate.get())
+            },
+        )
+    };
+
+    // 1. Fresh healthy probe caches a healthy startup seed.
+    let o1 = run(1_000, 60).unwrap();
+    assert!(!o1.from_cache && o1.healthy && !o1.slow_reprobe);
+    assert_eq!(probes.get(), 1);
+    let o2 = run(1_300, 60).unwrap();
+    assert!(o2.from_cache && o2.healthy);
+    assert_eq!(probes.get(), 1);
+
+    // 2. Slow sector verification (>= 50 ms) on a healthy seed invalidates and re-probes live
+    //    storage; when live storage is degraded (< 100 MiB/s), it is NOT persisted as healthy.
+    sector_ms.set(75.0);
+    current_rate.set(40.0 * mib);
+    let o3 = run(1_310, 60).unwrap();
+    assert!(!o3.from_cache && !o3.healthy && o3.slow_reprobe);
+    assert_eq!(o3.rate_bps, 40.0 * mib);
+    assert_eq!(probes.get(), 2);
+
+    // 3. Rapid switches during sustained contention inside the 60s degraded cooldown do NOT
+    //    trigger probe storms, even when sector latency stays high.
+    for dt in [1_315, 1_325, 1_350] {
+        let o = run(dt, 60).unwrap();
+        assert!(o.from_cache && !o.healthy && !o.slow_reprobe);
+        assert_eq!(o.rate_bps, 40.0 * mib);
+    }
+    assert_eq!(probes.get(), 2, "must not probe-storm within degraded cooldown");
+
+    // 4. Once cooldown expires (age > 60s), the next open re-probes and observes storage recovery!
+    sector_ms.set(1.2);
+    current_rate.set(450.0 * mib);
+    let o4 = run(1_371, 60).unwrap();
+    assert!(!o4.from_cache && o4.healthy);
+    assert_eq!(o4.rate_bps, 450.0 * mib);
+    assert_eq!(probes.get(), 3);
+
+    // 5. Failed sector verification unlinks the stale probe cache and returns an error.
+    assert!(root.join(PROBE_CACHE_FILE).is_file());
+    sector_fail.set(true);
+    assert!(run(1_380, 60).is_err());
+    assert!(
+        !root.join(PROBE_CACHE_FILE).exists(),
+        "failed sector verification must unlink stale cache"
+    );
+
+    // 6. With degraded_cooldown=0, a degraded fresh probe leaves no persisted cache file.
+    sector_fail.set(false);
+    current_rate.set(35.0 * mib);
+    let o5 = run(1_400, 0).unwrap();
+    assert!(!o5.from_cache && !o5.healthy);
+    assert!(
+        !root.join(PROBE_CACHE_FILE).exists(),
+        "degraded probe with cooldown=0 must not persist a cache file"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("kv_runtime");
+    let resolved = Resolved {
+        dir: cache_dir.clone(),
+        quota_bytes: 1 << 30,
+        host_bytes: None,
+    };
+    let mut disk = HostStoreDisk::open("f3", &resolved, "test", &load("w"), 4).unwrap();
+    // Seed a healthy cache file on disk to verify runtime invalidation regardless of scratch load.
+    let (dev, ino) = dir_dev_ino(&cache_dir).unwrap();
+    let healthy_seed = serde_json::to_vec(&DirectProbeCache {
+        v: PROBE_CACHE_VERSION,
+        dev,
+        ino,
+        rate_bps: 400.0 * 1024.0 * 1024.0,
+        healthy: true,
+        ts: now_unix_secs(),
+    })
+    .unwrap();
+    std::fs::write(cache_dir.join(PROBE_CACHE_FILE), &healthy_seed).unwrap();
+    assert!(cache_dir.join(PROBE_CACHE_FILE).is_file());
+
+    // Calibrate at healthy ~1,000 MB/s (100 MB in 100 ms).
+    let sample_bytes = 100_000_000u64;
+    disk.record_read_sample(sample_bytes, 100.0);
+    let healthy_est = disk.estimate_read_ms(sample_bytes);
+    assert!(healthy_est < 130.0, "expected ~112 ms, got {healthy_est}");
+    assert!(!disk.tier.cache.is_runtime_degraded());
+    assert!(cache_dir.join(PROBE_CACHE_FILE).is_file());
+
+    // 1. Single brief transient slow read (100 MB in 1,000 ms = 100 MB/s) nudges live EWMA
+    //    without tripping runtime_degraded or nuking the persisted healthy cache.
+    disk.record_read_sample(sample_bytes, 1_000.0);
+    let blip_est = disk.estimate_read_ms(sample_bytes);
+    assert!(blip_est > healthy_est, "live estimator must react to slow read");
+    assert!(
+        !disk.tier.cache.is_runtime_degraded(),
+        "single blip must not trip sustained degradation"
+    );
+    assert!(
+        cache_dir.join(PROBE_CACHE_FILE).is_file(),
+        "single blip must not invalidate healthy probe cache"
+    );
+
+    // 2. Second consecutive slow read = sustained degradation: faster EWMA drop,
+    //    runtime_degraded=true (concurrency steps down to 1), and persisted cache invalidated.
+    disk.record_read_sample(sample_bytes, 1_000.0);
+    let degraded_est = disk.estimate_read_ms(sample_bytes);
+    assert!(
+        degraded_est > blip_est * 1.4,
+        "sustained degradation must adapt EWMA downward quickly: blip={blip_est}, degraded={degraded_est}"
+    );
+    assert!(disk.tier.cache.is_runtime_degraded());
+    assert_eq!(disk.tier.cache.max_concurrent_async_reads(), 1);
+    assert!(!disk.is_healthy_for_default_enable());
+    assert!(
+        !cache_dir.join(PROBE_CACHE_FILE).exists(),
+        "sustained read degradation must invalidate persisted probe cache"
+    );
+
+    // 3. Two consecutive healthy reads clear runtime_degraded on the running engine.
+    disk.record_read_sample(sample_bytes, 100.0);
+    assert!(
+        disk.tier.cache.is_runtime_degraded(),
+        "one healthy sample should require hysteresis before clearing"
+    );
+    disk.record_read_sample(sample_bytes, 100.0);
+    assert!(!disk.tier.cache.is_runtime_degraded());
+
+    // 4. Runtime write failure invalidates probe cache and marks handle runtime_degraded.
+    std::fs::write(cache_dir.join(PROBE_CACHE_FILE), &healthy_seed).unwrap();
+    disk.tier.note_failure(Instant::now());
+    assert!(disk.tier.cache.is_runtime_degraded());
+    assert!(
+        !cache_dir.join(PROBE_CACHE_FILE).exists(),
+        "write failure must invalidate persisted probe cache"
     );
 }
