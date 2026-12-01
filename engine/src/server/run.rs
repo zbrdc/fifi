@@ -388,7 +388,8 @@ fn load_sampling_defaults(
 fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), StartupError> {
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     if crate::family::mlx_budget::enabled_with_default(file.engines.iter().any(|entry| {
-        entry.family == inkling2_mini::FAMILY && inkling2_mini::factory::check_backend().is_ok()
+        entry.family == inkling2_mini::FAMILY
+            && inkling2_mini::factory::uses_mlx_backend(&entry.model_dir, entry.context_limit)
     })) && file
         .engines
         .iter()
@@ -633,7 +634,9 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
             &config.model_dir,
             &crate::capability::probe::CompiledBackends::of_this_build(),
         ),
-        inkling2_mini::FAMILY => inkling2_mini::factory::check_backend(),
+        inkling2_mini::FAMILY => {
+            inkling2_mini::factory::check_backend_for_entry(&config.model_dir, config.context_limit)
+        }
         crate::family::step::metal_serve::MELLUM_FAMILY => {
             crate::family::step::metal_serve::check_mellum_backend(config.context_limit).map(|_| ())
         }

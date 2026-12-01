@@ -17,7 +17,7 @@ pub(super) const NATIVE_MLX: bool = cfg!(all(
 ));
 
 pub(crate) fn check_gguf_backend() -> Result<(), EngError> {
-    check_backend()?;
+    check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())?;
     check_enabled(
         ENABLE_GGUF_MLX,
         std::env::var_os(ENABLE_GGUF_MLX).as_deref(),
@@ -29,6 +29,28 @@ pub(crate) fn check_backend() -> Result<(), EngError> {
         return crate::family::step::metal_serve::check_inkling2_mini_metal_backend();
     }
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())
+}
+
+pub(crate) fn check_backend_for_entry(
+    model_dir: &Path,
+    context: Option<u32>,
+) -> Result<(), EngError> {
+    let selection =
+        crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
+    if selection.use_metal() {
+        return crate::family::step::metal_serve::check_inkling2_mini_metal_backend();
+    }
+    check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())
+}
+
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn uses_mlx_backend(model_dir: &Path, context: Option<u32>) -> bool {
+    let use_metal = crate::family::step::metal_serve::inkling2_mini_metal_selection(
+        model_dir,
+        context,
+    )
+    .is_ok_and(|selection| selection.use_metal());
+    !use_metal && check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref()).is_ok()
 }
 
 fn check_backend_with(native: bool, setting: Option<&OsStr>) -> Result<(), EngError> {
@@ -65,17 +87,25 @@ pub(crate) fn start_engine(
     context: Option<u32>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    if crate::family::step::metal_serve::inkling2_mini_metal_selected_from_env()? {
+    let selection =
+        crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
+    if selection.use_metal() {
         crate::family::step::metal_serve::check_inkling2_mini_metal_backend()?;
         let context = context_limit(context)?;
         return crate::family::step::metal_serve::start_inkling2_mini_entry(
             model_dir,
             tokenizer_dir,
             context,
+            selection,
             ready_note,
         );
     }
-    check_backend()?;
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    eprintln!(
+        "Inkling 2 Mini: native Metal not selected ({}); using MLX backend",
+        selection.label()
+    );
+    check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())?;
     let context = context_limit(context)?;
     launch(model_dir, tokenizer_dir, context, ready_note)
 }

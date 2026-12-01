@@ -2,12 +2,14 @@
 //! [`crate::family::inkling2::CpuForward`], and the shared [`crate::family::executor::SerialDecode`]
 //! executor.
 //!
-//! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`) and Mellum 2.1
-//! (`mellum2_1`) GGUF workloads through 32K (`<= 32_768`) promote to native Metal by default on
-//! the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), with explicit rollback via
-//! `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0`. Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`),
-//! Mellum 2.1 above 32K, non-M4-Max Apple Silicon hardware, and Inkling 2 Mini
-//! (`FIFI_INKLING2_MINI_METAL=1`) remain opt-in while MLX stays the default fallback.
+//! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`), Mellum 2.1
+//! (`mellum2_1`) GGUF workloads through 32K (`<= 32_768`), and qualified Inkling 2 Mini
+//! (`inkling2_mini`) safetensors workloads through 32K (`<= 32_768`) promote to native Metal by
+//! default on the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), with explicit
+//! rollback via `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` / `FIFI_INKLING2_MINI_METAL=0`.
+//! Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`), Mellum 2.1 or Inkling 2 Mini above 32K,
+//! non-M4-Max Apple Silicon hardware, and unsupported checkpoint formats or geometries remain
+//! opt-in while MLX stays the default fallback.
 
 use crate::EngError;
 use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
@@ -29,6 +31,11 @@ pub(crate) const METAL_MELLUM_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// Contexts above 32,768 up to [`METAL_MELLUM_MAX_CONTEXT_LIMIT`] remain explicit opt-in via
 /// `FIFI_MELLUM_METAL=1`.
 pub(crate) const METAL_MELLUM_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
+
+/// Maximum context limit qualified for default-on Inkling 2 Mini native Metal serving on M4 Max.
+/// Contexts above 32,768 retain the existing compatible backend unless explicitly opted in via
+/// `FIFI_INKLING2_MINI_METAL=1`.
+pub(crate) const METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
 /// Maximum native context limit admitted by the Mellum 2.1 native Metal serving launcher.
 pub(crate) const METAL_MELLUM_MAX_CONTEXT_LIMIT: u32 = 131_072;
@@ -634,14 +641,229 @@ pub(crate) fn check_mellum_backend(
     check_mellum_selection(selection)
 }
 
-/// Returns `true` when `FIFI_INKLING2_MINI_METAL=1` opts into native Metal serving for Inkling 2
-/// Mini. Strictly default-OFF (`false`) when unset or `0`.
+/// Backend selection result for Inkling 2 Mini (`inkling2_mini`) serving on Apple Silicon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InklingMetalSelection {
+    /// Explicit `FIFI_INKLING2_MINI_METAL=1` opt-in.
+    ExplicitOptIn,
+    /// Automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 32,768`
+    /// context, qualified Inkling 2 Mini safetensors format and geometry).
+    QualifiedM4MaxDefault,
+    /// Explicit `FIFI_INKLING2_MINI_METAL=0` rollback to the existing MLX backend.
+    ExplicitRollback,
+    /// Retain the existing compatible backend (MLX) by default.
+    FallbackMlx(&'static str),
+}
+
+impl InklingMetalSelection {
+    pub(crate) fn use_metal(self) -> bool {
+        matches!(self, Self::ExplicitOptIn | Self::QualifiedM4MaxDefault)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ExplicitOptIn => "explicit FIFI_INKLING2_MINI_METAL=1",
+            Self::QualifiedM4MaxDefault => {
+                "default-on [qualified M4 Max; set FIFI_INKLING2_MINI_METAL=0 to roll back to MLX]"
+            }
+            Self::ExplicitRollback => "explicit rollback FIFI_INKLING2_MINI_METAL=0",
+            Self::FallbackMlx(why) => why,
+        }
+    }
+}
+
+/// Verifies that `model_dir` holds a qualified Inkling 2 Mini safetensors checkpoint with the
+/// fixed-loop geometry supported by the native Metal resident path (NOT GGUF or an unsupported
+/// architecture/head geometry).
+pub(crate) fn is_qualified_inkling2_mini_safetensors(model_dir: &Path) -> bool {
+    if !model_dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(model_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            return false;
+        }
+    }
+    if !model_dir.join("model-00001-of-00001.safetensors").is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let model_type_ok = cfg.get("model_type").and_then(|v| v.as_str()) == Some("inkling2_loop");
+    let arch_ok = cfg
+        .get("architectures")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str() == Some("Inkling2LoopForConditionalGeneration"))
+        });
+    let Some(tc) = cfg.get("text_config").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let u64_eq = |key: &str, expected: u64| tc.get(key).and_then(|v| v.as_u64()) == Some(expected);
+    let Some(lc) = tc.get("loop_config").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let loop_ok = lc.get("core_start").and_then(|v| v.as_u64()) == Some(6)
+        && lc.get("core_end").and_then(|v| v.as_u64()) == Some(18)
+        && lc.get("num_passes").and_then(|v| v.as_u64()) == Some(3)
+        && lc.get("is_varloop").and_then(|v| v.as_bool()) == Some(false);
+    model_type_ok
+        && arch_ok
+        && tc.get("model_type").and_then(|v| v.as_str()) == Some("inkling2_loop_text")
+        && u64_eq("hidden_size", 2304)
+        && u64_eq("num_hidden_layers", 24)
+        && u64_eq("num_attention_heads", 24)
+        && u64_eq("num_key_value_heads", 8)
+        && u64_eq("head_dim", 128)
+        && u64_eq("swa_num_attention_heads", 24)
+        && u64_eq("swa_num_key_value_heads", 8)
+        && u64_eq("swa_head_dim", 128)
+        && u64_eq("d_rel", 16)
+        && u64_eq("rel_extent", 1024)
+        && u64_eq("sliding_window_size", 1024)
+        && u64_eq("sconv_kernel_size", 4)
+        && u64_eq("n_routed_experts", 128)
+        && u64_eq("num_experts_per_tok", 8)
+        && u64_eq("intermediate_size", 1152)
+        && loop_ok
+}
+
+/// Pure backend selection policy for Inkling 2 Mini (`inkling2_mini`) native Metal serving:
+/// - `FIFI_INKLING2_MINI_METAL=1`: explicit opt-in on Apple Silicon `native-metal` builds
+///   (refused if `native-metal` is not compiled).
+/// - `FIFI_INKLING2_MINI_METAL=0`: explicit rollback to the existing MLX backend on all hardware
+///   and contexts.
+/// - Unset/empty: promote to native Metal automatically only when `native-metal` is compiled,
+///   `effective_context_limit <= 32_768`, the checkpoint is a qualified Inkling 2 Mini
+///   safetensors directory with supported geometry, and the host matches the qualified Apple
+///   M4 Max profile (`>= 28 GiB` working set). All other configurations retain the existing
+///   compatible backend unchanged.
+pub(crate) fn resolve_inkling2_mini_metal_selection(
+    native_metal: bool,
+    env_flag: Option<&str>,
+    is_qualified_safetensors: bool,
+    effective_context_limit: u32,
+    device_profile: Option<(&str, usize)>,
+) -> Result<InklingMetalSelection, EngError> {
+    match env_flag.map(str::trim) {
+        Some("1") => {
+            check_inkling2_mini_metal_backend_with(native_metal)?;
+            Ok(InklingMetalSelection::ExplicitOptIn)
+        }
+        Some("0") => Ok(InklingMetalSelection::ExplicitRollback),
+        None | Some("") => {
+            if !native_metal {
+                return Ok(InklingMetalSelection::FallbackMlx(
+                    "native-metal feature not compiled",
+                ));
+            }
+            if effective_context_limit > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT {
+                return Ok(InklingMetalSelection::FallbackMlx(
+                    "context above 32,768 requires explicit FIFI_INKLING2_MINI_METAL=1",
+                ));
+            }
+            if !is_qualified_safetensors {
+                return Ok(InklingMetalSelection::FallbackMlx(
+                    "checkpoint is not qualified Inkling 2 Mini safetensors geometry",
+                ));
+            }
+            let Some((device_name, working_set_bytes)) = device_profile else {
+                return Ok(InklingMetalSelection::FallbackMlx(
+                    "Metal device unavailable",
+                ));
+            };
+            if device_name.contains("M4 Max")
+                && working_set_bytes >= METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES
+            {
+                Ok(InklingMetalSelection::QualifiedM4MaxDefault)
+            } else {
+                Ok(InklingMetalSelection::FallbackMlx(
+                    "device outside qualified M4 Max >= 28 GiB profile",
+                ))
+            }
+        }
+        Some(other) => Err(EngError::BadRequest(format!(
+            "engine config: FIFI_INKLING2_MINI_METAL must be 0 or 1, got {other:?}"
+        ))),
+    }
+}
+
+/// Evaluates the Inkling 2 Mini native Metal selection policy for the live process, checkpoint
+/// path, and effective context limit.
+pub(crate) fn inkling2_mini_metal_selection(
+    model_dir: &Path,
+    context_limit: Option<u32>,
+) -> Result<InklingMetalSelection, EngError> {
+    let native_metal = cfg!(all(
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ));
+    let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
+    let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let effective_context = context_limit.unwrap_or(crate::family::inkling2_mini::DEFAULT_CONTEXT);
+    // Fast-path explicit env overrides, non-Metal builds, and contexts above 32K without probing disk or Metal.
+    if trimmed.is_some()
+        || !native_metal
+        || effective_context > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT
+    {
+        return resolve_inkling2_mini_metal_selection(
+            native_metal,
+            trimmed,
+            false,
+            effective_context,
+            None,
+        );
+    }
+    let qualified_safetensors = is_qualified_inkling2_mini_safetensors(model_dir);
+    if !qualified_safetensors {
+        return resolve_inkling2_mini_metal_selection(
+            native_metal,
+            None,
+            false,
+            effective_context,
+            None,
+        );
+    }
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    let profile = crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
+        let name = ctx.device_name().ok()?;
+        let working_set = ctx.recommended_max_working_set_size().ok()?;
+        Some((name, working_set))
+    });
+    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+    let profile: Option<(String, usize)> = None;
+    resolve_inkling2_mini_metal_selection(
+        native_metal,
+        None,
+        true,
+        effective_context,
+        profile.as_ref().map(|(n, w)| (n.as_str(), *w)),
+    )
+}
+
+/// Returns `true` when `FIFI_INKLING2_MINI_METAL=1` explicitly opts into native Metal serving for
+/// Inkling 2 Mini (used by callers without a checkpoint path or context limit).
 pub(crate) fn inkling2_mini_metal_selected_from_env() -> Result<bool, EngError> {
     let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
     parse_opt_in_flag("FIFI_INKLING2_MINI_METAL", raw.as_deref())
 }
 
-/// Validates that this build supports opt-in native Metal serving for Inkling 2 Mini.
+/// Validates that this build supports native Metal serving for Inkling 2 Mini.
 pub(crate) fn check_inkling2_mini_metal_backend() -> Result<(), EngError> {
     check_inkling2_mini_metal_backend_with(cfg!(all(
         feature = "native-metal",
@@ -765,6 +987,7 @@ pub(crate) fn start_inkling2_mini_entry(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context: u32,
+    selection: InklingMetalSelection,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use crate::family::executor::SerialDecode;
@@ -777,6 +1000,7 @@ pub(crate) fn start_inkling2_mini_entry(
     let eos = bundle.eos_token_ids().to_vec();
     let vocab_size = bundle.vocab_size();
     let root = model_dir.to_path_buf();
+    let selection_label = selection.label();
 
     let engine = spawn_engine_noted(64, ready_note, move |stages| {
         stages.begin("opening Inkling 2 Mini Metal weights");
@@ -791,7 +1015,7 @@ pub(crate) fn start_inkling2_mini_entry(
         let (live_bytes, live_buffers) = forward.metal_stats();
         let sampler_vocab = forward.vocab_size() as usize;
         eprintln!(
-            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, metal_live_mib={:.1}, metal_buffers={live_buffers})",
+            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers})",
             root.display(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
@@ -809,6 +1033,7 @@ pub(crate) fn start_inkling2_mini_entry(
     _model_dir: &Path,
     _tokenizer_dir: &Path,
     _context: u32,
+    _selection: InklingMetalSelection,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_inkling2_mini_metal_backend()?;
@@ -909,6 +1134,175 @@ mod tests {
 
         assert!(check_inkling2_mini_metal_backend_with(false).is_err());
         assert!(check_inkling2_mini_metal_backend_with(true).is_ok());
+    }
+
+    #[test]
+    fn inkling_metal_default_selection_policy_and_rollback() {
+        let m4_max = Some(("Apple M4 Max", 31usize << 30));
+        let m4_max_28g = Some(("Apple M4 Max", 28usize << 30));
+        let m4_max_low_mem = Some(("Apple M4 Max", 27usize << 30));
+        let m4_pro = Some(("Apple M4 Pro", 36usize << 30));
+        let m4_mini = Some(("Apple M4", 16usize << 30));
+        let m3_max = Some(("Apple M3 Max", 36usize << 30));
+
+        // 1. Qualified safetensors + M4 Max >= 28 GiB + context <= 32,768 -> default-on when unset/empty.
+        for (label, flag, ctx, dev) in [
+            ("unset 1K M4 Max 31G", None, 1_024, m4_max),
+            ("empty 32K M4 Max 31G", Some(""), 32_768, m4_max),
+            ("unset 32K M4 Max 28G", None, 32_768, m4_max_28g),
+        ] {
+            let sel = resolve_inkling2_mini_metal_selection(true, flag, true, ctx, dev)
+                .expect(label);
+            assert_eq!(sel, InklingMetalSelection::QualifiedM4MaxDefault, "{label}");
+            assert!(sel.use_metal(), "{label}");
+        }
+
+        // 2. Explicit FIFI_INKLING2_MINI_METAL=0 rolls back to MLX on all profiles and builds.
+        for (native, ctx, dev) in [
+            (true, 32_768, m4_max),
+            (true, 1_024, m4_max),
+            (false, 32_768, None),
+        ] {
+            let sel = resolve_inkling2_mini_metal_selection(native, Some("0"), true, ctx, dev)
+                .expect("rollback");
+            assert_eq!(sel, InklingMetalSelection::ExplicitRollback);
+            assert!(!sel.use_metal());
+        }
+
+        // 3. Explicit FIFI_INKLING2_MINI_METAL=1 opts in on supported native-metal builds (incl. >32K / other SKUs),
+        //    and refuses when native-metal is not compiled.
+        assert_eq!(
+            resolve_inkling2_mini_metal_selection(true, Some("1"), true, 65_536, m4_mini)
+                .expect("opt-in 64K"),
+            InklingMetalSelection::ExplicitOptIn
+        );
+        assert_eq!(
+            resolve_inkling2_mini_metal_selection(true, Some("1"), false, 32_768, m3_max)
+                .expect("opt-in explicit"),
+            InklingMetalSelection::ExplicitOptIn
+        );
+        assert!(resolve_inkling2_mini_metal_selection(false, Some("1"), true, 32_768, None).is_err());
+
+        // 4. Invalid env flag is rejected.
+        assert!(resolve_inkling2_mini_metal_selection(true, Some("yes"), true, 32_768, m4_max).is_err());
+
+        // 5. Guardrails: non-Metal build, context > 32,768, unsupported format/geometry,
+        //    working set < 28 GiB, non-M4-Max SKU, or missing device retain existing MLX default.
+        for (label, native, qualified_sf, ctx, dev) in [
+            ("non-metal build", false, true, 32_768, m4_max),
+            ("context 32,769", true, true, 32_769, m4_max),
+            ("context 65,536", true, true, 65_536, m4_max),
+            ("unsupported format or geometry", true, false, 32_768, m4_max),
+            ("M4 Max < 28 GiB", true, true, 32_768, m4_max_low_mem),
+            ("M4 Pro 36 GiB", true, true, 32_768, m4_pro),
+            ("M4 16 GiB", true, true, 32_768, m4_mini),
+            ("M3 Max 36 GiB", true, true, 32_768, m3_max),
+            ("Metal device unavailable", true, true, 32_768, None),
+        ] {
+            let sel = resolve_inkling2_mini_metal_selection(native, None, qualified_sf, ctx, dev)
+                .expect(label);
+            assert!(
+                matches!(sel, InklingMetalSelection::FallbackMlx(_)),
+                "expected FallbackMlx for {label}, got {sel:?}"
+            );
+            assert!(!sel.use_metal(), "{label}");
+        }
+    }
+
+    #[test]
+    fn inkling_metal_format_and_geometry_qualification_check() {
+        let base = std::env::temp_dir().join(format!(
+            "fifi_inkling_qual_fmt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let valid_cfg = serde_json::json!({
+            "model_type": "inkling2_loop",
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "swa_num_attention_heads": 24,
+                "swa_num_key_value_heads": 8,
+                "swa_head_dim": 128,
+                "d_rel": 16,
+                "rel_extent": 1024,
+                "sliding_window_size": 1024,
+                "sconv_kernel_size": 4,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "intermediate_size": 1152,
+                "loop_config": {
+                    "core_start": 6,
+                    "core_end": 18,
+                    "num_passes": 3,
+                    "is_varloop": false
+                }
+            }
+        });
+
+        // Qualified safetensors directory passes.
+        let ok_dir = base.join("valid_sf");
+        std::fs::create_dir_all(&ok_dir).expect("mkdir valid_sf");
+        std::fs::write(ok_dir.join("config.json"), valid_cfg.to_string()).expect("write cfg");
+        std::fs::write(ok_dir.join("model-00001-of-00001.safetensors"), b"").expect("write shard");
+        assert!(is_qualified_inkling2_mini_safetensors(&ok_dir));
+
+        // Direct GGUF file is rejected.
+        let gguf_file = base.join("inkling.gguf");
+        std::fs::write(&gguf_file, b"GGUF").expect("write gguf");
+        assert!(!is_qualified_inkling2_mini_safetensors(&gguf_file));
+
+        // Directory containing a GGUF file is rejected even with valid config.json + shard.
+        let gguf_dir = base.join("gguf_dir");
+        std::fs::create_dir_all(&gguf_dir).expect("mkdir gguf_dir");
+        std::fs::write(gguf_dir.join("config.json"), valid_cfg.to_string()).expect("write cfg");
+        std::fs::write(gguf_dir.join("model-00001-of-00001.safetensors"), b"").expect("write shard");
+        std::fs::write(gguf_dir.join("model.gguf"), b"GGUF").expect("write gguf");
+        assert!(!is_qualified_inkling2_mini_safetensors(&gguf_dir));
+
+        // Missing safetensors shard is rejected.
+        let no_shard = base.join("no_shard");
+        std::fs::create_dir_all(&no_shard).expect("mkdir no_shard");
+        std::fs::write(no_shard.join("config.json"), valid_cfg.to_string()).expect("write cfg");
+        assert!(!is_qualified_inkling2_mini_safetensors(&no_shard));
+
+        // Unsupported geometry (head_dim != 128) is rejected.
+        let bad_hd = base.join("bad_head_dim");
+        std::fs::create_dir_all(&bad_hd).expect("mkdir bad_hd");
+        let mut cfg_bad_hd = valid_cfg.clone();
+        cfg_bad_hd["text_config"]["head_dim"] = serde_json::json!(64);
+        std::fs::write(bad_hd.join("config.json"), cfg_bad_hd.to_string()).expect("write cfg");
+        std::fs::write(bad_hd.join("model-00001-of-00001.safetensors"), b"").expect("write shard");
+        assert!(!is_qualified_inkling2_mini_safetensors(&bad_hd));
+
+        // Variable-loop architecture (is_varloop = true) is rejected.
+        let varloop = base.join("varloop");
+        std::fs::create_dir_all(&varloop).expect("mkdir varloop");
+        let mut cfg_varloop = valid_cfg.clone();
+        cfg_varloop["text_config"]["loop_config"]["is_varloop"] = serde_json::json!(true);
+        std::fs::write(varloop.join("config.json"), cfg_varloop.to_string()).expect("write cfg");
+        std::fs::write(varloop.join("model-00001-of-00001.safetensors"), b"").expect("write shard");
+        assert!(!is_qualified_inkling2_mini_safetensors(&varloop));
+
+        // Wrong model_type is rejected.
+        let wrong_type = base.join("wrong_type");
+        std::fs::create_dir_all(&wrong_type).expect("mkdir wrong_type");
+        let mut cfg_wrong = valid_cfg;
+        cfg_wrong["model_type"] = serde_json::json!("qwen35moe");
+        std::fs::write(wrong_type.join("config.json"), cfg_wrong.to_string()).expect("write cfg");
+        std::fs::write(wrong_type.join("model-00001-of-00001.safetensors"), b"")
+            .expect("write shard");
+        assert!(!is_qualified_inkling2_mini_safetensors(&wrong_type));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
