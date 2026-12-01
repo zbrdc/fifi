@@ -480,10 +480,7 @@ impl ArenaStateSlot {
     /// Whether `self` holds position-indexed cache rows left in place under the valid length on
     /// in-memory boundary resume (`QsaK`, `QsaV`, `QsaIndexKeys`).
     pub(crate) const fn is_position_state(self) -> bool {
-        matches!(
-            self,
-            Self::QsaK(_) | Self::QsaV(_) | Self::QsaIndexKeys(_)
-        )
+        matches!(self, Self::QsaK(_) | Self::QsaV(_) | Self::QsaIndexKeys(_))
     }
 }
 
@@ -536,8 +533,14 @@ impl QsaIndexerSpec {
     }
 
     /// Bytes of the open-block raw-key ring `f32 [ratio][idx_dim]`.
+    ///
+    /// When `ratio == 1`, every position is stored directly in `index_keys` so no partial open
+    /// block exists and the raw-key ring is empty (`0` bytes).
     pub(crate) fn raw_ring_bytes(self) -> Result<usize, EngError> {
         self.validate()?;
+        if self.ratio == 1 {
+            return Ok(0);
+        }
         let floats = checked_mul(
             self.ratio as usize,
             self.idx_dim as usize,
@@ -1649,7 +1652,8 @@ impl StepStateLayout {
         }
 
         let expected_extra_aligned = align_up(self.extra_fixed.bytes, self.align)?;
-        if self.extra_fixed.offset != cursor || self.extra_fixed.aligned_bytes != expected_extra_aligned
+        if self.extra_fixed.offset != cursor
+            || self.extra_fixed.aligned_bytes != expected_extra_aligned
         {
             return Err(EngError::MemoryPlan(
                 "step state layout: extra_fixed span drifted from expected bounds".to_owned(),
@@ -1808,7 +1812,8 @@ impl StepStateLayout {
             expected_extra_aligned,
             "verify fixed slab",
         )?;
-        let expected_total = checked_add(expected_fixed_slab, expected_kv_slab, "verify total slab")?;
+        let expected_total =
+            checked_add(expected_fixed_slab, expected_kv_slab, "verify total slab")?;
         if self.kv_exact_bytes != expected_kv_exact
             || self.kv_slab_bytes != expected_kv_slab
             || self.qsa_raw_rings_bytes != expected_qsa_raw_rings
@@ -3147,9 +3152,38 @@ mod tests {
 
         let shape = super::super::snapshot::SnapshotShape::from_layout(&layout, 0).unwrap();
         // Snapshot at 4,097 positions rounds QSA indexer blocks up to 1,025 per QSA visit.
-        let expected_at_4097 = 117_669_888
-            + (368_640 + 12 * 2_048)
-            + 12 * (2 * 4_097 * 2 * 256 * 2 + 1_025 * 128 * 4);
+        let expected_at_4097 =
+            117_669_888 + (368_640 + 12 * 2_048) + 12 * (2 * 4_097 * 2 * 256 * 2 + 1_025 * 128 * 4);
         assert_eq!(shape.bytes(4_097).unwrap(), expected_at_4097);
+    }
+
+    #[test]
+    fn qsa_indexer_ratio_one_has_zero_raw_ring_for_mlx_raw_indexer_keys() {
+        let indexer = QsaIndexerSpec::new(1, 128).unwrap();
+        assert_eq!(indexer.cap_blocks(0), 0);
+        assert_eq!(indexer.cap_blocks(4_097), 4_097);
+        assert_eq!(indexer.index_key_bytes(4_097).unwrap(), 4_097 * 128 * 4);
+        assert_eq!(indexer.raw_ring_bytes().unwrap(), 0);
+
+        let qsa_spec = AttentionSpec::uniform(
+            KvFormat::F32,
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            },
+            None,
+        )
+        .with_indexer(indexer);
+
+        let layout = StepStateLayout::builder(32_768)
+            .extra_fixed_bytes(368_640)
+            .push_attention(qsa_spec)
+            .finalize()
+            .unwrap();
+        assert_eq!(layout.qsa_raw_rings_bytes(), 0);
+        assert_eq!(layout.extra_fixed().bytes, 368_640);
+        let expected_per_pos: u64 = (2 * 256 * 2 + 128) * 4;
+        assert_eq!(layout.kv_bytes_per_position().unwrap(), expected_per_pos);
+        assert_eq!(layout.kv_exact_bytes(), 32_768 * expected_per_pos as usize);
     }
 }

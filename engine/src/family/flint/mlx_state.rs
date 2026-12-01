@@ -1,13 +1,75 @@
 //! Single-sequence Flint cache. Absolute positions own visibility; slots only own storage.
 
-use super::config::FULL_LAYERS;
+use super::config::{FULL_LAYERS, LAYERS, PREFILL_FLASH_HEAD_DIM};
 #[cfg(test)]
 use super::{factory::context_limit, reference::ChunkWindow};
-use crate::EngError;
+use crate::{
+    EngError,
+    family::{
+        kv_format::{KvFormat, KvRowShape},
+        step::{
+            layout::{AttentionSpec, PositionEncoding, SlidingWindow, StepStateLayout},
+            snapshot::SnapshotShape,
+        },
+    },
+};
 #[cfg(test)]
 use std::ops::Range;
 
 pub(super) const WINDOW: u32 = 513;
+const HEADS_KV: u64 = 4;
+const HEAD_DIM: u64 = PREFILL_FLASH_HEAD_DIM as u64;
+const ROPE_THETA: f32 = 10_000.0;
+
+/// Builds the canonical [`StepStateLayout`] for Flint MLX at `full_capacity` full-attention rows.
+///
+/// Maps all 49 layers in model order: the 14 [`FULL_LAYERS`] visits as full-context BF16 caches
+/// and the 35 local attention visits as BF16 [`SlidingWindow`] rings (`window = 513`,
+/// `ring_capacity = 513`, `slack = 0`), binding Flint's local RoPE parameters into
+/// [`PositionEncoding`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "canonical MLX snapshot path pending default promotion"
+    )
+)]
+pub(in crate::family::flint) fn mlx_step_state_layout(
+    full_capacity: usize,
+) -> Result<StepStateLayout, EngError> {
+    if full_capacity > CONTEXT_CEILING as usize {
+        return Err(EngError::BadRequest(format!(
+            "Flint context limit {full_capacity} exceeds the model ceiling {CONTEXT_CEILING}"
+        )));
+    }
+    let row_shape = KvRowShape {
+        heads_kv: HEADS_KV,
+        head_dim: HEAD_DIM,
+    };
+    let swa = SlidingWindow::new(WINDOW as usize, 0, WINDOW as usize)?;
+    let mut builder = StepStateLayout::builder(full_capacity).position_encoding(
+        PositionEncoding::rotary(HEAD_DIM as usize, ROPE_THETA, 1.0, 0, [0, 0, 0], None),
+    );
+    for layer in 0..LAYERS {
+        let sliding = (!FULL_LAYERS.contains(&(layer as u64))).then_some(swa);
+        builder =
+            builder.push_attention(AttentionSpec::uniform(KvFormat::Bf16, row_shape, sliding));
+    }
+    builder.finalize()
+}
+
+/// Derives the canonical [`SnapshotShape`] for Flint MLX from [`mlx_step_state_layout`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "canonical MLX snapshot path pending default promotion"
+    )
+)]
+pub(in crate::family::flint) fn mlx_canonical_snapshot_shape() -> Result<SnapshotShape, EngError> {
+    let layout = mlx_step_state_layout(WINDOW as usize)?;
+    SnapshotShape::from_layout(&layout, 0)
+}
 
 /// KV-plane copy accounting (test builds only): every potentially-copying
 /// plane op records its site, whether the layer is window-bounded (SWA), the
@@ -194,11 +256,13 @@ impl ChunkCachePlan {
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod native {
     use super::*;
-    #[cfg(test)]
-    use crate::tensor::Tensor;
     use crate::{
+        family::{
+            kv_disk::{cut_rows, pad_rows},
+            step::{layout::ring_cell_runs, snapshot::StateSnapshot},
+        },
         kernels::MlxKernels,
-        tensor::{Dtype, ExecutionTensor},
+        tensor::{Dtype, ExecutionTensor, Tensor},
     };
 
     pub(in crate::family::flint) struct Plane {
@@ -319,6 +383,233 @@ mod native {
     impl PrefixSnapshot {
         pub(in crate::family::flint) fn charged_bytes(&self) -> u64 {
             snapshot_charged_bytes(self)
+        }
+
+        /// Exports this device-authoritative Flint MLX snapshot into a canonical [`StateSnapshot`]
+        /// ordered by [`mlx_canonical_snapshot_shape`]. Full-attention layers emit rows `0..pos`
+        /// and sliding-window layers unwrap their circular `WINDOW = 513` rings into chronological
+        /// order `first_stored_row..pos` via [`ring_cell_runs`]. Reads device buffers on demand
+        /// without retaining a permanent host copy.
+        #[cfg_attr(
+            not(test),
+            allow(
+                dead_code,
+                reason = "canonical MLX snapshot path pending default promotion"
+            )
+        )]
+        pub(in crate::family::flint) fn to_canonical_snapshot(
+            &self,
+            k: &mut MlxKernels,
+        ) -> Result<StateSnapshot, EngError> {
+            const HEADS: usize = HEADS_KV as usize;
+            const BF16_ROW_BYTES: usize = HEAD_DIM as usize * 2;
+
+            let shape = super::mlx_canonical_snapshot_shape()?;
+            let fed = self.pos as usize;
+            if fed == 0 {
+                return StateSnapshot::from_parts(shape, 0, Vec::new());
+            }
+            if self.planes.len() != LAYERS {
+                return Err(EngError::BadRequest(format!(
+                    "Flint canonical snapshot: expected {LAYERS} layer slots, got {}",
+                    self.planes.len()
+                )));
+            }
+            if fed > self.full_capacity as usize {
+                return Err(EngError::BadRequest(format!(
+                    "Flint canonical snapshot: pos {fed} exceeds full_capacity {}",
+                    self.full_capacity
+                )));
+            }
+
+            let total = shape.bytes(fed)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(total).map_err(|_| {
+                EngError::MemoryPlan(format!(
+                    "{total} B of canonical Flint snapshot do not fit in host memory"
+                ))
+            })?;
+
+            let swa_first = fed.saturating_sub(WINDOW as usize);
+            let swa_len = fed - swa_first;
+            let swa_runs = ring_cell_runs(swa_first, swa_len, WINDOW as usize);
+
+            for (layer, slot) in self.planes.iter().enumerate() {
+                let Some(plane) = slot.as_ref() else {
+                    return Err(EngError::BadRequest(format!(
+                        "Flint canonical snapshot: missing plane for layer {layer} at pos {fed}"
+                    )));
+                };
+                let full = FULL_LAYERS.contains(&(layer as u64));
+                let expected_cap = if full { self.full_capacity } else { WINDOW };
+                for tensor in [&plane.key, &plane.value] {
+                    let host = k.readback(tensor)?;
+                    if host.dtype() != Dtype::Bf16
+                        || host.shape() != [HEADS_KV as u32, expected_cap, HEAD_DIM as u32]
+                    {
+                        return Err(EngError::BadRequest(format!(
+                            "Flint canonical snapshot: layer {layer} plane has dtype {:?} shape {:?}",
+                            host.dtype(),
+                            host.shape()
+                        )));
+                    }
+                    let bytes = host.host_bytes().ok_or_else(|| {
+                        EngError::BadRequest(
+                            "Flint canonical snapshot: readback has no host bytes".into(),
+                        )
+                    })?;
+                    if full {
+                        cut_rows(
+                            &mut data,
+                            bytes,
+                            HEADS,
+                            self.full_capacity as usize,
+                            fed,
+                            BF16_ROW_BYTES,
+                        )?;
+                    } else {
+                        for head in 0..HEADS {
+                            for &(start_cell, row_count) in &swa_runs {
+                                let off = (head * WINDOW as usize + start_cell) * BF16_ROW_BYTES;
+                                let len = row_count * BF16_ROW_BYTES;
+                                data.extend_from_slice(&bytes[off..off + len]);
+                            }
+                        }
+                    }
+                }
+            }
+            StateSnapshot::from_parts(shape, fed, data)
+        }
+
+        /// Imports a canonical [`StateSnapshot`] into a device-authoritative MLX [`PrefixSnapshot`]
+        /// sized to `full_capacity` for full-attention layers and `WINDOW = 513` for sliding-window
+        /// layers (rewrapping chronological SWA rows back to ring cells `p % 513`). Fails closed
+        /// on any shape, format, window, or position-encoding mismatch.
+        #[cfg_attr(
+            not(test),
+            allow(
+                dead_code,
+                reason = "canonical MLX snapshot path pending default promotion"
+            )
+        )]
+        pub(in crate::family::flint) fn from_canonical_snapshot(
+            k: &mut MlxKernels,
+            snapshot: &StateSnapshot,
+            full_capacity: u32,
+        ) -> Result<Self, EngError> {
+            const HEADS: usize = HEADS_KV as usize;
+            const BF16_ROW_BYTES: usize = HEAD_DIM as usize * 2;
+
+            let expected = super::mlx_canonical_snapshot_shape()?;
+            snapshot.check_shape(&expected)?;
+            let fed = snapshot.fed();
+            let pos = u32::try_from(fed).map_err(|_| {
+                EngError::ContextLimit("Flint canonical snapshot position overflows u32".into())
+            })?;
+            if pos > CONTEXT_CEILING || full_capacity > CONTEXT_CEILING {
+                return Err(EngError::ContextLimit(format!(
+                    "Flint canonical snapshot pos {pos} / full_capacity {full_capacity} exceeds {CONTEXT_CEILING}"
+                )));
+            }
+            if fed == 0 {
+                return Ok(Self {
+                    planes: (0..LAYERS).map(|_| None).collect(),
+                    pos: 0,
+                    full_capacity: 0,
+                });
+            }
+            if full_capacity < pos {
+                return Err(EngError::BadRequest(format!(
+                    "Flint canonical snapshot: full_capacity {full_capacity} is below pos {pos}"
+                )));
+            }
+
+            let raw = snapshot.buffer();
+            let mut cursor = 0usize;
+            let mut host_tensors = Vec::with_capacity(LAYERS * 2);
+
+            for layer in 0..LAYERS {
+                let full = FULL_LAYERS.contains(&(layer as u64));
+                if full {
+                    let cut_bytes = HEADS * fed * BF16_ROW_BYTES;
+                    for _ in 0..2 {
+                        let part = raw.get(cursor..cursor + cut_bytes).ok_or_else(|| {
+                            EngError::BadRequest(
+                                "Flint canonical snapshot full plane truncated".into(),
+                            )
+                        })?;
+                        cursor += cut_bytes;
+                        let padded =
+                            pad_rows(part, HEADS, fed, full_capacity as usize, BF16_ROW_BYTES)?;
+                        host_tensors.push(Tensor::try_from_host(
+                            Dtype::Bf16,
+                            vec![HEADS_KV as u32, full_capacity, HEAD_DIM as u32],
+                            padded,
+                        )?);
+                    }
+                } else {
+                    let first_row = snapshot.first_stored_row(layer).ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "Flint canonical snapshot missing first_stored_row for layer {layer}"
+                        ))
+                    })?;
+                    let kept_len = fed.checked_sub(first_row).ok_or_else(|| {
+                        EngError::BadRequest(
+                            "Flint canonical snapshot first_stored_row exceeds pos".into(),
+                        )
+                    })?;
+                    let runs = ring_cell_runs(first_row, kept_len, WINDOW as usize);
+                    let cut_bytes = HEADS * kept_len * BF16_ROW_BYTES;
+                    for _ in 0..2 {
+                        let part = raw.get(cursor..cursor + cut_bytes).ok_or_else(|| {
+                            EngError::BadRequest(
+                                "Flint canonical snapshot SWA plane truncated".into(),
+                            )
+                        })?;
+                        cursor += cut_bytes;
+                        let mut ring = vec![0u8; HEADS * WINDOW as usize * BF16_ROW_BYTES];
+                        let mut src = 0usize;
+                        for head in 0..HEADS {
+                            for &(start_cell, row_count) in &runs {
+                                let len = row_count * BF16_ROW_BYTES;
+                                let dst_off =
+                                    (head * WINDOW as usize + start_cell) * BF16_ROW_BYTES;
+                                ring[dst_off..dst_off + len].copy_from_slice(&part[src..src + len]);
+                                src += len;
+                            }
+                        }
+                        host_tensors.push(Tensor::try_from_host(
+                            Dtype::Bf16,
+                            vec![HEADS_KV as u32, WINDOW, HEAD_DIM as u32],
+                            ring,
+                        )?);
+                    }
+                }
+            }
+            if cursor != raw.len() {
+                return Err(EngError::BadRequest(
+                    "Flint canonical snapshot contains unexpected trailing bytes".into(),
+                ));
+            }
+
+            let refs: Vec<&Tensor> = host_tensors.iter().collect();
+            let mut imported = k.import_many(&refs)?.into_iter();
+            let short = || EngError::Backend {
+                operation: "flint_snapshot_import",
+                message: "import_many returned fewer tensors than expected".into(),
+            };
+            let mut planes = Vec::with_capacity(LAYERS);
+            for _ in 0..LAYERS {
+                planes.push(Some(Plane {
+                    key: imported.next().ok_or_else(short)?,
+                    value: imported.next().ok_or_else(short)?,
+                }));
+            }
+            Ok(Self {
+                planes,
+                pos,
+                full_capacity,
+            })
         }
     }
 
@@ -856,6 +1147,74 @@ mod tests {
         ));
         assert!(matches!(
             CacheStep::new(49, 0),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn canonical_mlx_step_state_layout_prices_all_49_layers_and_rejects_foreign_shapes() {
+        use crate::family::step::snapshot::StateSnapshot;
+
+        let shape = mlx_canonical_snapshot_shape().unwrap();
+        assert_eq!(shape.visits.len(), LAYERS);
+        assert_eq!(shape.recurrent_kind, None);
+        assert_eq!(
+            shape.position_encoding,
+            Some(PositionEncoding::rotary(
+                128,
+                10_000.0,
+                1.0,
+                0,
+                [0, 0, 0],
+                None
+            ))
+        );
+        let full_count = shape.visits.iter().filter(|v| v.window.is_none()).count();
+        let swa_count = shape.visits.iter().filter(|v| v.window.is_some()).count();
+        assert_eq!(full_count, FULL_LAYERS.len());
+        assert_eq!(swa_count, LAYERS - FULL_LAYERS.len());
+        for (layer, visit) in shape.visits.iter().enumerate() {
+            assert_eq!(visit.k_format, KvFormat::Bf16);
+            assert_eq!(visit.v_format, Some(KvFormat::Bf16));
+            assert_eq!(
+                visit.row_shape,
+                KvRowShape {
+                    heads_kv: 4,
+                    head_dim: 128,
+                }
+            );
+            if FULL_LAYERS.contains(&(layer as u64)) {
+                assert!(visit.window.is_none());
+            } else {
+                let win = visit.window.unwrap();
+                assert_eq!(win.window, WINDOW as usize);
+                assert_eq!(win.rollback_slack, 0);
+            }
+        }
+
+        // Exact byte accounting across progressive 8K / 32K / 128K / 256K full-layer capacities.
+        const LAYER_ROW_BYTES: u64 = 2 * 4 * 128 * 2; // K+V, 4 heads, dim 128, BF16 = 2,048 B/row
+        for cap in [513usize, 8_192, 32_768, 131_072, 262_144] {
+            let layout = mlx_step_state_layout(cap).unwrap();
+            let expected =
+                14 * cap as u64 * LAYER_ROW_BYTES + 35 * u64::from(WINDOW) * LAYER_ROW_BYTES;
+            assert_eq!(layout.standalone_bytes().unwrap(), expected);
+        }
+        assert!(matches!(
+            mlx_step_state_layout(CONTEXT_CEILING as usize + 1),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // Fail-closed cross-backend check: CUDA F16 Flint shape must be refused by MLX BF16 shape.
+        let mut cuda_f16_shape = shape.clone();
+        for visit in &mut cuda_f16_shape.visits {
+            visit.k_format = KvFormat::F16;
+            visit.v_format = Some(KvFormat::F16);
+        }
+        let f16_bytes = cuda_f16_shape.bytes(16).unwrap();
+        let f16_snap = StateSnapshot::from_parts(cuda_f16_shape, 16, vec![0u8; f16_bytes]).unwrap();
+        assert!(matches!(
+            f16_snap.check_shape(&shape),
             Err(EngError::BadRequest(_))
         ));
     }

@@ -3,22 +3,134 @@
 use super::super::step::ModelShape;
 use super::ops::{Bytes, dim, short_import, zeros};
 use super::prefill::qsa::{QsaBatch, check_batch};
-use super::qsa::{capacity, check_cache};
+use super::qsa::{MAX_POSITIONS, capacity, check_cache};
 use super::weights::{RAttn, ResidentWeights};
 use crate::{
     EngError,
+    family::{
+        kv_disk::{cut_rows, pad_rows},
+        kv_format::{KvFormat, KvRowShape},
+        step::{
+            layout::{
+                AttentionSpec, PositionEncoding, QsaIndexerSpec, RecurrentKind, StepStateLayout,
+            },
+            snapshot::{
+                HOST_PLE_HEADER_BYTES, SnapshotShape, StateSnapshot, host_ple_tail_bytes,
+                pack_host_ple_tail, unpack_host_ple_tail,
+            },
+        },
+    },
     kernels::MlxKernels,
     sched::{GrowthPermit, SessionBudget},
-    tensor::{ExecutionTensor, Tensor},
+    tensor::{Dtype, ExecutionTensor, Tensor},
 };
 
 /// Bytes of one F32 element, the resident QSA cache dtype.
 const F32_BYTES: u64 = 4;
 
-/// Bytes that one more token adds to the stored QSA caches. Each QSA layer adds `KVH * D` F32
-/// values to K, the same to V, and `ID` to the raw indexer keys. The sparse step keeps the whole
-/// cache and appends the same rows at every position, so the growth does not depend on the
-/// position. It makes no native call. `commit` checks the charge against the stored bytes.
+/// Builds the canonical [`StepStateLayout`] for a Flash-Next MLX model at `rows` logical
+/// positions.
+///
+/// Maps DeltaNet visits to [`RecurrentKind::DeltaNet`] slots, the model-level PLE convolution
+/// ring to `extra_fixed_bytes`, QSA layers to uniform `KvFormat::F32` visits with an unpooled
+/// (`ratio == 1`) [`QsaIndexerSpec`], and binds QSA rotary parameters into [`PositionEncoding`].
+pub(super) fn step_state_layout(
+    shape: &ModelShape,
+    kinds: &[bool],
+    rows: usize,
+) -> Result<StepStateLayout, EngError> {
+    let overflow = || EngError::MemoryPlan("Flash-Next state layout overflows".into());
+    let qsa_layers = kinds.iter().filter(|&&qsa| qsa).count();
+    let delta_layers = kinds.len() - qsa_layers;
+    let d = &shape.delta;
+    let q = shape.qsa.dims();
+    let ple = shape.ple.dims();
+    let ple_ring_floats = shape
+        .hyper
+        .width()
+        .checked_mul(usize::try_from(ple.conv_kernel - 1).map_err(|_| overflow())?)
+        .and_then(|v| v.checked_mul(usize::try_from(ple.ngram).ok()?))
+        .ok_or_else(overflow)?;
+    let ple_ring_bytes = ple_ring_floats
+        .checked_mul(F32_BYTES as usize)
+        .ok_or_else(overflow)?;
+
+    let mut builder = StepStateLayout::builder(rows)
+        .position_encoding(PositionEncoding::rotary(
+            usize::try_from(q.rotary_dim).map_err(|_| overflow())?,
+            q.theta,
+            1.0,
+            0,
+            [0, 0, 0],
+            None,
+        ))
+        .extra_fixed_bytes(ple_ring_bytes);
+
+    if delta_layers > 0 {
+        let ring_floats = d
+            .conv_dim()
+            .checked_mul(d.conv_kernel().saturating_sub(1))
+            .ok_or_else(overflow)?;
+        let record_floats = d
+            .value_heads()
+            .checked_mul(d.key_dim())
+            .and_then(|v| v.checked_mul(d.value_dim()))
+            .ok_or_else(overflow)?;
+        builder = builder.recurrent_with_kind(
+            RecurrentKind::DeltaNet,
+            delta_layers,
+            ring_floats,
+            record_floats,
+        );
+    }
+
+    if qsa_layers > 0 {
+        // MLX Flash-Next keeps raw per-position F32 indexer keys (`[cap, idx_dim]`), which maps
+        // to `QsaIndexerSpec::new(1, idx_dim)` with zero open-block raw ring (`raw_ring_bytes == 0`).
+        let indexer = QsaIndexerSpec::new(1, q.idx_dim)?;
+        let qsa_spec = AttentionSpec::uniform(
+            KvFormat::F32,
+            KvRowShape {
+                heads_kv: u64::from(q.heads_kv),
+                head_dim: u64::from(q.head_dim),
+            },
+            None,
+        )
+        .with_indexer(indexer);
+        for _ in 0..qsa_layers {
+            builder = builder.push_attention(qsa_spec);
+        }
+    }
+
+    builder.finalize()
+}
+
+/// Derives the canonical [`SnapshotShape`] for a Flash-Next MLX model from [`step_state_layout`],
+/// extending `extra_fixed` by [`HOST_PLE_HEADER_BYTES`] so the host PLE `(history, ring)` trailer
+/// uses [`pack_host_ple_tail`] / [`unpack_host_ple_tail`] verbatim.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "canonical MLX snapshot path pending default promotion"
+    )
+)]
+pub(super) fn canonical_snapshot_shape(
+    weights: &ResidentWeights,
+) -> Result<SnapshotShape, EngError> {
+    let kinds: Vec<bool> = weights
+        .layers
+        .iter()
+        .map(|layer| matches!(layer.attn, RAttn::Qsa(_)))
+        .collect();
+    let layout = step_state_layout(&weights.shape, &kinds, 1)?;
+    SnapshotShape::from_layout(&layout, 0)?.with_extra_fixed_tail(HOST_PLE_HEADER_BYTES)
+}
+
+/// Bytes that one more token adds to the stored QSA caches, derived from canonical
+/// [`step_state_layout`]. Each QSA layer adds `KVH * D` F32 values to K, the same to V, and `ID`
+/// to the raw indexer keys. It makes no native call. `commit` checks the charge against the stored
+/// bytes.
 pub(super) fn qsa_growth_bytes(weights: &ResidentWeights) -> Result<u64, EngError> {
     let layers = weights
         .layers
@@ -29,19 +141,13 @@ pub(super) fn qsa_growth_bytes(weights: &ResidentWeights) -> Result<u64, EngErro
 }
 
 fn qsa_bytes_per_position(shape: &ModelShape, layers: usize) -> Result<u64, EngError> {
-    let d = shape.qsa.dims();
-    use crate::family::kv_format::{KvFormat, KvRowShape};
+    if layers == 0 {
+        return Ok(0);
+    }
     let overflow = || EngError::MemoryPlan("qsa growth bytes overflow u64".into());
-    let kv = KvFormat::F32
-        .layer_position_bytes(KvRowShape {
-            heads_kv: u64::from(d.heads_kv),
-            head_dim: u64::from(d.head_dim),
-        })
-        .map_err(|_| overflow())?;
-    let index = u64::from(d.idx_dim) * F32_BYTES;
-    kv.checked_add(index)
-        .and_then(|bytes| bytes.checked_mul(u64::try_from(layers).ok()?))
-        .ok_or_else(overflow)
+    let kinds = vec![true; layers];
+    let layout = step_state_layout(shape, &kinds, 1)?;
+    u64::try_from(layout.kv_exact_bytes()).map_err(|_| overflow())
 }
 
 struct FixedStateShapes {
@@ -69,28 +175,14 @@ impl FixedStateShapes {
     }
 }
 
-/// Prices the zero state and all context rows from model geometry alone.
+/// Prices the zero state and all context rows from canonical [`step_state_layout`].
 pub(super) fn state_bytes_at_context(
     shape: &ModelShape,
     kinds: &[bool],
     positions: u32,
 ) -> Result<u64, EngError> {
-    let fixed = FixedStateShapes::new(shape)?;
-    let qsa_layers = kinds.iter().filter(|&&qsa| qsa).count();
-    let delta_layers = kinds.len() - qsa_layers;
-    let bytes = |dims: &[u32]| {
-        dims.iter()
-            .try_fold(F32_BYTES, |n, &dim| n.checked_mul(u64::from(dim)))
-    };
-    let context = qsa_bytes_per_position(shape, qsa_layers)?.checked_mul(u64::from(positions));
-    let total = || {
-        bytes(&fixed.rec)?
-            .checked_add(bytes(&fixed.ring)?)?
-            .checked_mul(u64::try_from(delta_layers).ok()?)?
-            .checked_add(bytes(&fixed.ple)?)?
-            .checked_add(context?)
-    };
-    total().ok_or_else(|| EngError::MemoryPlan("Flash-Next session bytes overflow".into()))
+    let layout = step_state_layout(shape, kinds, positions as usize)?;
+    layout.standalone_bytes()
 }
 
 /// Bytes that a chunk of `rows` tokens adds to the stored QSA caches: `rows` positions of
@@ -194,6 +286,335 @@ impl ResidentSnapshot {
 
     pub(super) fn charged_bytes(&self) -> u64 {
         self.charge.retained_bytes()
+    }
+
+    /// Exports this device-authoritative MLX snapshot into a canonical [`StateSnapshot`] ordered
+    /// by [`SnapshotShape`] (`[all DeltaNet rings, all DeltaNet records, host PLE (history, ring)
+    /// trailer, per-QSA-visit K/V/IndexKeys]`). Reads arrays back on demand without retaining a
+    /// permanent duplicate host copy.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "canonical MLX snapshot path pending default promotion"
+        )
+    )]
+    pub(super) fn to_canonical_snapshot(
+        &self,
+        kernels: &mut MlxKernels,
+        weights: &ResidentWeights,
+    ) -> Result<StateSnapshot, EngError> {
+        let same_kinds = weights
+            .layers
+            .iter()
+            .zip(&self.layers)
+            .all(|(layer, state)| {
+                matches!(
+                    (&layer.attn, state),
+                    (RAttn::Delta(_), LayerState::Delta { .. })
+                        | (RAttn::Qsa(_), LayerState::Qsa { .. })
+                )
+            });
+        if weights.layers.len() != self.layers.len() || !same_kinds {
+            return Err(EngError::BadRequest(
+                "Flash-Next canonical snapshot: layer kinds do not match weights".into(),
+            ));
+        }
+
+        let shape = canonical_snapshot_shape(weights)?;
+        let fed = self.pos as usize;
+        let total = shape.bytes(fed)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(total).map_err(|_| {
+            EngError::MemoryPlan(format!(
+                "{total} B of canonical Flash-Next snapshot do not fit in host memory"
+            ))
+        })?;
+
+        let read_f32 =
+            |kernels: &mut MlxKernels, tensor: &ExecutionTensor| -> Result<Tensor, EngError> {
+                let host = kernels.readback(tensor)?;
+                if host.dtype() != Dtype::F32 {
+                    return Err(EngError::BadRequest(
+                        "Flash-Next canonical snapshot: expected F32 state tensor".into(),
+                    ));
+                }
+                Ok(host)
+            };
+        fn host_bytes(t: &Tensor) -> Result<&[u8], EngError> {
+            t.host_bytes().ok_or_else(|| {
+                EngError::BadRequest(
+                    "Flash-Next canonical snapshot: readback has no host bytes".into(),
+                )
+            })
+        }
+
+        // 1. All DeltaNet conv rings in layer order.
+        for layer in &self.layers {
+            if let LayerState::Delta { ring, .. } = layer {
+                let host = read_f32(kernels, ring)?;
+                data.extend_from_slice(host_bytes(&host)?);
+            }
+        }
+        // 2. All DeltaNet recurrent state records in layer order.
+        for layer in &self.layers {
+            if let LayerState::Delta { rec, .. } = layer {
+                let host = read_f32(kernels, rec)?;
+                data.extend_from_slice(host_bytes(&host)?);
+            }
+        }
+        // 3. Model-level PLE (history, ring) trailer via shared pack_host_ple_tail.
+        {
+            let host = read_f32(kernels, &self.ple_ring)?;
+            let raw = host_bytes(&host)?;
+            if !raw.len().is_multiple_of(4) {
+                return Err(EngError::BadRequest(
+                    "Flash-Next canonical snapshot: PLE ring bytes are not 4-byte aligned".into(),
+                ));
+            }
+            let ring_f32: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
+            let packed = pack_host_ple_tail(&self.history, &ring_f32)?;
+            data.extend_from_slice(&packed);
+        }
+        // 4. Per-QSA visit K, V, and raw indexer keys cut to `0..fed`.
+        let q = weights.shape.qsa.dims();
+        let idx_row_bytes = (q.idx_dim as usize) * (F32_BYTES as usize);
+        for layer in &self.layers {
+            if let LayerState::Qsa { k, v, ik, len } = layer {
+                if *len != fed {
+                    return Err(EngError::BadRequest(format!(
+                        "Flash-Next canonical snapshot: QSA length {len} differs from pos {fed}"
+                    )));
+                }
+                if fed == 0 {
+                    continue;
+                }
+                let (Some(k), Some(v), Some(ik)) = (k, v, ik) else {
+                    return Err(EngError::BadRequest(
+                        "Flash-Next canonical snapshot: missing QSA tensor at nonzero pos".into(),
+                    ));
+                };
+                for kv_tensor in [k, v] {
+                    let host = read_f32(kernels, kv_tensor)?;
+                    let &[1, heads, cap, width] = host.shape() else {
+                        return Err(EngError::BadRequest(
+                            "Flash-Next canonical snapshot: QSA KV tensor is not [1, KVH, cap, D]"
+                                .into(),
+                        ));
+                    };
+                    cut_rows(
+                        &mut data,
+                        host_bytes(&host)?,
+                        heads as usize,
+                        cap as usize,
+                        fed,
+                        width as usize * (F32_BYTES as usize),
+                    )?;
+                }
+                let ik_host = read_f32(kernels, ik)?;
+                let &[cap, idx_dim] = ik_host.shape() else {
+                    return Err(EngError::BadRequest(
+                        "Flash-Next canonical snapshot: QSA indexer tensor is not [cap, ID]".into(),
+                    ));
+                };
+                if idx_dim != q.idx_dim || (cap as usize) < fed {
+                    return Err(EngError::BadRequest(
+                        "Flash-Next canonical snapshot: QSA indexer shape does not cover pos"
+                            .into(),
+                    ));
+                }
+                let ik_raw = host_bytes(&ik_host)?;
+                data.extend_from_slice(&ik_raw[..fed * idx_row_bytes]);
+            }
+        }
+        StateSnapshot::from_parts(shape, fed, data)
+    }
+
+    /// Imports a canonical [`StateSnapshot`] into a device-authoritative MLX [`ResidentSnapshot`],
+    /// rejecting any incompatible layout, format, indexer ratio, or position encoding fail-closed.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "canonical MLX snapshot path pending default promotion"
+        )
+    )]
+    pub(super) fn from_canonical_snapshot(
+        kernels: &mut MlxKernels,
+        weights: &ResidentWeights,
+        budget: &mut SessionBudget,
+        snapshot: &StateSnapshot,
+    ) -> Result<Self, EngError> {
+        let expected = canonical_snapshot_shape(weights)?;
+        snapshot.check_shape(&expected)?;
+        let fed = snapshot.fed();
+        let pos = u32::try_from(fed).map_err(|_| {
+            EngError::ContextLimit("Flash-Next snapshot position overflows u32".into())
+        })?;
+        if pos > MAX_POSITIONS {
+            return Err(EngError::ContextLimit(format!(
+                "Flash-Next snapshot position {pos} exceeds {MAX_POSITIONS}"
+            )));
+        }
+
+        let kinds: Vec<bool> = weights
+            .layers
+            .iter()
+            .map(|layer| matches!(layer.attn, RAttn::Qsa(_)))
+            .collect();
+        let layout = step_state_layout(&weights.shape, &kinds, fed)?;
+        let fixed = FixedStateShapes::new(&weights.shape)?;
+        let rec_layout = layout.recurrent();
+        let raw = snapshot.buffer();
+        let mut cursor = 0usize;
+
+        // 1. All DeltaNet conv rings in layer order.
+        let rings_bytes = expected.ring.unwrap_or(0);
+        let rings_all = raw.get(cursor..cursor + rings_bytes).ok_or_else(|| {
+            EngError::BadRequest("Flash-Next canonical snapshot rings truncated".into())
+        })?;
+        cursor += rings_bytes;
+
+        // 2. All DeltaNet recurrent state records in layer order.
+        let records_bytes = expected.record.unwrap_or(0);
+        let records_all = raw.get(cursor..cursor + records_bytes).ok_or_else(|| {
+            EngError::BadRequest("Flash-Next canonical snapshot records truncated".into())
+        })?;
+        cursor += records_bytes;
+
+        // 3. Host PLE (history, ring) trailer.
+        let ple_ring_floats = fixed.ple[0] as usize * fixed.ple[1] as usize;
+        let ple_tail_len = host_ple_tail_bytes(ple_ring_floats)?;
+        let ple_slice = raw.get(cursor..cursor + ple_tail_len).ok_or_else(|| {
+            EngError::BadRequest("Flash-Next canonical snapshot PLE trailer truncated".into())
+        })?;
+        cursor += ple_tail_len;
+        let (history, ple_ring_f32) = unpack_host_ple_tail(ple_slice, ple_ring_floats)?;
+        let mut ple_ring_bytes = Vec::with_capacity(ple_ring_floats * 4);
+        for val in ple_ring_f32 {
+            ple_ring_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+
+        // Stage all device imports in one batch so the host buffers drop immediately after import.
+        let q = weights.shape.qsa.dims();
+        let kv_heads = q.heads_kv as usize;
+        let kv_row_bytes = (q.head_dim as usize) * (F32_BYTES as usize);
+        let idx_row_bytes = (q.idx_dim as usize) * (F32_BYTES as usize);
+        let cap = if pos > 0 { capacity(pos) } else { 0 };
+        let cap_usize = cap as usize;
+
+        let mut host_tensors: Vec<Tensor> = Vec::new();
+        let mut delta_idx = 0usize;
+        for layer in &weights.layers {
+            match layer.attn {
+                RAttn::Delta(_) => {
+                    let rec_off = rec_layout.record_slot_offset(delta_idx)?;
+                    let ring_off = rec_layout.ring_slot_offset(delta_idx)?;
+                    delta_idx += 1;
+                    host_tensors.push(Tensor::try_from_host(
+                        Dtype::F32,
+                        fixed.rec.to_vec(),
+                        records_all[rec_off..rec_off + rec_layout.record_slot_bytes].to_vec(),
+                    )?);
+                    host_tensors.push(Tensor::try_from_host(
+                        Dtype::F32,
+                        fixed.ring.to_vec(),
+                        rings_all[ring_off..ring_off + rec_layout.ring_slot_bytes].to_vec(),
+                    )?);
+                }
+                RAttn::Qsa(_) => {
+                    if fed > 0 {
+                        let kv_cut = kv_heads * fed * kv_row_bytes;
+                        for _ in 0..2 {
+                            let part = raw.get(cursor..cursor + kv_cut).ok_or_else(|| {
+                                EngError::BadRequest(
+                                    "Flash-Next canonical snapshot QSA KV plane truncated".into(),
+                                )
+                            })?;
+                            cursor += kv_cut;
+                            let padded = pad_rows(part, kv_heads, fed, cap_usize, kv_row_bytes)?;
+                            host_tensors.push(Tensor::try_from_host(
+                                Dtype::F32,
+                                vec![1, q.heads_kv, cap, q.head_dim],
+                                padded,
+                            )?);
+                        }
+                        let ik_cut = fed * idx_row_bytes;
+                        let ik_part = raw.get(cursor..cursor + ik_cut).ok_or_else(|| {
+                            EngError::BadRequest(
+                                "Flash-Next canonical snapshot QSA indexer plane truncated".into(),
+                            )
+                        })?;
+                        cursor += ik_cut;
+                        let mut ik_padded = vec![0u8; cap_usize * idx_row_bytes];
+                        ik_padded[..ik_cut].copy_from_slice(ik_part);
+                        host_tensors.push(Tensor::try_from_host(
+                            Dtype::F32,
+                            vec![cap, q.idx_dim],
+                            ik_padded,
+                        )?);
+                    }
+                }
+            }
+        }
+        if cursor != raw.len() {
+            return Err(EngError::BadRequest(
+                "Flash-Next canonical snapshot contains unexpected trailing bytes".into(),
+            ));
+        }
+        host_tensors.push(Tensor::try_from_host(
+            Dtype::F32,
+            fixed.ple.to_vec(),
+            ple_ring_bytes,
+        )?);
+
+        let refs: Vec<&Tensor> = host_tensors.iter().collect();
+        let mut imported = kernels.import_many(&refs)?.into_iter();
+        let mut next = || imported.next().ok_or_else(short_import);
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for layer in &weights.layers {
+            layers.push(match layer.attn {
+                RAttn::Delta(_) => LayerState::Delta {
+                    rec: next()?,
+                    ring: next()?,
+                },
+                RAttn::Qsa(_) => {
+                    if fed > 0 {
+                        LayerState::Qsa {
+                            k: Some(next()?),
+                            v: Some(next()?),
+                            ik: Some(next()?),
+                            len: fed,
+                        }
+                    } else {
+                        LayerState::Qsa {
+                            k: None,
+                            v: None,
+                            ik: None,
+                            len: 0,
+                        }
+                    }
+                }
+            });
+        }
+        let ple_ring = next()?;
+        let charge_bytes = qsa_bytes(&layers)?
+            .checked_add(fixed_bytes(&layers, &ple_ring)?)
+            .ok_or_else(|| EngError::MemoryPlan("snapshot bytes overflow u64".into()))?;
+        let charge = budget.acquire_growth(charge_bytes)?;
+        Ok(Self {
+            layers,
+            ple_ring,
+            history,
+            pos,
+            charge,
+        })
     }
 }
 
@@ -1236,5 +1657,171 @@ mod snapshot_tests {
             rejected.err()
         );
         assert_eq!(target.pos(), 0, "the target is unchanged");
+    }
+
+    #[test]
+    fn canonical_step_state_layout_roundtrip_parity_rollback_and_rejection() {
+        use super::{
+            ResidentSnapshot, canonical_snapshot_shape, state_bytes_at_context, step_state_layout,
+        };
+        use crate::family::kv_format::KvFormat;
+        use crate::family::step::layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind};
+        use crate::family::step::snapshot::StateSnapshot;
+
+        let _serial = crate::native_test_lock();
+        let (ckpt, flash) = load();
+        let mut decoder = decoder_with_cap(&ckpt, &flash, 250_000);
+
+        // 1. Canonical layout & byte-accounting identity across short and 256K contexts.
+        let kinds: Vec<bool> = decoder
+            .weights
+            .layers
+            .iter()
+            .map(|l| matches!(l.attn, super::RAttn::Qsa(_)))
+            .collect();
+        let shape = canonical_snapshot_shape(&decoder.weights).unwrap();
+        assert_eq!(shape.recurrent_kind, Some(RecurrentKind::DeltaNet));
+        assert_eq!(shape.visits.len(), 1);
+        assert_eq!(shape.visits[0].k_format, KvFormat::F32);
+        assert_eq!(shape.visits[0].v_format, Some(KvFormat::F32));
+        assert_eq!(
+            shape.visits[0].indexer,
+            Some(QsaIndexerSpec::new(1, decoder.weights.shape.qsa.dims().idx_dim).unwrap())
+        );
+        assert!(matches!(
+            shape.position_encoding,
+            Some(PositionEncoding::Rotary { .. })
+        ));
+        for positions in [0u32, 3, 8_192, 32_768, 131_072, 262_144] {
+            let layout =
+                step_state_layout(&decoder.weights.shape, &kinds, positions as usize).unwrap();
+            assert_eq!(
+                state_bytes_at_context(&decoder.weights.shape, &kinds, positions).unwrap(),
+                layout.standalone_bytes().unwrap()
+            );
+            assert_eq!(
+                state_bytes_at_context(&decoder.weights.shape, &kinds, positions).unwrap(),
+                FIXED_BYTES + u64::from(positions) * QSA_PER_TOKEN
+            );
+        }
+
+        // 2. Zero-position canonical round-trip.
+        let zero_state = decoder.zero_state().unwrap();
+        let zero_snap = decoder.snapshot(&zero_state).unwrap();
+        let zero_canon = zero_snap
+            .to_canonical_snapshot(&mut decoder.kernels, &decoder.weights)
+            .unwrap();
+        assert_eq!(zero_canon.fed(), 0);
+        let zero_restored = ResidentSnapshot::from_canonical_snapshot(
+            &mut decoder.kernels,
+            &decoder.weights,
+            &mut decoder.budget,
+            &zero_canon,
+        )
+        .unwrap();
+        assert_eq!(zero_restored.pos(), 0);
+        assert!(zero_restored.history.is_empty());
+        drop(zero_restored);
+        drop(zero_snap);
+
+        // 3. Byte-exact canonical round-trip at pos = 3, continuation parity, and rollback.
+        let prefix = [1u32, 2, 3];
+        let suffix = [4u32, 5, 6, 7, 1, 2, 3, 4];
+        let mut live = decoder.zero_state().unwrap();
+        prefill(&mut decoder, &mut live, &prefix);
+        let saved = decoder.snapshot(&live).unwrap();
+        let canon = saved
+            .to_canonical_snapshot(&mut decoder.kernels, &decoder.weights)
+            .unwrap();
+        assert_eq!(canon.fed(), 3);
+        let imported = ResidentSnapshot::from_canonical_snapshot(
+            &mut decoder.kernels,
+            &decoder.weights,
+            &mut decoder.budget,
+            &canon,
+        )
+        .unwrap();
+        let canon_again = imported
+            .to_canonical_snapshot(&mut decoder.kernels, &decoder.weights)
+            .unwrap();
+        assert_eq!(
+            canon_again.buffer(),
+            canon.buffer(),
+            "canonical Flash-Next round-trip must be byte-exact"
+        );
+        assert_eq!(imported.history, saved.history);
+
+        let mut restored = decoder.zero_state().unwrap();
+        decoder.restore(&mut restored, &imported).unwrap();
+
+        // Advance `live` through `suffix` and compare against `restored` bitwise.
+        let mut live_outs = Vec::new();
+        for &tok in &suffix {
+            let a = decoder.step(&mut live, tok, StepMode::Record).unwrap();
+            let b = decoder.step(&mut restored, tok, StepMode::Record).unwrap();
+            assert_eq!(
+                a, b,
+                "canonical restore must match live continuation bitwise"
+            );
+            live_outs.push(a);
+        }
+
+        // Rollback `live` (now at pos=11) back to the pos=3 canonical snapshot and replay `suffix`.
+        decoder.restore(&mut live, &imported).unwrap();
+        assert_eq!(live.pos(), 3);
+        assert_eq!(live.history(), &[2, 3][..]);
+        for (idx, &tok) in suffix.iter().enumerate() {
+            let replayed = decoder.step(&mut live, tok, StepMode::Record).unwrap();
+            assert_eq!(
+                replayed, live_outs[idx],
+                "rollback replay differed at {idx}"
+            );
+        }
+
+        // 4. Fail-closed refusal on cross-backend / incompatible canonical shapes.
+        let mut cuda_ratio_shape = shape.clone();
+        cuda_ratio_shape.visits[0].indexer =
+            Some(QsaIndexerSpec::new(4, decoder.weights.shape.qsa.dims().idx_dim).unwrap());
+        let cuda_ratio_bytes = cuda_ratio_shape.bytes(3).unwrap();
+        let cuda_ratio_snap =
+            StateSnapshot::from_parts(cuda_ratio_shape, 3, vec![0u8; cuda_ratio_bytes]).unwrap();
+        assert!(matches!(
+            ResidentSnapshot::from_canonical_snapshot(
+                &mut decoder.kernels,
+                &decoder.weights,
+                &mut decoder.budget,
+                &cuda_ratio_snap,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let mut f16_shape = shape.clone();
+        f16_shape.visits[0].k_format = KvFormat::F16;
+        f16_shape.visits[0].v_format = Some(KvFormat::F16);
+        let f16_bytes = f16_shape.bytes(3).unwrap();
+        let f16_snap = StateSnapshot::from_parts(f16_shape, 3, vec![0u8; f16_bytes]).unwrap();
+        assert!(matches!(
+            ResidentSnapshot::from_canonical_snapshot(
+                &mut decoder.kernels,
+                &decoder.weights,
+                &mut decoder.budget,
+                &f16_snap,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let mut bad_pos_shape = shape;
+        bad_pos_shape.position_encoding = Some(PositionEncoding::None);
+        let bad_pos_snap =
+            StateSnapshot::from_parts(bad_pos_shape, 3, canon.buffer().to_vec()).unwrap();
+        assert!(matches!(
+            ResidentSnapshot::from_canonical_snapshot(
+                &mut decoder.kernels,
+                &decoder.weights,
+                &mut decoder.budget,
+                &bad_pos_snap,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }

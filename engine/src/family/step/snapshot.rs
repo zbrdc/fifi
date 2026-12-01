@@ -121,7 +121,7 @@ pub(crate) fn check_snapshot_plane_format(
         ));
     }
     match format {
-        KvFormat::F16 | KvFormat::F32 => Ok(()),
+        KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32 => Ok(()),
         KvFormat::Int8 {
             group: 32,
             scale_bytes: 2,
@@ -131,6 +131,20 @@ pub(crate) fn check_snapshot_plane_format(
                     "step state snapshot: q8 head_dim {} must be a multiple of 32",
                     row_shape.head_dim
                 )));
+            }
+            Ok(())
+        }
+        KvFormat::Affine8 { group, param_bytes } => {
+            if group == 0 || !row_shape.head_dim.is_multiple_of(u64::from(group)) {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: affine8 head_dim {} must be a nonzero multiple of group {group}",
+                    row_shape.head_dim
+                )));
+            }
+            if param_bytes == 0 {
+                return Err(EngError::BadRequest(
+                    "step state snapshot: affine8 param_bytes must be positive".into(),
+                ));
             }
             Ok(())
         }
@@ -702,7 +716,10 @@ impl StateSnapshot {
 
     /// Absolute position of the first stored row for each attention visit.
     #[cfg_attr(
-        not(all(test, feature = "native-cuda")),
+        not(any(
+            all(test, feature = "native-cuda"),
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
         expect(dead_code, reason = "window metadata accessor for restore and tests")
     )]
     pub(crate) fn first_stored_rows(&self) -> &[usize] {
@@ -711,11 +728,37 @@ impl StateSnapshot {
 
     /// Absolute position of the first stored row for attention visit `slot`.
     #[cfg_attr(
-        not(all(test, feature = "native-cuda")),
+        not(any(
+            all(test, feature = "native-cuda"),
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
         expect(dead_code, reason = "window metadata accessor for restore and tests")
     )]
     pub(crate) fn first_stored_row(&self, slot: usize) -> Option<usize> {
         self.first_stored_rows.get(slot).copied()
+    }
+
+    /// Verifies that this snapshot's canonical [`SnapshotShape`] matches `expected`, failing
+    /// closed on any format, geometry, sliding-window, indexer, or position-encoding mismatch.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "canonical shape guard for MLX/device restore and tests"
+        )
+    )]
+    pub(crate) fn check_shape(&self, expected: &SnapshotShape) -> Result<(), EngError> {
+        if &self.shape != expected {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: shape mismatch (snapshot='{}', expected='{}')",
+                self.shape.describe_canonical(),
+                expected.describe_canonical()
+            )));
+        }
+        Ok(())
     }
 
     /// How the buffer is laid out.
@@ -854,4 +897,193 @@ pub(crate) fn unpack_resume_ple_parts(
         .map(f32::from_le_bytes)
         .collect();
     Ok((history, ring))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, SlidingWindow};
+
+    #[test]
+    fn snapshot_formats_accept_bf16_and_affine8_and_refuse_invalid_affine8() {
+        let row_shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        assert!(check_snapshot_plane_format(KvFormat::Bf16, row_shape).is_ok());
+        assert!(
+            check_snapshot_plane_format(
+                KvFormat::Affine8 {
+                    group: 64,
+                    param_bytes: 2,
+                },
+                row_shape,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_snapshot_plane_format(
+                KvFormat::Affine8 {
+                    group: 64,
+                    param_bytes: 4,
+                },
+                row_shape,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            snapshot_plane_bytes(4, row_shape, KvFormat::Bf16).unwrap(),
+            4 * 2 * 256 * 2
+        );
+        // Affine8 (group=64, param_bytes=2): 1 byte/code + 2*2=4 param bytes per 64 values (scale+bias).
+        // Per head per row: 256 + (256/64)*4 = 272 B; 2 heads * 4 rows = 2,176 B.
+        assert_eq!(
+            snapshot_plane_bytes(
+                4,
+                row_shape,
+                KvFormat::Affine8 {
+                    group: 64,
+                    param_bytes: 2,
+                },
+            )
+            .unwrap(),
+            4 * 2 * (256 + 4 * 4)
+        );
+        assert!(matches!(
+            check_snapshot_plane_format(
+                KvFormat::Affine8 {
+                    group: 0,
+                    param_bytes: 2,
+                },
+                row_shape,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            check_snapshot_plane_format(
+                KvFormat::Affine8 {
+                    group: 64,
+                    param_bytes: 0,
+                },
+                row_shape,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            check_snapshot_plane_format(
+                KvFormat::Affine8 {
+                    group: 96,
+                    param_bytes: 2,
+                },
+                row_shape,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn check_shape_refuses_cross_backend_formats_indexers_and_position_encodings() {
+        let row_shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let rope = PositionEncoding::rotary(64, 10_000_000.0, 1.0, 0, [0, 0, 0], None);
+
+        // 1. CUDA Int8G32 vs MLX Affine8 (group=64, bf16 params).
+        let cuda_q8_layout = StepStateLayout::builder(8)
+            .position_encoding(rope.clone())
+            .attention_uniform(1, KV_INT8_G32, row_shape, None)
+            .finalize()
+            .unwrap();
+        let mlx_q8_layout = StepStateLayout::builder(8)
+            .position_encoding(rope.clone())
+            .attention_uniform(
+                1,
+                KvFormat::Affine8 {
+                    group: 64,
+                    param_bytes: 2,
+                },
+                row_shape,
+                None,
+            )
+            .finalize()
+            .unwrap();
+        let cuda_q8_shape = SnapshotShape::from_layout(&cuda_q8_layout, 0).unwrap();
+        let mlx_q8_shape = SnapshotShape::from_layout(&mlx_q8_layout, 0).unwrap();
+        let cuda_q8_snap = StateSnapshot::from_parts(
+            cuda_q8_shape.clone(),
+            4,
+            vec![0u8; cuda_q8_shape.bytes(4).unwrap()],
+        )
+        .unwrap();
+        assert!(cuda_q8_snap.check_shape(&cuda_q8_shape).is_ok());
+        assert!(matches!(
+            cuda_q8_snap.check_shape(&mlx_q8_shape),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // 2. CUDA F16 vs MLX Bf16 sliding window.
+        let swa = SlidingWindow::new(513, 0, 513).unwrap();
+        let f16_layout = StepStateLayout::builder(513)
+            .position_encoding(rope.clone())
+            .attention_uniform(1, KvFormat::F16, row_shape, Some(swa))
+            .finalize()
+            .unwrap();
+        let bf16_layout = StepStateLayout::builder(513)
+            .position_encoding(rope.clone())
+            .attention_uniform(1, KvFormat::Bf16, row_shape, Some(swa))
+            .finalize()
+            .unwrap();
+        let f16_shape = SnapshotShape::from_layout(&f16_layout, 0).unwrap();
+        let bf16_shape = SnapshotShape::from_layout(&bf16_layout, 0).unwrap();
+        let f16_snap =
+            StateSnapshot::from_parts(f16_shape, 4, vec![0u8; bf16_shape.bytes(4).unwrap()])
+                .unwrap();
+        assert!(matches!(
+            f16_snap.check_shape(&bf16_shape),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // 3. CUDA QSA ratio=4 vs MLX QSA ratio=1.
+        let cuda_qsa = StepStateLayout::builder(8)
+            .position_encoding(rope.clone())
+            .push_attention(
+                AttentionSpec::uniform(KvFormat::F32, row_shape, None)
+                    .with_indexer(QsaIndexerSpec::new(4, 128).unwrap()),
+            )
+            .finalize()
+            .unwrap();
+        let mlx_qsa = StepStateLayout::builder(8)
+            .position_encoding(rope.clone())
+            .push_attention(
+                AttentionSpec::uniform(KvFormat::F32, row_shape, None)
+                    .with_indexer(QsaIndexerSpec::new(1, 128).unwrap()),
+            )
+            .finalize()
+            .unwrap();
+        let cuda_qsa_shape = SnapshotShape::from_layout(&cuda_qsa, 0).unwrap();
+        let mlx_qsa_shape = SnapshotShape::from_layout(&mlx_qsa, 0).unwrap();
+        let cuda_qsa_snap = StateSnapshot::from_parts(
+            cuda_qsa_shape.clone(),
+            4,
+            vec![0u8; cuda_qsa_shape.bytes(4).unwrap()],
+        )
+        .unwrap();
+        assert!(matches!(
+            cuda_qsa_snap.check_shape(&mlx_qsa_shape),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // 4. Mismatched PositionEncoding.
+        let other_rope = PositionEncoding::rotary(64, 10_000.0, 1.0, 0, [0, 0, 0], None);
+        let mut bad_pos = mlx_qsa_shape.clone();
+        bad_pos.position_encoding = Some(other_rope);
+        let mlx_qsa_snap =
+            StateSnapshot::from_parts(mlx_qsa_shape, 4, vec![0u8; bad_pos.bytes(4).unwrap()])
+                .unwrap();
+        assert!(matches!(
+            mlx_qsa_snap.check_shape(&bad_pos),
+            Err(EngError::BadRequest(_))
+        ));
+    }
 }

@@ -21,9 +21,11 @@
 //! charges it once with its entry.
 
 mod snapshot_io;
-pub(in crate::family::qwen::qwen36::resident) use snapshot_io::{LoadShape, object_bytes};
+pub(in crate::family::qwen::qwen36::resident) use snapshot_io::{
+    LoadShape, object_bytes, step_state_layout,
+};
 
-use super::attn::{KvCache, growth_bytes};
+use super::attn::KvCache;
 use super::kv_plan::{KV_STEP, next_capacity, session_bytes};
 use super::ops::{Bytes, dim, short_import, zeros};
 use super::prefix_pages::{Page, allowance_bytes, allowance_pages};
@@ -64,35 +66,20 @@ impl LayerState {
     }
 }
 
-/// Bytes that one more token adds to the stored caches of all attention layers, from the cache
-/// form and the activation dtype: the F32 control charges
-/// `layers * KVH * D * 2 * 4` and the Q8 form the codes plus the activation-dtype scales and
-/// biases.
+/// Bytes that one more token adds to the stored caches of all attention layers, derived directly
+/// from canonical [`step_state_layout`].
 pub(super) fn kv_growth_bytes(weights: &ResidentWeights) -> Result<u64, EngError> {
-    let layers = weights
-        .layers
-        .iter()
-        .filter(|layer| matches!(layer.mixer, RMixer::Attn(_)))
-        .count();
-    let per_layer = kv_growth_per_layer_bytes(weights)?;
-    u64::try_from(layers)
-        .ok()
-        .and_then(|layers| per_layer.checked_mul(layers))
-        .ok_or_else(|| EngError::MemoryPlan("kv growth bytes overflow u64".into()))
+    step_state_layout(weights, 1)?.kv_bytes_per_position()
 }
 
-/// Bytes that one more token adds to the cache of ONE attention layer, from the cache form and
-/// the activation dtype: the logical charge multiplies it by the attention layer count
-/// (`kv_bytes`), so the state keeps this per-layer figure and never the all-layer sum.
+/// Bytes that one more token adds to the cache of ONE attention layer, derived directly from
+/// canonical [`step_state_layout`].
 pub(super) fn kv_growth_per_layer_bytes(weights: &ResidentWeights) -> Result<u64, EngError> {
-    let activation =
-        super::super::settings::Activation::of_dtype(weights.consts.act).ok_or_else(|| {
-            EngError::Backend {
-                operation: "qwen36",
-                message: "the decoder holds no known activation dtype".into(),
-            }
-        })?;
-    growth_bytes(&weights.shape, weights.kv, activation)
+    let layout = step_state_layout(weights, 1)?;
+    match layout.attention().first() {
+        Some(visit) => Ok(visit.exact_layer_bytes as u64),
+        None => Ok(0),
+    }
 }
 
 /// Bytes that a chunk of `rows` tokens adds to the stored caches: `rows` positions of
@@ -2423,6 +2410,129 @@ mod snapshot_tests {
             read_state(&mut decoder, live.layers()),
             read_state(&mut decoder, fresh.layers()),
             "the rewound state equals a fresh prefill bitwise, attention included"
+        );
+    }
+
+    /// Qwen3.6 MLX derives state geometry and byte accounting from canonical
+    /// `StepStateLayout`, round-trips canonical `StateSnapshot` byte-exactly across F32, BF16,
+    /// and Q8 with exact continuation logit parity and rollback, and rejects incompatible shapes
+    /// fail-closed.
+    #[test]
+    fn canonical_step_state_layout_roundtrip_parity_rollback_and_rejection() {
+        use super::{kv_growth_bytes, object_bytes, step_state_layout};
+        use crate::family::qwen::qwen36::settings::{Activation, KvDtype};
+        let _serial = crate::native_test_lock();
+        let (ckpt, _) = load_kv8();
+        let forms = [
+            (KvDtype::F32, Activation::F32),
+            (KvDtype::Bf16, Activation::Bf16),
+            (KvDtype::Q8, Activation::Bf16),
+        ];
+        let mut q8_canonical = None;
+        for (kv, act) in forms {
+            let host =
+                HostWeights::load(&ckpt, &tiny::TINY_KV8, &tiny::config(&tiny::TINY_KV8)).unwrap();
+            let mut decoder = decoder_kv8(&ckpt, host, 4_000_000, kv, act);
+            let layout = step_state_layout(&decoder.weights, 4).unwrap();
+            assert_eq!(
+                layout.kv_bytes_per_position().unwrap(),
+                kv_growth_bytes(&decoder.weights).unwrap(),
+                "layout kv_bytes_per_position matches kv_growth_bytes for {kv:?}"
+            );
+            let obj_sum: usize = object_bytes(&decoder.weights, 4).unwrap().iter().sum();
+            assert_eq!(
+                obj_sum,
+                layout.recurrent_exact_bytes() + layout.kv_exact_bytes(),
+                "object_bytes sum matches canonical layout for {kv:?}"
+            );
+
+            // Unbroken reference run: tokens [1, 2, 3, 4] then logits at token 5.
+            let mut reference = decoder.zero_state().unwrap();
+            prefill(&mut decoder, &mut reference, &[1, 2, 3, 4]);
+            let ref_logits = decoder
+                .step(&mut reference, 5, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+
+            // Prefix [1, 2, 3] -> canonical StateSnapshot -> restore into fresh state -> continue [4, 5].
+            let mut live = decoder.zero_state().unwrap();
+            prefill(&mut decoder, &mut live, &[1, 2, 3]);
+            let snap = decoder.snapshot(&live).unwrap();
+            let canonical = snap
+                .to_canonical_snapshot(&mut decoder.kernels, &decoder.weights)
+                .unwrap();
+            assert_eq!(canonical.fed(), 3);
+            let load_shape = live.load_shape();
+            let restored_snap = load_shape
+                .snapshot_from_canonical(
+                    &mut decoder.kernels,
+                    &decoder.weights,
+                    &mut decoder.budget,
+                    &canonical,
+                )
+                .unwrap();
+            // Re-exporting the restored snapshot must be byte-identical.
+            let canonical_again = restored_snap
+                .to_canonical_snapshot(&mut decoder.kernels, &decoder.weights)
+                .unwrap();
+            assert_eq!(
+                canonical.buffer(),
+                canonical_again.buffer(),
+                "canonical snapshot round-trip must be byte-identical for {kv:?}"
+            );
+
+            let mut resumed = decoder.zero_state().unwrap();
+            decoder.restore(&mut resumed, &restored_snap).unwrap();
+            prefill(&mut decoder, &mut resumed, &[4]);
+            let res_logits = decoder
+                .step(&mut resumed, 5, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+            assert_eq!(
+                res_logits, ref_logits,
+                "continuation logits after canonical restore must match unbroken run for {kv:?}"
+            );
+
+            // Rollback past divergent write back to restored canonical snapshot.
+            decoder.restore(&mut resumed, &restored_snap).unwrap();
+            assert_eq!(resumed.pos(), 3);
+            prefill(&mut decoder, &mut resumed, &[4]);
+            let rb_logits = decoder
+                .step(&mut resumed, 5, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+            assert_eq!(
+                rb_logits, ref_logits,
+                "post-rollback continuation logits must match unbroken run for {kv:?}"
+            );
+
+            if kv == KvDtype::Q8 {
+                q8_canonical = Some(canonical);
+            }
+        }
+
+        // Cross-format fail-closed rejection: Q8 Affine8 snapshot must be refused by F32 decoder.
+        let host_f32 =
+            HostWeights::load(&ckpt, &tiny::TINY_KV8, &tiny::config(&tiny::TINY_KV8)).unwrap();
+        let mut f32_decoder =
+            decoder_kv8(&ckpt, host_f32, 4_000_000, KvDtype::F32, Activation::F32);
+        let live_f32 = f32_decoder.zero_state().unwrap();
+        let err = live_f32
+            .load_shape()
+            .snapshot_from_canonical(
+                &mut f32_decoder.kernels,
+                &f32_decoder.weights,
+                &mut f32_decoder.budget,
+                q8_canonical.as_ref().unwrap(),
+            )
+            .err()
+            .expect("F32 decoder must refuse Q8 Affine8 canonical snapshot");
+        assert!(
+            matches!(err, EngError::BadRequest(_)),
+            "expected BadRequest on format mismatch, got {err:?}"
         );
     }
 }
