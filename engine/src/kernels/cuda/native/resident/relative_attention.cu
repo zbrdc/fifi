@@ -1,6 +1,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "abi.h"
 #include "device.h"
@@ -468,7 +471,7 @@ constexpr int kHeadWarps = kTileQueries / 16;
 constexpr int kKeyPitch = kHeadDim + 8;  // halves; 272-byte rows keep ldmatrix rows 16-byte aligned
 constexpr int kRelSteps = 2;             // relative dims up to 32, in MMA k-steps of 16
 constexpr int kRelPitch = 16 * kRelSteps + 8;
-constexpr int kBiasCols = 16 + kTileKeys;          // the 47 distances of one warp, rounded to n8
+constexpr int kBiasCols = 16 + kTileKeys;  // the 47 distances of one warp, rounded to n8
 constexpr int kSliceRows = 16 * (kHeadWarps - 1) + kBiasCols;  // the distances of one head
 
 struct KvStage {
@@ -493,12 +496,21 @@ struct TileSmem {
         KvStage kv1;
         RawInt8Stage raw_int8;
         struct {
+            KvStage kv1;
+            RawInt8Stage raw_int8;
+        } pipe;
+        struct {
             __half table[kSliceRows][kRelPitch];  // distance-major, relative dim contiguous
-            float bias[kBiasSlots][16][kBiasCols];
+            union {
+                float bias[kBiasSlots][16][kBiasCols];
+                float bias_half[H * kHeadWarps][8][kBiasCols];
+            };
         } rel;
     };
 };
 static_assert(sizeof(TileSmem<3>) <= 48 * 1024, "TileSmem<3> must fit in 48 KiB static smem");
+static_assert(offsetof(TileSmem<3>, pipe) == sizeof(KvStage),
+              "TileSmem pipe.kv1 must immediately follow kv0 for 32-bit smem stage offset");
 
 constexpr int tile_block_heads(int group) {
     if (group % 3 == 0) return 3;
@@ -520,6 +532,19 @@ using inference::mma::smem_addr;
 __device__ __forceinline__ unsigned pack_half2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned *>(&h);
+}
+
+// Converts 4 packed signed int8 codes to two __half2 (lo = [b0, b1], hi = [b2, b3]) scaled by s2.
+// Exact for all int8 in [-128, 127]: (x ^ 0x80) in [0, 255]; OR with 0x6400 gives fp16(1152 + x).
+__device__ __forceinline__ void i8x4_to_h2x2(uint32_t w, __half2 s2, uint32_t &lo, uint32_t &hi) {
+    const uint32_t u = w ^ 0x80808080u;
+    const uint32_t p0 = __byte_perm(u, 0x64006400u, 0x7150u);
+    const uint32_t p1 = __byte_perm(u, 0x64006400u, 0x7352u);
+    const __half2 bias = __halves2half2(__short_as_half(0x6480), __short_as_half(0x6480));
+    const __half2 h0 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), bias), s2);
+    const __half2 h1 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p1), bias), s2);
+    lo = *reinterpret_cast<const uint32_t *>(&h0);
+    hi = *reinterpret_cast<const uint32_t *>(&h1);
 }
 
 // The A fragments of 16 rows of a row-major f32 plane (rows past `live` and columns past
@@ -579,6 +604,182 @@ __device__ __forceinline__ uint4 unpack_int8_8(const unsigned char *codes, const
     const float v7 = float(static_cast<int8_t>((packed.y >> 24) & 0xffu)) * s;
     return make_uint4(pack_half2(v0, v1), pack_half2(v2, v3), pack_half2(v4, v5),
                       pack_half2(v6, v7));
+}
+
+template <int Fmt, int Threads>
+__device__ __forceinline__ void load_kv_sync_fast(KvStage &dst, const Args &a, int k0, int slot0,
+                                                  int first, int last, int kv_head, int kv_stride) {
+    if (k0 + kTileKeys - 1 < first) {
+        if constexpr (Fmt == kKvF16) {
+            if (((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0 && a.capacity >= kTileKeys) {
+                for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+                    const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+                    int s = slot0 + key;
+                    if (s >= a.capacity) s -= a.capacity;
+                    const size_t elem = (size_t(s) * a.kv_heads + kv_head) * kHeadDim + c;
+                    *reinterpret_cast<uint4 *>(&dst.k[key][c]) = *reinterpret_cast<const uint4 *>(
+                        static_cast<const __half *>(a.keys) + elem);
+                    *reinterpret_cast<uint4 *>(&dst.v[key][c]) = *reinterpret_cast<const uint4 *>(
+                        static_cast<const __half *>(a.values) + elem);
+                }
+                return;
+            }
+        } else if constexpr (Fmt == kKvInt8) {
+            if (((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0 && a.capacity >= kTileKeys) {
+                constexpr int kChunks = kTileKeys * (kHeadDim / 16);
+                for (int i = threadIdx.x; i < kChunks; i += Threads) {
+                    const int key = i >> 3;
+                    const int off = (i & 7) << 4;
+                    const int grp = (i & 7) >> 1;
+                    int s = slot0 + key;
+                    if (s >= a.capacity) s -= a.capacity;
+                    const size_t slot = size_t(s);
+                    const uint4 kc = *reinterpret_cast<const uint4 *>(
+                        int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head) + off);
+                    const __half2 ks2 = __half2half2(
+                        int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head)[grp]);
+                    uint32_t u0, u1, u2, u3;
+                    i8x4_to_h2x2(kc.x, ks2, u0, u1);
+                    i8x4_to_h2x2(kc.y, ks2, u2, u3);
+                    *reinterpret_cast<uint4 *>(&dst.k[key][off]) = make_uint4(u0, u1, u2, u3);
+                    i8x4_to_h2x2(kc.z, ks2, u0, u1);
+                    i8x4_to_h2x2(kc.w, ks2, u2, u3);
+                    *reinterpret_cast<uint4 *>(&dst.k[key][off + 8]) = make_uint4(u0, u1, u2, u3);
+
+                    const uint4 vc = *reinterpret_cast<const uint4 *>(
+                        int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + off);
+                    const __half2 vs2 = __half2half2(
+                        int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head)[grp]);
+                    i8x4_to_h2x2(vc.x, vs2, u0, u1);
+                    i8x4_to_h2x2(vc.y, vs2, u2, u3);
+                    *reinterpret_cast<uint4 *>(&dst.v[key][off]) = make_uint4(u0, u1, u2, u3);
+                    i8x4_to_h2x2(vc.z, vs2, u0, u1);
+                    i8x4_to_h2x2(vc.w, vs2, u2, u3);
+                    *reinterpret_cast<uint4 *>(&dst.v[key][off + 8]) = make_uint4(u0, u1, u2, u3);
+                }
+                return;
+            }
+        }
+    }
+    const bool wrap_fast = (a.capacity >= kTileKeys);
+    for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 4); i += Threads) {
+        const int key = i / (kHeadDim / 4), c = 4 * (i % (kHeadDim / 4)), kp = k0 + key;
+        uint2 kh = make_uint2(0u, 0u), vh = make_uint2(0u, 0u);
+        if (kp <= last) {
+            if (kp >= first) {
+                const size_t at = size_t(kp - first) * kv_stride + kv_head * kHeadDim + c;
+                kh = make_uint2(pack_half2(a.k[at], a.k[at + 1]),
+                                pack_half2(a.k[at + 2], a.k[at + 3]));
+                vh = make_uint2(pack_half2(a.v[at], a.v[at + 1]),
+                                pack_half2(a.v[at + 2], a.v[at + 3]));
+            } else {
+                const int s = slot0 + key;
+                const size_t slot = wrap_fast
+                                        ? size_t(s >= a.capacity ? s - a.capacity : s)
+                                        : size_t(kp % a.capacity);
+                if constexpr (Fmt == kKvInt8) {
+                    const uint32_t pk = *reinterpret_cast<const uint32_t *>(
+                        int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head) + c);
+                    const __half2 ks2 = __half2half2(
+                        int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head)[c / kInt8Group]);
+                    i8x4_to_h2x2(pk, ks2, kh.x, kh.y);
+                    const uint32_t pv = *reinterpret_cast<const uint32_t *>(
+                        int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + c);
+                    const __half2 vs2 = __half2half2(
+                        int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head)[c / kInt8Group]);
+                    i8x4_to_h2x2(pv, vs2, vh.x, vh.y);
+                } else {
+                    kh = load_tile_half4<Fmt>(a.keys, a.capacity, slot, a.kv_heads, kv_head, c);
+                    vh = load_tile_half4<Fmt>(a.values, a.capacity, slot, a.kv_heads, kv_head, c);
+                }
+            }
+        }
+        *reinterpret_cast<uint2 *>(&dst.k[key][c]) = kh;
+        *reinterpret_cast<uint2 *>(&dst.v[key][c]) = vh;
+    }
+}
+
+template <int Threads>
+__device__ __forceinline__ void load_kv_int8_fast(RawInt8Stage &dst, const Args &a, int slot0,
+                                                  int kv_head) {
+    constexpr int kChunks = kTileKeys * (kHeadDim / 16);
+    if (a.capacity >= kTileKeys) {
+#pragma unroll
+        for (int i = threadIdx.x; i < kChunks; i += Threads) {
+            const int key = i >> 3;
+            const int off = (i & 7) << 4;
+            int s = slot0 + key;
+            if (s >= a.capacity) s -= a.capacity;
+            const size_t slot = size_t(s);
+            cp_async16(smem_addr(&dst.kc[key][off]),
+                       int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head) + off, 16);
+            cp_async16(smem_addr(&dst.vc[key][off]),
+                       int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + off, 16);
+            if (off == 0) {
+                cp_async8(smem_addr(&dst.ks[key][0]),
+                          int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head), 8);
+                cp_async8(smem_addr(&dst.vs[key][0]),
+                          int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head), 8);
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int i = threadIdx.x; i < kChunks; i += Threads) {
+            const int key = i >> 3;
+            const int off = (i & 7) << 4;
+            const size_t slot = size_t((slot0 + key) % a.capacity);
+            cp_async16(smem_addr(&dst.kc[key][off]),
+                       int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head) + off, 16);
+            cp_async16(smem_addr(&dst.vc[key][off]),
+                       int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + off, 16);
+            if (off == 0) {
+                cp_async8(smem_addr(&dst.ks[key][0]),
+                          int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head), 8);
+                cp_async8(smem_addr(&dst.vs[key][0]),
+                          int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head), 8);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void st_shared_u4(uint32_t addr, uint32_t x, uint32_t y, uint32_t z,
+                                             uint32_t w) {
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "r"(addr), "r"(x), "r"(y), "r"(z), "r"(w)
+                 : "memory");
+}
+
+template <int Threads>
+__device__ __forceinline__ void unpack_kv_int8_fast(const KvStage &kv0, uint32_t wr_off,
+                                                    const RawInt8Stage &src) {
+    constexpr int kChunks = kTileKeys * (kHeadDim / 16);
+#pragma unroll
+    for (int i = threadIdx.x; i < kChunks; i += Threads) {
+        const int key = i >> 3;
+        const int off = (i & 7) << 4;
+        const int grp = (i & 7) >> 1;
+        const uint4 kc = *reinterpret_cast<const uint4 *>(&src.kc[key][off]);
+        const __half2 ks2 = __half2half2(src.ks[key][grp]);
+        uint32_t u0, u1, u2, u3;
+        const uint32_t k_addr = smem_addr(&kv0.k[key][off]) + wr_off;
+        i8x4_to_h2x2(kc.x, ks2, u0, u1);
+        i8x4_to_h2x2(kc.y, ks2, u2, u3);
+        st_shared_u4(k_addr, u0, u1, u2, u3);
+        i8x4_to_h2x2(kc.z, ks2, u0, u1);
+        i8x4_to_h2x2(kc.w, ks2, u2, u3);
+        st_shared_u4(k_addr + 16u, u0, u1, u2, u3);
+
+        const uint4 vc = *reinterpret_cast<const uint4 *>(&src.vc[key][off]);
+        const __half2 vs2 = __half2half2(src.vs[key][grp]);
+        const uint32_t v_addr = smem_addr(&kv0.v[key][off]) + wr_off;
+        i8x4_to_h2x2(vc.x, vs2, u0, u1);
+        i8x4_to_h2x2(vc.y, vs2, u2, u3);
+        st_shared_u4(v_addr, u0, u1, u2, u3);
+        i8x4_to_h2x2(vc.z, vs2, u0, u1);
+        i8x4_to_h2x2(vc.w, vs2, u2, u3);
+        st_shared_u4(v_addr + 16u, u0, u1, u2, u3);
+    }
 }
 
 template <int Fmt, int Threads>
@@ -717,7 +918,8 @@ __device__ __forceinline__ void unpack_kv_int8_smem(KvStage &dst, const RawInt8S
 
 __device__ __forceinline__ void compute_scores_ldsm(const KvStage &kv,
                                                     const unsigned (&qf)[kHeadDim / 16][4],
-                                                    float (&s)[kTileKeys / 8][4], int lane) {
+                                                    float (&s)[kTileKeys / 8][4], int lane,
+                                                    uint32_t stage_off = 0u) {
     const int m = lane / 8, row_in_m = lane % 8;
 #pragma unroll
     for (int ks = 0; ks < kHeadDim / 16; ++ks) {
@@ -726,7 +928,7 @@ __device__ __forceinline__ void compute_scores_ldsm(const KvStage &kv,
         for (int np = 0; np < kTileKeys / 16; ++np) {
             const int key = 16 * np + 8 * (m / 2) + row_in_m;
             unsigned kf[4];
-            ldsm_x4(smem_addr(&kv.k[key][col]), kf);
+            ldsm_x4(smem_addr(&kv.k[key][col]) + stage_off, kf);
             mma_16816(s[2 * np], qf[ks], kf[0], kf[1]);
             mma_16816(s[2 * np + 1], qf[ks], kf[2], kf[3]);
         }
@@ -792,10 +994,11 @@ __device__ __forceinline__ void softmax_and_pv(const KvStage &kv, float (&s)[kTi
 
 /* Phase-1 log2-scaled softmax + P@V: operates on raw (unscaled) MMA scores `s`, keeping `peak`
  * in log2-scaled units (`kScaleLog2E`) to fuse `kScale * log2(e)` into one FFMA + MUFU.EX2. */
-template <bool Masked>
+template <bool Masked, bool SplitPv = false>
 __device__ __forceinline__ void softmax_and_pv_fast(const KvStage &kv, float (&s)[kTileKeys / 8][4],
                                                     float (&peak)[2], float (&mass)[2],
-                                                    float (&acc)[kHeadDim / 8][4], int lane) {
+                                                    float (&acc)[kHeadDim / 8][4], int lane,
+                                                    uint32_t stage_off = 0u) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         float top = -INFINITY;
@@ -820,23 +1023,45 @@ __device__ __forceinline__ void softmax_and_pv_fast(const KvStage &kv, float (&s
                 acc[n][2 * i + 1] *= correction;
             }
         }
-        const float next = peak[i];
+        if constexpr (!SplitPv) {
+            const float next = peak[i];
 #pragma unroll
-        for (int n = 0; n < kTileKeys / 8; ++n) {
+            for (int n = 0; n < kTileKeys / 8; ++n) {
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float &x = s[n][2 * i + e];
-                if constexpr (Masked) {
-                    x = (x == -INFINITY) ? 0.f : fast_exp2(fmaf(x, kScaleLog2E, -next));
-                } else {
-                    x = fast_exp2(fmaf(x, kScaleLog2E, -next));
+                for (int e = 0; e < 2; ++e) {
+                    float &x = s[n][2 * i + e];
+                    if constexpr (Masked) {
+                        x = (x == -INFINITY) ? 0.f : fast_exp2(fmaf(x, kScaleLog2E, -next));
+                    } else {
+                        x = fast_exp2(fmaf(x, kScaleLog2E, -next));
+                    }
+                    mass[i] += x;
                 }
-                mass[i] += x;
             }
         }
     }
 #pragma unroll
     for (int kk = 0; kk < kTileKeys / 16; ++kk) {
+        if constexpr (SplitPv) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float next = peak[i];
+#pragma unroll
+                for (int dn = 0; dn < 2; ++dn) {
+                    const int n = 2 * kk + dn;
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        float &x = s[n][2 * i + e];
+                        if constexpr (Masked) {
+                            x = (x == -INFINITY) ? 0.f : fast_exp2(fmaf(x, kScaleLog2E, -next));
+                        } else {
+                            x = fast_exp2(fmaf(x, kScaleLog2E, -next));
+                        }
+                        mass[i] += x;
+                    }
+                }
+            }
+        }
         const unsigned p[4] = {pack_half2(s[2 * kk][0], s[2 * kk][1]),
                                pack_half2(s[2 * kk][2], s[2 * kk][3]),
                                pack_half2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
@@ -845,7 +1070,7 @@ __device__ __forceinline__ void softmax_and_pv_fast(const KvStage &kv, float (&s
 #pragma unroll
         for (int np = 0; np < kHeadDim / 16; ++np) {
             unsigned v[4];
-            ldsm_x4_trans(smem_addr(&kv.v[key][16 * np + 8 * (m / 2)]), v);
+            ldsm_x4_trans(smem_addr(&kv.v[key][16 * np + 8 * (m / 2)]) + stage_off, v);
             mma_16816(acc[2 * np], p, v[0], v[1]);
             mma_16816(acc[2 * np + 1], p, v[2], v[3]);
         }
@@ -853,7 +1078,7 @@ __device__ __forceinline__ void softmax_and_pv_fast(const KvStage &kv, float (&s
 }
 #endif
 
-template <int H, int Fmt>
+template <int H, int Fmt, bool FastV2 = false>
 __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
     snapshot_tile(Args a, int first, int count, int input_stride, int query_stride,
                   int side_stride) {
@@ -866,8 +1091,8 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
     __shared__ __align__(16) TileSmem<H> sm;
     const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp, g = lane / 4, t = lane % 4;
     const int h_local = warp / kHeadWarps, w_row = warp % kHeadWarps;
-    const int head = blockIdx.x * H + h_local, kv_head = head / (a.query_heads / a.kv_heads);
-    const int row0 = blockIdx.y * kTileQueries, rows = min(kTileQueries, count - row0);
+    const int head = int(blockIdx.x) * H + h_local, kv_head = head / (a.query_heads / a.kv_heads);
+    const int row0 = int(blockIdx.y) * kTileQueries, rows = min(kTileQueries, count - row0);
     const int channels = a.query_heads * kHeadDim;
 
     /* Load Q into registers and verify position placement; keep row/live/placed/rf out of
@@ -901,26 +1126,48 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
         min(first + row0 - (kTileKeys - 1) - a.relative_extent, first - kTileKeys);
     const int n_fast = k_fast_max >= oldest ? (k_fast_max - oldest) / kTileKeys + 1 : 0;
 
-    auto run_fast_stage = [&](const KvStage &kv, int k0) {
-        float s[kTileKeys / 8][4] = {};
-        compute_scores_ldsm(kv, qf, s, lane);
+    auto run_fast_stage_off = [&](uint32_t stage_off, int k0) {
         const bool mask_cap = (first + row0 + kTileQueries - 1 - k0) >= a.capacity;
-        if (mask_cap) {
+        float s[kTileKeys / 8][4] = {};
+        if constexpr (FastV2) {
+            compute_scores_ldsm(sm.kv0, qf, s, lane, stage_off);
+            if (__builtin_expect(mask_cap, 0)) {
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int pos = first + row0 + 16 * w_row + g + 8 * i;
+                for (int i = 0; i < 2; ++i) {
+                    const int pos = first + row0 + 16 * w_row + g + 8 * i;
 #pragma unroll
-                for (int n = 0; n < kTileKeys / 8; ++n) {
+                    for (int n = 0; n < kTileKeys / 8; ++n) {
 #pragma unroll
-                    for (int e = 0; e < 2; ++e) {
-                        const int j = 8 * n + 2 * t + e;
-                        if (pos - (k0 + j) >= a.capacity) s[n][2 * i + e] = -INFINITY;
+                        for (int e = 0; e < 2; ++e) {
+                            const int j = 8 * n + 2 * t + e;
+                            if (pos - (k0 + j) >= a.capacity) s[n][2 * i + e] = -INFINITY;
+                        }
                     }
                 }
+                softmax_and_pv_fast<true, true>(sm.kv0, s, peak, mass, acc, lane, stage_off);
+            } else {
+                softmax_and_pv_fast<false, true>(sm.kv0, s, peak, mass, acc, lane, stage_off);
             }
-            softmax_and_pv_fast<true>(kv, s, peak, mass, acc, lane);
         } else {
-            softmax_and_pv_fast<false>(kv, s, peak, mass, acc, lane);
+            if (mask_cap) {
+                compute_scores_ldsm(sm.kv0, qf, s, lane, stage_off);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int pos = first + row0 + 16 * w_row + g + 8 * i;
+#pragma unroll
+                    for (int n = 0; n < kTileKeys / 8; ++n) {
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) {
+                            const int j = 8 * n + 2 * t + e;
+                            if (pos - (k0 + j) >= a.capacity) s[n][2 * i + e] = -INFINITY;
+                        }
+                    }
+                }
+                softmax_and_pv_fast<true, false>(sm.kv0, s, peak, mass, acc, lane, stage_off);
+            } else {
+                compute_scores_ldsm(sm.kv0, qf, s, lane, stage_off);
+                softmax_and_pv_fast<false, false>(sm.kv0, s, peak, mass, acc, lane, stage_off);
+            }
         }
     };
 
@@ -946,52 +1193,89 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
         if (f16_async) {
             load_kv_f16_async<kTileThreads>(sm.kv0, a, slot_cur, kv_head);
             cp_async_commit();
+            uint32_t rd_off = 0u;
             for (int step = 0; step < n_fast; ++step) {
                 const int k0 = oldest + step * kTileKeys;
-                const bool use0 = (step & 1) == 0;
                 if (step + 1 < n_fast) {
                     slot_cur = advance_slot(slot_cur);
-                    load_kv_f16_async<kTileThreads>(use0 ? sm.kv1 : sm.kv0, a, slot_cur, kv_head);
+                    load_kv_f16_async<kTileThreads>(rd_off == 0u ? sm.kv1 : sm.kv0, a, slot_cur,
+                                                    kv_head);
                     cp_async_commit();
                     cp_async_wait_one();
                 } else {
                     cp_async_wait_all();
                 }
                 __syncthreads();
-                run_fast_stage(use0 ? sm.kv0 : sm.kv1, k0);
+                run_fast_stage_off(rd_off, k0);
+                rd_off ^= uint32_t(sizeof(KvStage));
                 __syncthreads();
             }
         } else if (int8_async) {
-            load_kv_int8_async<kTileThreads>(sm.raw_int8, a, slot_cur, kv_head);
-            cp_async_commit();
-            cp_async_wait_all();
-            __syncthreads();
-            unpack_kv_int8_smem<kTileThreads>(sm.kv0, sm.raw_int8);
-            __syncthreads();
-            for (int step = 0; step < n_fast; ++step) {
-                const int k0 = oldest + step * kTileKeys;
-                if (step + 1 < n_fast) {
-                    slot_cur = advance_slot(slot_cur);
-                    load_kv_int8_async<kTileThreads>(sm.raw_int8, a, slot_cur, kv_head);
-                    cp_async_commit();
+            if constexpr (FastV2) {
+                constexpr uint32_t kStageBytes = uint32_t(sizeof(KvStage));
+                load_kv_int8_fast<kTileThreads>(sm.pipe.raw_int8, a, slot_cur, kv_head);
+                cp_async_commit();
+                cp_async_wait_all();
+                __syncwarp();
+                unpack_kv_int8_fast<kTileThreads>(sm.kv0, 0u, sm.pipe.raw_int8);
+                __syncthreads();
+                uint32_t rd_off = 0u;
+                for (int step = 0; step < n_fast; ++step) {
+                    const int k0 = oldest + step * kTileKeys;
+                    const bool has_next = (step + 1) < n_fast;
+                    if (has_next) {
+                        slot_cur = advance_slot(slot_cur);
+                        load_kv_int8_fast<kTileThreads>(sm.pipe.raw_int8, a, slot_cur, kv_head);
+                        cp_async_commit();
+                    }
+                    run_fast_stage_off(rd_off, k0);
+                    if (has_next) {
+                        cp_async_wait_all();
+                        __syncwarp();
+                        unpack_kv_int8_fast<kTileThreads>(sm.kv0, rd_off ^ kStageBytes,
+                                                          sm.pipe.raw_int8);
+                    }
+                    rd_off ^= kStageBytes;
+                    __syncthreads();
                 }
-                run_fast_stage(sm.kv0, k0);
-                if (step + 1 < n_fast) {
-                    cp_async_wait_all();
-                    __syncthreads();
-                    unpack_kv_int8_smem<kTileThreads>(sm.kv0, sm.raw_int8);
-                    __syncthreads();
-                } else {
-                    __syncthreads();
+            } else {
+                load_kv_int8_async<kTileThreads>(sm.raw_int8, a, slot_cur, kv_head);
+                cp_async_commit();
+                cp_async_wait_all();
+                __syncthreads();
+                unpack_kv_int8_smem<kTileThreads>(sm.kv0, sm.raw_int8);
+                __syncthreads();
+                for (int step = 0; step < n_fast; ++step) {
+                    const int k0 = oldest + step * kTileKeys;
+                    if (step + 1 < n_fast) {
+                        slot_cur = advance_slot(slot_cur);
+                        load_kv_int8_async<kTileThreads>(sm.raw_int8, a, slot_cur, kv_head);
+                        cp_async_commit();
+                    }
+                    run_fast_stage_off(0u, k0);
+                    if (step + 1 < n_fast) {
+                        cp_async_wait_all();
+                        __syncthreads();
+                        unpack_kv_int8_smem<kTileThreads>(sm.kv0, sm.raw_int8);
+                        __syncthreads();
+                    } else {
+                        __syncthreads();
+                    }
                 }
             }
         } else {
             const int kv_stride = row_stride(input_stride, a.kv_heads * kHeadDim);
             for (int step = 0; step < n_fast; ++step) {
                 const int k0 = oldest + step * kTileKeys;
-                load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
+                if constexpr (FastV2) {
+                    load_kv_sync_fast<Fmt, kTileThreads>(sm.kv0, a, k0, slot_cur, first, last,
+                                                         kv_head, kv_stride);
+                    slot_cur = advance_slot(slot_cur);
+                } else {
+                    load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
+                }
                 __syncthreads();
-                run_fast_stage(sm.kv0, k0);
+                run_fast_stage_off(0u, k0);
                 __syncthreads();
             }
         }
@@ -1020,12 +1304,23 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
             load_rows<kRelSteps>(rel_row, live, a.relative_dims, rf);
         }
 
+        const bool rel16 = FastV2 && (a.relative_dims <= 16);
+        int slot_p2 = (FastV2 && k_phase2_start < first) ? (k_phase2_start % a.capacity) : 0;
         for (int k0 = k_phase2_start; k0 <= last; k0 += kTileKeys) {
-            load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
+            if constexpr (FastV2) {
+                load_kv_sync_fast<Fmt, kTileThreads>(sm.kv0, a, k0, slot_p2, first, last, kv_head,
+                                                     kv_stride);
+                if (k0 + kTileKeys < first) {
+                    slot_p2 = advance_slot(slot_p2);
+                }
+            } else {
+                load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
+            }
             const int d_lo = first + row0 - k0 - (kTileKeys - 1);
             const bool has_bias = d_lo < a.relative_extent;
             if (has_bias) {
-                for (int i = threadIdx.x; i < kSliceRows * 16 * kRelSteps; i += kTileThreads) {
+                const int rel_cols = rel16 ? 16 : (16 * kRelSteps);
+                for (int i = threadIdx.x; i < kSliceRows * rel_cols; i += kTileThreads) {
                     const int j = i % kSliceRows, l = i / kSliceRows, d = d_lo + j;
                     const bool on = l < a.relative_dims && d >= 0 && d < a.relative_extent;
                     sm.rel.table[j][l] =
@@ -1038,49 +1333,108 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
             compute_scores_ldsm(sm.kv0, qf, s, lane);
 
             if (has_bias) {
+                if constexpr (FastV2) {
+                    float b_hi[kBiasCols / 8][2];
 #pragma unroll
-                for (int pass = 0; pass < kBiasPasses; ++pass) {
-                    const int pass_lo = pass * kBiasSlots;
-                    const int pass_hi = pass_lo + kBiasSlots;
-                    if (warp >= pass_lo && warp < pass_hi) {
-                        const int slot = warp - pass_lo;
-                        float b[kBiasCols / 8][4] = {};
-#pragma unroll
-                        for (int n = 0; n < kBiasCols / 8; ++n) {
-                            const __half *tr = sm.rel.table[16 * w_row + 8 * n + g];
-#pragma unroll
-                            for (int rs = 0; rs < kRelSteps; ++rs) {
-                                mma_16816(b[n], rf[rs],
-                                          *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t),
-                                          *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t + 8));
-                            }
+                    for (int n = 0; n < kBiasCols / 8; ++n) {
+                        float bn[4] = {};
+                        const __half *tr = sm.rel.table[16 * w_row + 8 * n + g];
+                        mma_16816(bn, rf[0],
+                                  *reinterpret_cast<const unsigned *>(tr + 2 * t),
+                                  *reinterpret_cast<const unsigned *>(tr + 2 * t + 8));
+                        if (!rel16) {
+                            mma_16816(bn, rf[1],
+                                      *reinterpret_cast<const unsigned *>(tr + 16 + 2 * t),
+                                      *reinterpret_cast<const unsigned *>(tr + 16 + 2 * t + 8));
                         }
+                        *reinterpret_cast<float2 *>(&sm.rel.bias_half[warp][g][8 * n + 2 * t]) =
+                            make_float2(bn[0], bn[1]);
+                        b_hi[n][0] = bn[2];
+                        b_hi[n][1] = bn[3];
+                    }
+                    __syncwarp();
+                    {
+                        const int r = g, pos = first + row0 + 16 * w_row + r;
 #pragma unroll
-                        for (int n = 0; n < kBiasCols / 8; ++n) {
-                            *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g][8 * n + 2 * t]) =
-                                make_float2(b[n][0], b[n][1]);
-                            *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g + 8][8 * n + 2 * t]) =
-                                make_float2(b[n][2], b[n][3]);
-                        }
-                        __syncwarp();
+                        for (int n = 0; n < kTileKeys / 8; ++n) {
 #pragma unroll
-                        for (int i = 0; i < 2; ++i) {
-                            const int r = g + 8 * i, pos = first + row0 + 16 * w_row + r;
-#pragma unroll
-                            for (int n = 0; n < kTileKeys / 8; ++n) {
-#pragma unroll
-                                for (int e = 0; e < 2; ++e) {
-                                    const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
-                                    float &x = s[n][2 * i + e];
-                                    x = distance >= 0 && distance < a.capacity && k0 + j <= last
-                                            ? fmaf(kScale, x,
-                                                   sm.rel.bias[slot][r][kTileKeys - 1 + r - j])
-                                            : -INFINITY;
-                                }
+                            for (int e = 0; e < 2; ++e) {
+                                const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
+                                float &x = s[n][e];
+                                x = distance >= 0 && distance < a.capacity && k0 + j <= last
+                                        ? fmaf(kScale, x,
+                                               sm.rel.bias_half[warp][g][kTileKeys - 1 + r - j])
+                                        : -INFINITY;
                             }
                         }
                     }
-                    if (pass + 1 < kBiasPasses) __syncthreads();
+                    __syncwarp();
+#pragma unroll
+                    for (int n = 0; n < kBiasCols / 8; ++n) {
+                        *reinterpret_cast<float2 *>(&sm.rel.bias_half[warp][g][8 * n + 2 * t]) =
+                            make_float2(b_hi[n][0], b_hi[n][1]);
+                    }
+                    __syncwarp();
+                    {
+                        const int r = g + 8, pos = first + row0 + 16 * w_row + r;
+#pragma unroll
+                        for (int n = 0; n < kTileKeys / 8; ++n) {
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
+                                float &x = s[n][2 + e];
+                                x = distance >= 0 && distance < a.capacity && k0 + j <= last
+                                        ? fmaf(kScale, x,
+                                               sm.rel.bias_half[warp][g][kTileKeys - 1 + r - j])
+                                        : -INFINITY;
+                            }
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int pass = 0; pass < kBiasPasses; ++pass) {
+                        const int pass_lo = pass * kBiasSlots;
+                        const int pass_hi = pass_lo + kBiasSlots;
+                        if (warp >= pass_lo && warp < pass_hi) {
+                            const int slot = warp - pass_lo;
+                            float b[kBiasCols / 8][4] = {};
+#pragma unroll
+                            for (int n = 0; n < kBiasCols / 8; ++n) {
+                                const __half *tr = sm.rel.table[16 * w_row + 8 * n + g];
+#pragma unroll
+                                for (int rs = 0; rs < kRelSteps; ++rs) {
+                                    mma_16816(b[n], rf[rs],
+                                              *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t),
+                                              *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t + 8));
+                                }
+                            }
+#pragma unroll
+                            for (int n = 0; n < kBiasCols / 8; ++n) {
+                                *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g][8 * n + 2 * t]) =
+                                    make_float2(b[n][0], b[n][1]);
+                                *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g + 8][8 * n + 2 * t]) =
+                                    make_float2(b[n][2], b[n][3]);
+                            }
+                            __syncwarp();
+#pragma unroll
+                            for (int i = 0; i < 2; ++i) {
+                                const int r = g + 8 * i, pos = first + row0 + 16 * w_row + r;
+#pragma unroll
+                                for (int n = 0; n < kTileKeys / 8; ++n) {
+#pragma unroll
+                                    for (int e = 0; e < 2; ++e) {
+                                        const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
+                                        float &x = s[n][2 * i + e];
+                                        x = distance >= 0 && distance < a.capacity && k0 + j <= last
+                                                ? fmaf(kScale, x,
+                                                       sm.rel.bias[slot][r][kTileKeys - 1 + r - j])
+                                                : -INFINITY;
+                                    }
+                                }
+                            }
+                        }
+                        if (pass + 1 < kBiasPasses) __syncthreads();
+                    }
                 }
             } else {
 #pragma unroll
@@ -1144,7 +1498,9 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
     }
 #else
     // Never launched below sm_75 (the entry checks the loaded code); refuse the tile if it is.
-    if (threadIdx.x == 0) atomicOr(a.status + blockIdx.y * kTileQueries, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+    if (threadIdx.x == 0) {
+        atomicOr(a.status + int(blockIdx.y) * kTileQueries, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+    }
 #endif
 }
 
@@ -1211,10 +1567,10 @@ __global__ void clip_prefill_queries(float *side, const float *scales, uint32_t 
 // Whether the loaded code of the tensor-core tile kernel was built for sm_75 or later, the
 // first PTX with the f16 MMA; older devices take the warp kernel. A failed query is cleared so
 // the launch check below does not report it.
-template <int H, int Fmt>
+template <int H, int Fmt, bool FastV2 = false>
 bool tensor_core_tile() {
     cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, snapshot_tile<H, Fmt>) != cudaSuccess) {
+    if (cudaFuncGetAttributes(&attr, snapshot_tile<H, Fmt, FastV2>) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
@@ -1459,19 +1815,6 @@ __global__ void relative_attention_combine(Args a, const float *split_scratch, i
 
 #if __CUDA_ARCH__ >= 800
 constexpr float kLog2e = kLog2E;
-
-// Converts 4 packed signed int8 codes to two __half2 (lo = [b0, b1], hi = [b2, b3]) scaled by s2.
-// Exact for all int8 in [-128, 127]: (x ^ 0x80) in [0, 255]; OR with 0x6400 gives fp16(1152 + x).
-__device__ __forceinline__ void i8x4_to_h2x2(uint32_t w, __half2 s2, uint32_t &lo, uint32_t &hi) {
-    const uint32_t u = w ^ 0x80808080u;
-    const uint32_t p0 = __byte_perm(u, 0x64006400u, 0x7150u);
-    const uint32_t p1 = __byte_perm(u, 0x64006400u, 0x7352u);
-    const __half2 bias = __halves2half2(__short_as_half(0x6480), __short_as_half(0x6480));
-    const __half2 h0 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), bias), s2);
-    const __half2 h1 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p1), bias), s2);
-    lo = *reinterpret_cast<const uint32_t *>(&h0);
-    hi = *reinterpret_cast<const uint32_t *>(&h1);
-}
 
 __device__ __forceinline__ size_t ring_slot_for(int slot0, int distance, int capacity) {
     const int row = slot0 - distance;
@@ -1947,40 +2290,50 @@ void launch_split_format(const Args &a, float *split_scratch, int splits, cudaSt
     }
 }
 
-template <int Fmt>
-void launch_tile_format(const Args &a, int first, int count, int input_stride, int query_stride,
-                        int side_stride, cudaStream_t s, Failure &failure) {
-    const int tile_heads = tile_block_heads(a.query_heads / a.kv_heads);
-    const bool use_tc = tile_heads == 3   ? tensor_core_tile<3, Fmt>()
-                        : tile_heads == 2 ? tensor_core_tile<2, Fmt>()
-                                          : tensor_core_tile<1, Fmt>();
+inline bool rel_tile_v2_enabled() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("FIFI_CUDA_REL_TILE_V2");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+template <int Fmt, bool FastV2>
+void launch_tile_tc(const Args &a, int first, int count, int input_stride, int query_stride,
+                    int side_stride, int tile_heads, cudaStream_t s, Failure &failure) {
+    const dim3 grid(a.query_heads / tile_heads, (count + kTileQueries - 1) / kTileQueries);
+    const bool use_tc = tile_heads == 3   ? tensor_core_tile<3, Fmt, FastV2>()
+                        : tile_heads == 2 ? tensor_core_tile<2, Fmt, FastV2>()
+                                          : tensor_core_tile<1, Fmt, FastV2>();
     if (use_tc) {
-        const dim3 grid(a.query_heads / tile_heads, (count + kTileQueries - 1) / kTileQueries);
         switch (tile_heads) {
             case 3:
-                snapshot_tile<3, Fmt><<<grid, 3 * kHeadWarps * kWarp, 0, s>>>(
-                    a, first, count, input_stride, query_stride, side_stride);
+                snapshot_tile<3, Fmt, FastV2>
+                    <<<grid, 3 * kHeadWarps * kWarp, 0, s>>>(
+                        a, first, count, input_stride, query_stride, side_stride);
                 break;
             case 2:
-                snapshot_tile<2, Fmt><<<grid, 2 * kHeadWarps * kWarp, 0, s>>>(
-                    a, first, count, input_stride, query_stride, side_stride);
+                snapshot_tile<2, Fmt, FastV2>
+                    <<<grid, 2 * kHeadWarps * kWarp, 0, s>>>(
+                        a, first, count, input_stride, query_stride, side_stride);
                 break;
             default:
-                snapshot_tile<1, Fmt><<<grid, kHeadWarps * kWarp, 0, s>>>(
-                    a, first, count, input_stride, query_stride, side_stride);
+                snapshot_tile<1, Fmt, FastV2>
+                    <<<grid, kHeadWarps * kWarp, 0, s>>>(
+                        a, first, count, input_stride, query_stride, side_stride);
                 break;
         }
     } else {
         const int heads = block_heads(a.query_heads / a.kv_heads);
-        const dim3 grid(a.query_heads / heads, count);
+        const dim3 fgrid(a.query_heads / heads, count);
         switch (heads) {
-            case 4: snapshot_queries<4, Fmt><<<grid, kThreads, 0, s>>>(
+            case 4: snapshot_queries<4, Fmt><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
-            case 3: snapshot_queries<3, Fmt><<<grid, kThreads, 0, s>>>(
+            case 3: snapshot_queries<3, Fmt><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
-            case 2: snapshot_queries<2, Fmt><<<grid, kThreads, 0, s>>>(
+            case 2: snapshot_queries<2, Fmt><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
-            default: snapshot_queries<1, Fmt><<<grid, kThreads, 0, s>>>(
+            default: snapshot_queries<1, Fmt><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
         }
     }
@@ -1990,6 +2343,19 @@ void launch_tile_format(const Args &a, int first, int count, int input_stride, i
         snapshot_commit<Fmt><<<min(count, a.capacity), kThreads, 0, s>>>(
             a, first, count, input_stride);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+}
+
+template <int Fmt>
+void launch_tile_format(const Args &a, int first, int count, int input_stride, int query_stride,
+                        int side_stride, cudaStream_t s, Failure &failure) {
+    const int tile_heads = tile_block_heads(a.query_heads / a.kv_heads);
+    if (rel_tile_v2_enabled()) {
+        launch_tile_tc<Fmt, true>(a, first, count, input_stride, query_stride, side_stride,
+                                  tile_heads, s, failure);
+    } else {
+        launch_tile_tc<Fmt, false>(a, first, count, input_stride, query_stride, side_stride,
+                                   tile_heads, s, failure);
     }
 }
 

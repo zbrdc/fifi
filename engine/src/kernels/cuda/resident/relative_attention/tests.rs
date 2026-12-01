@@ -1369,11 +1369,17 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
     let stream = ctx.stream().unwrap();
     let (first, count) = (360usize, 70usize);
     let total = first + count;
-    for (query_heads, kv_heads) in [(6usize, 2usize), (4, 2), (2, 2)] {
+    for (query_heads, kv_heads, relative_dims) in [
+        (6usize, 2usize, 16usize),
+        (6, 2, 24),
+        (6, 2, 32),
+        (4, 2, 16),
+        (2, 2, 16),
+    ] {
         let shape = RelativeAttentionShape {
             query_heads,
             kv_heads,
-            relative_dims: 16,
+            relative_dims,
             relative_extent: 70,
             capacity: 300,
         };
@@ -1519,12 +1525,12 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
                     .fold(0.0f32, f32::max);
                 assert!(
                     worst <= tol,
-                    "group {group} {fmt:?} row {r}: worst {worst:e} > {tol:e}"
+                    "group {group} rel_dims {relative_dims} {fmt:?} row {r}: worst {worst:e} > {tol:e}"
                 );
             }
         }
         // Also cover single-step fast path (n_fast = 1) for F16 & Int8 cp.async wait_all and NaN status.
-        if query_heads == 6 {
+        if query_heads == 6 && relative_dims == 16 {
             for fmt in [RelativeKvFormat::F16, RelativeKvFormat::Int8] {
                 let (first1, count1) = (102usize, 8usize);
                 let row_bytes = fmt.row_bytes(kv_heads);
