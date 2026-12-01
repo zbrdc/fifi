@@ -188,7 +188,11 @@ pub(crate) fn start_engine(
                     let t_digest = std::time::Instant::now();
                     let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
                     let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
-                    let numeric_path = forward.disk_numeric_path(backend, draft_digest.as_deref());
+                    let numeric_path = forward.disk_numeric_path(
+                        backend,
+                        prefill_rows,
+                        draft_digest.as_deref(),
+                    );
                     let backend_tag = match backend {
                         TextBackend::Cpu => "cpu.reference",
                         TextBackend::Cuda => "cuda.single-card",
@@ -813,5 +817,43 @@ impl TextSettings {
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let _ = (&mut plan, capacity, grouped_verify_requested);
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod disk_identity_tests {
+    use super::super::TextBackend;
+    use super::super::cpu_forward::{TextMath, format_disk_numeric_path};
+
+    #[test]
+    fn disk_numeric_path_isolates_distinct_prefill_row_geometries() {
+        let math: TextMath = serde_json::from_value(serde_json::json!({
+            "d_rel": 16,
+            "rel_extent": 64,
+            "sconv_kernel_size": 4,
+            "rms_norm_eps": 1e-6,
+            "qk_l2_clip_threshold": 10.0,
+            "rel_l2_clip_threshold": 10.0,
+            "log_scaling_n_floor": 256,
+            "log_scaling_alpha": 0.1,
+            "final_logit_softcapping": 30.0,
+            "mlp_gate_softcap": 30.0,
+            "mlp_up_softcap": 30.0,
+            "route_scale": 1.0,
+            "q_bias": false,
+            "o_bias": false,
+            "attn_res_normalize_values": false,
+            "use_value_norm_no_gamma": false,
+            "use_gate_bias": false
+        }))
+        .expect("TextMath json");
+        let p128 = format_disk_numeric_path(TextBackend::Cuda, 128, &math, "off");
+        let p256 = format_disk_numeric_path(TextBackend::Cuda, 256, &math, "off");
+        let p256_again = format_disk_numeric_path(TextBackend::Cuda, 256, &math, "off");
+        let p512 = format_disk_numeric_path(TextBackend::Cuda, 512, &math, "off");
+        assert_eq!(p256, p256_again);
+        assert_ne!(p128, p256);
+        assert_ne!(p256, p512);
+        assert!(p256.contains("prefill_rows=256"), "{p256}");
     }
 }

@@ -116,6 +116,29 @@ impl TextMath {
     }
 }
 
+/// Formats Inkling-2's persisted KV numeric-path identity, including the admitted prefill chunk
+/// geometry (`prefill_rows`) so cross-geometry snapshots that differ in GEMM accumulation order
+/// stay isolated in separate namespaces.
+pub(super) fn format_disk_numeric_path(
+    backend: super::TextBackend,
+    prefill_rows: usize,
+    math: &TextMath,
+    dspark: &str,
+) -> String {
+    format!(
+        "inkling2 backend={} prefill_rows={prefill_rows} kv=f32 sconv={} log=({},0x{:08x}) clip=(0x{:08x},0x{:08x}) rel=({},{}) eps=0x{:08x} dspark={dspark}",
+        backend.name(),
+        math.sconv_kernel_size,
+        math.log_scaling_n_floor,
+        math.log_scaling_alpha.to_bits(),
+        math.qk_l2_clip_threshold.to_bits(),
+        math.rel_l2_clip_threshold.to_bits(),
+        math.d_rel,
+        math.rel_extent,
+        math.rms_norm_eps.to_bits(),
+    )
+}
+
 pub(crate) struct CpuForward {
     pub(super) spec: TextSpec,
     pub(super) math: TextMath,
@@ -1211,6 +1234,7 @@ impl CpuForward {
     pub(super) fn disk_numeric_path(
         &self,
         backend: super::TextBackend,
+        prefill_rows: usize,
         draft_digest: Option<&str>,
     ) -> String {
         let dspark = match draft_digest {
@@ -1219,18 +1243,7 @@ impl CpuForward {
             }
             _ => "off".to_owned(),
         };
-        format!(
-            "inkling2 backend={} kv=f32 sconv={} log=({},0x{:08x}) clip=(0x{:08x},0x{:08x}) rel=({},{}) eps=0x{:08x} dspark={dspark}",
-            backend.name(),
-            self.math.sconv_kernel_size,
-            self.math.log_scaling_n_floor,
-            self.math.log_scaling_alpha.to_bits(),
-            self.math.qk_l2_clip_threshold.to_bits(),
-            self.math.rel_l2_clip_threshold.to_bits(),
-            self.math.d_rel,
-            self.math.rel_extent,
-            self.math.rms_norm_eps.to_bits(),
-        )
+        format_disk_numeric_path(backend, prefill_rows, &self.math, &dspark)
     }
 
     /// Computes a stable cryptographic identity digest for the loaded Inkling-2 checkpoint
