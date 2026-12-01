@@ -1462,6 +1462,30 @@ impl VisitState {
         self.conv.mlp.0 = mlp.into();
     }
 
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn replace_metal_kv_newest_first(
+        &mut self,
+        keys: Vec<Vec<f32>>,
+        values: Vec<Vec<f32>>,
+    ) {
+        self.keys = keys.into_iter().map(Arc::new).collect();
+        self.values = values.into_iter().map(Arc::new).collect();
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn metal_kv_newest_first(
+        &self,
+    ) -> (&VecDeque<Arc<Vec<f32>>>, &VecDeque<Arc<Vec<f32>>>) {
+        (&self.keys, &self.values)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn clear_host_kv(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+    }
+
     fn push(&mut self, key: Vec<f32>, value: Vec<f32>, length: usize) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         debug_assert!(

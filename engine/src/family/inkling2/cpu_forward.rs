@@ -1099,11 +1099,67 @@ impl CpuForward {
         // The method exists only in CUDA builds; without the feature no row is ever device-only.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         self.materialize_resident()?;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal() {
+            return self.snapshot_metal();
+        }
         Ok(PrefixState {
             position: self.position,
             visits: self.state.clone(),
             features: self.features.clone(),
         })
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn snapshot_metal(&mut self) -> Result<PrefixState, EngError> {
+        self.sync_metal_resident_convs_to_host()?;
+        let mut visits = self.state.clone();
+        if let Some((metal, _, _)) = self.weights.metal_ref()
+            && metal.has_relative_rings()
+        {
+            for (slot, visit_state) in visits.iter_mut().enumerate() {
+                if let Some((keys, values)) =
+                    metal.read_relative_ring_rows(slot, visit_state.position())?
+                {
+                    visit_state.replace_metal_kv_newest_first(keys, values);
+                }
+            }
+        }
+        Ok(PrefixState {
+            position: self.position,
+            visits,
+            features: self.features.clone(),
+        })
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn arm_metal_prefix_reuse(&mut self, prefill_rows: usize) -> Result<u64, EngError> {
+        let snapshot_shape = self.snapshot_spec().shape()?;
+        let max_bytes = snapshot_shape.bytes(self.context)? as u64;
+        self.serve = Some(ServeState {
+            snapshot_shape,
+            prefill_rows,
+            generation: 0,
+        });
+        Ok(max_bytes)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn restore_metal(&mut self, saved: &PrefixState) -> Result<(), EngError> {
+        self.restore(saved);
+        if let Some((metal, _, _)) = self.weights.metal_ref() {
+            if metal.has_relative_rings() {
+                for (slot, visit_state) in saved.visits.iter().enumerate() {
+                    let (keys, values) = visit_state.metal_kv_newest_first();
+                    metal.write_relative_ring_rows(slot, visit_state.position(), keys, values)?;
+                }
+                for visit_state in &mut self.state {
+                    visit_state.clear_host_kv();
+                }
+            }
+            metal.invalidate_resident_decode_convs();
+        }
+        Ok(())
     }
 
     pub(super) fn restore(&mut self, saved: &PrefixState) {

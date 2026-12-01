@@ -536,6 +536,10 @@ impl TokenStepper for CpuForward {
             )));
         };
         let state = self.snapshot_spec().unpack_bytes(&shape, kept.rows, bytes)?;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal() {
+            return self.restore_metal(&state);
+        }
         self.restore(&state);
         Ok(())
     }
@@ -565,6 +569,10 @@ impl TokenStepper for CpuForward {
             ));
         }
         let state = self.snapshot_spec().unpack(snap)?;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal() {
+            return self.restore_metal(&state);
+        }
         self.restore(&state);
         Ok(())
     }

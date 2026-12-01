@@ -923,6 +923,14 @@ pub(crate) fn inkling2_mini_metal_selected_from_env() -> Result<bool, EngError> 
     parse_opt_in_flag("FIFI_INKLING2_MINI_METAL", raw.as_deref())
 }
 
+/// Returns `true` when `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=1` explicitly opts into warm
+/// prefix reuse (`SerialDecode::with_reuse_limits`) on Inkling 2 Mini native Metal. Strictly
+/// default-OFF (`false`) when unset or `0`.
+pub(crate) fn inkling2_mini_metal_prefix_reuse_opt_in() -> Result<bool, EngError> {
+    let raw = std::env::var("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE").ok();
+    parse_opt_in_flag("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE", raw.as_deref())
+}
+
 /// Validates that this build supports native Metal serving for Inkling 2 Mini.
 pub(crate) fn check_inkling2_mini_metal_backend() -> Result<(), EngError> {
     check_inkling2_mini_metal_backend_with(cfg!(all(
@@ -1021,19 +1029,22 @@ pub(crate) fn start_mellum_entry(
 }
 
 /// Starts an Inkling 2 Mini safetensors engine on native Metal (`CpuForward::enable_metal` +
-/// shared `SerialDecode`).
+/// shared `SerialDecode` with optional opt-in warm prefix reuse).
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn start_inkling2_mini_entry(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context: u32,
+    prefix_reuse: bool,
     selection: InklingMetalSelection,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    use crate::family::executor::SerialDecode;
+    use crate::family::executor::{KEPT_LIMITS, SerialDecode};
     use crate::family::inkling2::CpuForward;
     use crate::family::session::{DecodeSession, TokenStepper};
     use crate::sched::worker::spawn_engine_noted;
+
+    const INKLING_METAL_PREFILL_CHUNK: usize = 64;
 
     check_inkling2_mini_metal_backend()?;
     let weights_bytes = model_dir
@@ -1057,27 +1068,48 @@ pub(crate) fn start_inkling2_mini_entry(
     let root = model_dir.to_path_buf();
     let selection_label = selection.label();
 
-    let engine = spawn_engine_noted(64, ready_note, move |stages| {
+    let engine = spawn_engine_noted(INKLING_METAL_PREFILL_CHUNK, ready_note, move |stages| {
         stages.begin("opening Inkling 2 Mini Metal weights");
         let t0 = Instant::now();
         let mut forward = CpuForward::open(&root, context as usize)?;
         forward.validate_tokenizer(vocab_size, &eos)?;
         forward.enable_metal()?;
+        let max_kept_bytes = if prefix_reuse {
+            Some(forward.arm_metal_prefix_reuse(INKLING_METAL_PREFILL_CHUNK)?)
+        } else {
+            None
+        };
         stages.begin("warming Metal pipelines");
         let _ = forward.logits(0)?;
         forward.reset()?;
         let load_s = t0.elapsed().as_secs_f64();
         let (live_bytes, live_buffers) = forward.metal_stats();
         let sampler_vocab = forward.vocab_size() as usize;
+        let mut exec = SerialDecode::new(forward, eos, sampler_vocab, context as usize);
+        let prefix_note = match max_kept_bytes {
+            Some(max_kept) => {
+                let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
+                let max_kept_mib = max_kept as f64 / (1024.0 * 1024.0);
+                let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+                exec = exec.with_reuse_limits(
+                    INKLING_METAL_PREFILL_CHUNK,
+                    budget,
+                    admit_metal_kept,
+                    KEPT_LIMITS,
+                );
+                format!(
+                    ", prefix_reuse=true (entries={}, max_kept_mib={max_kept_mib:.1}, budget_mib={budget_mib:.1})",
+                    KEPT_LIMITS.entries
+                )
+            }
+            None => ", prefix_reuse=false".to_owned(),
+        };
         eprintln!(
-            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}, prefix_reuse=false)",
+            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
             root.display(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
-        Ok((
-            SerialDecode::new(forward, eos, sampler_vocab, context as usize),
-            DecodeSession::default(),
-        ))
+        Ok((exec, DecodeSession::default()))
     })?;
 
     Ok((engine, bundle, context))
@@ -1088,6 +1120,7 @@ pub(crate) fn start_inkling2_mini_entry(
     _model_dir: &Path,
     _tokenizer_dir: &Path,
     _context: u32,
+    _prefix_reuse: bool,
     _selection: InklingMetalSelection,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
@@ -1105,6 +1138,7 @@ mod tests {
             "FIFI_Q36_METAL",
             "FIFI_MELLUM_METAL",
             "FIFI_INKLING2_MINI_METAL",
+            "FIFI_INKLING2_MINI_METAL_PREFIX_REUSE",
         ] {
             assert!(!parse_opt_in_flag(name, None).expect("none"));
             assert!(!parse_opt_in_flag(name, Some("")).expect("empty"));

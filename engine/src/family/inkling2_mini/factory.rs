@@ -81,10 +81,23 @@ pub(crate) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
     crate::family::chat_protocols::load_inkling_tokenizer(dir, crate::family::INKLING_MINI_PROTOCOL)
 }
 
+pub(crate) fn prefix_reuse_metal_enabled(
+    model_dir: &Path,
+    context: Option<u32>,
+) -> Result<bool, EngError> {
+    if !crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?
+        .use_metal()
+    {
+        return Ok(false);
+    }
+    crate::family::step::metal_serve::inkling2_mini_metal_prefix_reuse_opt_in()
+}
+
 pub(crate) fn start_engine(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context: Option<u32>,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let selection =
@@ -96,6 +109,7 @@ pub(crate) fn start_engine(
             model_dir,
             tokenizer_dir,
             context,
+            prefix_reuse,
             selection,
             ready_note,
         );

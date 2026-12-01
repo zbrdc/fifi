@@ -491,7 +491,20 @@ pub(crate) fn start_one(
     // then the family-aware decision covers the ready note, the starter
     // (whose Q36 session-cap rule reads the flag) and the entry.
     let flint_opt_in = config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled();
-    let prefix_reuse = entry_prefix_reuse(config, file_prefix_reuse, flint_opt_in);
+    let inkling_metal_opt_in = if config.family == inkling2_mini::FAMILY {
+        inkling2_mini::factory::prefix_reuse_metal_enabled(&config.model_dir, config.context_limit)
+            .map_err(|error| {
+                StartupError(format!(
+                    "engine {}: {}",
+                    config.id,
+                    describe(&error)
+                ))
+            })?
+    } else {
+        false
+    };
+    let prefix_reuse =
+        entry_prefix_reuse_with(config, file_prefix_reuse, flint_opt_in, inkling_metal_opt_in);
     if file_prefix_reuse.is_none()
         && config.prefix_reuse.is_none()
         && config.family == q36_factory::FAMILY
@@ -706,13 +719,14 @@ fn start_flint(
 
 fn start_inkling(
     config: &EngineConfig,
-    _prefix_reuse: bool,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
     let (engine, bundle, context_limit) = inkling2_mini::factory::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,
+        prefix_reuse,
         ready_note,
     )?;
     Ok(StartedEngine {
@@ -1037,12 +1051,22 @@ pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
 /// flag overrides for every family. Flint additionally needs the env opt-in
 /// (FIFI_FLINT_PREFIX_REUSE, read once at load) because its snapshots are not
 /// qualified yet.
+#[cfg(test)]
 fn entry_prefix_reuse(engine: &EngineConfig, file_flag: Option<bool>, flint_opt_in: bool) -> bool {
+    entry_prefix_reuse_with(engine, file_flag, flint_opt_in, false)
+}
+
+fn entry_prefix_reuse_with(
+    engine: &EngineConfig,
+    file_flag: Option<bool>,
+    flint_opt_in: bool,
+    inkling_metal_opt_in: bool,
+) -> bool {
     let flag = engine
         .prefix_reuse
         .or(file_flag)
         .unwrap_or_else(|| default_prefix_reuse(engine));
-    flag && engine.family != inkling2_mini::FAMILY
+    flag && (engine.family != inkling2_mini::FAMILY || inkling_metal_opt_in)
         && (engine.family != flint::FAMILY || flint_opt_in)
 }
 
@@ -1562,6 +1586,27 @@ mod tests {
         assert!(
             !entry_prefix_reuse(flint, Some(false), false),
             "both off is off"
+        );
+    }
+
+    #[test]
+    fn inkling_metal_prefix_reuse_needs_the_env_opt_in() {
+        let mini = &engine_of(crate::family::inkling2_mini::FAMILY, None);
+        assert!(
+            !super::entry_prefix_reuse_with(mini, Some(true), false, false),
+            "Inkling stays off without the Metal prefix-reuse opt-in"
+        );
+        assert!(
+            super::entry_prefix_reuse_with(mini, Some(true), false, true),
+            "explicit config + Metal opt-in arms Inkling prefix reuse"
+        );
+        assert!(
+            !super::entry_prefix_reuse_with(mini, Some(false), false, true),
+            "file off wins over opt-in"
+        );
+        assert!(
+            !super::entry_prefix_reuse_with(mini, None, false, true),
+            "unset config stays default-off even when opt-in is set"
         );
     }
 

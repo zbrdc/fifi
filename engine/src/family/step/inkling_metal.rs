@@ -1243,6 +1243,72 @@ impl MetalSafetensorsProjection {
         !self.rel_rings.borrow().is_empty()
     }
 
+    /// Reads the active K and V rows (`min(position, capacity)`) for `visit_slot` from the
+    /// persistent Metal F16 rings, returning `(keys, values)` in canonical newest-first order
+    /// widened losslessly to `f32`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn read_relative_ring_rows(
+        &self,
+        visit_slot: usize,
+        position: usize,
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngError> {
+        let rings = self.rel_rings.borrow();
+        let Some(ring) = rings.get(visit_slot) else {
+            return Ok(None);
+        };
+        let capacity = ring.shape.capacity;
+        let kv_width = ring.shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let n_rows = position.min(capacity);
+        if n_rows == 0 {
+            return Ok(Some((Vec::new(), Vec::new())));
+        }
+        let row_bytes = kv_width * 2;
+        let read_slots = if position <= capacity {
+            n_rows
+        } else {
+            capacity
+        };
+        let k_raw = ring.k_cache.read(0, read_slots * row_bytes)?;
+        let v_raw = ring.v_cache.read(0, read_slots * row_bytes)?;
+        let keys = unpack_f16_ring_newest_first(&k_raw, position, capacity, kv_width);
+        let values = unpack_f16_ring_newest_first(&v_raw, position, capacity, kv_width);
+        Ok(Some((keys, values)))
+    }
+
+    /// Writes `keys_newest_first` and `values_newest_first` (length `min(position, capacity)`)
+    /// back into the persistent Metal F16 rings for `visit_slot` at their exact modulo-capacity
+    /// ring slots.
+    pub(crate) fn write_relative_ring_rows(
+        &self,
+        visit_slot: usize,
+        position: usize,
+        keys_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+        values_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+    ) -> Result<(), EngError> {
+        let rings = self.rel_rings.borrow();
+        let Some(ring) = rings.get(visit_slot) else {
+            return Ok(());
+        };
+        let capacity = ring.shape.capacity;
+        let kv_width = ring.shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let n_rows = position.min(capacity);
+        if keys_newest_first.len() != n_rows || values_newest_first.len() != n_rows {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal ring restore visit {visit_slot}: row count ({}, {}) != expected {n_rows}",
+                keys_newest_first.len(),
+                values_newest_first.len()
+            )));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let k_buf = pack_f16_ring_newest_first(keys_newest_first, position, capacity, kv_width)?;
+        let v_buf = pack_f16_ring_newest_first(values_newest_first, position, capacity, kv_width)?;
+        ring.k_cache.write(0, &k_buf)?;
+        ring.v_cache.write(0, &v_buf)?;
+        Ok(())
+    }
+
     pub(super) fn ensure_rel_table(&self, name: &str, values: &[f32]) -> Result<(), EngError> {
         if self.rel_tables.borrow().contains_key(name) {
             return Ok(());
@@ -2117,5 +2183,142 @@ fn encode_fp_quant<'a>(
             x,
             y,
         })
+    }
+}
+
+fn unpack_f16_ring_newest_first(
+    raw: &[u8],
+    position: usize,
+    capacity: usize,
+    kv_width: usize,
+) -> Vec<Vec<f32>> {
+    let n_rows = position.min(capacity);
+    let oldest = position.saturating_sub(n_rows);
+    let row_bytes = kv_width * 2;
+    let mut rows = Vec::with_capacity(n_rows);
+    for p in (oldest..position).rev() {
+        let slot = p % capacity;
+        let slice = &raw[slot * row_bytes..(slot + 1) * row_bytes];
+        let mut row = Vec::with_capacity(kv_width);
+        for &pair in slice.as_chunks::<2>().0 {
+            row.push(half::f16::from_le_bytes(pair).to_f32());
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn pack_f16_ring_newest_first(
+    rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+    position: usize,
+    capacity: usize,
+    kv_width: usize,
+) -> Result<Vec<u8>, EngError> {
+    let n_rows = position.min(capacity);
+    let write_slots = if position <= capacity {
+        n_rows
+    } else {
+        capacity
+    };
+    let row_bytes = kv_width * 2;
+    let mut out = vec![0u8; write_slots * row_bytes];
+    for (idx, row) in rows_newest_first.iter().enumerate() {
+        if row.len() != kv_width {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal ring restore row width {} != expected {kv_width}",
+                row.len()
+            )));
+        }
+        let p = position - 1 - idx;
+        let slot = p % capacity;
+        let dst = &mut out[slot * row_bytes..(slot + 1) * row_bytes];
+        for (dst_pair, &val) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row.iter()) {
+            *dst_pair = half::f16::from_f32(val).to_le_bytes();
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    #[test]
+    fn metal_f16_ring_snapshot_restore_roundtrips_unwrapped_and_wrapped_gpu() {
+        let ctx = MetalContext::new().expect("Metal device");
+        let shape = RelativeAttentionShape {
+            query_heads: 24,
+            kv_heads: 8,
+            relative_dims: 16,
+            relative_extent: 1024,
+            capacity: 8,
+            format: crate::kernels::metal::RelativeKvFormat::F16,
+        };
+        let kv_width = shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let row_bytes = kv_width * 2;
+        let bytes = shape.region_bytes().expect("region bytes");
+        let k_cache = ctx.allocate(bytes[1]).expect("k_cache");
+        let v_cache = ctx.allocate(bytes[2]).expect("v_cache");
+
+        for position in [5usize, 8usize, 13usize] {
+            let n_rows = position.min(shape.capacity);
+            let oldest = position - n_rows;
+            // Fill ring slots with distinct exact F16 values per logical position p.
+            let mut k_init = vec![0u8; shape.capacity * row_bytes];
+            let mut v_init = vec![0u8; shape.capacity * row_bytes];
+            for p in oldest..position {
+                let slot = p % shape.capacity;
+                for c in 0..kv_width {
+                    let kv = half::f16::from_f32(((p * 7 + c) % 97) as f32 * 0.25);
+                    let vv = half::f16::from_f32(-(((p * 11 + c) % 89) as f32) * 0.5);
+                    let off = slot * row_bytes + c * 2;
+                    k_init[off..off + 2].copy_from_slice(&kv.to_le_bytes());
+                    v_init[off..off + 2].copy_from_slice(&vv.to_le_bytes());
+                }
+            }
+            k_cache.write(0, &k_init).expect("write k");
+            v_cache.write(0, &v_init).expect("write v");
+
+            // Read back in newest-first order.
+            let read_slots = if position <= shape.capacity {
+                n_rows
+            } else {
+                shape.capacity
+            };
+            let k_raw = k_cache.read(0, read_slots * row_bytes).expect("read k");
+            let v_raw = v_cache.read(0, read_slots * row_bytes).expect("read v");
+            let k_rows = unpack_f16_ring_newest_first(&k_raw, position, shape.capacity, kv_width);
+            let v_rows = unpack_f16_ring_newest_first(&v_raw, position, shape.capacity, kv_width);
+            assert_eq!(k_rows.len(), n_rows);
+            assert_eq!(v_rows.len(), n_rows);
+            // Index 0 must be newest (position - 1), last must be oldest.
+            assert_eq!(
+                k_rows[0][0],
+                half::f16::from_f32((((position - 1) * 7) % 97) as f32 * 0.25).to_f32()
+            );
+            assert_eq!(
+                k_rows[n_rows - 1][0],
+                half::f16::from_f32(((oldest * 7) % 97) as f32 * 0.25).to_f32()
+            );
+
+            // Zero GPU buffers, then restore from newest-first rows and verify bit-exact match.
+            let zeros = vec![0u8; shape.capacity * row_bytes];
+            k_cache.write(0, &zeros).expect("zero k");
+            v_cache.write(0, &zeros).expect("zero v");
+            let k_deq: VecDeque<Arc<Vec<f32>>> = k_rows.into_iter().map(Arc::new).collect();
+            let v_deq: VecDeque<Arc<Vec<f32>>> = v_rows.into_iter().map(Arc::new).collect();
+            let k_packed = pack_f16_ring_newest_first(&k_deq, position, shape.capacity, kv_width)
+                .expect("pack k");
+            let v_packed = pack_f16_ring_newest_first(&v_deq, position, shape.capacity, kv_width)
+                .expect("pack v");
+            k_cache.write(0, &k_packed).expect("restore k");
+            v_cache.write(0, &v_packed).expect("restore v");
+            let k_after = k_cache.read(0, read_slots * row_bytes).expect("verify k");
+            let v_after = v_cache.read(0, read_slots * row_bytes).expect("verify v");
+            assert_eq!(k_after, k_raw, "K ring mismatch at position={position}");
+            assert_eq!(v_after, v_raw, "V ring mismatch at position={position}");
+        }
     }
 }
