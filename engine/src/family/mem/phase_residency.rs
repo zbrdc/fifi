@@ -559,6 +559,8 @@ pub(crate) struct PhaseResidencyController {
     geometry: ResidencyGeometry,
     config: PhaseResidencyConfig,
     cost_model: TransitionCostModel,
+    warm_bw_calibrated: bool,
+    cold_bw_calibrated: bool,
     cost_estimator: ResourceCostEstimator,
     decode_alloc: ResidencyAllocation,
     prefill_alloc: ResidencyAllocation,
@@ -593,6 +595,8 @@ impl PhaseResidencyController {
             geometry,
             config,
             cost_model,
+            warm_bw_calibrated: false,
+            cold_bw_calibrated: false,
             cost_estimator,
             decode_alloc,
             prefill_alloc,
@@ -656,15 +660,26 @@ impl PhaseResidencyController {
     /// is observed.
     pub(crate) fn with_hardware(mut self, hardware: HardwareClass) -> Self {
         self.cost_estimator = self.cost_estimator.with_hardware(hardware);
+        if !self.warm_bw_calibrated && hardware == HardwareClass::IntegratedCuda {
+            self.cost_model.warm_pcie_gb_s =
+                crate::family::mem::resource_cost::warm_upload_prior_gib_s(None, hardware);
+        }
         self
     }
 
-    /// Observes the negotiated PCIe link state; if link gen/width changed, invalidates stale PCIe
-    /// transfer calibration in both the shared [`ResourceCostEstimator`] and the local
-    /// [`TransitionCostModel`] prior so residency decisions adapt immediately.
+    /// Observes the negotiated PCIe link state on discrete CUDA devices; updates the uncalibrated
+    /// [`TransitionCostModel`] prior whenever uncalibrated (`None -> Some(link)` or link change)
+    /// and invalidates stale PCIe transfer calibration across both estimators when link gen/width
+    /// changes.
     pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+        if self.cost_estimator.hardware() != HardwareClass::DiscreteCuda {
+            return false;
+        }
         let changed = self.cost_estimator.observe_pcie_link(link);
         if changed {
+            self.warm_bw_calibrated = false;
+        }
+        if changed || !self.warm_bw_calibrated {
             self.cost_model.warm_pcie_gb_s = link.estimated_effective_gb_s();
         }
         changed
@@ -747,12 +762,20 @@ impl PhaseResidencyController {
         let observed_gb_s = ((bytes as f64 / GIB_F64) / (elapsed_ms / 1000.0)).clamp(0.25, 128.0);
         let alpha = self.config.ewma_alpha.clamp(0.01, 1.0);
         let channel = if cold_storage {
-            self.cost_model.cold_nvme_gb_s =
-                alpha * observed_gb_s + (1.0 - alpha) * self.cost_model.cold_nvme_gb_s;
+            self.cost_model.cold_nvme_gb_s = if self.cold_bw_calibrated {
+                alpha * observed_gb_s + (1.0 - alpha) * self.cost_model.cold_nvme_gb_s
+            } else {
+                self.cold_bw_calibrated = true;
+                observed_gb_s
+            };
             TransferChannel::NvmeRead
         } else {
-            self.cost_model.warm_pcie_gb_s =
-                alpha * observed_gb_s + (1.0 - alpha) * self.cost_model.warm_pcie_gb_s;
+            self.cost_model.warm_pcie_gb_s = if self.warm_bw_calibrated {
+                alpha * observed_gb_s + (1.0 - alpha) * self.cost_model.warm_pcie_gb_s
+            } else {
+                self.warm_bw_calibrated = true;
+                observed_gb_s
+            };
             TransferChannel::HostToDevicePcie
         };
         self.cost_estimator.record_transfer(
@@ -2087,5 +2110,94 @@ mod tests {
         assert!(est.confidence.sample_count >= 1);
         assert!(adm.steady_state_fits);
         assert!(adm.temporary_peak_fits);
+    }
+
+    #[test]
+    fn phase_residency_prior_isolation_link_change_and_integrated_guard() {
+        let geom = inkling_constrained_iq1m_geometry();
+        let mut ctrl = PhaseResidencyController::new(
+            geom.clone(),
+            PhaseResidencyConfig {
+                enabled: true,
+                ewma_alpha: 0.25,
+                ..Default::default()
+            },
+            TransitionCostModel {
+                warm_pcie_gb_s: 6.0,
+                cold_nvme_gb_s: 2.5,
+                ..Default::default()
+            },
+            PhaseThroughput {
+                prefill_tok_s: 13.2,
+                decode_tok_s: 8.5,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 27.5,
+                decode_tok_s: 4.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        );
+        // None -> Some(Gen1 x8) updates TransitionCostModel prior cleanly even when changed == false.
+        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8,
+        }));
+        assert!((ctrl.cost_model.warm_pcie_gb_s - 1.44).abs() < 1e-6);
+
+        // First live warm & cold samples initialize directly without blending prior bias.
+        let one_gib = 1u64 << 30;
+        ctrl.observe_migration_bandwidth_at(one_gib, 125.0, false, 1.0); // 8.0 GiB/s
+        assert!(
+            (ctrl.cost_model.warm_pcie_gb_s - 8.0).abs() < 1e-9,
+            "first live warm sample should not blend prior: {}",
+            ctrl.cost_model.warm_pcie_gb_s
+        );
+        ctrl.observe_migration_bandwidth_at(one_gib, 500.0, true, 2.0); // 2.0 GiB/s
+        assert!(
+            (ctrl.cost_model.cold_nvme_gb_s - 2.0).abs() < 1e-9,
+            "first live cold sample should not blend prior: {}",
+            ctrl.cost_model.cold_nvme_gb_s
+        );
+
+        // Repeating the same link preserves calibrated warm bandwidth; link change resets prior
+        // and clears calibration so the next sample also initializes directly without prior blending.
+        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8,
+        }));
+        assert!((ctrl.cost_model.warm_pcie_gb_s - 8.0).abs() < 1e-9);
+        assert!(ctrl.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 8,
+        }));
+        assert!((ctrl.cost_model.warm_pcie_gb_s - 11.20).abs() < 1e-6);
+        ctrl.observe_migration_bandwidth_at(one_gib, 100.0, false, 3.0); // 10.0 GiB/s
+        assert!((ctrl.cost_model.warm_pcie_gb_s - 10.0).abs() < 1e-9);
+
+        // IntegratedCuda sets integrated warm prior and ignores observe_pcie_link.
+        let mut int_ctrl = PhaseResidencyController::new(
+            geom,
+            PhaseResidencyConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            TransitionCostModel::default(),
+            PhaseThroughput {
+                prefill_tok_s: 13.2,
+                decode_tok_s: 8.5,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 27.5,
+                decode_tok_s: 4.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        )
+        .with_hardware(HardwareClass::IntegratedCuda);
+        assert!(!int_ctrl.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 16,
+        }));
+        assert!(int_ctrl.cost_model.warm_pcie_gb_s < 1.0);
+        assert_eq!(int_ctrl.cost_estimator().observed_pcie_link(), None);
     }
 }

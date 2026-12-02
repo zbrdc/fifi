@@ -96,6 +96,23 @@ impl HardwareClass {
             Self::DiscreteCuda
         }
     }
+
+    /// Converts the authoritative hardware capability topology contract to a CUDA
+    /// [`HardwareClass`], failing closed to [`Self::IntegratedCuda`] on unknown topology.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn from_cuda_topology(
+        topology: crate::family::hardware_capability::MemoryTopologyClass,
+    ) -> Self {
+        use crate::family::hardware_capability::MemoryTopologyClass;
+        match topology {
+            MemoryTopologyClass::Discrete => Self::DiscreteCuda,
+            MemoryTopologyClass::Unified | MemoryTopologyClass::Unknown => Self::IntegratedCuda,
+            MemoryTopologyClass::CpuOnly => Self::CpuHost,
+        }
+    }
 }
 
 /// The warm weight-upload prior (`GiB/s`) before any measurement: the negotiated link's rate
@@ -264,6 +281,60 @@ impl Default for CalibrationConfidence {
     }
 }
 
+/// Provenance source category of a transfer or operation cost estimate, distinguishing
+/// uncalibrated priors from live measured hardware samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TransferSource {
+    /// Hardware-class nominal prior (`TransferChannel::nominal_bps`), before any live measurement.
+    #[default]
+    HardwareClassPrior,
+    /// Active PCIe sysfs link-topology prior (`PcieLinkState`), not a measured transfer rate.
+    PcieTopologyPrior,
+    /// End-to-end persisted or external F3d storage profile throughput.
+    ExternalProfile,
+    /// Calibrated online from timed samples in the exact `(hardware, channel, bucket, contention)` scope.
+    MeasuredExact,
+    /// Calibrated online in the idle same-bucket scope and scaled by contention multipliers.
+    MeasuredIdleFallback,
+    /// Calibrated online from an adjacent payload-size bucket on the same hardware/channel.
+    MeasuredAdjacentBucket,
+    /// Zero-byte transfer or compute-only operation that does not consult a transfer bandwidth prior.
+    DirectOrZeroCost,
+}
+
+impl TransferSource {
+    pub(crate) const fn is_measured(self) -> bool {
+        matches!(
+            self,
+            Self::ExternalProfile
+                | Self::MeasuredExact
+                | Self::MeasuredIdleFallback
+                | Self::MeasuredAdjacentBucket
+        )
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareClassPrior => "hardware_class_prior",
+            Self::PcieTopologyPrior => "pcie_topology_prior",
+            Self::ExternalProfile => "external_profile",
+            Self::MeasuredExact => "measured_exact",
+            Self::MeasuredIdleFallback => "measured_idle_fallback",
+            Self::MeasuredAdjacentBucket => "measured_adjacent_bucket",
+            Self::DirectOrZeroCost => "direct_or_zero_cost",
+        }
+    }
+}
+
+/// Explicit provenance metadata attached to [`OperationCostEstimate`] so callers never confuse an
+/// uncalibrated prior estimate with a measured hardware transfer calibration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CostProvenance {
+    pub(crate) source: TransferSource,
+    pub(crate) hardware: HardwareClass,
+    pub(crate) pcie_link: Option<PcieLinkState>,
+}
+
 /// Standardized economic contract returned by [`ResourceCostEstimator`] across all consumers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct OperationCostEstimate {
@@ -286,6 +357,8 @@ pub(crate) struct OperationCostEstimate {
     pub(crate) confidence: CalibrationConfidence,
     /// Age of the freshest backing calibration sample (`seconds`; `f64::INFINITY` if prior only).
     pub(crate) measurement_age_secs: f64,
+    /// Provenance distinguishing priors from live measured transfer calibration.
+    pub(crate) provenance: CostProvenance,
 }
 
 impl OperationCostEstimate {
@@ -343,6 +416,11 @@ impl OperationCostEstimate {
                 degraded: false,
             },
             measurement_age_secs: 0.0,
+            provenance: CostProvenance {
+                source: TransferSource::DirectOrZeroCost,
+                hardware: HardwareClass::DiscreteCuda,
+                pcie_link: None,
+            },
         })
     }
 
@@ -744,47 +822,29 @@ impl PcieLinkState {
     }
 }
 
-/// Best-effort zero-dependency Linux sysfs probe returning the active negotiated PCIe link
-/// `(generation, width)` of the first NVIDIA GPU (`vendor 0x10de`, class `0x03xxxx`). Returns
-/// `None` on non-Linux hosts or when sysfs PCI attributes are absent.
-#[cfg(target_os = "linux")]
-pub(crate) fn read_linux_nvidia_pcie_link() -> Option<PcieLinkState> {
-    let entries = std::fs::read_dir("/sys/bus/pci/devices").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let vendor = std::fs::read_to_string(path.join("vendor")).ok()?;
-        if vendor.trim() != "0x10de" {
-            continue;
-        }
-        let class = std::fs::read_to_string(path.join("class"))
-            .ok()
-            .unwrap_or_default();
-        if !class.trim().starts_with("0x03") {
-            continue;
-        }
-        let speed_raw = std::fs::read_to_string(path.join("current_link_speed")).ok()?;
-        let width_raw = std::fs::read_to_string(path.join("current_link_width")).ok()?;
-        let gt_s: f64 = speed_raw.split_whitespace().next()?.parse().ok()?;
-        let width: u32 = width_raw.trim().parse().ok()?;
-        let generation = if gt_s >= 30.0 {
-            5
-        } else if gt_s >= 14.0 {
-            4
-        } else if gt_s >= 7.0 {
-            3
-        } else if gt_s >= 4.0 {
-            2
-        } else {
-            1
-        };
-        return Some(PcieLinkState { generation, width });
+/// Resolves the live negotiated PCIe link `(generation, width)` via the authoritative
+/// capability sysfs reader. Returns `None` for non-PCIe hardware domains (`IntegratedCuda`,
+/// `UnifiedMlx`, `CpuHost`) or when sysfs PCI attributes are absent.
+pub(crate) fn active_pcie_link_for(
+    hardware: HardwareClass,
+    bus_id: Option<&str>,
+) -> Option<PcieLinkState> {
+    if hardware != HardwareClass::DiscreteCuda {
+        return None;
     }
-    None
+    crate::capability::probe::active_nvidia_pcie_link(bus_id)
+        .map(|(generation, width)| PcieLinkState { generation, width })
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn read_linux_nvidia_pcie_link() -> Option<PcieLinkState> {
-    None
+/// Resolves `(HardwareClass, Option<pci_bus_id>, Option<PcieLinkState>)` for a live CUDA
+/// context through the authoritative `capability::probe` contract.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn resolve_cuda_context_link(
+    ctx: &crate::kernels::cuda::CudaContext,
+) -> (HardwareClass, Option<String>, Option<PcieLinkState>) {
+    let (hardware, bus_id) = crate::capability::probe::cuda_hardware_profile_for_context(ctx);
+    let link = active_pcie_link_for(hardware, bus_id.as_deref());
+    (hardware, bus_id, link)
 }
 
 /// Shared calibrated estimator unifying latency, conservative bounds, energy, confidence,
@@ -837,6 +897,9 @@ impl ResourceCostEstimator {
     /// since the previous observation, invalidates stale PCIe H2D/D2H transfer calibration buckets
     /// (preserving NVMe calibration) and returns `true`.
     pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+        if self.hardware != HardwareClass::DiscreteCuda {
+            return false;
+        }
         let changed = self.observed_pcie_link.is_some_and(|prev| prev != link);
         if changed {
             self.channels.retain(|scope, _| {
@@ -1057,15 +1120,15 @@ impl ResourceCostEstimator {
         }
     }
 
-    /// Resolves `(expected_bps, slow_tail_bps, confidence, age_secs, calibrated)` for a transfer
-    /// scope (`exact -> idle same bucket -> adjacent calibrated bucket -> nominal prior`).
+    /// Resolves `(expected_bps, slow_tail_bps, confidence, age_secs, provenance)` for a transfer
+    /// scope (`exact -> idle same bucket -> adjacent calibrated bucket -> topology/class prior`).
     fn resolve_transfer(
         &self,
         channel: TransferChannel,
         bytes: u64,
         contention: ContentionState,
         now_secs: f64,
-    ) -> (f64, f64, CalibrationConfidence, f64, bool) {
+    ) -> (f64, f64, CalibrationConfidence, f64, CostProvenance) {
         let effective_contention = if self.storage_runtime_degraded
             && matches!(
                 channel,
@@ -1077,6 +1140,20 @@ impl ResourceCostEstimator {
         };
         let is_degraded = effective_contention == ContentionState::Degraded;
         let bucket = PayloadBucket::of_bytes(bytes);
+        let active_link = if self.hardware == HardwareClass::DiscreteCuda
+            && matches!(
+                channel,
+                TransferChannel::HostToDevicePcie | TransferChannel::DeviceToHostPcie
+            ) {
+            self.observed_pcie_link
+        } else {
+            None
+        };
+        let prov = |source: TransferSource| CostProvenance {
+            source,
+            hardware: self.hardware,
+            pcie_link: active_link,
+        };
 
         let exact = CalibrationScope {
             hardware: self.hardware,
@@ -1087,7 +1164,13 @@ impl ResourceCostEstimator {
         if let Some(cal) = self.channels.get(&exact) {
             let age = cal.age_secs(now_secs);
             let conf = cal.confidence(age, is_degraded);
-            return (cal.ewma_bps, cal.slow_tail_bps(), conf, age, true);
+            return (
+                cal.ewma_bps,
+                cal.slow_tail_bps(),
+                conf,
+                age,
+                prov(TransferSource::MeasuredExact),
+            );
         }
 
         let idle_same_bucket = CalibrationScope {
@@ -1106,7 +1189,13 @@ impl ResourceCostEstimator {
             if effective_contention != ContentionState::Idle {
                 conf.score = (conf.score * 0.85).clamp(0.05, 1.0);
             }
-            return (exp_bps, tail_bps, conf, age, true);
+            return (
+                exp_bps,
+                tail_bps,
+                conf,
+                age,
+                prov(TransferSource::MeasuredIdleFallback),
+            );
         }
 
         // Fall back to the closest neighboring payload bucket on the same `(hardware, channel)`.
@@ -1121,7 +1210,13 @@ impl ResourceCostEstimator {
                 let age = cal.age_secs(now_secs);
                 let mut conf = cal.confidence(age, is_degraded);
                 conf.score = (conf.score * 0.80).clamp(0.05, 1.0);
-                return (cal.ewma_bps, cal.slow_tail_bps(), conf, age, true);
+                return (
+                    cal.ewma_bps,
+                    cal.slow_tail_bps(),
+                    conf,
+                    age,
+                    prov(TransferSource::MeasuredAdjacentBucket),
+                );
             }
             let adj_idle = CalibrationScope {
                 hardware: self.hardware,
@@ -1138,12 +1233,29 @@ impl ResourceCostEstimator {
                 .clamp(MIN_RATE_BPS, exp_bps);
                 let mut conf = cal.confidence(age, is_degraded);
                 conf.score = (conf.score * 0.75).clamp(0.05, 1.0);
-                return (exp_bps, tail_bps, conf, age, true);
+                return (
+                    exp_bps,
+                    tail_bps,
+                    conf,
+                    age,
+                    prov(TransferSource::MeasuredAdjacentBucket),
+                );
             }
         }
 
-        // Uncalibrated nominal prior.
-        let nominal = channel.nominal_bps(self.hardware);
+        // Uncalibrated prior: prefer live device PCIe topology prior when observed on discrete
+        // PCIe links over generic HardwareClass constants (still clearly flagged as prior).
+        let (nominal, source) = if let Some(link) = active_link {
+            (
+                (link.estimated_effective_gb_s() * 1e9).clamp(MIN_RATE_BPS, MAX_RATE_BPS),
+                TransferSource::PcieTopologyPrior,
+            )
+        } else {
+            (
+                channel.nominal_bps(self.hardware),
+                TransferSource::HardwareClassPrior,
+            )
+        };
         let exp_bps = (nominal / effective_contention.expected_latency_multiplier())
             .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
         let tail_bps =
@@ -1158,18 +1270,17 @@ impl ResourceCostEstimator {
             },
             degraded: is_degraded,
         };
-        (exp_bps, tail_bps, conf, f64::INFINITY, false)
+        (exp_bps, tail_bps, conf, f64::INFINITY, prov(source))
     }
 
-    /// Estimates raw transfer latency `(expected_ms, conservative_ms, confidence, age_secs)` on
-    /// `channel` without applying copy/compute overlap.
-    pub(crate) fn estimate_transfer_ms(
+    /// Estimates raw transfer latency plus [`CostProvenance`] on `channel` without overlap.
+    pub(crate) fn estimate_transfer_with_provenance(
         &self,
         channel: TransferChannel,
         bytes: u64,
         contention: ContentionState,
         now_secs: f64,
-    ) -> (f64, f64, CalibrationConfidence, f64) {
+    ) -> (f64, f64, CalibrationConfidence, f64, CostProvenance) {
         if bytes == 0 {
             return (
                 0.0,
@@ -1181,14 +1292,19 @@ impl ResourceCostEstimator {
                     degraded: false,
                 },
                 0.0,
+                CostProvenance {
+                    source: TransferSource::DirectOrZeroCost,
+                    hardware: self.hardware,
+                    pcie_link: None,
+                },
             );
         }
-        let (exp_bps, tail_bps, conf, age, calibrated) =
+        let (exp_bps, tail_bps, conf, age, provenance) =
             self.resolve_transfer(channel, bytes, contention, now_secs);
         // Calibrated per-bucket throughput is already end-to-end effective throughput; add fixed
         // launch/setup overhead only for uncalibrated nominal priors so calibrated estimates have
         // zero systematic bias.
-        let overhead = if calibrated {
+        let overhead = if provenance.source.is_measured() {
             0.0
         } else {
             channel.prior_base_overhead_ms()
@@ -1197,6 +1313,20 @@ impl ResourceCostEstimator {
         let ci_inflate = 1.0 + conf.relative_ci_width * 0.5;
         let tail_ms = overhead + ((bytes as f64) / tail_bps) * 1_000.0;
         let cons_ms = tail_ms.max(exp_ms * ci_inflate).max(exp_ms);
+        (exp_ms, cons_ms, conf, age, provenance)
+    }
+
+    /// Estimates raw transfer latency `(expected_ms, conservative_ms, confidence, age_secs)` on
+    /// `channel` without applying copy/compute overlap.
+    pub(crate) fn estimate_transfer_ms(
+        &self,
+        channel: TransferChannel,
+        bytes: u64,
+        contention: ContentionState,
+        now_secs: f64,
+    ) -> (f64, f64, CalibrationConfidence, f64) {
+        let (exp_ms, cons_ms, conf, age, _) =
+            self.estimate_transfer_with_provenance(channel, bytes, contention, now_secs);
         (exp_ms, cons_ms, conf, age)
     }
 
@@ -1207,19 +1337,23 @@ impl ResourceCostEstimator {
         req: ColdReloadRequest,
         now_secs: f64,
     ) -> OperationCostEstimate {
-        let (h2d_exp, h2d_cons, h2d_conf, h2d_age) = self.estimate_transfer_ms(
-            TransferChannel::HostToDevicePcie,
-            req.transfer_bytes,
-            req.contention,
-            now_secs,
-        );
-        let (raw_exp, raw_cons, conf, age, overlap, dma_energy_j) = if req.backing_is_nvme {
-            let (nv_exp, nv_cons, nv_conf, nv_age) = self.estimate_transfer_ms(
-                TransferChannel::NvmeRead,
+        let (h2d_exp, h2d_cons, h2d_conf, h2d_age, h2d_prov) = self
+            .estimate_transfer_with_provenance(
+                TransferChannel::HostToDevicePcie,
                 req.transfer_bytes,
                 req.contention,
                 now_secs,
             );
+        let (raw_exp, raw_cons, conf, age, overlap, dma_energy_j, provenance) = if req
+            .backing_is_nvme
+        {
+            let (nv_exp, nv_cons, nv_conf, nv_age, nv_prov) = self
+                .estimate_transfer_with_provenance(
+                    TransferChannel::NvmeRead,
+                    req.transfer_bytes,
+                    req.contention,
+                    now_secs,
+                );
             let exp = nv_exp.max(h2d_exp) + 0.15 * nv_exp.min(h2d_exp);
             let cons = nv_cons + h2d_cons;
             let ov = if req.async_overlapped {
@@ -1240,6 +1374,7 @@ impl ResourceCostEstimator {
             )
             .unwrap_or(0.0);
             let dma_j = (req.transfer_bytes as f64) * (nv_jpb + h2d_jpb);
+            let prov = if nv_exp >= h2d_exp { nv_prov } else { h2d_prov };
             (
                 exp,
                 cons,
@@ -1247,6 +1382,7 @@ impl ResourceCostEstimator {
                 h2d_age.max(nv_age),
                 ov,
                 dma_j,
+                prov,
             )
         } else {
             let ov = if req.async_overlapped {
@@ -1260,7 +1396,7 @@ impl ResourceCostEstimator {
             )
             .unwrap_or(0.0);
             let dma_j = (req.transfer_bytes as f64) * h2d_jpb;
-            (h2d_exp, h2d_cons, h2d_conf, h2d_age, ov, dma_j)
+            (h2d_exp, h2d_cons, h2d_conf, h2d_age, ov, dma_j, h2d_prov)
         };
         let exposed_exp = raw_exp * (1.0 - overlap);
         // Conservative bound discounts learned overlap by 50% so overlap jitter never hides stalls.
@@ -1277,6 +1413,7 @@ impl ResourceCostEstimator {
             expected_future_savings_ms: 0.0,
             confidence: conf,
             measurement_age_secs: age,
+            provenance,
         }
     }
 
@@ -1335,6 +1472,7 @@ impl ResourceCostEstimator {
             expected_future_savings_ms: future_savings_ms,
             confidence: replace_est.confidence,
             measurement_age_secs: replace_est.measurement_age_secs,
+            provenance: replace_est.provenance,
         };
         (est, disruption_ms)
     }
@@ -1359,12 +1497,13 @@ impl ResourceCostEstimator {
         };
         let bypassed_rows = positions.saturating_sub(baseline_rows);
         let bypassed_prefill_ms = self.compute.prefill_ms(bypassed_rows)?;
-        let (mut nv_exp, mut nv_cons, conf, mut age) = self.estimate_transfer_ms(
-            TransferChannel::NvmeRead,
-            req.snapshot_bytes,
-            req.contention,
-            now_secs,
-        );
+        let (mut nv_exp, mut nv_cons, conf, mut age, mut prov) = self
+            .estimate_transfer_with_provenance(
+                TransferChannel::NvmeRead,
+                req.snapshot_bytes,
+                req.contention,
+                now_secs,
+            );
         // If no raw F3d NVMe calibration exists yet, fall back to RestoreCostModel's end-to-end
         // snapshot restore throughput when available.
         if conf.sample_count == 0
@@ -1383,6 +1522,7 @@ impl ResourceCostEstimator {
             } else {
                 f64::INFINITY
             };
+            prov.source = TransferSource::ExternalProfile;
         }
         let overlap = self.learned_overlap_ratio(TransferChannel::NvmeRead, req.snapshot_bytes);
         let exposed_exp = nv_exp * (1.0 - overlap);
@@ -1404,6 +1544,7 @@ impl ResourceCostEstimator {
             expected_future_savings_ms: bypassed_prefill_ms,
             confidence: conf,
             measurement_age_secs: age,
+            provenance: prov,
         })
     }
 
@@ -1418,8 +1559,12 @@ impl ResourceCostEstimator {
         } else {
             TransferChannel::HostToDevicePcie
         };
-        let (exp_ms, cons_ms, conf, age) =
-            self.estimate_transfer_ms(channel, req.migrated_bytes, req.contention, now_secs);
+        let (exp_ms, cons_ms, conf, age, provenance) = self.estimate_transfer_with_provenance(
+            channel,
+            req.migrated_bytes,
+            req.contention,
+            now_secs,
+        );
         let energy_j = self
             .energy
             .estimate_energy_j(channel, req.migrated_bytes, exp_ms);
@@ -1437,6 +1582,7 @@ impl ResourceCostEstimator {
             expected_future_savings_ms: savings_ms,
             confidence: conf,
             measurement_age_secs: age,
+            provenance,
         };
         (est, structural_ms)
     }
@@ -2039,5 +2185,117 @@ mod tests {
             ),
             22.4
         );
+    }
+
+    #[test]
+    fn degraded_pcie_topology_drives_uncalibrated_prior_and_post_invalidation_fallback() {
+        // Degraded laptop link (PCIe Gen1 x8 -> 1.44 GB/s) vs full Gen4 x8 (11.20 GB/s):
+        // before online samples arrive, and immediately after link-change invalidation,
+        // uncalibrated estimates must reflect the observed device topology rather than generic
+        // DiscreteCuda class constants.
+        let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        assert!(!est.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8,
+        }));
+        let (slow_exp_ms, slow_cons_ms, slow_conf, _, slow_prov) = est
+            .estimate_transfer_with_provenance(
+                TransferChannel::HostToDevicePcie,
+                1 << 30,
+                ContentionState::Idle,
+                1.0,
+            );
+        assert_eq!(slow_conf.sample_count, 0);
+        assert_eq!(slow_prov.source, TransferSource::PcieTopologyPrior);
+        assert_eq!(
+            slow_prov.pcie_link,
+            Some(PcieLinkState {
+                generation: 1,
+                width: 8
+            })
+        );
+        // 1 GiB / (1.44e9 B/s) * 1000 = 745.65 ms + base launch overhead.
+        assert!(
+            slow_exp_ms > 740.0 && slow_exp_ms < 760.0,
+            "Gen1 x8 prior expected ~745.65 ms, got {slow_exp_ms}"
+        );
+        assert!(slow_cons_ms >= slow_exp_ms);
+
+        // Record a fast sample, then observe link upshift to Gen4 x8 (11.20 GB/s):
+        // switches provenance to MeasuredExact while valid, then invalidates stale PCIe sample and
+        // immediately reverts provenance to PcieTopologyPrior(Gen4 x8, ~95.87 ms).
+        est.record_transfer(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            700.0,
+            ContentionState::Idle,
+            2.0,
+        );
+        let (_, _, mid_conf, _, mid_prov) = est.estimate_transfer_with_provenance(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            ContentionState::Idle,
+            2.5,
+        );
+        assert_eq!(mid_conf.sample_count, 1);
+        assert_eq!(mid_prov.source, TransferSource::MeasuredExact);
+        assert!(est.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 8,
+        }));
+        let (fast_exp_ms, _, fast_conf, _, fast_prov) = est.estimate_transfer_with_provenance(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            ContentionState::Idle,
+            3.0,
+        );
+        assert_eq!(fast_conf.sample_count, 0);
+        assert_eq!(fast_prov.source, TransferSource::PcieTopologyPrior);
+        assert_eq!(
+            fast_prov.pcie_link,
+            Some(PcieLinkState {
+                generation: 4,
+                width: 8
+            })
+        );
+        // 1 GiB / (11.20e9 B/s) * 1000 = 95.87 ms + base launch overhead.
+        assert!(
+            fast_exp_ms > 93.0 && fast_exp_ms < 105.0,
+            "Gen4 x8 prior expected ~95.87 ms, got {fast_exp_ms}"
+        );
+        assert!(slow_exp_ms > fast_exp_ms * 7.0);
+        // Integrated CUDA ignores PCIe link overrides in cost estimation and keeps HardwareClassPrior.
+        assert_eq!(
+            active_pcie_link_for(HardwareClass::IntegratedCuda, None),
+            None
+        );
+        let integrated = ResourceCostEstimator::new(HardwareClass::IntegratedCuda);
+        let (_, _, int_conf, _, int_prov) = integrated.estimate_transfer_with_provenance(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            ContentionState::Idle,
+            0.0,
+        );
+        assert_eq!(int_conf.sample_count, 0);
+        assert_eq!(int_prov.source, TransferSource::HardwareClassPrior);
+        assert_eq!(int_prov.hardware, HardwareClass::IntegratedCuda);
+        assert_eq!(int_prov.pcie_link, None);
+
+        // IntegratedCuda ignores PCIe link overrides and zero-byte checks report DirectOrZeroCost
+        // with no PCIe link attribution.
+        let mut int_mut = ResourceCostEstimator::new(HardwareClass::IntegratedCuda);
+        assert!(!int_mut.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 16,
+        }));
+        assert_eq!(int_mut.observed_pcie_link(), None);
+        let (_, _, _, _, zero_prov) = est.estimate_transfer_with_provenance(
+            TransferChannel::HostToDevicePcie,
+            0,
+            ContentionState::Idle,
+            4.0,
+        );
+        assert_eq!(zero_prov.source, TransferSource::DirectOrZeroCost);
+        assert_eq!(zero_prov.pcie_link, None);
     }
 }

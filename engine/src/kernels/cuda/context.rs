@@ -190,6 +190,8 @@ pub(crate) struct CudaContext {
     growth: Growth,
     /// Static native device attributes of this context's device, read at most once.
     device_attrs: OnceCell<native::device_info::DeviceAttributes>,
+    /// Integrated-GPU flag (`cudaDevAttrIntegrated`) for this context's device, read at most once.
+    integrated: OnceCell<bool>,
     // Device region of one argmax reduction, allocated on first use.
     argmax_scratch: RefCell<Option<DeviceBuffer>>,
     /// The device regions of the pointer-table EXL3 launch, one per stream id: written by a
@@ -457,6 +459,7 @@ impl CudaContext {
             workspace: RefCell::new(workspace),
             growth,
             device_attrs: OnceCell::new(),
+            integrated: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
             exl3_table_regions: RefCell::new(Vec::new()),
             iq_expert_tables: RefCell::new(None),
@@ -508,7 +511,7 @@ impl CudaContext {
     /// Safe to read on every launch (including inside a CUDA Graph capture window; the
     /// underlying query reads static device properties without allocating, copying, or
     /// touching any stream).
-    pub(in crate::kernels::cuda) fn device_attributes_cached(
+    pub(crate) fn device_attributes_cached(
         &self,
     ) -> Result<&native::device_info::DeviceAttributes, EngError> {
         self.ensure_usable()?;
@@ -533,6 +536,19 @@ impl CudaContext {
     ) -> Result<native::device_info::DeviceAttributes, EngError> {
         graph::ensure_closed("a device query")?;
         self.device_attributes_cached().cloned()
+    }
+
+    /// Whether this context's bound device shares physical memory with the host
+    /// (`cudaDevAttrIntegrated`, e.g. Jetson SoC), cached once using non-latching error mapping.
+    pub(crate) fn is_integrated(&self) -> Result<bool, EngError> {
+        self.ensure_usable()?;
+        if let Some(&val) = self.integrated.get() {
+            return Ok(val);
+        }
+        let _dispatch = self.enter()?;
+        let val = native::device_info::device_integrated()
+            .map_err(|status| diagnostic_backend_error("device integrated", status))?;
+        Ok(*self.integrated.get_or_init(|| val))
     }
 
     /// The device's multiprocessor count, 0 when the driver refuses the query.

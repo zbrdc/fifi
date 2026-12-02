@@ -23,6 +23,7 @@ use crate::{
             MoeEvictPolicy, MoeEvictReport, RebalancePlan,
         },
         mem::moe_heat::{MoeHeatConfig, MoeHeatGeometry, MoeHeatReport},
+        mem::resource_cost::resolve_cuda_context_link,
         step::moe_heat_gpu::StepMoeHeat,
     },
     kernels::cuda::{
@@ -1902,7 +1903,7 @@ impl GgufCuda {
         let mut plan = heat.with_epoch_tracker(|tracker| {
             ctrl_cell
                 .borrow_mut()
-                .plan_rebalance_if_due(tracker, is_prefill, 1, false)
+                .plan_rebalance_if_due_with_host_link(tracker, is_prefill, 1, false)
         })??;
         let resident = self.resident.borrow();
         let experts = self.experts_per_layer;
@@ -2162,7 +2163,7 @@ impl GgufCuda {
         total_fresh_prefill_tokens: usize,
     ) -> Result<bool, EngError> {
         use crate::family::mem::residency_transition::execute_prefill_transition;
-        let pcie_link = crate::family::mem::resource_cost::read_linux_nvidia_pcie_link();
+        let pcie_link = resolve_cuda_context_link(&self.context).2;
         let outcome = if let Some(ref rt_cell) = self.phase_residency {
             let mut rt = rt_cell.borrow_mut();
             let PhaseResidencyRuntime { transition, aux } = &mut *rt;
@@ -2905,16 +2906,16 @@ impl GgufCuda {
                     .iter()
                     .map(|&b| if b > 0 { b } else { mean_expert_bytes })
                     .collect();
-                let mut active_cfg = evict_cfg;
-                active_cfg.enabled = true;
-                let mut ctrl = MoeEvictController::with_layer_bytes(geom, active_cfg, per_layer)?;
+                let active_cfg = evict_cfg.enabled_for_eviction();
+                let mut ctrl =
+                    MoeEvictController::with_cuda_context(&context, geom, active_cfg, per_layer)?;
                 if !evicted_layers.is_empty() {
                     let mut migrations =
                         Vec::with_capacity(evicted_layers.len() * experts_per_layer);
                     let mut gross = 0u64;
                     let mut projected_decode_bytes_per_tok = 0u64;
                     let mut projected_prefill_bytes_per_k_tok = 0u64;
-                    let nominal_bytes_per_us = (active_cfg.nominal_pcie_gb_s * 1_000.0).max(1.0);
+                    let nominal_bytes_per_us = (ctrl.report().observed_pcie_gb_s * 1e3).max(1.0);
                     for &l in &evicted_layers {
                         let li = l as usize;
                         let eb = layer_expert_bytes
@@ -2983,7 +2984,7 @@ impl GgufCuda {
                 DEFAULT_MIN_NET_GAIN_MS, PhaseResidencyConfig, PhaseResidencyController,
                 PhaseThroughput, ResidencyGeometry, ResidencyMode, TransitionCostModel,
             };
-            use crate::family::mem::resource_cost::{HardwareClass, warm_upload_prior_gib_s};
+            use crate::family::mem::resource_cost::warm_upload_prior_gib_s;
             let mut phase_cfg = PhaseResidencyConfig::from_env()?;
             if packed && !full_expert_fit && routed_layers > 0 && phase_cfg.resolved_enabled(true) {
                 phase_cfg.enabled = true;
@@ -3018,11 +3019,7 @@ impl GgufCuda {
                     experts as usize,
                     expert_budget_bytes,
                 )?;
-                let initial_pcie = crate::family::mem::resource_cost::read_linux_nvidia_pcie_link();
-                // An unreadable flag counts as integrated, the class with the slower priors.
-                let hardware = HardwareClass::cuda(
-                    crate::kernels::cuda::device_is_integrated().unwrap_or(true),
-                );
+                let (hardware, _, initial_pcie) = resolve_cuda_context_link(&context);
                 let initial_warm_gb_s = warm_upload_prior_gib_s(initial_pcie, hardware);
                 let cost_model = TransitionCostModel {
                     // Prior from the negotiated link or the device class (refined online via EWMA).
@@ -3063,6 +3060,7 @@ impl GgufCuda {
                         "pcie_link_gen": initial_pcie.map(|l| l.generation),
                         "pcie_link_width": initial_pcie.map(|l| l.width),
                         "initial_warm_pcie_gb_s": (initial_warm_gb_s * 1000.0).round() / 1000.0,
+                        "initial_warm_prior_is_measured": false,
                         "hardware_class": format!("{hardware:?}"),
                         "initial_whole_layers": resident.placement().full_layers(),
                     })

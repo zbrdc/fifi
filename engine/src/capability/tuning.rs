@@ -58,33 +58,7 @@ impl HardwareFacts {
     /// current width. An unreadable sysfs is (0, 0), a fact like any
     /// other.
     pub(crate) fn pcie_link_of(bus_id: &str, sysfs_root: &std::path::Path) -> (u32, u32) {
-        let valid = {
-            let bytes = bus_id.as_bytes();
-            bytes.len() == 12
-                && bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[..4]
-                    .iter()
-                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
-                && bytes[4] == b':'
-                && bytes[5..7].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[7] == b':'
-                && bytes[8..10].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[10] == b'.'
-                && bytes[11..].iter().all(|b| b.is_ascii_hexdigit())
-        };
-        if !valid {
-            return (0, 0);
-        }
-        let device_dir = sysfs_root.join(bus_id);
-        let link_gen = std::fs::read_to_string(device_dir.join("max_link_speed"))
-            .ok()
-            .and_then(|text| link_generation(&text))
-            .unwrap_or(0);
-        let width = std::fs::read_to_string(device_dir.join("current_link_width"))
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .unwrap_or(0);
-        (link_gen, width)
+        super::probe::pcie_max_link_of(bus_id, sysfs_root)
     }
 
     /// A bounded random-read probe of one file: bytes per second at
@@ -153,16 +127,6 @@ impl HardwareFacts {
             bytes_per_s(path, 16, budget_seconds, read_bytes, byte_cap),
         )
     }
-}
-
-/// Sysfs link speeds are GT/s per lane; a generation's base rate covers
-/// the reading. Returns 0 for an unparsable value.
-fn link_generation(text: &str) -> Option<u32> {
-    let gts: f64 = text.trim().split(' ').next()?.parse().ok()?;
-    [32.0, 16.0, 8.0, 5.0, 2.5]
-        .iter()
-        .position(|rate| gts >= *rate)
-        .map(|index| (5 - index) as u32)
 }
 
 /// The multiprocessor count the decode attention split counts were measured on (an RTX 3090).

@@ -22,8 +22,8 @@ use std::time::Instant;
 use crate::EngError;
 use crate::family::mem::phase_residency::{PhaseResidencyController, ResidencyMode, WorkloadTurn};
 use crate::family::mem::resource_cost::{
-    CalibrationConfidence, MemoryHeadroomInput, OperationCostEstimate, PcieLinkState,
-    ResourceCostEstimator,
+    CalibrationConfidence, CostProvenance, HardwareClass, MemoryHeadroomInput,
+    OperationCostEstimate, PcieLinkState, ResourceCostEstimator, TransferSource,
 };
 
 /// Planned progressive KV growth parameters returned by a backend before any mutation.
@@ -139,6 +139,7 @@ pub(crate) struct PrefillPromotionReceipt {
     pub(crate) est_conservative_ms: f64,
     pub(crate) est_energy_j: f64,
     pub(crate) est_confidence: f64,
+    pub(crate) est_provenance: CostProvenance,
     pub(crate) ledger_steady_fits: bool,
     pub(crate) ledger_peak_fits: bool,
     pub(crate) pcie_link: Option<PcieLinkState>,
@@ -247,6 +248,7 @@ impl PrefillPromotionReceipt {
             "est_conservative_ms": round1(self.est_conservative_ms),
             "est_energy_j": round2(self.est_energy_j),
             "est_confidence": round2(self.est_confidence),
+            "est_provenance": self.est_provenance.source.as_str(),
             "ledger_steady_fits": self.ledger_steady_fits,
             "ledger_peak_fits": self.ledger_peak_fits,
             "pcie_link_gen": self.pcie_link.map(|l| l.generation),
@@ -382,6 +384,9 @@ pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
     let released_workspace_bytes = target.release_transient_workspace();
     let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
 
+    let kv_hardware = runtime.as_ref().map_or(HardwareClass::DiscreteCuda, |rt| {
+        rt.controller.cost_estimator().hardware()
+    });
     let kv_adm = target
         .memory_headroom_input(
             target.resident_expert_bytes(),
@@ -399,6 +404,11 @@ pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
                 expected_future_savings_ms: 0.0,
                 confidence: CalibrationConfidence::default(),
                 measurement_age_secs: 0.0,
+                provenance: CostProvenance {
+                    source: TransferSource::DirectOrZeroCost,
+                    hardware: kv_hardware,
+                    pcie_link: None,
+                },
             };
             ResourceCostEstimator::check_memory_admission(&est, h)
         });
@@ -560,18 +570,27 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
     rt.promoted_layers
         .extend_from_slice(&outcome.promoted_layers);
     let free_after_bytes = target.free_device_bytes().unwrap_or(0);
-    let (est_latency_ms, est_conservative_ms, est_energy_j, est_confidence, steady_fits, peak_fits) =
-        eval.map(|(_, e, a)| {
+    let (
+        est_latency_ms,
+        est_conservative_ms,
+        est_energy_j,
+        est_confidence,
+        est_provenance,
+        steady_fits,
+        peak_fits,
+    ) = eval
+        .map(|(_, e, a)| {
             (
                 e.expected_latency_ms,
                 e.conservative_latency_ms,
                 e.expected_energy_j,
                 e.confidence.score,
+                e.provenance,
                 a.steady_state_fits,
                 a.temporary_peak_fits,
             )
         })
-        .unwrap_or((0.0, 0.0, 0.0, 0.0, true, true));
+        .unwrap_or((0.0, 0.0, 0.0, 0.0, CostProvenance::default(), true, true));
 
     Ok(PrefillTransitionOutcome {
         kv_growth,
@@ -594,6 +613,7 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
             est_conservative_ms,
             est_energy_j,
             est_confidence,
+            est_provenance,
             ledger_steady_fits: steady_fits,
             ledger_peak_fits: peak_fits,
             pcie_link,

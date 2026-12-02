@@ -1169,8 +1169,28 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
     write_f64(
         out,
         "fifi_moe_evict_observed_pcie_gb_s",
-        "EWMA-calibrated physical PCIe H2D reload bandwidth in GB/s.",
+        "Effective H2D expert transfer bandwidth in GB/s (calibrated EWMA once measured, active prior beforehand).",
         |e| e.observed_pcie_gb_s,
+    );
+    write_f64(
+        out,
+        "fifi_moe_evict_prior_pcie_gb_s",
+        "Uncalibrated H2D expert transfer bandwidth prior in GB/s from hardware class or PCIe topology.",
+        |e| e.prior_pcie_gb_s,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_bandwidth_calibrated",
+        "1 when effective expert transfer bandwidth reflects measured DMA timings; 0 when prior-only.",
+        "gauge",
+        |e| u64::from(e.bandwidth_is_measured),
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_bandwidth_samples",
+        "Measured physical H2D transfer timing samples backing the current bandwidth calibration.",
+        "gauge",
+        |e| e.bandwidth_samples,
     );
     write_u64(
         out,
@@ -2539,6 +2559,10 @@ mod tests {
             projected_decode_reload_us_per_tok: 14.5,
             projected_prefill_bytes_per_k_tok: 128_000_000,
             observed_pcie_gb_s: 15.25,
+            prior_pcie_gb_s: 22.4,
+            calibrated_pcie_gb_s: Some(15.25),
+            bandwidth_is_measured: true,
+            bandwidth_samples: 12,
             evictions_committed_total: 512,
             restorations_committed_total: 0,
             swaps_committed_total: 7,
@@ -2548,6 +2572,7 @@ mod tests {
             physical_reload_us_total: 1_450,
             graph_invalidations_total: 1,
             mailbox_decode_misses_total: 3,
+            ..Default::default()
         });
         render_moe_evict_metrics(&mut out, &[row]);
         for expected in [
@@ -2556,6 +2581,9 @@ mod tests {
             "fifi_moe_evict_net_extra_kv_cells{engine=\"e1\",model=\"qwen36\"} 77056",
             "fifi_moe_evict_projected_decode_reload_us_per_tok{engine=\"e1\",model=\"qwen36\"} 14.5000",
             "fifi_moe_evict_observed_pcie_gb_s{engine=\"e1\",model=\"qwen36\"} 15.2500",
+            "fifi_moe_evict_prior_pcie_gb_s{engine=\"e1\",model=\"qwen36\"} 22.4000",
+            "fifi_moe_evict_bandwidth_calibrated{engine=\"e1\",model=\"qwen36\"} 1",
+            "fifi_moe_evict_bandwidth_samples{engine=\"e1\",model=\"qwen36\"} 12",
             "fifi_moe_evict_swaps_committed_total{engine=\"e1\",model=\"qwen36\"} 7",
             "fifi_moe_evict_swap_bytes_total{engine=\"e1\",model=\"qwen36\"} 12386304",
             "fifi_moe_evict_graph_invalidations_total{engine=\"e1\",model=\"qwen36\"} 1",

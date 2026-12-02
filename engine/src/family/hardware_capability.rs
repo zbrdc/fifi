@@ -132,6 +132,29 @@ pub(crate) enum MemoryTopologyClass {
     Unified,
 }
 
+impl MemoryTopologyClass {
+    /// Resolves CUDA integrated vs. discrete memory topology through the authoritative capability
+    /// contract. Fails closed to [`Self::Unified`] when the query is unavailable so unknown
+    /// devices keep conservative non-discrete transfer priors.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn from_cuda_integrated(integrated: Option<bool>) -> Self {
+        match integrated {
+            Some(false) => Self::Discrete,
+            Some(true) | None => Self::Unified,
+        }
+    }
+
+    /// Resolves the serving CUDA context's topology through its cached `cudaDevAttrIntegrated`
+    /// attribute without creating duplicate sysfs or driver queries.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn from_cuda_context(ctx: &crate::kernels::cuda::CudaContext) -> Self {
+        Self::from_cuda_integrated(ctx.is_integrated().ok())
+    }
+}
+
 /// The part of the contract that does not change while the process runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct StaticCapability {
@@ -1199,5 +1222,21 @@ mod tests {
             assert_eq!(mount.io.state, CapabilityState::Unmeasured);
         }
         assert!(!record.line().contains('\n'));
+    }
+
+    #[test]
+    fn cuda_topology_class_fails_closed_to_unified_when_unknown() {
+        assert_eq!(
+            MemoryTopologyClass::from_cuda_integrated(Some(false)),
+            MemoryTopologyClass::Discrete
+        );
+        assert_eq!(
+            MemoryTopologyClass::from_cuda_integrated(Some(true)),
+            MemoryTopologyClass::Unified
+        );
+        assert_eq!(
+            MemoryTopologyClass::from_cuda_integrated(None),
+            MemoryTopologyClass::Unified
+        );
     }
 }

@@ -876,7 +876,7 @@ impl CompactedExpertStore {
             mean_expert_bytes,
             kv_bytes_per_cell.max(1),
         );
-        let controller = MoeEvictController::with_layer_bytes(geom, cfg, layer_expert_bytes)?;
+        let controller = MoeEvictController::with_cuda_context(ctx, geom, cfg, layer_expert_bytes)?;
 
         // Size cold staging cap so the sum of all distinct-quant double-buffered staging bank
         // pairs stays inside `staging_reserve_bytes` while staying >= top_k.
@@ -1139,7 +1139,7 @@ impl CompactedExpertStore {
         if mig.evicted_delta > 0 {
             let rep = store.report();
             eprintln!(
-                "{family} cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, pcie {:.1} GB/s)",
+                "{family} cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, bw {:.1} GB/s [{} n={}])",
                 mig.evicted_delta,
                 mig.layers_changed,
                 rep.evicted_experts,
@@ -1147,6 +1147,8 @@ impl CompactedExpertStore {
                 rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
                 rep.projected_decode_reload_us_per_tok / 1000.0,
                 rep.observed_pcie_gb_s,
+                rep.bandwidth_provenance.as_str(),
+                rep.bandwidth_samples,
             );
         }
         Ok(((unlocked_delta, net_delta), partial_err))
@@ -1216,12 +1218,11 @@ impl CompactedExpertStore {
         if !self.any_compacted() {
             return Ok(0);
         }
-        let Some(plan) = self.controller.borrow_mut().plan_rebalance_if_due(
-            heat,
-            is_prefill,
-            1,
-            self.async_cold_staging,
-        ) else {
+        let Some(plan) = self
+            .controller
+            .borrow_mut()
+            .plan_rebalance_if_due_with_host_link(heat, is_prefill, 1, self.async_cold_staging)
+        else {
             return Ok(0);
         };
 

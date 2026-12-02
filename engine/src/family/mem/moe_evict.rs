@@ -24,8 +24,8 @@ use std::time::Instant;
 use crate::EngError;
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::resource_cost::{
-    ColdReloadRequest, ContentionState, CostShadowAuditor, ExpertReplacementRequest,
-    HardwareClass, ResourceCostEstimator, TransferChannel, cost_model_shadow_enabled_from_env,
+    ColdReloadRequest, ContentionState, CostShadowAuditor, ExpertReplacementRequest, HardwareClass,
+    PcieLinkState, ResourceCostEstimator, TransferChannel, cost_model_shadow_enabled_from_env,
 };
 
 const ENV_EVICT_ENABLE: &str = "FIFI_MOE_EVICT";
@@ -144,6 +144,9 @@ pub(crate) const DEFAULT_STAGING_RESERVE_BYTES: u64 = 64 << 20;
 pub(crate) const D2D_COMPACT_HEADROOM_BYTES: u64 = 64 << 20;
 /// Default EWMA smoothing factor for physical PCIe bandwidth calibration.
 pub(crate) const DEFAULT_PCIE_EWMA_ALPHA: f64 = 0.2;
+/// Default initial nominal PCIe H2D prior (`16.0 GB/s`) before topology or live sample
+/// calibration lands.
+const DEFAULT_NOMINAL_PCIE_GB_S: f64 = 16.0;
 /// Minimum clamped PCIe bandwidth (`0.5 GB/s` = `500 B/us`) against pathological timer jitter.
 const MIN_OBSERVED_PCIE_GB_S: f64 = 0.5;
 /// Maximum clamped PCIe bandwidth (`128.0 GB/s` = `128_000 B/us`) against sub-us clock skew.
@@ -229,7 +232,7 @@ impl Default for MoeEvictConfig {
             min_resident_dwell_epochs: DEFAULT_MIN_RESIDENT_DWELL_EPOCHS,
             restore_headroom_ratio: DEFAULT_RESTORE_HEADROOM_RATIO,
             staging_reserve_bytes: DEFAULT_STAGING_RESERVE_BYTES,
-            nominal_pcie_gb_s: 16.0,
+            nominal_pcie_gb_s: DEFAULT_NOMINAL_PCIE_GB_S,
             pcie_ewma_alpha: DEFAULT_PCIE_EWMA_ALPHA,
             use_mailbox: false,
             policy: MoeEvictPolicy::Static,
@@ -246,6 +249,12 @@ impl Default for MoeEvictConfig {
 }
 
 impl MoeEvictConfig {
+    /// Returns a copy of this configuration with `enabled` forced on (for compacted layers).
+    pub(crate) const fn enabled_for_eviction(mut self) -> Self {
+        self.enabled = true;
+        self
+    }
+
     /// Parses configuration from environment variables (`FIFI_MOE_EVICT` defaults to off).
     pub(crate) fn from_env() -> Result<Self, EngError> {
         let read = |name: &str| -> Result<Option<String>, EngError> {
@@ -616,6 +625,36 @@ impl RebalancePlan {
     }
 }
 
+/// Provenance of [`MoeEvictController`]'s active H2D transfer bandwidth estimate, cleanly
+/// separating uncalibrated priors from live measured DMA transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BandwidthProvenance {
+    /// Explicit configuration nominal bandwidth prior (`MoeEvictConfig::nominal_pcie_gb_s`).
+    #[default]
+    ConfigNominalPrior,
+    /// Hardware-class nominal prior (`HardwareClass`) before topology or live transfer samples.
+    HardwareClassPrior,
+    /// Active PCIe sysfs link-topology prior (`PcieLinkState`), not a measured transfer rate.
+    PcieTopologyPrior,
+    /// Calibrated online via EWMA from live timed H2D physical transfer sample(s).
+    MeasuredCalibrated,
+}
+
+impl BandwidthProvenance {
+    pub(crate) const fn is_measured(self) -> bool {
+        matches!(self, Self::MeasuredCalibrated)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfigNominalPrior => "config_nominal_prior",
+            Self::HardwareClassPrior => "hardware_class_prior",
+            Self::PcieTopologyPrior => "pcie_topology_prior",
+            Self::MeasuredCalibrated => "measured_calibrated",
+        }
+    }
+}
+
 /// Portable status snapshot suitable for `/metrics` and qualification reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct MoeEvictReport {
@@ -627,7 +666,22 @@ pub(crate) struct MoeEvictReport {
     pub(crate) net_extra_kv_cells: u64,
     pub(crate) projected_decode_reload_us_per_tok: f64,
     pub(crate) projected_prefill_bytes_per_k_tok: u64,
+    /// Effective transfer bandwidth (`calibrated_pcie_gb_s` once measured, else `prior_pcie_gb_s`).
     pub(crate) observed_pcie_gb_s: f64,
+    /// Active uncalibrated prior (`GB/s`) from config, hardware class, or PCIe link topology.
+    pub(crate) prior_pcie_gb_s: f64,
+    /// Live EWMA-calibrated transfer bandwidth (`GB/s`), `None` until measured samples arrive.
+    pub(crate) calibrated_pcie_gb_s: Option<f64>,
+    /// True once at least one timed physical transfer sample backs `calibrated_pcie_gb_s`.
+    pub(crate) bandwidth_is_measured: bool,
+    /// Number of timed H2D transfer samples backing the active calibration (resets on link change).
+    pub(crate) bandwidth_samples: u64,
+    /// Provenance of the active `observed_pcie_gb_s` figure (prior vs measured).
+    pub(crate) bandwidth_provenance: BandwidthProvenance,
+    /// Resolved hardware execution class (`DiscreteCuda`, `IntegratedCuda`, etc.).
+    pub(crate) hardware_class: HardwareClass,
+    /// Last observed PCIe link `(generation, width)` when applicable.
+    pub(crate) pcie_link: Option<PcieLinkState>,
     pub(crate) evictions_committed_total: u64,
     pub(crate) restorations_committed_total: u64,
     pub(crate) swaps_committed_total: u64,
@@ -656,8 +710,20 @@ pub(crate) struct MoeEvictController {
     last_rebalance_epoch: u64,
     /// Epoch of the most recent committed in-place swap batch (enforces `swap_min_epoch_interval`).
     last_swap_epoch: Option<u64>,
-    /// Current EWMA-calibrated PCIe bandwidth (`GB/s` == `1_000 B/us`).
-    observed_pcie_gb_s: f64,
+    /// Resolved hardware class (`DiscreteCuda`, `IntegratedCuda`, etc.) from the capability contract.
+    hardware: HardwareClass,
+    /// Bound PCI bus id (`0000:01:00.0`) for discrete CUDA sysfs link observation.
+    pci_bus_id: Option<String>,
+    /// Last observed PCIe link `(generation, width)` when discrete PCIe telemetry exists.
+    pcie_link: Option<PcieLinkState>,
+    /// Uncalibrated bandwidth prior (`GB/s` == `1_000 B/us`) from config, hardware class, or link.
+    prior_pcie_gb_s: f64,
+    /// Provenance category for `prior_pcie_gb_s`.
+    prior_provenance: BandwidthProvenance,
+    /// EWMA-calibrated H2D bandwidth (`GB/s`), `None` until real transfer timings land.
+    calibrated_pcie_gb_s: Option<f64>,
+    /// Count of timed H2D samples contributing to `calibrated_pcie_gb_s`.
+    bandwidth_samples: u64,
     gross_evicted_bytes: u64,
     projected_decode_reload_us_per_tok: f64,
     projected_prefill_bytes_per_k_tok: u64,
@@ -700,12 +766,14 @@ impl MoeEvictController {
         Self::with_layer_bytes(geom, cfg, layer_bytes)
     }
 
-    /// Constructs a controller with exact per-layer expert byte sizes (for mixed-quant models such
-    /// as Raon-1's Q5_0/Q8_0 or Inkling-2's Q4_K_XL stacks).
-    pub(crate) fn with_layer_bytes(
+    /// Constructs a controller with exact per-layer expert byte sizes for the specified
+    /// [`HardwareClass`], initializing uncalibrated priors from that hardware class rather than
+    /// assuming discrete PCIe.
+    pub(crate) fn with_hardware_and_layer_bytes(
         geom: MoeHeatGeometry,
         cfg: MoeEvictConfig,
         layer_expert_bytes: Vec<u64>,
+        hardware: HardwareClass,
     ) -> Result<Self, EngError> {
         geom.validate()?;
         cfg.validate()?;
@@ -720,24 +788,18 @@ impl MoeEvictController {
             return Err(bad_request("layer_expert_bytes entries must all be nonzero"));
         }
         let total = geom.total_experts()?;
-        let mut cost_estimator = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
-        if cfg.async_cold_staging {
-            // Seed conservative E2 copy/compute overlap prior once per distinct PayloadBucket
-            // represented across layers (supports mixed-quant models spanning bucket boundaries).
-            let mut seeded_buckets = Vec::with_capacity(3);
-            for &b in &layer_expert_bytes {
-                let bucket = crate::family::mem::resource_cost::PayloadBucket::of_bytes(b);
-                if !seeded_buckets.contains(&bucket) {
-                    seeded_buckets.push(bucket);
-                    cost_estimator.record_transfer_overlap(
-                        TransferChannel::HostToDevicePcie,
-                        b,
-                        DEFAULT_E2_ASYNC_OVERLAP_PRIOR,
-                    );
-                }
-            }
-        }
-        Ok(Self {
+        let class_prior_gb_s = (TransferChannel::HostToDevicePcie.nominal_bps(hardware) / 1e9)
+            .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
+        let custom_cfg_nominal = (cfg.nominal_pcie_gb_s - DEFAULT_NOMINAL_PCIE_GB_S).abs() > 1e-9;
+        let (prior_pcie_gb_s, prior_provenance) = if custom_cfg_nominal {
+            (
+                cfg.nominal_pcie_gb_s,
+                BandwidthProvenance::ConfigNominalPrior,
+            )
+        } else {
+            (class_prior_gb_s, BandwidthProvenance::HardwareClassPrior)
+        };
+        let mut ctrl = Self {
             geom,
             cfg,
             layer_expert_bytes,
@@ -746,7 +808,13 @@ impl MoeEvictController {
             last_transition_epoch: vec![None; total],
             last_rebalance_epoch: 0,
             last_swap_epoch: None,
-            observed_pcie_gb_s: cfg.nominal_pcie_gb_s,
+            hardware,
+            pci_bus_id: None,
+            pcie_link: None,
+            prior_pcie_gb_s,
+            prior_provenance,
+            calibrated_pcie_gb_s: None,
+            bandwidth_samples: 0,
             gross_evicted_bytes: 0,
             projected_decode_reload_us_per_tok: 0.0,
             projected_prefill_bytes_per_k_tok: 0,
@@ -759,11 +827,162 @@ impl MoeEvictController {
             physical_reload_us_total: 0,
             graph_invalidations_total: 0,
             mailbox_decode_misses_total: 0,
-            cost_estimator,
+            cost_estimator: ResourceCostEstimator::new(hardware),
             shadow_audit: CostShadowAuditor::default(),
             shadow_enabled: cfg.shadow_cost_model,
             clock_origin: Instant::now(),
-        })
+        };
+        if ctrl.cfg.async_cold_staging {
+            ctrl.seed_async_overlap_priors();
+        }
+        Ok(ctrl)
+    }
+
+    /// Constructs a controller with exact per-layer expert byte sizes (assuming
+    /// [`HardwareClass::DiscreteCuda`] when no runtime hardware profile is supplied).
+    pub(crate) fn with_layer_bytes(
+        geom: MoeHeatGeometry,
+        cfg: MoeEvictConfig,
+        layer_expert_bytes: Vec<u64>,
+    ) -> Result<Self, EngError> {
+        Self::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            layer_expert_bytes,
+            HardwareClass::DiscreteCuda,
+        )
+    }
+
+    /// Constructs a controller from a live [`CudaContext`], resolving host classification and PCI
+    /// bus identity via `capability::probe`.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn with_cuda_context(
+        ctx: &crate::kernels::cuda::CudaContext,
+        geom: MoeHeatGeometry,
+        cfg: MoeEvictConfig,
+        layer_expert_bytes: Vec<u64>,
+    ) -> Result<Self, EngError> {
+        let (hardware, bus_id) = crate::capability::probe::cuda_hardware_profile_for_context(ctx);
+        Self::with_host_profile(geom, cfg, layer_expert_bytes, hardware, bus_id)
+    }
+
+    /// Constructs a controller from resolved capability hardware classification and optional PCI
+    /// bus id, seeding any active discrete PCIe topology prior (no-op on `IntegratedCuda`).
+    pub(crate) fn with_host_profile(
+        geom: MoeHeatGeometry,
+        cfg: MoeEvictConfig,
+        layer_expert_bytes: Vec<u64>,
+        hardware: HardwareClass,
+        pci_bus_id: Option<String>,
+    ) -> Result<Self, EngError> {
+        let mut ctrl =
+            Self::with_hardware_and_layer_bytes(geom, cfg, layer_expert_bytes, hardware)?;
+        ctrl.pci_bus_id = pci_bus_id;
+        let _ = ctrl.observe_host_pcie_link();
+        Ok(ctrl)
+    }
+
+    /// Seeds conservative E2 copy/compute overlap priors once per distinct `PayloadBucket`
+    /// represented across layers (supports mixed-quant models spanning bucket boundaries).
+    fn seed_async_overlap_priors(&mut self) {
+        let mut seeded_buckets = Vec::with_capacity(3);
+        for &b in &self.layer_expert_bytes {
+            let bucket = crate::family::mem::resource_cost::PayloadBucket::of_bytes(b);
+            if !seeded_buckets.contains(&bucket) {
+                seeded_buckets.push(bucket);
+                self.cost_estimator.record_transfer_overlap(
+                    TransferChannel::HostToDevicePcie,
+                    b,
+                    DEFAULT_E2_ASYNC_OVERLAP_PRIOR,
+                );
+            }
+        }
+    }
+
+    /// Observes live PCIe link topology `(generation, width)`.
+    ///
+    /// - Before any live PCIe transfer sample arrives, caps the initial PCIe prior to the
+    ///   negotiated link's conservative effective throughput (protecting degraded links such
+    ///   as laptop PCIe Gen1/Gen2 negotiation from optimistic class defaults).
+    /// - When the negotiated link changes at runtime, invalidates stale PCIe buckets inside
+    ///   `ResourceCostEstimator`, resets `observed_pcie_gb_s` and projected decode latency to
+    ///   the new topology prior, re-seeds E2 overlap priors when async staging is active, and
+    ///   returns `true`.
+    pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+        if self.hardware != HardwareClass::DiscreteCuda {
+            return false;
+        }
+        let old_effective = self.effective_transfer_gb_s();
+        let changed = self.cost_estimator.observe_pcie_link(link);
+        self.pcie_link = Some(link);
+        let link_gb_s = link
+            .estimated_effective_gb_s()
+            .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
+        let custom_cfg_nominal =
+            (self.cfg.nominal_pcie_gb_s - DEFAULT_NOMINAL_PCIE_GB_S).abs() > 1e-9;
+        if custom_cfg_nominal && self.cfg.nominal_pcie_gb_s < link_gb_s {
+            self.prior_pcie_gb_s = self.cfg.nominal_pcie_gb_s;
+            self.prior_provenance = BandwidthProvenance::ConfigNominalPrior;
+        } else {
+            self.prior_pcie_gb_s = link_gb_s;
+            self.prior_provenance = BandwidthProvenance::PcieTopologyPrior;
+        }
+        if changed {
+            self.calibrated_pcie_gb_s = None;
+            self.bandwidth_samples = 0;
+            if self.cfg.async_cold_staging {
+                self.seed_async_overlap_priors();
+            }
+        }
+        let new_effective = self.effective_transfer_gb_s();
+        if self.gross_evicted_bytes > 0
+            && new_effective > 0.0
+            && (old_effective - new_effective).abs() > 1e-12
+        {
+            self.projected_decode_reload_us_per_tok *= old_effective / new_effective;
+        }
+        changed
+    }
+
+    /// Probes the live negotiated PCIe link for this controller's hardware domain and bound PCI
+    /// bus id through the authoritative capability contract (no-op on `IntegratedCuda` or
+    /// non-Linux hosts) and forwards it to [`Self::observe_pcie_link`].
+    pub(crate) fn observe_host_pcie_link(&mut self) -> bool {
+        crate::family::mem::resource_cost::active_pcie_link_for(
+            self.hardware,
+            self.pci_bus_id.as_deref(),
+        )
+        .is_some_and(|link| self.observe_pcie_link(link))
+    }
+
+    /// Shared engine-wide cadence-gated entry point that also checks for live PCIe link-state
+    /// changes once per new heat epoch (zero sysfs reads between epoch boundaries) before
+    /// evaluating rebalance economics.
+    pub(crate) fn plan_rebalance_if_due_with_host_link(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+    ) -> Option<RebalancePlan> {
+        if !self.is_rebalance_epoch_due(heat) {
+            return None;
+        }
+        let _ = self.observe_host_pcie_link();
+        self.plan_rebalance_if_due(heat, is_prefill, active_sessions, async_cold_staging_active)
+    }
+
+    /// O(1) check returning `true` when `plan_rebalance_if_due` will evaluate a new heat epoch
+    /// (allowing callers to skip periodic hardware topology probes between epoch boundaries).
+    pub(crate) fn is_rebalance_epoch_due(&self, heat: &MoeHeatEpochTracker) -> bool {
+        if !self.cfg.enabled
+            || self.cfg.policy == MoeEvictPolicy::Static
+            || self.gross_evicted_bytes == 0
+        {
+            return false;
+        }
+        let epoch = heat.epochs_ingested();
+        epoch > 0 && epoch > self.last_rebalance_epoch
     }
 
     pub(crate) fn cost_estimator(&self) -> &ResourceCostEstimator {
@@ -892,8 +1111,20 @@ impl MoeEvictController {
         pct_cap.max(2).min(self.geom.layers)
     }
 
+    fn effective_transfer_gb_s(&self) -> f64 {
+        self.calibrated_pcie_gb_s.unwrap_or(self.prior_pcie_gb_s)
+    }
+
+    fn effective_bandwidth_provenance(&self) -> BandwidthProvenance {
+        if self.calibrated_pcie_gb_s.is_some() {
+            BandwidthProvenance::MeasuredCalibrated
+        } else {
+            self.prior_provenance
+        }
+    }
+
     fn pcie_bytes_per_us(&self) -> f64 {
-        self.observed_pcie_gb_s * 1_000.0
+        self.effective_transfer_gb_s() * 1_000.0
     }
 
     /// Feeds one observed physical PCIe cold-expert reload back into the controller's EWMA
@@ -941,11 +1172,18 @@ impl MoeEvictController {
         );
         let sample_gb_s = (bytes as f64 / (elapsed_us as f64 * 1_000.0))
             .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
-        let old_gb_s = self.observed_pcie_gb_s;
+        let old_effective = self.effective_transfer_gb_s();
         let a = self.cfg.pcie_ewma_alpha;
-        self.observed_pcie_gb_s = (1.0 - a) * old_gb_s + a * sample_gb_s;
-        if self.gross_evicted_bytes > 0 && self.observed_pcie_gb_s > 0.0 {
-            self.projected_decode_reload_us_per_tok *= old_gb_s / self.observed_pcie_gb_s;
+        let next_calibrated = match self.calibrated_pcie_gb_s {
+            Some(prev) => (1.0 - a) * prev + a * sample_gb_s,
+            // Initialize calibration directly from the first measured transfer instead of blending
+            // an uncalibrated prior into physical telemetry.
+            None => sample_gb_s,
+        };
+        self.calibrated_pcie_gb_s = Some(next_calibrated);
+        self.bandwidth_samples = self.bandwidth_samples.saturating_add(1);
+        if self.gross_evicted_bytes > 0 && next_calibrated > 0.0 {
+            self.projected_decode_reload_us_per_tok *= old_effective / next_calibrated;
         }
     }
 
@@ -2188,7 +2426,14 @@ impl MoeEvictController {
             net_extra_kv_cells,
             projected_decode_reload_us_per_tok: self.projected_decode_reload_us_per_tok,
             projected_prefill_bytes_per_k_tok: self.projected_prefill_bytes_per_k_tok,
-            observed_pcie_gb_s: self.observed_pcie_gb_s,
+            observed_pcie_gb_s: self.effective_transfer_gb_s(),
+            prior_pcie_gb_s: self.prior_pcie_gb_s,
+            calibrated_pcie_gb_s: self.calibrated_pcie_gb_s,
+            bandwidth_is_measured: self.calibrated_pcie_gb_s.is_some(),
+            bandwidth_samples: self.bandwidth_samples,
+            bandwidth_provenance: self.effective_bandwidth_provenance(),
+            hardware_class: self.hardware,
+            pcie_link: self.pcie_link,
             evictions_committed_total: self.evictions_committed_total,
             restorations_committed_total: self.restorations_committed_total,
             swaps_committed_total: self.swaps_committed_total,
@@ -3519,5 +3764,130 @@ mod tests {
                 .expect("epoch 7 exits 4-epoch cooldown");
             assert!(!plan_e7.swaps.is_empty());
         }
+    }
+
+    #[test]
+    fn moe_evict_pcie_link_topology_sets_prior_and_invalidates_stale_calibration() {
+        let expert_bytes = 2 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(1, 16, 2, expert_bytes, 10_880);
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::CostAware,
+            async_cold_staging: true,
+            nominal_pcie_gb_s: 16.0,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+        assert_eq!(
+            ctrl.report().bandwidth_provenance,
+            BandwidthProvenance::HardwareClassPrior
+        );
+        assert!(!ctrl.report().bandwidth_is_measured);
+        assert_eq!(ctrl.report().calibrated_pcie_gb_s, None);
+
+        // Initial degraded laptop link (PCIe Gen1 x8 -> 1.44 GB/s) caps initial prior below 16 GB/s
+        // while staying marked as PcieTopologyPrior (0 measured samples).
+        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8,
+        }));
+        let prior_rep = ctrl.report();
+        assert!((prior_rep.observed_pcie_gb_s - 1.44).abs() < 1e-6);
+        assert!((prior_rep.prior_pcie_gb_s - 1.44).abs() < 1e-6);
+        assert_eq!(
+            prior_rep.bandwidth_provenance,
+            BandwidthProvenance::PcieTopologyPrior
+        );
+        assert!(!prior_rep.bandwidth_is_measured);
+        assert_eq!(prior_rep.bandwidth_samples, 0);
+
+        // First live sample calibrates measured bandwidth directly without prior bias; repeating
+        // identical link preserves calibrated state and sample count.
+        ctrl.record_pcie_bandwidth_sample(expert_bytes, 1_000); // ~2.097 GB/s
+        let cal_rep = ctrl.report();
+        let after_sample = cal_rep.observed_pcie_gb_s;
+        assert!(after_sample > 2.09 && after_sample < 2.11, "{after_sample}");
+        assert_eq!(cal_rep.calibrated_pcie_gb_s, Some(after_sample));
+        assert!((cal_rep.prior_pcie_gb_s - 1.44).abs() < 1e-6);
+        assert!(cal_rep.bandwidth_is_measured);
+        assert_eq!(cal_rep.bandwidth_samples, 1);
+        assert_eq!(
+            cal_rep.bandwidth_provenance,
+            BandwidthProvenance::MeasuredCalibrated
+        );
+        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8,
+        }));
+        assert!((ctrl.report().observed_pcie_gb_s - after_sample).abs() < 1e-9);
+        assert_eq!(ctrl.report().bandwidth_samples, 1);
+
+        // Link upshifts Gen1 x8 -> Gen4 x16 (22.40 GB/s): invalidates stale calibration, clears
+        // sample count back to topology prior 22.40 GB/s (unclamped by default nominal 16.0), and
+        // re-seeds E2 overlap prior.
+        assert!(ctrl.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 16,
+        }));
+        let upshift_rep = ctrl.report();
+        assert!((upshift_rep.observed_pcie_gb_s - 22.40).abs() < 1e-6);
+        assert_eq!(upshift_rep.calibrated_pcie_gb_s, None);
+        assert!(!upshift_rep.bandwidth_is_measured);
+        assert_eq!(upshift_rep.bandwidth_samples, 0);
+        assert_eq!(
+            upshift_rep.bandwidth_provenance,
+            BandwidthProvenance::PcieTopologyPrior
+        );
+        assert!(
+            ctrl.cost_estimator()
+                .learned_overlap_ratio(TransferChannel::HostToDevicePcie, expert_bytes)
+                > 0.0
+        );
+
+        // Explicit custom nominal ceiling caps topology prior and records ConfigNominalPrior.
+        let mut capped_ctrl = MoeEvictController::new(
+            geom,
+            MoeEvictConfig {
+                nominal_pcie_gb_s: 4.0,
+                ..cfg
+            },
+        )
+        .expect("capped ctrl");
+        assert!(!capped_ctrl.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 16,
+        }));
+        assert!((capped_ctrl.report().prior_pcie_gb_s - 4.0).abs() < 1e-6);
+        assert_eq!(
+            capped_ctrl.report().bandwidth_provenance,
+            BandwidthProvenance::ConfigNominalPrior
+        );
+
+        // Integrated CUDA hardware class initializes at 0.5 GB/s HardwareClassPrior (not 16.0 GB/s)
+        // and ignores discrete PCIe link overrides.
+        let mut int_ctrl = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![expert_bytes],
+            HardwareClass::IntegratedCuda,
+        )
+        .expect("integrated ctrl");
+        assert!(!int_ctrl.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 16,
+        }));
+        let int_rep = int_ctrl.report();
+        assert_eq!(int_rep.hardware_class, HardwareClass::IntegratedCuda);
+        assert_eq!(
+            int_rep.bandwidth_provenance,
+            BandwidthProvenance::HardwareClassPrior
+        );
+        assert!((int_rep.prior_pcie_gb_s - 0.5).abs() < 1e-6);
+        assert!((int_rep.observed_pcie_gb_s - 0.5).abs() < 1e-6);
+        assert_eq!(int_rep.pcie_link, None);
+        assert_eq!(
+            int_ctrl.cost_estimator().hardware(),
+            HardwareClass::IntegratedCuda
+        );
     }
 }
