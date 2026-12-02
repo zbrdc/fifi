@@ -371,18 +371,56 @@ fn time_shape(rig: &Rig, rng: &mut Rng, shape: DenseGemvShape, tiling: Tiling) {
 #[test]
 fn mma_dispatch_boundary_and_precedence_table() {
     // Scalar vs MMA empirical M4 Max crossover boundaries (`MmaTiling::should_use_mma`).
-    for rows in [24usize, 63, 64, 255, 256, 1023, 1024, 2048, 2559, 2560, 3072, 4096, 200_058] {
+    for rows in [
+        24usize, 63, 64, 255, 256, 1023, 1024, 2048, 2559, 2560, 3072, 4096, 200_058,
+    ] {
         assert!(!MmaTiling::should_use_mma(2, rows), "m=2 rows={rows}");
         assert!(!MmaTiling::should_use_mma(8, rows), "m=8 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(9, rows), rows >= 2560, "m=9 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(16, rows), rows >= 2560, "m=16 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(17, rows), rows >= 1024, "m=17 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(32, rows), rows >= 1024, "m=32 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(33, rows), rows >= 256, "m=33 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(47, rows), rows >= 256, "m=47 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(48, rows), rows >= 64, "m=48 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(64, rows), rows >= 64, "m=64 rows={rows}");
-        assert_eq!(MmaTiling::should_use_mma(96, rows), rows >= 64, "m=96 rows={rows}");
+        assert_eq!(
+            MmaTiling::should_use_mma(9, rows),
+            rows >= 2560,
+            "m=9 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(16, rows),
+            rows >= 2560,
+            "m=16 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(17, rows),
+            rows >= 1024,
+            "m=17 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(32, rows),
+            rows >= 1024,
+            "m=32 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(33, rows),
+            rows >= 256,
+            "m=33 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(47, rows),
+            rows >= 256,
+            "m=47 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(48, rows),
+            rows >= 64,
+            "m=48 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(64, rows),
+            rows >= 64,
+            "m=64 rows={rows}"
+        );
+        assert_eq!(
+            MmaTiling::should_use_mma(96, rows),
+            rows >= 64,
+            "m=96 rows={rows}"
+        );
     }
 
     // Tile selection and overlapping predicate precedence (`MmaTiling::for_shape`):
@@ -598,7 +636,10 @@ fn dense_gemm_mma_is_timed() {
 
             let mut mma_ns = [0u64; 3];
             for (idx, tiling) in MmaTiling::ALL.into_iter().enumerate() {
-                let _ = rig.ctx.dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, 2).unwrap();
+                let _ = rig
+                    .ctx
+                    .dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, 2)
+                    .unwrap();
                 mma_ns[idx] = rig
                     .ctx
                     .dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, reps)
@@ -621,5 +662,65 @@ fn dense_gemm_mma_is_timed() {
                 gbps,
             );
         }
+    }
+}
+
+#[test]
+fn dense_gemm_mma_env_switch_follows_fail_safe_default_on_policy() {
+    const CHILD: &str = "kernels::metal::resident::dense_gemm::tests::dense_gemm_mma_env_switch_follows_fail_safe_default_on_policy";
+    if std::env::var_os("DENSE_GEMM_MMA_SWITCH_CHILD").is_some() {
+        println!("dense_gemm_mma={}", super::dense_gemm_mma_enabled());
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary");
+    let cases: &[(Option<&str>, bool)] = &[
+        (None, true),
+        (Some("1"), true),
+        (Some("true"), true),
+        (Some(" ON "), true),
+        (Some("yes"), false),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some("off"), false),
+        (Some(""), false),
+        (Some("maybe"), false),
+        (Some("0\r"), false),
+        (Some("flase"), false),
+    ];
+    for &(val, want) in cases {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+            .env("DENSE_GEMM_MMA_SWITCH_CHILD", "1")
+            .env_remove("FIFI_METAL_DENSE_GEMM_MMA");
+        if let Some(v) = val {
+            cmd.env("FIFI_METAL_DENSE_GEMM_MMA", v);
+        }
+        let out = cmd.output().expect("spawn dense_gemm_mma switch child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let needle = format!("dense_gemm_mma={want}");
+        assert!(
+            out.status.success() && stdout.contains(&needle),
+            "case ({val:?}) expected {needle:?}, got status={} stdout:\n{stdout}",
+            out.status
+        );
+    }
+    // Non-UTF-8 rollback value must fail safe to disabled.
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+            .env("DENSE_GEMM_MMA_SWITCH_CHILD", "1")
+            .env(
+                "FIFI_METAL_DENSE_GEMM_MMA",
+                std::ffi::OsStr::from_bytes(b"\xff"),
+            );
+        let out = cmd
+            .output()
+            .expect("spawn non-utf8 dense_gemm_mma switch child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("dense_gemm_mma=false"),
+            "non-UTF-8 rollback failed:\n{stdout}"
+        );
     }
 }

@@ -42,11 +42,13 @@ const COLUMNS: usize = 256;
 const TILE_BYTES: usize = GEMM_MAX_M * COLUMNS * std::mem::size_of::<f32>();
 const _: () = assert!(TILE_BYTES <= 1 << 14);
 
-/// Shared opt-in switch for hardware `simdgroup_float8x8` FP32 MMA dense F16/BF16 GEMM
-/// (`FIFI_METAL_DENSE_GEMM_MMA=1` enables it; default-off until qualified).
+/// Shared default-on switch for hardware `simdgroup_float8x8` FP32 MMA dense F16/BF16 GEMM.
+/// Qualified on M4 Max (Inkling live serving + KLD, Qwen3.6, Mellum 2.1). Set
+/// `FIFI_METAL_DENSE_GEMM_MMA=0` (or any non-true / malformed value) to roll back to scalar
+/// `Frame::dense_gemm`.
 pub(crate) fn dense_gemm_mma_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_DENSE_GEMM_MMA").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| crate::env_switch::env_allows_default_on("FIFI_METAL_DENSE_GEMM_MMA"))
 }
 
 /// Three-tier hardware `simdgroup_float8x8` FP32 MMA tile geometry matching `gguf_matvec.metal`.
