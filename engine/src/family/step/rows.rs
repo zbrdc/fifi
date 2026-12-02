@@ -146,6 +146,7 @@ use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, DeviceRange as MetalRange,
     ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
     GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
+    dense_gemm_mma_enabled,
     GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
     GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
     GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
@@ -2919,16 +2920,14 @@ impl Device for Metal {
                 })?;
             }
             MetalWeightEncoding::Dense(dtype) => {
-                let mut at = 0;
-                while at < n {
-                    let take = (n - at).min(GEMM_MAX_M);
-                    let x_slice = f32_rows.range(at * k * 4, take * k * 4)?;
-                    let y_off = out.dst.offset() + (at * out.ld + out.col_off) * 4;
-                    let y_span = ((take - 1) * out.ld + rows) * 4;
+                if n >= 2 && dense_gemm_mma_enabled() {
+                    let x_slice = f32_rows.range(0, n * k * 4)?;
+                    let y_off = out.dst.offset() + out.col_off * 4;
+                    let y_span = ((n - 1) * out.ld + rows) * 4;
                     let y_slice = out.dst.buffer().range(y_off, y_span)?;
-                    let call = MetalDenseGemvCall {
+                    frame.dense_gemm_mma(MetalDenseGemvCall {
                         shape: MetalDenseGemvShape {
-                            m: take,
+                            m: n,
                             rows,
                             cols: k,
                             ld_x: k,
@@ -2938,13 +2937,35 @@ impl Device for Metal {
                         w,
                         x: x_slice,
                         y: y_slice,
-                    };
-                    if take == 1 {
-                        frame.dense_gemv(call)?;
-                    } else {
-                        frame.dense_gemm(call)?;
+                    })?;
+                } else {
+                    let mut at = 0;
+                    while at < n {
+                        let take = (n - at).min(GEMM_MAX_M);
+                        let x_slice = f32_rows.range(at * k * 4, take * k * 4)?;
+                        let y_off = out.dst.offset() + (at * out.ld + out.col_off) * 4;
+                        let y_span = ((take - 1) * out.ld + rows) * 4;
+                        let y_slice = out.dst.buffer().range(y_off, y_span)?;
+                        let call = MetalDenseGemvCall {
+                            shape: MetalDenseGemvShape {
+                                m: take,
+                                rows,
+                                cols: k,
+                                ld_x: k,
+                                ld_y: out.ld,
+                            },
+                            dtype,
+                            w,
+                            x: x_slice,
+                            y: y_slice,
+                        };
+                        if take == 1 {
+                            frame.dense_gemv(call)?;
+                        } else {
+                            frame.dense_gemm(call)?;
+                        }
+                        at += take;
                     }
-                    at += take;
                 }
             }
         }

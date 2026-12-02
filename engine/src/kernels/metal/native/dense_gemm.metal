@@ -11,6 +11,7 @@
 //
 // The layout of GemmParams is the layout of the Rust GemmParams of resident/dense_gemm.rs.
 
+#include <metal_simdgroup_matrix>
 #include <metal_stdlib>
 using namespace metal;
 
@@ -221,3 +222,443 @@ DENSE_GEMM_KERNEL(bf16_m8_r4, ushort, 8, 4)
 DENSE_GEMM_KERNEL(bf16_m16_r1, ushort, 16, 1)
 DENSE_GEMM_KERNEL(bf16_m16_r2, ushort, 16, 2)
 DENSE_GEMM_KERNEL(bf16_m16_r4, ushort, 16, 4)
+
+// ============================================================================
+// Shared Hardware simdgroup_float8x8 FP32 MMA Dense GEMM (F16 / BF16)
+// Three-tier architecture matching `gguf_matvec.metal`:
+//   - 32x32x32: 4 SGs (128 threads),  9.25 KiB TG SRAM (3 TGs/core on M4 Max)
+//   - 64x32x32: 4 SGs (128 threads), 13.63 KiB TG SRAM (2 TGs/core on M4 Max)
+//   - 64x64x32: 8 SGs (256 threads), 18.25 KiB TG SRAM (4x2 accumulators/SG)
+// Supports arbitrary m >= 2 in a single dispatch, exact non-multiple-of-32 column tails,
+// arbitrary ld_x/ld_y strides, and per-row nonfinite weight detection (bad rows unwritten).
+// ============================================================================
+
+static inline void mma_load_x8(device const float *x_row, uint k_off, uint cols,
+                               threadgroup float *xdst) {
+  if (k_off + 8u <= cols) {
+    *(threadgroup float4 *)(xdst + 0u) = float4(*(device const packed_float4 *)(x_row + k_off));
+    *(threadgroup float4 *)(xdst + 4u) =
+        float4(*(device const packed_float4 *)(x_row + k_off + 4u));
+  } else {
+    for (uint i = 0u; i < 8u; ++i) {
+      xdst[i] = (k_off + i < cols) ? x_row[k_off + i] : 0.0f;
+    }
+  }
+}
+
+static inline void mma_widen8(device const ushort *w_row, uint k_off, uint cols,
+                              threadgroup float *wdst, thread bool &bad) {
+  if (k_off + 8u <= cols) {
+    const ushort4 lo = ushort4(*(device const packed_ushort4 *)(w_row + k_off));
+    const ushort4 hi = ushort4(*(device const packed_ushort4 *)(w_row + k_off + 4u));
+    const float4 f0 = float4(as_type<float>(uint(lo.x) << 16u), as_type<float>(uint(lo.y) << 16u),
+                             as_type<float>(uint(lo.z) << 16u), as_type<float>(uint(lo.w) << 16u));
+    const float4 f1 = float4(as_type<float>(uint(hi.x) << 16u), as_type<float>(uint(hi.y) << 16u),
+                             as_type<float>(uint(hi.z) << 16u), as_type<float>(uint(hi.w) << 16u));
+    bad |= !all(isfinite(f0)) || !all(isfinite(f1));
+    *(threadgroup float4 *)(wdst + 0u) = f0;
+    *(threadgroup float4 *)(wdst + 4u) = f1;
+  } else {
+    for (uint i = 0u; i < 8u; ++i) {
+      if (k_off + i < cols) {
+        const float v = widen(w_row[k_off + i]);
+        bad |= !isfinite(v);
+        wdst[i] = v;
+      } else {
+        wdst[i] = 0.0f;
+      }
+    }
+  }
+}
+
+static inline void mma_widen8(device const half *w_row, uint k_off, uint cols,
+                              threadgroup float *wdst, thread bool &bad) {
+  if (k_off + 8u <= cols) {
+    const float4 f0 = float4(half4(*(device const packed_half4 *)(w_row + k_off)));
+    const float4 f1 = float4(half4(*(device const packed_half4 *)(w_row + k_off + 4u)));
+    bad |= !all(isfinite(f0)) || !all(isfinite(f1));
+    *(threadgroup float4 *)(wdst + 0u) = f0;
+    *(threadgroup float4 *)(wdst + 4u) = f1;
+  } else {
+    for (uint i = 0u; i < 8u; ++i) {
+      if (k_off + i < cols) {
+        const float v = widen(w_row[k_off + i]);
+        bad |= !isfinite(v);
+        wdst[i] = v;
+      } else {
+        wdst[i] = 0.0f;
+      }
+    }
+  }
+}
+
+// 32x32x32 FP32 MMA: 4 SGs (128 threads), 2x2 grid, each SG owns 16x16.
+template <typename Code>
+static void dense_gemm_mma32x32_body(device const Code *w, device const float *x, device float *y,
+                                     device atomic_uint *nonfinite, constant GemmParams &p,
+                                     threadgroup float *smem, threadgroup uint *row_bad, uint tid,
+                                     uint sg, uint2 gid) {
+  const uint r_base = gid.x * 32u;
+  const uint t_base = gid.y * 32u;
+  if (r_base >= p.rows || t_base >= p.m) return;
+
+  threadgroup float *x_tile = smem;              // 32 * 36 = 1152 floats
+  threadgroup float *w_tile = smem + 32u * 36u;  // 32 * 36 = 1152 floats
+
+  const uint sg_m = sg & 1u;
+  const uint sg_n = sg >> 1u;
+  const uint m0 = sg_m * 16u;
+  const uint n0 = sg_n * 16u;
+
+  simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint row_local = tid >> 2u;  // 0..31
+  const uint sub = tid & 3u;         // 0..3 -> 8 cols
+  const uint t_idx = t_base + row_local;
+  const uint r_idx = r_base + row_local;
+  const bool t_valid = (t_idx < p.m);
+  const bool r_valid = (r_idx < p.rows);
+  device const float *x_row = t_valid ? (x + size_t(t_idx) * size_t(p.ld_x)) : x;
+  device const Code *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.cols)) : w;
+  bool bad = false;
+
+  for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+    const uint k_off = k_base + (sub << 3u);
+    threadgroup float *xdst = x_tile + row_local * 36u + (sub << 3u);
+    if (t_valid) {
+      mma_load_x8(x_row, k_off, p.cols, xdst);
+    } else {
+      *(threadgroup float4 *)(xdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup float *wdst = w_tile + row_local * 36u + (sub << 3u);
+    if (r_valid) {
+      mma_widen8(w_row, k_off, p.cols, wdst, bad);
+    } else {
+      *(threadgroup float4 *)(wdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(wdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 A0, A1, B0, B1;
+      simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(C00, A0, B0, C00);
+      simdgroup_multiply_accumulate(C01, A0, B1, C01);
+      simdgroup_multiply_accumulate(C10, A1, B0, C10);
+      simdgroup_multiply_accumulate(C11, A1, B1, C11);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Exact per-row nonfinite flag across the 4 threads owning `row_local`.
+  uint rbad = (r_valid && bad) ? 1u : 0u;
+  rbad |= simd_shuffle_xor(rbad, ushort(2));
+  rbad |= simd_shuffle_xor(rbad, ushort(1));
+  if (sub == 0u) {
+    row_bad[row_local] = rbad;
+    if (rbad != 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+  }
+
+  // 32x32 = 1024 outputs fit in smem (2304 floats) in a single store pass.
+  simdgroup_store(C00, smem + (m0 + 0u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C01, smem + (m0 + 0u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C10, smem + (m0 + 8u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C11, smem + (m0 + 8u) * 32u + (n0 + 8u), 32u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (t_valid) {
+    const uint rn0 = sub * 8u;
+    device float *y_row = y + size_t(t_idx) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + row_local * 32u + rn0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if (r_base + rn0 + i < p.rows && row_bad[rn0 + i] == 0u) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+}
+
+// 64x32x32 FP32 MMA: 4 SGs (128 threads), 2x2 grid, each SG owns 32x16 (8 accumulators).
+template <typename Code>
+static void dense_gemm_mma64x32_body(device const Code *w, device const float *x, device float *y,
+                                     device atomic_uint *nonfinite, constant GemmParams &p,
+                                     threadgroup float *smem, threadgroup uint *row_bad, uint tid,
+                                     uint sg, uint2 gid) {
+  const uint r_base = gid.x * 32u;
+  const uint t_base = gid.y * 64u;
+  if (r_base >= p.rows || t_base >= p.m) return;
+
+  threadgroup float *x_tile = smem;              // 64 * 36 = 2304 floats
+  threadgroup float *w_tile = smem + 64u * 36u;  // 32 * 36 = 1152 floats
+
+  const uint sg_m = sg & 1u;
+  const uint sg_n = sg >> 1u;
+  const uint m0 = sg_m * 32u;
+  const uint n0 = sg_n * 16u;
+
+  simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint row_local = tid >> 2u;  // 0..31
+  const uint sub = tid & 3u;         // 0..3 -> 8 cols
+  const uint t_idx0 = t_base + row_local;
+  const uint t_idx1 = t_base + 32u + row_local;
+  const uint r_idx = r_base + row_local;
+  const bool t_valid0 = (t_idx0 < p.m);
+  const bool t_valid1 = (t_idx1 < p.m);
+  const bool r_valid = (r_idx < p.rows);
+  device const float *x_row0 = t_valid0 ? (x + size_t(t_idx0) * size_t(p.ld_x)) : x;
+  device const float *x_row1 = t_valid1 ? (x + size_t(t_idx1) * size_t(p.ld_x)) : x;
+  device const Code *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.cols)) : w;
+  bool bad = false;
+
+  for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+    const uint k_off = k_base + (sub << 3u);
+    threadgroup float *xdst0 = x_tile + row_local * 36u + (sub << 3u);
+    if (t_valid0) {
+      mma_load_x8(x_row0, k_off, p.cols, xdst0);
+    } else {
+      *(threadgroup float4 *)(xdst0 + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst0 + 4u) = float4(0.0f);
+    }
+    threadgroup float *xdst1 = x_tile + (32u + row_local) * 36u + (sub << 3u);
+    if (t_valid1) {
+      mma_load_x8(x_row1, k_off, p.cols, xdst1);
+    } else {
+      *(threadgroup float4 *)(xdst1 + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst1 + 4u) = float4(0.0f);
+    }
+
+    threadgroup float *wdst = w_tile + row_local * 36u + (sub << 3u);
+    if (r_valid) {
+      mma_widen8(w_row, k_off, p.cols, wdst, bad);
+    } else {
+      *(threadgroup float4 *)(wdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(wdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 A0, A1, A2, A3, B0, B1;
+      simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A2, x_tile + (m0 + 16u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A3, x_tile + (m0 + 24u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(C00, A0, B0, C00);
+      simdgroup_multiply_accumulate(C01, A0, B1, C01);
+      simdgroup_multiply_accumulate(C10, A1, B0, C10);
+      simdgroup_multiply_accumulate(C11, A1, B1, C11);
+      simdgroup_multiply_accumulate(C20, A2, B0, C20);
+      simdgroup_multiply_accumulate(C21, A2, B1, C21);
+      simdgroup_multiply_accumulate(C30, A3, B0, C30);
+      simdgroup_multiply_accumulate(C31, A3, B1, C31);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  uint rbad = (r_valid && bad) ? 1u : 0u;
+  rbad |= simd_shuffle_xor(rbad, ushort(2));
+  rbad |= simd_shuffle_xor(rbad, ushort(1));
+  if (sub == 0u) {
+    row_bad[row_local] = rbad;
+    if (rbad != 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+  }
+
+  // 64x32 = 2048 outputs fit in smem (3456 floats) in a single store pass.
+  simdgroup_store(C00, smem + (m0 + 0u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C01, smem + (m0 + 0u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C10, smem + (m0 + 8u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C11, smem + (m0 + 8u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C20, smem + (m0 + 16u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C21, smem + (m0 + 16u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C30, smem + (m0 + 24u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C31, smem + (m0 + 24u) * 32u + (n0 + 8u), 32u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint rn0 = sub * 8u;
+  if (t_valid0) {
+    device float *y_row = y + size_t(t_idx0) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + row_local * 32u + rn0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if (r_base + rn0 + i < p.rows && row_bad[rn0 + i] == 0u) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+  if (t_valid1) {
+    device float *y_row = y + size_t(t_idx1) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + (32u + row_local) * 32u + rn0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if (r_base + rn0 + i < p.rows && row_bad[rn0 + i] == 0u) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+}
+
+// 64x64x32 FP32 MMA: 8 SGs (256 threads), 2x4 grid, each SG owns 32x16 (8 accumulators).
+template <typename Code>
+static void dense_gemm_mma64x64_body(device const Code *w, device const float *x, device float *y,
+                                     device atomic_uint *nonfinite, constant GemmParams &p,
+                                     threadgroup float *smem, threadgroup uint *row_bad, uint tid,
+                                     uint sg, uint2 gid) {
+  const uint r_base = gid.x * 64u;
+  const uint t_base = gid.y * 64u;
+  if (r_base >= p.rows || t_base >= p.m) return;
+
+  threadgroup float *x_tile = smem;              // 64 * 36 = 2304 floats
+  threadgroup float *w_tile = smem + 64u * 36u;  // 64 * 36 = 2304 floats
+
+  const uint sg_m = sg & 1u;   // 0..1 -> 32 tokens
+  const uint sg_n = sg >> 1u;  // 0..3 -> 16 rows
+  const uint m0 = sg_m * 32u;
+  const uint n0 = sg_n * 16u;
+
+  simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint row_local = tid >> 2u;  // 0..63
+  const uint sub = tid & 3u;         // 0..3 -> 8 cols
+  const uint t_idx = t_base + row_local;
+  const uint r_idx = r_base + row_local;
+  const bool t_valid = (t_idx < p.m);
+  const bool r_valid = (r_idx < p.rows);
+  device const float *x_row = t_valid ? (x + size_t(t_idx) * size_t(p.ld_x)) : x;
+  device const Code *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.cols)) : w;
+  bool bad = false;
+
+  for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+    const uint k_off = k_base + (sub << 3u);
+    threadgroup float *xdst = x_tile + row_local * 36u + (sub << 3u);
+    if (t_valid) {
+      mma_load_x8(x_row, k_off, p.cols, xdst);
+    } else {
+      *(threadgroup float4 *)(xdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup float *wdst = w_tile + row_local * 36u + (sub << 3u);
+    if (r_valid) {
+      mma_widen8(w_row, k_off, p.cols, wdst, bad);
+    } else {
+      *(threadgroup float4 *)(wdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(wdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 A0, A1, A2, A3, B0, B1;
+      simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A2, x_tile + (m0 + 16u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A3, x_tile + (m0 + 24u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(C00, A0, B0, C00);
+      simdgroup_multiply_accumulate(C01, A0, B1, C01);
+      simdgroup_multiply_accumulate(C10, A1, B0, C10);
+      simdgroup_multiply_accumulate(C11, A1, B1, C11);
+      simdgroup_multiply_accumulate(C20, A2, B0, C20);
+      simdgroup_multiply_accumulate(C21, A2, B1, C21);
+      simdgroup_multiply_accumulate(C30, A3, B0, C30);
+      simdgroup_multiply_accumulate(C31, A3, B1, C31);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  uint rbad = (r_valid && bad) ? 1u : 0u;
+  rbad |= simd_shuffle_xor(rbad, ushort(2));
+  rbad |= simd_shuffle_xor(rbad, ushort(1));
+  if (sub == 0u) {
+    row_bad[row_local] = rbad;
+    if (rbad != 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+  }
+
+  // 64x64 = 4096 outputs fit in smem (4608 floats) in a single store pass.
+  simdgroup_store(C00, smem + (m0 + 0u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C01, smem + (m0 + 0u) * 64u + (n0 + 8u), 64u);
+  simdgroup_store(C10, smem + (m0 + 8u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C11, smem + (m0 + 8u) * 64u + (n0 + 8u), 64u);
+  simdgroup_store(C20, smem + (m0 + 16u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C21, smem + (m0 + 16u) * 64u + (n0 + 8u), 64u);
+  simdgroup_store(C30, smem + (m0 + 24u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C31, smem + (m0 + 24u) * 64u + (n0 + 8u), 64u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (t_valid) {
+    const uint rn0 = sub * 16u;
+    device float *y_row = y + size_t(t_idx) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + row_local * 64u + rn0;
+    for (uint i = 0u; i < 16u; ++i) {
+      if (r_base + rn0 + i < p.rows && row_bad[rn0 + i] == 0u) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+}
+
+#define DENSE_GEMM_MMA_KERNELS(prefix, Code)                                                     \
+  kernel void dense_gemm_##prefix##_mma32x32(                                                    \
+      device const Code *w [[buffer(0)]], device const float *x [[buffer(1)]],                   \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                \
+      constant GemmParams &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],            \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {  \
+    threadgroup float smem[32u * 36u * 2u];                                                      \
+    threadgroup uint row_bad[32u];                                                               \
+    dense_gemm_mma32x32_body<Code>(w, x, y, nonfinite, p, smem, row_bad, tid, sg, gid);          \
+  }                                                                                              \
+  kernel void dense_gemm_##prefix##_mma64x32(                                                    \
+      device const Code *w [[buffer(0)]], device const float *x [[buffer(1)]],                   \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                \
+      constant GemmParams &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],            \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {  \
+    threadgroup float smem[(64u + 32u) * 36u];                                                   \
+    threadgroup uint row_bad[32u];                                                               \
+    dense_gemm_mma64x32_body<Code>(w, x, y, nonfinite, p, smem, row_bad, tid, sg, gid);          \
+  }                                                                                              \
+  kernel void dense_gemm_##prefix##_mma64x64(                                                    \
+      device const Code *w [[buffer(0)]], device const float *x [[buffer(1)]],                   \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                \
+      constant GemmParams &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],            \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {  \
+    threadgroup float smem[64u * 36u * 2u];                                                      \
+    threadgroup uint row_bad[64u];                                                               \
+    dense_gemm_mma64x64_body<Code>(w, x, y, nonfinite, p, smem, row_bad, tid, sg, gid);          \
+  }
+
+DENSE_GEMM_MMA_KERNELS(f16, half)
+DENSE_GEMM_MMA_KERNELS(bf16, ushort)

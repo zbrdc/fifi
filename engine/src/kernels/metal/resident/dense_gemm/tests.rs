@@ -9,7 +9,7 @@
 
 use half::{bf16, f16};
 
-use super::{GEMM_MAX_M, Tiling};
+use super::{GEMM_MAX_M, MmaTiling, Tiling};
 use crate::kernels::metal::MetalContext;
 use crate::kernels::metal::resident::dense_gemv::{
     DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes,
@@ -366,4 +366,260 @@ fn time_shape(rig: &Rig, rng: &mut Rng, shape: DenseGemvShape, tiling: Tiling) {
         rate(chain),
         matvec[matvec.len() / 2] as f64 / 1e3,
     );
+}
+
+#[test]
+fn mma_dispatch_boundary_and_precedence_table() {
+    // Scalar vs MMA empirical M4 Max crossover boundaries (`MmaTiling::should_use_mma`).
+    for rows in [24usize, 63, 64, 255, 256, 1023, 1024, 2048, 2559, 2560, 3072, 4096, 200_058] {
+        assert!(!MmaTiling::should_use_mma(2, rows), "m=2 rows={rows}");
+        assert!(!MmaTiling::should_use_mma(8, rows), "m=8 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(9, rows), rows >= 2560, "m=9 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(16, rows), rows >= 2560, "m=16 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(17, rows), rows >= 1024, "m=17 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(32, rows), rows >= 1024, "m=32 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(33, rows), rows >= 256, "m=33 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(47, rows), rows >= 256, "m=47 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(48, rows), rows >= 64, "m=48 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(64, rows), rows >= 64, "m=64 rows={rows}");
+        assert_eq!(MmaTiling::should_use_mma(96, rows), rows >= 64, "m=96 rows={rows}");
+    }
+
+    // Tile selection and overlapping predicate precedence (`MmaTiling::for_shape`):
+    // `Mma64x64` takes precedence over `Mma64x32` when `rows >= 4096 && m >= 43` (e.g. m=43..47).
+    assert_eq!(MmaTiling::for_shape(42, 4096), MmaTiling::Mma32x32);
+    assert_eq!(MmaTiling::for_shape(43, 4096), MmaTiling::Mma64x64);
+    assert_eq!(MmaTiling::for_shape(47, 4096), MmaTiling::Mma64x64);
+    assert_eq!(MmaTiling::for_shape(43, 200_058), MmaTiling::Mma64x64);
+    assert_eq!(MmaTiling::for_shape(64, 200_058), MmaTiling::Mma64x64);
+
+    // `Mma64x64` takes precedence at `rows >= 3072 && m >= 96`, while `m=64` stays `Mma32x32`.
+    assert_eq!(MmaTiling::for_shape(64, 3072), MmaTiling::Mma32x32);
+    assert_eq!(MmaTiling::for_shape(95, 3072), MmaTiling::Mma32x32);
+    assert_eq!(MmaTiling::for_shape(96, 3072), MmaTiling::Mma64x64);
+    assert_eq!(MmaTiling::for_shape(96, 3071), MmaTiling::Mma32x32);
+
+    // `Mma64x32` window: `m in 33..=47` and `rows in 2048..4096`.
+    assert_eq!(MmaTiling::for_shape(32, 2304), MmaTiling::Mma32x32);
+    assert_eq!(MmaTiling::for_shape(33, 2047), MmaTiling::Mma32x32);
+    assert_eq!(MmaTiling::for_shape(33, 2048), MmaTiling::Mma64x32);
+    assert_eq!(MmaTiling::for_shape(43, 2304), MmaTiling::Mma64x32);
+    assert_eq!(MmaTiling::for_shape(47, 3072), MmaTiling::Mma64x32);
+    assert_eq!(MmaTiling::for_shape(47, 4095), MmaTiling::Mma64x32);
+    assert_eq!(MmaTiling::for_shape(48, 2304), MmaTiling::Mma32x32);
+
+    // Unsupported `m < 2` is refused before any Metal launch.
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x51CE_0001);
+    let shape = DenseGemvShape::packed(1, 64, 64);
+    let case = Case::new(&mut rng, shape, DenseDtype::Bf16);
+    let (w, x, y) = case.buffers(&rig, (0, 0, 0));
+    assert!(
+        rig.ctx.dense_gemm_mma(case.call(&w, &x, &y)).is_err(),
+        "m=1 must be refused by dense_gemm_mma"
+    );
+}
+
+#[test]
+fn dense_gemm_mma_matches_one_row_product_across_shapes_and_dtypes() {
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x51_CE_00_03);
+    // Cover Inkling BF16 shapes, non-multiple-of-32 columns/rows, wide strides, and M across
+    // all dispatch tiers (m <= 4 fallback, 5..=32 32x32, 33..=47 64x32, >= 48 64x64).
+    let shapes = [
+        DenseGemvShape::packed(2, 64, 128),
+        DenseGemvShape::packed(5, 384, 2304),
+        DenseGemvShape::packed(16, 1024, 2304),
+        DenseGemvShape::packed(32, 3072, 2304),
+        DenseGemvShape::packed(43, 2304, 3072),
+        DenseGemvShape::packed(64, 64, 4608),
+        DenseGemvShape::packed(71, 37, 100),
+        DenseGemvShape {
+            m: 51,
+            rows: 100,
+            cols: 520,
+            ld_x: 524,
+            ld_y: 104,
+        },
+    ];
+    for dtype in [DenseDtype::F16, DenseDtype::Bf16] {
+        for &shape in &shapes {
+            let case = Case::new(&mut rng, shape, dtype);
+            let want_bytes = reference_bytes(&rig, &case, (0, 0, 0));
+            let want = floats(&want_bytes);
+
+            // Auto-selected `dense_gemm_mma` (exercises m<=4 fallback and MmaTiling::for_shape).
+            {
+                let (w, x, y) = case.buffers(&rig, (0, 0, 0));
+                rig.ctx
+                    .dense_gemm_mma(case.call(&w, &x, &y))
+                    .expect("dense_gemm_mma valid call");
+                assert_inputs_unchanged(&case, &w, &x);
+                let got = floats(&y.read("y"));
+                assert_eq!(got.len(), want.len());
+                for t in 0..shape.m {
+                    for r in 0..shape.rows {
+                        let idx = t * shape.ld_y + r;
+                        let d = (got[idx] - want[idx]).abs();
+                        assert!(
+                            d <= 5e-4 + 1e-4 * want[idx].abs(),
+                            "auto MMA {dtype:?} {shape:?} ({t},{r}): got={} want={} diff={d}",
+                            got[idx],
+                            want[idx]
+                        );
+                    }
+                    // Padding past `rows` up to `ld_y` (between rows) must remain untouched at sentinel.
+                    if t + 1 < shape.m {
+                        for r in shape.rows..shape.ld_y {
+                            let idx = t * shape.ld_y + r;
+                            assert_eq!(
+                                got[idx].to_bits(),
+                                SENT_BITS,
+                                "auto MMA overwrote padding at ({t},{r})"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Explicitly test all 3 MMA tiles on representative non-trivial shapes.
+            if shape.m >= 16 && shape.rows <= 1024 {
+                for tiling in MmaTiling::ALL {
+                    let (w, x, y) = case.buffers(&rig, (0, 0, 0));
+                    rig.ctx
+                        .dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, 1)
+                        .expect("dense_gemm_mma_tiled valid call");
+                    let got = floats(&y.read("y"));
+                    for t in 0..shape.m {
+                        for r in 0..shape.rows {
+                            let idx = t * shape.ld_y + r;
+                            let d = (got[idx] - want[idx]).abs();
+                            assert!(
+                                d <= 5e-4 + 1e-4 * want[idx].abs(),
+                                "{tiling:?} {dtype:?} {shape:?} ({t},{r}): got={} want={} diff={d}",
+                                got[idx],
+                                want[idx]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_gemm_mma_marks_nonfinite_weight_and_leaves_only_bad_row_unwritten() {
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x51CE_0BAD);
+    let shape = DenseGemvShape::packed(35, 96, 132);
+    for dtype in [DenseDtype::F16, DenseDtype::Bf16] {
+        let mut case = Case::new(&mut rng, shape, dtype);
+        let bad_row = 37usize;
+        let bad_col = 73usize;
+        let nan_bits = match dtype {
+            DenseDtype::F16 => f16::NAN.to_bits(),
+            DenseDtype::Bf16 => bf16::NAN.to_bits(),
+        };
+        case.codes[bad_row * shape.cols + bad_col] = nan_bits;
+        for tiling in MmaTiling::ALL {
+            let (w, x, y) = case.buffers(&rig, (0, 0, 0));
+            let err = rig
+                .ctx
+                .dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, 1)
+                .expect_err("nonfinite weight must be refused");
+            let msg = format!("{err:?}").to_ascii_lowercase();
+            assert!(
+                msg.contains("finite") || msg.contains("non"),
+                "unexpected error text for {tiling:?}: {err:?}"
+            );
+            let got = floats(&y.read("y"));
+            for t in 0..shape.m {
+                assert_eq!(
+                    got[t * shape.ld_y + bad_row].to_bits(),
+                    SENT_BITS,
+                    "{tiling:?} {dtype:?}: bad row {bad_row} was written for token {t}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmarks dense BF16/F16 MMA tilings against scalar m16_r1 on Apple Silicon"]
+fn dense_gemm_mma_is_timed() {
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x51_CE_30_00);
+    let shapes = [
+        (3072usize, 2304usize),
+        (2304, 3072),
+        (1024, 2304),
+        (384, 2304),
+        (64, 4608),
+        (200_058, 2304),
+    ];
+    let ms = [4usize, 8, 16, 32, 43, 64, 128];
+    for (rows, cols) in shapes {
+        for m in ms {
+            if rows > 10_000 && m > 64 {
+                continue;
+            }
+            let shape = DenseGemvShape::packed(m, rows, cols);
+            let case = Case::new(&mut rng, shape, DenseDtype::Bf16);
+            let (w, x, y) = case.buffers(&rig, (0, 0, 0));
+            let reps = if rows > 10_000 { 4usize } else { 16usize };
+
+            // Baseline: tiled `dense_gemm` (16-row chunks) + `dense_gemv` tail.
+            let run_base = || -> u64 {
+                let mut frame = rig.ctx.frame_of(reps * m.div_ceil(GEMM_MAX_M));
+                for _ in 0..reps {
+                    let mut done = 0usize;
+                    while done < m {
+                        let take = (m - done).min(GEMM_MAX_M);
+                        let sub = DenseGemvCall {
+                            shape: DenseGemvShape::packed(take, rows, cols),
+                            dtype: DenseDtype::Bf16,
+                            w: w.all(),
+                            x: x.range(done * cols * 4, take * cols * 4),
+                            y: y.range(done * rows * 4, take * rows * 4),
+                        };
+                        if take >= 2 {
+                            frame.dense_gemm(sub).unwrap();
+                        } else {
+                            frame.dense_gemv(sub).unwrap();
+                        }
+                        done += take;
+                    }
+                }
+                frame.drain().unwrap() / reps as u64
+            };
+            let _ = run_base();
+            let base_ns = run_base();
+
+            let mut mma_ns = [0u64; 3];
+            for (idx, tiling) in MmaTiling::ALL.into_iter().enumerate() {
+                let _ = rig.ctx.dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, 2).unwrap();
+                mma_ns[idx] = rig
+                    .ctx
+                    .dense_gemm_mma_tiled(case.call(&w, &x, &y), tiling, reps)
+                    .unwrap()
+                    / reps as u64;
+            }
+            let best_ns = mma_ns.into_iter().min().unwrap();
+            let flops = 2.0 * (m * rows * cols) as f64;
+            let bytes = (rows * cols * 2 + m * cols * 4 + m * rows * 4) as f64;
+            let tflops = flops / (best_ns as f64 * 1e-9) / 1e12;
+            let gbps = bytes / (best_ns as f64 * 1e-9) / 1e9;
+            println!(
+                "BF16 [{rows:6}x{cols:4}] m={m:3} | base={:7.1}us | mma32x32={:7.1}us mma64x32={:7.1}us mma64x64={:7.1}us | best={:5.2}x | {:5.2} TFLOPS {:5.1} GB/s",
+                base_ns as f64 / 1e3,
+                mma_ns[0] as f64 / 1e3,
+                mma_ns[1] as f64 / 1e3,
+                mma_ns[2] as f64 / 1e3,
+                base_ns as f64 / best_ns as f64,
+                tflops,
+                gbps,
+            );
+        }
+    }
 }

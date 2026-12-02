@@ -17,7 +17,7 @@ use crate::kernels::metal::{
     FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR, FpQuantMatvecCall, FpQuantMode,
     FpQuantMoeCall, FpQuantMoeGroup, FpQuantMoeGroupedCall, FpQuantMoeSlot, FpQuantMoeTokenSlot,
     GEMM_MAX_M, MetalContext, RelativeAttentionBatchCall, RelativeAttentionCall,
-    RelativeAttentionShape,
+    RelativeAttentionShape, dense_gemm_mma_enabled,
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
@@ -2450,8 +2450,9 @@ impl MetalSafetensorsProjection {
     }
 }
 
-/// Encodes a multi-row BF16 projection using tiled `frame.dense_gemm` (`2..=16` rows per tile)
-/// and `frame.dense_gemv` for single-row tails.
+/// Encodes a multi-row BF16 projection using shared hardware MMA (`frame.dense_gemm_mma`,
+/// single dispatch for arbitrary `m >= 2`) when enabled, or tiled `frame.dense_gemm` (`2..=16`
+/// rows per tile) and `frame.dense_gemv` for single-row tails.
 #[allow(clippy::too_many_arguments)]
 fn encode_bf16_tiled<'a>(
     frame: &mut crate::kernels::metal::Frame,
@@ -2464,6 +2465,15 @@ fn encode_bf16_tiled<'a>(
     rows: usize,
     cols: usize,
 ) -> Result<(), EngError> {
+    if m >= 2 && dense_gemm_mma_enabled() {
+        return frame.dense_gemm_mma(DenseGemvCall {
+            shape: DenseGemvShape::packed(m, rows, cols),
+            dtype: DenseDtype::Bf16,
+            w,
+            x: x_buf.range(x_base_floats * 4, m * cols * 4)?,
+            y: y_buf.range(y_base_floats * 4, m * rows * 4)?,
+        });
+    }
     let mut done = 0usize;
     while done < m {
         let take = (m - done).min(GEMM_MAX_M);

@@ -1960,6 +1960,7 @@ fn inkling_grouped_prefill_full_kld_parity() {
     let mode = std::env::var("FIFI_KLD_MODE").unwrap_or_else(|_| "check".to_owned());
     let grouped_moe = crate::family::step::inkling_metal::grouped_moe_enabled();
     let tiled_attn = crate::family::step::inkling_metal::tiled_rel_attn_enabled();
+    let dense_mma = crate::kernels::metal::dense_gemm_mma_enabled();
 
     let model_dir = default_inkling_dir();
     let mut forward = CpuForward::open(&model_dir, 8_192).expect("open inkling");
@@ -2074,7 +2075,7 @@ fn inkling_grouped_prefill_full_kld_parity() {
             let greedy_match = greedy.iter().zip(&ref_greedy).filter(|(a, b)| a == b).count();
             let top_v_diff = (top_v - ref_logits[ref_t10[0] as usize]).abs();
             println!(
-                "KLD_CHECK ctx={ctx} m={m} grouped_moe={grouped_moe} tiled_attn={tiled_attn} | kld_fwd={kld_fwd:.3e} kld_rev={kld_rev:.3e} jsd={jsd:.3e} | max_abs={max_abs:.4e} p999_abs={p999_abs:.4e} mean_abs={mean_abs:.4e} top_v_diff={top_v_diff:.4e} | top1_eq={top1_eq} top5={top5_overlap}/5 top10={top10_overlap}/10 greedy16={greedy_match}/16"
+                "KLD_CHECK ctx={ctx} m={m} grouped_moe={grouped_moe} tiled_attn={tiled_attn} dense_mma={dense_mma} | kld_fwd={kld_fwd:.3e} kld_rev={kld_rev:.3e} jsd={jsd:.3e} | max_abs={max_abs:.4e} p999_abs={p999_abs:.4e} mean_abs={mean_abs:.4e} top_v_diff={top_v_diff:.4e} | top1_eq={top1_eq} top5={top5_overlap}/5 top10={top10_overlap}/10 greedy16={greedy_match}/16"
             );
             assert!(top1_eq, "top1 mismatch at ctx={ctx} m={m}");
             assert!(kld_fwd < 1e-2, "forward KLD {kld_fwd} >= 1e-2 at ctx={ctx} m={m}");
