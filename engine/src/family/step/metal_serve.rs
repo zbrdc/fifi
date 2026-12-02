@@ -119,7 +119,6 @@ fn admit_metal_kept(bytes: usize) -> Result<(), EngError> {
             Ok(())
         }
     }
-
 }
 
 /// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`).
@@ -212,11 +211,13 @@ pub(crate) fn is_qualified_m4_max_profile(device_name: &str, working_set_bytes: 
 pub(crate) fn probe_metal_device_profile() -> Option<(String, usize)> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     {
-        crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
-            let name = ctx.device_name().ok()?;
-            let working_set = ctx.recommended_max_working_set_size().ok()?;
-            Some((name, working_set))
-        })
+        crate::kernels::metal::MetalContext::new()
+            .ok()
+            .and_then(|ctx| {
+                let name = ctx.device_name().ok()?;
+                let working_set = ctx.recommended_max_working_set_size().ok()?;
+                Some((name, working_set))
+            })
     }
     #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
     {
@@ -224,25 +225,117 @@ pub(crate) fn probe_metal_device_profile() -> Option<(String, usize)> {
     }
 }
 
+/// Global-visit KV cache format selection for Inkling 2 Mini native Metal serving.
+/// Local sliding-window visits (`window = 1024`, ~160 MiB total) remain FP16 in all modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InklingMetalKvFormat {
+    F16,
+    Int8,
+}
+
+impl InklingMetalKvFormat {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Int8 => "int8",
+        }
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) const fn relative_format(self) -> crate::kernels::metal::RelativeKvFormat {
+        match self {
+            Self::F16 => crate::kernels::metal::RelativeKvFormat::F16,
+            Self::Int8 => crate::kernels::metal::RelativeKvFormat::Int8,
+        }
+    }
+}
+
 /// Estimates Inkling 2 Mini's resident Metal KV ring and scratch/decode bytes for
 /// [`check_metal_working_set_admission`]:
 /// - 40 local SWA visits capped at `min(context_limit, 1024)` rows of F16 K+V (`8 * 128 * 2 * 2` B/row)
-/// - 8 global visits at `context_limit` rows of F16 K+V (`8 * 128 * 2 * 2` B/row)
-/// - 256 MiB resident single-frame decode + grouped prefill scratch headroom (observed ~172 MiB).
-pub(crate) fn inkling2_mini_metal_working_set_estimate(context_limit: u32) -> (usize, usize) {
+/// - 8 global visits at `context_limit` rows of F16 (`8 * 128 * 2 * 2` B/row) or Int8
+///   (`8 * 136 * 2` B/row, 128 int8 codes + 4 FP16 scales per head) K+V
+/// - 256 MiB resident single-frame decode + grouped prefill scratch headroom (observed ~190 MiB).
+pub(crate) fn inkling2_mini_metal_working_set_estimate_for(
+    context_limit: u32,
+    global_kv: InklingMetalKvFormat,
+) -> (usize, usize) {
     const LOCAL_VISITS: usize = 40;
     const GLOBAL_VISITS: usize = 8;
     const LOCAL_WINDOW: usize = 1024;
     const F16_KV_ROW_BYTES: usize = 8 * 128 * 2 * 2;
+    const INT8_KV_ROW_BYTES: usize = 8 * (128 + 4 * 2) * 2;
     const SCRATCH_AND_STATE_BYTES: usize = 256 << 20;
 
     let ctx = context_limit as usize;
-    let local_rows = LOCAL_VISITS.saturating_mul(ctx.min(LOCAL_WINDOW));
-    let global_rows = GLOBAL_VISITS.saturating_mul(ctx);
-    let kv_bytes = local_rows
-        .saturating_add(global_rows)
+    let local_bytes = LOCAL_VISITS
+        .saturating_mul(ctx.min(LOCAL_WINDOW))
         .saturating_mul(F16_KV_ROW_BYTES);
-    (kv_bytes, SCRATCH_AND_STATE_BYTES)
+    let global_row_bytes = match global_kv {
+        InklingMetalKvFormat::F16 => F16_KV_ROW_BYTES,
+        InklingMetalKvFormat::Int8 => INT8_KV_ROW_BYTES,
+    };
+    let global_bytes = GLOBAL_VISITS
+        .saturating_mul(ctx)
+        .saturating_mul(global_row_bytes);
+    (
+        local_bytes.saturating_add(global_bytes),
+        SCRATCH_AND_STATE_BYTES,
+    )
+}
+
+/// Estimates Inkling 2 Mini's resident Metal FP16 KV ring and scratch/decode bytes for
+/// [`check_metal_working_set_admission`].
+#[allow(dead_code)]
+pub(crate) fn inkling2_mini_metal_working_set_estimate(context_limit: u32) -> (usize, usize) {
+    inkling2_mini_metal_working_set_estimate_for(context_limit, InklingMetalKvFormat::F16)
+}
+
+/// Resolves the global-visit KV format for Inkling 2 Mini on Metal from
+/// `FIFI_METAL_INKLING_KV_FORMAT`:
+/// - Unset / empty / `f16` / `fp16`: FP16 global KV (default during qualification).
+/// - `int8` / `q8`: Int8 per-32-group global KV (keeps 40 local SWA visits FP16).
+/// - `auto`: FP16 when the FP16 working-set estimate fits within `working_set_bytes` (or when
+///   `working_set_bytes == 0`), otherwise Int8 global KV.
+/// - Any other value returns [`EngError::BadRequest`].
+pub(crate) fn resolve_inkling_metal_global_kv_format(
+    env_raw: Option<&str>,
+    context_limit: u32,
+    weights_bytes: usize,
+    working_set_bytes: usize,
+) -> Result<InklingMetalKvFormat, EngError> {
+    match env_raw.map(str::trim) {
+        None | Some("") => Ok(InklingMetalKvFormat::F16),
+        Some(v) if v.eq_ignore_ascii_case("f16") || v.eq_ignore_ascii_case("fp16") => {
+            Ok(InklingMetalKvFormat::F16)
+        }
+        Some(v) if v.eq_ignore_ascii_case("int8") || v.eq_ignore_ascii_case("q8") => {
+            Ok(InklingMetalKvFormat::Int8)
+        }
+        Some(v) if v.eq_ignore_ascii_case("auto") => {
+            let (kv_f16, scratch) = inkling2_mini_metal_working_set_estimate_for(
+                context_limit,
+                InklingMetalKvFormat::F16,
+            );
+            if check_metal_working_set_admission(
+                "inkling2_mini",
+                weights_bytes,
+                kv_f16,
+                scratch,
+                context_limit as usize,
+                working_set_bytes,
+            )
+            .is_ok()
+            {
+                Ok(InklingMetalKvFormat::F16)
+            } else {
+                Ok(InklingMetalKvFormat::Int8)
+            }
+        }
+        Some(other) => Err(EngError::BadRequest(format!(
+            "engine config: FIFI_METAL_INKLING_KV_FORMAT must be f16, int8, q8, or auto, got {other:?}"
+        ))),
+    }
 }
 
 /// Warms a [`super::metal_runner::MetalStepRunner`], wraps it in the shared
@@ -326,7 +419,6 @@ impl Q36MetalSelection {
             Self::FallbackMlx(why) => why,
         }
     }
-
 }
 
 /// Pure backend selection policy for Qwen3.6 on Apple Silicon with `native-metal`:
@@ -397,7 +489,15 @@ pub(crate) fn q36_metal_selection(
     let is_dense = spec.feed_forward.is_some();
     // Fast-path explicit env overrides (`1`, `0`, or invalid value) without probing disk or Metal.
     if let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return resolve_q36_metal_selection(Some(trimmed), is_dense, spec.name, false, 0, false, None);
+        return resolve_q36_metal_selection(
+            Some(trimmed),
+            is_dense,
+            spec.name,
+            false,
+            0,
+            false,
+            None,
+        );
     }
     if is_dense {
         return Ok(Q36MetalSelection::FallbackMlx("dense family"));
@@ -550,10 +650,8 @@ pub(crate) fn start_qwen36_entry(
         spec,
     )?;
     settings.prefix_reuse = prefix_reuse;
-    let reuse_limits = plain_prefix_limits_of(
-        prefix_reuse,
-        options.and_then(|o| o.prefix_store_entries),
-    );
+    let reuse_limits =
+        plain_prefix_limits_of(prefix_reuse, options.and_then(|o| o.prefix_store_entries));
 
     let cache_rows = (context_limit as usize).saturating_add(1);
     let gguf_for_worker = gguf_path.clone();
@@ -616,7 +714,6 @@ impl MellumMetalSelection {
             Self::RequiresOptIn(why) => why,
         }
     }
-
 }
 
 /// Pure backend selection policy for Mellum 2.1 (`mellum2_1`) native Metal serving:
@@ -664,7 +761,9 @@ pub(crate) fn resolve_mellum_metal_selection(
     }
 }
 
-fn check_mellum_selection(selection: MellumMetalSelection) -> Result<MellumMetalSelection, EngError> {
+fn check_mellum_selection(
+    selection: MellumMetalSelection,
+) -> Result<MellumMetalSelection, EngError> {
     match selection {
         MellumMetalSelection::ExplicitOptIn | MellumMetalSelection::QualifiedM4MaxDefault => {
             Ok(selection)
@@ -741,7 +840,6 @@ impl InklingMetalSelection {
             Self::FallbackMlx(why) => why,
         }
     }
-
 }
 
 /// Verifies that `model_dir` holds a qualified Inkling 2 Mini safetensors checkpoint with the
@@ -946,8 +1044,8 @@ pub(crate) fn resolve_inkling2_mini_metal_prefix_reuse(
         Some("0") => Ok(false),
         Some("1") => Ok(true),
         None | Some("") => {
-            let qualified_hw = device_profile
-                .is_some_and(|(name, ws)| is_qualified_m4_max_profile(name, ws));
+            let qualified_hw =
+                device_profile.is_some_and(|(name, ws)| is_qualified_m4_max_profile(name, ws));
             Ok(qualified_hw && effective_context <= METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT)
         }
         Some(other) => Err(EngError::BadRequest(format!(
@@ -1103,8 +1201,16 @@ pub(crate) fn start_inkling2_mini_entry(
         .metadata()
         .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
         .unwrap_or(0);
-    let (kv_bytes, scratch_bytes) = inkling2_mini_metal_working_set_estimate(context);
     let working_set_bytes = probe_metal_device_profile().map_or(0, |(_, ws)| ws);
+    let kv_env = std::env::var("FIFI_METAL_INKLING_KV_FORMAT").ok();
+    let global_kv = resolve_inkling_metal_global_kv_format(
+        kv_env.as_deref(),
+        context,
+        weights_bytes,
+        working_set_bytes,
+    )?;
+    let (kv_bytes, scratch_bytes) =
+        inkling2_mini_metal_working_set_estimate_for(context, global_kv);
     check_metal_working_set_admission(
         "inkling2_mini",
         weights_bytes,
@@ -1124,7 +1230,7 @@ pub(crate) fn start_inkling2_mini_entry(
         let t0 = Instant::now();
         let mut forward = CpuForward::open(&root, context as usize)?;
         forward.validate_tokenizer(vocab_size, &eos)?;
-        forward.enable_metal()?;
+        forward.enable_metal_with_global_kv_format(global_kv.relative_format())?;
         let max_kept_bytes = if prefix_reuse {
             Some(forward.arm_metal_prefix_reuse(INKLING_METAL_PREFILL_CHUNK)?)
         } else {
@@ -1158,8 +1264,9 @@ pub(crate) fn start_inkling2_mini_entry(
             None => ", prefix_reuse=false".to_owned(),
         };
         eprintln!(
-            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
+            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
             root.display(),
+            global_kv.label(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
         Ok((exec, DecodeSession::default()))
@@ -1178,7 +1285,9 @@ pub(crate) fn start_inkling2_mini_entry(
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_inkling2_mini_metal_backend()?;
-    unreachable!("non-Metal inkling2_mini Metal start is rejected by check_inkling2_mini_metal_backend")
+    unreachable!(
+        "non-Metal inkling2_mini Metal start is rejected by check_inkling2_mini_metal_backend"
+    )
 }
 
 #[cfg(test)]
@@ -1212,7 +1321,8 @@ mod tests {
         // Non-Metal builds always refuse regardless of env flag.
         assert!(
             check_mellum_selection(
-                resolve_mellum_metal_selection(false, None, 32_768, m4_max).expect("non-metal none")
+                resolve_mellum_metal_selection(false, None, 32_768, m4_max)
+                    .expect("non-metal none")
             )
             .is_err()
         );
@@ -1233,9 +1343,7 @@ mod tests {
             resolve_mellum_metal_selection(true, Some(""), 4_096, m4_max).expect("m4 max 4k"),
             MellumMetalSelection::QualifiedM4MaxDefault
         );
-        assert!(
-            check_mellum_selection(MellumMetalSelection::QualifiedM4MaxDefault).is_ok()
-        );
+        assert!(check_mellum_selection(MellumMetalSelection::QualifiedM4MaxDefault).is_ok());
 
         // Explicit FIFI_MELLUM_METAL=0 rollback disables Metal even on qualified M4 Max.
         let rollback =
@@ -1293,8 +1401,8 @@ mod tests {
             ("empty 32K M4 Max 31G", Some(""), 32_768, m4_max),
             ("unset 32K M4 Max 28G", None, 32_768, m4_max_28g),
         ] {
-            let sel = resolve_inkling2_mini_metal_selection(true, flag, true, ctx, dev)
-                .expect(label);
+            let sel =
+                resolve_inkling2_mini_metal_selection(true, flag, true, ctx, dev).expect(label);
             assert_eq!(sel, InklingMetalSelection::QualifiedM4MaxDefault, "{label}");
             assert!(sel.use_metal(), "{label}");
         }
@@ -1323,10 +1431,14 @@ mod tests {
                 .expect("opt-in explicit"),
             InklingMetalSelection::ExplicitOptIn
         );
-        assert!(resolve_inkling2_mini_metal_selection(false, Some("1"), true, 32_768, None).is_err());
+        assert!(
+            resolve_inkling2_mini_metal_selection(false, Some("1"), true, 32_768, None).is_err()
+        );
 
         // 4. Invalid env flag is rejected.
-        assert!(resolve_inkling2_mini_metal_selection(true, Some("yes"), true, 32_768, m4_max).is_err());
+        assert!(
+            resolve_inkling2_mini_metal_selection(true, Some("yes"), true, 32_768, m4_max).is_err()
+        );
 
         // 5. Guardrails: non-Metal build, context > 32,768, unsupported format/geometry,
         //    working set < 28 GiB, non-M4-Max SKU, or missing device retain existing MLX default.
@@ -1334,7 +1446,13 @@ mod tests {
             ("non-metal build", false, true, 32_768, m4_max),
             ("context 32,769", true, true, 32_769, m4_max),
             ("context 65,536", true, true, 65_536, m4_max),
-            ("unsupported format or geometry", true, false, 32_768, m4_max),
+            (
+                "unsupported format or geometry",
+                true,
+                false,
+                32_768,
+                m4_max,
+            ),
             ("M4 Max < 28 GiB", true, true, 32_768, m4_max_low_mem),
             ("M4 Pro 36 GiB", true, true, 32_768, m4_pro),
             ("M4 16 GiB", true, true, 32_768, m4_mini),
@@ -1406,7 +1524,8 @@ mod tests {
         let gguf_dir = base.join("gguf_dir");
         std::fs::create_dir_all(&gguf_dir).expect("mkdir gguf_dir");
         std::fs::write(gguf_dir.join("config.json"), valid_cfg.to_string()).expect("write cfg");
-        std::fs::write(gguf_dir.join("model-00001-of-00001.safetensors"), b"").expect("write shard");
+        std::fs::write(gguf_dir.join("model-00001-of-00001.safetensors"), b"")
+            .expect("write shard");
         std::fs::write(gguf_dir.join("model.gguf"), b"GGUF").expect("write gguf");
         assert!(!is_qualified_inkling2_mini_safetensors(&gguf_dir));
 
@@ -1541,6 +1660,88 @@ mod tests {
             matches!(err, EngError::MemoryPlan(ref msg) if msg.contains("recommendedMaxWorkingSetSize")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn inkling_metal_kv_format_selection_and_working_set_math() {
+        let m4_max_31gib = 31usize << 30;
+        let weights = 19_562_897_408usize; // ~18.22 GiB safetensors shard
+
+        // Unset/empty/f16/fp16 stay F16 during qualification.
+        for raw in [None, Some(""), Some("f16"), Some("FP16")] {
+            assert_eq!(
+                resolve_inkling_metal_global_kv_format(raw, 262_144, weights, m4_max_31gib)
+                    .expect("f16"),
+                InklingMetalKvFormat::F16
+            );
+        }
+        // Explicit int8/q8 opts into Int8 global KV.
+        for raw in [Some("int8"), Some("Q8")] {
+            assert_eq!(
+                resolve_inkling_metal_global_kv_format(raw, 65_536, weights, m4_max_31gib)
+                    .expect("int8"),
+                InklingMetalKvFormat::Int8
+            );
+        }
+        // Invalid values fail closed.
+        assert!(
+            resolve_inkling_metal_global_kv_format(Some("fp8"), 65_536, weights, m4_max_31gib)
+                .is_err()
+        );
+
+        // `auto` selects F16 through 256K on 31 GiB working set, and steps down to Int8 at 512K.
+        assert_eq!(
+            resolve_inkling_metal_global_kv_format(Some("auto"), 262_144, weights, m4_max_31gib)
+                .expect("auto 256K"),
+            InklingMetalKvFormat::F16
+        );
+        assert_eq!(
+            resolve_inkling_metal_global_kv_format(Some("auto"), 524_288, weights, m4_max_31gib)
+                .expect("auto 512K"),
+            InklingMetalKvFormat::Int8
+        );
+
+        // Admission math: 64K/128K/256K F16 fit in 31 GiB; 512K F16 is refused; 512K Int8 fits.
+        for ctx in [65_536u32, 131_072, 262_144] {
+            let (kv, scratch) =
+                inkling2_mini_metal_working_set_estimate_for(ctx, InklingMetalKvFormat::F16);
+            check_metal_working_set_admission(
+                "inkling2_mini",
+                weights,
+                kv,
+                scratch,
+                ctx as usize,
+                m4_max_31gib,
+            )
+            .unwrap_or_else(|e| panic!("F16 ctx={ctx} should fit in 31 GiB: {e:?}"));
+        }
+        let (kv_512k_f16, scratch) =
+            inkling2_mini_metal_working_set_estimate_for(524_288, InklingMetalKvFormat::F16);
+        assert!(
+            check_metal_working_set_admission(
+                "inkling2_mini",
+                weights,
+                kv_512k_f16,
+                scratch,
+                524_288,
+                m4_max_31gib,
+            )
+            .is_err(),
+            "512K F16 must exceed 31 GiB working set"
+        );
+        let (kv_512k_int8, scratch_int8) =
+            inkling2_mini_metal_working_set_estimate_for(524_288, InklingMetalKvFormat::Int8);
+        // 40 * 1024 * 4096 (160 MiB) + 8 * 524288 * 2176 (8.50 GiB)
+        assert_eq!(kv_512k_int8, 40 * 1024 * 4096 + 8 * 524_288 * (8 * 136 * 2));
+        check_metal_working_set_admission(
+            "inkling2_mini",
+            weights,
+            kv_512k_int8,
+            scratch_int8,
+            524_288,
+            m4_max_31gib,
+        )
+        .expect("512K Int8 must fit within 31 GiB working set");
     }
 
     #[test]

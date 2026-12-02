@@ -772,6 +772,16 @@ impl CpuForward {
         reason = "staged Metal path for Inkling 2 Mini qualification"
     )]
     pub(crate) fn enable_metal(&mut self) -> Result<(), EngError> {
+        self.enable_metal_with_global_kv_format(crate::kernels::metal::RelativeKvFormat::F16)
+    }
+
+    /// Enables native Metal execution with FP16 rings for local sliding-window visits and
+    /// `global_format` (`F16` or `Int8`) rings for full-context global visits.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn enable_metal_with_global_kv_format(
+        &mut self,
+        global_format: crate::kernels::metal::RelativeKvFormat,
+    ) -> Result<(), EngError> {
         let all_hd128 = self
             .visits
             .iter()
@@ -781,13 +791,17 @@ impl CpuForward {
                 .iter()
                 .map(|v| {
                     let heads = self.heads(v.attention);
+                    let format = match v.attention {
+                        Attention::Local => crate::kernels::metal::RelativeKvFormat::F16,
+                        Attention::Global => global_format,
+                    };
                     crate::kernels::metal::RelativeAttentionShape {
                         query_heads: heads.query,
                         kv_heads: heads.kv,
                         relative_dims: self.math.d_rel,
                         relative_extent: self.math.rel_extent,
                         capacity: self.kv_capacity(v.attention),
-                        format: crate::kernels::metal::RelativeKvFormat::F16,
+                        format,
                     }
                 })
                 .collect()

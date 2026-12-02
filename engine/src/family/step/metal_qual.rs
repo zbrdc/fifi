@@ -2147,3 +2147,500 @@ fn inkling_grouped_prefill_full_kld_parity() {
         }
     }
 }
+
+/// Builds a genuinely populated coding/documentation corpus of `target_tokens` tokens using
+/// real tokenized repository text with 3 distinct passkey needles planted at ~5%, ~50%, and ~90%
+/// depths, followed by a query suffix asking for one of the needles.
+fn build_populated_needle_corpus(
+    bundle: &crate::tokenizer::TokenizerBundle,
+    target_prefix_tokens: usize,
+    needles: &[(&str, &str, usize)],
+) -> Vec<u32> {
+    let tok = bundle.tokenizer();
+    // Collect real Rust source text from the workspace so every token comes from realistic code.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let seed_files = [
+        "src/family/step/metal_serve.rs",
+        "src/family/step/inkling_metal_prefill.rs",
+        "src/family/step/inkling_metal_decode.rs",
+        "src/family/step/inkling_metal.rs",
+        "src/family/inkling2/cpu_forward.rs",
+        "src/family/executor.rs",
+        "src/family/session.rs",
+        "src/kernels/metal/resident/relative_attention.rs",
+    ];
+    let mut base_chunks: Vec<Vec<u32>> = Vec::new();
+    for rel in seed_files {
+        if let Ok(text) = std::fs::read_to_string(manifest_dir.join(rel))
+            && let Ok(ids) = tok.encode(text.as_str())
+            && !ids.is_empty()
+        {
+            base_chunks.push(ids);
+        }
+    }
+    assert!(
+        !base_chunks.is_empty(),
+        "failed to load repository Rust sources for populated context corpus"
+    );
+
+    let mut sorted_needles: Vec<(&str, &str, usize)> = needles.to_vec();
+    sorted_needles.sort_by_key(|n| n.2);
+
+    let mut out: Vec<u32> = Vec::with_capacity(target_prefix_tokens + 256);
+    let header_ids = tok
+        .encode(
+            "You are reviewing a large multi-file Rust repository archive containing embedded configuration audit tokens.\n\n",
+        )
+        .expect("encode header");
+    out.extend_from_slice(&header_ids);
+
+    let mut next_needle = 0usize;
+    let mut section = 0usize;
+    while out.len() < target_prefix_tokens {
+        while next_needle < sorted_needles.len() && out.len() >= sorted_needles[next_needle].2 {
+            let (label, code, _) = sorted_needles[next_needle];
+            let note = format!(
+                "\n\n// === AUDIT RECORD {label} ===\n// The secret verification code for {label} is {code}.\n// Repeat: {label} verification code = {code}.\n// === END AUDIT RECORD {label} ===\n\n"
+            );
+            let n_ids = tok.encode(note.as_str()).expect("encode needle");
+            out.extend_from_slice(&n_ids);
+            next_needle += 1;
+        }
+        let banner = format!("\n// --- archive section {section} ---\n");
+        let b_ids = tok.encode(banner.as_str()).expect("encode banner");
+        out.extend_from_slice(&b_ids);
+        let src = &base_chunks[section % base_chunks.len()];
+        let next_stop = sorted_needles
+            .get(next_needle)
+            .map_or(target_prefix_tokens, |n| n.2.min(target_prefix_tokens));
+        let need = next_stop.saturating_sub(out.len());
+        let take = src.len().min(need);
+        out.extend_from_slice(&src[..take]);
+        section += 1;
+    }
+    // Insert any trailing needle if target was short.
+    while next_needle < sorted_needles.len() {
+        let (label, code, _) = sorted_needles[next_needle];
+        let note = format!(
+            "\n\n// === AUDIT RECORD {label} ===\n// The secret verification code for {label} is {code}.\n// === END AUDIT RECORD {label} ===\n\n"
+        );
+        let n_ids = tok.encode(note.as_str()).expect("encode needle");
+        out.extend_from_slice(&n_ids);
+        next_needle += 1;
+    }
+    out.truncate(target_prefix_tokens);
+    out
+}
+
+/// Full-vocabulary F16 vs Int8 global-KV numerical parity qualification for Inkling 2 Mini on Metal
+/// across genuinely populated contexts (`FIFI_KV_KLD_CTXS`, default `4096,16384,32768,65536`).
+/// Measures 200,058-vocab forward/reverse KLD, JSD, abs logit diffs, top-1/5/10 overlap, 32-token
+/// greedy continuation match, and planted needle retrieval agreement.
+#[test]
+#[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
+fn inkling_kv_format_f16_vs_int8_kld_parity() {
+    use crate::family::inkling2::CpuForward;
+    use crate::family::session::TokenStepper;
+    use crate::kernels::metal::RelativeKvFormat;
+
+    let model_dir = default_inkling_dir();
+    let bundle =
+        crate::family::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
+    let ctxs: Vec<usize> = std::env::var("FIFI_KV_KLD_CTXS")
+        .unwrap_or_else(|_| "4096,16384,32768,65536".to_owned())
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse::<usize>().expect("parse ctx"))
+        .collect();
+    let max_ctx = *ctxs.iter().max().expect("non-empty ctx list");
+    let capacity = max_ctx + 512;
+
+    let softmax_f64 = |logits: &[f32]| -> Vec<f64> {
+        let m = logits
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+        let mut exps: Vec<f64> = logits.iter().map(|&x| (f64::from(x) - m).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for p in &mut exps {
+            *p /= sum;
+        }
+        exps
+    };
+    let topk_ids = |logits: &[f32], k: usize| -> Vec<u32> {
+        let mut idx: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        idx.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        idx.into_iter().take(k).map(|(i, _)| i as u32).collect()
+    };
+
+    let run_arm = |fmt: RelativeKvFormat,
+                   prompts: &[(usize, Vec<u32>, &str)]|
+     -> Vec<(Vec<f32>, Vec<u32>, String, f64)> {
+        let mut fwd = CpuForward::open(&model_dir, capacity).expect("open inkling");
+        fwd.enable_metal_with_global_kv_format(fmt)
+            .expect("enable metal");
+        let (live_bytes, _) = fwd.metal_stats();
+        let live_mib = live_bytes as f64 / (1024.0 * 1024.0);
+        let mut results = Vec::with_capacity(prompts.len());
+        for (ctx, tokens, expected_code) in prompts {
+            fwd.reset().expect("reset");
+            fwd.prefill_metal_grouped(&tokens[..tokens.len() - 1])
+                .expect("prefill");
+            let logits = fwd.logits(*tokens.last().unwrap()).expect("first logits");
+            let (top_id, _) = argmax_low_id(&logits);
+            let mut greedy = vec![top_id];
+            let mut next = top_id;
+            for _ in 1..32 {
+                let l = fwd.logits(next).expect("decode logits");
+                let (id, _) = argmax_low_id(&l);
+                greedy.push(id);
+                next = id;
+            }
+            let decoded = bundle.tokenizer().decode(&greedy).unwrap_or_default();
+            println!(
+                "KV_ARM fmt={fmt:?} ctx={ctx} live_mib={live_mib:.1} needle_hit={} decoded={decoded:?}",
+                decoded.contains(expected_code)
+            );
+            results.push((logits, greedy, decoded, live_mib));
+        }
+        results
+    };
+
+    let mut prompts: Vec<(usize, Vec<u32>, &str)> = Vec::new();
+    for &ctx in &ctxs {
+        let code = "KESTREL-4917";
+        let needles = [
+            ("ALPHA_EARLY", code, ctx / 10),
+            ("BETA_MID", "COBALT-8304", ctx / 2),
+        ];
+        let mut tokens = build_populated_needle_corpus(&bundle, ctx.saturating_sub(64), &needles);
+        let query = "\n\nQuestion: What is the exact secret verification code for ALPHA_EARLY from the audit record above?\nAnswer: The secret verification code for ALPHA_EARLY is ";
+        let q_ids = bundle.tokenizer().encode(query).expect("encode query");
+        tokens.extend_from_slice(&q_ids);
+        prompts.push((ctx, tokens, code));
+    }
+
+    let f16_res = run_arm(RelativeKvFormat::F16, &prompts);
+    let int8_res = run_arm(RelativeKvFormat::Int8, &prompts);
+
+    let mut rows = Vec::new();
+    for (idx, (ctx, _, expected_code)) in prompts.iter().enumerate() {
+        let (ref ref_logits, ref ref_greedy, ref ref_text, f16_mib) = f16_res[idx];
+        let (ref q8_logits, ref q8_greedy, ref q8_text, int8_mib) = int8_res[idx];
+        let p_ref = softmax_f64(ref_logits);
+        let p_q8 = softmax_f64(q8_logits);
+        let mut kld_fwd = 0.0f64;
+        let mut kld_rev = 0.0f64;
+        let mut jsd = 0.0f64;
+        let mut diffs = Vec::with_capacity(ref_logits.len());
+        let mut sum_diff = 0.0f64;
+        for i in 0..ref_logits.len() {
+            let d = (q8_logits[i] - ref_logits[i]).abs();
+            diffs.push(d);
+            sum_diff += f64::from(d);
+            let pr = p_ref[i].max(1e-300);
+            let po = p_q8[i].max(1e-300);
+            let pm = 0.5 * (pr + po);
+            if p_ref[i] > 0.0 {
+                kld_fwd += p_ref[i] * (pr / po).ln();
+                jsd += 0.5 * p_ref[i] * (pr / pm).ln();
+            }
+            if p_q8[i] > 0.0 {
+                kld_rev += p_q8[i] * (po / pr).ln();
+                jsd += 0.5 * p_q8[i] * (po / pm).ln();
+            }
+        }
+        diffs.sort_by(|a, b| a.total_cmp(b));
+        let max_abs = *diffs.last().unwrap();
+        let p999_abs = diffs[(diffs.len() * 999) / 1000];
+        let mean_abs = sum_diff / ref_logits.len() as f64;
+        let ref_t10 = topk_ids(ref_logits, 10);
+        let q8_t10 = topk_ids(q8_logits, 10);
+        let top1_eq = ref_t10[0] == q8_t10[0];
+        let top5 = ref_t10[..5]
+            .iter()
+            .filter(|id| q8_t10[..5].contains(id))
+            .count();
+        let top10 = ref_t10.iter().filter(|id| q8_t10.contains(id)).count();
+        let greedy32 = ref_greedy
+            .iter()
+            .zip(q8_greedy)
+            .filter(|(a, b)| a == b)
+            .count();
+        let f16_needle = ref_text.contains(expected_code);
+        let int8_needle = q8_text.contains(expected_code);
+        println!(
+            "KV_KLD ctx={ctx} | f16_mib={f16_mib:.1} int8_mib={int8_mib:.1} | kld_fwd={kld_fwd:.3e} kld_rev={kld_rev:.3e} jsd={jsd:.3e} | max_abs={max_abs:.4e} p999_abs={p999_abs:.4e} mean_abs={mean_abs:.4e} | top1_eq={top1_eq} top5={top5}/5 top10={top10}/10 greedy32={greedy32}/32 | needle f16={f16_needle} int8={int8_needle}"
+        );
+        rows.push(json!({
+            "ctx": ctx,
+            "f16_live_mib": f16_mib,
+            "int8_live_mib": int8_mib,
+            "kld_fwd": kld_fwd,
+            "kld_rev": kld_rev,
+            "jsd": jsd,
+            "max_abs": max_abs,
+            "p999_abs": p999_abs,
+            "mean_abs": mean_abs,
+            "top1_eq": top1_eq,
+            "top5_overlap": top5,
+            "top10_overlap": top10,
+            "greedy32_match": greedy32,
+            "f16_needle_hit": f16_needle,
+            "int8_needle_hit": int8_needle,
+            "f16_decoded": ref_text,
+            "int8_decoded": q8_text,
+        }));
+    }
+    write_optional_json(&json!({ "kv_kld_parity": rows }));
+}
+
+/// Genuinely populated long-context qualification for Inkling 2 Mini on Apple Silicon Metal
+/// (`FIFI_LC_CONTEXT=65536|131072|262144|524288`, `FIFI_LC_KV_FORMAT=f16|int8`).
+/// Feeds real tokenized repository code across the entire target context with 3 planted needles
+/// (~5%, ~50%, ~90% depths), measures depth-bucketed real prefill throughput, short-suffix
+/// prefill at full depth (`m = 43, 64`), sustained decode ITL (`p50/p95/p99 ms`, `tok/s`),
+/// multi-depth needle retrieval, and `metal_live_mib` stability.
+#[test]
+#[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
+fn inkling_populated_long_context_qual() {
+    use crate::family::inkling2::CpuForward;
+    use crate::family::session::TokenStepper;
+    use crate::kernels::metal::RelativeKvFormat;
+
+    let model_dir = default_inkling_dir();
+    let bundle =
+        crate::family::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
+    let target_ctx = env_usize("FIFI_LC_CONTEXT", 65_536);
+    let fmt_str = std::env::var("FIFI_LC_KV_FORMAT").unwrap_or_else(|_| "f16".to_owned());
+    let global_fmt = match fmt_str.trim().to_ascii_lowercase().as_str() {
+        "f16" | "fp16" => RelativeKvFormat::F16,
+        "int8" | "q8" => RelativeKvFormat::Int8,
+        other => panic!("unsupported FIFI_LC_KV_FORMAT={other:?}"),
+    };
+    let decode_steps = env_usize("FIFI_LC_DECODE_STEPS", 64);
+
+    let t_open = Instant::now();
+    let mut fwd = CpuForward::open(&model_dir, target_ctx).expect("open inkling");
+    fwd.enable_metal_with_global_kv_format(global_fmt)
+        .expect("enable metal");
+    let load_s = t_open.elapsed().as_secs_f64();
+    let (live_start, bufs_start) = fwd.metal_stats();
+    println!(
+        "LC_INIT ctx={target_ctx} fmt={fmt_str} load_s={load_s:.2} metal_live_mib={:.2} metal_buffers={bufs_start}",
+        live_start as f64 / (1024.0 * 1024.0)
+    );
+
+    // Reserve 1024 tokens at the tail for m=43/64/512 suffix prefill + 3 multi-turn needle queries + sustained decode.
+    let prefix_len = target_ctx.saturating_sub(1024);
+    let needles = [
+        ("EARLY_05PCT", "ORCHARD-7319", prefix_len / 20),
+        ("MID_50PCT", "QUARTZ-4826", prefix_len / 2),
+        ("LATE_90PCT", "FALCON-9153", (prefix_len * 9) / 10),
+    ];
+    let chat_open = bundle
+        .tokenizer()
+        .encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>")
+        .expect("encode chat open");
+    let mut corpus = chat_open;
+    let body =
+        build_populated_needle_corpus(&bundle, prefix_len.saturating_sub(corpus.len()), &needles);
+    corpus.extend_from_slice(&body);
+    let eos_ids = bundle.eos_token_ids().to_vec();
+
+    // 1. Genuinely populate the entire context in 4096-token reporting slices (64-token Metal chunks).
+    let report_step = 4096usize;
+    let mut depth_bands = Vec::new();
+    let mut band_tokens = 0usize;
+    let mut band_start_pos = 0usize;
+    let mut band_t0 = Instant::now();
+    let t_pop_all = Instant::now();
+    let mut pos = 0usize;
+    while pos < corpus.len() {
+        let end = (pos + report_step).min(corpus.len());
+        fwd.prefill_metal_grouped(&corpus[pos..end])
+            .expect("populate chunk");
+        band_tokens += end - pos;
+        pos = end;
+        if pos.is_multiple_of(65_536) || pos == corpus.len() {
+            let dt = band_t0.elapsed().as_secs_f64();
+            let tps = band_tokens as f64 / dt;
+            let (live_now, _) = fwd.metal_stats();
+            println!(
+                "LC_PREFILL_BAND ctx={target_ctx} fmt={fmt_str} range={band_start_pos}..{pos} tokens={band_tokens} wall_s={dt:.2} tok_s={tps:.2} live_mib={:.2}",
+                live_now as f64 / (1024.0 * 1024.0)
+            );
+            depth_bands.push(json!({
+                "start": band_start_pos,
+                "end": pos,
+                "tokens": band_tokens,
+                "wall_s": dt,
+                "tok_s": tps,
+                "live_mib": live_now as f64 / (1024.0 * 1024.0),
+            }));
+            band_start_pos = pos;
+            band_tokens = 0;
+            band_t0 = Instant::now();
+        }
+    }
+    let pop_wall_s = t_pop_all.elapsed().as_secs_f64();
+    let pop_tok_s = corpus.len() as f64 / pop_wall_s;
+
+    // 2. Measure short-suffix prefill latency at full populated depth (m = 43, 64, 512).
+    let suffix_src = bundle
+        .tokenizer()
+        .encode(
+            "\n// End of repository archive. Preparing multi-depth audit verification summary across all three recorded verification tokens in order.\n// Please verify EARLY_05PCT, MID_50PCT, and LATE_90PCT carefully.\n",
+        )
+        .expect("encode suffix");
+    let make_suffix =
+        |m: usize| -> Vec<u32> { (0..m).map(|i| suffix_src[i % suffix_src.len()]).collect() };
+    let s43 = make_suffix(43);
+    let t_s43 = Instant::now();
+    fwd.prefill_metal_grouped(&s43).expect("suffix 43");
+    let s43_ms = t_s43.elapsed().as_secs_f64() * 1e3;
+    let s43_tps = 43.0 / (s43_ms * 1e-3);
+
+    let s64 = make_suffix(64);
+    let t_s64 = Instant::now();
+    fwd.prefill_metal_grouped(&s64).expect("suffix 64");
+    let s64_ms = t_s64.elapsed().as_secs_f64() * 1e3;
+    let s64_tps = 64.0 / (s64_ms * 1e-3);
+
+    let s512 = make_suffix(512);
+    let t_s512 = Instant::now();
+    fwd.prefill_metal_grouped(&s512).expect("suffix 512");
+    let s512_ms = t_s512.elapsed().as_secs_f64() * 1e3;
+    let s512_tps = 512.0 / (s512_ms * 1e-3);
+    println!(
+        "LC_SUFFIX ctx={target_ctx} fmt={fmt_str} pos={} | m43_ms={s43_ms:.2} m43_tps={s43_tps:.2} | m64_ms={s64_ms:.2} m64_tps={s64_tps:.2} | m512_ms={s512_ms:.2} m512_tps={s512_tps:.2}",
+        fwd.fed()
+    );
+
+    // 3. Query all 3 planted needles in multi-turn Inkling chat format + measure sustained decode ITL.
+    let mut needle_results = Vec::new();
+    let mut all_decode_ms: Vec<f64> = Vec::new();
+    for (idx, &(label, code, depth_pos)) in needles.iter().enumerate() {
+        let q_text = if idx == 0 {
+            format!(
+                "\n\nWhat is the exact secret verification code for {label} from the audit record above? Reply with only the code.<|end_message|><|message_model|><|content_text|>"
+            )
+        } else {
+            format!(
+                "<|end_message|><|message_user|><|content_text|>What is the exact secret verification code for {label} from the audit record above? Reply with only the code.<|end_message|><|message_model|><|content_text|>"
+            )
+        };
+        let q_ids = bundle
+            .tokenizer()
+            .encode(q_text.as_str())
+            .expect("encode needle query");
+        fwd.prefill_metal_grouped(&q_ids[..q_ids.len() - 1])
+            .expect("prefill needle query");
+        let t_first = Instant::now();
+        let first_logits = fwd.logits(*q_ids.last().unwrap()).expect("needle first");
+        let first_ms = t_first.elapsed().as_secs_f64() * 1e3;
+        let (mut next, _) = argmax_low_id(&first_logits);
+        let mut generated = vec![next];
+        for _ in 1..24 {
+            if eos_ids.contains(&next) {
+                break;
+            }
+            let l = fwd.logits(next).expect("decode needle token");
+            let (id, _) = argmax_low_id(&l);
+            generated.push(id);
+            next = id;
+        }
+        let decoded = bundle.tokenizer().decode(&generated).unwrap_or_default();
+        let hit = decoded.contains(code);
+        println!(
+            "LC_NEEDLE ctx={target_ctx} fmt={fmt_str} label={label} depth_pos={depth_pos} hit={hit} first_ms={first_ms:.2} decoded={decoded:?}"
+        );
+        needle_results.push(json!({
+            "label": label,
+            "expected": code,
+            "depth_pos": depth_pos,
+            "hit": hit,
+            "first_ms": first_ms,
+            "decoded": decoded,
+        }));
+    }
+
+    // 4. Dedicated sustained decode ITL turn (64 tokens at full populated depth).
+    let itl_q = bundle
+        .tokenizer()
+        .encode("<|end_message|><|message_user|><|content_text|>Briefly list the three main responsibilities of the Rust modules in the archive above.<|end_message|><|message_model|><|content_text|>")
+        .expect("encode itl query");
+    fwd.prefill_metal_grouped(&itl_q[..itl_q.len() - 1])
+        .expect("prefill itl query");
+    let first_itl_logits = fwd.logits(*itl_q.last().unwrap()).expect("itl first");
+    let (mut next_itl, _) = argmax_low_id(&first_itl_logits);
+    let mut itl_gen = vec![next_itl];
+    for _ in 1..decode_steps {
+        let t_tok = Instant::now();
+        let l = fwd.logits(next_itl).expect("decode itl token");
+        let dt_ms = t_tok.elapsed().as_secs_f64() * 1e3;
+        all_decode_ms.push(dt_ms);
+        let (id, _) = argmax_low_id(&l);
+        itl_gen.push(id);
+        next_itl = id;
+    }
+    let itl_decoded = bundle.tokenizer().decode(&itl_gen).unwrap_or_default();
+    println!(
+        "LC_DECODE_SAMPLE ctx={target_ctx} fmt={fmt_str} steps={} decoded={itl_decoded:?}",
+        all_decode_ms.len()
+    );
+
+    all_decode_ms.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: usize| -> f64 {
+        let idx = ((all_decode_ms.len().saturating_sub(1)) * p) / 100;
+        all_decode_ms.get(idx).copied().unwrap_or(0.0)
+    };
+    let mean_ms = if all_decode_ms.is_empty() {
+        0.0
+    } else {
+        all_decode_ms.iter().sum::<f64>() / all_decode_ms.len() as f64
+    };
+    let decode_tps = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
+    let (live_end, bufs_end) = fwd.metal_stats();
+    let live_start_mib = live_start as f64 / (1024.0 * 1024.0);
+    let live_end_mib = live_end as f64 / (1024.0 * 1024.0);
+    let hits = needle_results
+        .iter()
+        .filter(|r| r["hit"].as_bool() == Some(true))
+        .count();
+    println!(
+        "LC_SUMMARY ctx={target_ctx} fmt={fmt_str} pop_tok_s={pop_tok_s:.2} pop_wall_s={pop_wall_s:.2} | m43_tps={s43_tps:.2} m64_tps={s64_tps:.2} m512_tps={s512_tps:.2} | decode_tps={decode_tps:.2} itl_p50={:.2}ms itl_p95={:.2}ms itl_p99={:.2}ms | needles={hits}/3 | live_start_mib={live_start_mib:.2} live_end_mib={live_end_mib:.2} drift_mib={:.2}",
+        pct(50),
+        pct(95),
+        pct(99),
+        live_end_mib - live_start_mib,
+    );
+    write_optional_json(&json!({
+        "context": target_ctx,
+        "kv_format": fmt_str,
+        "load_s": load_s,
+        "prefix_len": prefix_len,
+        "pop_wall_s": pop_wall_s,
+        "pop_tok_s": pop_tok_s,
+        "depth_bands": depth_bands,
+        "suffix_m43_ms": s43_ms,
+        "suffix_m43_tps": s43_tps,
+        "suffix_m64_ms": s64_ms,
+        "suffix_m64_tps": s64_tps,
+        "suffix_m512_ms": s512_ms,
+        "suffix_m512_tps": s512_tps,
+        "decode_steps": all_decode_ms.len(),
+        "decode_mean_ms": mean_ms,
+        "decode_tps": decode_tps,
+        "decode_itl_p50_ms": pct(50),
+        "decode_itl_p95_ms": pct(95),
+        "decode_itl_p99_ms": pct(99),
+        "needles": needle_results,
+        "needles_hit": hits,
+        "needles_total": needles.len(),
+        "metal_live_start_mib": live_start_mib,
+        "metal_live_end_mib": live_end_mib,
+        "metal_buffers_start": bufs_start,
+        "metal_buffers_end": bufs_end,
+    }));
+}

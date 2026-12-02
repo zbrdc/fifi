@@ -1369,8 +1369,8 @@ impl MetalSafetensorsProjection {
     }
 
     /// Reads the active K and V rows (`min(position, capacity)`) for `visit_slot` from the
-    /// persistent Metal F16 rings, returning `(keys, values)` in canonical newest-first order
-    /// widened losslessly to `f32`.
+    /// persistent Metal relative-attention rings (`F32`, `F16`, or `Int8`), returning
+    /// `(keys, values)` in canonical newest-first order widened to `f32`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn read_relative_ring_rows(
         &self,
@@ -1382,27 +1382,46 @@ impl MetalSafetensorsProjection {
             return Ok(None);
         };
         let capacity = ring.shape.capacity;
-        let kv_width = ring.shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let kv_heads = ring.shape.kv_heads;
+        let kv_width = kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
         let n_rows = position.min(capacity);
         if n_rows == 0 {
             return Ok(Some((Vec::new(), Vec::new())));
         }
-        let row_bytes = kv_width * 2;
+        let row_bytes = kv_heads * ring.shape.format.head_bytes();
         let read_slots = if position <= capacity {
             n_rows
         } else {
             capacity
         };
-        let k_raw = ring.k_cache.read(0, read_slots * row_bytes)?;
-        let v_raw = ring.v_cache.read(0, read_slots * row_bytes)?;
-        let keys = unpack_f16_ring_newest_first(&k_raw, position, capacity, kv_width);
-        let values = unpack_f16_ring_newest_first(&v_raw, position, capacity, kv_width);
+        let keys = {
+            let k_raw = ring.k_cache.read(0, read_slots * row_bytes)?;
+            unpack_ring_newest_first(
+                ring.shape.format,
+                &k_raw,
+                position,
+                capacity,
+                kv_heads,
+                kv_width,
+            )
+        };
+        let values = {
+            let v_raw = ring.v_cache.read(0, read_slots * row_bytes)?;
+            unpack_ring_newest_first(
+                ring.shape.format,
+                &v_raw,
+                position,
+                capacity,
+                kv_heads,
+                kv_width,
+            )
+        };
         Ok(Some((keys, values)))
     }
 
     /// Writes `keys_newest_first` and `values_newest_first` (length `min(position, capacity)`)
-    /// back into the persistent Metal F16 rings for `visit_slot` at their exact modulo-capacity
-    /// ring slots.
+    /// back into the persistent Metal rings (`F32`, `F16`, or `Int8`) for `visit_slot` at their
+    /// exact modulo-capacity ring slots.
     pub(crate) fn write_relative_ring_rows(
         &self,
         visit_slot: usize,
@@ -1415,7 +1434,8 @@ impl MetalSafetensorsProjection {
             return Ok(());
         };
         let capacity = ring.shape.capacity;
-        let kv_width = ring.shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let kv_heads = ring.shape.kv_heads;
+        let kv_width = kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
         let n_rows = position.min(capacity);
         if keys_newest_first.len() != n_rows || values_newest_first.len() != n_rows {
             return Err(EngError::Checkpoint(format!(
@@ -1427,10 +1447,28 @@ impl MetalSafetensorsProjection {
         if n_rows == 0 {
             return Ok(());
         }
-        let k_buf = pack_f16_ring_newest_first(keys_newest_first, position, capacity, kv_width)?;
-        let v_buf = pack_f16_ring_newest_first(values_newest_first, position, capacity, kv_width)?;
-        ring.k_cache.write(0, &k_buf)?;
-        ring.v_cache.write(0, &v_buf)?;
+        {
+            let k_buf = pack_ring_newest_first(
+                ring.shape.format,
+                keys_newest_first,
+                position,
+                capacity,
+                kv_heads,
+                kv_width,
+            )?;
+            ring.k_cache.write(0, &k_buf)?;
+        }
+        {
+            let v_buf = pack_ring_newest_first(
+                ring.shape.format,
+                values_newest_first,
+                position,
+                capacity,
+                kv_heads,
+                kv_width,
+            )?;
+            ring.v_cache.write(0, &v_buf)?;
+        }
         Ok(())
     }
 
@@ -2591,6 +2629,204 @@ fn encode_fp_quant<'a>(
     }
 }
 
+fn unpack_ring_newest_first(
+    format: crate::kernels::metal::RelativeKvFormat,
+    raw: &[u8],
+    position: usize,
+    capacity: usize,
+    kv_heads: usize,
+    kv_width: usize,
+) -> Vec<Vec<f32>> {
+    match format {
+        crate::kernels::metal::RelativeKvFormat::F32 => {
+            unpack_f32_ring_newest_first(raw, position, capacity, kv_width)
+        }
+        crate::kernels::metal::RelativeKvFormat::F16 => {
+            unpack_f16_ring_newest_first(raw, position, capacity, kv_width)
+        }
+        crate::kernels::metal::RelativeKvFormat::Int8 => {
+            unpack_int8_ring_newest_first(raw, position, capacity, kv_heads, kv_width)
+        }
+    }
+}
+
+fn pack_ring_newest_first(
+    format: crate::kernels::metal::RelativeKvFormat,
+    rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+    position: usize,
+    capacity: usize,
+    kv_heads: usize,
+    kv_width: usize,
+) -> Result<Vec<u8>, EngError> {
+    match format {
+        crate::kernels::metal::RelativeKvFormat::F32 => {
+            pack_f32_ring_newest_first(rows_newest_first, position, capacity, kv_width)
+        }
+        crate::kernels::metal::RelativeKvFormat::F16 => {
+            pack_f16_ring_newest_first(rows_newest_first, position, capacity, kv_width)
+        }
+        crate::kernels::metal::RelativeKvFormat::Int8 => {
+            pack_int8_ring_newest_first(rows_newest_first, position, capacity, kv_heads, kv_width)
+        }
+    }
+}
+
+fn unpack_f32_ring_newest_first(
+    raw: &[u8],
+    position: usize,
+    capacity: usize,
+    kv_width: usize,
+) -> Vec<Vec<f32>> {
+    let n_rows = position.min(capacity);
+    let oldest = position.saturating_sub(n_rows);
+    let row_bytes = kv_width * 4;
+    let mut rows = Vec::with_capacity(n_rows);
+    for p in (oldest..position).rev() {
+        let slot = p % capacity;
+        let slice = &raw[slot * row_bytes..(slot + 1) * row_bytes];
+        let mut row = Vec::with_capacity(kv_width);
+        for &quad in slice.as_chunks::<4>().0 {
+            row.push(f32::from_le_bytes(quad));
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn pack_f32_ring_newest_first(
+    rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+    position: usize,
+    capacity: usize,
+    kv_width: usize,
+) -> Result<Vec<u8>, EngError> {
+    let n_rows = position.min(capacity);
+    let write_slots = if position <= capacity {
+        n_rows
+    } else {
+        capacity
+    };
+    let row_bytes = kv_width * 4;
+    let mut out = vec![0u8; write_slots * row_bytes];
+    for (idx, row) in rows_newest_first.iter().enumerate() {
+        if row.len() != kv_width {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal ring restore row width {} != expected {kv_width}",
+                row.len()
+            )));
+        }
+        let p = position - 1 - idx;
+        let slot = p % capacity;
+        let dst = &mut out[slot * row_bytes..(slot + 1) * row_bytes];
+        for (dst_quad, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.iter()) {
+            *dst_quad = val.to_le_bytes();
+        }
+    }
+    Ok(out)
+}
+
+fn unpack_int8_ring_newest_first(
+    raw: &[u8],
+    position: usize,
+    capacity: usize,
+    kv_heads: usize,
+    kv_width: usize,
+) -> Vec<Vec<f32>> {
+    const HEAD_DIM: usize = crate::kernels::metal::RELATIVE_HEAD_DIM;
+    const GROUP: usize = 32;
+    const HEAD_BYTES: usize = HEAD_DIM + (HEAD_DIM / GROUP) * 2;
+    let n_rows = position.min(capacity);
+    let oldest = position.saturating_sub(n_rows);
+    let row_bytes = kv_heads * HEAD_BYTES;
+    let mut rows = Vec::with_capacity(n_rows);
+    for p in (oldest..position).rev() {
+        let slot = p % capacity;
+        let slice = &raw[slot * row_bytes..(slot + 1) * row_bytes];
+        let mut row = Vec::with_capacity(kv_width);
+        for h in 0..kv_heads {
+            let head = &slice[h * HEAD_BYTES..(h + 1) * HEAD_BYTES];
+            let codes = &head[..HEAD_DIM];
+            let scales_raw = &head[HEAD_DIM..];
+            for g in 0..(HEAD_DIM / GROUP) {
+                let scale =
+                    half::f16::from_le_bytes([scales_raw[g * 2], scales_raw[g * 2 + 1]]).to_f32();
+                for &byte in &codes[g * GROUP..(g + 1) * GROUP] {
+                    row.push(f32::from(byte as i8) * scale);
+                }
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// Packs newest-first `f32` rows into Metal's `RelativeKvFormat::Int8` layout (128 `i8` codes
+/// followed by 4 `f16` per-32-group scales per K/V head), matching `relative_attention_commit_int8`.
+fn pack_int8_ring_newest_first(
+    rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+    position: usize,
+    capacity: usize,
+    kv_heads: usize,
+    kv_width: usize,
+) -> Result<Vec<u8>, EngError> {
+    const HEAD_DIM: usize = crate::kernels::metal::RELATIVE_HEAD_DIM;
+    const GROUP: usize = 32;
+    const HEAD_BYTES: usize = HEAD_DIM + (HEAD_DIM / GROUP) * 2;
+    let n_rows = position.min(capacity);
+    let write_slots = if position <= capacity {
+        n_rows
+    } else {
+        capacity
+    };
+    let row_bytes = kv_heads * HEAD_BYTES;
+    let mut out = vec![0u8; write_slots * row_bytes];
+    for (idx, row) in rows_newest_first.iter().enumerate() {
+        if row.len() != kv_width {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal ring restore row width {} != expected {kv_width}",
+                row.len()
+            )));
+        }
+        let p = position - 1 - idx;
+        let slot = p % capacity;
+        let dst_row = &mut out[slot * row_bytes..(slot + 1) * row_bytes];
+        for h in 0..kv_heads {
+            let src_head = &row[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+            let dst_head = &mut dst_row[h * HEAD_BYTES..(h + 1) * HEAD_BYTES];
+            for g in 0..(HEAD_DIM / GROUP) {
+                let grp = &src_head[g * GROUP..(g + 1) * GROUP];
+                let mut magnitude = 0.0f32;
+                for &x in grp {
+                    let ax = x.abs();
+                    magnitude = if magnitude.is_nan() || ax.is_nan() {
+                        f32::NAN
+                    } else {
+                        magnitude.max(ax)
+                    };
+                }
+                let stored = half::f16::from_f32(magnitude / 127.0);
+                let scale_f32 = stored.to_f32();
+                let zero_scale = stored.to_bits() == 0;
+                for (i, &x) in grp.iter().enumerate() {
+                    let code: i8 = if zero_scale {
+                        0
+                    } else {
+                        let q = x / scale_f32;
+                        if q.is_nan() {
+                            0
+                        } else {
+                            q.round_ties_even().clamp(-127.0, 127.0) as i8
+                        }
+                    };
+                    dst_head[g * GROUP + i] = code as u8;
+                }
+                dst_head[HEAD_DIM + g * 2..HEAD_DIM + g * 2 + 2]
+                    .copy_from_slice(&stored.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn unpack_f16_ring_newest_first(
     raw: &[u8],
     position: usize,
@@ -2724,6 +2960,199 @@ mod tests {
             let v_after = v_cache.read(0, read_slots * row_bytes).expect("verify v");
             assert_eq!(k_after, k_raw, "K ring mismatch at position={position}");
             assert_eq!(v_after, v_raw, "V ring mismatch at position={position}");
+        }
+    }
+
+    #[test]
+    fn metal_int8_ring_snapshot_restore_roundtrips_and_matches_commit_gpu() {
+        use crate::kernels::metal::{RelativeAttentionBatchCall, RelativeKvFormat};
+
+        let ctx = MetalContext::new().expect("Metal device");
+        let shape = RelativeAttentionShape {
+            query_heads: 24,
+            kv_heads: 8,
+            relative_dims: 16,
+            relative_extent: 1024,
+            capacity: 8,
+            format: RelativeKvFormat::Int8,
+        };
+        let kv_width = shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let row_bytes = shape.kv_heads * shape.format.head_bytes();
+        let bytes = shape.region_bytes().expect("region bytes");
+
+        // 1. Verify host Int8 packer matches GPU `relative_attention_commit_batch_int8` bit-for-bit.
+        let n_tokens = 6usize;
+        let mut k_f32 = vec![0.0f32; n_tokens * kv_width];
+        let mut v_f32 = vec![0.0f32; n_tokens * kv_width];
+        for t in 0..n_tokens {
+            for c in 0..kv_width {
+                let s = ((t * 37 + c * 13) % 251) as f32 - 125.0;
+                // Include an all-zero group on head 1, group 2 to test zero-scale handling.
+                if t == 2 && (128 + 64..128 + 96).contains(&c) {
+                    k_f32[t * kv_width + c] = 0.0;
+                    v_f32[t * kv_width + c] = 0.0;
+                } else {
+                    k_f32[t * kv_width + c] = s * 0.0173;
+                    v_f32[t * kv_width + c] = -s * 0.0231;
+                }
+            }
+        }
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let k_cache = ctx.allocate(bytes[1]).expect("k_cache");
+        let v_cache = ctx.allocate(bytes[2]).expect("v_cache");
+        let out_buf = ctx.allocate(bytes[0] * n_tokens).expect("out");
+        let status = ctx.upload(&0i32.to_le_bytes()).expect("status");
+        let q_buf = ctx.upload(&vec![0u8; bytes[4] * n_tokens]).expect("q");
+        let k_buf = ctx.upload(&to_bytes(&k_f32)).expect("k");
+        let v_buf = ctx.upload(&to_bytes(&v_f32)).expect("v");
+        let rel_buf = ctx.upload(&vec![0u8; bytes[7] * n_tokens]).expect("rel");
+        let table_buf = ctx.upload(&vec![0u8; bytes[8]]).expect("table");
+        let sinks_buf = ctx.upload(&vec![0u8; bytes[9] * n_tokens]).expect("sinks");
+        let gates_buf = ctx.upload(&vec![0u8; bytes[10] * n_tokens]).expect("gates");
+        let mut frame = ctx.frame();
+        frame
+            .relative_attention_batch(RelativeAttentionBatchCall {
+                shape,
+                n_tokens,
+                first_pos: 0,
+                out: out_buf.range(0, out_buf.bytes()).expect("out range"),
+                k_cache: k_cache.range(0, k_cache.bytes()).expect("kc range"),
+                v_cache: v_cache.range(0, v_cache.bytes()).expect("vc range"),
+                status: status.range(0, 4).expect("status range"),
+                q: q_buf.range(0, q_buf.bytes()).expect("q range"),
+                k: k_buf.range(0, k_buf.bytes()).expect("k range"),
+                v: v_buf.range(0, v_buf.bytes()).expect("v range"),
+                relative: rel_buf.range(0, rel_buf.bytes()).expect("rel range"),
+                table: table_buf.range(0, table_buf.bytes()).expect("table range"),
+                sinks: sinks_buf.range(0, sinks_buf.bytes()).expect("sinks range"),
+                gates: gates_buf.range(0, gates_buf.bytes()).expect("gates range"),
+            })
+            .expect("encode int8 batch");
+        frame.drain().expect("drain int8 batch");
+        let gpu_k = k_cache.read(0, n_tokens * row_bytes).expect("read gpu k");
+        let gpu_v = v_cache.read(0, n_tokens * row_bytes).expect("read gpu v");
+
+        let k_newest: VecDeque<Arc<Vec<f32>>> = (0..n_tokens)
+            .rev()
+            .map(|t| Arc::new(k_f32[t * kv_width..(t + 1) * kv_width].to_vec()))
+            .collect();
+        let v_newest: VecDeque<Arc<Vec<f32>>> = (0..n_tokens)
+            .rev()
+            .map(|t| Arc::new(v_f32[t * kv_width..(t + 1) * kv_width].to_vec()))
+            .collect();
+        let host_k = pack_int8_ring_newest_first(
+            &k_newest,
+            n_tokens,
+            shape.capacity,
+            shape.kv_heads,
+            kv_width,
+        )
+        .expect("pack host k");
+        let host_v = pack_int8_ring_newest_first(
+            &v_newest,
+            n_tokens,
+            shape.capacity,
+            shape.kv_heads,
+            kv_width,
+        )
+        .expect("pack host v");
+        assert_eq!(host_k, gpu_k, "host Int8 packer diverged from GPU K commit");
+        assert_eq!(host_v, gpu_v, "host Int8 packer diverged from GPU V commit");
+
+        // 2. Verify unwrapped, full, and wrapped snapshot/restore round-trip is idempotent.
+        for position in [5usize, 8usize, 13usize] {
+            let n_rows = position.min(shape.capacity);
+            let oldest = position - n_rows;
+            let k_src: VecDeque<Arc<Vec<f32>>> = (oldest..position)
+                .rev()
+                .map(|p| {
+                    Arc::new(
+                        (0..kv_width)
+                            .map(|c| (((p * 19 + c * 7) % 211) as f32 - 105.0) * 0.015)
+                            .collect(),
+                    )
+                })
+                .collect();
+            let v_src: VecDeque<Arc<Vec<f32>>> = (oldest..position)
+                .rev()
+                .map(|p| {
+                    Arc::new(
+                        (0..kv_width)
+                            .map(|c| -(((p * 23 + c * 11) % 197) as f32 - 98.0) * 0.02)
+                            .collect(),
+                    )
+                })
+                .collect();
+            let k_packed = pack_int8_ring_newest_first(
+                &k_src,
+                position,
+                shape.capacity,
+                shape.kv_heads,
+                kv_width,
+            )
+            .expect("pack k");
+            let v_packed = pack_int8_ring_newest_first(
+                &v_src,
+                position,
+                shape.capacity,
+                shape.kv_heads,
+                kv_width,
+            )
+            .expect("pack v");
+            k_cache.write(0, &k_packed).expect("write k");
+            v_cache.write(0, &v_packed).expect("write v");
+
+            let read_slots = if position <= shape.capacity {
+                n_rows
+            } else {
+                shape.capacity
+            };
+            let k_raw = k_cache.read(0, read_slots * row_bytes).expect("read k");
+            let v_raw = v_cache.read(0, read_slots * row_bytes).expect("read v");
+            let k_rows = unpack_int8_ring_newest_first(
+                &k_raw,
+                position,
+                shape.capacity,
+                shape.kv_heads,
+                kv_width,
+            );
+            let v_rows = unpack_int8_ring_newest_first(
+                &v_raw,
+                position,
+                shape.capacity,
+                shape.kv_heads,
+                kv_width,
+            );
+            assert_eq!(k_rows.len(), n_rows);
+            assert_eq!(v_rows.len(), n_rows);
+            // Re-packing already-quantized values must preserve every ring byte identically.
+            let k_deq: VecDeque<Arc<Vec<f32>>> = k_rows.into_iter().map(Arc::new).collect();
+            let v_deq: VecDeque<Arc<Vec<f32>>> = v_rows.into_iter().map(Arc::new).collect();
+            let k_repacked = pack_int8_ring_newest_first(
+                &k_deq,
+                position,
+                shape.capacity,
+                shape.kv_heads,
+                kv_width,
+            )
+            .expect("repack k");
+            let v_repacked = pack_int8_ring_newest_first(
+                &v_deq,
+                position,
+                shape.capacity,
+                shape.kv_heads,
+                kv_width,
+            )
+            .expect("repack v");
+            assert_eq!(
+                k_repacked, k_raw,
+                "Int8 K ring mismatch at position={position}"
+            );
+            assert_eq!(
+                v_repacked, v_raw,
+                "Int8 V ring mismatch at position={position}"
+            );
         }
     }
 
