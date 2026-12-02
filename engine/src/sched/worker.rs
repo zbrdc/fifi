@@ -1654,6 +1654,31 @@ fn start<E: ExecutorOps>(
     let prefill_chunk = request_prefill_chunk(executor, session, prefill_chunk);
     let cancel = &generation.cancel;
     let restore_started = std::time::Instant::now();
+    // Run off-thread NVMe promotion when supported so long disk restores stay responsive to
+    // client cancellation before entering synchronous prefix restore.
+    if plan.boundary.is_some()
+        || executor.session_parking_armed()
+        || executor.semantic_anchors_armed()
+    {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(ControlFlow::Break(()));
+        }
+        if let crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) =
+            executor.start_async_disk_promote(plan.tokens, plan.boundary, Arc::clone(cancel))
+        {
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    executor.cancel_async_disk_promote_id(promote_id);
+                    return Ok(ControlFlow::Break(()));
+                }
+                let done = executor.poll_async_disk_promotes();
+                if done.iter().any(|&(id, _)| id == promote_id) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
     let restored = if let Some(tip) = plan.boundary {
         executor.restore_prefix_under(session, plan.tokens, tip)?
     } else if executor.session_parking_armed() || executor.semantic_anchors_armed() {

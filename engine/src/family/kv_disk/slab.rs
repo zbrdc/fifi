@@ -2,7 +2,80 @@
 //! the objects of the disk cache. Pure arithmetic over byte offsets: a family builds the layout
 //! of an entry from its own state geometry and the tier does the rest.
 
+use super::SlotBytes;
 use crate::EngError;
+
+/// Sparse host copy of a canonical snapshot when immutable prefix frames (`0..skip_prefix_rows`)
+/// are already persisted on disk. Holds only non-overlapping `(slab_offset, bytes)` segments for
+/// fixed/windowed state and newly appended attention slices at their exact canonical slab offsets.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code, reason = "used by incremental MLX snapshot persistence")
+)]
+pub(crate) struct SparseCanonicalSlot {
+    /// Non-overlapping `(slab_offset, bytes)` segments in strictly ascending `slab_offset` order.
+    segments: Vec<(usize, Vec<u8>)>,
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code, reason = "used by incremental MLX snapshot persistence")
+)]
+impl SparseCanonicalSlot {
+    /// Validates that `segments` are non-overlapping and in strictly ascending `slab_offset` order.
+    pub(crate) fn new(segments: Vec<(usize, Vec<u8>)>) -> Result<Self, EngError> {
+        let mut prev_end = 0usize;
+        for (idx, (start, seg)) in segments.iter().enumerate() {
+            if idx > 0 && *start < prev_end {
+                return Err(EngError::BadRequest(format!(
+                    "kv disk: sparse canonical segment {idx} at {start} overlaps previous end {prev_end}"
+                )));
+            }
+            prev_end = start.checked_add(seg.len()).ok_or_else(|| {
+                EngError::BadRequest("kv disk: sparse canonical segment overflows usize".into())
+            })?;
+        }
+        Ok(Self { segments })
+    }
+}
+
+impl SlotBytes for SparseCanonicalSlot {
+    fn read(&self, at: usize, out: &mut [u8]) -> Result<(), EngError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let Some(end) = at.checked_add(out.len()) else {
+            return Err(EngError::BadRequest(
+                "kv disk: sparse canonical read overflows".into(),
+            ));
+        };
+        let idx = self
+            .segments
+            .partition_point(|(start, _)| *start <= at)
+            .checked_sub(1)
+            .ok_or_else(|| {
+                EngError::BadRequest(
+                    "kv disk: sparse canonical read hit skipped prefix range".into(),
+                )
+            })?;
+        let (start, seg) = &self.segments[idx];
+        let seg_end = start.saturating_add(seg.len());
+        if end > seg_end {
+            return Err(EngError::BadRequest(
+                "kv disk: sparse canonical read crossed skipped prefix boundary".into(),
+            ));
+        }
+        let rel = at - start;
+        out.copy_from_slice(&seg[rel..rel + out.len()]);
+        Ok(())
+    }
+}
 
 /// Receives the bytes that belong at a slab offset.
 pub(crate) type Put<'a> = dyn FnMut(usize, &[u8]) -> Result<(), EngError> + 'a;

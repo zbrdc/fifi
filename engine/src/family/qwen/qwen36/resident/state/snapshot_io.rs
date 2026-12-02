@@ -21,7 +21,7 @@ use crate::family::host_store::HostCopy;
 use crate::{
     EngError,
     family::{
-        kv_disk::{SlotBytes, cut_rows, pad_rows},
+        kv_disk::{SlotBytes, SparseCanonicalSlot, cut_rows, pad_rows},
         kv_format::KvRowShape,
         qwen::qwen36::settings::{Activation, KvDtype, Q8_GROUP},
         step::{
@@ -222,43 +222,6 @@ fn host(tensor: &Tensor) -> Result<&[u8], EngError> {
     })
 }
 
-/// Sparse host copy of a canonical snapshot when immutable prefix frames (`0..skip_prefix_rows`)
-/// are already persisted on disk. Holds only fixed recurrent state and the newly appended
-/// attention slices `skip_prefix_rows..fed` at their exact canonical slab offsets.
-struct SparseCanonicalSlot {
-    /// Non-overlapping `(slab_offset, bytes)` segments in strictly ascending `slab_offset` order.
-    segments: Vec<(usize, Vec<u8>)>,
-}
-
-impl SlotBytes for SparseCanonicalSlot {
-    fn read(&self, at: usize, out: &mut [u8]) -> Result<(), EngError> {
-        let Some(end) = at.checked_add(out.len()) else {
-            return Err(EngError::BadRequest(
-                "kv disk: sparse canonical read overflows".into(),
-            ));
-        };
-        let idx = self
-            .segments
-            .partition_point(|(start, _)| *start <= at)
-            .checked_sub(1)
-            .ok_or_else(|| {
-                EngError::BadRequest(
-                    "kv disk: sparse canonical read hit skipped prefix range".into(),
-                )
-            })?;
-        let (start, seg) = &self.segments[idx];
-        let seg_end = start.saturating_add(seg.len());
-        if end > seg_end {
-            return Err(EngError::BadRequest(
-                "kv disk: sparse canonical read crossed skipped prefix boundary".into(),
-            ));
-        }
-        let rel = at - start;
-        out.copy_from_slice(&seg[rel..rel + out.len()]);
-        Ok(())
-    }
-}
-
 impl ResidentSnapshot {
     /// The snapshot's canonical `StateSnapshot` host copy: the one a queued write already holds,
     /// or one exported on demand via [`Self::to_canonical_snapshot`]. Keeps only a weak handle so
@@ -424,7 +387,7 @@ impl ResidentSnapshot {
                 began.elapsed().as_secs_f64() * 1000.0
             );
         }
-        Ok(Rc::new(SparseCanonicalSlot { segments }))
+        Ok(Rc::new(SparseCanonicalSlot::new(segments)?))
     }
 
     /// The snapshot's host copy: the one a queued write already holds, or one read back from the

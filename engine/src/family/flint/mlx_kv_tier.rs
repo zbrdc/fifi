@@ -25,7 +25,7 @@ use crate::{
         step::{
             layout::PositionEncoding,
             snapshot::StateSnapshot,
-            state_disk::{self, mlx_canonical_snapshot_flagged},
+            state_disk::{self, mlx_canonical_snapshot_flagged, mlx_incremental_snapshot_flagged},
         },
     },
     kernels::MlxKernels,
@@ -38,6 +38,7 @@ const TIER_LABEL: &str = "flint mlx";
 pub(super) struct FlintDiskFamily<'a> {
     pub(super) kernels: RefCell<&'a mut MlxKernels>,
     pub(super) context_limit: usize,
+    pub(super) frame_rows: Option<usize>,
     pub(super) retention_cap: u64,
     pub(super) retained_bytes: u64,
 }
@@ -63,6 +64,14 @@ impl VecFamily for FlintDiskFamily<'_> {
 
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
         let shape = mlx_canonical_snapshot_shape()?;
+        if let Some(frame_rows) = self.frame_rows {
+            return state_disk::entry_layout_framed(&shape, positions, frame_rows);
+        }
+        state_disk::entry_layout(&shape, positions)
+    }
+
+    fn legacy_slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+        let shape = mlx_canonical_snapshot_shape()?;
         state_disk::entry_layout(&shape, positions)
     }
 
@@ -72,6 +81,22 @@ impl VecFamily for FlintDiskFamily<'_> {
     ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
         let copy = snapshot.make_canonical_host_copy(&mut self.kernels.borrow_mut())?;
         Ok(Some(copy))
+    }
+
+    fn prepare_slot_incremental(
+        &self,
+        snapshot: &PrefixSnapshot,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
+        let copy = snapshot.make_incremental_canonical_host_copy(
+            &mut self.kernels.borrow_mut(),
+            skip_prefix_rows,
+        )?;
+        Ok(Some(copy))
+    }
+
+    fn serializes_device_prepare(&self) -> bool {
+        true
     }
 
     fn view_of(&self, snapshot: &PrefixSnapshot) -> Option<SnapshotView> {
@@ -127,6 +152,14 @@ impl VecFamily for FlintDiskFamily<'_> {
         let full_cap = restored_full_capacity(pos, limit);
         PrefixSnapshot::from_canonical_snapshot(self.kernels.get_mut(), &snapshot, full_cap)
     }
+
+    fn finish_legacy(
+        &mut self,
+        landing: Vec<u8>,
+        positions: usize,
+    ) -> Result<PrefixSnapshot, EngError> {
+        self.finish(landing, positions)
+    }
 }
 
 fn restored_full_capacity(pos: u32, limit: u32) -> u32 {
@@ -144,6 +177,7 @@ pub(super) fn load_identity(
     root: &Path,
     template_sha: &[u8; 32],
     path: &FlintPath,
+    frame_rows: Option<usize>,
 ) -> Result<LoadIdentity, EngError> {
     let shape = mlx_canonical_snapshot_shape()?;
     let pos_enc = shape
@@ -154,13 +188,21 @@ pub(super) fn load_identity(
         state_disk::family_contract("flint.mlx", "mlx.apple-silicon", &shape, pos_enc, "chat");
     let weights_sha = sha256_hex(&pack_fingerprint(root)?);
     let pin = tokenizer_pin();
+    let layout = match frame_rows {
+        Some(rows) => format!(
+            "{}; {}; frame_rows={rows}",
+            state_disk::LAYOUT_TAG,
+            shape.describe_canonical()
+        ),
+        None => format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
+    };
     Ok(LoadIdentity {
         weights: weights_sha,
         tokenizer: sha256_hex(&pin.tokenizer_json),
         template: sha256_hex(template_sha),
         numeric_path: format!("mlx {path:?}"),
         family,
-        layout: format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
+        layout,
     })
 }
 
@@ -175,23 +217,46 @@ impl FlintExecutor {
         let Some((resolved, origin)) = plan_tier_explicit(None, "flint", TIER_LABEL)? else {
             return Ok(());
         };
+        let shape = mlx_canonical_snapshot_shape()?;
+        let frame_rows = if mlx_incremental_snapshot_flagged() {
+            Some(state_disk::framed_layout_rows(
+                &shape,
+                context_limit() as usize,
+            )?)
+        } else {
+            None
+        };
         let path = FlintPath::now(&self.root, self.prefill_piece);
-        let load = match load_identity(&self.root, &self.template_sha, &path) {
+        let load = match load_identity(&self.root, &self.template_sha, &path, frame_rows) {
             Ok(load) => load,
             Err(error) => {
                 eprintln!("{TIER_LABEL}: kv disk tier off: the load cannot be named: {error:?}");
                 return Ok(());
             }
         };
-        self.disk = HostStoreDisk::open(
+        let legacy_load = if frame_rows.is_some() {
+            load_identity(&self.root, &self.template_sha, &path, None).ok()
+        } else {
+            None
+        };
+        self.disk_frame_rows = frame_rows;
+        self.disk = HostStoreDisk::open_with_legacy(
             TIER_LABEL,
             &resolved,
             origin,
             &load,
+            legacy_load.as_ref(),
             PREFIX_STORE_LIMITS.roots + PREFIX_STORE_LIMITS.entries,
         );
         if self.disk.is_some() {
-            eprintln!("{TIER_LABEL}: kv disk snapshot format: step-state-v2 (canonical)");
+            match frame_rows {
+                Some(rows) => eprintln!(
+                    "{TIER_LABEL}: kv disk snapshot format: step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates whole-layer v2 entries)"
+                ),
+                None => eprintln!(
+                    "{TIER_LABEL}: kv disk snapshot format: step-state-v2 (canonical, whole-layer)"
+                ),
+            }
         }
         Ok(())
     }
@@ -223,6 +288,7 @@ impl DiskOwner for FlintExecutor {
             family: FlintDiskFamily {
                 kernels: RefCell::new(&mut self.model.kernels),
                 context_limit: context_limit() as usize,
+                frame_rows: self.disk_frame_rows,
                 retention_cap: self.prefix_retention_cap,
                 retained_bytes,
             },

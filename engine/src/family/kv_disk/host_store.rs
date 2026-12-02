@@ -740,6 +740,19 @@ impl HostStoreDisk {
         store: &Store<F>,
         bound: &dyn Fn(u64, Option<f64>) -> std::time::Duration,
     ) {
+        // Finish any already-in-flight spill before preparing stop tips so stop-time incremental
+        // `prepare_held` discovers and reuses the `PageChunk`s that spill is about to publish.
+        let hurry = hurry_flag();
+        let inflight_deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while self.tier.pending()
+            && !hurry.load(Ordering::Relaxed)
+            && Instant::now() < inflight_deadline
+        {
+            self.pump_with(family, super::PUMP_IDLE_BYTES);
+            if self.tier.pending() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         let entries: Vec<_> = store.entries_lru().collect();
         let view: Vec<Stored<'_>> = entries
             .iter()

@@ -48,6 +48,11 @@ pub(crate) use host_store::{
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) use slab::SparseCanonicalSlot;
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, ObjectRole, Put, Run, SlabLayout, effective_frame_rows};
 pub(crate) use tier::{
     DRAIN_OUTCOME_PREFIX, DiskTier, DrainOutcome, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES,
@@ -94,6 +99,10 @@ pub(crate) const CHUNK_BYTES: usize = 8 << 20;
 pub(crate) const MIN_FREE_RESERVE: u64 = crate::family::mem::DEVICE.disk_free_reserve;
 /// The rows the envelope hashes in one block: a property of the envelope, not of a family.
 const BLOCK_ROWS: u64 = 256;
+/// High-bit tag applied to `ObjectRole::Pages` layer indices in mixed `Pages` + `PageChunk`
+/// manifests (such as sliding-window + full-attention hybrids) so whole-layer windowed objects
+/// never collide with framed `PageChunk` layer indices during incremental reuse.
+const WHOLE_LAYER_PAGE_FLAG: u32 = 0x8000_0000;
 /// Bytes the start-up probe writes to time the disk.
 const PROBE_BYTES: usize = 8 << 20;
 /// Chunks queued between the engine thread and the writer.
@@ -2465,7 +2474,8 @@ impl KvDisk {
             .map(|dep| (dep.id.0, dep))
             .collect();
         for pv in &manifest.page_versions {
-            if pv.valid_rows == 0
+            if pv.layer & WHOLE_LAYER_PAGE_FLAG != 0
+                || pv.valid_rows == 0
                 || !pv.first_pos.is_multiple_of(BLOCK_ROWS)
                 || !pv.valid_rows.is_multiple_of(BLOCK_ROWS)
                 || pv
@@ -2509,15 +2519,16 @@ impl KvDisk {
                     seen_page = true;
                 }
                 ObjectRole::PageChunk {
+                    layer,
                     first_pos,
                     valid_rows,
-                    ..
                 } => {
                     seen_page = true;
                     let Some(end) = first_pos.checked_add(valid_rows) else {
                         return Err(WriteSkip::Invalid);
                     };
-                    if valid_rows == 0
+                    if layer & WHOLE_LAYER_PAGE_FLAG != 0
+                        || valid_rows == 0
                         || end > p
                         || !first_pos.is_multiple_of(BLOCK_ROWS)
                         || (end < p && !valid_rows.is_multiple_of(BLOCK_ROWS))
@@ -3093,6 +3104,10 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
         let hash = manifest.block_hash(block);
         manifest.block_hashes.push(H64::from_digest(hash));
     }
+    let has_page_chunks = spec
+        .object_roles
+        .iter()
+        .any(|role| matches!(role, ObjectRole::PageChunk { .. }));
     let mut fixed = 0u32;
     let mut pages = 0u32;
     for (dep, role) in job.installed.iter().zip(&spec.object_roles) {
@@ -3110,8 +3125,13 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
                 fixed += 1;
             }
             ObjectRole::Pages => {
+                let page_layer = if has_page_chunks {
+                    WHOLE_LAYER_PAGE_FLAG | pages
+                } else {
+                    pages
+                };
                 manifest.page_versions.push(PageVersion {
-                    layer: pages,
+                    layer: page_layer,
                     dep: dep.id,
                     byte_offset: 0,
                     byte_length: dep.file_bytes,
@@ -4702,6 +4722,175 @@ mod frame_dedup_tests {
         assert!(
             !reusable.keys().any(|&(_, first, _)| first >= 2_048),
             "partial frame past divergence must never be reused"
+        );
+    }
+
+    #[test]
+    fn mixed_pages_and_page_chunk_layout_avoids_layer_collision_and_reuses_full_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-mixed-swa-full");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let swa_bytes = 2_048usize;
+        let row_bytes = 16usize;
+        let frame_rows = 1_024usize;
+
+        // Mirrors Flint's interleaved layout: SWA layers (`ObjectRole::Pages`) mixed with
+        // full-attention layers (`ObjectRole::PageChunk` at visit indices 0 and 3).
+        let build_mixed =
+            |rows: usize, swa_seed: u8, full_tail_seed: u8| -> (SlabLayout, Vec<u8>) {
+                let mut slab = Vec::new();
+                let mut layout = SlabLayout {
+                    objects: Vec::new(),
+                    roles: Vec::new(),
+                };
+                // Layer 0 (full) -> PageChunk layer=0
+                let full0_base = slab.len();
+                slab.resize(full0_base + rows * row_bytes, 0);
+                layout
+                    .push_framed_linear_layer(0, rows, frame_rows, |first_pos, valid_rows| {
+                        let len = valid_rows * row_bytes;
+                        let off = full0_base + first_pos * row_bytes;
+                        let seed = if first_pos < 1_024 {
+                            0x10
+                        } else {
+                            full_tail_seed
+                        };
+                        slab[off..off + len].copy_from_slice(&pattern_bytes(len, seed));
+                        Ok(vec![Run {
+                            slab: off,
+                            bytes: len,
+                        }])
+                    })
+                    .unwrap();
+                // Layers 1..=2 (SWA K+V = 4 `ObjectRole::Pages` objects -> pages=0,1,2,3!).
+                // Without WHOLE_LAYER_PAGE_FLAG, pages=0 and pages=3 would collide with full layers
+                // 0 and 3 at `p == frame_rows == 1_024`!
+                for s in 0..4u8 {
+                    let off = slab.len();
+                    slab.extend_from_slice(&pattern_bytes(swa_bytes, swa_seed.wrapping_add(s)));
+                    layout.objects.push(vec![Run {
+                        slab: off,
+                        bytes: swa_bytes,
+                    }]);
+                    layout.roles.push(ObjectRole::Pages);
+                }
+                // Layer 3 (full) -> PageChunk layer=3
+                let full3_base = slab.len();
+                slab.resize(full3_base + rows * row_bytes, 0);
+                layout
+                    .push_framed_linear_layer(3, rows, frame_rows, |first_pos, valid_rows| {
+                        let len = valid_rows * row_bytes;
+                        let off = full3_base + first_pos * row_bytes;
+                        let seed = if first_pos < 1_024 {
+                            0x30
+                        } else {
+                            full_tail_seed.wrapping_add(1)
+                        };
+                        slab[off..off + len].copy_from_slice(&pattern_bytes(len, seed));
+                        Ok(vec![Run {
+                            slab: off,
+                            bytes: len,
+                        }])
+                    })
+                    .unwrap();
+                (layout, slab)
+            };
+
+        // Turn 1 at exact frame boundary (`p = 1_024 == frame_rows`), where `ObjectRole::Pages`
+        // also has `first_pos = 0, valid_rows = 1_024`.
+        let t1_tokens = make_tokens(1_025, 100);
+        let (t1_layout, t1_slab) = build_mixed(1_024, 0xA0, 0x50);
+        write_from_slab(&mut cache, t1_tokens, Capture::Tip, &t1_layout, &t1_slab).unwrap();
+
+        // Turn 2 extends to `p = 2_048` with fresh SWA bytes (`0xB0`) and tail full frames (`0x60`).
+        let mut t2_tokens = make_tokens(2_049, 100);
+        let (t2_layout, t2_slab) = build_mixed(2_048, 0xB0, 0x60);
+        let reusable = cache.reusable_page_chunks(&t2_tokens);
+        assert_eq!(
+            reusable.len(),
+            2,
+            "only the 2 full-layer PageChunks (layers 0 and 3) may be reusable; SWA Pages must not collide"
+        );
+        assert!(reusable.contains_key(&(0, 0, 1_024)));
+        assert!(reusable.contains_key(&(3, 0, 1_024)));
+        assert!(
+            reusable
+                .keys()
+                .all(|&(layer, _, _)| layer & WHOLE_LAYER_PAGE_FLAG == 0)
+        );
+
+        let obj_bytes = t2_layout.object_bytes();
+        let reused_objects: Vec<Option<Dependency>> = t2_layout
+            .roles
+            .iter()
+            .enumerate()
+            .map(|(i, role)| match *role {
+                ObjectRole::PageChunk {
+                    layer,
+                    first_pos,
+                    valid_rows,
+                } => reusable
+                    .get(&(layer, first_pos, valid_rows))
+                    .filter(|dep| dep.file_bytes == obj_bytes[i])
+                    .cloned(),
+                ObjectRole::FixedState { .. } | ObjectRole::Pages => None,
+            })
+            .collect();
+        assert_eq!(reused_objects.iter().filter(|d| d.is_some()).count(), 2);
+
+        let job = cache
+            .begin_write(WriteSpec {
+                tokens: t2_tokens.clone(),
+                capture: Capture::Tip,
+                object_bytes: obj_bytes,
+                object_roles: t2_layout.roles.clone(),
+                reused_objects: reused_objects.clone(),
+            })
+            .unwrap();
+        let full_payload: u64 = t2_layout.object_bytes().iter().sum();
+        let mut skipped_chunk_objects = 0usize;
+        let mut delta_payload = Vec::new();
+        for (obj_idx, runs) in t2_layout.objects.iter().enumerate() {
+            if reused_objects[obj_idx].is_some() {
+                skipped_chunk_objects += 1;
+                continue;
+            }
+            for run in runs {
+                delta_payload.extend_from_slice(&t2_slab[run.slab..run.slab + run.bytes]);
+            }
+        }
+        assert_eq!(skipped_chunk_objects, 2);
+        for chunk in delta_payload.chunks(4_096) {
+            let mut chunk = chunk.to_vec();
+            loop {
+                match cache.push(&job, chunk) {
+                    Push::Sent => break,
+                    Push::Full(back) => {
+                        chunk = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Push::Dead => panic!("writer stopped"),
+                }
+            }
+        }
+        assert!(cache.wait_idle(Duration::from_secs(60)));
+        let events = cache.poll();
+        assert_eq!(events.len(), 1);
+        let written_bytes = match events[0] {
+            WriteEvent::Done { written_bytes, .. } => written_bytes,
+            ref other => panic!("expected Done, got {other:?}"),
+        };
+        assert!(
+            written_bytes < full_payload,
+            "reused full-layer PageChunks must reduce physical writes ({written_bytes} < {full_payload})"
+        );
+
+        t2_tokens.push(999_999);
+        let (_, _, got) = read_to_slab(&mut cache, &t2_tokens, &t2_layout, t2_slab.len());
+        assert_eq!(
+            got, t2_slab,
+            "restored mixed SWA + full-layer slab must match byte-for-byte"
         );
     }
 }

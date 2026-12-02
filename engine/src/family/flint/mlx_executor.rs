@@ -12,7 +12,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
-        kv_disk::{DiskOwner, HostStoreDisk, PUMP_EMIT_BYTES},
+        kv_disk::{DiskOwner, HostStoreDisk, PUMP_EMIT_BYTES, PUMP_PREFILL_BYTES},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
@@ -41,6 +41,7 @@ pub(super) struct FlintExecutor {
     // (the Flash/Q36 field order).
     pub(super) prefix: PrefixStore<PrefixSnapshot, FlintPath>,
     pub(super) disk: Option<HostStoreDisk>,
+    pub(super) disk_frame_rows: Option<usize>,
     prefix_tier: PrefixTier,
     pub(super) model: Model,
     pub(super) prefill_piece: usize,
@@ -256,6 +257,7 @@ impl FlintExecutor {
             // The store: one tip entry, no roots.
             prefix: PrefixStore::with_limits(PREFIX_STORE_LIMITS),
             disk: None,
+            disk_frame_rows: None,
             prefix_tier: PrefixTier::default(),
             prefix_hit: PrefixHit::Miss,
             prefix_uncached_shared: 0,
@@ -783,6 +785,7 @@ impl ExecutorOps for FlintExecutor {
             let rows = (st.state.pos as usize).saturating_sub(before);
             self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
         }
+        self.pump_disk(PUMP_PREFILL_BYTES);
         outcome
     }
 
