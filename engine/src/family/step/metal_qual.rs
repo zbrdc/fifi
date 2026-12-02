@@ -2308,10 +2308,10 @@ fn inkling_kv_format_f16_vs_int8_kld_parity() {
 
     let mut prompts: Vec<(usize, Vec<u32>, &str)> = Vec::new();
     for &ctx in &ctxs {
-        let code = "KESTREL-4917";
+        let code = "kestrel-4917";
         let needles = [
             ("ALPHA_EARLY", code, ctx / 10),
-            ("BETA_MID", "COBALT-8304", ctx / 2),
+            ("BETA_MID", "cobalt-8304", ctx / 2),
         ];
         let mut tokens = build_populated_needle_corpus(&bundle, ctx.saturating_sub(64), &needles);
         let query = "\n\nQuestion: What is the exact secret verification code for ALPHA_EARLY from the audit record above?\nAnswer: The secret verification code for ALPHA_EARLY is ";
@@ -2434,9 +2434,9 @@ fn inkling_populated_long_context_qual() {
     // Reserve 1024 tokens at the tail for m=43/64/512 suffix prefill + 3 multi-turn needle queries + sustained decode.
     let prefix_len = target_ctx.saturating_sub(1024);
     let needles = [
-        ("EARLY_05PCT", "ORCHARD-7319", prefix_len / 20),
-        ("MID_50PCT", "QUARTZ-4826", prefix_len / 2),
-        ("LATE_90PCT", "FALCON-9153", (prefix_len * 9) / 10),
+        ("EARLY_05PCT", "orchard-7319", prefix_len / 20),
+        ("MID_50PCT", "quartz-4826", prefix_len / 2),
+        ("LATE_90PCT", "falcon-9153", (prefix_len * 9) / 10),
     ];
     let chat_open = bundle
         .tokenizer()
