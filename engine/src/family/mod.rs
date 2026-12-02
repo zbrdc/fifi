@@ -38,6 +38,11 @@ pub(in crate::family) mod exl3_tensors;
     reason = "ungated so plain host gates compile the seam; the Flash-Next bank reaches it everywhere, the flint resident cache under test or native-cuda; the allow covers the members only tests still reach"
 )]
 pub(crate) mod expert_bank;
+#[allow(
+    dead_code,
+    reason = "ungated backend-neutral MoE grouping planner shared by Metal, CUDA, and MLX callers; individual feature sets reach subsets of its helpers"
+)]
+pub(crate) mod expert_group_plan;
 pub(crate) mod expert_placement;
 pub mod flint;
 pub mod gemma;

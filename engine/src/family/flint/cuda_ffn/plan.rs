@@ -125,14 +125,29 @@ impl Grouping {
                 }
             }
         }
-        let mut order: Vec<_> = (0..ids.len()).collect();
-        order.sort_by_key(|&pair| (!resident[ids[pair] as usize], ids[pair], pair));
-        let mut inverse = vec![0; ids.len()];
-        let mut tokens = Vec::with_capacity(ids.len());
-        for (sorted, &original) in order.iter().enumerate() {
-            inverse[original] = sorted as i32;
-            tokens.push((original / TOP_K) as i32);
-        }
+        use crate::family::expert_group_plan::{
+            ExpertGroupPlan, ExpertGroupScratch, GroupPlanConfig, ResidencyTier,
+        };
+        let mut scratch = ExpertGroupScratch::default();
+        let mut plan = ExpertGroupPlan::default();
+        plan.build_dense_tiered(
+            &mut scratch,
+            rows,
+            TOP_K,
+            experts,
+            ids,
+            GroupPlanConfig::default(),
+            |eid| {
+                if resident[eid as usize] {
+                    ResidencyTier::Card
+                } else {
+                    ResidencyTier::Pinned
+                }
+            },
+        )?;
+        let order: Vec<usize> = plan.pair_of_col.into_iter().map(|v| v as usize).collect();
+        let tokens: Vec<i32> = plan.tok_of_col.into_iter().map(|v| v as i32).collect();
+        let inverse: Vec<i32> = plan.col_of_pair.into_iter().map(|v| v as i32).collect();
         Ok(Self {
             order,
             tokens,

@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::EngError;
+use crate::family::expert_group_plan::{
+    ExpertGroupPlan, ExpertGroupScratch, GroupPlanConfig, INACTIVE_COL, ResidencyTier, TileOrder,
+};
 use crate::kernels::metal::{
     DenseDtype, DenseGemvCall, DenseGemvShape, DeviceBuffer, FP_QUANT_MAX_MOE_EXPERTS,
     FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR, FpQuantMatvecCall, FpQuantMode,
@@ -50,7 +53,8 @@ pub(crate) fn fused_moe_enabled() -> bool {
 /// or any non-enable value restores token-major `fp_quant_moe`).
 pub(crate) fn grouped_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::env_switch::env_allows_default_on("FIFI_METAL_INKLING_GROUPED_MOE"))
+    *ENABLED
+        .get_or_init(|| crate::env_switch::env_allows_default_on("FIFI_METAL_INKLING_GROUPED_MOE"))
 }
 
 /// Q-tiled multi-query relative attention prefill (default-on for qualified native Metal prefill;
@@ -174,6 +178,10 @@ pub(crate) struct MetalSafetensorsProjection {
     pub(super) rel_tables: RefCell<HashMap<String, DeviceBuffer>>,
     /// Reusable host byte staging buffer for `write_x` / batch uploads.
     scratch_bytes: RefCell<Vec<u8>>,
+    /// Reusable backend-neutral expert-grouping scratch & plan (0 heap allocs per MoE layer).
+    moe_group_scratch: RefCell<ExpertGroupScratch>,
+    moe_group_plan: RefCell<ExpertGroupPlan>,
+    moe_active_scratch: RefCell<Vec<(u32, u32, u32)>>,
     x_buf: RefCell<DeviceBuffer>,
     y_buf: RefCell<DeviceBuffer>,
     mid_buf: RefCell<DeviceBuffer>,
@@ -216,6 +224,9 @@ impl MetalSafetensorsProjection {
             rel_rings: RefCell::new(Vec::new()),
             rel_tables: RefCell::new(HashMap::new()),
             scratch_bytes: RefCell::new(Vec::with_capacity(INITIAL_X_FLOATS * 4)),
+            moe_group_scratch: RefCell::new(ExpertGroupScratch::default()),
+            moe_group_plan: RefCell::new(ExpertGroupPlan::default()),
+            moe_active_scratch: RefCell::new(Vec::with_capacity(64 * 8)),
             x_buf: RefCell::new(x_buf),
             y_buf: RefCell::new(y_buf),
             mid_buf: RefCell::new(mid_buf),
@@ -1552,7 +1563,9 @@ impl MetalSafetensorsProjection {
             }
             self.attn_pos_buf.borrow().write(0, &pos_bytes)?;
         }
-        self.attn_status_buf.borrow().write(0, &0i32.to_le_bytes())?;
+        self.attn_status_buf
+            .borrow()
+            .write(0, &0i32.to_le_bytes())?;
 
         let rings = self.rel_rings.borrow();
         let ring = &rings[visit_slot];
@@ -1627,7 +1640,8 @@ impl MetalSafetensorsProjection {
         frame.drain()?;
 
         let status_raw = status_buf.read(0, 4)?;
-        let status = i32::from_le_bytes([status_raw[0], status_raw[1], status_raw[2], status_raw[3]]);
+        let status =
+            i32::from_le_bytes([status_raw[0], status_raw[1], status_raw[2], status_raw[3]]);
         drop(copies);
         drop(status_buf);
         drop(pos_buf);
@@ -1849,7 +1863,10 @@ impl MetalSafetensorsProjection {
             let row = std::array::from_fn(|c| {
                 let g0 = (2 * c) * out_stride + t * hidden;
                 let f0 = (2 * c + 1) * out_stride + t * hidden;
-                [all_y[g0..g0 + hidden].to_vec(), all_y[f0..f0 + hidden].to_vec()]
+                [
+                    all_y[g0..g0 + hidden].to_vec(),
+                    all_y[f0..f0 + hidden].to_vec(),
+                ]
             });
             results.push(row);
         }
@@ -1954,7 +1971,10 @@ impl MetalSafetensorsProjection {
         for t in 0..m {
             let g0 = t * hidden;
             let f0 = out_stride + t * hidden;
-            out.push([all_y[g0..g0 + hidden].to_vec(), all_y[f0..f0 + hidden].to_vec()]);
+            out.push([
+                all_y[g0..g0 + hidden].to_vec(),
+                all_y[f0..f0 + hidden].to_vec(),
+            ]);
         }
         Ok(Some(out))
     }
@@ -2027,14 +2047,15 @@ impl MetalSafetensorsProjection {
                 continue;
             };
             let w_bytes = it.rows * it.cols * 2;
-            let w_range = if it.abs_start.is_multiple_of(4) && it.abs_start + w_bytes <= self.pages.bytes() {
-                self.pages.range(it.abs_start, w_bytes)?
-            } else {
-                copies
-                    .get(&(it.abs_start, w_bytes))
-                    .expect("cached BF16 copy")
-                    .range(0, w_bytes)?
-            };
+            let w_range =
+                if it.abs_start.is_multiple_of(4) && it.abs_start + w_bytes <= self.pages.bytes() {
+                    self.pages.range(it.abs_start, w_bytes)?
+                } else {
+                    copies
+                        .get(&(it.abs_start, w_bytes))
+                        .expect("cached BF16 copy")
+                        .range(0, w_bytes)?
+                };
             encode_bf16_tiled(
                 &mut frame,
                 w_range,
@@ -2199,73 +2220,48 @@ impl MetalSafetensorsProjection {
             )?;
 
             if m >= 2 && grouped_moe_enabled() {
-                // Expert-grouped multi-row MoE: group active (token, slot) assignments by
-                // expert_id into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (32) tokens with
-                // contiguous `pair_base..pair_base+count` storage in `mid`/`y_slots`, while
-                // preserving exact per-token slot order in the reduction pass.
-                let mut by_expert: Vec<Vec<(usize, usize, f32)>> =
-                    vec![Vec::new(); max_fused_experts];
-                let mut token_slots: Vec<FpQuantMoeTokenSlot> = vec![
-                    FpQuantMoeTokenSlot {
-                        pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
-                        route_weight: 0.0,
-                    };
-                    m * max_used
-                ];
+                // Expert-grouped multi-row MoE via the shared backend-neutral `ExpertGroupPlan`
+                // (reusable scratch -> 0 per-layer heap allocs): groups active (token, slot)
+                // assignments into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (32) tokens in LPT
+                // order with contiguous `col_base..col_base+count` storage in `mid`/`y_slots`,
+                // while preserving exact per-token slot order in the reduction pass.
+                let mut active = self.moe_active_scratch.borrow_mut();
+                active.clear();
                 for (t, slots) in all_slots.iter().enumerate() {
                     if !fused_mask[t] {
                         continue;
                     }
                     for (s, slot) in slots.iter().enumerate() {
-                        if slot.w13_outer == 0.0
-                            || slot.w2_outer == 0.0
-                            || slot.route_weight == 0.0
+                        if slot.w13_outer == 0.0 || slot.w2_outer == 0.0 || slot.route_weight == 0.0
                         {
                             continue;
                         }
-                        by_expert[slot.expert_id as usize].push((t, s, slot.route_weight));
+                        active.push((t as u32, s as u32, slot.expert_id));
                     }
                 }
-                let mut next_pair = 0u32;
-                let mut unique_experts = 0usize;
-                let mut groups: Vec<FpQuantMoeGroup> = Vec::with_capacity(max_fused_experts);
-                let mut tile_toks: Vec<u32> = Vec::with_capacity(m * max_used);
-                for (eid, pairs) in by_expert.iter().enumerate() {
-                    if pairs.is_empty() {
-                        continue;
-                    }
-                    unique_experts += 1;
-                    for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
-                        let pair_base = next_pair;
-                        for &(t, s, rw) in tile {
-                            tile_toks.push(t as u32);
-                            token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
-                                pair_idx: next_pair,
-                                route_weight: rw,
-                            };
-                            next_pair += 1;
-                        }
-                        groups.push(FpQuantMoeGroup {
-                            expert_id: eid as u32,
-                            count: tile.len() as u32,
-                            pair_base,
-                            _pad0: 0,
-                            w13_outer: w13.outer_scales[eid],
-                            w2_outer: w2.outer_scales[eid],
-                            _pad1: 0,
-                            _pad2: 0,
-                        });
-                    }
-                }
-                // LPT ordering: schedule heavy 17..32 and 5..16 MMA tiles before 1..4 tails.
-                groups.sort_by(|a, b| b.count.cmp(&a.count).then(a.expert_id.cmp(&b.expert_id)));
-                let total_pairs = next_pair as usize;
-                grouped_moe_stats::record(total_pairs, unique_experts, groups.len());
+                let mut plan_scratch = self.moe_group_scratch.borrow_mut();
+                let mut plan = self.moe_group_plan.borrow_mut();
+                plan.build_filtered(
+                    &mut plan_scratch,
+                    m,
+                    max_used,
+                    max_fused_experts,
+                    &active,
+                    GroupPlanConfig {
+                        tile_m: Some(FP_QUANT_MOE_GROUP_TILE_M as u32),
+                        order: TileOrder::LptDesc,
+                        keep_tiers_contiguous: false,
+                    },
+                    |_| ResidencyTier::Card,
+                )?;
+                let total_pairs = plan.total_active;
+                let n_groups = plan.tiles.len();
+                grouped_moe_stats::record(total_pairs, plan.unique_experts, n_groups);
 
-                let group_bytes = groups.len() * std::mem::size_of::<FpQuantMoeGroup>();
+                let group_bytes = n_groups * std::mem::size_of::<FpQuantMoeGroup>();
                 let groups_padded = group_bytes.next_multiple_of(64).max(64);
                 let tok_bytes = (total_pairs * 4).max(4);
-                let slot_bytes = token_slots.len() * std::mem::size_of::<FpQuantMoeTokenSlot>();
+                let slot_bytes = (m * max_used) * std::mem::size_of::<FpQuantMoeTokenSlot>();
                 self.ensure_scratch(m * hidden, total_pairs.max(1) * hidden)?;
                 self.ensure_aux(total_pairs.max(1) * n_pairs, m * hidden)?;
                 self.ensure_moe_meta(groups_padded + tok_bytes, slot_bytes)?;
@@ -2280,25 +2276,55 @@ impl MetalSafetensorsProjection {
                     }
                     self.x_buf.borrow().write(0, &st)?;
 
-                    if !groups.is_empty() {
+                    if n_groups > 0 {
                         st.clear();
                         st.reserve(groups_padded + tok_bytes);
-                        for g in &groups {
-                            g.write_le_bytes(&mut st);
+                        for tile in &plan.tiles {
+                            let eid = tile.expert_id as usize;
+                            FpQuantMoeGroup {
+                                expert_id: tile.expert_id,
+                                count: tile.count,
+                                pair_base: tile.col_base,
+                                _pad0: 0,
+                                w13_outer: w13.outer_scales[eid],
+                                w2_outer: w2.outer_scales[eid],
+                                _pad1: 0,
+                                _pad2: 0,
+                            }
+                            .write_le_bytes(&mut st);
                         }
                         st.resize(groups_padded, 0);
-                        for &t in &tile_toks {
+                        for &t in &plan.tok_of_col {
                             st.extend_from_slice(&t.to_le_bytes());
                         }
                         self.moe_group_buf.borrow().write(0, &st)?;
                     }
                     st.clear();
                     st.reserve(slot_bytes);
-                    for ts in &token_slots {
-                        ts.write_le_bytes(&mut st);
+                    for (t, slots) in all_slots.iter().enumerate() {
+                        for (s, &col) in plan.col_of_pair[t * max_used..(t + 1) * max_used]
+                            .iter()
+                            .enumerate()
+                        {
+                            let ts = if col == INACTIVE_COL {
+                                FpQuantMoeTokenSlot {
+                                    pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
+                                    route_weight: 0.0,
+                                }
+                            } else {
+                                FpQuantMoeTokenSlot {
+                                    pair_idx: col,
+                                    route_weight: slots[s].route_weight,
+                                }
+                            };
+                            ts.write_le_bytes(&mut st);
+                        }
                     }
                     self.moe_slot_buf.borrow().write(0, &st)?;
                 }
+                drop(plan);
+                drop(plan_scratch);
+                drop(active);
 
                 let x_buf = self.x_buf.borrow();
                 let y_buf = self.y_buf.borrow();
@@ -2323,17 +2349,15 @@ impl MetalSafetensorsProjection {
                     max_used,
                     n_pairs,
                     hidden,
-                    n_groups: groups.len(),
+                    n_groups,
                     total_pairs,
                     caps,
                     x: x_buf.range(0, m * hidden * 4)?,
                     mid: mid_buf.range(0, total_pairs.max(1) * n_pairs * 4)?,
                     y_slots: y_buf.range(0, total_pairs.max(1) * hidden * 4)?,
                     out: acc_buf.range(0, m * hidden * 4)?,
-                    groups: grp_buf.range(
-                        0,
-                        group_bytes.max(std::mem::size_of::<FpQuantMoeGroup>()),
-                    )?,
+                    groups: grp_buf
+                        .range(0, group_bytes.max(std::mem::size_of::<FpQuantMoeGroup>()))?,
                     tile_toks: grp_buf.range(groups_padded, tok_bytes)?,
                     token_slots: ts_buf.range(0, slot_bytes)?,
                 })?;
@@ -2350,10 +2374,7 @@ impl MetalSafetensorsProjection {
                 for t in 0..m {
                     if fused_mask[t] {
                         let dst = &mut results[t];
-                        for (d, c) in dst
-                            .iter_mut()
-                            .zip(&chunks[t * hidden..(t + 1) * hidden])
-                        {
+                        for (d, c) in dst.iter_mut().zip(&chunks[t * hidden..(t + 1) * hidden]) {
                             *d = f32::from_le_bytes(*c);
                         }
                     }
@@ -2416,10 +2437,7 @@ impl MetalSafetensorsProjection {
                 for t in 0..m {
                     if fused_mask[t] {
                         let dst = &mut results[t];
-                        for (d, c) in dst
-                            .iter_mut()
-                            .zip(&chunks[t * hidden..(t + 1) * hidden])
-                        {
+                        for (d, c) in dst.iter_mut().zip(&chunks[t * hidden..(t + 1) * hidden]) {
                             *d = f32::from_le_bytes(*c);
                         }
                     }
@@ -2522,10 +2540,8 @@ fn encode_fp_quant<'a>(
         .filter(|&e| e <= file_len)
         .ok_or_else(|| EngError::BadRequest("fp_quant scales escape mapped file".to_owned()))?;
 
-    let (c_base, c_off, c_span) =
-        checked_aligned_span(codes_abs, code_bytes, "fp_quant codes")?;
-    let (s_base, s_off, s_span) =
-        checked_aligned_span(scales_abs, scale_bytes, "fp_quant scales")?;
+    let (c_base, c_off, c_span) = checked_aligned_span(codes_abs, code_bytes, "fp_quant codes")?;
+    let (s_base, s_off, s_span) = checked_aligned_span(scales_abs, scale_bytes, "fp_quant scales")?;
 
     if c_base + c_span <= pages.bytes() && s_base + s_span <= pages.bytes() {
         frame.fp_quant_matvec(FpQuantMatvecCall {
@@ -2706,8 +2722,7 @@ mod tests {
 
     #[test]
     fn slice12_env_switches_follow_fail_safe_default_on_policy() {
-        const CHILD: &str =
-            "family::step::inkling_metal::tests::slice12_env_switches_follow_fail_safe_default_on_policy";
+        const CHILD: &str = "family::step::inkling_metal::tests::slice12_env_switches_follow_fail_safe_default_on_policy";
         if std::env::var_os("INKLING_SLICE12_SWITCH_CHILD").is_some() {
             println!(
                 "slice12_switches: grouped_moe={} tiled_rel_attn={}",
@@ -2742,7 +2757,8 @@ mod tests {
             }
             let out = cmd.output().expect("spawn switch child");
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let want = format!("slice12_switches: grouped_moe={want_moe} tiled_rel_attn={want_attn}");
+            let want =
+                format!("slice12_switches: grouped_moe={want_moe} tiled_rel_attn={want_attn}");
             assert!(
                 out.status.success() && stdout.contains(&want),
                 "case ({moe_val:?}, {attn_val:?}) expected {want:?}, got status={} stdout:\n{stdout}",
@@ -2755,8 +2771,14 @@ mod tests {
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
                 .env("INKLING_SLICE12_SWITCH_CHILD", "1")
-                .env("FIFI_METAL_INKLING_GROUPED_MOE", std::ffi::OsStr::from_bytes(b"\xff"))
-                .env("FIFI_METAL_INKLING_TILED_REL_ATTN", std::ffi::OsStr::from_bytes(b"\xff"));
+                .env(
+                    "FIFI_METAL_INKLING_GROUPED_MOE",
+                    std::ffi::OsStr::from_bytes(b"\xff"),
+                )
+                .env(
+                    "FIFI_METAL_INKLING_TILED_REL_ATTN",
+                    std::ffi::OsStr::from_bytes(b"\xff"),
+                );
             let out = cmd.output().expect("spawn non-utf8 switch child");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(

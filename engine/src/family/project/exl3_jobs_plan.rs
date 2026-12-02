@@ -41,38 +41,52 @@ impl PairPlan {
     }
 }
 
-/// Counting sort of the pairs by member: within a member the rows keep their chunk order. An id
-/// outside `0..n_member` is a fault mark (-1) or a corrupt word, and refuses the chunk.
+/// Counting sort of the pairs by member via the shared [`crate::family::expert_group_plan`]:
+/// within a member the rows keep their chunk order. An id outside `0..n_member` is a fault mark
+/// (-1) or a corrupt word, and refuses the chunk.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family) fn plan_pairs(
     picks: &[i32],
     n_member: usize,
     top_k: usize,
 ) -> Result<PairPlan, EngError> {
-    let mut counts = vec![0usize; n_member];
-    for &pick in picks {
-        let member = usize::try_from(pick).ok().filter(|&e| e < n_member);
-        let Some(member) = member else {
-            return Err(EngError::ModelOutput(
-                "EXL3 moe chunk: the router picked no valid expert (non-finite logits)".into(),
-            ));
-        };
-        counts[member] += 1;
-    }
-    let mut next = Vec::with_capacity(n_member);
-    let mut at = 0;
-    for &count in &counts {
-        next.push(at);
-        at += count;
-    }
-    let (mut order, mut scatter) = (vec![0i32; picks.len()], vec![0i32; picks.len()]);
+    use crate::family::expert_group_plan::{ExpertGroupPlan, ExpertGroupScratch, GroupPlanConfig};
     let too_many = || EngError::BadRequest("EXL3 moe chunk: the pair count exceeds i32".into());
-    for (pair, &pick) in picks.iter().enumerate() {
-        let slot = &mut next[pick as usize];
-        order[*slot] = i32::try_from(pair / top_k).map_err(|_| too_many())?;
-        scatter[*slot] = i32::try_from(pair).map_err(|_| too_many())?;
-        *slot += 1;
+    if i32::try_from(picks.len()).is_err() {
+        return Err(too_many());
     }
+    let n_tokens = picks.len().checked_div(top_k).unwrap_or(0);
+    let mut scratch = ExpertGroupScratch::default();
+    let mut plan = ExpertGroupPlan::default();
+    plan.build_dense(
+        &mut scratch,
+        n_tokens,
+        top_k,
+        n_member,
+        picks,
+        GroupPlanConfig::default(),
+    )
+    .map_err(|err| match err {
+        EngError::ModelOutput(_) => EngError::ModelOutput(
+            "EXL3 moe chunk: the router picked no valid expert (non-finite logits)".into(),
+        ),
+        other => other,
+    })?;
+    let counts: Vec<usize> = plan
+        .expert_bounds
+        .windows(2)
+        .map(|w| (w[1] - w[0]) as usize)
+        .collect();
+    let order: Vec<i32> = plan
+        .tok_of_col
+        .into_iter()
+        .map(|v| i32::try_from(v).map_err(|_| too_many()))
+        .collect::<Result<_, _>>()?;
+    let scatter: Vec<i32> = plan
+        .pair_of_col
+        .into_iter()
+        .map(|v| i32::try_from(v).map_err(|_| too_many()))
+        .collect::<Result<_, _>>()?;
     Ok(PairPlan {
         counts,
         order,
