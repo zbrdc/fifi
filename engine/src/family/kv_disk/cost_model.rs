@@ -132,13 +132,36 @@ pub(crate) enum RecoveryTrend {
     Worsening,
 }
 
+/// Rolling per-payload-size-bucket read distribution keeping single-object (`< 512 MiB`) and
+/// multi-object parallel (`>= 512 MiB`) read regimes strictly separate.
+#[derive(Clone, Debug, Default)]
+struct BucketReadStats {
+    rates_bps: VecDeque<f64>,
+    ewma_bps: f64,
+    dev_bps: f64,
+    samples: u32,
+}
+
+/// Snapshot of calibrated read statistics for one [`PayloadSizeBucket`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BucketReadCalibration {
+    pub(crate) ewma_bps: f64,
+    pub(crate) dev_bps: f64,
+    pub(crate) quantiles: ReadQuantiles,
+    pub(crate) samples: u32,
+}
+
 /// Rolling empirical distribution of observed verified read throughputs (`bytes/sec`) and
 /// payload sizes, capturing asymmetric tail latency (P50 / P95 / P99 slow-tail throughput),
-/// noise-resistant recovery trend (2-sample hysteresis), and context-conditioned pipeline overlap.
+/// payload-bucket separation, noise-resistant recovery trend (2-sample hysteresis), and
+/// context-conditioned pipeline overlap.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadDistributionTracker {
     /// Recent observed verified read throughputs (bytes/sec), newest at back.
     rates_bps: VecDeque<f64>,
+    /// Per-payload-size-bucket read distributions preventing large multi-object reads from
+    /// poisoning single-object restore predictions (and vice versa).
+    by_bucket: BTreeMap<PayloadSizeBucket, BucketReadStats>,
     /// Largest payload size (bytes) observed in calibrated reads, for extrapolation confidence.
     max_observed_bytes: u64,
     /// Consecutive samples >= 15% above baseline EWMA (2-sample hysteresis against isolated blips).
@@ -167,6 +190,7 @@ impl ReadDistributionTracker {
     pub(crate) fn with_persisted(max_observed_bytes: u64, persisted_p95_bps: Option<f64>) -> Self {
         let mut tracker = Self {
             rates_bps: VecDeque::with_capacity(TAIL_WINDOW_CAPACITY),
+            by_bucket: BTreeMap::new(),
             max_observed_bytes,
             improving_streak: 0,
             worsening_streak: 0,
@@ -179,7 +203,7 @@ impl ReadDistributionTracker {
     }
 
     /// Records one observed verified read (`bytes`, `rate_bps`) against the prior baseline EWMA
-    /// (`baseline_ewma_bps`) for noise-resistant trend hysteresis.
+    /// (`baseline_ewma_bps`) for noise-resistant trend hysteresis and per-size-bucket tracking.
     pub(crate) fn record_read(&mut self, bytes: u64, rate_bps: f64, baseline_ewma_bps: f64) {
         if !rate_bps.is_finite() || rate_bps < WRITE_RATE_FLOOR {
             return;
@@ -188,6 +212,21 @@ impl ReadDistributionTracker {
             self.rates_bps.pop_front();
         }
         self.rates_bps.push_back(rate_bps);
+        let bucket = PayloadSizeBucket::of_bytes(bytes);
+        let entry = self.by_bucket.entry(bucket).or_default();
+        if entry.rates_bps.len() >= TAIL_WINDOW_CAPACITY {
+            entry.rates_bps.pop_front();
+        }
+        entry.rates_bps.push_back(rate_bps);
+        if entry.samples == 0 {
+            entry.ewma_bps = rate_bps;
+            entry.dev_bps = rate_bps * 0.15;
+        } else {
+            let abs_err = (rate_bps - entry.ewma_bps).abs();
+            entry.ewma_bps = 0.30 * rate_bps + 0.70 * entry.ewma_bps;
+            entry.dev_bps = 0.30 * abs_err + 0.70 * entry.dev_bps;
+        }
+        entry.samples = entry.samples.saturating_add(1);
         self.max_observed_bytes = self.max_observed_bytes.max(bytes);
         if baseline_ewma_bps.is_finite() && baseline_ewma_bps > 0.0 && self.rates_bps.len() >= 3 {
             let ratio = rate_bps / baseline_ewma_bps;
@@ -236,10 +275,30 @@ impl ReadDistributionTracker {
     /// Empirical P50 / P95 / P99 slow-tail throughputs from the rolling sample window.
     /// Guarantees `p99_tail_bps <= p95_tail_bps <= p50_bps`.
     pub(crate) fn quantiles(&self) -> ReadQuantiles {
-        if self.rates_bps.is_empty() {
+        Self::quantiles_of(&self.rates_bps)
+    }
+
+    /// Size-bucket-scoped read calibration for `bytes`, keeping single-object (`< 512 MiB`) and
+    /// multi-object parallel (`>= 512 MiB`) read regimes isolated when that bucket has samples.
+    pub(crate) fn bucket_calibration(&self, bytes: u64) -> Option<BucketReadCalibration> {
+        let bucket = PayloadSizeBucket::of_bytes(bytes);
+        let entry = self.by_bucket.get(&bucket)?;
+        if entry.samples == 0 {
+            return None;
+        }
+        Some(BucketReadCalibration {
+            ewma_bps: entry.ewma_bps,
+            dev_bps: entry.dev_bps,
+            quantiles: Self::quantiles_of(&entry.rates_bps),
+            samples: entry.samples,
+        })
+    }
+
+    fn quantiles_of(samples: &VecDeque<f64>) -> ReadQuantiles {
+        if samples.is_empty() {
             return ReadQuantiles::default();
         }
-        let mut sorted: Vec<f64> = self.rates_bps.iter().copied().collect();
+        let mut sorted: Vec<f64> = samples.iter().copied().collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
         let n = sorted.len();
         let at_pct = |pct: f64| -> f64 {
@@ -573,10 +632,25 @@ pub(crate) fn estimate_restore_cost(
 
     // Account for concurrent restores, incremental background spills, and MoE expert streaming
     // sharing the same physical SSD.
+    //
+    // Physical NVMe calibration across both high-end and nearly-full client SSDs shows:
+    // - Concurrent readers share deep internal NAND channel queues sub-linearly (~0.35 per extra
+    //   reader when healthy, ~0.55 under NAND write-GC or runtime degradation).
+    // - Competing sequential read streams (MoE expert streaming) share bandwidth proportionally
+    //   rather than subtracting an absolute floor that can collapse P95 slow-tail estimates to
+    //   `MIN_EFFECTIVE_READ_BPS`.
     let expert_load = load.expert_stream_bps.max(0.0);
-    let ssd_concurrency = 1.0 + (load.active_restores as f64) + 0.60 * (load.active_spills as f64);
+    let per_reader_overhead = if profile.runtime_degraded || profile.gc_write_degraded() {
+        0.55
+    } else {
+        0.35
+    };
+    let ssd_concurrency = 1.0
+        + per_reader_overhead * (load.active_restores as f64)
+        + 0.60 * (load.active_spills as f64);
+    let expert_share_ratio = (expert_load / raw_read_bps.max(MIN_EFFECTIVE_READ_BPS)).min(2.5);
     let available_read_bps =
-        ((raw_read_bps - expert_load * 0.85) / ssd_concurrency).max(MIN_EFFECTIVE_READ_BPS);
+        (raw_read_bps / (ssd_concurrency + 0.85 * expert_share_ratio)).max(MIN_EFFECTIVE_READ_BPS);
 
     let effective_h2d_bps = if include_h2d {
         (profile.h2d_bps - load.pcie_competing_bps.max(0.0)).max(MIN_EFFECTIVE_H2D_BPS)
@@ -669,9 +743,27 @@ pub(crate) fn estimate_restore_cost(
     } else {
         0.35 / ((profile.seq_read_samples as f64) + 1.0)
     };
+    let gc_severity_boost = if profile.gc_write_degraded() {
+        // Physical calibration on a 95%-full client NVMe SSD showed bimodal 3x-4.7x
+        // read stalls when durable write probes fall far below healthy (31-35 MiB/s vs 100 MiB/s).
+        // Scale conservative headroom smoothly with ln(healthy_floor / probe_write_bps).
+        let ratio = (HEALTHY_DEFAULT_PROBE_FLOOR_BPS
+            / profile.probe_write_bps.max(WRITE_RATE_FLOOR))
+        .clamp(1.0, 10.0);
+        0.50 + 0.95 * ratio.ln()
+    } else {
+        0.0
+    };
     let state_boost = if profile.runtime_degraded {
-        0.35
-    } else if profile.gc_write_degraded() || sector_ratio > 3.0 {
+        0.55_f64.max(gc_severity_boost)
+    } else if profile.gc_write_degraded() {
+        gc_severity_boost
+    } else if sector_ratio > 3.0 {
+        0.25
+    } else {
+        0.0
+    };
+    let load_boost = if load.active_restores > 0 || load.active_spills > 0 || expert_load > 0.0 {
         0.20
     } else {
         0.0
@@ -686,6 +778,7 @@ pub(crate) fn estimate_restore_cost(
         + 1.4 * rel_dev
         + small_sample_boost
         + state_boost
+        + load_boost
         + trend_boost
         + age_boost
         + scale_boost;
@@ -693,15 +786,17 @@ pub(crate) fn estimate_restore_cost(
         queue_wait_ms * (1.0 + state_boost + trend_boost) + body_ms * conservative_factor;
 
     // 3. Asymmetric empirical slow-tail bound (P95 / P99 throughput): catches skewed GC/contention
-    //    spikes that symmetric mean+variance underestimates.
+    //    spikes that symmetric mean+variance underestimates while propagating staleness, scale,
+    //    GC-degradation, and competing-load uncertainty cleanly without collapsing to floor rates.
     let tail_rate = profile
         .seq_read_p95_bps
         .or(profile.seq_read_p99_bps)
         .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR);
     let tail_conservative_ms = if let Some(p95_raw) = tail_rate {
         let p95_adj = access_adjusted_rate(p95_raw, profile.rand_read_bps, access);
+        let p95_expert_ratio = (expert_load / p95_adj.max(MIN_EFFECTIVE_READ_BPS)).min(2.5);
         let p95_eff =
-            ((p95_adj - expert_load * 0.85) / ssd_concurrency).max(MIN_EFFECTIVE_READ_BPS);
+            (p95_adj / (ssd_concurrency + 0.85 * p95_expert_ratio)).max(MIN_EFFECTIVE_READ_BPS);
         let p95_read_ms = (bytes_f / p95_eff) * 1_000.0;
         let (p95_body_ms, _) = compose_pipeline_body(
             bytes_f,
@@ -711,7 +806,9 @@ pub(crate) fn estimate_restore_cost(
             pipeline,
             (overlap_coeff * 0.85).clamp(0.0, 1.0),
         );
-        queue_wait_ms * (1.0 + state_boost) + p95_body_ms * (1.0 + scale_boost)
+        let tail_uncertainty =
+            1.0 + scale_boost + age_boost + state_boost + trend_boost + load_boost;
+        queue_wait_ms * (1.0 + state_boost + trend_boost) + p95_body_ms * tail_uncertainty
     } else {
         0.0
     };
@@ -1744,8 +1841,116 @@ mod tests {
         assert!(kv_eval.expected_future_savings_ms > 0.0);
     }
 
+    #[test]
+    fn payload_bucket_isolation_and_proportional_expert_sharing_avoid_p95_collapse() {
+        // 1. Multi-object 4 GiB reads (3.7 GB/s) must NOT poison single-object 256 MiB calibration
+        //    (940 MB/s), matching Samsung 990 PRO F3d.2 physical calibration measurements.
+        let mut tracker = ReadDistributionTracker::default();
+        tracker.record_read(256 * MIB, 940_000_000.0, 940_000_000.0);
+        tracker.record_read(256 * MIB, 950_000_000.0, 940_000_000.0);
+        tracker.record_read(4 * GIB, 3_750_000_000.0, 945_000_000.0);
+        tracker.record_read(4 * GIB, 3_640_000_000.0, 2_000_000_000.0);
+
+        let med = tracker
+            .bucket_calibration(256 * MIB)
+            .expect("medium bucket");
+        let large = tracker.bucket_calibration(4 * GIB).expect("large bucket");
+        assert!(
+            med.ewma_bps < 1_100_000_000.0,
+            "256 MiB bucket must stay near 940 MB/s, got {}",
+            med.ewma_bps
+        );
+        assert!(
+            large.ewma_bps > 3_500_000_000.0,
+            "4 GiB bucket must stay near 3.7 GB/s, got {}",
+            large.ewma_bps
+        );
+
+        // 2. Heavy competing expert streaming (2.1 GB/s) against a 945 MB/s profile with a 620 MB/s
+        //    P95 slow tail must share bandwidth proportionally instead of clamping to 10 MB/s.
+        let mut sam = samsung_profile();
+        sam.seq_read_bps = 945_000_000.0;
+        sam.seq_read_p95_bps = Some(620_000_000.0);
+        let est = estimate_restore_cost(
+            256 * MIB,
+            &sam,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad {
+                active_restores: 0,
+                active_spills: 0,
+                expert_stream_bps: 2_150_000_000.0,
+                pcie_competing_bps: 0.0,
+            },
+            false,
+        );
+        assert!(
+            est.conservative_ms < 2_500.0,
+            "proportional sharing must avoid 26s floor collapse, got {} ms",
+            est.conservative_ms
+        );
+        assert!(est.conservative_ms > est.expected_ms);
+
+        // 3. Stale profile (1800s) must strictly widen conservative_ms even when P95 dominates.
+        let fresh_est = estimate_restore_cost(
+            256 * MIB,
+            &sam,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad::default(),
+            false,
+        );
+        let mut stale = sam;
+        stale.read_age_secs = 1_800;
+        let stale_est = estimate_restore_cost(
+            256 * MIB,
+            &stale,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad::default(),
+            false,
+        );
+        assert!(stale_est.confidence < fresh_est.confidence);
+        assert!(
+            stale_est.conservative_ms > fresh_est.conservative_ms * 1.25,
+            "stale profile must widen P95-backed conservative bound: fresh={} stale={}",
+            fresh_est.conservative_ms,
+            stale_est.conservative_ms
+        );
+
+        // 4. Severe NAND write-GC (probe 20 MiB/s) must widen conservative_ms significantly more
+        //    than mild GC (probe 80 MiB/s) to cover bimodal GC read stalls on nearly-full SSDs.
+        let mut mild_gc = sam;
+        mild_gc.probe_write_bps = 80.0 * (MIB as f64);
+        let mut severe_gc = sam;
+        severe_gc.probe_write_bps = 20.0 * (MIB as f64);
+        let mild_est = estimate_restore_cost(
+            256 * MIB,
+            &mild_gc,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad::default(),
+            false,
+        );
+        let severe_est = estimate_restore_cost(
+            256 * MIB,
+            &severe_gc,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad::default(),
+            false,
+        );
+        assert!(mild_gc.gc_write_degraded() && severe_gc.gc_write_degraded());
+        assert!(
+            severe_est.conservative_ms > mild_est.conservative_ms * 1.5,
+            "severe GC probe must widen conservative bound over mild GC: mild={} severe={}",
+            mild_est.conservative_ms,
+            severe_est.conservative_ms
+        );
+    }
+
     /// Physical NVMe calibration campaign (F3d.2) exercising real `KvDisk` `O_DIRECT` + CRC32C +
-    /// SHA-256 writes/reads across Samsung 990 PRO and Kingston `OM8PCP31024F-A01`.
+    /// SHA-256 writes/reads across two distinct physical NVMe drives.
     ///
     /// Invoked explicitly via:
     /// `F3D2_SAMSUNG_DIR=... F3D2_KINGSTON_DIR=... F3D2_CAL_OUT_JSON=... cargo test --lib \
@@ -1893,14 +2098,22 @@ mod tests {
             dev_bps: Option<f64>,
             samples: u32,
             age_secs: u64,
+            target_bytes: u64,
         ) -> StorageDeviceProfile {
-            let q = tracker.quantiles();
+            let bucket = tracker.bucket_calibration(target_bytes);
+            let q = bucket
+                .map(|b| b.quantiles)
+                .unwrap_or_else(|| tracker.quantiles());
+            let (eff_ewma, eff_dev, eff_samples) = match bucket {
+                Some(b) => (Some(b.ewma_bps), Some(b.dev_bps), b.samples),
+                None => (ewma_bps, dev_bps, samples),
+            };
             let mut prof = StorageDeviceProfile::from_calibration(
                 cache.probe_rate(),
-                ewma_bps.or_else(|| cache.calibrated_read_bps()),
-                dev_bps.or_else(|| cache.calibrated_read_dev_bps()),
+                eff_ewma.or_else(|| cache.calibrated_read_bps()),
+                eff_dev.or_else(|| cache.calibrated_read_dev_bps()),
                 q.p95_tail_bps.or_else(|| cache.calibrated_read_p95_bps()),
-                samples,
+                eff_samples,
                 age_secs,
                 tracker.max_observed_bytes(),
                 cache.calibrated_write_bps(),
@@ -2066,7 +2279,7 @@ mod tests {
             for (idx, &sz) in sizes.iter().enumerate() {
                 let key: Vec<u32> = (0..2_049u32).map(|i| i + (idx as u32) * 10_000).collect();
                 let write_ms = write_streaming_entry(&mut cache, &key, sz, idx as u8 + 1);
-                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0, sz);
                 let est = estimate_restore_cost(
                     sz,
                     &prof,
@@ -2158,7 +2371,7 @@ mod tests {
                     let _ = write_streaming_entry(&mut c, &k, conc_sz, r as u8 + 10);
                     dirs.push((d, k, c));
                 }
-                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0, conc_sz);
                 let est = estimate_restore_cost(
                     conc_sz,
                     &prof,
@@ -2198,6 +2411,16 @@ mod tests {
                     &prof,
                     serde_json::json!({ "readers": readers, "latencies_ms": latencies }),
                 );
+                if readers == 1 {
+                    update_online_read(
+                        &mut tracker,
+                        &mut ewma_bps,
+                        &mut dev_bps,
+                        &mut samples,
+                        conc_sz,
+                        worst_ms,
+                    );
+                }
             }
 
             // 4. Sustained background write contention (O_DIRECT + fsync writer) + spill accounting.
@@ -2232,7 +2455,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(250));
                 let key: Vec<u32> = (0..2_049u32).map(|i| i + 700_000).collect();
                 let _ = write_streaming_entry(&mut cache, &key, 256 * MIB, 33);
-                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0, 256 * MIB);
                 let est = estimate_restore_cost(
                     256 * MIB,
                     &prof,
@@ -2298,7 +2521,7 @@ mod tests {
                 let est_expert_bps = (bytes_streamed.load(Ordering::Relaxed) as f64) / elapsed_pre;
                 let key: Vec<u32> = (0..2_049u32).map(|i| i + 750_000).collect();
                 let _ = write_streaming_entry(&mut cache, &key, 256 * MIB, 44);
-                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0, 256 * MIB);
                 let est = estimate_restore_cost(
                     256 * MIB,
                     &prof,
@@ -2332,8 +2555,24 @@ mod tests {
             drop(cache);
             let (mut reopened, _) =
                 KvDisk::open(&main_dir, quota, &make_load(name)).expect("reopen fresh");
-            let fresh_prof = make_profile(&reopened, &tracker, ewma_bps, dev_bps, samples, 0);
-            let stale_prof = make_profile(&reopened, &tracker, ewma_bps, dev_bps, samples, 1_800);
+            let fresh_prof = make_profile(
+                &reopened,
+                &tracker,
+                ewma_bps,
+                dev_bps,
+                samples,
+                0,
+                256 * MIB,
+            );
+            let stale_prof = make_profile(
+                &reopened,
+                &tracker,
+                ewma_bps,
+                dev_bps,
+                samples,
+                1_800,
+                256 * MIB,
+            );
             let fresh_est = estimate_restore_cost(
                 256 * MIB,
                 &fresh_prof,
@@ -2392,7 +2631,7 @@ mod tests {
             let kb: Vec<u32> = (0..2_049u32).map(|i| i + 860_000).collect();
             let _ = write_streaming_entry(&mut gc_a, &ka, 256 * MIB, 61);
             let _ = write_streaming_entry(&mut gc_b, &kb, 256 * MIB, 62);
-            let gc_prof = make_profile(&gc_a, &tracker, ewma_bps, dev_bps, samples, 0);
+            let gc_prof = make_profile(&gc_a, &tracker, ewma_bps, dev_bps, samples, 0, 256 * MIB);
             let arm_a_cap = gc_prof.recommended_read_concurrency(2, false);
             let arm_b_cap = gc_prof.recommended_read_concurrency(2, true);
             let t_arm_a = Instant::now();

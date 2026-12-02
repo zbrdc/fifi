@@ -470,8 +470,10 @@ impl HostStoreDisk {
             profile.seq_read_bps = ewma * 1_000.0;
             profile.read_age_secs = 0;
         } else if self.tier.cache.is_runtime_degraded() {
-            profile.seq_read_bps =
-                self.warmup_read_bytes_per_ms.min(DEGRADED_READ_BYTES_PER_MS) * 1_000.0;
+            profile.seq_read_bps = self
+                .warmup_read_bytes_per_ms
+                .min(DEGRADED_READ_BYTES_PER_MS)
+                * 1_000.0;
         }
         if let Some(dev) = self.ewma_read_dev_bytes_per_ms {
             profile.seq_read_dev_bps = dev * 1_000.0;
@@ -502,13 +504,24 @@ impl HostStoreDisk {
         include_h2d: bool,
     ) -> super::cost_model::RestoreCostEstimate {
         let mut profile = self.device_profile();
+        if let Some(bucket) = self.read_dist.bucket_calibration(bytes) {
+            profile.seq_read_bps = bucket.ewma_bps;
+            profile.seq_read_dev_bps = bucket.dev_bps;
+            profile.seq_read_p95_bps = bucket.quantiles.p95_tail_bps.or(profile.seq_read_p95_bps);
+            profile.seq_read_p99_bps = bucket.quantiles.p99_tail_bps.or(profile.seq_read_p99_bps);
+            profile.seq_read_samples = bucket.samples;
+        }
         let ctx = super::cost_model::OverlapContext {
             backend: if include_h2d {
                 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
                 {
                     super::cost_model::OverlapBackend::Mlx
                 }
-                #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
+                #[cfg(not(all(
+                    feature = "native-mlx",
+                    target_os = "macos",
+                    target_arch = "aarch64"
+                )))]
                 {
                     super::cost_model::OverlapBackend::Cuda
                 }
@@ -535,7 +548,10 @@ impl HostStoreDisk {
     /// Current F3d.3 shadow-mode prediction accuracy and counterfactual audit counters.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "queried by shadow-mode audit consumers and unit tests")
+        allow(
+            dead_code,
+            reason = "queried by shadow-mode audit consumers and unit tests"
+        )
     )]
     pub(crate) fn shadow_audit(&self) -> super::cost_model::ShadowAuditCounters {
         self.shadow_audit
@@ -548,9 +564,9 @@ impl HostStoreDisk {
     pub(crate) fn estimate_read_ms(&self, bytes: u64) -> f64 {
         let base_rate = match self.ewma_read_bytes_per_ms {
             Some(ewma) => ewma,
-            None if self.tier.cache.is_runtime_degraded() => {
-                self.warmup_read_bytes_per_ms.min(DEGRADED_READ_BYTES_PER_MS)
-            }
+            None if self.tier.cache.is_runtime_degraded() => self
+                .warmup_read_bytes_per_ms
+                .min(DEGRADED_READ_BYTES_PER_MS),
             None => self.warmup_read_bytes_per_ms,
         };
         let rate = base_rate.clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
