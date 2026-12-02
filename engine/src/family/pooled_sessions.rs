@@ -2540,7 +2540,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn background_step(&mut self) {
-        ExecutorOps::background_step(&mut self.step);
+        self.background_step_phase(crate::family::executor::BackgroundPhase::Idle);
+    }
+
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        ExecutorOps::background_step_phase(&mut self.step, phase);
         if self.effective_park_mode() == SessionParkMode::Auto {
             let now = Instant::now();
             if let Some(idx) = self

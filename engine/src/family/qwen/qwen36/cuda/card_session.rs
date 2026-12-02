@@ -1193,6 +1193,13 @@ impl ExecutorOps for Q36CudaStep {
         }
     }
 
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        match self {
+            Self::Single(step) => step.background_step_phase(phase),
+            Self::Cards(session) => session.background_step_phase(phase),
+        }
+    }
+
     fn background_drain(&mut self) {
         match self {
             Self::Single(step) => step.background_drain(),

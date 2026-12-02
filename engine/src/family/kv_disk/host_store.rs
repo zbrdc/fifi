@@ -7,15 +7,20 @@
 //! damaged entry falls back. The family keeps its own store and its own restore.
 
 use super::{
-    Capture, DiskMiss, DiskTier, Held, Hit, KvCacheSettings, KvDisk, LoadIdentity, MIN_POSITIONS,
-    ObjectRole, PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run, SlabLayout, SlotBytes, Stored,
-    drain_bound, host_memory_is_short, hurry_flag, restore_report, retry_while_removed,
-    spill_candidates, spill_picks, start_line, start_plan, stop_picks,
+    AdaptivePumpInputs, Capture, DiskMiss, DiskTier, Held, Hit, KvCacheSettings, KvDisk,
+    LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_IDLE_BYTES, Plan, PumpPhase, Reason, Resolved,
+    Run, SlabLayout, SlotBytes, Stored, adaptive_pump_budget, adaptive_pump_enabled, drain_bound,
+    host_memory_is_short, hurry_flag, restore_report, retry_while_removed, spill_candidates,
+    spill_picks, start_line, start_plan, stop_picks,
 };
 use crate::{
     EngError,
     family::{
         expert_bank::disk_store::H64,
+        mem::resource_cost::{
+            ContentionState, HardwareClass, ResourceCostEstimator, StorageCalibrationInput,
+            TransferChannel,
+        },
         session::{PrefixStore, SaveKind},
     },
     sched::job::{PrefixSource, PrefixTier},
@@ -361,6 +366,50 @@ pub(crate) struct HostStoreDisk {
     /// Active off-thread NVMe promotions (bounded by drive health + host RAM admission).
     async_promotes: Vec<AsyncPromoteJob>,
     next_promote_id: u64,
+    /// Shared resource-cost estimator fed from F3d storage calibration without duplicating probes.
+    cost_estimator: ResourceCostEstimator,
+    /// Monotonic origin for `cost_estimator` sample ages.
+    opened_at: Instant,
+    /// True when multiple concurrent sessions may issue competing async disk restores (reserves
+    /// 1 `ODirectRing` for a peer when solo); false for single-session serial executors so solo
+    /// restores may use the full `READ_WORKERS` ring pool.
+    allow_concurrent_readers: bool,
+    /// Ring count used by the most recent verified async read, so single-ring CPU-SHA256-bound
+    /// reads (`~350-500 MB/s`) do not falsely cap multi-ring drive parallelism below 4 rings.
+    last_async_read_rings: usize,
+}
+
+fn default_hardware_class() -> HardwareClass {
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        any(feature = "native-mlx", feature = "native-metal")
+    ))]
+    {
+        HardwareClass::UnifiedMlx
+    }
+    #[cfg(all(
+        feature = "native-cuda",
+        not(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            any(feature = "native-mlx", feature = "native-metal")
+        ))
+    ))]
+    {
+        HardwareClass::DiscreteCuda
+    }
+    #[cfg(not(any(
+        feature = "native-cuda",
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            any(feature = "native-mlx", feature = "native-metal")
+        )
+    )))]
+    {
+        HardwareClass::CpuHost
+    }
 }
 
 impl HostStoreDisk {
@@ -432,7 +481,12 @@ impl HostStoreDisk {
                     healthy_read_streak: 0,
                     async_promotes: Vec::new(),
                     next_promote_id: 1,
+                    cost_estimator: ResourceCostEstimator::new(default_hardware_class()),
+                    opened_at: Instant::now(),
+                    allow_concurrent_readers: true,
+                    last_async_read_rings: 0,
                 };
+                disk.sync_cost_estimator();
                 let healthy = disk.is_healthy_for_default_enable();
                 let max_readers = disk.tier.cache.max_concurrent_async_reads();
                 eprintln!(
@@ -657,6 +711,7 @@ impl HostStoreDisk {
         if invalidated {
             self.tier.cache.invalidate_probe_cache();
         }
+        self.sync_cost_estimator();
         if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
             let r = |v: f64| (v * 100.0).round() / 100.0;
             eprintln!(
@@ -683,12 +738,63 @@ impl HostStoreDisk {
     /// the shared restoration breakeven cost gate.
     pub(crate) fn record_prefill_sample(&mut self, rows: usize, ms: f64) {
         self.cost.record_prefill_sample(rows, ms);
+        self.sync_cost_estimator();
+    }
+
+    /// Configures whether this disk tier serves a single-session serial executor (`true` lets a
+    /// solo async NVMe restore check out the full `READ_WORKERS` ring pool; `false` reserves one
+    /// ring for an immediate competing restore when pooled concurrency is active).
+    pub(crate) fn set_single_session_mode(&mut self, single_session: bool) {
+        self.allow_concurrent_readers = !single_session;
+    }
+
+    /// Synchronizes F3d storage calibration and `RestoreCostModel` state into the shared
+    /// [`ResourceCostEstimator`] without issuing duplicate storage probes.
+    pub(crate) fn sync_cost_estimator(&mut self) {
+        let now_secs = self.opened_at.elapsed().as_secs_f64();
+        let observed_read_bps = self
+            .ewma_read_bytes_per_ms
+            .map(|bpms| bpms * 1_000.0)
+            .or_else(|| self.tier.cache.calibrated_read_bps());
+        let seq_read_samples = u32::from(observed_read_bps.is_some());
+        let seq_read_bps =
+            observed_read_bps.unwrap_or_else(|| self.tier.cache.effective_read_bps());
+        let input = StorageCalibrationInput {
+            seq_read_bps,
+            seq_read_samples,
+            read_age_secs: 0.0,
+            write_bps: Some(self.tier.cache.effective_write_bps()),
+            runtime_degraded: self.tier.cache.is_runtime_degraded(),
+            payload_bytes_hint: PUMP_IDLE_BYTES as u64,
+            ..Default::default()
+        };
+        self.cost_estimator.ingest_storage_profile(input, now_secs);
+        self.cost_estimator
+            .sync_from_restore_cost_model(&self.cost, now_secs);
+    }
+
+    /// Current live storage contention state derived from F3d degradation, anti-thrash cooldown,
+    /// and in-flight asynchronous NVMe readers.
+    pub(crate) fn contention_state(&mut self) -> ContentionState {
+        if self.tier.cache.is_runtime_degraded() || self.tier.in_thrash_cooldown() {
+            ContentionState::Degraded
+        } else {
+            let active = self.tier.cache.active_async_read_count();
+            if active == 0 {
+                ContentionState::Idle
+            } else if active >= self.tier.cache.max_concurrent_async_reads() {
+                ContentionState::Contended
+            } else {
+                ContentionState::Moderate
+            }
+        }
     }
 
     /// Records an explicit end-to-end restore sample (`bytes` restored + imported in `ms` ms).
     #[cfg(test)]
     pub(crate) fn record_restore_sample_for_test(&mut self, bytes: u64, ms: f64) {
         self.cost.record_restore_sample(bytes, ms);
+        self.sync_cost_estimator();
     }
 
     /// Count of disk promotion lookups skipped by the restoration breakeven cost gate.
@@ -704,7 +810,53 @@ impl HostStoreDisk {
     /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which a
     /// batching worker makes between ticks and an idle one every 2 ms.
     pub(crate) fn pump<F: HostFamily>(&mut self, family: &F) {
-        self.pump_with(family, PUMP_EMIT_BYTES);
+        self.pump_phase(family, PumpPhase::Decode);
+    }
+
+    /// Phase-aware adaptive spill pumping informed by `ResourceCostEstimator`, F3d storage
+    /// throughput/degradation, concurrent async-read contention, and host memory pressure.
+    pub(crate) fn pump_phase<F: HostFamily>(&mut self, family: &F, phase: PumpPhase) {
+        if !self.tier.pending() {
+            return;
+        }
+        let budget = self.compute_adaptive_pump_budget(family, phase);
+        self.pump_with(family, budget);
+    }
+
+    pub(crate) fn compute_adaptive_pump_budget<F: HostFamily>(
+        &mut self,
+        family: &F,
+        phase: PumpPhase,
+    ) -> usize {
+        self.sync_cost_estimator();
+        let contention = self.contention_state();
+        let now_secs = self.opened_at.elapsed().as_secs_f64();
+        let probe_bytes = PUMP_IDLE_BYTES as u64;
+        let (exp_ms, _cons_ms, _conf, _age) = self.cost_estimator.estimate_transfer_ms(
+            TransferChannel::NvmeWrite,
+            probe_bytes,
+            contention,
+            now_secs,
+        );
+        let write_bps = if exp_ms.is_finite() && exp_ms > 0.0 {
+            (probe_bytes as f64) * 1_000.0 / exp_ms
+        } else {
+            self.tier.cache.effective_write_bps()
+        };
+        let memory_short = host_memory_is_short(
+            family.host_available(),
+            crate::family::mem::HOST_HEADROOM_BYTES,
+            self.tier.pending_bytes().max(PUMP_IDLE_BYTES as u64),
+        );
+        adaptive_pump_budget(
+            phase,
+            AdaptivePumpInputs {
+                write_bps,
+                contention,
+                memory_short,
+                adaptive_enabled: adaptive_pump_enabled(),
+            },
+        )
     }
 
     /// [`Self::pump`] with the bytes to copy this call given by the caller: a decode token takes
@@ -1253,12 +1405,35 @@ impl HostStoreDisk {
             }
         }
         let candidate_sha = candidate.sha;
+        self.sync_cost_estimator();
+        let contention = self.contention_state();
+        let now_secs = self.opened_at.elapsed().as_secs_f64();
+        let (exp_ms, _cons_ms, conf, _age) = self.cost_estimator.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            total as u64,
+            contention,
+            now_secs,
+        );
+        // Only treat observed read throughput as a multi-ring bandwidth ceiling when it came from
+        // a multi-ring read (`>= 2` rings) or fell below `CONCURRENT_READ_RATE_FLOOR` (slow/SLC
+        // drive). A healthy 1-ring peer read is single-thread SHA-256 bound (~350-500 MB/s) and
+        // must not downgrade subsequent solo reads from 4 rings to 2.
+        let estimator_read_bps = (conf.sample_count > 0 && exp_ms.is_finite() && exp_ms > 0.0)
+            .then_some((total as f64) * 1_000.0 / exp_ms)
+            .filter(|&bps| {
+                bps < super::CONCURRENT_READ_RATE_FLOOR || self.last_async_read_rings >= 2
+            });
+        let write_active = self.tier.pending();
+        let reserve_peer_ring = self.allow_concurrent_readers;
         match self.tier.cache.start_async_read_slab(
             candidate,
             prompt.to_vec(),
             shape,
             total,
             Arc::clone(cancel),
+            write_active,
+            reserve_peer_ring,
+            estimator_read_bps,
         ) {
             Ok(read_id) => AsyncCandidateStart::Started {
                 read_id,
@@ -1345,15 +1520,16 @@ impl HostStoreDisk {
                                 (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
                             if candidate.legacy {
                                 eprintln!(
-                                    "{label}: kv disk async migrated legacy entry {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
-                                    stats.bytes, stats.ms, wall_ms
+                                    "{label}: kv disk async migrated legacy entry {positions} positions, {} B, {:.1} ms (verified, rings={}), {:.1} ms wall",
+                                    stats.bytes, stats.ms, stats.rings_used, wall_ms
                                 );
                             } else {
                                 eprintln!(
-                                    "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
-                                    stats.bytes, stats.ms, wall_ms
+                                    "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified, rings={}), {:.1} ms wall",
+                                    stats.bytes, stats.ms, stats.rings_used, wall_ms
                                 );
                             }
+                            self.last_async_read_rings = stats.rings_used;
                             self.record_read_sample(stats.bytes, wall_ms);
                             finished.push((job.job_id, true));
                         }
@@ -1738,6 +1914,28 @@ pub(crate) trait DiskOwner {
     fn pump_disk(&mut self, budget: usize) {
         if let Some(parts) = self.disk_parts(None) {
             parts.disk.pump_with(&parts.family, budget);
+        }
+    }
+
+    /// Advances pending spill writes using the phase-aware adaptive byte budget.
+    fn pump_disk_phase(&mut self, phase: PumpPhase) {
+        if let Some(parts) = self.disk_parts(None) {
+            parts.disk.pump_phase(&parts.family, phase);
+        }
+    }
+
+    /// Shared `ExecutorOps::background_step_phase` handler for `DiskOwner` executors that already
+    /// pump `PumpPhase::Decode` in `after_emit()`, avoiding duplicate pumps per decode tick while
+    /// accelerating prefill and idle draining.
+    fn background_step_disk_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        match phase {
+            crate::family::executor::BackgroundPhase::Decode => {}
+            crate::family::executor::BackgroundPhase::Prefill => {
+                self.pump_disk_phase(PumpPhase::Prefill);
+            }
+            crate::family::executor::BackgroundPhase::Idle => {
+                self.pump_disk_phase(PumpPhase::Idle);
+            }
         }
     }
 
@@ -2284,5 +2482,505 @@ mod async_promote_tests {
             Some(short_key.len())
         );
         crate::family::kv_disk::cost::set_cost_gate_override_for_test(None);
+    }
+
+    #[test]
+    fn adaptive_pump_budget_scales_by_phase_throughput_contention_memory_and_rollback() {
+        use crate::family::kv_disk::tier::PUMP_EMIT_MIN_BYTES;
+        use crate::family::kv_disk::{
+            AdaptivePumpInputs, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, PumpPhase,
+            adaptive_pump_budget,
+        };
+        use crate::family::mem::resource_cost::ContentionState;
+
+        let fast_idle = AdaptivePumpInputs {
+            write_bps: 2.0 * 1024.0 * 1024.0 * 1024.0,
+            contention: ContentionState::Idle,
+            memory_short: false,
+            adaptive_enabled: true,
+        };
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Decode, fast_idle),
+            PUMP_EMIT_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Prefill, fast_idle),
+            PUMP_PREFILL_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Idle, fast_idle),
+            PUMP_IDLE_BYTES
+        );
+
+        // Healthy APFS NVMe (~350 MiB/s startup write probe) keeps full 64 MiB Prefill/Idle and
+        // 4 MiB Decode; slower drives (< 125 MiB/s) step down while preserving >= 1 MiB Decode.
+        let apfs_idle = AdaptivePumpInputs {
+            write_bps: 350.0 * 1024.0 * 1024.0,
+            ..fast_idle
+        };
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Decode, apfs_idle),
+            PUMP_EMIT_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Prefill, apfs_idle),
+            PUMP_PREFILL_BYTES
+        );
+        let slow_idle = AdaptivePumpInputs {
+            write_bps: 80.0 * 1024.0 * 1024.0,
+            ..fast_idle
+        };
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Decode, slow_idle),
+            PUMP_EMIT_MIN_BYTES
+        );
+        let slow_prefill = adaptive_pump_budget(PumpPhase::Prefill, slow_idle);
+        assert!(
+            (PUMP_EMIT_BYTES..PUMP_PREFILL_BYTES).contains(&slow_prefill),
+            "slow drive should pace prefill budget: got {slow_prefill}"
+        );
+
+        // Contention and degradation reduce all phases dynamically while keeping decode >= 1 MiB.
+        let moderate = AdaptivePumpInputs {
+            contention: ContentionState::Moderate,
+            ..fast_idle
+        };
+        assert_eq!(adaptive_pump_budget(PumpPhase::Decode, moderate), 2 << 20);
+        assert_eq!(adaptive_pump_budget(PumpPhase::Prefill, moderate), 32 << 20);
+        assert_eq!(adaptive_pump_budget(PumpPhase::Idle, moderate), 32 << 20);
+
+        let degraded = AdaptivePumpInputs {
+            contention: ContentionState::Degraded,
+            memory_short: true,
+            ..fast_idle
+        };
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Decode, degraded),
+            PUMP_EMIT_MIN_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Prefill, degraded),
+            PUMP_EMIT_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Idle, degraded),
+            PUMP_EMIT_BYTES
+        );
+
+        // Rollback (`adaptive_enabled = false`) restores fixed 4 MiB emission across all phases.
+        let rollback = AdaptivePumpInputs {
+            adaptive_enabled: false,
+            ..fast_idle
+        };
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Decode, rollback),
+            PUMP_EMIT_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Prefill, rollback),
+            PUMP_EMIT_BYTES
+        );
+        assert_eq!(
+            adaptive_pump_budget(PumpPhase::Idle, rollback),
+            PUMP_EMIT_BYTES
+        );
+    }
+
+    #[test]
+    fn adaptive_ring_checkout_scales_with_f3d_rate_contention_peer_reserve_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let fast_dir = dir.path().join("fast");
+        let resolved_fast = Resolved {
+            dir: fast_dir,
+            quota_bytes: 128 * 1024 * 1024,
+            host_bytes: None,
+        };
+        let fast_disk =
+            crate::family::kv_disk::with_test_probe_rate(1_500.0 * 1024.0 * 1024.0, || {
+                HostStoreDisk::open("ring-fast", &resolved_fast, "test", &load_id(), 4)
+            })
+            .expect("open fast disk");
+
+        // Single-session fast NVMe gets full 4 rings; active write yields 1 ring (-> 3).
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 32 << 20, false, false, None, true),
+            4
+        );
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 32 << 20, true, false, None, true),
+            3
+        );
+        // Pooled multi-session reserves 1 ring for an immediate competing peer (-> 3 solo).
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 32 << 20, false, true, None, true),
+            3
+        );
+        // Small entry (< 16 MiB) or single object uses 1 ring.
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 4 << 20, false, false, None, true),
+            1
+        );
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(1, 32 << 20, false, false, None, true),
+            1
+        );
+        // Rollback forces 1 ring.
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 32 << 20, false, false, None, false),
+            1
+        );
+        // Runtime degradation clamps immediately to 1 ring.
+        fast_disk.tier.cache.set_runtime_degraded(true);
+        assert_eq!(
+            fast_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 32 << 20, false, false, None, true),
+            1
+        );
+        fast_disk.tier.cache.set_runtime_degraded(false);
+
+        // Moderate drive (400 MiB/s calibrated read) checks out 2 rings when idle, 1 ring when
+        // writing; fast APFS NVMe with 480 MiB/s write probe (2.2x read prior = 1056 MiB/s) checks
+        // out 4 rings solo; slow SLC-cached OEM drive (174 MiB/s calibrated read) clamps to 1 ring.
+        let med_dir = dir.path().join("med");
+        let resolved_med = Resolved {
+            dir: med_dir,
+            quota_bytes: 128 * 1024 * 1024,
+            host_bytes: None,
+        };
+        let med_disk =
+            crate::family::kv_disk::with_test_probe_rate(480.0 * 1024.0 * 1024.0, || {
+                HostStoreDisk::open("ring-med", &resolved_med, "test", &load_id(), 4)
+            })
+            .expect("open med disk");
+        assert_eq!(
+            med_disk
+                .tier
+                .cache
+                .select_async_read_rings(8, 32 << 20, false, false, None, true),
+            4
+        );
+        assert_eq!(
+            med_disk.tier.cache.select_async_read_rings(
+                8,
+                32 << 20,
+                false,
+                false,
+                Some(400.0 * 1024.0 * 1024.0),
+                true,
+            ),
+            2
+        );
+        assert_eq!(
+            med_disk.tier.cache.select_async_read_rings(
+                8,
+                32 << 20,
+                true,
+                false,
+                Some(400.0 * 1024.0 * 1024.0),
+                true,
+            ),
+            1
+        );
+        assert_eq!(
+            med_disk.tier.cache.select_async_read_rings(
+                8,
+                32 << 20,
+                false,
+                false,
+                Some(174.0 * 1024.0 * 1024.0),
+                true,
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn multi_ring_async_promote_competing_readers_cancel_fallback_and_pump_phase() {
+        const MULTI_OBJECTS: usize = 8;
+        const OBJ_BYTES: usize = 2 << 20; // 8 * 2 MiB = 16 MiB (>= PARALLEL_READ_MIN_BYTES)
+
+        struct MultiObjFamily {
+            avail_override: Option<u64>,
+        }
+
+        impl HostFamily for MultiObjFamily {
+            type Snapshot = TestSnap;
+            type Path = u8;
+            type Landing = Vec<u8>;
+
+            fn host_available(&self) -> Option<u64> {
+                self.avail_override
+            }
+
+            fn view(&self, snapshot: &TestSnap) -> Option<SnapshotView> {
+                Some(SnapshotView {
+                    positions: snapshot.positions,
+                    bytes: snapshot.data.len() as u64,
+                    slot: Rc::clone(&snapshot.data) as Rc<dyn SlotBytes>,
+                })
+            }
+
+            fn layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
+                let mut objects = Vec::with_capacity(MULTI_OBJECTS);
+                let mut roles = Vec::with_capacity(MULTI_OBJECTS);
+                for idx in 0..MULTI_OBJECTS {
+                    objects.push(vec![Run {
+                        slab: idx * OBJ_BYTES,
+                        bytes: OBJ_BYTES,
+                    }]);
+                    roles.push(ObjectRole::Pages);
+                }
+                Ok(SlabLayout { objects, roles })
+            }
+
+            fn begin_landing(
+                &mut self,
+                _tier: &mut DiskTier,
+                _positions: usize,
+                layout: &SlabLayout,
+            ) -> Result<Vec<u8>, EngError> {
+                vec_landing("multi-ring-test", layout, None)
+            }
+
+            fn place(
+                &self,
+                landing: &mut Vec<u8>,
+                slab: usize,
+                part: &[u8],
+            ) -> Result<(), EngError> {
+                place_in_vec(landing, slab, part)
+            }
+
+            fn finish_landing(
+                &mut self,
+                landing: Vec<u8>,
+                positions: usize,
+            ) -> Result<TestSnap, EngError> {
+                Ok(TestSnap {
+                    positions,
+                    data: Rc::new(landing),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = Resolved {
+            dir: dir.path().join("kv-multi-ring"),
+            quota_bytes: 256 * 1024 * 1024,
+            host_bytes: None,
+        };
+        let mut disk =
+            crate::family::kv_disk::with_test_probe_rate(1_500.0 * 1024.0 * 1024.0, || {
+                HostStoreDisk::open("multi-ring", &resolved, "test", &load_id(), 4)
+            })
+            .expect("open disk");
+        let mut family = MultiObjFamily {
+            avail_override: Some(512 * 1024 * 1024),
+        };
+
+        // Verify phase-aware adaptive pump budgets driven by F3d + ResourceCostEstimator.
+        let decode_budget = disk.compute_adaptive_pump_budget(&family, PumpPhase::Decode);
+        let prefill_budget = disk.compute_adaptive_pump_budget(&family, PumpPhase::Prefill);
+        let idle_budget = disk.compute_adaptive_pump_budget(&family, PumpPhase::Idle);
+        assert!(decode_budget <= crate::family::kv_disk::PUMP_EMIT_BYTES);
+        assert!(
+            prefill_budget > decode_budget && idle_budget > decode_budget,
+            "expected prefill ({prefill_budget}) and idle ({idle_budget}) > decode ({decode_budget})"
+        );
+        disk.tier.cache.set_runtime_degraded(true);
+        let degraded_prefill = disk.compute_adaptive_pump_budget(&family, PumpPhase::Prefill);
+        assert!(
+            degraded_prefill < prefill_budget,
+            "degraded storage must reduce prefill pump budget ({degraded_prefill} vs {prefill_budget})"
+        );
+        disk.tier.cache.set_runtime_degraded(false);
+
+        // Seed three distinct 16 MiB multi-object entries on disk (distinct bytes per object so
+        // intra-entry deduplication does not collapse objects, and Tip drain so loaded CI hosts
+        // never anti-thrash skip periodic seeding).
+        let total_bytes = MULTI_OBJECTS * OBJ_BYTES;
+        let make_payload = |seed: u8| -> Vec<u8> {
+            (0..total_bytes)
+                .map(|i| {
+                    let obj = (i / OBJ_BYTES) as u8;
+                    ((i.wrapping_mul(31)) as u8)
+                        .wrapping_add(seed)
+                        .wrapping_add(obj.wrapping_mul(17))
+                })
+                .collect()
+        };
+        let k1 = key(MIN_POSITIONS + 16, 101);
+        let k2 = key(MIN_POSITIONS + 16, 202);
+        let k3 = key(MIN_POSITIONS + 16, 303);
+        let p1 = make_payload(11);
+        let p2 = make_payload(22);
+        let p3 = make_payload(33);
+        for (k, p) in [(&k1, &p1), (&k2, &p2), (&k3, &p3)] {
+            let mut st = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+                entries: 4,
+                roots: 0,
+            });
+            assert!(
+                st.save_loaded(
+                    k,
+                    *k.last().unwrap(),
+                    0u8,
+                    SaveKind::Tip,
+                    TestSnap {
+                        positions: k.len() - 1,
+                        data: Rc::new(p.clone()),
+                    },
+                )
+                .unwrap()
+            );
+            disk.drain_within(&family, &st, &|_, _| Duration::from_secs(60));
+            assert!(disk.tier.cache.has_exact(k), "seeded entry must be on disk");
+        }
+        assert_eq!(disk.tier.cache.available_rings(), 4);
+
+        // 1. Pooled mode: competing Reader 1 (3 rings) + Reader 2 (1 ring) = 4 global cap, Reader 3 -> Busy.
+        let mut prompt1 = k1.clone();
+        prompt1.extend([901, 902]);
+        let mut prompt2 = k2.clone();
+        prompt2.extend([903, 904]);
+        let mut prompt3 = k3.clone();
+        prompt3.extend([905, 906]);
+        let mut store = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+            entries: 4,
+            roots: 0,
+        });
+
+        let AsyncPromoteStart::Started(id1) = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt1,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected Reader 1 Started");
+        };
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 3);
+        assert_eq!(disk.tier.cache.available_rings(), 1);
+
+        let AsyncPromoteStart::Started(id2) = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt2,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected competing Reader 2 Started immediately via reserved peer ring");
+        };
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 4);
+        assert_eq!(disk.tier.cache.available_rings(), 0);
+
+        assert_eq!(
+            disk.begin_async_promote(
+                &family,
+                &store,
+                &0u8,
+                &prompt3,
+                Arc::new(AtomicBool::new(false)),
+            ),
+            AsyncPromoteStart::Busy
+        );
+
+        // Cancel Reader 1 mid-flight: its 3 rings reclaim immediately while Reader 2 completes cleanly.
+        disk.cancel_async_promote_id(id1);
+        assert_eq!(disk.tier.cache.available_rings(), 3);
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut done2 = false;
+        while !done2 {
+            for (id, ok) in disk.poll_async_promotes(&mut family, &mut store, &0u8) {
+                assert!(ok);
+                if id == id2 {
+                    done2 = true;
+                }
+            }
+            if !done2 {
+                assert!(Instant::now() < deadline, "Reader 2 timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(disk.tier.cache.available_rings(), 4);
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 0);
+        assert_eq!(store.longest_candidate_len(&prompt2, &0u8), Some(k2.len()));
+
+        // 2. Single-session mode: solo reader checks out all 4 rings and returns all 4 on completion
+        // (resetting any slow unoptimized-debug SHA-256 EWMA from Reader 2 above so debug and
+        // release builds exercise the exact fast-NVMe 4-ring path deterministically).
+        disk.ewma_read_bytes_per_ms = None;
+        disk.degraded_read_streak = 0;
+        disk.tier.cache.set_runtime_degraded(false);
+        disk.set_single_session_mode(true);
+        let AsyncPromoteStart::Started(id_solo) = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt1,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected single-session solo reader Started");
+        };
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 4);
+        assert_eq!(disk.tier.cache.available_rings(), 0);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut done_solo = false;
+        while !done_solo {
+            for (id, ok) in disk.poll_async_promotes(&mut family, &mut store, &0u8) {
+                assert!(ok);
+                if id == id_solo {
+                    done_solo = true;
+                }
+            }
+            if !done_solo {
+                assert!(Instant::now() < deadline, "solo reader timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(disk.tier.cache.available_rings(), 4);
+        assert_eq!(store.longest_candidate_len(&prompt1, &0u8), Some(k1.len()));
+
+        // 3. Synchronous promote fallback cancels any active async read, reclaims rings, and succeeds.
+        let mut store_sync = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+            entries: 4,
+            roots: 0,
+        });
+        let _ = disk.begin_async_promote(
+            &family,
+            &store_sync,
+            &0u8,
+            &prompt3,
+            Arc::new(AtomicBool::new(false)),
+        );
+        disk.promote(&mut family, &mut store_sync, &0u8, &prompt3);
+        assert_eq!(disk.tier.cache.available_rings(), 4);
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 0);
+        assert_eq!(
+            store_sync.longest_candidate_len(&prompt3, &0u8),
+            Some(k3.len())
+        );
     }
 }

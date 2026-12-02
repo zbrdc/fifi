@@ -1208,10 +1208,15 @@ fn work_loop<E: ExecutorOps>(
             }
         }
         promoted_ready = kept_ready;
-        // Background work (a disk write-behind) advances by one bounded step per tick while
-        // streams run; with none running the idle wait below drives it.
+        // Background work (a disk write-behind) advances by one phase-appropriate step per tick
+        // while streams run; with none running the idle wait below drives it at idle pace.
         if !slots.is_empty() && executor.background_pending() {
-            executor.background_step();
+            let phase = if slots.iter().any(|slot| slot.ready) {
+                crate::family::executor::BackgroundPhase::Decode
+            } else {
+                crate::family::executor::BackgroundPhase::Prefill
+            };
+            executor.background_step_phase(phase);
             if !executor.background_pending() {
                 sync_prefix_catalog(shared, executor);
             }
@@ -1432,7 +1437,9 @@ fn work_loop<E: ExecutorOps>(
                 coalesce_fallback,
             ) = if h2d_restoring.is_none() && !promoted_ready.is_empty() {
                 let dp = promoted_ready.pop_front().expect("non-empty");
-                (dp.job, dp.ticket, dp.reserve, false, true, false, false, false)
+                (
+                    dp.job, dp.ticket, dp.reserve, false, true, false, false, false,
+                )
             } else if let Some(ready) = coalesce_ready.pop_front() {
                 (
                     ready.job,
@@ -1617,8 +1624,9 @@ fn work_loop<E: ExecutorOps>(
                         warm,
                         executor.prefix_limits().entries,
                         coalesce_cfg,
-                    ) && let Some(leader) =
-                        slots.iter_mut().find(|slot| slot.slot_id == matched.leader_id)
+                    ) && let Some(leader) = slots
+                        .iter_mut()
+                        .find(|slot| slot.slot_id == matched.leader_id)
                     {
                         if leader.cursor < matched.shared_len {
                             crate::sched::coalesce::inject_save_point(
@@ -1688,10 +1696,7 @@ fn work_loop<E: ExecutorOps>(
                     slot.reserve = reserve;
                     if from_coalesce && !coalesce_fallback && slot.cursor > 0 {
                         TickCounters::add(&shared.ticks.coalesced_followers, 1);
-                        TickCounters::add(
-                            &shared.ticks.coalesced_tokens_saved,
-                            slot.cursor as u64,
-                        );
+                        TickCounters::add(&shared.ticks.coalesced_tokens_saved, slot.cursor as u64);
                     }
                     slot.slot_id = next_slot_id;
                     next_slot_id = next_slot_id.wrapping_add(1);
@@ -2090,9 +2095,7 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let cursor = slots[index].cursor;
                 let leader_id = slots[index].slot_id;
-                let has_waiters = coalesce_waiting
-                    .iter()
-                    .any(|w| w.leader_id == leader_id);
+                let has_waiters = coalesce_waiting.iter().any(|w| w.leader_id == leader_id);
                 let called = Instant::now();
                 let result = prefill_pieces(
                     executor,

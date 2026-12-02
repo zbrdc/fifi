@@ -248,7 +248,8 @@ impl FlintExecutor {
             legacy_load.as_ref(),
             PREFIX_STORE_LIMITS.roots + PREFIX_STORE_LIMITS.entries,
         );
-        if self.disk.is_some() {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.set_single_session_mode(true);
             match frame_rows {
                 Some(rows) => eprintln!(
                     "{TIER_LABEL}: kv disk snapshot format: step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates whole-layer v2 entries)"

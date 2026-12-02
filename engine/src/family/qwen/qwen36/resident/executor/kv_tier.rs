@@ -401,7 +401,8 @@ impl Q36Executor {
             legacy_load.as_ref(),
             limits.roots + limits.entries,
         );
-        if self.disk.is_some() {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.set_single_session_mode(self.max_seqs <= 1);
             let format_desc = match (canonical, frame_rows) {
                 (true, Some(rows)) => format!(
                     "step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates compatible v1 entries)"

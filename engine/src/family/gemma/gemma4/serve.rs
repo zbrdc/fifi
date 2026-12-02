@@ -123,8 +123,7 @@ mod device {
             executor::{ExecutorOps, GenerationState},
             host_store::{HostStorePlan, largest_entry_bytes},
             kv_disk::{
-                self as kv_cache, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings,
-                PUMP_EMIT_BYTES,
+                self as kv_cache, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
             },
             qwen::flash_next::factory::StartedEngine,
             seq_plan::{SeqInputs, plan_seqs},
@@ -570,15 +569,23 @@ mod device {
             })
         }
 
+        fn after_emit(&mut self) -> Result<()> {
+            self.pump_disk_phase(PumpPhase::Decode);
+            Ok(())
+        }
+
         /// Whether the disk tier has saves the engine thread should advance while it waits.
         fn background_pending(&self) -> bool {
             DiskOwner::disk_pending(self)
         }
 
-        /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which a
-        /// batching worker makes between ticks and an idle one every 2 ms.
+        /// Advances pending spill writes at idle pace when no request is active.
         fn background_step(&mut self) {
-            self.pump_disk(PUMP_EMIT_BYTES);
+            self.pump_disk_phase(PumpPhase::Idle);
+        }
+
+        fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+            self.background_step_disk_phase(phase);
         }
 
         /// A graceful stop: cancels any in-flight async promotion and writes the tips that exist

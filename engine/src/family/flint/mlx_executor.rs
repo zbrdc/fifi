@@ -12,7 +12,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
-        kv_disk::{DiskOwner, HostStoreDisk, PUMP_EMIT_BYTES, PUMP_PREFILL_BYTES},
+        kv_disk::{DiskOwner, HostStoreDisk, PumpPhase},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
@@ -785,7 +785,7 @@ impl ExecutorOps for FlintExecutor {
             let rows = (st.state.pos as usize).saturating_sub(before);
             self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
         }
-        self.pump_disk(PUMP_PREFILL_BYTES);
+        self.pump_disk_phase(PumpPhase::Prefill);
         outcome
     }
 
@@ -829,6 +829,7 @@ impl ExecutorOps for FlintExecutor {
         } else {
             let rows = (st.state.pos as usize).saturating_sub(before);
             self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
+            self.pump_disk_phase(PumpPhase::Prefill);
             Ok(PrefillPairOutcome::Completed)
         }
     }
@@ -948,12 +949,21 @@ impl ExecutorOps for FlintExecutor {
         restored
     }
 
+    fn after_emit(&mut self) -> Result<()> {
+        self.pump_disk_phase(PumpPhase::Decode);
+        Ok(())
+    }
+
     fn background_pending(&self) -> bool {
         self.disk_pending()
     }
 
     fn background_step(&mut self) {
-        self.pump_disk(PUMP_EMIT_BYTES);
+        self.pump_disk_phase(PumpPhase::Idle);
+    }
+
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        self.background_step_disk_phase(phase);
     }
 
     fn background_drain(&mut self) {

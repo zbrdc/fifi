@@ -232,6 +232,14 @@ impl ExecutorOps for QwenResidentStep<'_> {
         self.pump_disk_idle();
     }
 
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        match phase {
+            crate::family::executor::BackgroundPhase::Decode => {}
+            crate::family::executor::BackgroundPhase::Prefill => self.pump_disk_prefill(),
+            crate::family::executor::BackgroundPhase::Idle => self.background_step(),
+        }
+    }
+
     fn background_drain(&mut self) {
         if let Err(error) = self.complete_prefix_save() {
             self.note_background_error("at shutdown", &error);

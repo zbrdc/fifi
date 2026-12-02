@@ -23,7 +23,7 @@ use crate::{
         decode_step::run_report::prefix_lookup,
         executor::{AsyncDiskPromoteStart, ExecutorOps, GenerationState},
         kv_disk::{
-            AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PUMP_EMIT_BYTES,
+            AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
         },
         pooled_sessions::{PartHost, PooledSession, PooledSessions},
         sampler::Sampler,
@@ -526,12 +526,21 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         Ok(covered)
     }
 
+    fn after_emit(&mut self) -> Result<(), EngError> {
+        self.pump_disk_phase(PumpPhase::Decode);
+        Ok(())
+    }
+
     fn background_pending(&self) -> bool {
         DiskOwner::disk_pending(self)
     }
 
     fn background_step(&mut self) {
-        self.pump_disk(PUMP_EMIT_BYTES);
+        self.pump_disk_phase(PumpPhase::Idle);
+    }
+
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        self.background_step_disk_phase(phase);
     }
 
     fn background_drain(&mut self) {
@@ -2798,7 +2807,11 @@ mod tests {
             let io = engine.step_ref().device_ref().shortlist_io();
             io.stream.synchronize().expect("final sync");
             io.ctx.drain_alloc_cache().expect("final drain");
-            assert_eq!(io.ctx.live_bytes(), base_live, "final LIVE_BYTES drift != 0");
+            assert_eq!(
+                io.ctx.live_bytes(),
+                base_live,
+                "final LIVE_BYTES drift != 0"
+            );
             let free = io.ctx.memory_info().expect("final free VRAM").free as u64;
             let (pid_mib, apps) = query_pid_and_external_vram();
             (free, pid_mib, apps)
@@ -3587,9 +3600,7 @@ mod tests {
         // for Session B delta + decode so concurrent 256K fits exactly within natural `ceiling`.
         let full_ctx = requested_ctx.min((ceiling.saturating_sub(2_048) / CHUNK) * CHUNK);
         let root_tokens = 4_096usize.min(full_ctx / 4).max(CHUNK);
-        let fork_tokens = full_ctx
-            .saturating_sub(6 * CHUNK)
-            .max(root_tokens + CHUNK);
+        let fork_tokens = full_ctx.saturating_sub(6 * CHUNK).max(root_tokens + CHUNK);
         assert!(
             root_tokens < fork_tokens && fork_tokens < full_ctx,
             "invalid hierarchy root={root_tokens} fork={fork_tokens} full={full_ctx} ceiling={ceiling}"
@@ -3661,8 +3672,7 @@ mod tests {
         let prompt_a = make_prompt(97, 512);
 
         let mut peak_vram_used_bytes = vram_total.saturating_sub(vram_free_after_load);
-        let sample_peak = |eng: &PooledSessions<PooledStepHost<Raon1Device>>,
-                           peak: &mut u64| {
+        let sample_peak = |eng: &PooledSessions<PooledStepHost<Raon1Device>>, peak: &mut u64| {
             if let Some(free) = eng.step_ref().device_ref().free_device_bytes() {
                 *peak = (*peak).max(vram_total.saturating_sub(free));
             }
@@ -3676,10 +3686,12 @@ mod tests {
             .expect("cold reset");
         ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip).expect("cold prefill");
         let mut g_cold = greedy_gen(&bundle, decode_steps);
-        let first_cold = ExecutorOps::decode(&mut engine, &mut s_b, &mut g_cold).expect("cold tok1");
+        let first_cold =
+            ExecutorOps::decode(&mut engine, &mut s_b, &mut g_cold).expect("cold tok1");
         let cold_ttft_ms = cold_t0.elapsed().as_secs_f64() * 1_000.0;
         let cold_energy_j = energy_meter.delta_joules(cold_e0);
-        let cold_prefill_tok_s = (prompt_t2_strip.len() as f64) / (cold_ttft_ms / 1_000.0).max(1e-6);
+        let cold_prefill_tok_s =
+            (prompt_t2_strip.len() as f64) / (cold_ttft_ms / 1_000.0).max(1e-6);
         let cold_mean_power_w = cold_energy_j.map(|j| j / (cold_ttft_ms / 1_000.0).max(1e-6));
         sample_peak(&engine, &mut peak_vram_used_bytes);
         let mut ref_t2_strip = first_cold.tokens;
@@ -3735,7 +3747,8 @@ mod tests {
         let mut solo_steady_t0: Option<Instant> = None;
         while got_a_base.len() < sibling_decode_steps as usize {
             let t0 = Instant::now();
-            let b = ExecutorOps::decode(&mut engine, &mut s_a, &mut g_a_base).expect("solo A decode");
+            let b =
+                ExecutorOps::decode(&mut engine, &mut s_a, &mut g_a_base).expect("solo A decode");
             let dt = t0.elapsed().as_secs_f64() * 1_000.0;
             if !got_a_base.is_empty() {
                 if solo_steady_t0.is_none() {
@@ -3860,7 +3873,10 @@ mod tests {
             let restore_only_ms = t0.elapsed().as_secs_f64() * 1_000.0;
             assert_eq!(r, prompt_t1.len());
             assert_eq!(
-                ExecutorOps::prefix_report(&engine).expect("c1 rep").tier.source,
+                ExecutorOps::prefix_report(&engine)
+                    .expect("c1 rep")
+                    .tier
+                    .source,
                 PrefixSource::Disk
             );
             ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r..]).expect("c1 delta");
@@ -3926,7 +3942,10 @@ mod tests {
             let restore_only_ms = t0.elapsed().as_secs_f64() * 1_000.0;
             assert_eq!(r, prompt_t1.len());
             assert_eq!(
-                ExecutorOps::prefix_report(&engine).expect("c2 rep").tier.source,
+                ExecutorOps::prefix_report(&engine)
+                    .expect("c2 rep")
+                    .tier
+                    .source,
                 PrefixSource::Disk
             );
             ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r..]).expect("c2 B delta");
@@ -4034,7 +4053,11 @@ mod tests {
             let partial = decode_exact_steps(&mut engine, &mut s_b, &bundle, 4);
             let ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
             let energy_j = energy_meter.delta_joules(e0);
-            assert_eq!(partial, ref_t2_strip[..4], "cycle 3 pre-cancel exact parity");
+            assert_eq!(
+                partial,
+                ref_t2_strip[..4],
+                "cycle 3 pre-cancel exact parity"
+            );
             assert!(engine.step_ref().device_ref().token_step_replayed());
 
             let anchors_before_cancel = engine.step_ref().park_store_anchor_count_for_test();
@@ -4126,7 +4149,10 @@ mod tests {
             "subsequent restore must hit newly healed TurnPreThink on NVMe"
         );
         assert_eq!(
-            ExecutorOps::prefix_report(&engine).expect("healed rep").tier.source,
+            ExecutorOps::prefix_report(&engine)
+                .expect("healed rep")
+                .tier
+                .source,
             PrefixSource::Disk
         );
         ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_t2_strip[r_healed..])
@@ -4146,7 +4172,8 @@ mod tests {
         let r_root = ExecutorOps::restore_prefix(&mut engine, &mut s_b, &prompt_root_sib)
             .expect("root sib restore");
         assert_eq!(r_root, root.len());
-        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_root_sib[r_root..]).expect("root delta");
+        ExecutorOps::prefill(&mut engine, &mut s_b, &prompt_root_sib[r_root..])
+            .expect("root delta");
         let got_root = decode_exact_steps(&mut engine, &mut s_b, &bundle, decode_steps);
         let root_nvme_ttft_ms = root_t0.elapsed().as_secs_f64() * 1_000.0;
         assert_eq!(got_root, ref_root_sib, "Root sibling exact parity");
@@ -4453,14 +4480,16 @@ mod tests {
                 .expect("bw cold reset");
             ExecutorOps::prefill(&mut engine, &mut s1, &prompt_bw_t2).expect("bw cold prefill");
             let mut g_cold = greedy_gen(&bundle, decode_steps);
-            let first = ExecutorOps::decode(&mut engine, &mut s1, &mut g_cold).expect("bw cold tok1");
+            let first =
+                ExecutorOps::decode(&mut engine, &mut s1, &mut g_cold).expect("bw cold tok1");
             cold_bw_ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
             cold_bw_energy_j = energy_meter.delta_joules(e0);
             cold_bw_prefill_tok_s =
                 (prompt_bw_t2.len() as f64) / (cold_bw_ttft_ms / 1_000.0).max(1e-6);
             let mut ref_bw = first.tokens;
             while ref_bw.len() < decode_steps as usize {
-                let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g_cold).expect("bw cold dec");
+                let b =
+                    ExecutorOps::decode(&mut engine, &mut s1, &mut g_cold).expect("bw cold dec");
                 ref_bw.extend_from_slice(&b.tokens);
                 if b.finish.is_some() {
                     break;
@@ -4475,7 +4504,8 @@ mod tests {
             engine
                 .reset_for_request(&mut s1, prompt_bw_t1.len(), Some(decode_steps), true)
                 .expect("bw save reset");
-            below_wm_alloc_pct = (natural_ceiling - engine.pool_free_cells()) * 100 / natural_ceiling;
+            below_wm_alloc_pct =
+                (natural_ceiling - engine.pool_free_cells()) * 100 / natural_ceiling;
             assert!(
                 below_wm_alloc_pct < 85,
                 "below-watermark test must sit < 85%; got {below_wm_alloc_pct}%"
@@ -4534,7 +4564,8 @@ mod tests {
             warm_skip_energy_j = energy_meter.delta_joules(we0);
             let mut got_warm = first_warm.tokens;
             while got_warm.len() < decode_steps as usize {
-                let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g_warm).expect("bw warm dec");
+                let b =
+                    ExecutorOps::decode(&mut engine, &mut s1, &mut g_warm).expect("bw warm dec");
                 got_warm.extend_from_slice(&b.tokens);
                 if b.finish.is_some() {
                     break;
@@ -4668,8 +4699,8 @@ mod tests {
             engine
                 .reset_for_request(&mut s1, prompt_r2.len(), Some(decode_steps), true)
                 .expect("restart run2 reset");
-            let r_rest =
-                ExecutorOps::restore_prefix(&mut engine, &mut s1, &prompt_r2).expect("restart load");
+            let r_rest = ExecutorOps::restore_prefix(&mut engine, &mut s1, &prompt_r2)
+                .expect("restart load");
             restart_restore_only_ms = rt0.elapsed().as_secs_f64() * 1_000.0;
             assert_eq!(
                 r_rest,
@@ -4692,8 +4723,8 @@ mod tests {
             restart_energy_j = energy_meter.delta_joules(re0);
             let mut got_rest = first_rest.tokens;
             while got_rest.len() < decode_steps as usize {
-                let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g_rest)
-                    .expect("restart dec");
+                let b =
+                    ExecutorOps::decode(&mut engine, &mut s1, &mut g_rest).expect("restart dec");
                 got_rest.extend_from_slice(&b.tokens);
                 if b.finish.is_some() {
                     break;
@@ -4891,7 +4922,10 @@ mod tests {
                 let restore_wall_ms = t0.elapsed().as_secs_f64() * 1_000.0;
                 assert_eq!(r, prompt_t1.len());
                 assert_eq!(
-                    ExecutorOps::prefix_report(&engine).expect("rep").tier.source,
+                    ExecutorOps::prefix_report(&engine)
+                        .expect("rep")
+                        .tier
+                        .source,
                     PrefixSource::Disk
                 );
                 let stages = tel.last_restore_stages();

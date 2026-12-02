@@ -99,6 +99,15 @@ pub(crate) enum PrefillPairOutcome {
     Cancelled,
 }
 
+/// Execution phase passed to [`ExecutorOps::background_step_phase`] so background disk
+/// write-behind can match its emission budget to decode, prefill, or idle ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundPhase {
+    Decode,
+    Prefill,
+    Idle,
+}
+
 /// Opt-out switch for non-blocking asynchronous NVMe promotion + copy-stream H2D restoration
 /// (default ON; set `FIFI_ASYNC_DISK_PROMOTE=0`/`false`/`off`/`no` for synchronous rollback).
 pub(crate) const ASYNC_DISK_PROMOTE_VAR: &str = "FIFI_ASYNC_DISK_PROMOTE";
@@ -111,9 +120,8 @@ pub(crate) fn async_disk_promote_enabled() -> bool {
 /// Default off; emits one compact JSON line per save/restore splitting match vs state restore.
 pub(crate) fn prefix_restore_timing_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("FIFI_PREFIX_RESTORE_TIMING").is_some_and(|v| v == "1")
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("FIFI_PREFIX_RESTORE_TIMING").is_some_and(|v| v == "1"))
 }
 
 /// Outcome of attempting to start an asynchronous background NVMe promotion for a prompt.
@@ -395,6 +403,11 @@ pub(crate) trait ExecutorOps {
     /// Advances the background work by one bounded step. The worker calls it between jobs, never
     /// during one.
     fn background_step(&mut self) {}
+    /// Phase-aware variant of [`Self::background_step`] used by batching workers so active decode
+    /// ticks protect inter-token latency while prefill and idle ticks drain spills rapidly.
+    fn background_step_phase(&mut self, _phase: BackgroundPhase) {
+        self.background_step();
+    }
     /// Finishes the background work before the engine thread ends, within a bound.
     fn background_drain(&mut self) {}
     /// True when this executor persists prefix snapshots to a durable disk tier (`kv_disk`).
@@ -844,6 +857,13 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             disk_tier.pump_background(PUMP_IDLE_BYTES);
         }
         self.step.idle_work_step();
+    }
+
+    fn background_step_phase(&mut self, phase: BackgroundPhase) {
+        match phase {
+            BackgroundPhase::Decode => {}
+            BackgroundPhase::Prefill | BackgroundPhase::Idle => self.background_step(),
+        }
     }
 
     fn background_drain(&mut self) {
@@ -1684,6 +1704,13 @@ where
         match self {
             Self::Plain(a) => a.background_step(),
             Self::Spec(b) => b.background_step(),
+        }
+    }
+
+    fn background_step_phase(&mut self, phase: BackgroundPhase) {
+        match self {
+            Self::Plain(a) => a.background_step_phase(phase),
+            Self::Spec(b) => b.background_step_phase(phase),
         }
     }
 

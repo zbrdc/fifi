@@ -69,7 +69,7 @@
 
 mod kv_tier;
 
-use crate::family::kv_disk::{DiskOwner, PUMP_EMIT_BYTES};
+use crate::family::kv_disk::{DiskOwner, PumpPhase};
 
 use super::attn::growth_bytes;
 use super::chunk_plan::{ChunkCost, PrefillPlan, PrefillTerms, admitted_chunk};
@@ -1723,6 +1723,7 @@ impl ExecutorOps for Q36Executor {
             let rows = fed_positions(&st.state).saturating_sub(before);
             self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
         }
+        self.pump_disk_phase(PumpPhase::Prefill);
         outcome
     }
 
@@ -1775,6 +1776,7 @@ impl ExecutorOps for Q36Executor {
         }
         let fed = fed_positions(&st.state).saturating_sub(before);
         self.record_prefill_sample_owner(fed, t0.elapsed().as_secs_f64() * 1000.0);
+        self.pump_disk_phase(PumpPhase::Prefill);
         Ok(())
     }
 
@@ -1876,15 +1878,23 @@ impl ExecutorOps for Q36Executor {
         Ok(covered)
     }
 
+    fn after_emit(&mut self) -> Result<()> {
+        self.pump_disk_phase(PumpPhase::Decode);
+        Ok(())
+    }
+
     /// Whether the disk tier has saves the engine thread should advance while it waits.
     fn background_pending(&self) -> bool {
         self.disk_pending()
     }
 
-    /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which a
-    /// batching worker makes between decode ticks and an idle one every 2 ms.
+    /// Advances pending spill writes at idle pace when no request is active.
     fn background_step(&mut self) {
-        self.pump_disk(PUMP_EMIT_BYTES);
+        self.pump_disk_phase(PumpPhase::Idle);
+    }
+
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        self.background_step_disk_phase(phase);
     }
 
     /// A graceful stop: cancels any in-flight async promotion and writes the tips that exist

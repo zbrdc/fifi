@@ -60,8 +60,9 @@ pub(crate) use rows::{cut_rows, pad_rows};
 pub(crate) use slab::SparseCanonicalSlot;
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, ObjectRole, Put, Run, SlabLayout, effective_frame_rows};
 pub(crate) use tier::{
-    DRAIN_OUTCOME_PREFIX, DiskTier, DrainOutcome, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES,
-    PUMP_PREFILL_BYTES, Reason, SlotBytes, Stored, host_memory_is_short, restore_report,
+    AdaptivePumpInputs, DRAIN_OUTCOME_PREFIX, DiskTier, DrainOutcome, Held, Hit, PUMP_EMIT_BYTES,
+    PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, PumpPhase, Reason, SlotBytes, Stored,
+    adaptive_pump_budget, adaptive_pump_enabled, host_memory_is_short, restore_report,
     retry_while_removed, spill_picks, start_line, stop_picks,
 };
 
@@ -110,8 +111,10 @@ const BLOCK_ROWS: u64 = 256;
 const WHOLE_LAYER_PAGE_FLAG: u32 = 0x8000_0000;
 /// Bytes the start-up probe writes to time the disk.
 const PROBE_BYTES: usize = 8 << 20;
-/// Chunks queued between the engine thread and the writer.
-const WRITER_QUEUE: usize = 4;
+/// Chunks queued between the engine thread and the writer (`8 * 8 MiB = 64 MiB` ceiling so
+/// healthy prefill/idle pumps saturate NVMe without stalling, while decode/pressure pumps only
+/// push `1..=4 MiB`).
+const WRITER_QUEUE: usize = 8;
 
 const SCOPE_SEED: &[u8] = b"fifi-kv-scope-v1\0";
 const BILLING_SEED: &[u8] = b"fifi-kv-billing-v1\0";
@@ -565,6 +568,7 @@ pub(crate) struct Candidate {
 pub(crate) struct ReadStats {
     pub(crate) bytes: u64,
     pub(crate) ms: f64,
+    pub(crate) rings_used: usize,
 }
 
 /// Outcome of verifying the in-memory disk index against manifest and object files on disk.
@@ -580,18 +584,43 @@ pub(crate) struct IndexConsistencyReport {
 /// 2 concurrent background NVMe readers. Slower/nearly-full drives stay clamped to 1 reader
 /// so concurrent reads never thrash drive IOPS.
 pub(crate) const CONCURRENT_READ_RATE_FLOOR: f64 = 250.0 * 1024.0 * 1024.0;
+/// Minimum calibrated storage throughput (600 MiB/s) required to check out up to `READ_WORKERS`
+/// parallel `ODirectRing`s for a single large asynchronous read.
+pub(crate) const FAST_PARALLEL_READ_RATE_FLOOR: f64 = 600.0 * 1024.0 * 1024.0;
+/// Minimum entry payload size (16 MiB) before checking out multiple `ODirectRing`s for an
+/// asynchronous read so small entries avoid thread-scope overhead.
+pub(crate) const PARALLEL_READ_MIN_BYTES: usize = 16 << 20;
 
 /// Optional override for maximum concurrent async NVMe readers (`1..=READ_WORKERS`).
 pub(crate) const ASYNC_DISK_MAX_READERS_VAR: &str = "FIFI_ASYNC_DISK_MAX_READERS";
+/// Tri-state override for adaptive multi-ring checkout on async NVMe reads (`=0` rolls back to
+/// single-ring checkout per async read; default enabled on qualified paths).
+pub(crate) const ASYNC_DISK_ADAPTIVE_RINGS_VAR: &str = "FIFI_ASYNC_DISK_ADAPTIVE_RINGS";
+/// Optional explicit upper bound (`1..=READ_WORKERS`) on `ODirectRing`s checked out per async read.
+pub(crate) const ASYNC_DISK_MAX_RINGS_PER_READ_VAR: &str = "FIFI_ASYNC_DISK_MAX_RINGS_PER_READ";
+
+pub(crate) fn adaptive_rings_env_override() -> Option<bool> {
+    let raw = std::env::var(ASYNC_DISK_ADAPTIVE_RINGS_VAR).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn adaptive_rings_enabled() -> bool {
+    adaptive_rings_env_override().unwrap_or(true)
+}
 
 struct AsyncReadFinished {
-    ring: ODirectRing,
+    rings: Vec<ODirectRing>,
     candidate: Candidate,
     result: Result<(Vec<u8>, ReadStats), DiskMiss>,
 }
 
 struct ActiveAsyncRead {
     read_id: u64,
+    checked_out_rings: usize,
     cancel: Arc<AtomicBool>,
     rx: Receiver<AsyncReadFinished>,
     handle: Option<JoinHandle<()>>,
@@ -1418,9 +1447,10 @@ fn probe_direct_io_core(
     } else {
         0
     };
-    let sector_baseline_ms = prior_raw
-        .as_ref()
-        .and_then(|p| p.sector_baseline_ms.filter(|b| b.is_finite() && *b > 0.0 && p.sector_samples > 0));
+    let sector_baseline_ms = prior_raw.as_ref().and_then(|p| {
+        p.sector_baseline_ms
+            .filter(|b| b.is_finite() && *b > 0.0 && p.sector_samples > 0)
+    });
     let degraded_streak = if healthy {
         0
     } else {
@@ -1771,7 +1801,6 @@ impl KvDisk {
     }
 
     /// Persisted observed sustained KV write throughput (bytes/sec) loaded at open, if fresh.
-    #[cfg(test)]
     pub(crate) fn calibrated_write_bps(&self) -> Option<f64> {
         self.calibrated_write_bps
     }
@@ -1794,6 +1823,22 @@ impl KvDisk {
             self.sector_baseline_ms,
             self.is_runtime_degraded(),
         )
+    }
+
+    /// Best current verified read throughput (bytes/sec) from F3d calibration, bounded by the
+    /// live startup probe rate so write-GC-degraded drives do not oversubscribe.
+    pub(crate) fn effective_read_bps(&self) -> f64 {
+        self.calibrated_read_bps
+            .map_or(self.probe_rate, |cal| cal.min(self.probe_rate))
+    }
+
+    /// Best current sustained write throughput (bytes/sec) from live saves, persisted F3d write
+    /// calibration, or startup probe fallback.
+    pub(crate) fn effective_write_bps(&self) -> f64 {
+        match self.write_rate() {
+            (rate, RateSource::Saves) => rate,
+            (probe, RateSource::Probe) => self.calibrated_write_bps.unwrap_or(probe),
+        }
     }
 
     /// Persisted consecutive degraded-read streak carried across short-lived workers.
@@ -2049,6 +2094,93 @@ impl KvDisk {
             )
     }
 
+    /// Total `ODirectRing`s currently checked out across all in-flight asynchronous NVMe reads.
+    pub(crate) fn active_checked_out_rings(&self) -> usize {
+        self.async_reads.iter().map(|r| r.checked_out_rings).sum()
+    }
+
+    /// Free `ODirectRing`s currently available in the local pool.
+    #[cfg(test)]
+    pub(crate) fn available_rings(&self) -> usize {
+        self.rings.len()
+    }
+
+    /// Selects how many `ODirectRing`s (`0..=READ_WORKERS`) to check out for a new asynchronous
+    /// NVMe read of `object_count` objects (`landing_len` bytes), bounded by the global
+    /// `READ_WORKERS` pool and guided by F3d / `ResourceCostEstimator` throughput and contention.
+    pub(crate) fn select_async_read_rings(
+        &self,
+        object_count: usize,
+        landing_len: usize,
+        write_active: bool,
+        reserve_peer_ring: bool,
+        estimator_read_bps: Option<f64>,
+        adaptive_enabled: bool,
+    ) -> usize {
+        let max_readers = self.max_concurrent_async_reads();
+        if self.async_reads.len() >= max_readers || self.rings.is_empty() {
+            return 0;
+        }
+        if !adaptive_enabled || object_count <= 1 || landing_len < PARALLEL_READ_MIN_BYTES {
+            return 1;
+        }
+        // Any drive with runtime degradation or a slow/GC-recovering startup write probe stays
+        // strictly clamped to 1 ring so parallel reads never thrash drive IOPS.
+        if self.is_runtime_degraded() || self.probe_rate < CONCURRENT_READ_RATE_FLOOR {
+            return 1;
+        }
+        // Distinguish read capacity from the single-stream 8 MiB fsynced startup write probe
+        // (e.g., Apple Silicon APFS F_NOCACHE write probe ~480 MiB/s vs >1.5 GB/s parallel reads):
+        // prefer live estimator / F3d calibrated read throughput, falling back to the 2.2x write
+        // probe read prior used by HostStoreDisk::open.
+        let read_capacity_bps = estimator_read_bps
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .or(self.calibrated_read_bps)
+            .unwrap_or(self.probe_rate * 2.2);
+        if read_capacity_bps < CONCURRENT_READ_RATE_FLOOR {
+            return 1;
+        }
+        let mut target = if read_capacity_bps >= FAST_PARALLEL_READ_RATE_FLOOR {
+            READ_WORKERS
+        } else {
+            2
+        };
+        if write_active {
+            target = if read_capacity_bps >= FAST_PARALLEL_READ_RATE_FLOOR {
+                target.saturating_sub(1).max(2)
+            } else {
+                1
+            };
+        }
+        if let Ok(raw) = std::env::var(ASYNC_DISK_MAX_RINGS_PER_READ_VAR)
+            && let Ok(cap) = raw.trim().parse::<usize>()
+        {
+            target = target.min(cap.clamp(1, READ_WORKERS));
+        }
+        let available = self.rings.len();
+        // When pooled multi-session concurrency can admit a second concurrent async restore,
+        // reserve 1 ring for an incoming peer so competing restores start immediately instead of
+        // waiting behind a solo reader while keeping global ring ownership <= READ_WORKERS.
+        let reserve = usize::from(
+            reserve_peer_ring && max_readers > 1 && self.async_reads.is_empty() && available > 1,
+        );
+        let usable = available.saturating_sub(reserve).max(1);
+        target.min(usable).min(object_count).max(1)
+    }
+
+    fn replenish_rings(&mut self) {
+        while self.rings.len() + self.active_checked_out_rings() < READ_WORKERS {
+            match ODirectRing::new(
+                NonZeroUsize::MIN,
+                NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
+                aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+            ) {
+                Ok(ring) => self.rings.push(ring),
+                Err(_) => break,
+            }
+        }
+    }
+
     /// Longest persisted key of this load that is a prefix of (or equal to) `key`.
     pub(crate) fn longest_stored_prefix_len(&self, key: &[u32]) -> usize {
         let state = self.shared.lock();
@@ -2257,8 +2389,11 @@ impl KvDisk {
 
     /// Starts an asynchronous background NVMe read + SHA-256 verification into a freshly allocated
     /// host `Vec<u8>` laid out by `shape`, keeping both page-faulting and disk I/O off the caller
-    /// thread. Returns `Ok(read_id)` when started, or `Err(DiskMiss::Refused)` if the drive's
-    /// concurrent reader cap (`max_concurrent_async_reads()`) is full.
+    /// thread. Checks out `1..=READ_WORKERS` `ODirectRing`s adaptively based on F3d / estimator
+    /// throughput, contention, and competing-reader reservation. Returns `Ok(read_id)` when
+    /// started, or `Err(DiskMiss::Refused)` if the drive's concurrent reader cap
+    /// (`max_concurrent_async_reads()`) is full.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_async_read_slab(
         &mut self,
         candidate: Candidate,
@@ -2266,19 +2401,29 @@ impl KvDisk {
         shape: SlabLayout,
         landing_len: usize,
         cancel: Arc<AtomicBool>,
+        write_active: bool,
+        reserve_peer_ring: bool,
+        estimator_read_bps: Option<f64>,
     ) -> Result<u64, DiskMiss> {
-        if self.async_reads.len() >= self.max_concurrent_async_reads() || self.rings.is_empty() {
+        let ring_count = self.select_async_read_rings(
+            shape.objects.len(),
+            landing_len,
+            write_active,
+            reserve_peer_ring,
+            estimator_read_bps,
+            adaptive_rings_enabled(),
+        );
+        if ring_count == 0 {
             return Err(DiskMiss::Refused(
                 "concurrent asynchronous kv disk reader limit reached".into(),
             ));
         }
-        let Some(ring) = self.rings.pop() else {
-            return Err(DiskMiss::Refused("no read ring available".into()));
-        };
+        let split_at = self.rings.len() - ring_count;
+        let mut rings: Vec<ODirectRing> = self.rings.drain(split_at..).collect();
+        let checked_out_rings = rings.len();
         let read_id = self.next_read_id;
         self.next_read_id = self.next_read_id.wrapping_add(1).max(1);
         let shared = Arc::clone(&self.shared);
-        let mut rings = vec![ring];
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
@@ -2316,19 +2461,18 @@ impl KvDisk {
                     )?;
                     Ok((landing, stats))
                 })();
-                if let Some(ring) = rings.pop() {
-                    let _ = tx.send(AsyncReadFinished {
-                        ring,
-                        candidate,
-                        result,
-                    });
-                }
+                let _ = tx.send(AsyncReadFinished {
+                    rings,
+                    candidate,
+                    result,
+                });
             })
             .map_err(|e| DiskMiss::Refused(format!("spawn kv-disk-reader: {e}")));
         match handle {
             Ok(handle) => {
                 self.async_reads.push(ActiveAsyncRead {
                     read_id,
+                    checked_out_rings,
                     cancel,
                     rx,
                     handle: Some(handle),
@@ -2336,20 +2480,14 @@ impl KvDisk {
                 Ok(read_id)
             }
             Err(miss) => {
-                if let Ok(ring) = ODirectRing::new(
-                    NonZeroUsize::MIN,
-                    NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                    aligned_buffer(CHUNK_BYTES + SECTOR as usize),
-                ) {
-                    self.rings.push(ring);
-                }
+                self.replenish_rings();
                 Err(miss)
             }
         }
     }
 
     /// Non-blocking poll across all active asynchronous NVMe reads, returning every completed
-    /// `(read_id, candidate, result)` and reclaiming each thread's `ODirectRing`.
+    /// `(read_id, candidate, result)` and reclaiming all `ODirectRing`s owned by each job.
     #[allow(clippy::type_complexity)]
     pub(crate) fn poll_async_reads(
         &mut self,
@@ -2363,7 +2501,8 @@ impl KvDisk {
                     if let Some(handle) = active.handle.take() {
                         let _ = handle.join();
                     }
-                    self.rings.push(done.ring);
+                    self.rings.extend(done.rings);
+                    self.replenish_rings();
                     ready.push((active.read_id, done.candidate, done.result));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -2374,15 +2513,7 @@ impl KvDisk {
                     if let Some(handle) = active.handle.take() {
                         let _ = handle.join();
                     }
-                    if self.rings.len() + self.async_reads.len() < READ_WORKERS
-                        && let Ok(ring) = ODirectRing::new(
-                            NonZeroUsize::MIN,
-                            NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                            aligned_buffer(CHUNK_BYTES + SECTOR as usize),
-                        )
-                    {
-                        self.rings.push(ring);
-                    }
+                    self.replenish_rings();
                     ready.push((
                         active.read_id,
                         Candidate {
@@ -2411,7 +2542,7 @@ impl KvDisk {
     }
 
     /// Cancels one specific active asynchronous NVMe read by `read_id`, leaving any other
-    /// concurrent reader untouched.
+    /// concurrent reader untouched and reclaiming all `ODirectRing`s checked out by it.
     pub(crate) fn cancel_async_read_by_id(&mut self, read_id: u64) {
         let Some(pos) = self.async_reads.iter().position(|r| r.read_id == read_id) else {
             return;
@@ -2422,8 +2553,9 @@ impl KvDisk {
             let _ = handle.join();
         }
         if let Ok(done) = active.rx.try_recv() {
-            self.rings.push(done.ring);
+            self.rings.extend(done.rings);
         }
+        self.replenish_rings();
     }
 
     /// Cancels all active asynchronous NVMe reads, joins their threads cleanly, and reclaims
@@ -2436,9 +2568,10 @@ impl KvDisk {
                 let _ = handle.join();
             }
             if let Ok(done) = active.rx.try_recv() {
-                self.rings.push(done.ring);
+                self.rings.extend(done.rings);
             }
         }
+        self.replenish_rings();
     }
 }
 
@@ -2506,9 +2639,10 @@ fn read_entry_into(
             shared.drain_deferred_corrupt_purges(&mut state);
         }
     }
-    outcome.map(|bytes| ReadStats {
+    outcome.map(|(bytes, rings_used)| ReadStats {
         bytes,
         ms: began.elapsed().as_secs_f64() * 1000.0,
+        rings_used,
     })
 }
 
@@ -2522,7 +2656,7 @@ fn read_inner_on(
     cancel: Option<&AtomicBool>,
     sink: &mut ObjectSink<'_>,
     corrupt_objects: &mut Vec<H64>,
-) -> Result<u64, DiskMiss> {
+) -> Result<(u64, usize), DiskMiss> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(DiskMiss::Refused("the read was cancelled".into()));
     }
@@ -2643,7 +2777,7 @@ fn read_inner_on(
     });
     match failure {
         Some(miss) => Err(miss),
-        None => Ok(deps.iter().map(|dep| dep.file_bytes).sum()),
+        None => Ok((deps.iter().map(|dep| dep.file_bytes).sum(), workers)),
     }
 }
 
