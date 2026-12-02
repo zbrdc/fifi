@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::expert_bank::disk_store::DiskMiss,
+    family::expert_bank::disk_store::{Dependency, DiskMiss},
     sched::job::{PrefixSource, PrefixTier},
 };
 use std::{
@@ -140,6 +140,8 @@ pub(crate) struct Held {
     pub(crate) positions: usize,
     /// The bytes of the entry's objects.
     pub(crate) bytes: u64,
+    /// Optional pre-resolved on-disk `PageChunk` dependencies matching `SlabLayout::objects`.
+    pub(crate) reused_objects: Vec<Option<Dependency>>,
 }
 
 /// The copy in progress: which run, and how far into it.
@@ -357,6 +359,7 @@ impl DiskTier {
                     id,
                     positions,
                     bytes,
+                    written_bytes,
                     ms,
                 } => {
                     self.counters.saved += 1;
@@ -371,18 +374,27 @@ impl DiskTier {
                     spilled.bytes += bytes;
                     if why != Reason::Stop {
                         let quota = self.cache.quota_bytes();
-                        if self.thrash.record(Instant::now(), bytes, 0, quota) {
+                        if self.thrash.record(Instant::now(), written_bytes, 0, quota) {
                             eprintln!(
                                 "{label}: kv disk anti-thrash: pausing background spills for {} s after heavy churn",
                                 THRASH_COOLDOWN.as_secs()
                             );
                         }
                     }
-                    eprintln!(
-                        "{label}: kv disk saved {positions} positions, {bytes} B ({}), {ms:.1} ms; to disk so far: {}",
-                        why.name(),
-                        self.counters.summary()
-                    );
+                    if written_bytes < bytes && bytes > 0 {
+                        let reused_pct = (bytes - written_bytes) * 100 / bytes;
+                        eprintln!(
+                            "{label}: kv disk saved {positions} positions, {bytes} B ({written_bytes} B written, {reused_pct}% reused, {}), {ms:.1} ms; to disk so far: {}",
+                            why.name(),
+                            self.counters.summary()
+                        );
+                    } else {
+                        eprintln!(
+                            "{label}: kv disk saved {positions} positions, {bytes} B ({}), {ms:.1} ms; to disk so far: {}",
+                            why.name(),
+                            self.counters.summary()
+                        );
+                    }
                 }
                 WriteEvent::Failed { id, reason } => {
                     take_reason(&mut self.inflight, id);
@@ -415,11 +427,28 @@ impl DiskTier {
                         continue;
                     }
                 };
+                let reused_objects = if held.reused_objects.len() == shape.objects.len() {
+                    held.reused_objects.clone()
+                } else {
+                    Vec::new()
+                };
+                let runs: Vec<Run> = if reused_objects.is_empty() {
+                    shape.flat()
+                } else {
+                    shape
+                        .objects
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| reused_objects[*idx].is_none())
+                        .flat_map(|(_, runs)| runs.iter().copied())
+                        .collect()
+                };
                 let spec = WriteSpec {
                     tokens: held.key.clone(),
                     capture: held.capture,
                     object_bytes: shape.object_bytes(),
                     object_roles: shape.roles.clone(),
+                    reused_objects,
                 };
                 let evicted_before = self.cache.evicted();
                 match self.cache.begin_write(spec) {
@@ -441,13 +470,17 @@ impl DiskTier {
                                 held.positions
                             );
                         }
-                        self.copying = Some(Copying {
-                            job,
-                            runs: shape.flat(),
-                            held,
-                            at: 0,
-                            within: 0,
-                        });
+                        if runs.is_empty() {
+                            self.finishing += 1;
+                        } else {
+                            self.copying = Some(Copying {
+                                job,
+                                runs,
+                                held,
+                                at: 0,
+                                within: 0,
+                            });
+                        }
                     }
                     Err(skip) => {
                         self.counters.skipped += 1;
@@ -770,15 +803,38 @@ impl DiskTier {
 
     /// Evaluates anti-thrash admission rules for background (`Watermark`/`Budget`) spills.
     /// Graceful-stop (`Reason::Stop`) tip writes are never throttled.
+    pub(crate) fn would_throttle_spill(
+        &mut self,
+        key: &[u32],
+        capture: Capture,
+        reason: Reason,
+    ) -> bool {
+        let now = Instant::now();
+        if self.paused(now) {
+            return true;
+        }
+        self.should_throttle_background_spill_fields(key, capture, reason, now)
+    }
+
     fn should_throttle_background_spill(&mut self, offer: &Held, now: Instant) -> bool {
-        if offer.reason == Reason::Stop {
+        self.should_throttle_background_spill_fields(&offer.key, offer.capture, offer.reason, now)
+    }
+
+    fn should_throttle_background_spill_fields(
+        &mut self,
+        key: &[u32],
+        capture: Capture,
+        reason: Reason,
+        now: Instant,
+    ) -> bool {
+        if reason == Reason::Stop {
             return false;
         }
         // 1. Eviction-storm cooldown brake.
         if self.thrash.in_cooldown(now) {
             return true;
         }
-        if offer.capture != Capture::Tip {
+        if capture != Capture::Tip {
             // 2. Tip-first filter when disk quota is >= 75% utilized: never evict hot tips for
             //    short-lived periodic intermediates.
             let quota = self.cache.quota_bytes();
@@ -792,8 +848,8 @@ impl DiskTier {
             }
             // 4. >= 90% prefix overlap deduplication: skip redundant periodic writes when an
             //    already-persisted prefix covers at least 90% of this snapshot's tokens.
-            let covered = self.cache.longest_stored_prefix_len(&offer.key);
-            if covered > 0 && covered.saturating_mul(10) >= offer.key.len().saturating_mul(9) {
+            let covered = self.cache.longest_stored_prefix_len(key);
+            if covered > 0 && covered.saturating_mul(10) >= key.len().saturating_mul(9) {
                 return true;
             }
         } else {
@@ -802,11 +858,11 @@ impl DiskTier {
             //    disk already covers >= 95% of the tokens and leaves fewer than 512 uncovered tokens
             //    (re-prefilling < 512 tokens costs < 80 ms vs > 1 s and full-entry SSD wear).
             //    Graceful stop (`Reason::Stop`) is never throttled and always persists the latest Tip.
-            let covered = self.cache.longest_stored_prefix_len(&offer.key);
-            let delta = offer.key.len().saturating_sub(covered);
+            let covered = self.cache.longest_stored_prefix_len(key);
+            let delta = key.len().saturating_sub(covered);
             if covered > 0
                 && delta < 512
-                && covered.saturating_mul(20) >= offer.key.len().saturating_mul(19)
+                && covered.saturating_mul(20) >= key.len().saturating_mul(19)
             {
                 return true;
             }

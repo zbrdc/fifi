@@ -177,6 +177,8 @@ pub(crate) struct Q36Executor {
     disk: Option<crate::family::kv_disk::HostStoreDisk>,
     /// Whether the on-disk tier uses canonical `step-state-v2` (`FIFI_MLX_CANONICAL_SNAPSHOT=1`).
     canonical_disk: bool,
+    /// Load-constant `PageChunk` frame height when incremental persistence is active.
+    framed_disk_rows: Option<usize>,
     /// The tier facts of the last restore, for `prefix_report`.
     prefix_tier: PrefixTier,
     decoder: ResidentDecoder<'static>,
@@ -1130,6 +1132,7 @@ impl Q36Executor {
             prefix: PrefixSlot::with_limits(rules.prefix_store),
             disk: None,
             canonical_disk: false,
+            framed_disk_rows: None,
             prefix_tier: PrefixTier::default(),
             decoder,
             eos: rules.eos,
@@ -6040,6 +6043,7 @@ mod tests {
             budget: &mut decoder.budget,
             context_limit,
             canonical: false,
+            frame_rows: None,
             restore: Some(Restore { shape, charged: 0 }),
             room: None,
             held: 0,
@@ -6131,6 +6135,7 @@ mod tests {
             &executor.decoder.weights,
             executor.prefill_path(),
             false,
+            None,
         )
         .unwrap();
         let id_v2 = load_identity(
@@ -6138,10 +6143,20 @@ mod tests {
             &executor.decoder.weights,
             executor.prefill_path(),
             true,
+            None,
+        )
+        .unwrap();
+        let id_v2_framed = load_identity(
+            &pid,
+            &executor.decoder.weights,
+            executor.prefill_path(),
+            true,
+            Some(4_096),
         )
         .unwrap();
         assert_ne!(id_v1.family.snapshot_schema, id_v2.family.snapshot_schema);
         assert_ne!(id_v1.layout, id_v2.layout);
+        assert_ne!(id_v2.layout, id_v2_framed.layout);
 
         let snapshot = executor.decoder.snapshot(&session.state).unwrap();
         let positions = snapshot.pos() as usize;
@@ -6154,6 +6169,7 @@ mod tests {
             budget: &mut decoder.budget,
             context_limit,
             canonical: true,
+            frame_rows: None,
             restore: Some(Restore { shape, charged: 0 }),
             room: None,
             held: 0,
@@ -6264,6 +6280,7 @@ mod tests {
                 budget: &mut decoder.budget,
                 context_limit,
                 canonical: false,
+                frame_rows: None,
                 restore: Some(Restore { shape, charged: 0 }),
                 room: None,
                 held: 0,
@@ -6290,6 +6307,7 @@ mod tests {
                 budget: &mut decoder.budget,
                 context_limit,
                 canonical: true,
+                frame_rows: None,
                 restore: Some(Restore { shape, charged: 0 }),
                 room: None,
                 held: 0,
@@ -6342,6 +6360,87 @@ mod tests {
                 .unwrap();
             assert_eq!(bits(&row), bits(&want.rows[n]), "migrated logits row {n}");
         }
+    }
+
+    #[test]
+    fn incremental_sparse_readback_matches_full_canonical_bytes_and_refuses_skipped_prefix() {
+        use super::kv_tier::{MlxFamily, Restore};
+        use crate::family::kv_disk::HostFamily;
+        let _serial = crate::native_test_lock();
+        let (mut executor, mut session) = build(prefix_rules());
+        let _ = run_job(&mut executor, &mut session, &PREFIX_PROMPT, 6);
+        assert!(save_key(&mut executor, &mut session));
+        let snapshot = executor.decoder.snapshot(&session.state).unwrap();
+        let positions = snapshot.pos() as usize;
+        assert!(
+            positions >= 2,
+            "need at least 2 positions for sparse slice test"
+        );
+        let skip = positions - 1;
+        let context_limit = executor.context_limit;
+        let shape = session.state.load_shape();
+        let decoder = &mut executor.decoder;
+
+        let family = MlxFamily {
+            kernels: std::cell::RefCell::new(&mut decoder.kernels),
+            weights: &decoder.weights,
+            budget: &mut decoder.budget,
+            context_limit,
+            canonical: true,
+            frame_rows: None,
+            restore: Some(Restore { shape, charged: 0 }),
+            room: None,
+            held: 0,
+            cap: None,
+        };
+        let full_slot = family.prepare(&snapshot).unwrap().unwrap();
+        let view = family.view(&snapshot).unwrap();
+        let mut full_bytes = vec![0u8; view.bytes as usize];
+        full_slot.read(0, &mut full_bytes).unwrap();
+
+        let sparse_slot = family
+            .prepare_incremental(&snapshot, skip)
+            .unwrap()
+            .unwrap();
+        let canonical_shape =
+            super::super::state::canonical_snapshot_shape(&decoder.weights).unwrap();
+        let rings_len = canonical_shape.ring.unwrap_or(0);
+        let records_len = canonical_shape.record.unwrap_or(0);
+        let mut got_rings = vec![0u8; rings_len];
+        sparse_slot.read(0, &mut got_rings).unwrap();
+        assert_eq!(got_rings.as_slice(), &full_bytes[..rings_len]);
+        let mut got_records = vec![0u8; records_len];
+        sparse_slot.read(rings_len, &mut got_records).unwrap();
+        assert_eq!(
+            got_records.as_slice(),
+            &full_bytes[rings_len..rings_len + records_len]
+        );
+
+        // Verify skipped prefix row 0 of the first attention tensor fails closed, while dirty row
+        // `skip` matches the full canonical snapshot bit-for-bit.
+        let first_attn_base = rings_len + records_len;
+        let mut probe_skipped = vec![0u8; 4];
+        assert!(
+            sparse_slot
+                .read(first_attn_base, &mut probe_skipped)
+                .is_err(),
+            "reading skipped prefix row 0 must fail closed"
+        );
+        let visit0 = canonical_shape.visits[0];
+        let sub_rows = crate::family::step::state_disk::plane_subtensor_row_bytes(
+            visit0.k_format,
+            visit0.row_shape,
+        )
+        .unwrap();
+        let row0_bytes = sub_rows[0];
+        let dirty_off = first_attn_base + skip * row0_bytes;
+        let mut got_dirty = vec![0u8; row0_bytes];
+        sparse_slot.read(dirty_off, &mut got_dirty).unwrap();
+        assert_eq!(
+            got_dirty.as_slice(),
+            &full_bytes[dirty_off..dirty_off + row0_bytes],
+            "dirty suffix row must match full canonical export bit-for-bit"
+        );
     }
 
     #[test]
@@ -6417,6 +6516,7 @@ mod tests {
             &executor.decoder.weights,
             executor.prefill_path(),
             false,
+            None,
         )
         .unwrap();
         let resolved = Resolved {

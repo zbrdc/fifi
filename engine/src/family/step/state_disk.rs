@@ -22,11 +22,12 @@ use crate::{
     EngError,
     family::{
         kv_disk::{
-            Capture, DiskTier, FamilyContract, HostFamily, HostStoreDisk, IndexConsistencyReport,
-            LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run,
-            SlabLayout, SlotBytes, SnapshotView, drain_bound, held_of, hurry_flag, place_in_vec,
-            restore_tier, vec_landing,
+            Capture, DEFAULT_FRAME_ROWS, DiskTier, FamilyContract, HostFamily, HostStoreDisk,
+            IndexConsistencyReport, LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan,
+            Reason, Resolved, Run, SlabLayout, SlotBytes, SnapshotView, drain_bound,
+            effective_frame_rows, held_of, hurry_flag, place_in_vec, restore_tier, vec_landing,
         },
+        kv_format::{KvFormat, KvRowShape},
         session::{Kept, PrefixIdentity, PrefixStore, SaveKind, StoreLimits},
     },
     sched::job::PrefixTier,
@@ -65,6 +66,31 @@ pub(crate) fn mlx_canonical_snapshot_flagged() -> bool {
     *FLAG.get_or_init(|| {
         let raw = std::env::var_os("FIFI_MLX_CANONICAL_SNAPSHOT");
         mlx_canonical_snapshot_enabled(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
+/// Pure policy resolver for [`mlx_incremental_snapshot_flagged`]: incremental `PageChunk` framed
+/// disk persistence is enabled by default for canonical MLX loads; explicit rollback values
+/// (`0`, `false`, `off`, `no`) restore whole-layer `Pages` objects.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn mlx_incremental_snapshot_enabled(setting: Option<&str>) -> bool {
+    !matches!(
+        setting.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Default-on gate for incremental `PageChunk` canonical MLX disk persistence.
+/// Rollback: `FIFI_MLX_INCREMENTAL_SNAPSHOT=0` (read once per process; restart to change).
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mlx_incremental_snapshot_flagged() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        let raw = std::env::var_os("FIFI_MLX_INCREMENTAL_SNAPSHOT");
+        mlx_incremental_snapshot_enabled(raw.as_deref().and_then(std::ffi::OsStr::to_str))
     })
 }
 
@@ -211,6 +237,219 @@ pub(crate) fn entry_layout(
             | PartKind::WindowKeys
             | PartKind::WindowValues => ObjectRole::Pages,
         });
+    }
+    Ok(layout)
+}
+
+/// Returns the per-row byte width of each contiguous sub-tensor inside one canonical attention
+/// plane (`[head 0: rows 0..fed][head 1: rows 0..fed]...`), matching `SnapshotShape` and
+/// `qwen36::resident::state::snapshot_io`.
+pub(crate) fn plane_subtensor_row_bytes(
+    format: KvFormat,
+    row_shape: KvRowShape,
+) -> Result<Vec<usize>, EngError> {
+    let head_dim = usize::try_from(row_shape.head_dim)
+        .map_err(|_| EngError::MemoryPlan("head_dim overflows usize".into()))?;
+    match format {
+        KvFormat::F32 => Ok(vec![head_dim * 4]),
+        KvFormat::F16 | KvFormat::Bf16 => Ok(vec![head_dim * 2]),
+        KvFormat::Affine8 { group, param_bytes } => {
+            let group = group as usize;
+            let param_bytes = param_bytes as usize;
+            if group == 0
+                || param_bytes == 0
+                || !head_dim.is_multiple_of(4)
+                || !head_dim.is_multiple_of(group)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "invalid Affine8 plane geometry: head_dim={head_dim} group={group} param_bytes={param_bytes}"
+                )));
+            }
+            let groups = head_dim / group;
+            let param_row = groups * param_bytes;
+            Ok(vec![head_dim, param_row, param_row])
+        }
+        KvFormat::Int8 { group, scale_bytes } => {
+            let group = group as usize;
+            let scale_bytes = scale_bytes as usize;
+            if group == 0 || !head_dim.is_multiple_of(group) {
+                return Err(EngError::BadRequest("invalid Int8 plane geometry".into()));
+            }
+            Ok(vec![head_dim + (head_dim / group) * scale_bytes])
+        }
+        KvFormat::Int4 { group, scale_bytes } => {
+            let group = group as usize;
+            let scale_bytes = scale_bytes as usize;
+            if group == 0 || !head_dim.is_multiple_of(2) || !head_dim.is_multiple_of(group) {
+                return Err(EngError::BadRequest("invalid Int4 plane geometry".into()));
+            }
+            Ok(vec![head_dim / 2 + (head_dim / group) * scale_bytes])
+        }
+    }
+}
+
+/// Chooses a load-constant power-of-two `frame_rows >= DEFAULT_FRAME_ROWS` so every full
+/// `PageChunk` frame boundary aligns with 4096-token block checkpoints and stays within the
+/// 256-dependency manifest limit up to `context_limit`.
+pub(crate) fn framed_layout_rows(
+    shape: &SnapshotShape,
+    context_limit: usize,
+) -> Result<usize, EngError> {
+    let fixed_objects = usize::from(shape.ring.is_some_and(|n| n > 0))
+        + usize::from(shape.record.is_some_and(|n| n > 0))
+        + usize::from(shape.extra_fixed.is_some_and(|n| n > 0));
+    let mut linear_layers = 0usize;
+    let mut non_linear_objects = 0usize;
+    for visit in &shape.visits {
+        if visit.window.is_none() && visit.indexer.is_none() {
+            linear_layers += 1;
+        } else {
+            non_linear_objects +=
+                1 + usize::from(visit.v_format.is_some()) + usize::from(visit.indexer.is_some());
+        }
+    }
+    let min_rows = effective_frame_rows(
+        context_limit,
+        fixed_objects,
+        linear_layers,
+        non_linear_objects,
+        DEFAULT_FRAME_ROWS,
+    )?;
+    min_rows
+        .checked_next_power_of_two()
+        .ok_or_else(|| EngError::MemoryPlan("framed layout rows overflow usize".into()))
+}
+
+/// Incremental `ObjectRole::PageChunk` layout for a canonical `StateSnapshot` of `positions`:
+/// fixed-state objects first, then each full linear attention visit sliced into immutable
+/// `frame_rows`-row `PageChunk` objects (packing K + V sub-tensors across heads so full frames are
+/// content-identical across growing prefix lengths). Windowed/indexed visits emit whole `Pages`.
+pub(crate) fn entry_layout_framed(
+    shape: &SnapshotShape,
+    positions: usize,
+    frame_rows: usize,
+) -> Result<SlabLayout, EngError> {
+    let overflow = || EngError::MemoryPlan("a framed kv disk entry's size overflows".into());
+    let mut at = 0usize;
+    let mut layout = SlabLayout {
+        objects: Vec::new(),
+        roles: Vec::new(),
+    };
+    if let Some(bytes) = shape.ring.filter(|&n| n > 0) {
+        layout.objects.push(vec![Run { slab: at, bytes }]);
+        layout.roles.push(ObjectRole::FixedState {
+            kind: shape.ring_role_kind(),
+        });
+        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    }
+    if let Some(bytes) = shape.record.filter(|&n| n > 0) {
+        layout.objects.push(vec![Run { slab: at, bytes }]);
+        layout.roles.push(ObjectRole::FixedState {
+            kind: shape.record_role_kind(),
+        });
+        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    }
+    if let Some(bytes) = shape.extra_fixed.filter(|&n| n > 0) {
+        layout.objects.push(vec![Run { slab: at, bytes }]);
+        layout
+            .roles
+            .push(ObjectRole::FixedState { kind: "adapter" });
+        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    }
+    for (visit_idx, visit) in shape.visits.iter().enumerate() {
+        let range = visit.stored_range(positions);
+        let rows = range.end.saturating_sub(range.start);
+        if visit.window.is_none() && visit.indexer.is_none() {
+            if rows == 0 {
+                continue;
+            }
+            let heads = usize::try_from(visit.row_shape.heads_kv).map_err(|_| overflow())?;
+            let mut tensors: Vec<(usize, usize, usize)> = Vec::new();
+            for row_bytes in plane_subtensor_row_bytes(visit.k_format, visit.row_shape)? {
+                let bytes = heads
+                    .checked_mul(rows)
+                    .and_then(|n| n.checked_mul(row_bytes))
+                    .ok_or_else(overflow)?;
+                tensors.push((at, heads, row_bytes));
+                at = at.checked_add(bytes).ok_or_else(overflow)?;
+            }
+            if let Some(vf) = visit.v_format {
+                for row_bytes in plane_subtensor_row_bytes(vf, visit.row_shape)? {
+                    let bytes = heads
+                        .checked_mul(rows)
+                        .and_then(|n| n.checked_mul(row_bytes))
+                        .ok_or_else(overflow)?;
+                    tensors.push((at, heads, row_bytes));
+                    at = at.checked_add(bytes).ok_or_else(overflow)?;
+                }
+            }
+            let layer = u32::try_from(visit_idx)
+                .map_err(|_| EngError::BadRequest("attention visit index overflows u32".into()))?;
+            layout.push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                let mut runs = Vec::with_capacity(tensors.len() * heads);
+                for &(base, h_count, row_bytes) in &tensors {
+                    let head_stride = rows.checked_mul(row_bytes).ok_or_else(overflow)?;
+                    let row_off = first_pos.checked_mul(row_bytes).ok_or_else(overflow)?;
+                    let span = valid_rows.checked_mul(row_bytes).ok_or_else(overflow)?;
+                    for h in 0..h_count {
+                        let slab = base
+                            .checked_add(h * head_stride)
+                            .and_then(|o| o.checked_add(row_off))
+                            .ok_or_else(overflow)?;
+                        runs.push(Run { slab, bytes: span });
+                    }
+                }
+                Ok(runs)
+            })?;
+        } else {
+            let k_bytes = rows
+                .checked_mul(
+                    usize::try_from(visit.k_format.plane_position_bytes(visit.row_shape)?)
+                        .map_err(|_| overflow())?,
+                )
+                .ok_or_else(overflow)?;
+            if k_bytes > 0 {
+                layout.objects.push(vec![Run {
+                    slab: at,
+                    bytes: k_bytes,
+                }]);
+                layout.roles.push(ObjectRole::Pages);
+                at = at.checked_add(k_bytes).ok_or_else(overflow)?;
+            }
+            if let Some(vf) = visit.v_format {
+                let v_bytes = rows
+                    .checked_mul(
+                        usize::try_from(vf.plane_position_bytes(visit.row_shape)?)
+                            .map_err(|_| overflow())?,
+                    )
+                    .ok_or_else(overflow)?;
+                if v_bytes > 0 {
+                    layout.objects.push(vec![Run {
+                        slab: at,
+                        bytes: v_bytes,
+                    }]);
+                    layout.roles.push(ObjectRole::Pages);
+                    at = at.checked_add(v_bytes).ok_or_else(overflow)?;
+                }
+            }
+            if let Some(idx) = visit.indexer {
+                let idx_bytes = idx.index_key_bytes(positions)?;
+                if idx_bytes > 0 {
+                    layout.objects.push(vec![Run {
+                        slab: at,
+                        bytes: idx_bytes,
+                    }]);
+                    layout.roles.push(ObjectRole::Pages);
+                    at = at.checked_add(idx_bytes).ok_or_else(overflow)?;
+                }
+            }
+        }
+    }
+    let expected = shape.bytes(positions)?;
+    if at != expected {
+        return Err(EngError::BadRequest(format!(
+            "framed layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
+        )));
     }
     Ok(layout)
 }
@@ -2634,5 +2873,139 @@ mod tests {
         assert!(!mlx_canonical_snapshot_enabled(Some("false")));
         assert!(!mlx_canonical_snapshot_enabled(Some("OFF")));
         assert!(!mlx_canonical_snapshot_enabled(Some("no")));
+    }
+
+    #[test]
+    fn mlx_incremental_snapshot_flag_defaults_on_and_honors_rollback() {
+        assert!(mlx_incremental_snapshot_enabled(None));
+        assert!(mlx_incremental_snapshot_enabled(Some("1")));
+        assert!(mlx_incremental_snapshot_enabled(Some("true")));
+        assert!(!mlx_incremental_snapshot_enabled(Some("0")));
+        assert!(!mlx_incremental_snapshot_enabled(Some("false")));
+        assert!(!mlx_incremental_snapshot_enabled(Some("OFF")));
+        assert!(!mlx_incremental_snapshot_enabled(Some("no")));
+    }
+
+    #[test]
+    fn framed_layout_rows_and_entry_layout_framed_preserve_full_frames_across_growth() {
+        use super::super::snapshot::VisitSnapshotShape;
+
+        let q36_shape = |fmt: KvFormat| {
+            SnapshotShape::from_visits(
+                Some(4_096),
+                Some(8_192),
+                vec![
+                    VisitSnapshotShape {
+                        row_shape: KvRowShape {
+                            heads_kv: 2,
+                            head_dim: 256,
+                        },
+                        k_format: fmt,
+                        v_format: Some(fmt),
+                        window: None,
+                        indexer: None,
+                    };
+                    10
+                ],
+            )
+        };
+        let affine8_bf16 = KvFormat::Affine8 {
+            group: 64,
+            param_bytes: 2,
+        };
+        let affine8_f32 = KvFormat::Affine8 {
+            group: 64,
+            param_bytes: 4,
+        };
+        let shape_q8 = q36_shape(affine8_bf16);
+        // Load-constant power-of-two frame rows align with 4096-token blocks at 32K, 256K, and 512K.
+        assert_eq!(framed_layout_rows(&shape_q8, 32_768).unwrap(), 4_096);
+        assert_eq!(framed_layout_rows(&shape_q8, 262_144).unwrap(), 16_384);
+        assert_eq!(framed_layout_rows(&shape_q8, 524_288).unwrap(), 32_768);
+
+        // Verify exact partition and full-frame byte invariance across growth for F32, Bf16, Affine8.
+        for fmt in [KvFormat::F32, KvFormat::Bf16, affine8_bf16, affine8_f32] {
+            let shape = q36_shape(fmt);
+            let frame_rows = 512usize;
+            let build_slab = |positions: usize, fixed_tag: u8| -> Vec<u8> {
+                let mut slab = Vec::with_capacity(shape.bytes(positions).unwrap());
+                slab.extend(vec![fixed_tag; shape.ring.unwrap()]);
+                slab.extend(vec![fixed_tag.wrapping_add(1); shape.record.unwrap()]);
+                let sub_rows = plane_subtensor_row_bytes(fmt, shape.visits[0].row_shape).unwrap();
+                for (visit_idx, _) in shape.visits.iter().enumerate() {
+                    for plane_idx in 0..2usize {
+                        for (sub_idx, &row_bytes) in sub_rows.iter().enumerate() {
+                            for head in 0..2usize {
+                                for pos in 0..positions {
+                                    let b = ((visit_idx * 31
+                                        + plane_idx * 17
+                                        + sub_idx * 7
+                                        + head * 3
+                                        + pos)
+                                        & 0xFF) as u8;
+                                    slab.extend(std::iter::repeat_n(b, row_bytes));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(slab.len(), shape.bytes(positions).unwrap());
+                slab
+            };
+
+            let slab_short = build_slab(1_280, 0x11);
+            let slab_long = build_slab(2_048, 0x22);
+            let layout_short = entry_layout_framed(&shape, 1_280, frame_rows).unwrap();
+            let layout_long = entry_layout_framed(&shape, 2_048, frame_rows).unwrap();
+
+            // Every byte of the canonical slab must be covered exactly once.
+            for (layout, slab) in [(&layout_short, &slab_short), (&layout_long, &slab_long)] {
+                let mut covered = vec![0u8; slab.len()];
+                for run in layout.flat() {
+                    for slot in &mut covered[run.slab..run.slab + run.bytes] {
+                        *slot += 1;
+                    }
+                }
+                assert!(covered.iter().all(|&c| c == 1));
+            }
+
+            // Full frames [0..512) and [512..1024) must have bit-identical bytes across 1280 vs 2048.
+            let extract = |layout: &SlabLayout, slab: &[u8], obj_idx: usize| -> Vec<u8> {
+                let mut out = Vec::new();
+                for run in &layout.objects[obj_idx] {
+                    out.extend_from_slice(&slab[run.slab..run.slab + run.bytes]);
+                }
+                out
+            };
+            let mut compared = 0usize;
+            for (idx_s, role_s) in layout_short.roles.iter().enumerate() {
+                if let ObjectRole::PageChunk {
+                    layer,
+                    first_pos,
+                    valid_rows,
+                } = *role_s
+                    && valid_rows == frame_rows as u64
+                {
+                    let idx_l = layout_long
+                        .roles
+                        .iter()
+                        .position(|r| {
+                            *r == ObjectRole::PageChunk {
+                                layer,
+                                first_pos,
+                                valid_rows,
+                            }
+                        })
+                        .expect("matching full frame in longer layout");
+                    assert_eq!(
+                        extract(&layout_short, &slab_short, idx_s),
+                        extract(&layout_long, &slab_long, idx_l),
+                        "full frame (layer={layer}, first_pos={first_pos}) must be invariant across growth"
+                    );
+                    compared += 1;
+                }
+            }
+            assert_eq!(compared, 20, "10 layers x 2 full frames compared");
+        }
     }
 }

@@ -62,6 +62,7 @@ fn a_cancel_survives_a_full_command_queue() {
         capture: Capture::Tip,
         object_bytes: vec![1 << 20, 1 << 20],
         object_roles: roles_of(2),
+        reused_objects: Vec::new(),
     };
     let job = cache.begin_write(spec).unwrap();
     // The queue is not what carries the cancel: the shared state records it.
@@ -107,6 +108,7 @@ fn store(
         capture,
         object_bytes: parts.iter().map(|part| part.len() as u64).collect(),
         object_roles: roles_of(parts.len()),
+        reused_objects: Vec::new(),
     };
     let job = cache.begin_write(spec)?;
     let flat: Vec<u8> = parts.concat();
@@ -1083,6 +1085,7 @@ fn die_midway_child() {
         capture: Capture::Tip,
         object_bytes: vec![4096, 8 << 20],
         object_roles: roles_of(2),
+        reused_objects: Vec::new(),
     };
     let job = cache.begin_write(spec).unwrap();
     let mut first = vec![1u8; 4096];

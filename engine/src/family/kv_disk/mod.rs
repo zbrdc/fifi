@@ -43,12 +43,7 @@ pub(crate) use host_store::{
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
-#[allow(
-    unused_imports,
-    reason = "re-exported frame sizing helpers for families adopting chunked page writes"
-)]
-pub(crate) use slab::{DEFAULT_FRAME_ROWS, effective_frame_rows};
-pub(crate) use slab::{ObjectRole, Put, Run, SlabLayout};
+pub(crate) use slab::{DEFAULT_FRAME_ROWS, ObjectRole, Put, Run, SlabLayout, effective_frame_rows};
 pub(crate) use tier::{
     DRAIN_OUTCOME_PREFIX, DiskTier, DrainOutcome, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES,
     PUMP_PREFILL_BYTES, Reason, SlotBytes, Stored, host_memory_is_short, restore_report,
@@ -57,8 +52,8 @@ pub(crate) use tier::{
 
 use crate::family::expert_bank::{
     disk_store::{
-        self, DiskMiss, DiskRoot, FixedState, H32, H64, Identity, Manifest, PageVersion,
-        Provenance, RingOrigin, SaveLattice,
+        self, Dependency, DiskMiss, DiskRoot, FixedState, H32, H64, Identity, Manifest,
+        PageVersion, Provenance, RingOrigin, SaveLattice,
     },
     host_tier::{ODirectRing, SECTOR},
 };
@@ -225,6 +220,10 @@ pub(crate) struct WriteSpec {
     pub(crate) object_bytes: Vec<u64>,
     /// What each object holds, in the same order: the manifest names fixed state and pages by it.
     pub(crate) object_roles: Vec<ObjectRole>,
+    /// Optional per-object verified on-disk [`Dependency`] already persisted by an earlier prefix
+    /// entry of this load (`len == 0` or `len == object_bytes.len()`). Reused objects skip device
+    /// readback, staging, hashing, and NVMe writes while staying pinned against LRU eviction.
+    pub(crate) reused_objects: Vec<Option<Dependency>>,
 }
 
 impl WriteSpec {
@@ -232,8 +231,18 @@ impl WriteSpec {
         self.tokens.len() as u64 - 1
     }
 
-    fn payload_bytes(&self) -> u64 {
-        self.object_bytes.iter().sum()
+    fn new_payload_bytes(&self) -> u64 {
+        self.object_bytes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                self.reused_objects
+                    .get(*i)
+                    .and_then(|dep| dep.as_ref())
+                    .is_none()
+            })
+            .map(|(_, &bytes)| bytes)
+            .sum()
     }
 }
 
@@ -278,7 +287,10 @@ pub(crate) enum WriteEvent {
     Done {
         id: u64,
         positions: u64,
+        /// Total logical bytes referenced by the published entry (manifest + all distinct objects).
         bytes: u64,
+        /// Physical object bytes newly written to NVMe by this save (excluding reused `PageChunk`s).
+        written_bytes: u64,
         ms: f64,
     },
     Failed {
@@ -297,9 +309,19 @@ pub(crate) enum Push {
 }
 
 enum Command {
-    Begin { id: u64, spec: WriteSpec, need: u64 },
-    Data { id: u64, bytes: Vec<u8> },
-    Abort { id: u64 },
+    Begin {
+        id: u64,
+        spec: WriteSpec,
+        need: u64,
+        reused_pinned: Vec<H64>,
+    },
+    Data {
+        id: u64,
+        bytes: Vec<u8>,
+    },
+    Abort {
+        id: u64,
+    },
     Stop,
 }
 
@@ -389,6 +411,31 @@ impl Shared {
             if !shared {
                 self.root.remove_object(id);
             }
+        }
+    }
+
+    /// Purges every idle manifest that references a verified-corrupt or missing shared object and
+    /// unlinks the damaged object file once no active reader or writer still holds it. This stops
+    /// incremental writers from reusing a poisoned `PageChunk` and clears the path for self-repair.
+    fn purge_corrupt_object(&self, state: &mut State, corrupt_id: &H64) {
+        let mut idx = state.records.len();
+        while idx > 0 {
+            idx -= 1;
+            let depends = state.records[idx]
+                .objects
+                .iter()
+                .any(|(id, _)| id == corrupt_id);
+            if depends && !state.reading.contains_key(&state.records[idx].sha.0) {
+                self.remove_record(state, idx);
+            }
+        }
+        let still_held = state
+            .records
+            .iter()
+            .any(|other| other.objects.iter().any(|(id, _)| id == corrupt_id))
+            || state.pinned.contains_key(&corrupt_id.0);
+        if !still_held {
+            self.root.remove_object(corrupt_id);
         }
     }
 
@@ -1451,7 +1498,17 @@ fn read_entry_into(
         let mut state = shared.lock();
         *state.reading.entry(candidate.sha.0).or_insert(0) += 1;
     }
-    let outcome = read_inner_on(shared, rings, candidate, prompt, object_bytes, cancel, sink);
+    let mut corrupt_objects: Vec<H64> = Vec::new();
+    let outcome = read_inner_on(
+        shared,
+        rings,
+        candidate,
+        prompt,
+        object_bytes,
+        cancel,
+        sink,
+        &mut corrupt_objects,
+    );
     let mut state = shared.lock();
     if let Some(count) = state.reading.get_mut(&candidate.sha.0) {
         if *count <= 1 {
@@ -1481,6 +1538,9 @@ fn read_entry_into(
             {
                 shared.remove_record(&mut state, at);
             }
+            for corrupt_id in &corrupt_objects {
+                shared.purge_corrupt_object(&mut state, corrupt_id);
+            }
         }
         Err(_) => {}
     }
@@ -1490,6 +1550,7 @@ fn read_entry_into(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_inner_on(
     shared: &Shared,
     rings: &mut [ODirectRing],
@@ -1498,6 +1559,7 @@ fn read_inner_on(
     object_bytes: &[u64],
     cancel: Option<&AtomicBool>,
     sink: &mut ObjectSink<'_>,
+    corrupt_objects: &mut Vec<H64>,
 ) -> Result<u64, DiskMiss> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(DiskMiss::Refused("the read was cancelled".into()));
@@ -1603,7 +1665,13 @@ fn read_inner_on(
                         }
                     }
                 }
-                Piece::Done(_, Err(miss)) => {
+                Piece::Done(dep_idx, Err(miss)) => {
+                    if matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent) {
+                        let bad_id = deps[dep_idx].id;
+                        if !corrupt_objects.contains(&bad_id) {
+                            corrupt_objects.push(bad_id);
+                        }
+                    }
                     failure.get_or_insert(miss);
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -1618,6 +1686,73 @@ fn read_inner_on(
 }
 
 impl KvDisk {
+    /// Returns verified on-disk [`Dependency`] objects for full, block-aligned `PageChunk` frames
+    /// already persisted by the longest stored prefix of `tokens` belonging to this load.
+    /// Reusing these dependencies avoids device readback, staging, hashing, and NVMe writes for
+    /// immutable prefix frames. Any missing or size-mismatched object is omitted fail-closed.
+    pub(crate) fn reusable_page_chunks(
+        &self,
+        tokens: &[u32],
+    ) -> std::collections::HashMap<(u32, u64, u64), Dependency> {
+        let mut out = std::collections::HashMap::new();
+        if tokens.len() < 2 {
+            return out;
+        }
+        let found = {
+            let state = self.shared.lock();
+            state
+                .records
+                .iter()
+                .filter(|record| {
+                    record.namespace == self.shared.namespace
+                        && record.tokens.len() < tokens.len()
+                        && tokens.starts_with(&record.tokens)
+                })
+                .max_by_key(|record| record.tokens.len())
+                .map(|record| (record.sha, record.tokens.len()))
+        };
+        let Some((sha, prefix_key_len)) = found else {
+            return out;
+        };
+        let Ok(manifest) = self.shared.root.read_entry(&sha) else {
+            return out;
+        };
+        if manifest.namespace.0 != self.shared.namespace
+            || !manifest.tokens_equal(&tokens[..prefix_key_len])
+        {
+            return out;
+        }
+        let max_positions = (prefix_key_len - 1) as u64;
+        let dep_by_id: std::collections::HashMap<[u8; 32], Dependency> = manifest
+            .dependencies
+            .into_iter()
+            .filter(|dep| {
+                std::fs::metadata(self.shared.root.object_path(&dep.id))
+                    .map(|m| m.is_file() && m.len() == dep.file_bytes)
+                    .unwrap_or(false)
+            })
+            .map(|dep| (dep.id.0, dep))
+            .collect();
+        for pv in &manifest.page_versions {
+            if pv.valid_rows == 0
+                || !pv.first_pos.is_multiple_of(BLOCK_ROWS)
+                || !pv.valid_rows.is_multiple_of(BLOCK_ROWS)
+                || pv
+                    .first_pos
+                    .checked_add(pv.valid_rows)
+                    .is_none_or(|end| end > max_positions)
+            {
+                continue;
+            }
+            if let Some(dep) = dep_by_id.get(&pv.dep.0)
+                && dep.file_bytes == pv.byte_length
+            {
+                out.insert((pv.layer, pv.first_pos, pv.valid_rows), dep.clone());
+            }
+        }
+        out
+    }
+
     /// Starts a save, or says why it is not worth one. The entry's bytes are reserved against the
     /// quota first, evicting the least recently used entries to make room.
     pub(crate) fn begin_write(&mut self, spec: WriteSpec) -> Result<WriteJob, WriteSkip> {
@@ -1625,6 +1760,8 @@ impl KvDisk {
             || spec.object_bytes.is_empty()
             || spec.object_bytes.contains(&0)
             || spec.object_roles.len() != spec.object_bytes.len()
+            || (!spec.reused_objects.is_empty()
+                && spec.reused_objects.len() != spec.object_bytes.len())
         {
             return Err(WriteSkip::Invalid);
         }
@@ -1659,10 +1796,29 @@ impl KvDisk {
                 }
             }
         }
+        // Fail closed on any reused dependency that is wrong-sized, missing on disk, or attached
+        // to non-PageChunk fixed state.
+        let mut reused_pinned: Vec<H64> = Vec::new();
+        for (idx, maybe_dep) in spec.reused_objects.iter().enumerate() {
+            if let Some(dep) = maybe_dep {
+                if !matches!(spec.object_roles[idx], ObjectRole::PageChunk { .. })
+                    || dep.file_bytes != spec.object_bytes[idx]
+                {
+                    return Err(WriteSkip::Invalid);
+                }
+                let ok = std::fs::metadata(self.shared.root.object_path(&dep.id))
+                    .map(|m| m.is_file() && m.len() == dep.file_bytes)
+                    .unwrap_or(false);
+                if !ok {
+                    return Err(WriteSkip::Invalid);
+                }
+                reused_pinned.push(dep.id);
+            }
+        }
         if (spec.positions() as usize) < MIN_POSITIONS {
             return Err(WriteSkip::Short);
         }
-        let need = spec.payload_bytes() + 4_096 + 12 * spec.tokens.len() as u64;
+        let need = spec.new_payload_bytes() + 4_096 + 12 * spec.tokens.len() as u64;
         {
             let mut state = self.shared.lock();
             let namespace = self.shared.namespace;
@@ -1676,17 +1832,30 @@ impl KvDisk {
                 self.shared.root.touch_entry(&sha);
                 return Err(WriteSkip::Present);
             }
+            // Pin reused objects before eviction so LRU cannot remove any shared dependency while
+            // we make room for the new delta objects.
+            for id in &reused_pinned {
+                *state.pinned.entry(id.0).or_insert(0) += 1;
+            }
+            let unpin_reused = |state: &mut State, ids: &[H64]| {
+                for id in ids {
+                    if let Some(holds) = state.pinned.get_mut(&id.0) {
+                        *holds -= 1;
+                        if *holds == 0 {
+                            state.pinned.remove(&id.0);
+                        }
+                    }
+                }
+            };
             if need > state.quota {
-                return Err(WriteSkip::OverQuota {
-                    need,
-                    quota: state.quota,
-                });
+                let quota = state.quota;
+                unpin_reused(&mut state, &reused_pinned);
+                return Err(WriteSkip::OverQuota { need, quota });
             }
             if !self.shared.evict_for(&mut state, need) {
-                return Err(WriteSkip::OverQuota {
-                    need,
-                    quota: state.quota,
-                });
+                let quota = state.quota;
+                unpin_reused(&mut state, &reused_pinned);
+                return Err(WriteSkip::OverQuota { need, quota });
             }
             // The filesystem must keep its reserve after this entry and what other saves have
             // promised: a shared disk that is nearly full is left alone, not filled.
@@ -1697,6 +1866,7 @@ impl KvDisk {
                         .saturating_add(need)
                         .saturating_add(self.min_free)
             {
+                unpin_reused(&mut state, &reused_pinned);
                 return Err(WriteSkip::DiskLow { free, need });
             }
             state.reserved += need;
@@ -1706,10 +1876,24 @@ impl KvDisk {
         let positions = spec.positions();
         if self
             .commands
-            .send(Command::Begin { id, spec, need })
+            .send(Command::Begin {
+                id,
+                spec,
+                need,
+                reused_pinned: reused_pinned.clone(),
+            })
             .is_err()
         {
-            self.shared.lock().reserved -= need;
+            let mut state = self.shared.lock();
+            state.reserved -= need;
+            for dep_id in &reused_pinned {
+                if let Some(holds) = state.pinned.get_mut(&dep_id.0) {
+                    *holds -= 1;
+                    if *holds == 0 {
+                        state.pinned.remove(&dep_id.0);
+                    }
+                }
+            }
             return Err(WriteSkip::WriterDown);
         }
         Ok(WriteJob { id, positions })
@@ -1737,8 +1921,12 @@ impl KvDisk {
     pub(crate) fn poll(&self) -> Vec<WriteEvent> {
         let events: Vec<WriteEvent> = self.events.try_iter().collect();
         for event in &events {
-            if let WriteEvent::Done { bytes, ms, .. } = event {
-                self.record_save(*bytes, ms.round().max(1.0) as u64);
+            if let WriteEvent::Done {
+                written_bytes, ms, ..
+            } = event
+                && *written_bytes > 0
+            {
+                self.record_save(*written_bytes, ms.round().max(1.0) as u64);
             }
         }
         events
@@ -1902,6 +2090,12 @@ struct Current {
     spec: WriteSpec,
     need: u64,
     installed: Vec<disk_store::Dependency>,
+    /// Pre-existing dependencies pinned by `begin_write`.
+    reused_pinned: Vec<H64>,
+    /// Newly written dependencies pinned during `feed`.
+    newly_pinned: Vec<H64>,
+    /// Physical object bytes newly written to NVMe by this save.
+    written_bytes: u64,
     writer: Option<disk_store::ObjectWriter>,
     written_in_object: u64,
     began: Instant,
@@ -1921,19 +2115,38 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
         }
         match command {
             Command::Stop => break,
-            Command::Begin { id, spec, need } => {
+            Command::Begin {
+                id,
+                spec,
+                need,
+                reused_pinned,
+            } => {
                 if let Some(old) = current.take() {
                     release(shared, old);
                 }
-                current = Some(Current {
+                let mut job = Current {
                     id,
                     spec,
                     need,
                     installed: Vec::new(),
+                    reused_pinned,
+                    newly_pinned: Vec::new(),
+                    written_bytes: 0,
                     writer: None,
                     written_in_object: 0,
                     began: Instant::now(),
-                });
+                };
+                match feed(shared, &mut job, &[]) {
+                    Ok(None) => current = Some(job),
+                    Ok(Some(done)) => {
+                        let _ = events.send(done);
+                        release(shared, job);
+                    }
+                    Err(reason) => {
+                        let _ = events.send(WriteEvent::Failed { id, reason });
+                        release(shared, job);
+                    }
+                }
             }
             Command::Abort { id } => {
                 if current.as_ref().is_some_and(|c| c.id == id)
@@ -1970,31 +2183,37 @@ fn release(shared: &Shared, job: Current) {
     let mut state = shared.lock();
     state.aborted.remove(&job.id);
     state.reserved = state.reserved.saturating_sub(job.need);
-    for dep in &job.installed {
-        if let Some(holds) = state.pinned.get_mut(&dep.id.0) {
+    for id in job.reused_pinned.iter().chain(&job.newly_pinned) {
+        if let Some(holds) = state.pinned.get_mut(&id.0) {
             *holds -= 1;
             if *holds == 0 {
-                state.pinned.remove(&dep.id.0);
+                state.pinned.remove(&id.0);
             }
         }
         let named = state
             .records
             .iter()
-            .any(|record| record.objects.iter().any(|(id, _)| *id == dep.id))
-            || state.pinned.contains_key(&dep.id.0);
+            .any(|record| record.objects.iter().any(|(other, _)| other == id))
+            || state.pinned.contains_key(&id.0);
         if !named {
-            shared.root.remove_object(&dep.id);
+            shared.root.remove_object(id);
         }
     }
 }
 
-/// Appends `bytes` across object boundaries. Returns the completion event when the last object
-/// has been installed and the manifest published.
+/// Appends `bytes` across object boundaries, skipping pre-verified reused `PageChunk` dependencies.
+/// Returns the completion event when the last object has been installed and the manifest published.
 fn feed(
     shared: &Shared,
     job: &mut Current,
     mut bytes: &[u8],
 ) -> Result<Option<WriteEvent>, String> {
+    let advance_reused = |job: &mut Current| {
+        while let Some(Some(dep)) = job.spec.reused_objects.get(job.installed.len()) {
+            job.installed.push(dep.clone());
+        }
+    };
+    advance_reused(job);
     while !bytes.is_empty() {
         let index = job.installed.len();
         let Some(&size) = job.spec.object_bytes.get(index) else {
@@ -2015,7 +2234,10 @@ fn feed(
             let writer = job.writer.take().expect("the object writer exists");
             let installed = writer.finish(&shared.root).map_err(|e| e.to_string())?;
             *shared.lock().pinned.entry(installed.id.0).or_insert(0) += 1;
+            job.newly_pinned.push(installed.id);
+            job.written_bytes = job.written_bytes.saturating_add(installed.file_bytes);
             job.installed.push(installed);
+            advance_reused(job);
         }
     }
     if job.installed.len() < job.spec.object_bytes.len() {
@@ -2080,6 +2302,7 @@ fn feed(
         id: job.id,
         positions: job.spec.positions(),
         bytes: bytes_total,
+        written_bytes: job.written_bytes + manifest_bytes,
         ms: job.began.elapsed().as_secs_f64() * 1000.0,
     }))
 }
@@ -2715,6 +2938,7 @@ mod frame_dedup_tests {
             capture,
             object_bytes: layout.object_bytes(),
             object_roles: layout.roles.clone(),
+            reused_objects: Vec::new(),
         };
         let job = cache.begin_write(spec)?;
         let mut payload = Vec::new();
@@ -2850,6 +3074,7 @@ mod frame_dedup_tests {
                 ObjectRole::Pages,
                 ObjectRole::FixedState { kind: "deltanet" },
             ],
+            reused_objects: Vec::new(),
         };
         assert_eq!(
             cache.begin_write(fixed_after_pages).unwrap_err(),
@@ -2884,6 +3109,7 @@ mod frame_dedup_tests {
                 capture: Capture::Tip,
                 object_bytes: vec![4_096],
                 object_roles: vec![role],
+                reused_objects: Vec::new(),
             };
             assert_eq!(cache.begin_write(spec).unwrap_err(), WriteSkip::Invalid);
         }
@@ -3083,6 +3309,333 @@ mod frame_dedup_tests {
         assert_eq!(candidate.key_len, turn2_tokens.len());
         assert_eq!(stats.bytes, t2_slab.len() as u64);
         assert_eq!(got_t2_slab, t2_slab);
+    }
+
+    #[test]
+    fn incremental_reused_page_chunks_skip_nvme_writes_pin_against_eviction_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("c");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let fixed_bytes = 4_096usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+        let frame_bytes = frame_rows * row_bytes;
+
+        let build_turn = |rows: usize, fixed_seed: u8| -> (SlabLayout, Vec<u8>) {
+            let frames_per_layer = rows.div_ceil(frame_rows);
+            let total_bytes = fixed_bytes + 2 * frames_per_layer * frame_bytes;
+            let mut slab = vec![0u8; total_bytes];
+            slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, fixed_seed));
+            let mut cursor = fixed_bytes;
+            let mut layout = SlabLayout {
+                objects: vec![vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }]],
+                roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+            };
+            for layer in 0..2u32 {
+                layout
+                    .push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                        let len = valid_rows * row_bytes;
+                        let frame_idx = first_pos / frame_rows;
+                        let seed = (layer as u8).wrapping_mul(17).wrapping_add(frame_idx as u8);
+                        slab[cursor..cursor + len].copy_from_slice(&pattern_bytes(len, seed));
+                        let run = Run {
+                            slab: cursor,
+                            bytes: len,
+                        };
+                        cursor += len;
+                        Ok(vec![run])
+                    })
+                    .unwrap();
+            }
+            (layout, slab)
+        };
+
+        // Turn 1 at p = 2,048: 1 fixed + 4 frames.
+        let turn1_tokens = make_tokens(2_049, 200);
+        let (t1_layout, t1_slab) = build_turn(2_048, 10);
+        let t1_ev = write_from_slab(
+            &mut cache,
+            turn1_tokens.clone(),
+            Capture::Periodic,
+            &t1_layout,
+            &t1_slab,
+        )
+        .unwrap();
+        assert!(matches!(
+            t1_ev,
+            WriteEvent::Done {
+                positions: 2_048,
+                ..
+            }
+        ));
+
+        // Turn 2 at p = 3,072: reuse all 4 immutable frames from Turn 1, send ONLY fixed + 2 new frames!
+        let mut turn2_tokens = turn1_tokens.clone();
+        turn2_tokens.extend((0..1_024u32).map(|i| 800_000 + i));
+        let (t2_layout, t2_slab) = build_turn(3_072, 20);
+        let reusable = cache.reusable_page_chunks(&turn2_tokens);
+        assert_eq!(
+            reusable.len(),
+            4,
+            "must discover all 4 full frames from Turn 1"
+        );
+
+        let obj_bytes = t2_layout.object_bytes();
+        let reused_objects: Vec<Option<Dependency>> = t2_layout
+            .roles
+            .iter()
+            .enumerate()
+            .map(|(idx, role)| match *role {
+                ObjectRole::PageChunk {
+                    layer,
+                    first_pos,
+                    valid_rows,
+                } => reusable
+                    .get(&(layer, first_pos, valid_rows))
+                    .filter(|d| d.file_bytes == obj_bytes[idx])
+                    .cloned(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reused_objects.iter().filter(|d| d.is_some()).count(),
+            4,
+            "4 of 6 frame objects reused"
+        );
+
+        let spec = WriteSpec {
+            tokens: turn2_tokens.clone(),
+            capture: Capture::Tip,
+            object_bytes: obj_bytes,
+            object_roles: t2_layout.roles.clone(),
+            reused_objects: reused_objects.clone(),
+        };
+        let job = cache
+            .begin_write(spec)
+            .expect("incremental begin_write succeeds");
+        // Send ONLY the non-reused objects (fixed + 2 new tail frames).
+        let mut delta_payload = Vec::new();
+        for (idx, runs) in t2_layout.objects.iter().enumerate() {
+            if reused_objects[idx].is_none() {
+                for run in runs {
+                    delta_payload.extend_from_slice(&t2_slab[run.slab..run.slab + run.bytes]);
+                }
+            }
+        }
+        assert_eq!(delta_payload.len(), fixed_bytes + 2 * frame_bytes);
+        for chunk in delta_payload.chunks(4_096) {
+            let mut chunk = chunk.to_vec();
+            loop {
+                match cache.push(&job, chunk) {
+                    Push::Sent => break,
+                    Push::Full(back) => {
+                        chunk = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Push::Dead => panic!("writer stopped"),
+                }
+            }
+        }
+        assert!(cache.wait_idle(Duration::from_secs(60)));
+        let events = cache.poll();
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            WriteEvent::Done {
+                positions,
+                bytes,
+                written_bytes,
+                ..
+            } => {
+                assert_eq!(positions, 3_072);
+                assert!(
+                    written_bytes < bytes / 2,
+                    "physical written_bytes ({written_bytes}) must be < 50% of logical bytes ({bytes})"
+                );
+            }
+            ref other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Reopen from disk and verify Turn 2 restores bit-for-bit even after evicting Turn 1.
+        {
+            let mut state = cache.shared.lock();
+            state.quota = state.used() - 1;
+            assert!(cache.shared.evict_for(&mut state, 0));
+        }
+        drop(cache);
+        let (mut reopened, report) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+        assert_eq!(report.entries, 1);
+        assert_eq!(report.dropped, 0);
+        let mut prompt = turn2_tokens.clone();
+        prompt.push(999_999);
+        let (_, _, got_slab) = read_to_slab(&mut reopened, &prompt, &t2_layout, t2_slab.len());
+        assert_eq!(got_slab, t2_slab);
+
+        // Fail-closed: bogus missing dependency in `reused_objects` is refused with WriteSkip::Invalid.
+        let mut bad_reused = reused_objects;
+        for slot in &mut bad_reused {
+            if let Some(dep) = slot.as_mut() {
+                dep.id = H64([0xAB; 32]);
+                break;
+            }
+        }
+        let mut turn3_tokens = turn2_tokens.clone();
+        turn3_tokens.push(888_888);
+        let bad_spec = WriteSpec {
+            tokens: turn3_tokens,
+            capture: Capture::Tip,
+            object_bytes: t2_layout.object_bytes(),
+            object_roles: t2_layout.roles.clone(),
+            reused_objects: bad_reused,
+        };
+        assert_eq!(
+            reopened.begin_write(bad_spec).unwrap_err(),
+            WriteSkip::Invalid,
+            "missing reused dependency must fail closed"
+        );
+    }
+
+    #[test]
+    fn corrupt_shared_page_chunk_purges_all_referencing_entries_and_self_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-corrupt-shared");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let fixed_bytes = 4_096usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+        let frame_bytes = frame_rows * row_bytes;
+
+        let build_turn = |rows: usize, fixed_seed: u8| -> (SlabLayout, Vec<u8>) {
+            let frames_per_layer = rows.div_ceil(frame_rows);
+            let total_bytes = fixed_bytes + 2 * frames_per_layer * frame_bytes;
+            let mut slab = vec![0u8; total_bytes];
+            slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, fixed_seed));
+            let mut cursor = fixed_bytes;
+            let mut layout = SlabLayout {
+                objects: vec![vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }]],
+                roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+            };
+            for layer in 0..2u32 {
+                layout
+                    .push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                        let len = valid_rows * row_bytes;
+                        let frame_idx = first_pos / frame_rows;
+                        let seed = (layer as u8).wrapping_mul(17).wrapping_add(frame_idx as u8);
+                        slab[cursor..cursor + len].copy_from_slice(&pattern_bytes(len, seed));
+                        let run = Run {
+                            slab: cursor,
+                            bytes: len,
+                        };
+                        cursor += len;
+                        Ok(vec![run])
+                    })
+                    .unwrap();
+            }
+            (layout, slab)
+        };
+
+        let turn1_tokens = make_tokens(2_049, 300);
+        let (t1_layout, t1_slab) = build_turn(2_048, 0x11);
+        write_from_slab(
+            &mut cache,
+            turn1_tokens.clone(),
+            Capture::Periodic,
+            &t1_layout,
+            &t1_slab,
+        )
+        .unwrap();
+
+        let mut turn2_tokens = turn1_tokens.clone();
+        turn2_tokens.extend((0..1_024u32).map(|i| 800_000 + i));
+        let (t2_layout, t2_slab) = build_turn(3_072, 0x22);
+        let reusable = cache.reusable_page_chunks(&turn2_tokens);
+        let shared_dep = reusable
+            .get(&(0, 0, frame_rows as u64))
+            .expect("frame 0 layer 0 must be reusable")
+            .clone();
+        write_from_slab(
+            &mut cache,
+            turn2_tokens.clone(),
+            Capture::Tip,
+            &t2_layout,
+            &t2_slab,
+        )
+        .unwrap();
+        assert_eq!(cache.entry_count(), 2);
+
+        // Corrupt the shared frame-0 object file on disk.
+        let corrupt_path = cache.shared.root.object_path(&shared_dep.id);
+        assert!(corrupt_path.is_file());
+        let mut raw = std::fs::read(&corrupt_path).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xFF;
+        std::fs::write(&corrupt_path, &raw).unwrap();
+
+        // Reading Turn 2 must fail closed with Corrupt, purge BOTH Turn 2 and Turn 1 (which also
+        // depends on the corrupt shared chunk), and unlink the damaged object file.
+        let mut prompt = turn2_tokens.clone();
+        prompt.push(999_999);
+        let cand = cache.lookup(&prompt).expect("turn 2 present");
+        let mut dst = vec![0u8; t2_slab.len()];
+        let mut put = |offset: usize, bytes: &[u8]| -> Result<(), EngError> {
+            dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        };
+        let err = cache
+            .read(
+                &cand,
+                &prompt,
+                &t2_layout.object_bytes(),
+                &mut |object, offset, bytes| {
+                    t2_layout
+                        .scatter(object, offset, bytes, &mut put)
+                        .map_err(|e| DiskMiss::Refused(format!("{e:?}")))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DiskMiss::Corrupt(_)));
+        assert!(
+            cache.lookup(&prompt).is_none(),
+            "every entry referencing the corrupt shared chunk must be purged"
+        );
+        assert_eq!(cache.entry_count(), 0);
+        assert!(
+            cache.reusable_page_chunks(&turn2_tokens).is_empty(),
+            "corrupt shared chunk must never be offered for incremental reuse"
+        );
+        assert!(
+            !corrupt_path.exists(),
+            "corrupt shared object file must be unlinked so self-repair can rewrite it"
+        );
+
+        // Self-repair: rewriting Turn 2 succeeds cleanly and restores bit-for-bit on restart.
+        let repaired = write_from_slab(
+            &mut cache,
+            turn2_tokens.clone(),
+            Capture::Tip,
+            &t2_layout,
+            &t2_slab,
+        )
+        .unwrap();
+        assert!(matches!(
+            repaired,
+            WriteEvent::Done {
+                positions: 3_072,
+                ..
+            }
+        ));
+        drop(cache);
+        let (mut reopened, report) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+        assert_eq!(report.entries, 1);
+        let (_, _, got_slab) = read_to_slab(&mut reopened, &prompt, &t2_layout, t2_slab.len());
+        assert_eq!(got_slab, t2_slab);
     }
 }
 

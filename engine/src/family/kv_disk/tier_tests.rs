@@ -86,6 +86,7 @@ fn held(key: Vec<u32>, capture: Capture, reason: Reason, seed: u8) -> Held {
         key,
         capture,
         bytes: (3 * OBJECT) as u64,
+        reused_objects: Vec::new(),
     }
 }
 

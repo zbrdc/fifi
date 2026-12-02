@@ -58,6 +58,24 @@ pub(crate) trait HostFamily {
     fn prepare(&self, _snapshot: &Self::Snapshot) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
         Ok(None)
     }
+    /// Incremental variant of [`Self::prepare`]: when `skip_prefix_rows > 0`, every `PageChunk`
+    /// object covering rows `< skip_prefix_rows` is already persisted on disk, so a device-backed
+    /// family may read back only fixed state and attention rows `skip_prefix_rows..positions`.
+    /// Defaults to [`Self::prepare`].
+    fn prepare_incremental(
+        &self,
+        snapshot: &Self::Snapshot,
+        _skip_prefix_rows: usize,
+    ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
+        self.prepare(snapshot)
+    }
+    /// Whether background spills (`Watermark`/`Budget`) should avoid eagerly preparing a second
+    /// device host copy while a prior spill is still in flight. True for device-authoritative
+    /// unified-memory families so concurrent multi-GB readbacks never starve active decode and
+    /// each spill can reuse `PageChunk` frames published by the previous one.
+    fn serializes_device_prepare(&self) -> bool {
+        false
+    }
     /// The host memory a stored entry may still take, read now; `None` when it cannot be read, which
     /// the spill check counts as short and a landing counts as room. The default is the room a save
     /// of an entry is admitted against
@@ -211,6 +229,7 @@ pub(crate) fn held_of<F: HostFamily>(
         capture: capture_of(kind),
         positions: view.positions,
         bytes: view.bytes,
+        reused_objects: Vec::new(),
     })
 }
 
@@ -423,6 +442,103 @@ impl HostStoreDisk {
             .pump(&|positions| family.layout(positions), budget);
     }
 
+    /// Resolves already-persisted `PageChunk` dependencies for `key` and prepares a [`Held`] spill
+    /// reading back only dirty rows `skip_prefix_rows..positions`.
+    fn prepare_held<F: HostFamily>(
+        &mut self,
+        family: &F,
+        key: &[u32],
+        kind: SaveKind,
+        snapshot: &F::Snapshot,
+        reason: Reason,
+    ) -> Option<Held> {
+        if key.len() < MIN_POSITIONS + 1 {
+            return None;
+        }
+        let capture = capture_of(kind);
+        if self.tier.has(key) {
+            return None;
+        }
+        if reason != Reason::Stop {
+            if self.tier.would_throttle_spill(key, capture, reason) {
+                return None;
+            }
+            if family.serializes_device_prepare() && self.tier.pending() {
+                return None;
+            }
+        }
+        let positions = key.len() - 1;
+        let (reused_objects, skip_prefix_rows) = match family.layout(positions) {
+            Ok(shape)
+                if shape
+                    .roles
+                    .iter()
+                    .any(|role| matches!(role, ObjectRole::PageChunk { .. })) =>
+            {
+                let reusable = self.tier.cache.reusable_page_chunks(key);
+                if reusable.is_empty() {
+                    (Vec::new(), 0)
+                } else {
+                    let obj_bytes = shape.object_bytes();
+                    let mut reused = Vec::with_capacity(shape.roles.len());
+                    let mut min_dirty_pos = positions;
+                    let mut any_reused = false;
+                    for (idx, role) in shape.roles.iter().enumerate() {
+                        match *role {
+                            ObjectRole::PageChunk {
+                                layer,
+                                first_pos,
+                                valid_rows,
+                            } => {
+                                if let Some(dep) = reusable.get(&(layer, first_pos, valid_rows))
+                                    && dep.file_bytes == obj_bytes[idx]
+                                {
+                                    reused.push(Some(dep.clone()));
+                                    any_reused = true;
+                                } else {
+                                    min_dirty_pos = min_dirty_pos.min(first_pos as usize);
+                                    reused.push(None);
+                                }
+                            }
+                            ObjectRole::FixedState { .. } | ObjectRole::Pages => {
+                                reused.push(None);
+                            }
+                        }
+                    }
+                    if any_reused {
+                        (reused, min_dirty_pos)
+                    } else {
+                        (Vec::new(), 0)
+                    }
+                }
+            }
+            _ => (Vec::new(), 0),
+        };
+        let prepared = match family.prepare_incremental(snapshot, skip_prefix_rows) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!("kv disk: a snapshot could not be prepared for a write: {error:?}");
+                return None;
+            }
+        };
+        let mut view = family.view(snapshot)?;
+        if let Some(slot) = prepared {
+            view.slot = slot;
+        }
+        if view.positions < MIN_POSITIONS || key.len() != view.positions + 1 {
+            return None;
+        }
+        Some(Held {
+            reason,
+            slot: view.slot,
+            key: key.to_vec(),
+            capture,
+            positions: view.positions,
+            bytes: view.bytes,
+            reused_objects,
+        })
+    }
+
     /// After a save: when the store holds as many entries as the watermark and `short` says the
     /// host's memory is short, queue the entries the next saves would push out. With memory to
     /// spare the disk is not touched.
@@ -447,7 +563,7 @@ impl HostStoreDisk {
             .collect();
         for at in spill_picks(&view, want) {
             let (key, kind, snapshot) = entries[at];
-            if let Some(held) = held_of(family, key, kind, snapshot, Reason::Watermark) {
+            if let Some(held) = self.prepare_held(family, key, kind, snapshot, Reason::Watermark) {
                 self.tier.enqueue(held);
             }
         }
@@ -471,12 +587,7 @@ impl HostStoreDisk {
             .collect();
         for at in over_budget_picks(&sizes, budget) {
             let (key, kind, snapshot) = entries[at];
-            // An entry already queued, being copied or on disk is not read back from the device
-            // again (`held_of` prepares the slot, which can be a device read).
-            if self.tier.has(key) {
-                continue;
-            }
-            if let Some(held) = held_of(family, key, kind, snapshot, Reason::Budget) {
+            if let Some(held) = self.prepare_held(family, key, kind, snapshot, Reason::Budget) {
                 self.tier.enqueue(held);
             }
         }
@@ -530,7 +641,7 @@ impl HostStoreDisk {
             .into_iter()
             .filter_map(|at| {
                 let (key, kind, snapshot) = entries[at];
-                held_of(family, key, kind, snapshot, Reason::Stop)
+                self.prepare_held(family, key, kind, snapshot, Reason::Stop)
             })
             .collect();
         let left_in_memory = entries.len().saturating_sub(tips.len());
@@ -1104,6 +1215,18 @@ pub(crate) trait VecFamily {
     ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
         Ok(None)
     }
+    /// Incremental variant of [`Self::prepare_slot`], skipping persisted prefix rows.
+    fn prepare_slot_incremental(
+        &self,
+        snapshot: &Self::Snapshot,
+        _skip_prefix_rows: usize,
+    ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
+        self.prepare_slot(snapshot)
+    }
+    /// Whether background spills avoid preparing a second device copy while a spill is in flight.
+    fn serializes_device_prepare(&self) -> bool {
+        false
+    }
 }
 
 impl<T: VecFamily> HostFamily for T {
@@ -1113,6 +1236,18 @@ impl<T: VecFamily> HostFamily for T {
 
     fn prepare(&self, snapshot: &Self::Snapshot) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
         self.prepare_slot(snapshot)
+    }
+
+    fn prepare_incremental(
+        &self,
+        snapshot: &Self::Snapshot,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
+        self.prepare_slot_incremental(snapshot, skip_prefix_rows)
+    }
+
+    fn serializes_device_prepare(&self) -> bool {
+        VecFamily::serializes_device_prepare(self)
     }
 
     fn view(&self, snapshot: &Self::Snapshot) -> Option<SnapshotView> {

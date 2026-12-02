@@ -27,7 +27,7 @@ use crate::{
         step::{
             layout::PositionEncoding,
             snapshot::StateSnapshot,
-            state_disk::{self, mlx_canonical_snapshot_flagged},
+            state_disk::{self, mlx_canonical_snapshot_flagged, mlx_incremental_snapshot_flagged},
         },
     },
     kernels::MlxKernels,
@@ -62,6 +62,10 @@ pub(crate) struct MlxFamily<'a> {
     /// When true (`FIFI_MLX_CANONICAL_SNAPSHOT=1`), persist and restore through canonical
     /// `StepStateLayout` / `StateSnapshot` (`step-state-v2`). Default `false` preserves v1 ABI.
     pub(super) canonical: bool,
+    /// When `Some(rows)` (default for canonical loads; rollback `FIFI_MLX_INCREMENTAL_SNAPSHOT=0`),
+    /// persist linear attention layers as immutable `rows`-token `ObjectRole::PageChunk` frames so
+    /// growing conversations skip device readback and NVMe writes for already-persisted prefixes.
+    pub(super) frame_rows: Option<usize>,
     /// What a disk read needs of the session it restores into; absent when only writes are in
     /// play.
     pub(super) restore: Option<Restore>,
@@ -107,6 +111,9 @@ impl VecFamily for MlxFamily<'_> {
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout> {
         if self.canonical {
             let shape = canonical_snapshot_shape(self.weights)?;
+            if let Some(frame_rows) = self.frame_rows {
+                return state_disk::entry_layout_framed(&shape, positions, frame_rows);
+            }
             return state_disk::entry_layout(&shape, positions);
         }
         Ok(crate::family::kv_disk::object_per_part(
@@ -134,6 +141,26 @@ impl VecFamily for MlxFamily<'_> {
             snapshot.make_host_copy(&mut kernels, self.weights)?
         };
         Ok(Some(copy))
+    }
+
+    fn prepare_slot_incremental(
+        &self,
+        snapshot: &ResidentSnapshot,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<Rc<dyn SlotBytes>>> {
+        if self.canonical {
+            let mut kernels = self.kernels.borrow_mut();
+            return Ok(Some(snapshot.make_incremental_canonical_host_copy(
+                &mut kernels,
+                self.weights,
+                skip_prefix_rows,
+            )?));
+        }
+        self.prepare_slot(snapshot)
+    }
+
+    fn serializes_device_prepare(&self) -> bool {
+        true
     }
 
     fn view_of(&self, snapshot: &ResidentSnapshot) -> Option<SnapshotView> {
@@ -252,6 +279,7 @@ pub(super) fn load_identity(
     weights: &ResidentWeights,
     path: PrefillPath,
     canonical: bool,
+    frame_rows: Option<usize>,
 ) -> Result<LoadIdentity> {
     let numeric_path = format!(
         "mlx {path:?} act {:?} kv {:?}",
@@ -265,13 +293,21 @@ pub(super) fn load_identity(
             .unwrap_or(&PositionEncoding::None);
         let family =
             state_disk::family_contract("qwen36.mlx", "mlx.apple-silicon", &shape, pos_enc, "chat");
+        let layout = match frame_rows {
+            Some(rows) => format!(
+                "{}; {}; frame_rows={rows}",
+                state_disk::LAYOUT_TAG,
+                shape.describe_canonical()
+            ),
+            None => format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
+        };
         return Ok(LoadIdentity {
             weights: identity.weights.to_string(),
             tokenizer: identity.tokenizer.to_string(),
             template: identity.template.to_string(),
             numeric_path,
             family,
-            layout: format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
+            layout,
         });
     }
     let d = &weights.shape.delta;
@@ -330,12 +366,19 @@ impl Q36Executor {
             }
         };
         let canonical = mlx_canonical_snapshot_flagged();
+        let frame_rows = if canonical && mlx_incremental_snapshot_flagged() {
+            let shape = canonical_snapshot_shape(&self.decoder.weights)?;
+            Some(state_disk::framed_layout_rows(&shape, self.context_limit)?)
+        } else {
+            None
+        };
         let limits = self.prefix.limits();
         let load = load_identity(
             &identity,
             &self.decoder.weights,
             self.prefill_path(),
             canonical,
+            frame_rows,
         )?;
         let legacy_load = if canonical {
             Some(load_identity(
@@ -343,11 +386,13 @@ impl Q36Executor {
                 &self.decoder.weights,
                 self.prefill_path(),
                 false,
+                None,
             )?)
         } else {
             None
         };
         self.canonical_disk = canonical;
+        self.framed_disk_rows = frame_rows;
         self.disk = HostStoreDisk::open_with_legacy(
             TIER_LABEL,
             &resolved,
@@ -357,14 +402,17 @@ impl Q36Executor {
             limits.roots + limits.entries,
         );
         if self.disk.is_some() {
-            eprintln!(
-                "{TIER_LABEL}: kv disk snapshot format: {}",
-                if canonical {
-                    "step-state-v2 (canonical; auto-migrates compatible v1 entries)"
-                } else {
-                    "qwen36.resident-state.v1 (legacy)"
+            let format_desc = match (canonical, frame_rows) {
+                (true, Some(rows)) => format!(
+                    "step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates compatible v1 entries)"
+                ),
+                (true, None) => {
+                    "step-state-v2 (canonical, whole-layer; auto-migrates compatible v1 entries)"
+                        .to_owned()
                 }
-            );
+                (false, _) => "qwen36.resident-state.v1 (legacy)".to_owned(),
+            };
+            eprintln!("{TIER_LABEL}: kv disk snapshot format: {format_desc}");
         }
         self.log_host_budget();
         Ok(())
@@ -401,6 +449,7 @@ impl DiskOwner for Q36Executor {
                 budget: &mut decoder.budget,
                 context_limit: self.context_limit,
                 canonical: self.canonical_disk,
+                frame_rows: self.framed_disk_rows,
                 restore,
                 room: self.prefix_room,
                 held,

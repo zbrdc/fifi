@@ -22,7 +22,6 @@ const FRAME_BLOCK_ROWS: usize = 256;
 const MANIFEST_DEPENDENCY_MAX: usize = 256;
 
 /// Default target frame height (in committed token rows) for chunked attention-layer objects.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DEFAULT_FRAME_ROWS: usize = 4_096;
 
 /// What one object of an entry holds, which is what the manifest names it by. The envelope fixes
@@ -35,7 +34,6 @@ pub(crate) enum ObjectRole {
     /// The rows `0..positions` of one attention layer's cache.
     Pages,
     /// A block-aligned frame `[first_pos, first_pos + valid_rows)` of `layer`'s attention cache.
-    #[cfg_attr(not(test), allow(dead_code))]
     PageChunk {
         layer: u32,
         first_pos: u64,
@@ -46,7 +44,6 @@ pub(crate) enum ObjectRole {
 /// Chooses the smallest 256-row multiple `>= min_frame_rows.max(256)` such that the total
 /// distinct objects (`fixed_objects + sliding_layers + linear_layers * frames_per_layer`) fits
 /// within the manifest limit of 256 dependencies.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn effective_frame_rows(
     committed_rows: usize,
     fixed_objects: usize,
@@ -142,7 +139,6 @@ impl SlabLayout {
     /// Slices `0..committed_rows` of `layer` into block-aligned `(first_pos, valid_rows)` frames
     /// of at most `frame_rows` rows, appending each frame's slab runs and [`ObjectRole::PageChunk`]
     /// in frame order.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push_framed_linear_layer(
         &mut self,
         layer: u32,
