@@ -8,17 +8,17 @@ Inventory: `main` at 8adc7d8fa names 692 switches (394 read in production code, 
 
 | Category | `main` |
 |---|---|
-| qualified-automatic | 91 |
+| qualified-automatic | 92 |
 | qualified-but-default-off | 0 |
-| experimental-with-gates | 70 |
-| diagnostic-or-preference | 210 |
+| experimental-with-gates | 69 |
+| diagnostic-or-preference | 212 |
 | obsolete | 29 |
 
 | Default today | `main` |
 |---|---|
-| on | 93 |
+| on | 94 |
 | auto | 76 |
-| off | 88 |
+| off | 89 |
 | n/a | 141 |
 | a value or unset | 2 |
 
@@ -143,7 +143,6 @@ The five fields each default-off optimization carries until promotion. Ledger: w
 | `FIFI_INKLING_CUDA_GROUPED_VERIFY` | yes | grouped verify: checks multiple DSpark draft rows per visit on CUDA; requested when the backend is CUDA and the draft window is enabled (serve.rs:91-93) and passed into host_prefill_plan | no measured record: accept-rate parity with ungrouped verify, identical outputs per draft width, memory safety and tok/s at each draft width are unmeasured | RTX 3090, Inkling 2 Mini GGUF (UD-IQ1_M, IQ4_NL fine-tune) with the DSpark sidecar GGUF, chat and raw prompts at several draft widths | same accepted tokens and final text as verify with the switch off; accept rate unchanged; decode tok/s at or above the ungrouped path; memcheck/synccheck clean | run the DSpark chain tests and a draft-width sweep with FIFI_INKLING_CUDA_GROUPED_VERIFY=1 on RTX 3090; record accept rate and tok/s next to the off path | automatic for CUDA Inkling 2 Loop serving with DSpark drafting enabled | doc/reference/internal-environment.md:247 row only; in the table since 7c0b4683b and kept off by 345e84385 ('not yet measured'); no record |
 | `FIFI_INKLING_CUDA_IQ2_GATE` | yes | GgufGate::GroupedIq2 gate schedule (router.rs:321-323); only reachable with FIFI_INKLING_CUDA_GATE_DOT=0 because GateDot.on() is tested first | no record against the default IntegerDot gate (GATE_DOT=1): parity on IQ2 gate tensors and prefill/decode speed relative to IntegerDot are unmeasured | RTX 3090, Inkling 2 Mini GGUF layouts whose router gate is IQ2 (UD-IQ1_M and the IQ4_NL fine-tune if applicable) | same greedy text and logits as IntegerDot; prefill and decode tok/s not below IntegerDot; otherwise retire the switch | benchmark GroupedIq2 against IntegerDot on RTX 3090 with GATE_DOT=0 IQ2_GATE=1 versus defaults, and record the result or remove the path | automatic only where the gate dtype is IQ2 and it beats IntegerDot; otherwise retire | doc/reference/internal-environment.md:209 row only; off in the table since 7c0b4683b and kept off by 345e84385; no record |
 | `FIFI_INKLING_CUDA_Q8_ACTIVATIONS` | yes | DenseStep quantizes projection activations to Q8 on CUDA (with_q8_activations); changes projection arithmetic | Numerical-quality and greedy parity vs F32/BF16 activations, memory and lifecycle gates, and a measured speedup on named hardware | RTX 3090 with UD-IQ1_M and IQ4_NL Inkling 2 GGUF layouts, prefill and decode | Documented parity or quality bound, green CUDA memory and lifecycle tests (--test-threads=1), and a recorded tok/s gain over Q8 off | Run the Inkling CUDA parity tests and bench with FIFI_INKLING_CUDA_Q8_ACTIVATIONS=1 on RTX 3090 and record results in doc/explanation/benchmarks.md | Inkling 2 CUDA GGUF dense projections on native-cuda Linux | none found (345e84385 kept it off as a path that changes the arithmetic; internal-environment.md:210 documents it only) |
-| `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` | no | On: waits a grace period for optional projection groups to become device-resident and refuses with MemoryPlan if any remain on the host, instead of staging them on every prefill tile |  |  |  |  |  | none found (undocumented; no test or doc names it) |
 | `FIFI_INKLING_CUDA_RESIDENT_ATTENTION_RESERVE` | yes | Charges the KV-format state headroom as a reserve when admitting resident relative attention and selecting a KV format; off admits against the smaller primary requirement |  |  |  |  |  | none found (internal-environment.md:237 documents the default only) |
 | `FIFI_INKLING_DSPARK_ADAPTIVE_DRAFT` | yes | Speculator.with_adaptive_drafts: the DSpark draft width adjusts after rejections or accepts | Accept-rate and tok/s vs the fixed draft width, greedy parity of the final text, and cancel/reset lifecycle tests on named hardware | RTX 3090, Inkling 2 Loop with the DSpark sidecar GGUF, short and long prompts | Recorded tok/s gain at identical output and green speculative lifecycle tests | Run the DSpark acceptance harness with FIFI_INKLING_DSPARK_ADAPTIVE_DRAFT=1 on RTX 3090 and record accept rate and tok/s | Inkling 2 Loop with a DSpark sidecar | none found (internal-environment.md:248 documents the default only) |
 | `FIFI_INKLING_DSPARK_CUDA` | yes | Runs DSpark draft projections and attention on CUDA (cuda_draft); requires a DSpark GGUF sidecar and a CUDA target, else startup fails | Draft logits parity vs the host drafter, decode tok/s gain, VRAM and lifecycle gates on named hardware | RTX 3090, Inkling 2 Loop CUDA with the DSpark sidecar GGUF | Greedy-identical accepted text and a recorded decode tok/s gain over host drafting | Run the DSpark CUDA device tests (--test-threads=1) and the acceptance bench with FIFI_INKLING_DSPARK_CUDA=1 on RTX 3090 | Inkling 2 Loop CUDA with a DSpark sidecar | none found (internal-environment.md:243 documents the default only; capability-matrix.md:230 mentions DSpark verify without hardware or result) |
@@ -166,7 +165,7 @@ The five fields each default-off optimization carries until promotion. Ledger: w
 | `FIFI_SENSENOVA_CUDA` | yes | Opt-in (only the exact value 1): serves SenseNova-Loop from one CUDA device through family::qwen::cuda::serve instead of the CPU path; BadRequest without the native-cuda feature | End-to-end validation of the CUDA route: greedy and needle parity against the CPU path, prefill and decode at 32K, concurrency, cancellation, disk-tier snapshot restore and lifecycle memory are open | RTX 3090, SenseNova-Loop-9B GGUF, prompts of 4K/8K/32K with and without DFlash2 speculation, concurrent and cancelled requests, FIFI_SENSENOVA_CUDA=1 versus the CPU path | Token-identical output versus the CPU path at every length, decode at or above the recorded 60-64 tok/s, clean cancel and concurrency, restored snapshots byte-identical to cold, zero VRAM/RSS drift over a 4x lifecycle | Run the parity and lifecycle arm on the leased RTX 3090, record it in doc/explanation or qualification/, then update models.md:44 and capability-matrix.md:80 | SenseNova-Loop GGUF on native-cuda Linux builds with one card | doc/explanation/benchmarks.md:161: RTX 3090 opt-in CUDA, 8K prefill 45.6 s to 4.68 s with 0 ULP parity, 4K decode 60-64 tok/s; partial only, doc/reference/models.md:44 says not validated end to end and capability-matrix.md:80 says not qualified |
 | `FIFI_MOE_EVICT_UNIFIED_COST` | yes | Opt-in ResourceCostEstimator overlap and disruption gating of expert replacement candidates under the CostAware policy; =1 enables | Calibrated cost-model accuracy and the live A/B with FIFI_MOE_EVICT_UNIFIED_COST=1 | RTX 3090 24 GiB (Qwen3.6-35B-A3B 128K-256K, Raon-1 extended context) and RTX 4050 6 GiB partial-fit workloads | Zero numerical drift versus resident experts; net context-ceiling gain without breaking the decode time budget; swap stability over 1,000+ decode steps; calibrated cost-model accuracy | Run the RTX 3090 live A/B (Static versus PhaseAware or CostAware with FIFI_MOE_EVICT_UNIFIED_COST=1) on the 96388926d async swap path | Conditional default-on when the requested context exceeds resident headroom on qualified CUDA MoE families; =0 rolls back | 96388926d; the five fields are the promotion ledger's shared row for the MoE eviction switches |
 
-## 5. Qualified and automatic (91)
+## 5. Qualified and automatic (98)
 
 The record index: where each automatic switch's qualification is written.
 
@@ -247,6 +246,7 @@ The record index: where each automatic switch's qualification is written.
 | `FIFI_INKLING_CUDA_STAGE_PREFILL_CONTROLLERS` | on | Inkling 2 CUDA GGUF on native-cuda Linux, RTX 3090 qualified | commit 345e84385 (2026-11-26): the paths measured fastest on RTX 3090 with UD-IQ1_M and the IQ4_NL fine-tune, same greedy text, turned on by default; switches.rs header records the same scope |
 | `FIFI_INKLING_CUDA_STREAM_EXPERTS` | on | Inkling 2 CUDA GGUF on native-cuda Linux, RTX 3090 qualified | commit 345e84385 (2026-11-26): the paths measured fastest on RTX 3090 with UD-IQ1_M and the IQ4_NL fine-tune, same greedy text, turned on by default; switches.rs header records the same scope |
 | `FIFI_INKLING_CUDA_VOCAB_SOFTCAP` | on | Inkling 2 CUDA GGUF on native-cuda Linux, RTX 3090 qualified | commit 345e84385 (2026-11-26): the paths measured fastest on RTX 3090 with UD-IQ1_M and the IQ4_NL fine-tune, same greedy text, turned on by default; switches.rs header records the same scope |
+| `FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS` | on | Inkling 2 CUDA loads with optional projection groups (`family/inkling2/cuda_projection/gguf.rs`): unset gives the groups a bounded 5 s recovery wait, one deadline per load; an explicit `0` is the rollback | the slice's unit tests (`a_load_waits_for_the_projections_by_default_and_refuses_only_on_request`, `memory_returning_during_the_wait_places_every_group`, `every_wait_of_a_load_shares_one_deadline`) and the RTX 3090 device runs: run 26 at 2026-12-02 17:54Z, the 2.7 GiB band admitted after `projection wait: 5012 ms, 200 placement attempts, 68 of 72 projection groups resident` and the 3.0 GiB band refused after `attention wait: 5010 ms, 50 attempts` |
 | `FIFI_INKLING_GGUF_BATCH_EXPERTS` | auto | Apple Silicon native-MLX Inkling 2 Mini GGUF (both layouts) | docs/development/explanation/inkling-mac-qualification.md matched 6 GiB requests on the 16 GiB M4 mini: grouped readback cut expert readbacks 12,288 to 1,536 and readback time 5.58 to 2.25 s, repeat TTFT 6.93 to 5.91 s, all outputs matched (e9f74c2b) |
 | `FIFI_INKLING_GGUF_PACKED_MLX` | auto | Apple Silicon native-MLX Inkling 2 Mini GGUF (both layouts) | docs/development/explanation/inkling-mac-qualification.md:207-216 packed GGUF first-logit probes at 6 GiB on the 16 GiB M4 mini, both layouts: token 152717, cosine 0.999973 to the Unsloth reference, 3,840 packed and zero expanded projections |
 | `FIFI_INKLING_GGUF_SINGLE_COPY_EXPERTS` | auto | Inkling 2 Mini GGUF on Apple Silicon native-mlx builds: on wherever FIFI_INKLING_GGUF_PACKED_MLX is on (unset or '1'); '0' disables | docs/development/explanation/inkling-mac-qualification.md:233-260 (16 GiB M4 Mac mini, 6 GiB ceiling, e9f74c2b: peak footprint -1.14 to -1.24 GB, repeat decode rate matched, identical outputs) |
@@ -270,7 +270,7 @@ The record index: where each automatic switch's qualification is written.
 | `FIFI_WIDE_PREFILL` | auto | Gemma 4 Bolt resident CUDA starts on sm_80+ devices with the 80 KB shared-memory opt-in (default since ea1241938) | Commit ea1241938 (2026-11-21): RTX 3090 first token 4K 6.44 to 4.94 s, 16K 44.5 to 20.0 s, 30K 128.3 to 38.5 s with identical output; second frozen registration passed all strata (top-1 lower bound -0.11 pp against -0.5) |
 | `FIFI_CPU_GREEDY_BLOCKS` | on | Every host, logit rows of 256 or more | Not a production read at 8adc7d8fa (test module). c3c7926e0 makes it default-on: portable safe Rust, no extra allocation, bitwise-identical argmax, child-process parity test in the same commit; row in the promotion ledger |
 
-## 6. Diagnostics, user preferences, admission guards and obsolete (210)
+## 6. Diagnostics, user preferences, admission guards and obsolete (212)
 
 | Switch | Kind | Default | Gates |
 |---|---|---|---|
@@ -391,6 +391,7 @@ The record index: where each automatic switch's qualification is written.
 | `FIFI_INKLING_CHAIN_BYTES` | test-or-qualification | n/a | Path to a token-chain logits dump; when unset the test the_token_chain_keeps_the_bits_of_its_logits (cfg(test) resident_visit/token/tests.rs) skips |
 | `FIFI_INKLING_COMPONENT_TIMING` | diagnostic | off | 1 enables per-component timing counters on native-mlx Apple Silicon builds and, with FIFI_INKLING_EXPERT_TIMING, phase timing (inkling2_mini/timing.rs) |
 | `FIFI_INKLING_COST_GATE_OUT` | test-or-qualification | n/a | Output path for the Inkling restore-cost gate JSON written by an ignored test in cfg(test) family/inkling2/tests.rs |
+| `FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` | user-preference | off | On: serves on the host path with the degradation reported when GPU relative attention is not admitted after the recovery wait; unset refuses the load with its cause and `Retry-After` (the fail-closed default, Dan 2026-12-02) |
 | `FIFI_INKLING_CUDA_CONTROLLER_CPU_PARITY` | diagnostic | off | 1 selects Arithmetic::CpuParity (host-style FP64-rounded tanh and ordered sums) in the grouped Q/K/V controller normalization of the admitted grouped prefill chain; unset or any other value uses Generic arithmetic |
 | `FIFI_INKLING_CUDA_EXPERT_CACHE_RESERVE_MIB` | user-preference | auto | fixed adaptive expert-cache quota in MiB, read only for packed GGUF with reuse (gguf_weights.rs:735-739, cuda_projection.rs:129); unset is None and the documented 3/4-of-budget split applies; 0 places whole layers first |
 | `FIFI_INKLING_CUDA_PREFILL_Q8_ROW_REUSE_REPORT` | diagnostic | off | logs paired and ordinary Q8_0 dispatch counts (cuda_projection/q8_row_reuse.rs:22) |
@@ -398,6 +399,7 @@ The record index: where each automatic switch's qualification is written.
 | `FIFI_INKLING_CUDA_PROFILE` | diagnostic | off | 1 logs per-token projection, upload and expert-cache counters and timing on CUDA (profiling counters, timing cells) |
 | `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | user-preference | off | Unset: demand paging. 'auto' or N MiB: faults (warms) mapped expert pages in host RAM up to N MiB; a positive limit also makes expert placement tiered (VRAM budget unlimited unless RESIDENT_EXPERT_MIB is set) |
 | `FIFI_INKLING_CUDA_RESIDENT_EXPERT_MIB` | user-preference | auto | Unset: unlimited VRAM for resident packed expert banks when expert caching or RAM tiering is on (0 otherwise). N MiB caps the budget; 0 streams all experts |
+| `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` | safety-or-admission | off | On: refuses with MemoryPlan when projection groups remain on the host when the load reaches them, instead of staging them on every prefill tile; undocumented before this audit (no ledger entry, test or doc named it) |
 | `FIFI_INKLING_DEBUG_CHAIN_COMPARE` | diagnostic | off | 1 keeps raw projections on the host during controller-batch prefill (disables the resident-query keep) so a host/device chain comparison can run |
 | `FIFI_INKLING_DEBUG_CONTROLLER_CAPTURE` | diagnostic | off | Set to a directory: captures host controller inputs (meta.json, cpu.f32) once per layer for later comparison |
 | `FIFI_INKLING_DEBUG_PREFILL_ROUTES` | diagnostic | off | 1 records device expert routes during resident prefill MLP (route history for comparison) even when the weights do not observe experts |
@@ -633,7 +635,7 @@ Read only by tests, harnesses, scripts or files no module declares, or nowhere. 
 | `FIFI_TEST_SENSENOVA_DFLASH2_GGUF` | test-or-qualification | diagnostic-or-preference | Read in family/speculate/dflash2/tests.rs (cfg(test)); a bench script sets it. |
 | `FIFI_GREEDY_BLOCKS_CHILD_OUT` | test-support | obsolete | Read only by the test module of c3c7926e0. |
 
-## 8. Production reads not yet classified (84)
+## 8. Production reads not yet classified (83)
 
 Read in production code at `main` c3c7926e0 and filed as test-only by the first inventory (finding 8). The column is the first production site; nothing else is claimed about these names until they are read.
 
