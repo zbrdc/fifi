@@ -350,6 +350,8 @@ pub(crate) struct HostStoreDisk {
     /// Rolling empirical read distribution (P50/P95/P99 slow-tail throughput, payload scale,
     /// trend, and learned pipeline overlap).
     read_dist: super::cost_model::ReadDistributionTracker,
+    /// Running F3d.3 shadow-mode prediction accuracy and counterfactual audit counters.
+    shadow_audit: super::cost_model::ShadowAuditCounters,
     /// Total calibrated verified read samples observed (loaded + live).
     observed_read_samples: u32,
     /// Consecutive slow reads observed below `DEGRADED_READ_BYTES_PER_MS` (hysteresis).
@@ -424,6 +426,7 @@ impl HostStoreDisk {
                     cost_skipped: 0,
                     ewma_read_dev_bytes_per_ms,
                     read_dist,
+                    shadow_audit: super::cost_model::ShadowAuditCounters::default(),
                     observed_read_samples,
                     degraded_read_streak,
                     healthy_read_streak: 0,
@@ -529,6 +532,15 @@ impl HostStoreDisk {
         )
     }
 
+    /// Current F3d.3 shadow-mode prediction accuracy and counterfactual audit counters.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "queried by shadow-mode audit consumers and unit tests")
+    )]
+    pub(crate) fn shadow_audit(&self) -> super::cost_model::ShadowAuditCounters {
+        self.shadow_audit
+    }
+
     /// Estimates end-to-end NVMe promotion latency (ms, including landing allocation and
     /// verified read) for an entry of `bytes`, using observed wall throughput when calibrated
     /// or the startup probe-seeded prior beforehand (capped conservatively if runtime write
@@ -554,6 +566,7 @@ impl HostStoreDisk {
             return;
         }
         let predicted_ms = self.estimate_read_ms(bytes);
+        let pre_profile = self.device_profile();
         let pre_cost = self.estimate_restore_cost(
             bytes,
             super::cost_model::StorageAccessPattern::Sequential,
@@ -565,6 +578,17 @@ impl HostStoreDisk {
                 pcie_competing_bps: 0.0,
             },
             false,
+        );
+        super::cost_model::shadow_observe_restore(
+            &mut self.shadow_audit,
+            self.label,
+            bytes,
+            0,
+            None,
+            &pre_profile,
+            pre_cost,
+            ms,
+            Some(super::cost_model::RestoreAction::Restore),
         );
         let sample =
             ((bytes as f64) / ms).clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);

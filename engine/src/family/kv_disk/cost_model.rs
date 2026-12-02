@@ -54,11 +54,26 @@ const TAIL_WINDOW_CAPACITY: usize = 32;
 /// Opt-in experimental env knob allowing healthy reads to stay concurrent during NAND write-GC
 /// degradation (`!write_healthy && read_healthy`). Defaults to `false` (conservative clamp).
 pub(crate) const GC_ALLOW_CONCURRENT_READS_VAR: &str = "FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS";
+/// Opt-in shadow-mode telemetry knob (`FIFI_COST_MODEL_SHADOW=1`): emits structured
+/// `fifi: cost_model_shadow` JSON records comparing proposed F3d decisions and predicted costs
+/// against actual outcomes and existing production decisions without changing allocation behavior.
+pub(crate) const COST_MODEL_SHADOW_VAR: &str = "FIFI_COST_MODEL_SHADOW";
 
 /// Returns whether the experimental GC read-concurrency override is enabled via environment.
 pub(crate) fn gc_allow_concurrent_reads_from_env() -> bool {
     matches!(
         std::env::var(GC_ALLOW_CONCURRENT_READS_VAR)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "on")
+    )
+}
+
+/// Returns whether F3d shadow-mode logging (`FIFI_COST_MODEL_SHADOW=1`) is enabled.
+pub(crate) fn cost_model_shadow_enabled() -> bool {
+    matches!(
+        std::env::var(COST_MODEL_SHADOW_VAR)
             .ok()
             .as_deref()
             .map(str::trim),
@@ -974,6 +989,205 @@ fn sanitize_rate(rate: f64, floor: f64) -> f64 {
     }
 }
 
+/// Running shadow-mode accuracy and counterfactual decision accumulator (F3d.3).
+///
+/// Tracks prediction bias, mean absolute percentage error (MAPE), conservative upper-bound
+/// coverage (`actual_ms <= conservative_ms`), agreement/disagreement counts against existing
+/// production policies, and counterfactual latency savings without modifying runtime behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ShadowAuditCounters {
+    pub(crate) observations: u64,
+    pub(crate) conservative_covered: u64,
+    pub(crate) conservative_missed: u64,
+    pub(crate) sum_bias_ms: f64,
+    pub(crate) sum_abs_pct_err: f64,
+    pub(crate) decision_agreements: u64,
+    pub(crate) decision_disagreements: u64,
+    pub(crate) counterfactual_savings_ms: f64,
+}
+
+impl ShadowAuditCounters {
+    /// Records one completed restoration outcome against its pre-restore estimate.
+    pub(crate) fn record_restore_outcome(
+        &mut self,
+        estimate: RestoreCostEstimate,
+        actual_ms: f64,
+        production_action: Option<RestoreAction>,
+        proposed: Option<BreakevenDecision>,
+    ) {
+        if !actual_ms.is_finite() || actual_ms <= 0.0 {
+            return;
+        }
+        self.observations = self.observations.saturating_add(1);
+        if actual_ms <= estimate.conservative_ms {
+            self.conservative_covered = self.conservative_covered.saturating_add(1);
+        } else {
+            self.conservative_missed = self.conservative_missed.saturating_add(1);
+        }
+        let err = actual_ms - estimate.expected_ms;
+        self.sum_bias_ms += err;
+        self.sum_abs_pct_err += err.abs() / actual_ms;
+
+        if let (Some(prod), Some(prop)) = (production_action, proposed) {
+            if prod == prop.action {
+                self.decision_agreements = self.decision_agreements.saturating_add(1);
+            } else {
+                self.decision_disagreements = self.decision_disagreements.saturating_add(1);
+                // Positive counterfactual savings when proposed action beat actual production choice.
+                let delta = match (prod, prop.action) {
+                    (RestoreAction::Restore, RestoreAction::Recompute) => {
+                        actual_ms - prop.recompute_ms
+                    }
+                    (RestoreAction::Recompute, RestoreAction::Restore) => {
+                        prop.recompute_ms - actual_ms
+                    }
+                    _ => 0.0,
+                };
+                self.counterfactual_savings_ms += delta;
+            }
+        }
+    }
+
+    /// Records a shadow tier-placement comparison against an existing production tier choice.
+    pub(crate) fn record_tier_comparison(
+        &mut self,
+        production_tier: MemoryTierChoice,
+        proposed: TierPlacementDecision,
+    ) {
+        if production_tier == proposed.tier {
+            self.decision_agreements = self.decision_agreements.saturating_add(1);
+        } else {
+            self.decision_disagreements = self.decision_disagreements.saturating_add(1);
+        }
+    }
+
+    /// Fraction of observed restores where `actual_ms <= conservative_ms`, in `[0.0, 1.0]`.
+    pub(crate) fn conservative_coverage(&self) -> f64 {
+        if self.observations == 0 {
+            1.0
+        } else {
+            (self.conservative_covered as f64) / (self.observations as f64)
+        }
+    }
+
+    /// Mean signed prediction error (`actual_ms - expected_ms`); positive means optimistic
+    /// underestimation, negative means pessimistic overestimation.
+    pub(crate) fn mean_bias_ms(&self) -> f64 {
+        if self.observations == 0 {
+            0.0
+        } else {
+            self.sum_bias_ms / (self.observations as f64)
+        }
+    }
+
+    /// Mean absolute percentage error (`|actual - expected| / actual`).
+    pub(crate) fn mape(&self) -> f64 {
+        if self.observations == 0 {
+            0.0
+        } else {
+            self.sum_abs_pct_err / (self.observations as f64)
+        }
+    }
+}
+
+/// Shadow-mode observer for completed restores: updates `audit` and emits a structured
+/// `fifi: cost_model_shadow` JSON line when `FIFI_COST_MODEL_SHADOW=1`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shadow telemetry records explicit consumer, payload, prediction, and outcome fields"
+)]
+pub(crate) fn shadow_observe_restore(
+    audit: &mut ShadowAuditCounters,
+    consumer: &str,
+    bytes: u64,
+    prefix_tokens: usize,
+    prefill_tok_per_s: Option<f64>,
+    profile: &StorageDeviceProfile,
+    estimate: RestoreCostEstimate,
+    actual_ms: f64,
+    production_action: Option<RestoreAction>,
+) {
+    let proposed = prefill_tok_per_s
+        .filter(|r| r.is_finite() && *r > 0.0 && prefix_tokens > 0)
+        .map(|rate| evaluate_restore_vs_recompute(prefix_tokens, rate, estimate, None));
+    audit.record_restore_outcome(estimate, actual_ms, production_action, proposed);
+    if cost_model_shadow_enabled() {
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        eprintln!(
+            "fifi: cost_model_shadow {}",
+            serde_json::json!({
+                "consumer": consumer,
+                "bytes": bytes,
+                "prefix_tokens": prefix_tokens,
+                "expected_ms": r(estimate.expected_ms),
+                "conservative_ms": r(estimate.conservative_ms),
+                "confidence": r(estimate.confidence),
+                "actual_ms": r(actual_ms),
+                "covered": actual_ms <= estimate.conservative_ms,
+                "production_action": production_action.map(|a| format!("{a:?}")),
+                "proposed_action": proposed.map(|p| format!("{:?}", p.action)),
+                "proposed_reason": proposed.map(|p| p.reason),
+                "gc_write_degraded": profile.gc_write_degraded(),
+                "recovery_trend": format!("{:?}", profile.recovery_trend),
+                "audit_coverage": r(audit.conservative_coverage()),
+                "audit_mape": r(audit.mape()),
+            })
+        );
+    }
+}
+
+/// Shadow-mode observer for tier placement across VRAM, RAM, and NVMe: updates `audit` and
+/// logs `fifi: cost_model_shadow` when `FIFI_COST_MODEL_SHADOW=1` without altering production
+/// placement.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shadow tier observer mirrors evaluate_tier_placement inputs plus production choice"
+)]
+pub(crate) fn shadow_observe_tier_placement(
+    audit: &mut ShadowAuditCounters,
+    consumer: &str,
+    payload_bytes: u64,
+    prefix_tokens: usize,
+    expected_reuse_prob: f64,
+    prefill_tok_per_s: f64,
+    headroom: TierHeadroom,
+    profile: &StorageDeviceProfile,
+    pipeline: RestorePipelineMode,
+    load: StorageWorkloadLoad,
+    production_tier: MemoryTierChoice,
+) -> TierPlacementDecision {
+    let proposed = evaluate_tier_placement(
+        payload_bytes,
+        prefix_tokens,
+        expected_reuse_prob,
+        prefill_tok_per_s,
+        headroom,
+        profile,
+        pipeline,
+        load,
+    );
+    audit.record_tier_comparison(production_tier, proposed);
+    if cost_model_shadow_enabled() {
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        eprintln!(
+            "fifi: cost_model_shadow {}",
+            serde_json::json!({
+                "consumer": consumer,
+                "bytes": payload_bytes,
+                "prefix_tokens": prefix_tokens,
+                "production_tier": format!("{production_tier:?}"),
+                "proposed_tier": format!("{:?}", proposed.tier),
+                "agrees": production_tier == proposed.tier,
+                "reason": proposed.reason,
+                "ram_restore_ms": r(proposed.ram_restore_ms),
+                "nvme_restore_conservative_ms": r(proposed.nvme_restore_conservative_ms),
+                "recompute_ms": r(proposed.recompute_ms),
+            })
+        );
+    }
+    proposed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,5 +1568,96 @@ mod tests {
             StorageWorkloadLoad::default(),
         );
         assert_eq!(drop_dec.tier, MemoryTierChoice::DropAndRecompute, "{drop_dec:?}");
+    }
+
+    #[test]
+    fn shadow_audit_tracks_coverage_bias_mape_and_counterfactual_savings() {
+        let sam = samsung_profile();
+        let mut audit = ShadowAuditCounters::default();
+        let est_ok = estimate_restore_cost(
+            256 * MIB,
+            &sam,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad::default(),
+            false,
+        );
+        // Observation 1: actual matches expected within conservative bound -> covered & agrees.
+        shadow_observe_restore(
+            &mut audit,
+            "host_store_restore",
+            256 * MIB,
+            16_384,
+            Some(10_000.0),
+            &sam,
+            est_ok,
+            est_ok.expected_ms * 1.05,
+            Some(RestoreAction::Restore),
+        );
+        assert_eq!(audit.observations, 1);
+        assert_eq!(audit.conservative_covered, 1);
+        assert_eq!(audit.decision_agreements, 1);
+        assert_eq!(audit.decision_disagreements, 0);
+
+        // Observation 2: severely degraded SSD where production restored (took 2,500 ms) while
+        // F3d proposed Recompute (1,638 ms) -> disagreement with positive counterfactual savings!
+        let mut slow = sam;
+        slow.seq_read_bps = 120_000_000.0;
+        slow.seq_read_p95_bps = Some(100_000_000.0);
+        slow.runtime_degraded = true;
+        let est_slow = estimate_restore_cost(
+            256 * MIB,
+            &slow,
+            StorageAccessPattern::Sequential,
+            RestorePipelineMode::Serialized,
+            StorageWorkloadLoad::default(),
+            false,
+        );
+        shadow_observe_restore(
+            &mut audit,
+            "honeycomb_restore",
+            256 * MIB,
+            16_384,
+            Some(10_000.0),
+            &slow,
+            est_slow,
+            2_500.0,
+            Some(RestoreAction::Restore),
+        );
+        assert_eq!(audit.observations, 2);
+        assert_eq!(audit.decision_disagreements, 1);
+        assert!(
+            audit.counterfactual_savings_ms > 800.0,
+            "expected >800 ms counterfactual savings from avoiding slow restore, got {}",
+            audit.counterfactual_savings_ms
+        );
+        assert!(audit.conservative_coverage() >= 0.5);
+        assert!(audit.mape() >= 0.0);
+
+        // Shadow tier comparison leaves production behavior untouched and records agreement.
+        let prop = shadow_observe_tier_placement(
+            &mut audit,
+            "session_park",
+            4 * GIB,
+            262_144,
+            0.8,
+            10_000.0,
+            TierHeadroom {
+                vram_free_bytes: 8 * GIB,
+                ram_free_bytes: 32 * GIB,
+                nvme_free_bytes: 128 * GIB,
+                vram_contended: true,
+            },
+            &sam,
+            RestorePipelineMode::Pipelined {
+                chunk_bytes: 8 * MIB,
+                overlaps_verify: true,
+                overlaps_h2d: true,
+            },
+            StorageWorkloadLoad::default(),
+            MemoryTierChoice::ParkRam,
+        );
+        assert_eq!(prop.tier, MemoryTierChoice::ParkRam);
+        assert_eq!(audit.decision_agreements, 2);
     }
 }
