@@ -20,8 +20,9 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::kv8_block_table::{
     BLOCK_TOKENS, BT_ROW_BYTES, Kv8BtAppendMultiRaw, Kv8BtChunkRaw, Kv8BtCopyBlockRaw,
-    Kv8BtDecodeMultiRaw, Kv8BtRowRaw, MAX_ROWS, STEP_BYTES, kv8_bt_append_multi_launch,
-    kv8_bt_chunk_launch, kv8_bt_copy_block_launch, kv8_bt_decode_multi_launch,
+    Kv8BtDecodeMultiRaw, Kv8BtPrefillRaw, Kv8BtRowRaw, MAX_ROWS, STEP_BYTES,
+    kv8_bt_append_multi_launch, kv8_bt_chunk_launch, kv8_bt_copy_block_launch,
+    kv8_bt_decode_multi_launch, kv8_bt_prefill_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
@@ -218,6 +219,19 @@ pub(crate) struct Kv8BtCopyBlockCall<'b> {
     pub(crate) valid_tokens: usize,
 }
 
+pub(crate) struct Kv8BtPrefillCall<'b> {
+    pub(crate) slab: Kv8BtSlab<'b>,
+    pub(crate) n_head: usize,
+    pub(crate) pos0: usize,
+    pub(crate) rows: usize,
+    pub(crate) max_blocks: usize,
+    pub(crate) window: usize,
+    pub(crate) scale: f32,
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) block_table: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
 impl CudaContext {
     fn encode_bt_rows(&self, rows: &[Kv8BtRow<'_>]) -> Result<Vec<u8>, EngError> {
         if !(1..=MAX_ROWS).contains(&rows.len()) {
@@ -227,7 +241,10 @@ impl CudaContext {
         let mut step_claims = Vec::with_capacity(rows.len());
         for row in rows {
             if row.max_blocks == 0 || row.max_blocks > KV8_BT_MAX_BLOCKS {
-                return Err(rule("max_blocks", "max_blocks must be in 1..=KV8_BT_MAX_BLOCKS"));
+                return Err(rule(
+                    "max_blocks",
+                    "max_blocks must be in 1..=KV8_BT_MAX_BLOCKS",
+                ));
             }
             require_fit("block_table", &row.block_table, row.max_blocks * 4, 4)?;
             require_fit("step", &row.step, STEP_BYTES, 4)?;
@@ -254,10 +271,7 @@ impl CudaContext {
     }
 
     /// Allocates and uploads a device table of [`Kv8BtRow`] descriptors.
-    pub(crate) fn kv8_bt_rows<'b>(
-        &self,
-        rows: &[Kv8BtRow<'b>],
-    ) -> Result<Kv8BtRows<'b>, EngError> {
+    pub(crate) fn kv8_bt_rows<'b>(&self, rows: &[Kv8BtRow<'b>]) -> Result<Kv8BtRows<'b>, EngError> {
         self.ensure_usable()?;
         let bytes = self.encode_bt_rows(rows)?;
         Ok(Kv8BtRows {
@@ -282,6 +296,23 @@ impl CudaContext {
         table.write_at_enqueue(stream, 0, &bytes)?;
         Ok(Kv8BtRows {
             table: BtRowTable::Placed(table.range(0, bytes.len())?),
+            rows: rows.to_vec(),
+        })
+    }
+
+    /// Borrows a pre-populated device descriptor table (uploaded once when the sequence's
+    /// fixed-address `block_table` and `StepParams` buffers were allocated) without enqueueing an
+    /// H2D copy, so CUDA Graph capture sees zero host-to-device descriptor traffic.
+    pub(crate) fn kv8_bt_rows_prepopulated<'b>(
+        &self,
+        table: DeviceRange<'b>,
+        rows: &[Kv8BtRow<'b>],
+    ) -> Result<Kv8BtRows<'b>, EngError> {
+        self.ensure_usable()?;
+        let _ = self.encode_bt_rows(rows)?;
+        require_fit("rows", &table, rows.len() * BT_ROW_BYTES, 8)?;
+        Ok(Kv8BtRows {
+            table: BtRowTable::Placed(table),
             rows: rows.to_vec(),
         })
     }
@@ -463,11 +494,7 @@ impl CudaContext {
         call.rows.check_apart_from(&[out_claim, part_claim])?;
         let raw = Kv8BtDecodeMultiRaw {
             q: self.raw_range(&call.q)?,
-            proj: call
-                .proj
-                .as_ref()
-                .map(|p| self.raw_range(p))
-                .transpose()?,
+            proj: call.proj.as_ref().map(|p| self.raw_range(p)).transpose()?,
             k_codes: self.raw_range(&call.slab.k_codes)?,
             k_scales: self.raw_range(&call.slab.k_scales)?,
             v_codes: self.raw_range(&call.slab.v_codes)?,
@@ -510,7 +537,10 @@ impl CudaContext {
             || call.dst_block >= tb
             || call.src_block == call.dst_block
         {
-            return Err(rule("copy_block", "invalid or aliasing src_block/dst_block"));
+            return Err(rule(
+                "copy_block",
+                "invalid or aliasing src_block/dst_block",
+            ));
         }
         if !(1..=KV8_BT_BLOCK_TOKENS).contains(&call.valid_tokens) {
             return Err(rule("copy_block", "valid_tokens must be in 1..=128"));
@@ -531,6 +561,77 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_copy_block_launch(raw_stream, raw)
+        })
+    }
+
+    /// Queues causal multi-row prefill attention over a shared physical block pool via
+    /// `block_table` (`G=4/8, D=128/256` and `G=4, D=512`, zero partial scratch).
+    pub(crate) fn kv8_bt_prefill(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtPrefillCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("prefill")?;
+        call.slab.check_fit()?;
+        let shape = call.slab.shape;
+        if !(1..=MAX_CHUNK_ROWS).contains(&call.rows) {
+            return Err(rule("prefill", "rows must be in 1..=65535"));
+        }
+        if call.max_blocks == 0 || call.max_blocks > KV8_BT_MAX_BLOCKS {
+            return Err(rule("prefill", "max_blocks out of range"));
+        }
+        let g8 = call.n_head == 8 * shape.n_kv_head;
+        let g4 = call.n_head == 4 * shape.n_kv_head;
+        let dim_ok = (g8 && matches!(shape.head_dim, 128 | 256))
+            || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
+        if !dim_ok {
+            return Err(rule(
+                "prefill",
+                "requires (G=8, D in {128, 256}) or (G=4, D in {128, 256, 512})",
+            ));
+        }
+        if !(call.scale.is_finite() && call.scale > 0.0 && call.scale < 1e30) {
+            return Err(rule("prefill", "invalid scale"));
+        }
+        let q_bytes = call
+            .rows
+            .checked_mul(call.n_head)
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("prefill", "q byte size overflow"))?;
+        require_fit("q", &call.q, q_bytes, 16)?;
+        require_fit("out", &call.out, q_bytes, 4)?;
+        require_fit("block_table", &call.block_table, call.max_blocks * 4, 4)?;
+        let out_claim = Claim::of("out", &call.out, q_bytes);
+        let mut reads = vec![
+            Claim::of("q", &call.q, q_bytes),
+            Claim::of("block_table", &call.block_table, call.max_blocks * 4),
+        ];
+        reads.extend(call.slab.claims());
+        for r in &reads {
+            require_apart(&out_claim, r)?;
+        }
+        let raw = Kv8BtPrefillRaw {
+            q: self.raw_range(&call.q)?,
+            k_codes: self.raw_range(&call.slab.k_codes)?,
+            k_scales: self.raw_range(&call.slab.k_scales)?,
+            v_codes: self.raw_range(&call.slab.v_codes)?,
+            v_scales: self.raw_range(&call.slab.v_scales)?,
+            block_table: self.raw_range(&call.block_table)?,
+            out: self.raw_range(&call.out)?,
+            pos0: call.pos0,
+            m: call.rows,
+            n_head: call.n_head,
+            n_kv_head: shape.n_kv_head,
+            head_dim: shape.head_dim,
+            total_blocks: shape.total_blocks,
+            max_blocks: call.max_blocks,
+            window: call.window,
+            scale: call.scale,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_prefill_launch(raw_stream, raw)
         })
     }
 }

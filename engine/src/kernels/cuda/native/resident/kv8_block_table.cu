@@ -530,6 +530,227 @@ Failure launch_decode_spec(const DecodeMultiArgs &a, cudaStream_t s) {
     return failure;
 }
 
+// ---- Causal multi-row prefill attention over shared block-table pool ------------------------
+
+struct PrefillArgs {
+    const float *q;
+    const signed char *k_codes;
+    const unsigned short *k_scales;
+    const signed char *v_codes;
+    const unsigned short *v_scales;
+    const uint32_t *block_table;
+    float *out;
+    int pos0, m, n_head, n_kv_head, total_blocks, max_blocks, window;
+    float scale;
+};
+
+template <int D, int G>
+__global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
+    constexpr int NCH = D / 128;
+    constexpr int VDIMS = (D + 255) / 256;
+    static_assert((G == 8 && (D == 128 || D == 256)) ||
+                      (G == 4 && (D == 128 || D == 256 || D == 512)),
+                  "unsupported (D, G) specialization");
+    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) float s_p[kTile][G];
+    __shared__ float s_corr[G];
+    __shared__ float s_l[G];
+
+    const int kvh = blockIdx.x, t = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int kv_len = a.pos0 + t + 1;
+    const long long max_tokens = (long long)a.max_blocks * kBlockTokens;
+    if (kv_len < 1 || (long long)kv_len > max_tokens) {
+#pragma unroll
+        for (int vd = 0; vd < VDIMS; ++vd) {
+            const int d = tid + 256 * vd;
+            if (d < D) {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    a.out[((size_t)t * a.n_head + (size_t)kvh * G + g) * D + d] = nan_f32();
+                }
+            }
+        }
+        return;
+    }
+
+    const int count = a.window > 0 ? min(kv_len, a.window) : kv_len;
+    const int first = kv_len - count;
+    const int groups = D / kQuant;
+    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
+    const size_t code_stride = cells * D;
+    const size_t scale_stride = cells * groups;
+
+    float4 qv[G][NCH];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+            qv[g][c].x *= a.scale;
+            qv[g][c].y *= a.scale;
+            qv[g][c].z *= a.scale;
+            qv[g][c].w *= a.scale;
+        }
+    }
+
+    float acc[VDIMS][G];
+#pragma unroll
+    for (int vd = 0; vd < VDIMS; ++vd) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            acc[vd][g] = 0.f;
+        }
+    }
+    float m_run = -INFINITY, l_run = 0.f;
+    bool poisoned = false;
+
+    for (int base = 0; base < count; base += kTile) {
+        const int nvalid = min(kTile, count - base);
+        const int pos_b = first + base;
+        const int lb0 = pos_b >> kBlockShift;
+        const int off0 = pos_b & kBlockMask;
+        const bool single_block = (off0 + nvalid) <= kBlockTokens;
+        const uint32_t pb0 = (lb0 < a.max_blocks) ? a.block_table[lb0] : kNullBlock;
+        const uint32_t pb1 =
+            single_block ? pb0 : ((lb0 + 1 < a.max_blocks) ? a.block_table[lb0 + 1] : kNullBlock);
+        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.total_blocks || pb1 == kNullBlock ||
+            pb1 >= (uint32_t)a.total_blocks) {
+            poisoned = true;
+            break;
+        }
+        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
+        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const int split_j = kBlockTokens - off0;
+
+#pragma unroll
+        for (int i = 0; i < kTile / 8; ++i) {
+            const int j = warp + 8 * i;
+            if (j < nvalid) {
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                const signed char *kc = a.k_codes + (size_t)kvh * code_stride + phys_cell * D;
+                const unsigned short *ks =
+                    a.k_scales + (size_t)kvh * scale_stride + phys_cell * groups;
+                float dots[G];
+#pragma unroll
+                for (int c = 0; c < NCH; ++c) {
+                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                    const float k0 = sv * (float)(signed char)(word & 0xff);
+                    const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+                    const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+                    const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        float p = (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
+                        p = fmaf(qv[g][c].y, k1, p);
+                        p = fmaf(qv[g][c].z, k2, p);
+                        p = fmaf(qv[g][c].w, k3, p);
+                        dots[g] = p;
+                    }
+                }
+                int head;
+                if constexpr (G == 8) {
+                    const float sum = reduce8(dots, lane, head);
+                    if ((lane & 3) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                } else {
+                    const float sum = reduce4(dots, lane, head);
+                    if ((lane & 7) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp < G) {
+            float m_new = m_run;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                m_new = fmaxf(m_new, warp_max_a(sc));
+            }
+            const float corr = expf(m_run - m_new);
+            float psum = 0.f;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                psum += p;
+                s_p[j][warp] = p;
+            }
+            l_run = l_run * corr + warp_sum_a(psum);
+            m_run = m_new;
+            if (lane == 0) {
+                s_corr[warp] = corr;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int vd = 0; vd < VDIMS; ++vd) {
+            const int d = tid + 256 * vd;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[vd][g] *= s_corr[g];
+            }
+            if (d < D) {
+                const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + d;
+                const unsigned short *vrow =
+                    a.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
+#pragma unroll 4
+                for (int j = 0; j < nvalid; ++j) {
+                    const size_t phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                    const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
+                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                    acc[vd][0] = fmaf(pa.x, v, acc[vd][0]);
+                    acc[vd][1] = fmaf(pa.y, v, acc[vd][1]);
+                    acc[vd][2] = fmaf(pa.z, v, acc[vd][2]);
+                    acc[vd][3] = fmaf(pa.w, v, acc[vd][3]);
+                    if constexpr (G == 8) {
+                        const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                        acc[vd][4] = fmaf(pb.x, v, acc[vd][4]);
+                        acc[vd][5] = fmaf(pb.y, v, acc[vd][5]);
+                        acc[vd][6] = fmaf(pb.z, v, acc[vd][6]);
+                        acc[vd][7] = fmaf(pb.w, v, acc[vd][7]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < G && lane == 0) {
+        s_l[warp] = poisoned ? nan_f32() : l_run;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int vd = 0; vd < VDIMS; ++vd) {
+        const int d = tid + 256 * vd;
+        if (d < D) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                a.out[((size_t)t * a.n_head + (size_t)kvh * G + g) * D + d] =
+                    poisoned ? nan_f32() : (acc[vd][g] / s_l[g]);
+            }
+        }
+    }
+}
+
+template <int D, int G>
+Failure launch_prefill_spec(const PrefillArgs &a, cudaStream_t s) {
+    Failure failure;
+    kv8_bt_prefill_k<D, G><<<dim3(a.n_kv_head, a.m), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    return failure;
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_chunk_args *in,
@@ -700,6 +921,63 @@ extern "C" int inference_cuda_kv8_bt_copy_block_launch(
         kv8_bt_copy_block_k<<<dim3(a.n_kv_head, a.valid_tokens), a.head_dim, 0,
                               (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_bt_prefill_launch(
+    const inference_cuda_kv8_bt_prefill_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == nullptr || stream == nullptr || in->q == nullptr || in->block_table == nullptr ||
+            in->out == nullptr || !aligned_to(in->q, 16) || !aligned_to(in->block_table, 4) ||
+            !aligned_to(in->out, 4) ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const bool g8 = in->n_head == 8 * in->n_kv_head;
+        const bool g4 = in->n_head == 4 * in->n_kv_head;
+        const bool dim_ok =
+            (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
+            (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
+        const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
+        if (!dim_ok || !scale_ok || in->pos0 < 0 || in->m < 1 || in->m > kMaxChunk ||
+            in->n_kv_head < 1 || in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 ||
+            in->total_blocks > kMaxBlocks || in->max_blocks < 1 || in->window < 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        PrefillArgs a = {};
+        a.q = (const float *)in->q;
+        a.k_codes = (const signed char *)in->k_codes;
+        a.k_scales = (const unsigned short *)in->k_scales;
+        a.v_codes = (const signed char *)in->v_codes;
+        a.v_scales = (const unsigned short *)in->v_scales;
+        a.block_table = (const uint32_t *)in->block_table;
+        a.out = (float *)in->out;
+        a.pos0 = in->pos0;
+        a.m = in->m;
+        a.n_head = in->n_head;
+        a.n_kv_head = in->n_kv_head;
+        a.total_blocks = in->total_blocks;
+        a.max_blocks = in->max_blocks;
+        a.window = in->window;
+        a.scale = in->scale;
+
+        const cudaStream_t s = (cudaStream_t)stream;
+        Failure failure;
+        if (g8) {
+            failure = in->head_dim == 128 ? launch_prefill_spec<128, 8>(a, s)
+                                          : launch_prefill_spec<256, 8>(a, s);
+        } else if (in->head_dim == 128) {
+            failure = launch_prefill_spec<128, 4>(a, s);
+        } else if (in->head_dim == 256) {
+            failure = launch_prefill_spec<256, 4>(a, s);
+        } else {
+            failure = launch_prefill_spec<512, 4>(a, s);
+        }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

@@ -288,16 +288,19 @@ mod device {
         /// Whether the device has room for one more session's planes and the headroom. A probe
         /// that cannot read the device says yes, and the allocation decides.
         fn can_admit_session(&self) -> bool {
-            if self.model.pool().free() < INITIAL_CELLS {
+            if !self.model.gpu_cow_enabled() && self.model.pool().free() < INITIAL_CELLS {
                 return false;
             }
             let Some(cost) = hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, self.model.rows)
             else {
                 return true;
             };
-            let per_session = cost
-                .per_position
-                .saturating_mul(INITIAL_CELLS as u64)
+            let var_bytes = if self.model.gpu_cow_enabled() {
+                0
+            } else {
+                cost.per_position.saturating_mul(INITIAL_CELLS as u64)
+            };
+            let per_session = var_bytes
                 .saturating_add(cost.fixed)
                 .saturating_add(crate::family::mem::DEVICE.bolt_headroom);
             self.model
@@ -346,6 +349,9 @@ mod device {
             completion_limit: Option<u32>,
             _has_prefix_boundary: bool,
         ) -> Result<(), EngError> {
+            // Release any prior request's CoW block pins & credits first so `reachable()` reflects
+            // the pool capacity available to this incoming request, then reserve via `resize_seq`.
+            self.reset(st)?;
             let room = CellRoom {
                 reachable: st.seq.reachable(),
                 ceiling: self.model.cells(),
@@ -357,8 +363,7 @@ mod device {
                 completion: Some(admission_room(completion_limit)),
             };
             let cells = session_cells_or_queue(request, room)?;
-            self.model.resize_seq(&mut st.seq, cells)?;
-            self.reset(st)
+            self.model.resize_seq(&mut st.seq, cells)
         }
 
         fn decode_window(
@@ -379,6 +384,7 @@ mod device {
             self.prefix_uncached = 0;
             self.prefix_shadow = None;
             self.prefix_tier = PrefixTier::default();
+            self.model.reset_seq_cow(&st.seq)?;
             st.core.reset(&mut Step {
                 model: &mut self.model,
                 seq: &st.seq,
@@ -479,6 +485,18 @@ mod device {
                         model.snapshot_seq(&st.seq, st.pos)
                     })?;
             if saved {
+                if self.model.gpu_cow_enabled() {
+                    let pub_len = st.pos.min(key.len());
+                    if let Ok(published) = self.model.publish_seq_prefix(&st.seq, &key[..pub_len])
+                        && let Some(stats) = self.model.gpu_cow_stats()
+                    {
+                        eprintln!(
+                            "gemma4 bolt: honeycomb gpu cow publish: +{published} blocks \
+                             (cached={} in_use={}/{} usable)",
+                            stats.cached_blocks, stats.in_use_blocks, stats.usable_blocks
+                        );
+                    }
+                }
                 self.spill_after_save();
             }
             Ok(saved)
@@ -497,11 +515,32 @@ mod device {
             let identity = self.identity.clone();
             let model = &self.model;
             let BoltSession { core, pos, seq } = st;
+            let mut gpu_matched = 0usize;
             let covered = core.restore_prefix(&mut self.prefix, prompt, identity, |saved| {
-                model.restore_seq(seq, saved)?;
+                gpu_matched = model.restore_seq_prefix(seq, prompt, saved)?;
                 *pos = saved.fed();
                 Ok(())
             })?;
+            if covered > 0
+                && self.model.gpu_cow_enabled()
+                && let Some(stats) = self.model.gpu_cow_stats()
+            {
+                eprintln!(
+                    "gemma4 bolt: honeycomb gpu cow restore: gpu_pinned={gpu_matched}/{covered} \
+                     tokens (in_use={}/{} usable, occupied={:.2}/{:.2} MiB reserved, \
+                     hits={} misses={}, cow_copies={} rollbacks={} alloc_fail={}, h2d_saved={:.2} MiB)",
+                    stats.in_use_blocks,
+                    stats.usable_blocks,
+                    stats.occupied_bytes as f64 / (1024.0 * 1024.0),
+                    stats.reserved_bytes as f64 / (1024.0 * 1024.0),
+                    stats.attach_hits,
+                    stats.attach_misses,
+                    stats.cow_copies_total,
+                    stats.rollbacks_total,
+                    stats.alloc_failures_total,
+                    stats.h2d_bytes_saved_total as f64 / (1024.0 * 1024.0),
+                );
+            }
             // The restore facts of the report, read now: the store moves on with the job's saves.
             self.prefix_hit = self.prefix.restored_kind().into();
             self.prefix_uncached = self.prefix.uncached_shared(prompt, covered);
@@ -717,11 +756,17 @@ mod device {
         seqs: MaxSeqs,
     ) -> Result<crate::family::seq_plan::SeqPlan, EngError> {
         let free = u64::try_from(model.ctx.memory_info()?.free).unwrap_or(u64::MAX);
+        let mut cost = hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, model.rows)
+            .ok_or_else(|| EngError::MemoryPlan("the Bolt sequence cost overflows".into()))?;
+        if model.gpu_cow_enabled() {
+            // Global KV is pre-allocated in the shared CoW slab; each extra session only allocates
+            // its fixed local sliding-window rings and window buffers.
+            cost.per_position = 0;
+        }
         let inputs = SeqInputs {
             free,
             headroom: crate::family::mem::DEVICE.bolt_headroom,
-            cost: hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, model.rows)
-                .ok_or_else(|| EngError::MemoryPlan("the Bolt sequence cost overflows".into()))?,
+            cost,
             context: INITIAL_CELLS as u64,
             row_cap: hybrid_kv::WINDOW_MAX_SEQS_8,
             ceiling: hybrid_kv::WINDOW_MAX_SEQS_8

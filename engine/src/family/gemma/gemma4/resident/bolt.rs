@@ -53,14 +53,23 @@ use crate::kernels::cuda::prefill::attn_prefill::{
 use crate::kernels::cuda::prefill::dense_chunk_gemm::DenseChunkGemm;
 use crate::kernels::cuda::prefill::gemm_q::{dense_gemm_q_serves, dense_takes};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
+use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::attn_decode_gemma::{
     AttnDecodeGemmaCall, AttnDecodeGemmaSplit,
 };
+use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
 use crate::kernels::cuda::resident::embed::EmbedNativeCall;
 #[cfg(test)]
 use crate::kernels::cuda::resident::gelu_ffn::GeluFfnCall;
 use crate::kernels::cuda::resident::gelu_ffn::GeluFfnQ8Call;
+use crate::kernels::cuda::resident::gpu_kv_pool::{
+    GpuKvBlockPool, GpuKvPoolStats, GpuKvSequenceHandle,
+};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
+use crate::kernels::cuda::resident::kv8_block_table::{
+    KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES, Kv8BtAppendMultiCall, Kv8BtChunkCall,
+    Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows,
+};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::resident::multi_row::{
     AppendMultiCall, DecodeGemmaMultiCall, KvRow, KvRows, ROW_RECORD_BYTES, STEP_BLOCK_BYTES,
@@ -74,6 +83,8 @@ use crate::kernels::cuda::resident::shortlist;
 use crate::kernels::cuda::resident::softcap::SoftcapCall;
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal};
 use crate::kernels::cuda::{DeviceBuffer, NativeWeight};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -233,6 +244,77 @@ pub(crate) fn attn_split_wanted() -> Result<bool, EngError> {
     split_armed_from(std::env::var(ATTN_SPLIT_VAR).ok().as_deref())
 }
 
+/// Environment variable that opts into Honeycomb GPU Copy-on-Write physical KV8 block sharing on
+/// Bolt's four physical global attention layers (keeping the 20 local sliding-window rings private
+/// per session). Strictly default-off until qualified.
+pub(crate) const GPU_COW_VAR: &str = "FIFI_HONEYCOMB_GPU_COW";
+
+pub(crate) fn gpu_cow_armed_from(raw: Option<&str>) -> Result<bool, EngError> {
+    match raw {
+        None => Ok(false),
+        Some(v) => parse_switch(Some(v), &format!("honeycomb gpu cow kv: {GPU_COW_VAR}")),
+    }
+}
+
+pub(crate) fn gpu_cow_wanted() -> Result<bool, EngError> {
+    gpu_cow_armed_from(std::env::var(GPU_COW_VAR).ok().as_deref())
+}
+
+/// Derives a 32-byte tenant/model namespace digest from Bolt's `weights_identity` hex digest.
+fn namespace_from_identity(identity: &str) -> [u8; 32] {
+    let mut ns = [0u8; 32];
+    let bytes = identity.as_bytes();
+    if bytes.len() == 64 {
+        let mut ok = true;
+        for (i, slot) in ns.iter_mut().enumerate() {
+            let hi = (bytes[2 * i] as char).to_digit(16);
+            let lo = (bytes[2 * i + 1] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                *slot = ((h << 4) | l) as u8;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return ns;
+        }
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        ns[i % 32] ^= b.rotate_left((i % 7) as u32);
+    }
+    ns
+}
+
+/// Shared GPU CoW block pool state owned by [`Bolt`] when `FIFI_HONEYCOMB_GPU_COW=1`.
+struct BoltCow {
+    pool: Rc<RefCell<GpuKvBlockPool>>,
+    namespace: [u8; 32],
+    /// Split-KV partial accumulator sized for `Bolt::WINDOW_ROWS` (1..=8 decode rows), kept
+    /// independent of `FIFI_BOLT_ATTN_SPLIT`.
+    part: DeviceBuffer,
+}
+
+/// Per-sequence CoW handle attached to a [`BoltSeq`] when `FIFI_HONEYCOMB_GPU_COW=1`.
+///
+/// Drops all physical block pins back into `pool` automatically on session drop/cancel/error.
+struct BoltCowSeq {
+    pool: Rc<RefCell<GpuKvBlockPool>>,
+    handle: RefCell<GpuKvSequenceHandle>,
+    /// Static single-row `Kv8BtRowRaw` descriptor uploaded once at sequence creation so single-row
+    /// decode and CUDA Graph capture perform zero descriptor H2D copies.
+    row_buf: DeviceBuffer,
+    max_blocks: usize,
+}
+
+impl Drop for BoltCowSeq {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.try_borrow_mut() {
+            let _ = pool.release_handle_blocks(self.handle.get_mut());
+        }
+    }
+}
+
 /// What the wide prefill attention sees of the global layers: the prefill batch at most, over
 /// the whole cache.
 fn wide_geometry(cells: usize) -> WideGeometry {
@@ -291,6 +373,12 @@ pub(crate) struct BoltSeq {
     /// window writes this block and not the two words above; a chunk or a lone token writes
     /// those and not this block.
     step: DeviceBuffer,
+    /// Shared GPU CoW block-table handle for the 4 global attention layers, when
+    /// `FIFI_HONEYCOMB_GPU_COW=1`.
+    cow: Option<BoltCowSeq>,
+    /// Logical context ceiling when `cow` is active (shared physical blocks decouple logical
+    /// context from `CellPool`).
+    cow_reachable: Option<usize>,
 }
 
 /// A copy of the cache of one sequence below a position, in host memory. The planes of the 24
@@ -339,6 +427,8 @@ pub(crate) struct WindowBuffers {
     capped: Vector,
     /// The row records of every physical layer of one step, rewritten each step.
     tables: DeviceBuffer,
+    /// Batched `Kv8BtRowRaw` table shared across all 4 CoW global layers in one decode window.
+    cow_table: Option<DeviceBuffer>,
 }
 
 /// What the rows of one step are.
@@ -349,8 +439,10 @@ enum Rows<'a> {
     Window {
         seqs: &'a [&'a BoltSeq],
         /// The row records of each layer's own planes, by layer; `None` for a layer that reads
-        /// another layer's cache.
+        /// another layer's cache or uses the shared CoW global pool.
         tables: &'a [Option<KvRows<'a>>],
+        /// Batched CoW block-table descriptors shared by all global attention layers.
+        cow_rows: Option<&'a Kv8BtRows<'a>>,
     },
 }
 
@@ -469,6 +561,12 @@ pub(crate) struct Bolt {
     pub(crate) weights_identity: String,
     /// The wide prefill attention of the global layers, when the device runs it.
     wide_prefill: Option<WideAttention>,
+    /// Shared GPU CoW KV8 block pool backing the 4 physical global attention layers when
+    /// `FIFI_HONEYCOMB_GPU_COW=1`. Declared after `graph` so any captured graph drops first.
+    cow: Option<BoltCow>,
+    /// Maps each Bolt layer (`0..LAYERS`) to its slab index (`0..4`) in `cow.pool` if it is a
+    /// global layer (physical or KV-shared), or `None` for local sliding-window layers.
+    global_cow_index: Vec<Option<usize>>,
 }
 
 fn embed_scale() -> f32 {
@@ -580,12 +678,37 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Bolt, EngError> {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn load_with_gpu_cow(path: &std::path::Path, gpu_cow: bool) -> Result<Bolt, EngError> {
+    let bytes = std::fs::metadata(path)
+        .map_err(|error| EngError::MemoryPlan(format!("the Bolt weights file: {error}")))?
+        .len();
+    load_choosing_inner(
+        &[crate::family::gguf_select::GgufFile {
+            path: path.to_path_buf(),
+            bytes,
+        }],
+        super::super::config::MaxSeqs::Count(1),
+        gpu_cow,
+        &|_| {},
+    )
+}
+
 /// Loads the first of `files` (highest precision first) whose device demand the free memory
 /// admits, and prints which file it chose and why when there was a choice. `planned` is told the
 /// KV cells the load serves as soon as they are known, before any weight is uploaded.
 pub(crate) fn load_choosing(
     files: &[crate::family::gguf_select::GgufFile],
     seqs: super::super::config::MaxSeqs,
+    planned: &dyn Fn(usize),
+) -> Result<Bolt, EngError> {
+    load_choosing_inner(files, seqs, gpu_cow_wanted()?, planned)
+}
+
+fn load_choosing_inner(
+    files: &[crate::family::gguf_select::GgufFile],
+    seqs: super::super::config::MaxSeqs,
+    gpu_cow: bool,
     planned: &dyn Fn(usize),
 ) -> Result<Bolt, EngError> {
     let sessions = planned_sessions(seqs)?;
@@ -911,8 +1034,62 @@ pub(crate) fn load_choosing(
         VOCAB,
         Bolt::DRAW_WIDTH,
     )?;
+    let mut global_cow_index: Vec<Option<usize>> = vec![None; LAYERS];
+    let mut global_physical_count = 0usize;
+    for (index, layer) in layers.iter().enumerate() {
+        if layer.global && layer.physical() {
+            global_cow_index[index] = Some(global_physical_count);
+            global_physical_count += 1;
+        }
+    }
+    for (index, layer) in layers.iter().enumerate() {
+        if let Some(source) = layer.kv_source {
+            global_cow_index[index] = global_cow_index[source];
+        }
+    }
+    let (cow, effective_cells) = if gpu_cow {
+        let cow_part_bytes =
+            attn_q8_part_bytes_for(Bolt::WINDOW_ROWS, HEADS, GLOBAL_HEAD, attn_splits)?;
+        let cow_part = zero(&ctx, cow_part_bytes)?;
+        let held_after_part = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+        let cow_pool_cells =
+            cell_figures(split, wide, rows)?.held_pool(pool, held_after_part, sessions);
+        // Never pre-allocate beyond `sessions * cells` (the maximum logical cells all admitted
+        // sessions can hold at full context), preventing eager multi-GiB over-allocation on
+        // high-VRAM cards and unified-memory hosts like Jetson Xavier.
+        let max_useful_cells = sessions.saturating_mul(cells).max(cells);
+        let capped_pool_cells = cow_pool_cells.min(max_useful_cells);
+        let total_blocks = (capped_pool_cells / KV8_BT_BLOCK_TOKENS).max(2);
+        let usable_blocks = total_blocks - 1;
+        let namespace = namespace_from_identity(&weights_identity);
+        let gpu_pool = GpuKvBlockPool::new(
+            &ctx,
+            global_physical_count,
+            KV_HEADS,
+            GLOBAL_HEAD,
+            total_blocks,
+        )?;
+        let vram_mib = gpu_pool.total_vram_bytes() as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "gemma4 bolt: honeycomb gpu cow kv ON ({global_physical_count} physical global layers, \
+             {usable_blocks} usable blocks / {total_blocks} total x {KV8_BT_BLOCK_TOKENS} tokens = \
+             {vram_mib:.1} MiB shared slab; {} local sliding rings private)",
+            PHYSICAL_LAYERS - global_physical_count
+        );
+        let max_cow_cells = cells.min(usable_blocks * KV8_BT_BLOCK_TOKENS);
+        (
+            Some(BoltCow {
+                pool: Rc::new(RefCell::new(gpu_pool)),
+                namespace,
+                part: cow_part,
+            }),
+            max_cow_cells,
+        )
+    } else {
+        (None, cells.min(pool))
+    };
     Ok(Bolt {
-        cells: cells.min(pool),
+        cells: effective_cells,
         attn_splits,
         rows,
         local_window: NEMOTRON_BOLT_E4B.sliding_window as usize,
@@ -938,6 +1115,8 @@ pub(crate) fn load_choosing(
         draw,
         weights_identity,
         wide_prefill,
+        cow,
+        global_cow_index,
     })
 }
 
@@ -948,7 +1127,20 @@ impl BoltSeq {
     }
 
     /// The most cells this sequence can be resized to: its own and every free cell of the pool.
+    /// In Honeycomb GPU CoW mode, physical global blocks are shared across sequences while each
+    /// active sequence reserves private block credits (`reachable_blocks_for`), preventing
+    /// cold unshared bursts from over-admitting into mid-prefill exhaustion while allowing
+    /// concurrent shared-prefix followers to share physical blocks.
     pub(crate) fn reachable(&self) -> usize {
+        if let Some(seq_cow) = &self.cow {
+            let blocks = seq_cow
+                .pool
+                .borrow()
+                .reachable_blocks_for(&seq_cow.handle.borrow());
+            return blocks
+                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                .min(self.cow_reachable.unwrap_or(usize::MAX));
+        }
         self.lease.reachable()
     }
 }
@@ -998,6 +1190,67 @@ impl Bolt {
             .map(|info| u64::try_from(info.free).unwrap_or(0))
     }
 
+    /// Whether Honeycomb GPU CoW KV block sharing is active on the 4 physical global layers.
+    pub(crate) fn gpu_cow_enabled(&self) -> bool {
+        self.cow.is_some()
+    }
+
+    /// Current Honeycomb GPU CoW block pool telemetry, if enabled.
+    pub(crate) fn gpu_cow_stats(&self) -> Option<GpuKvPoolStats> {
+        self.cow.as_ref().map(|cow| cow.pool.borrow().stats())
+    }
+
+    /// Releases all physical CoW block pins held by `seq` while keeping its fixed-address device
+    /// block table and `seq.id` intact (CUDA Graph safe).
+    pub(crate) fn reset_seq_cow(&self, seq: &BoltSeq) -> Result<(), EngError> {
+        if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            cow.pool
+                .borrow_mut()
+                .reset_handle_in_place(&self.stream, &mut seq_cow.handle.borrow_mut())?;
+        }
+        Ok(())
+    }
+
+    /// Publishes all full 128-token blocks of `seq` corresponding to `tokens` into the shared GPU
+    /// CoW radix trie so concurrent or later requests attach to them in O(1) with zero H2D bytes.
+    pub(crate) fn publish_seq_prefix(
+        &self,
+        seq: &BoltSeq,
+        tokens: &[u32],
+    ) -> Result<usize, EngError> {
+        if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            let handle = seq_cow.handle.borrow();
+            let len = tokens.len().min(handle.token_len());
+            if len >= KV8_BT_BLOCK_TOKENS {
+                return cow
+                    .pool
+                    .borrow_mut()
+                    .publish_full_blocks(&handle, &tokens[..len]);
+            }
+        }
+        Ok(0)
+    }
+
+    /// Ensures `seq`'s CoW block table has privately owned (`refcount == 1`) physical blocks for
+    /// `[start_pos, end_pos)` before writing. Updates `device_table` in place without reallocating.
+    fn ensure_cow_writable(
+        &self,
+        seq: &BoltSeq,
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<(), EngError> {
+        if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            cow.pool.borrow_mut().ensure_writable_range(
+                &self.ctx,
+                &self.stream,
+                &mut seq_cow.handle.borrow_mut(),
+                start_pos,
+                end_pos,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Allocates the device state of one more sequence: zeroed KV8 planes for the physical
     /// layers at `cells` positions and its two position words. The planes are read only below
     /// the position word, so a sequence that is reset needs no clearing.
@@ -1007,16 +1260,59 @@ impl Bolt {
 
     /// A sequence over `cells` cells per head, leased from the pool.
     pub(crate) fn new_seq_cells(&self, cells: usize) -> Result<BoltSeq, EngError> {
+        let lease_cells = if self.cow.is_some() {
+            crate::family::cell_pool::INITIAL_CELLS.min(self.pool.total())
+        } else {
+            cells
+        };
+        let pos = zero(&self.ctx, 4)?;
+        let kv_len = zero(&self.ctx, 4)?;
+        let step = zero(&self.ctx, STEP_BLOCK_BYTES)?;
+        let (cow_seq, cow_reachable) = if let Some(cow) = &self.cow {
+            let max_blocks = self.cells.div_ceil(KV8_BT_BLOCK_TOKENS).max(1);
+            let handle = cow.pool.borrow().new_empty_handle(
+                &self.ctx,
+                &self.stream,
+                cow.namespace,
+                max_blocks,
+            )?;
+            let row_buf = self.ctx.allocate(KV8_BT_ROW_BYTES)?;
+            let _ = self.ctx.kv8_bt_rows_in(
+                &self.stream,
+                &row_buf,
+                &[Kv8BtRow {
+                    block_table: handle.device_table_range()?,
+                    step: step.range(0, STEP_BLOCK_BYTES)?,
+                    max_blocks,
+                }],
+            )?;
+            (
+                Some(BoltCowSeq {
+                    pool: Rc::clone(&cow.pool),
+                    handle: RefCell::new(handle),
+                    row_buf,
+                    max_blocks,
+                }),
+                Some(self.cells),
+            )
+        } else {
+            (None, None)
+        };
         let mut seq = BoltSeq {
             id: 0,
             cells: 0,
-            lease: self.pool.lease_for(cells, self.cells)?,
+            lease: self.pool.lease_for(lease_cells, self.cells)?,
             kv: Vec::new(),
-            pos: zero(&self.ctx, 4)?,
-            kv_len: zero(&self.ctx, 4)?,
-            step: zero(&self.ctx, STEP_BLOCK_BYTES)?,
+            pos,
+            kv_len,
+            step,
+            cow: cow_seq,
+            cow_reachable,
         };
         self.fill_seq(&mut seq)?;
+        if self.cow.is_some() {
+            seq.cells = cells.min(self.cells);
+        }
         Ok(seq)
     }
 
@@ -1026,6 +1322,21 @@ impl Bolt {
     /// pool that cannot fund the growth refuses with a memory-plan error and leaves `seq` as it
     /// was.
     pub(crate) fn resize_seq(&self, seq: &mut BoltSeq, cells: usize) -> Result<(), EngError> {
+        if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            if cells > self.cells {
+                return Err(EngError::ContextLimit(format!(
+                    "Bolt CoW resize {cells} exceeds context {}",
+                    self.cells
+                )));
+            }
+            let need_blocks = cells.div_ceil(KV8_BT_BLOCK_TOKENS);
+            let mut pool = cow.pool.borrow_mut();
+            let mut handle = seq_cow.handle.borrow_mut();
+            pool.reset_handle_in_place(&self.stream, &mut handle)?;
+            pool.reserve_private_blocks(&mut handle, need_blocks)?;
+            seq.cells = cells;
+            return Ok(());
+        }
         if cells == seq.cells {
             return Ok(());
         }
@@ -1043,6 +1354,18 @@ impl Bolt {
         fed: usize,
         positions: usize,
     ) -> Result<(), EngError> {
+        if self.cow.is_some() {
+            if positions > self.cells {
+                return Err(EngError::ContextLimit(format!(
+                    "Bolt CoW position {positions} exceeds context {}",
+                    self.cells
+                )));
+            }
+            if positions > seq.cells {
+                seq.cells = positions;
+            }
+            return Ok(());
+        }
         let held = seq.cells;
         if positions <= held {
             return Ok(());
@@ -1196,7 +1519,8 @@ impl Bolt {
                 .and_then(|planes| planes.get(index))
                 .and_then(Option::as_ref)
                 .is_some_and(|plane| plane.geometry != KvRing::LINEAR);
-            kv.push(if !layer.physical() || held_ring {
+            let cow_backed = self.cow.is_some() && self.global_cow_index[index].is_some();
+            kv.push(if !layer.physical() || held_ring || cow_backed {
                 None
             } else {
                 let (geometry, context) = self.layer_geometry(layer, cells);
@@ -1267,11 +1591,23 @@ impl Bolt {
             ));
         }
         let mut total = 0usize;
-        for planes in seq.kv.iter().flatten() {
-            for plane in
-                Self::snapshot_ranges(planes.geometry, planes.context, planes.shape.head_dim, fed)
-            {
-                total += plane.iter().map(|range| range.1).sum::<usize>();
+        for (index, layer) in self.layers.iter().enumerate() {
+            if !layer.physical() {
+                continue;
+            }
+            if self.cow.is_some() && self.global_cow_index[index].is_some() {
+                for plane in Self::snapshot_ranges(KvRing::LINEAR, self.cells, layer.head, fed) {
+                    total += plane.iter().map(|range| range.1).sum::<usize>();
+                }
+            } else if let Some(planes) = &seq.kv[index] {
+                for plane in Self::snapshot_ranges(
+                    planes.geometry,
+                    planes.context,
+                    planes.shape.head_dim,
+                    fed,
+                ) {
+                    total += plane.iter().map(|range| range.1).sum::<usize>();
+                }
             }
         }
         // Linux grants an allocation it cannot back and kills the process later, so the
@@ -1290,7 +1626,26 @@ impl Bolt {
         })?;
         data.resize(total, 0);
         let mut at = 0;
-        for kv in seq.kv.iter().flatten() {
+        for (index, layer) in self.layers.iter().enumerate() {
+            if !layer.physical() {
+                continue;
+            }
+            if let (Some(cow), Some(g_idx), Some(seq_cow)) =
+                (&self.cow, self.global_cow_index[index], &seq.cow)
+            {
+                let written = cow.pool.borrow().read_layer_snapshot(
+                    &self.stream,
+                    g_idx,
+                    &seq_cow.handle.borrow(),
+                    fed,
+                    &mut data[at..],
+                )?;
+                at += written;
+                continue;
+            }
+            let Some(kv) = &seq.kv[index] else {
+                continue;
+            };
             let buffers = [&kv.k_codes, &kv.k_scales, &kv.v_codes, &kv.v_scales];
             for (buffer, ranges) in buffers.into_iter().zip(Self::snapshot_ranges(
                 kv.geometry,
@@ -1318,13 +1673,56 @@ impl Bolt {
         seq: &BoltSeq,
         snapshot: &BoltSnapshot,
     ) -> Result<(), EngError> {
+        let _ = self.restore_seq_prefix(seq, &[], snapshot)?;
+        Ok(())
+    }
+
+    /// Restores `snapshot` into `seq`, pinning any matching full 128-token prefix blocks directly
+    /// from the shared GPU CoW pool (zero H2D transfer and zero duplicate VRAM for matched global
+    /// blocks) when `FIFI_HONEYCOMB_GPU_COW=1`. Returns the number of prefix tokens pinned on GPU.
+    pub(crate) fn restore_seq_prefix(
+        &self,
+        seq: &BoltSeq,
+        prompt_probe: &[u32],
+        snapshot: &BoltSnapshot,
+    ) -> Result<usize, EngError> {
         if snapshot.fed > seq.cells {
             return Err(EngError::ContextLimit(
                 "the Bolt snapshot exceeds the session's cells".to_owned(),
             ));
         }
+        let gpu_matched = if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            cow.pool.borrow_mut().attach_prefix_in_place(
+                &self.stream,
+                &mut seq_cow.handle.borrow_mut(),
+                prompt_probe,
+                snapshot.fed,
+            )?
+        } else {
+            0
+        };
         let mut at = 0;
-        for kv in seq.kv.iter().flatten() {
+        for (index, layer) in self.layers.iter().enumerate() {
+            if !layer.physical() {
+                continue;
+            }
+            if let (Some(cow), Some(g_idx), Some(seq_cow)) =
+                (&self.cow, self.global_cow_index[index], &seq.cow)
+            {
+                let consumed = cow.pool.borrow().write_layer_snapshot(
+                    &self.stream,
+                    g_idx,
+                    &seq_cow.handle.borrow(),
+                    snapshot.fed,
+                    gpu_matched,
+                    &snapshot.data[at..],
+                )?;
+                at += consumed;
+                continue;
+            }
+            let Some(kv) = &seq.kv[index] else {
+                continue;
+            };
             let buffers = [&kv.k_codes, &kv.k_scales, &kv.v_codes, &kv.v_scales];
             for (buffer, ranges) in buffers.into_iter().zip(Self::snapshot_ranges(
                 kv.geometry,
@@ -1340,7 +1738,14 @@ impl Bolt {
                 }
             }
         }
-        Ok(())
+        // If host/NVMe restored full blocks that were not yet in the GPU CoW trie (e.g. cold
+        // disk restore or post-eviction), publish them now so subsequent concurrent requests get
+        // O(1) GPU CoW hits.
+        let full_fed = (snapshot.fed / KV8_BT_BLOCK_TOKENS) * KV8_BT_BLOCK_TOKENS;
+        if self.cow.is_some() && gpu_matched < full_fed && prompt_probe.len() >= snapshot.fed {
+            let _ = self.publish_seq_prefix(seq, &prompt_probe[..snapshot.fed]);
+        }
+        Ok(gpu_matched)
     }
 
     /// Allocates the logits rows that a window of up to `rows` sequences needs, once. A request
@@ -1362,6 +1767,11 @@ impl Bolt {
             tables: self
                 .ctx
                 .allocate(rows * PHYSICAL_LAYERS * ROW_RECORD_BYTES)?,
+            cow_table: if self.cow.is_some() {
+                Some(self.ctx.allocate(rows * KV8_BT_ROW_BYTES)?)
+            } else {
+                None
+            },
         });
         Ok(())
     }
@@ -1412,7 +1822,7 @@ impl Bolt {
         let mut per_layer: Vec<Vec<KvRow<'a>>> = Vec::with_capacity(PHYSICAL_LAYERS);
         let mut index_of = Vec::with_capacity(PHYSICAL_LAYERS);
         for (index, layer) in self.layers.iter().enumerate() {
-            if !layer.physical() {
+            if !layer.physical() || (self.cow.is_some() && self.global_cow_index[index].is_some()) {
                 continue;
             }
             let mut rows = Vec::with_capacity(seqs.len());
@@ -1474,6 +1884,11 @@ impl Bolt {
                 "the Bolt decode window exceeds the context".to_owned(),
             ));
         }
+        if self.cow.is_some() {
+            for (seq, &pos) in seqs.iter().zip(positions) {
+                self.ensure_cow_writable(seq, pos, pos + 1)?;
+            }
+        }
         self.grow_scratch(m)?;
         let ids: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
         self.scratch.ids.write_at_enqueue(&self.stream, 0, &ids)?;
@@ -1486,10 +1901,46 @@ impl Bolt {
         }
         {
             let tables = self.window_tables(seqs)?;
+            // Hold immutable Ref borrows of each sequence's CoW handle across `decode_body`.
+            let cow_guards: Vec<_> = if self.cow.is_some() {
+                seqs.iter()
+                    .map(|seq| {
+                        seq.cow
+                            .as_ref()
+                            .expect("CoW sequence handle")
+                            .handle
+                            .borrow()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cow_rows = if self.cow.is_some() {
+                let cow_table = self
+                    .window
+                    .as_ref()
+                    .expect("window buffers reserved")
+                    .cow_table
+                    .as_ref()
+                    .expect("CoW window table reserved");
+                let mut descs = Vec::with_capacity(seqs.len());
+                for (seq, handle) in seqs.iter().zip(cow_guards.iter()) {
+                    let seq_cow = seq.cow.as_ref().expect("CoW sequence handle");
+                    descs.push(Kv8BtRow {
+                        block_table: handle.device_table_range()?,
+                        step: seq.step.range(0, STEP_BLOCK_BYTES)?,
+                        max_blocks: seq_cow.max_blocks,
+                    });
+                }
+                Some(self.ctx.kv8_bt_rows_in(&self.stream, cow_table, &descs)?)
+            } else {
+                None
+            };
             self.decode_body(
                 &Rows::Window {
                     seqs,
                     tables: &tables,
+                    cow_rows: cow_rows.as_ref(),
                 },
                 true,
                 m,
@@ -1830,6 +2281,9 @@ impl Bolt {
                 "the Bolt decode step exceeds the context".to_owned(),
             ));
         }
+        if self.cow.is_some() {
+            self.ensure_cow_writable(seq, pos, pos + m)?;
+        }
         let ids: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
         // The step words are written in place, never reallocated: a captured
         // decode graph bakes their addresses, and the eager path saves the
@@ -1839,6 +2293,14 @@ impl Bolt {
             .write_at_enqueue(&self.stream, 0, &(pos as i32).to_le_bytes())?;
         seq.kv_len
             .write_at_enqueue(&self.stream, 0, &((pos as i32) + 1).to_le_bytes())?;
+        if self.cow.is_some() && m == 1 {
+            // Keep `seq.step` updated in place so single-token CoW append/decode and captured
+            // CUDA Graphs read live `(pos, kv_len)` directly from device memory.
+            let mut words = [0u8; 8];
+            words[..4].copy_from_slice(&(pos as i32).to_le_bytes());
+            words[4..].copy_from_slice(&((pos as i32) + 1).to_le_bytes());
+            seq.step.write_at_enqueue(&self.stream, 4, &words)?;
+        }
         let rows = Rows::Chunk { seq, pos };
         let facts = DecodeGraphFacts {
             trace_armed: trace_dir().is_some(),
@@ -2249,18 +2711,145 @@ impl Bolt {
             )
         };
         match rows {
-            Rows::Chunk { seq, pos } => group(seq, 0, m, *pos),
-            Rows::Window { seqs, tables } => {
+            Rows::Chunk { seq, pos } => {
+                if let (Some(cow), Some(g_idx), Some(seq_cow)) =
+                    (&self.cow, self.global_cow_index[index], &seq.cow)
+                {
+                    rotate(0, m, seq.pos.range(0, 4)?)?;
+                    let pool = cow.pool.borrow();
+                    let slab = pool.layer_slab(g_idx)?;
+                    let handle = seq_cow.handle.borrow();
+                    if m == 1 {
+                        let single = ctx.kv8_bt_rows_prepopulated(
+                            seq_cow.row_buf.range(0, KV8_BT_ROW_BYTES)?,
+                            &[Kv8BtRow {
+                                block_table: handle.device_table_range()?,
+                                step: seq.step.range(0, STEP_BLOCK_BYTES)?,
+                                max_blocks: seq_cow.max_blocks,
+                            }],
+                        )?;
+                        if physical {
+                            ctx.kv8_bt_append_multi(
+                                stream,
+                                Kv8BtAppendMultiCall {
+                                    slab,
+                                    k: sc.k_normed.buf.range(0, kv_rows * 4)?,
+                                    v: sc.v_normed.buf.range(0, kv_rows * 4)?,
+                                    rows: &single,
+                                    code_scale: Kv8CodeScale::StoredHalf,
+                                },
+                            )?;
+                        }
+                        self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, kv_rows * 4);
+                        let part_bytes = attn_q8_part_bytes_for(1, HEADS, head, self.attn_splits)?;
+                        return ctx.kv8_bt_decode_multi(
+                            stream,
+                            Kv8BtDecodeMultiCall {
+                                slab,
+                                n_head: HEADS,
+                                ld: 0,
+                                split: AttnSplit {
+                                    max_splits: self.attn_splits,
+                                    min_keys: ATTN_SPLIT_MIN_KEYS,
+                                },
+                                window: 0,
+                                scale: 1.0,
+                                q: sc.q_normed.buf.range(0, q_rows * 4)?,
+                                proj: None,
+                                rows: &single,
+                                part: cow.part.range(0, part_bytes)?,
+                                out: sc.ctx_out.buf.range(0, q_rows * 4)?,
+                            },
+                        );
+                    }
+                    if physical {
+                        ctx.kv8_bt_chunk(
+                            stream,
+                            Kv8BtChunkCall {
+                                slab,
+                                k: sc.k_normed.buf.range(0, m * kv_rows * 4)?,
+                                v: sc.v_normed.buf.range(0, m * kv_rows * 4)?,
+                                block_table: handle.device_table_range()?,
+                                status: sc.status.range(0, 4)?,
+                                pos0: *pos,
+                                rows: m,
+                                max_blocks: seq_cow.max_blocks,
+                                code_scale: Kv8CodeScale::StoredHalf,
+                            },
+                        )?;
+                    }
+                    self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, m * kv_rows * 4);
+                    return ctx.kv8_bt_prefill(
+                        stream,
+                        Kv8BtPrefillCall {
+                            slab,
+                            n_head: HEADS,
+                            pos0: *pos,
+                            rows: m,
+                            max_blocks: seq_cow.max_blocks,
+                            window: 0,
+                            scale: 1.0,
+                            q: sc.q_normed.buf.range(0, m * q_rows * 4)?,
+                            block_table: handle.device_table_range()?,
+                            out: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
+                        },
+                    );
+                }
+                group(seq, 0, m, *pos)
+            }
+            Rows::Window {
+                seqs,
+                tables,
+                cow_rows,
+            } => {
                 // Each row rotates against its own position word; the cache append and the
                 // attention then run once over all rows, each reading its own planes, cells,
                 // position and key count from its record.
                 for (row, seq) in seqs.iter().enumerate() {
                     rotate(row, 1, seq.step.range(4, 4)?)?;
                 }
+                let rows = seqs.len();
+                if let (Some(cow), Some(g_idx), Some(bt_rows)) =
+                    (&self.cow, self.global_cow_index[index], cow_rows)
+                {
+                    let pool = cow.pool.borrow();
+                    let slab = pool.layer_slab(g_idx)?;
+                    if physical {
+                        ctx.kv8_bt_append_multi(
+                            stream,
+                            Kv8BtAppendMultiCall {
+                                slab,
+                                k: sc.k_normed.buf.range(0, rows * kv_rows * 4)?,
+                                v: sc.v_normed.buf.range(0, rows * kv_rows * 4)?,
+                                rows: bt_rows,
+                                code_scale: Kv8CodeScale::StoredHalf,
+                            },
+                        )?;
+                    }
+                    let part_bytes = attn_q8_part_bytes_for(rows, HEADS, head, self.attn_splits)?;
+                    return ctx.kv8_bt_decode_multi(
+                        stream,
+                        Kv8BtDecodeMultiCall {
+                            slab,
+                            n_head: HEADS,
+                            ld: 0,
+                            split: AttnSplit {
+                                max_splits: self.attn_splits,
+                                min_keys: ATTN_SPLIT_MIN_KEYS,
+                            },
+                            window: 0,
+                            scale: 1.0,
+                            q: sc.q_normed.buf.range(0, rows * q_rows * 4)?,
+                            proj: None,
+                            rows: bt_rows,
+                            part: cow.part.range(0, part_bytes)?,
+                            out: sc.ctx_out.buf.range(0, rows * q_rows * 4)?,
+                        },
+                    );
+                }
                 let table = tables[source]
                     .as_ref()
                     .expect("a window table for every layer that owns planes");
-                let rows = seqs.len();
                 let own = seqs[0].kv[source]
                     .as_ref()
                     .expect("the shared-KV source layer is physical");
@@ -3999,5 +4588,272 @@ mod tests {
             pos: 0,
         };
         score_windows(&mut stepper, &run, chunk, VOCAB).expect("bolt quality score");
+    }
+
+    #[test]
+    fn gpu_cow_switch_defaults_off_and_validates() {
+        assert!(!super::gpu_cow_armed_from(None).expect("default off"));
+        assert!(!super::gpu_cow_armed_from(Some("0")).expect("0 off"));
+        assert!(!super::gpu_cow_armed_from(Some("off")).expect("off"));
+        assert!(super::gpu_cow_armed_from(Some("1")).expect("1 on"));
+        assert!(super::gpu_cow_armed_from(Some("on")).expect("on"));
+        assert!(super::gpu_cow_armed_from(Some("maybe")).is_err());
+    }
+
+    /// End-to-end Bolt E4B verification of Honeycomb GPU CoW KV (`FIFI_HONEYCOMB_GPU_COW=1`):
+    /// 1. Matches standard Bolt logits and greedy continuation across prefill + decode + window.
+    /// 2. Shares physical global KV8 blocks across 4 concurrent shared-prefix sequences (`in_use`
+    ///    matches 1x shared prefix + 4x private tails, zero H2D bytes for shared full blocks).
+    /// 3. Captures a single-token CUDA Graph and replays across a 128-token block boundary with
+    ///    zero recaptures and bit-identical logits vs eager execution.
+    #[test]
+    #[ignore = "requires BOLT_Q8_FILE and a CUDA device; use --release --test-threads=1"]
+    fn honeycomb_gpu_cow_matches_standard_bolt_shares_blocks_and_replays_graph() {
+        let path = std::env::var("BOLT_Q8_FILE").expect("BOLT_Q8_FILE");
+        let model_path = std::path::Path::new(&path);
+
+        // 280-token shared prefix (2 full 128-token blocks = 256 + 24 partial tail) + 16-token suffix.
+        let prefix: Vec<u32> = (0..280u32).map(|i| 2 + (i * 19) % 4000).collect();
+        let suffixes: [Vec<u32>; 4] = [
+            (0..16u32).map(|i| 5000 + i * 7).collect(),
+            (0..16u32).map(|i| 6000 + i * 11).collect(),
+            (0..16u32).map(|i| 7000 + i * 13).collect(),
+            (0..16u32).map(|i| 8000 + i * 17).collect(),
+        ];
+        let prompts: Vec<Vec<u32>> = suffixes
+            .iter()
+            .map(|suf| {
+                let mut p = prefix.clone();
+                p.extend_from_slice(suf);
+                p
+            })
+            .collect();
+
+        // 1. Reference run on standard Bolt (GPU CoW OFF).
+        let (ref_prefill_logits, ref_window_logits, std_order_kl, std_order_max) = {
+            let mut std_model = super::load_with_gpu_cow(model_path, false).expect("load std");
+            assert!(!std_model.gpu_cow_enabled());
+            std_model.reserve_window(4).expect("reserve window");
+            let mut seqs: Vec<BoltSeq> = (0..4)
+                .map(|_| std_model.new_seq_cells(512).expect("std seq"))
+                .collect();
+            let mut prefill_l = Vec::new();
+            for (i, seq) in seqs.iter_mut().enumerate() {
+                let p = &prompts[i];
+                let mut pos = 0;
+                for chunk in prefix.chunks(std_model.rows) {
+                    std_model.prefill_batch(seq, chunk, pos, false).unwrap();
+                    pos += chunk.len();
+                }
+                let suf = &p[prefix.len()..];
+                std_model
+                    .prefill_batch(seq, &suf[..suf.len() - 1], prefix.len(), false)
+                    .unwrap();
+                std_model
+                    .decode(seq, *suf.last().unwrap(), p.len() - 1)
+                    .unwrap();
+                prefill_l.push(logits(&std_model));
+            }
+            // Baseline summation-order drift on standard Bolt itself (split vs unsplit attention).
+            let probe = std_model.new_seq_cells(512).expect("probe seq");
+            std_model.use_attn_split(false).expect("unsplit");
+            let mut pos = 0;
+            for chunk in prefix.chunks(std_model.rows) {
+                std_model.prefill_batch(&probe, chunk, pos, false).unwrap();
+                pos += chunk.len();
+            }
+            let suf0 = &prompts[0][prefix.len()..];
+            std_model
+                .prefill_batch(&probe, &suf0[..suf0.len() - 1], prefix.len(), false)
+                .unwrap();
+            std_model
+                .decode(&probe, *suf0.last().unwrap(), prompts[0].len() - 1)
+                .unwrap();
+            let unsplit_l = logits(&std_model);
+            std_model.use_attn_split(true).expect("split");
+            let (order_kl, order_max, order_top) = compare_logits(&prefill_l[0], &unsplit_l);
+            eprintln!(
+                "STD BOLT summation-order ref (split vs unsplit): kl={order_kl:.3e} max|dlogit|={order_max:.3e} same_top1={order_top}"
+            );
+            drop(probe);
+            let refs: Vec<&BoltSeq> = seqs.iter().collect();
+            let next_toks: Vec<u32> = prefill_l
+                .iter()
+                .map(|l| {
+                    l.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0 as u32
+                })
+                .collect();
+            let positions: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+            let win_l = std_model
+                .decode_rows(&refs, &next_toks, &positions)
+                .unwrap();
+            (prefill_l, win_l, order_kl, order_max)
+        };
+
+        // 2. Honeycomb GPU CoW run (GPU CoW ON): seq 0 prefills & publishes prefix; seqs 1..3
+        //    attach in O(1) via restore_seq_prefix (pinning 2 full blocks = 256 tokens on GPU!).
+        let mut cow_model = super::load_with_gpu_cow(model_path, true).expect("load cow");
+        assert!(cow_model.gpu_cow_enabled());
+        cow_model.reserve_window(4).expect("reserve cow window");
+        let cow_seqs: Vec<BoltSeq> = (0..4)
+            .map(|_| cow_model.new_seq_cells(512).expect("cow seq"))
+            .collect();
+
+        // Seq 0 cold prefill of shared prefix -> snapshot + publish into GPU CoW trie.
+        let mut pos0 = 0;
+        for chunk in prefix.chunks(cow_model.rows) {
+            cow_model
+                .prefill_batch(&cow_seqs[0], chunk, pos0, false)
+                .unwrap();
+            pos0 += chunk.len();
+        }
+        let published = cow_model
+            .publish_seq_prefix(&cow_seqs[0], &prefix)
+            .expect("publish");
+        assert_eq!(
+            published, 2,
+            "280-token prefix publishes 2 full 128-token blocks"
+        );
+        let snap = cow_model
+            .snapshot_seq(&cow_seqs[0], prefix.len())
+            .expect("snapshot");
+
+        // Seqs 1..3 attach to the 2 shared GPU blocks + restore only 24-token tail & local rings.
+        for i in 1..4 {
+            let gpu_pinned = cow_model
+                .restore_seq_prefix(&cow_seqs[i], &prompts[i], &snap)
+                .expect("cow restore");
+            assert_eq!(
+                gpu_pinned, 256,
+                "seq {i} pinned 256/280 prefix tokens on GPU"
+            );
+        }
+
+        // Prefill each sequence's unique 16-token suffix and compare logits vs standard Bolt!
+        let mut cow_prefill_logits = Vec::new();
+        for (i, seq) in cow_seqs.iter().enumerate() {
+            let p = &prompts[i];
+            let suf = &p[prefix.len()..];
+            cow_model
+                .prefill_batch(seq, &suf[..suf.len() - 1], prefix.len(), false)
+                .unwrap();
+            cow_model
+                .decode(seq, *suf.last().unwrap(), p.len() - 1)
+                .unwrap();
+            let got = logits(&cow_model);
+            let (kl, max_abs, same_top) = compare_logits(&ref_prefill_logits[i], &got);
+            eprintln!(
+                "BOLT COW seq {i} prefill: kl={kl:.3e} max|dlogit|={max_abs:.3e} same_top1={same_top} \
+                 (std summation-order ref: kl={std_order_kl:.3e} max={std_order_max:.3e})"
+            );
+            assert!(same_top, "seq {i} top-1 token must match standard Bolt");
+            let kl_bound = (std_order_kl * 10.0).max(1e-4);
+            assert!(
+                kl <= kl_bound,
+                "seq {i} prefill KL {kl:.3e} exceeds bound {kl_bound:.3e} vs standard Bolt"
+            );
+            cow_prefill_logits.push(got);
+        }
+
+        // Verify physical global block sharing across all 4 live sequences:
+        // Logical = 4 * 3 blocks = 12 blocks; Physical = 2 shared + 4 private tail = 6 blocks (50% saved)!
+        let stats = cow_model.gpu_cow_stats().expect("stats");
+        eprintln!("BOLT COW stats after 4-way shared prefix: {stats:?}");
+        assert_eq!(stats.cached_blocks, 2);
+        assert_eq!(
+            stats.in_use_blocks, 6,
+            "4 live seqs x 3 logical blocks (12) packed into 6 physical blocks (2 shared + 4 private)"
+        );
+        assert_eq!(stats.attach_hits, 3);
+        assert_eq!(stats.shared_blocks_pinned_total, 6);
+
+        // Run batched 4-way decode window and verify parity vs standard Bolt!
+        let refs: Vec<&BoltSeq> = cow_seqs.iter().collect();
+        let next_toks: Vec<u32> = cow_prefill_logits
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32
+            })
+            .collect();
+        let positions: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+        let cow_win_logits = cow_model
+            .decode_rows(&refs, &next_toks, &positions)
+            .expect("cow decode_rows");
+        for i in 0..4 {
+            let (kl, max_abs, same_top) = compare_logits(&ref_window_logits[i], &cow_win_logits[i]);
+            eprintln!(
+                "BOLT COW seq {i} window: kl={kl:.3e} max|dlogit|={max_abs:.3e} same_top1={same_top}"
+            );
+            assert!(same_top, "seq {i} window top-1 must match standard Bolt");
+            let kl_bound = (std_order_kl * 10.0).max(1e-4);
+            assert!(
+                kl <= kl_bound,
+                "seq {i} window KL {kl:.3e} exceeds {kl_bound:.3e}"
+            );
+        }
+
+        // Release all 4 sequences and verify CUDA Graph capture + replay across a 128-token block
+        // boundary (pos 126 -> 127 -> 128 -> 129) with ZERO recaptures and 0-ULP parity vs eager!
+        drop(cow_seqs);
+        let gseq = cow_model.new_seq_cells(512).expect("graph seq");
+        let graph_prompt: Vec<u32> = (0..126u32).map(|i| 10 + i * 3).collect();
+        let tail_tokens = [401u32, 402, 403, 404];
+        // Eager reference for positions 126..130.
+        cow_model.use_decode_graph(false);
+        let mut p = 0;
+        for chunk in graph_prompt.chunks(cow_model.rows) {
+            cow_model.prefill_batch(&gseq, chunk, p, false).unwrap();
+            p += chunk.len();
+        }
+        let mut eager_l = Vec::new();
+        for (i, &tok) in tail_tokens.iter().enumerate() {
+            cow_model.decode(&gseq, tok, 126 + i).unwrap();
+            eager_l.push(logits(&cow_model));
+        }
+
+        // Graphed run on the SAME sequence after in-place reset: captures once at pos=127,
+        // replays across block boundary pos=128 and pos=129 with ZERO recaptures!
+        cow_model.reset_seq_cow(&gseq).unwrap();
+        let mut p = 0;
+        for chunk in graph_prompt.chunks(cow_model.rows) {
+            cow_model.prefill_batch(&gseq, chunk, p, false).unwrap();
+            p += chunk.len();
+        }
+        cow_model.use_decode_graph(true);
+        let replays_before = cow_model.graph_mode.replays();
+        for (i, &tok) in tail_tokens.iter().enumerate() {
+            cow_model.decode(&gseq, tok, 126 + i).unwrap();
+            let got = logits(&cow_model);
+            assert!(
+                got.iter()
+                    .zip(&eager_l[i])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "graphed CoW replay must be bit-identical to eager at pos={}",
+                126 + i
+            );
+        }
+        assert!(cow_model.graph_captured(), "decode graph must be captured");
+        let replays = cow_model.graph_mode.replays() - replays_before;
+        assert!(
+            (3..=4).contains(&replays),
+            "expected 3 or 4 replays across pos 126..=129 (including block boundary at 128), got {replays}"
+        );
+        eprintln!(
+            "BOLT COW CUDA GRAPH: captured once, {replays}/4 replays across 128-token block boundary, 0-ULP vs eager!"
+        );
+        drop(gseq);
+        let final_stats = cow_model.gpu_cow_stats().unwrap();
+        assert_eq!(
+            final_stats.in_use_blocks, final_stats.cached_blocks,
+            "zero leaked private blocks after dropping all sequences"
+        );
     }
 }

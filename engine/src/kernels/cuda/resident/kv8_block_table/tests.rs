@@ -13,13 +13,13 @@
 //! - CUDA Graph capture + replay across in-place `block_table` growth without recapture.
 
 use super::{
-    KV8_BT_BLOCK_TOKENS, Kv8BtAppendMultiCall, Kv8BtChunkCall, Kv8BtDecodeMultiCall, Kv8BtRow,
-    Kv8BtSlab,
+    KV8_BT_BLOCK_TOKENS, Kv8BtAppendMultiCall, Kv8BtChunkCall, Kv8BtDecodeMultiCall,
+    Kv8BtPrefillCall, Kv8BtRow, Kv8BtSlab, Kv8BtSlabShape,
 };
 use crate::kernels::cuda::context::CapturePlan;
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_q8::{AttnQ8Shape, attn_q8_part_bytes_for};
-use crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool;
+use crate::kernels::cuda::resident::gpu_kv_pool::{CowFaultStage, GpuKvBlockPool, GpuKvLayerSlab};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 use crate::kernels::cuda::resident::multi_row::{AppendMultiCall, DecodeMultiCall, KvRow};
 use crate::kernels::cuda::resident::step_params::StepParams;
@@ -217,13 +217,21 @@ fn host_ref_from_slab(
 
 #[test]
 fn scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference() {
-    if !testkit::device_present("scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference")
-    {
+    if !testkit::device_present(
+        "scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference",
+    ) {
         return;
     }
     let rig = Rig::new();
     let cases = [
-        ("qwen36_g8_d256_gated", 16usize, 2usize, 256usize, true, 317usize),
+        (
+            "qwen36_g8_d256_gated",
+            16usize,
+            2usize,
+            256usize,
+            true,
+            317usize,
+        ),
         ("g4_d128_ungated", 8, 2, 128, false, 293),
         ("bolt_global_g4_d512_ungated", 8, 2, 512, false, 317),
     ];
@@ -257,8 +265,8 @@ fn scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference() {
         let scr_bt = vec![19u32, 5, 13, 2];
 
         let run_bt = |bt: &[u32]| -> (Vec<f32>, Vec<f64>) {
-            let pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, total_blocks)
-                .expect("pool");
+            let pool =
+                GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, total_blocks).expect("pool");
             let slab = pool.layer_slab(0).expect("slab");
             let bt_buf = rig.up_u32(bt);
             let status_buf = rig.up_u32(&[0]);
@@ -347,7 +355,13 @@ fn scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference() {
         // For D=128 and D=256 also cross-check against existing contiguous multi_row KV8 kernels.
         if head_dim <= 256 {
             let cells = 512;
-            let shape_c = Kv8Shape::linear(prefill_len, n_kv_head, head_dim, cells, Kv8CodeScale::StoredHalf);
+            let shape_c = Kv8Shape::linear(
+                prefill_len,
+                n_kv_head,
+                head_dim,
+                cells,
+                Kv8CodeScale::StoredHalf,
+            );
             let kc = rig.ctx.allocate(shape_c.code_bytes()).unwrap();
             let ks = rig.ctx.allocate(shape_c.scale_bytes()).unwrap();
             let vc = rig.ctx.allocate(shape_c.code_bytes()).unwrap();
@@ -383,7 +397,13 @@ fn scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference() {
                 .kv8_append_multi(
                     &rig.stream,
                     AppendMultiCall {
-                        shape: Kv8Shape::linear(1, n_kv_head, head_dim, cells, Kv8CodeScale::StoredHalf),
+                        shape: Kv8Shape::linear(
+                            1,
+                            n_kv_head,
+                            head_dim,
+                            cells,
+                            Kv8CodeScale::StoredHalf,
+                        ),
                         k: k_dec_buf.range(0, k_dec.len() * 4).unwrap(),
                         v: v_dec_buf.range(0, v_dec.len() * 4).unwrap(),
                         rows: &rows_c,
@@ -418,10 +438,19 @@ fn scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference() {
                 .expect("contig decode");
             let contig = rig.read_f32(&out_c, n_head * head_dim);
             if head_dim == 128 {
-                assert_bits_eq(&out_scr, &contig, &format!("{name}: bt vs contig bit-exact"));
+                assert_bits_eq(
+                    &out_scr,
+                    &contig,
+                    &format!("{name}: bt vs contig bit-exact"),
+                );
             } else {
                 let contig_f64: Vec<f64> = contig.iter().map(|&v| f64::from(v)).collect();
-                assert_within_e3(&out_scr, &contig_f64, head_dim, &format!("{name}: bt vs contig"));
+                assert_within_e3(
+                    &out_scr,
+                    &contig_f64,
+                    head_dim,
+                    &format!("{name}: bt vs contig"),
+                );
             }
         }
     }
@@ -429,8 +458,9 @@ fn scrambled_block_table_matches_identity_bit_exact_and_contiguous_reference() {
 
 #[test]
 fn four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity() {
-    if !testkit::device_present("four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity")
-    {
+    if !testkit::device_present(
+        "four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity",
+    ) {
         return;
     }
     let rig = Rig::new();
@@ -439,7 +469,7 @@ fn four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity() {
     let head_dim = 256;
     let num_layers = 2;
     let prefix_len = 512; // 4 full 128-token blocks
-    let suffix_len = 48;  // 1 private block per sequence
+    let suffix_len = 48; // 1 private block per sequence
     let n_seqs = 4;
     let max_blocks = 8;
     let ns_a = [0xAAu8; 32];
@@ -606,7 +636,11 @@ fn four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity() {
     assert_eq!(seqs[0].namespace(), &ns_a);
     assert_eq!(seqs[0].max_blocks(), max_blocks);
     assert_eq!(seqs[0].token_len(), prefix_len + suffix_len);
-    assert_eq!(cow_pool.in_use_blocks(), 8, "4 shared + 4 private = 8 physical blocks");
+    assert_eq!(
+        cow_pool.in_use_blocks(),
+        8,
+        "4 shared + 4 private = 8 physical blocks"
+    );
     for &shared_blk in &seqs[0].host_blocks()[..4] {
         assert_eq!(
             cow_pool.refcount(shared_blk),
@@ -731,7 +765,11 @@ fn four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity() {
         seq.set_token_len(prefix_len + suffix_len).unwrap();
         ref_seqs.push(seq);
     }
-    assert_eq!(ref_pool.in_use_blocks(), 20, "unshared baseline uses 20 blocks");
+    assert_eq!(
+        ref_pool.in_use_blocks(),
+        20,
+        "unshared baseline uses 20 blocks"
+    );
 
     let mut idx = 0;
     for step_idx in 0..decode_steps {
@@ -799,7 +837,11 @@ fn four_way_concurrent_shared_prefix_cow_saves_vram_with_bit_exact_parity() {
     for seq in seqs {
         cow_pool.release_sequence(seq).unwrap();
     }
-    assert_eq!(cow_pool.in_use_blocks(), 4, "only 4 cached prefix blocks remain");
+    assert_eq!(
+        cow_pool.in_use_blocks(),
+        4,
+        "only 4 cached prefix blocks remain"
+    );
     let evicted = cow_pool.evict_lru(cow_pool.usable_blocks()).unwrap();
     assert_eq!(evicted, 4);
     assert_eq!(cow_pool.in_use_blocks(), 0, "zero leaked blocks");
@@ -1070,7 +1112,10 @@ fn multi_tenant_namespace_isolation_prevents_cross_tenant_sharing() {
         .unwrap();
     assert_eq!(m_a1, 0);
     seq_a1.set_token_len(prompt.len()).unwrap();
-    assert_eq!(pool.publish_full_blocks(&seq_a1, &prompt[..512]).unwrap(), 4);
+    assert_eq!(
+        pool.publish_full_blocks(&seq_a1, &prompt[..512]).unwrap(),
+        4
+    );
 
     // Tenant B with identical token IDs must NOT match Tenant A's cached blocks.
     let (seq_b, m_b) = pool
@@ -1443,8 +1488,1225 @@ fn cuda_graph_capture_replays_across_inplace_block_table_growth_without_recaptur
         );
         graph_seq.set_token_len(kv_len).unwrap();
     }
-    assert_eq!(graph_seq.host_blocks().len(), 2, "grew into 2nd physical block");
+    assert_eq!(
+        graph_seq.host_blocks().len(),
+        2,
+        "grew into 2nd physical block"
+    );
     drop(graph);
     graph_pool.release_sequence(graph_seq).unwrap();
     assert_eq!(graph_pool.in_use_blocks(), 0);
+}
+
+#[test]
+fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
+    if !testkit::device_present("kv8_bt_prefill_matches_decode_and_scrambled_blocks") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0xC0DE_BEEF_1234_5678);
+    let split = AttnSplit {
+        max_splits: 4,
+        min_keys: 64,
+    };
+
+    for &(n_kv_head, n_head, head_dim, scale) in &[
+        (2usize, 8usize, 512usize, 1.0f32),
+        (2, 16, 256, (256.0f32).sqrt().recip()),
+    ] {
+        let total_blocks = 8;
+        let max_blocks = 4;
+        let prefix_len = 135; // spans block 0 (128) + 7 tokens in block 1
+        let chunk_m = 37; // spans block 1 (135..172)
+        let total_len = prefix_len + chunk_m;
+
+        let shape = Kv8BtSlabShape {
+            n_kv_head,
+            head_dim,
+            total_blocks,
+        };
+        let slab_a = GpuKvLayerSlab::allocate(&rig.ctx, shape).unwrap();
+        let slab_b = GpuKvLayerSlab::allocate(&rig.ctx, shape).unwrap();
+        let bt_id = rig.up_u32(&[1, 2, 3, 4]);
+        let bt_scr = rig.up_u32(&[7, 4, 2, 5]);
+        let status = rig.up_u32(&[0]);
+
+        let k_all = rand_f32(&mut rng, total_len * n_kv_head * head_dim, 0.7);
+        let v_all = rand_f32(&mut rng, total_len * n_kv_head * head_dim, 0.7);
+        let q_chunk = rand_f32(&mut rng, chunk_m * n_head * head_dim, 0.9);
+
+        let k_dev = rig.up_f32(&k_all);
+        let v_dev = rig.up_f32(&v_all);
+        let q_dev = rig.up_f32(&q_chunk);
+
+        for (slab, bt) in [(&slab_a, &bt_id), (&slab_b, &bt_scr)] {
+            rig.ctx
+                .kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab: slab.as_slab().unwrap(),
+                        k: k_dev
+                            .range(0, total_len * n_kv_head * head_dim * 4)
+                            .unwrap(),
+                        v: v_dev
+                            .range(0, total_len * n_kv_head * head_dim * 4)
+                            .unwrap(),
+                        block_table: bt.range(0, max_blocks * 4).unwrap(),
+                        status: status.range(0, 4).unwrap(),
+                        pos0: 0,
+                        rows: total_len,
+                        max_blocks,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+                .unwrap();
+        }
+
+        let out_a = rig.ctx.allocate(chunk_m * n_head * head_dim * 4).unwrap();
+        let out_b = rig.ctx.allocate(chunk_m * n_head * head_dim * 4).unwrap();
+        for (slab, bt, out) in [(&slab_a, &bt_id, &out_a), (&slab_b, &bt_scr, &out_b)] {
+            rig.ctx
+                .kv8_bt_prefill(
+                    &rig.stream,
+                    Kv8BtPrefillCall {
+                        slab: slab.as_slab().unwrap(),
+                        n_head,
+                        pos0: prefix_len,
+                        rows: chunk_m,
+                        max_blocks,
+                        window: 0,
+                        scale,
+                        q: q_dev.range(0, chunk_m * n_head * head_dim * 4).unwrap(),
+                        block_table: bt.range(0, max_blocks * 4).unwrap(),
+                        out: out.range(0, chunk_m * n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        let got_a = rig.read_f32(&out_a, chunk_m * n_head * head_dim);
+        let got_b = rig.read_f32(&out_b, chunk_m * n_head * head_dim);
+        assert_bits_eq(
+            &got_a,
+            &got_b,
+            &format!("prefill scrambled vs identity (H={n_head}, D={head_dim})"),
+        );
+
+        // Compare every row of `kv8_bt_prefill` against single-row `kv8_bt_decode_multi`.
+        let part_bytes = attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap();
+        let part_buf = rig.ctx.allocate(part_bytes).unwrap();
+        let dec_out = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+        let mut max_abs = 0.0f32;
+        for r in [0usize, 1, 15, chunk_m - 1] {
+            let pos = prefix_len + r;
+            let step = rig.up_step(pos as i32, (pos + 1) as i32);
+            let rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: bt_scr.range(0, max_blocks * 4).unwrap(),
+                    step: step.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: slab_b.as_slab().unwrap(),
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale,
+                        q: q_dev
+                            .range(r * n_head * head_dim * 4, n_head * head_dim * 4)
+                            .unwrap(),
+                        proj: None,
+                        rows: &rows,
+                        part: part_buf.range(0, part_bytes).unwrap(),
+                        out: dec_out.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let ref_row = rig.read_f32(&dec_out, n_head * head_dim);
+            let pre_row = &got_b[r * n_head * head_dim..(r + 1) * n_head * head_dim];
+            for (&a, &b) in pre_row.iter().zip(ref_row.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                max_abs = max_abs.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_abs < 1e-4,
+            "kv8_bt_prefill vs decode_multi max_abs={max_abs} (H={n_head}, D={head_dim})"
+        );
+    }
+}
+
+#[test]
+fn gpu_kv_pool_in_place_attach_cow_overwrite_and_snapshot_roundtrip() {
+    if !testkit::device_present("gpu_kv_pool_in_place_attach_cow_overwrite_and_snapshot_roundtrip")
+    {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x5A17_9999_AAAA_BBBB);
+    let n_kv_head = 2usize;
+    let n_head = 8usize;
+    let head_dim = 512usize;
+    let num_layers = 2usize;
+    let max_blocks = 8usize;
+    let ns = [0x42u8; 32];
+    let split = AttnSplit {
+        max_splits: 4,
+        min_keys: 64,
+    };
+
+    let mut pool = GpuKvBlockPool::new(&rig.ctx, num_layers, n_kv_head, head_dim, 16).unwrap();
+    let mut seq_a = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let mut seq_b = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+
+    // Populate 300 tokens (2 full blocks = 256 + 44 tail tokens) in seq_a.
+    let fed = 300usize;
+    let prompt: Vec<u32> = (0..320u32).map(|i| 100 + i).collect();
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_a, 0, fed)
+        .unwrap();
+    let status = rig.up_u32(&[0]);
+    let k_data: Vec<Vec<f32>> = (0..num_layers)
+        .map(|_| rand_f32(&mut rng, fed * n_kv_head * head_dim, 0.7))
+        .collect();
+    let v_data: Vec<Vec<f32>> = (0..num_layers)
+        .map(|_| rand_f32(&mut rng, fed * n_kv_head * head_dim, 0.7))
+        .collect();
+    for layer in 0..num_layers {
+        let kd = rig.up_f32(&k_data[layer]);
+        let vd = rig.up_f32(&v_data[layer]);
+        rig.ctx
+            .kv8_bt_chunk(
+                &rig.stream,
+                Kv8BtChunkCall {
+                    slab: pool.layer_slab(layer).unwrap(),
+                    k: kd.range(0, k_data[layer].len() * 4).unwrap(),
+                    v: vd.range(0, v_data[layer].len() * 4).unwrap(),
+                    block_table: seq_a.device_table_range().unwrap(),
+                    status: status.range(0, 4).unwrap(),
+                    pos0: 0,
+                    rows: fed,
+                    max_blocks,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+    }
+    let published = pool.publish_full_blocks(&seq_a, &prompt[..fed]).unwrap();
+    assert_eq!(published, 2);
+
+    // Snapshot seq_a to host bytes.
+    let per_pos = n_kv_head * 2 * (head_dim + (head_dim / 32) * 2);
+    let mut snaps: Vec<Vec<u8>> = (0..num_layers).map(|_| vec![0u8; fed * per_pos]).collect();
+    for (layer, snap) in snaps.iter_mut().enumerate() {
+        let written = pool
+            .read_layer_snapshot(&rig.stream, layer, &seq_a, fed, snap)
+            .unwrap();
+        assert_eq!(written, fed * per_pos);
+    }
+
+    // Attach seq_b in place: pins 2 full blocks (256 tokens) on GPU, only uploads 44 tail tokens!
+    let matched = pool
+        .attach_prefix_in_place(&rig.stream, &mut seq_b, &prompt, fed)
+        .unwrap();
+    assert_eq!(matched, 256);
+    assert_eq!(&seq_b.host_blocks()[..2], &seq_a.host_blocks()[..2]);
+    assert_ne!(seq_b.host_blocks()[2], seq_a.host_blocks()[2]);
+    assert_eq!(pool.stats().attach_hits, 1);
+    assert_eq!(pool.stats().shared_blocks_pinned_total, 2);
+    assert_eq!(
+        pool.stats().h2d_bytes_saved_total as usize,
+        2 * pool.bytes_per_block()
+    );
+    for (layer, snap) in snaps.iter().enumerate() {
+        let consumed = pool
+            .write_layer_snapshot(&rig.stream, layer, &seq_b, fed, matched, snap)
+            .unwrap();
+        assert_eq!(consumed, fed * per_pos);
+    }
+
+    // Verify seq_b decodes bit-identically to seq_a!
+    let q_probe = rig.up_f32(&rand_f32(&mut rng, n_head * head_dim, 1.0));
+    let part_bytes = attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap();
+    let part = rig.ctx.allocate(part_bytes).unwrap();
+    let out_a = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let out_b = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let step = rig.up_step((fed - 1) as i32, fed as i32);
+    for layer in 0..num_layers {
+        for (seq, out) in [(&seq_a, &out_a), (&seq_b, &out_b)] {
+            let rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: seq.device_table_range().unwrap(),
+                    step: step.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: pool.layer_slab(layer).unwrap(),
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale: 1.0,
+                        q: q_probe.range(0, n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        rows: &rows,
+                        part: part.range(0, part_bytes).unwrap(),
+                        out: out.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        assert_bits_eq(
+            &rig.read_f32(&out_a, n_head * head_dim),
+            &rig.read_f32(&out_b, n_head * head_dim),
+            &format!("attached+tail-restored seq_b vs seq_a layer {layer}"),
+        );
+    }
+
+    // CoW overwrite guard: writing into shared block 1 at pos 150 must privatize seq_b's block 1
+    // without touching seq_a's shared block 1!
+    let shared_blk1 = seq_a.host_blocks()[1];
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_b, 150, 155)
+        .unwrap();
+    assert_ne!(seq_b.host_blocks()[1], shared_blk1);
+    assert_eq!(seq_a.host_blocks()[1], shared_blk1);
+    assert_eq!(pool.stats().cow_copies_total, 1);
+
+    pool.release_handle_blocks(&mut seq_a).unwrap();
+    pool.release_handle_blocks(&mut seq_b).unwrap();
+    // Only the 2 cached trie blocks remain pinned (refcount == 1), evictable to 0.
+    assert_eq!(pool.in_use_blocks(), 2);
+    assert_eq!(pool.evict_lru(pool.usable_blocks()).unwrap(), 2);
+    assert_eq!(pool.in_use_blocks(), 0);
+}
+
+#[test]
+fn cow_multi_block_write_oom_rollback_and_repeated_graph_handle_reuse() {
+    if !testkit::device_present(
+        "cow_multi_block_write_oom_rollback_and_repeated_graph_handle_reuse",
+    ) {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x1357_2468_ABCD_EF01);
+    let n_kv_head = 2usize;
+    let n_head = 8usize;
+    let head_dim = 512usize;
+    let max_blocks = 6usize;
+    let ns = [0x99u8; 32];
+    let split = AttnSplit {
+        max_splits: 4,
+        min_keys: 64,
+    };
+
+    // Part 1: Atomic OOM rollback on multi-block CoW overwrite.
+    // Total usable blocks = 4 (total_blocks = 5 including NULL_BLOCK).
+    {
+        let mut pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, 5).unwrap();
+        let mut s0 = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        let mut s1 = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        let prompt: Vec<u32> = (0..300u32).map(|i| 50 + i).collect();
+        // s0 occupies 3 blocks (2 full = 256, 1 tail = 44); 1 block remains free.
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s0, 0, 300)
+            .unwrap();
+        assert_eq!(pool.publish_full_blocks(&s0, &prompt[..300]).unwrap(), 2);
+        // s1 attaches to the 2 shared full blocks + allocates the 1 remaining free block for its tail.
+        let matched = pool
+            .attach_prefix_in_place(&rig.stream, &mut s1, &prompt, 300)
+            .unwrap();
+        assert_eq!(matched, 256);
+        assert_eq!(
+            pool.available_blocks(),
+            0,
+            "pool is now full (4/4 blocks in use)"
+        );
+        let before_s1 = s1.host_blocks().to_vec();
+        let before_rc0 = pool.refcount(before_s1[0]);
+        let before_rc1 = pool.refcount(before_s1[1]);
+        // Multi-block write spanning shared blocks 0 and 1 (pos 100..260) MUST fail atomically!
+        let err = pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s1, 100, 260);
+        assert!(err.is_err(), "OOM during multi-block CoW write must error");
+        assert_eq!(
+            s1.host_blocks(),
+            before_s1.as_slice(),
+            "s1 blocks unchanged on OOM"
+        );
+        assert_eq!(
+            pool.refcount(before_s1[0]),
+            before_rc0,
+            "block 0 refcount unchanged"
+        );
+        assert_eq!(
+            pool.refcount(before_s1[1]),
+            before_rc1,
+            "block 1 refcount unchanged"
+        );
+        assert_eq!(pool.available_blocks(), 0, "zero leaked blocks on OOM");
+
+        // Concurrent cancellation: releasing s0 drops its private tail (1 free) + leaves s1 intact.
+        pool.release_handle_blocks(&mut s0).unwrap();
+        assert_eq!(pool.available_blocks(), 1);
+        assert_eq!(pool.refcount(before_s1[0]), Some(2), "1 cache + s1");
+        pool.release_handle_blocks(&mut s1).unwrap();
+        assert_eq!(pool.evict_lru(pool.usable_blocks()).unwrap(), 2);
+        assert_eq!(pool.in_use_blocks(), 0);
+    }
+
+    // Part 2: Repeated handle reset + different prefix attachment + block-boundary growth on the
+    // EXACT SAME captured CUDA Graph (0 recaptures, 0-ULP parity vs independent eager runs, zero
+    // stale state surviving reuse!).
+    let mut pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, 24).unwrap();
+    let status = rig.up_u32(&[0]);
+    let prompt_a: Vec<u32> = (0..300u32).map(|i| 1000 + i).collect();
+    let prompt_b: Vec<u32> = (0..300u32).map(|i| 2000 + i).collect();
+    let ka = rand_f32(&mut rng, 256 * n_kv_head * head_dim, 0.7);
+    let va = rand_f32(&mut rng, 256 * n_kv_head * head_dim, 0.7);
+    let kb = rand_f32(&mut rng, 256 * n_kv_head * head_dim, 0.7);
+    let vb = rand_f32(&mut rng, 256 * n_kv_head * head_dim, 0.7);
+    let k_step = rand_f32(&mut rng, n_kv_head * head_dim, 0.7);
+    let v_step = rand_f32(&mut rng, n_kv_head * head_dim, 0.7);
+    let q_step = rand_f32(&mut rng, n_head * head_dim, 1.0);
+
+    // Seed Prefix A (256 tokens = 2 full blocks) and Prefix B (256 tokens = 2 full blocks).
+    let mut seed_a = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let mut seed_b = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    for (seq, pr, k, v) in [
+        (&mut seed_a, &prompt_a, &ka, &va),
+        (&mut seed_b, &prompt_b, &kb, &vb),
+    ] {
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, seq, 0, 256)
+            .unwrap();
+        let kd = rig.up_f32(k);
+        let vd = rig.up_f32(v);
+        rig.ctx
+            .kv8_bt_chunk(
+                &rig.stream,
+                Kv8BtChunkCall {
+                    slab: pool.layer_slab(0).unwrap(),
+                    k: kd.range(0, k.len() * 4).unwrap(),
+                    v: vd.range(0, v.len() * 4).unwrap(),
+                    block_table: seq.device_table_range().unwrap(),
+                    status: status.range(0, 4).unwrap(),
+                    pos0: 0,
+                    rows: 256,
+                    max_blocks,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+        assert_eq!(pool.publish_full_blocks(seq, &pr[..256]).unwrap(), 2);
+    }
+
+    // Create ONE graph-captured handle `reused` with fixed-address `device_table`, `step_buf`,
+    // and pre-populated `row_buf`.
+    let mut reused = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let step_buf = rig.up_step(256, 257);
+    let row_buf = rig.ctx.allocate(super::KV8_BT_ROW_BYTES).unwrap();
+    let k_in = rig.up_f32(&k_step);
+    let v_in = rig.up_f32(&v_step);
+    let q_in = rig.up_f32(&q_step);
+    let part_bytes = attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap();
+    let part_in = rig.ctx.allocate(part_bytes).unwrap();
+    let out_in = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let _ = rig
+        .ctx
+        .kv8_bt_rows_in(
+            &rig.stream,
+            &row_buf,
+            &[Kv8BtRow {
+                block_table: reused.device_table_range().unwrap(),
+                step: step_buf.range(0, 32).unwrap(),
+                max_blocks,
+            }],
+        )
+        .unwrap();
+    rig.stream.synchronize().unwrap();
+
+    // Warm kernels eagerly on Prefix A at pos 256, then capture ONE CUDA Graph!
+    assert_eq!(
+        pool.attach_prefix_in_place(&rig.stream, &mut reused, &prompt_a, 256)
+            .unwrap(),
+        256
+    );
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut reused, 256, 257)
+        .unwrap();
+    let eager_a = {
+        let rows = rig
+            .ctx
+            .kv8_bt_rows_prepopulated(
+                row_buf.range(0, super::KV8_BT_ROW_BYTES).unwrap(),
+                &[Kv8BtRow {
+                    block_table: reused.device_table_range().unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks,
+                }],
+            )
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        rig.ctx
+            .kv8_bt_append_multi(
+                &rig.stream,
+                Kv8BtAppendMultiCall {
+                    slab,
+                    k: k_in.range(0, k_step.len() * 4).unwrap(),
+                    v: v_in.range(0, v_step.len() * 4).unwrap(),
+                    rows: &rows,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+        rig.ctx
+            .kv8_bt_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale: 1.0,
+                    q: q_in.range(0, q_step.len() * 4).unwrap(),
+                    proj: None,
+                    rows: &rows,
+                    part: part_in.range(0, part_bytes).unwrap(),
+                    out: out_in.range(0, n_head * head_dim * 4).unwrap(),
+                },
+            )
+            .unwrap();
+        rig.read_f32(&out_in, n_head * head_dim)
+    };
+    // Eager reference for Prefix B at pos 256 on an independent handle.
+    let eager_b = {
+        let mut ref_b = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        assert_eq!(
+            pool.attach_prefix_in_place(&rig.stream, &mut ref_b, &prompt_b, 256)
+                .unwrap(),
+            256
+        );
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut ref_b, 256, 257)
+            .unwrap();
+        let rows = rig
+            .ctx
+            .kv8_bt_rows(&[Kv8BtRow {
+                block_table: ref_b.device_table_range().unwrap(),
+                step: step_buf.range(0, 32).unwrap(),
+                max_blocks,
+            }])
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        rig.ctx
+            .kv8_bt_append_multi(
+                &rig.stream,
+                Kv8BtAppendMultiCall {
+                    slab,
+                    k: k_in.range(0, k_step.len() * 4).unwrap(),
+                    v: v_in.range(0, v_step.len() * 4).unwrap(),
+                    rows: &rows,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+        rig.ctx
+            .kv8_bt_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale: 1.0,
+                    q: q_in.range(0, q_step.len() * 4).unwrap(),
+                    proj: None,
+                    rows: &rows,
+                    part: part_in.range(0, part_bytes).unwrap(),
+                    out: out_in.range(0, n_head * head_dim * 4).unwrap(),
+                },
+            )
+            .unwrap();
+        let out = rig.read_f32(&out_in, n_head * head_dim);
+        pool.release_handle_blocks(&mut ref_b).unwrap();
+        out
+    };
+    assert_ne!(eager_a, eager_b, "Prefix A and Prefix B must differ");
+
+    // Capture graph ONCE on `reused`!
+    let (graph, ()) = {
+        let rows = rig
+            .ctx
+            .kv8_bt_rows_prepopulated(
+                row_buf.range(0, super::KV8_BT_ROW_BYTES).unwrap(),
+                &[Kv8BtRow {
+                    block_table: reused.device_table_range().unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks,
+                }],
+            )
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        rig.ctx
+            .capture(
+                &rig.stream,
+                CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                || {
+                    rig.ctx.kv8_bt_append_multi(
+                        &rig.stream,
+                        Kv8BtAppendMultiCall {
+                            slab,
+                            k: k_in.range(0, k_step.len() * 4)?,
+                            v: v_in.range(0, v_step.len() * 4)?,
+                            rows: &rows,
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )?;
+                    rig.ctx.kv8_bt_decode_multi(
+                        &rig.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab,
+                            n_head,
+                            ld: 0,
+                            split,
+                            window: 0,
+                            scale: 1.0,
+                            q: q_in.range(0, q_step.len() * 4)?,
+                            proj: None,
+                            rows: &rows,
+                            part: part_in.range(0, part_bytes)?,
+                            out: out_in.range(0, n_head * head_dim * 4)?,
+                        },
+                    )
+                },
+            )
+            .expect("capture reusable graph")
+    };
+
+    // Repeatedly reset `reused` in place, attach Prefix B -> Prefix A -> Prefix B, and replay the
+    // EXACT SAME captured graph with ZERO recaptures and ZERO stale state!
+    for (cycle, (pr, expected)) in [
+        (&prompt_b, &eager_b),
+        (&prompt_a, &eager_a),
+        (&prompt_b, &eager_b),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pool.reset_handle_in_place(&rig.stream, &mut reused)
+            .unwrap();
+        assert_eq!(
+            pool.attach_prefix_in_place(&rig.stream, &mut reused, pr, 256)
+                .unwrap(),
+            256
+        );
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut reused, 256, 257)
+            .unwrap();
+        let sp = StepParams::new(0, 256).unwrap();
+        step_buf
+            .write_at_enqueue(&rig.stream, 0, &sp.to_bytes())
+            .unwrap();
+        graph
+            .launch(&rig.stream)
+            .expect("replay graph on reused handle");
+        let got = rig.read_f32(&out_in, n_head * head_dim);
+        assert_bits_eq(
+            &got,
+            expected,
+            &format!("reused graph handle cycle {cycle} matches fresh reference"),
+        );
+    }
+
+    drop(graph);
+    pool.release_handle_blocks(&mut reused).unwrap();
+    pool.release_handle_blocks(&mut seed_a).unwrap();
+    pool.release_handle_blocks(&mut seed_b).unwrap();
+    assert_eq!(pool.evict_lru(pool.usable_blocks()).unwrap(), 4);
+    assert_eq!(pool.in_use_blocks(), 0);
+}
+
+#[test]
+fn cow_fault_injection_and_randomized_graph_lifecycle_stress() {
+    if !testkit::device_present("cow_fault_injection_and_randomized_graph_lifecycle_stress") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0xDEAD_BEEF_CAFE_BABE);
+    let n_kv_head = 2usize;
+    let n_head = 8usize;
+    let head_dim = 512usize;
+    let max_blocks = 8usize;
+    let ns = [0x77u8; 32];
+    let split = AttnSplit {
+        max_splits: 4,
+        min_keys: 64,
+    };
+
+    // Part 1: Transaction fault injection at both AfterAllocBeforeCopy and
+    // AfterCopyBeforeTablePublish verifying 100% rollback and continued sequence usability.
+    {
+        let mut pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, 16).unwrap();
+        let status = rig.up_u32(&[0]);
+        let prompt: Vec<u32> = (0..260u32).map(|i| 10 + i).collect();
+        let k_all = rand_f32(&mut rng, 256 * n_kv_head * head_dim, 0.7);
+        let v_all = rand_f32(&mut rng, 256 * n_kv_head * head_dim, 0.7);
+        let q_probe = rig.up_f32(&rand_f32(&mut rng, n_head * head_dim, 1.0));
+
+        let mut s0 = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s0, 0, 256)
+            .unwrap();
+        let kd = rig.up_f32(&k_all);
+        let vd = rig.up_f32(&v_all);
+        rig.ctx
+            .kv8_bt_chunk(
+                &rig.stream,
+                Kv8BtChunkCall {
+                    slab: pool.layer_slab(0).unwrap(),
+                    k: kd.range(0, k_all.len() * 4).unwrap(),
+                    v: vd.range(0, v_all.len() * 4).unwrap(),
+                    block_table: s0.device_table_range().unwrap(),
+                    status: status.range(0, 4).unwrap(),
+                    pos0: 0,
+                    rows: 256,
+                    max_blocks,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+        assert_eq!(pool.publish_full_blocks(&s0, &prompt[..256]).unwrap(), 2);
+
+        let mut s1 = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        assert_eq!(
+            pool.attach_prefix_in_place(&rig.stream, &mut s1, &prompt, 256)
+                .unwrap(),
+            256
+        );
+        let part_bytes = attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap();
+        let part = rig.ctx.allocate(part_bytes).unwrap();
+        let out_buf = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+        let step_buf = rig.up_step(255, 256);
+
+        let decode_s1 =
+            |pool: &GpuKvBlockPool, s1: &super::super::gpu_kv_pool::GpuKvSequenceHandle| {
+                let rows = rig
+                    .ctx
+                    .kv8_bt_rows(&[Kv8BtRow {
+                        block_table: s1.device_table_range().unwrap(),
+                        step: step_buf.range(0, 32).unwrap(),
+                        max_blocks,
+                    }])
+                    .unwrap();
+                rig.ctx
+                    .kv8_bt_decode_multi(
+                        &rig.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab: pool.layer_slab(0).unwrap(),
+                            n_head,
+                            ld: 0,
+                            split,
+                            window: 0,
+                            scale: 1.0,
+                            q: q_probe.range(0, n_head * head_dim * 4).unwrap(),
+                            proj: None,
+                            rows: &rows,
+                            part: part.range(0, part_bytes).unwrap(),
+                            out: out_buf.range(0, n_head * head_dim * 4).unwrap(),
+                        },
+                    )
+                    .unwrap();
+                rig.read_f32(&out_buf, n_head * head_dim)
+            };
+        let baseline_out = decode_s1(&pool, &s1);
+
+        for (i, stage) in [
+            CowFaultStage::AfterAllocBeforeCopy,
+            CowFaultStage::AfterCopyBeforeTablePublish,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before_avail = pool.available_blocks();
+            let before_blocks = s1.host_blocks().to_vec();
+            pool.inject_next_cow_fault(Some(stage));
+            let res = pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s1, 140, 265);
+            assert!(res.is_err(), "injected fault {stage:?} must return error");
+            assert_eq!(
+                pool.available_blocks(),
+                before_avail,
+                "zero leaked blocks on {stage:?}"
+            );
+            assert_eq!(
+                s1.host_blocks(),
+                before_blocks.as_slice(),
+                "host_blocks unchanged on {stage:?}"
+            );
+            assert_eq!(pool.stats().rollbacks_total, (i + 1) as u64);
+            let after_out = decode_s1(&pool, &s1);
+            assert_bits_eq(
+                &after_out,
+                &baseline_out,
+                &format!("s1 intact after {stage:?}"),
+            );
+        }
+
+        // After fault clears, the same CoW write succeeds cleanly!
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s1, 140, 265)
+            .unwrap();
+        assert_ne!(s1.host_blocks()[1], s0.host_blocks()[1]);
+        assert_eq!(pool.stats().cow_copies_total, 1);
+        assert!(pool.stats().cow_bytes_copied_total > 0);
+        pool.release_handle_blocks(&mut s0).unwrap();
+        pool.release_handle_blocks(&mut s1).unwrap();
+        assert_eq!(pool.evict_lru(pool.usable_blocks()).unwrap(), 2);
+        assert_eq!(pool.in_use_blocks(), 0);
+    }
+
+    // Part 2: Randomized 12-cycle lifecycle stress on ONE captured CUDA Graph covering varying
+    // prefix lengths (128, 256, 384), block-boundary crossings, concurrent followers, and
+    // mid-cycle cancellations.
+    let mut pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, 32).unwrap();
+    let status = rig.up_u32(&[0]);
+    let prefix_specs: [(usize, u32); 3] = [(128, 1000), (256, 3000), (384, 6000)];
+    let mut prompts = Vec::new();
+    let mut seed_handles = Vec::new();
+    for &(plen, base) in &prefix_specs {
+        let pr: Vec<u32> = (0..(plen + 16) as u32).map(|i| base + i).collect();
+        let k = rand_f32(&mut rng, plen * n_kv_head * head_dim, 0.7);
+        let v = rand_f32(&mut rng, plen * n_kv_head * head_dim, 0.7);
+        let mut h = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut h, 0, plen)
+            .unwrap();
+        let kd = rig.up_f32(&k);
+        let vd = rig.up_f32(&v);
+        rig.ctx
+            .kv8_bt_chunk(
+                &rig.stream,
+                Kv8BtChunkCall {
+                    slab: pool.layer_slab(0).unwrap(),
+                    k: kd.range(0, k.len() * 4).unwrap(),
+                    v: vd.range(0, v.len() * 4).unwrap(),
+                    block_table: h.device_table_range().unwrap(),
+                    status: status.range(0, 4).unwrap(),
+                    pos0: 0,
+                    rows: plen,
+                    max_blocks,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            pool.publish_full_blocks(&h, &pr[..plen]).unwrap(),
+            plen / 128
+        );
+        prompts.push(pr);
+        seed_handles.push(h);
+    }
+    // Release seed handles so cached blocks sit at refcount == 1 until attached by live sequences.
+    for h in &mut seed_handles {
+        pool.release_handle_blocks(h).unwrap();
+    }
+    let cached_total = 1 + 2 + 3;
+    assert_eq!(pool.stats().cached_blocks, cached_total);
+    assert_eq!(pool.stats().in_use_blocks, cached_total);
+
+    let mut graph_seq = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let step_buf = rig.up_step(128, 129);
+    let row_buf = rig.ctx.allocate(super::KV8_BT_ROW_BYTES).unwrap();
+    let k_in = rig.ctx.allocate(n_kv_head * head_dim * 4).unwrap();
+    let v_in = rig.ctx.allocate(n_kv_head * head_dim * 4).unwrap();
+    let q_in = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let part_bytes = attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap();
+    let part_in = rig.ctx.allocate(part_bytes).unwrap();
+    let out_in = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let _ = rig
+        .ctx
+        .kv8_bt_rows_in(
+            &rig.stream,
+            &row_buf,
+            &[Kv8BtRow {
+                block_table: graph_seq.device_table_range().unwrap(),
+                step: step_buf.range(0, 32).unwrap(),
+                max_blocks,
+            }],
+        )
+        .unwrap();
+    rig.stream.synchronize().unwrap();
+
+    // Warm once eagerly, then capture ONE graph for all 12 randomized cycles.
+    assert_eq!(
+        pool.attach_prefix_in_place(&rig.stream, &mut graph_seq, &prompts[0], 128)
+            .unwrap(),
+        128
+    );
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut graph_seq, 128, 129)
+        .unwrap();
+    let warm_k: Vec<u8> = rand_f32(&mut rng, n_kv_head * head_dim, 0.7)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let warm_v: Vec<u8> = rand_f32(&mut rng, n_kv_head * head_dim, 0.7)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let warm_q: Vec<u8> = rand_f32(&mut rng, n_head * head_dim, 1.0)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    k_in.write_at_enqueue(&rig.stream, 0, &warm_k).unwrap();
+    v_in.write_at_enqueue(&rig.stream, 0, &warm_v).unwrap();
+    q_in.write_at_enqueue(&rig.stream, 0, &warm_q).unwrap();
+    {
+        let rows = rig
+            .ctx
+            .kv8_bt_rows_prepopulated(
+                row_buf.range(0, super::KV8_BT_ROW_BYTES).unwrap(),
+                &[Kv8BtRow {
+                    block_table: graph_seq.device_table_range().unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks,
+                }],
+            )
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        rig.ctx
+            .kv8_bt_append_multi(
+                &rig.stream,
+                Kv8BtAppendMultiCall {
+                    slab,
+                    k: k_in.range(0, warm_k.len()).unwrap(),
+                    v: v_in.range(0, warm_v.len()).unwrap(),
+                    rows: &rows,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+        rig.ctx
+            .kv8_bt_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale: 1.0,
+                    q: q_in.range(0, warm_q.len()).unwrap(),
+                    proj: None,
+                    rows: &rows,
+                    part: part_in.range(0, part_bytes).unwrap(),
+                    out: out_in.range(0, n_head * head_dim * 4).unwrap(),
+                },
+            )
+            .unwrap();
+    }
+    rig.stream.synchronize().unwrap();
+
+    let (graph, ()) = {
+        let rows = rig
+            .ctx
+            .kv8_bt_rows_prepopulated(
+                row_buf.range(0, super::KV8_BT_ROW_BYTES).unwrap(),
+                &[Kv8BtRow {
+                    block_table: graph_seq.device_table_range().unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks,
+                }],
+            )
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        rig.ctx
+            .capture(
+                &rig.stream,
+                CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                || {
+                    rig.ctx.kv8_bt_append_multi(
+                        &rig.stream,
+                        Kv8BtAppendMultiCall {
+                            slab,
+                            k: k_in.range(0, warm_k.len())?,
+                            v: v_in.range(0, warm_v.len())?,
+                            rows: &rows,
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )?;
+                    rig.ctx.kv8_bt_decode_multi(
+                        &rig.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab,
+                            n_head,
+                            ld: 0,
+                            split,
+                            window: 0,
+                            scale: 1.0,
+                            q: q_in.range(0, warm_q.len())?,
+                            proj: None,
+                            rows: &rows,
+                            part: part_in.range(0, part_bytes)?,
+                            out: out_in.range(0, n_head * head_dim * 4)?,
+                        },
+                    )
+                },
+            )
+            .expect("capture randomized stress graph")
+    };
+
+    for cycle in 0..12usize {
+        let which = (cycle * 7 + 1) % 3;
+        let plen = prefix_specs[which].0;
+        // Spawn a concurrent follower sharing the same prefix, then cancel it mid-cycle!
+        let mut follower = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        assert_eq!(
+            pool.attach_prefix_in_place(&rig.stream, &mut follower, &prompts[which], plen)
+                .unwrap(),
+            plen
+        );
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut follower, plen, plen + 1)
+            .unwrap();
+
+        // Reset `graph_seq` in place and attach `prompts[which]`.
+        pool.reset_handle_in_place(&rig.stream, &mut graph_seq)
+            .unwrap();
+        assert_eq!(
+            pool.attach_prefix_in_place(&rig.stream, &mut graph_seq, &prompts[which], plen)
+                .unwrap(),
+            plen
+        );
+
+        // Build an independent eager reference handle for this cycle.
+        let mut ref_seq = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        assert_eq!(
+            pool.attach_prefix_in_place(&rig.stream, &mut ref_seq, &prompts[which], plen)
+                .unwrap(),
+            plen
+        );
+
+        // Cancel follower halfway through while graph_seq and ref_seq step 2 tokens!
+        for step_off in 0..2usize {
+            if step_off == 1 {
+                pool.release_handle_blocks(&mut follower).unwrap();
+            }
+            let pos = plen + step_off;
+            let ks = rand_f32(&mut rng, n_kv_head * head_dim, 0.7);
+            let vs = rand_f32(&mut rng, n_kv_head * head_dim, 0.7);
+            let qs = rand_f32(&mut rng, n_head * head_dim, 1.0);
+            let kb: Vec<u8> = ks.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let vb: Vec<u8> = vs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let qb: Vec<u8> = qs.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            // Graph replay step on `graph_seq`:
+            pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut graph_seq, pos, pos + 1)
+                .unwrap();
+            k_in.write_at_enqueue(&rig.stream, 0, &kb).unwrap();
+            v_in.write_at_enqueue(&rig.stream, 0, &vb).unwrap();
+            q_in.write_at_enqueue(&rig.stream, 0, &qb).unwrap();
+            let sp = StepParams::new(0, pos as i32).unwrap();
+            step_buf
+                .write_at_enqueue(&rig.stream, 0, &sp.to_bytes())
+                .unwrap();
+            graph.launch(&rig.stream).expect("replay stress graph");
+            let got_graph = rig.read_f32(&out_in, n_head * head_dim);
+
+            // Eager reference step on `ref_seq`:
+            pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut ref_seq, pos, pos + 1)
+                .unwrap();
+            let ref_rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: ref_seq.device_table_range().unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            let slab = pool.layer_slab(0).unwrap();
+            rig.ctx
+                .kv8_bt_append_multi(
+                    &rig.stream,
+                    Kv8BtAppendMultiCall {
+                        slab,
+                        k: k_in.range(0, kb.len()).unwrap(),
+                        v: v_in.range(0, vb.len()).unwrap(),
+                        rows: &ref_rows,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale: 1.0,
+                        q: q_in.range(0, qb.len()).unwrap(),
+                        proj: None,
+                        rows: &ref_rows,
+                        part: part_in.range(0, part_bytes).unwrap(),
+                        out: out_in.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let got_ref = rig.read_f32(&out_in, n_head * head_dim);
+            assert_bits_eq(
+                &got_graph,
+                &got_ref,
+                &format!("randomized stress cycle={cycle} prefix={plen} step={step_off}"),
+            );
+        }
+        pool.release_handle_blocks(&mut ref_seq).unwrap();
+    }
+
+    drop(graph);
+    pool.release_handle_blocks(&mut graph_seq).unwrap();
+    let stats = pool.stats();
+    assert_eq!(stats.in_use_blocks, cached_total);
+    assert_eq!(stats.occupied_bytes, cached_total * pool.bytes_per_block());
+    assert!(stats.reserved_bytes >= stats.occupied_bytes);
+    assert_eq!(pool.evict_lru(pool.usable_blocks()).unwrap(), cached_total);
+    assert_eq!(pool.in_use_blocks(), 0);
+}
+
+#[test]
+fn cow_credit_reservation_conservation_and_overcommit_admission() {
+    if !testkit::device_present("cow_credit_reservation_conservation_and_overcommit_admission") {
+        return;
+    }
+    let rig = Rig::new();
+    let n_kv_head = 2usize;
+    let head_dim = 512usize;
+    let max_blocks = 8usize;
+    let ns = [0xA5u8; 32];
+    // Constrained pool: 10 usable blocks (total_blocks = 11 including NULL_BLOCK).
+    let mut pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, 11).unwrap();
+    assert_eq!(pool.usable_blocks(), 10);
+
+    // 1. Concurrent cold misses (each needs 4 blocks): 2 admitted (8 blocks reserved), 3rd MUST
+    //    be refused cleanly by credit admission (reachable = 2 < 4) so it queues instead of OOMing.
+    let mut s0 = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let mut s1 = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let mut s2 = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    let mut s3 = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+
+    assert_eq!(pool.reachable_blocks_for(&s0), 10);
+    pool.reserve_private_blocks(&mut s0, 4).unwrap();
+    assert_eq!(pool.reachable_blocks_for(&s1), 6);
+    pool.reserve_private_blocks(&mut s1, 4).unwrap();
+    assert_eq!(pool.reachable_blocks_for(&s2), 2);
+    assert!(
+        pool.reserve_private_blocks(&mut s2, 4).is_err(),
+        "3rd cold miss (4 blocks) must be refused when only 2 credits remain"
+    );
+    // Conservation after refused admission: s2 holds 0 credits, s0+s1 still hold 8.
+    assert_eq!(pool.reachable_blocks_for(&s2), 2);
+
+    // 2. s0 finishes prefill of 400 tokens (3 full blocks = 384 + 16 tail), publishes 3 blocks,
+    //    and s1 cancels/releases -> credits return immediately.
+    let prompt: Vec<u32> = (0..420u32).map(|i| 100 + i).collect();
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s0, 0, 400)
+        .unwrap();
+    assert_eq!(pool.publish_full_blocks(&s0, &prompt[..400]).unwrap(), 3);
+    pool.reset_handle_in_place(&rig.stream, &mut s0).unwrap();
+    pool.reset_handle_in_place(&rig.stream, &mut s1).unwrap();
+    // Idle cached blocks (refcount == 1) do NOT reduce reachable credits because they are
+    // either evictable or shareable; all 10 credits are reachable again!
+    assert_eq!(pool.reachable_blocks_for(&s0), 10);
+
+    // 3. Shared-prefix overcommit: ALL 4 sequences (4 x 4 = 16 logical blocks > 10 usable!)
+    //    admit and coexist simultaneously because each `attach_prefix_in_place` shrinks its
+    //    private credit reservation from 4 down to 1!
+    for s in [&mut s0, &mut s1, &mut s2, &mut s3] {
+        pool.reserve_private_blocks(s, 4).unwrap();
+        let matched = pool
+            .attach_prefix_in_place(&rig.stream, s, &prompt, 400)
+            .unwrap();
+        assert_eq!(matched, 384, "3 full prefix blocks pinned on GPU");
+    }
+    // 3 shared unique blocks (refcount == 5: 1 cache + 4 live) + 4 private tails = 7/10 in use!
+    assert_eq!(pool.in_use_blocks(), 7);
+    assert_eq!(pool.available_blocks(), 3);
+    // Remaining uncommitted credits for a 5th sequence: 10 - 3 shared - 4 private = 3!
+    let mut s4 = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    assert_eq!(pool.reachable_blocks_for(&s4), 3);
+
+    // 4. Fault injection rollback preserves BOTH physical blocks AND credits identically.
+    pool.inject_next_cow_fault(Some(CowFaultStage::AfterAllocBeforeCopy));
+    assert!(
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut s3, 130, 401)
+            .is_err()
+    );
+    assert_eq!(pool.in_use_blocks(), 7);
+    assert_eq!(pool.reachable_blocks_for(&s4), 3);
+
+    // 5. Concurrent cancellation of s1 & s2 immediately returns 2 private blocks + 2 credits
+    //    while keeping the 3 shared prefix blocks pinned for surviving s0 & s3!
+    pool.release_handle_blocks(&mut s1).unwrap();
+    pool.release_handle_blocks(&mut s2).unwrap();
+    assert_eq!(pool.in_use_blocks(), 5, "3 shared + 2 surviving private");
+    assert_eq!(pool.reachable_blocks_for(&s4), 5);
+    assert_eq!(
+        pool.refcount(s0.host_blocks()[0]),
+        Some(3),
+        "1 cache + s0 + s3"
+    );
+
+    // 6. Complete session teardown + cache eviction restores 100% of blocks and credits.
+    pool.release_handle_blocks(&mut s0).unwrap();
+    pool.release_handle_blocks(&mut s3).unwrap();
+    pool.release_handle_blocks(&mut s4).unwrap();
+    assert_eq!(pool.reachable_blocks_for(&s0), 10);
+    assert_eq!(pool.evict_lru(pool.usable_blocks()).unwrap(), 3);
+    assert_eq!(pool.in_use_blocks(), 0);
+    assert_eq!(pool.available_blocks(), 10);
 }

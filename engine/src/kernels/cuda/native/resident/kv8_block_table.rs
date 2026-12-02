@@ -14,11 +14,6 @@
 //! - Allocations outlive queued work because `inference_cuda_free` synchronizes the device first.
 //! - No raw pointer or unsafe function leaves this module.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for Honeycomb GPU CoW KV integration")
-)]
-
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
@@ -117,6 +112,26 @@ struct CopyBlockArgsRaw {
     valid_tokens: c_int,
 }
 
+#[repr(C)]
+struct PrefillArgsRaw {
+    q: *const c_void,
+    k_codes: *const c_void,
+    k_scales: *const c_void,
+    v_codes: *const c_void,
+    v_scales: *const c_void,
+    block_table: *const c_void,
+    out: *mut c_void,
+    pos0: c_int,
+    m: c_int,
+    n_head: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    total_blocks: c_int,
+    max_blocks: c_int,
+    window: c_int,
+    scale: f32,
+}
+
 const _: () = assert!(
     size_of::<Kv8BtRowRaw>() == BT_ROW_BYTES
         && offset_of!(Kv8BtRowRaw, step) == 8
@@ -134,6 +149,10 @@ const _: () = assert!(
         && size_of::<CopyBlockArgsRaw>() == 56
         && offset_of!(CopyBlockArgsRaw, n_kv_head) == 32
         && offset_of!(CopyBlockArgsRaw, valid_tokens) == 52
+        && size_of::<PrefillArgsRaw>() == 96
+        && offset_of!(PrefillArgsRaw, block_table) == 40
+        && offset_of!(PrefillArgsRaw, pos0) == 56
+        && offset_of!(PrefillArgsRaw, scale) == 88
 );
 
 unsafe extern "C" {
@@ -154,6 +173,12 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_kv8_bt_copy_block_launch"]
     fn copy_block_raw(
         args: *const CopyBlockArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_kv8_bt_prefill_launch"]
+    fn prefill_raw(
+        args: *const PrefillArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -460,7 +485,11 @@ pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
         part: call.part.address(),
         out: call.out.address(),
         n: int(call.n)?,
-        ld: if call.proj.is_some() { int(call.ld)? } else { 0 },
+        ld: if call.proj.is_some() {
+            int(call.ld)?
+        } else {
+            0
+        },
         n_head: int(call.n_head)?,
         n_kv_head: int(call.n_kv_head)?,
         head_dim: int(call.head_dim)?,
@@ -527,5 +556,81 @@ pub(in crate::kernels::cuda) fn kv8_bt_copy_block_launch(
     // enforces `1 <= src_block, dst_block < total_blocks` and `src_block != dst_block` so source
     // and destination block cells never alias.
     let status = unsafe { copy_block_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct Kv8BtPrefillRaw<'a> {
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) block_table: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) pos0: usize,
+    pub(in crate::kernels::cuda) m: usize,
+    pub(in crate::kernels::cuda) n_head: usize,
+    pub(in crate::kernels::cuda) n_kv_head: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) total_blocks: usize,
+    pub(in crate::kernels::cuda) max_blocks: usize,
+    pub(in crate::kernels::cuda) window: usize,
+    pub(in crate::kernels::cuda) scale: f32,
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
+    stream: &RawStream,
+    call: Kv8BtPrefillRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if !(1..=65535).contains(&call.m) {
+        return Err(invalid_argument());
+    }
+    let q_need = product(&[call.m, call.n_head, call.head_dim, 4])?;
+    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let bt_need = product(&[call.max_blocks, 4])?;
+    if !(fits(&call.q, q_need, 16)
+        && fits(&call.out, q_need, 4)
+        && fits(&call.k_codes, codes, 4)
+        && fits(&call.k_scales, scales, 4)
+        && fits(&call.v_codes, codes, 4)
+        && fits(&call.v_scales, scales, 4)
+        && fits(&call.block_table, bt_need, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let out = Span::of(&call.out, q_need);
+    let reads = [
+        Span::of(&call.q, q_need),
+        Span::of(&call.k_codes, codes),
+        Span::of(&call.k_scales, scales),
+        Span::of(&call.v_codes, codes),
+        Span::of(&call.v_scales, scales),
+        Span::of(&call.block_table, bt_need),
+    ];
+    if !reads.iter().all(|r| out.apart(r)) {
+        return Err(invalid_argument());
+    }
+    let args = PrefillArgsRaw {
+        q: call.q.address().cast_const(),
+        k_codes: call.k_codes.address().cast_const(),
+        k_scales: call.k_scales.address().cast_const(),
+        v_codes: call.v_codes.address().cast_const(),
+        v_scales: call.v_scales.address().cast_const(),
+        block_table: call.block_table.address().cast_const(),
+        out: call.out.address(),
+        pos0: int(call.pos0)?,
+        m: int(call.m)?,
+        n_head: int(call.n_head)?,
+        n_kv_head: int(call.n_kv_head)?,
+        head_dim: int(call.head_dim)?,
+        total_blocks: int(call.total_blocks)?,
+        max_blocks: int(call.max_blocks)?,
+        window: int(call.window)?,
+        scale: call.scale,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: all input/output/slab/block_table ranges proved live, sized, aligned, and `out`
+    // disjoint from every read; C entry repeats pointer/alignment/shape checks.
+    let status = unsafe { prefill_raw(&args, stream.as_ptr(), &mut stage) };
     checked(status, stage)
 }
