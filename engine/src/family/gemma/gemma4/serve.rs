@@ -569,7 +569,7 @@ mod device {
             })
         }
 
-        fn after_emit(&mut self) -> Result<()> {
+        fn after_emit(&mut self) -> Result<(), EngError> {
             self.pump_disk_phase(PumpPhase::Decode);
             Ok(())
         }
