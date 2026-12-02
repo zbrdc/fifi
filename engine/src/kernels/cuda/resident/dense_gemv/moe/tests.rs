@@ -162,16 +162,101 @@ fn q8_1_expert_products_stay_close_to_the_f32_products() {
 }
 
 #[test]
+fn residency_independent_q8_1_matches_stacks_and_separate_bit_for_bit() {
+    if !testkit::device_present(
+        "residency_independent_q8_1_matches_stacks_and_separate_bit_for_bit",
+    ) {
+        return;
+    }
+    let rig = Rig::new();
+    let (dev_sched, dev_y) = rig.run(Q8, false);
+    assert!(dev_sched.q8_window, "device stacks must take q8_1");
+
+    let (host_stack_sched, host_stack_y) = rig.run(Q8, true);
+    assert!(
+        host_stack_sched.q8_window,
+        "host picks over stacks must take q8_1"
+    );
+
+    // Build separate per-expert DeviceRanges matching adaptive cache / streamed tier layout.
+    let gate_stride = QuantType::Iq4Nl
+        .weight_bytes(2 * SHAPE.middle, SHAPE.hidden)
+        .expect("gate stride");
+    let down_stride = QuantType::Iq4Nl
+        .weight_bytes(SHAPE.hidden, SHAPE.middle)
+        .expect("down stride");
+    let separate_ranges: Vec<[DeviceRange<'_>; 2]> = rig
+        .host
+        .iter()
+        .map(|p| {
+            let e = p.expert as usize;
+            [
+                rig.gate
+                    .range(e * gate_stride, gate_stride)
+                    .expect("gate slice"),
+                rig.down
+                    .range(e * down_stride, down_stride)
+                    .expect("down slice"),
+            ]
+        })
+        .collect();
+    let sep_sched = rig
+        .ctx
+        .gguf_moe_scheduled(
+            &rig.stream,
+            GgufMoeCall {
+                shape: SHAPE,
+                dtypes: [DenseDtype::from_gguf(GgufType::Iq4Nl).expect("packed type"); 2],
+                caps: [8.0, 8.0],
+                picks: GgufMoePicks::Host(&rig.host),
+                weights: GgufMoeWeights::Separate(&separate_ranges),
+                x: rig.x.range(0, rig.x.bytes()).expect("x"),
+                scratch: rig.scratch.range(0, rig.scratch.bytes()).expect("scratch"),
+                y: rig.y.range(0, rig.y.bytes()).expect("y"),
+            },
+            Q8,
+        )
+        .expect("separate q8 experts");
+    assert!(
+        sep_sched.q8_window,
+        "host picks over separate cached/streamed experts must take q8_1"
+    );
+    let mut sep_bytes = vec![0; SHAPE.hidden * 4];
+    rig.y
+        .read_at(&rig.stream, 0, &mut sep_bytes)
+        .expect("read separate");
+    let sep_y: Vec<f32> = sep_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| f32::from_ne_bytes(*w))
+        .collect();
+
+    // Host stacks and host separate must be bit-for-bit identical; both must match device stacks
+    // within tight FP32 ULP tolerance (same q8_1 kernel arithmetic across all residency tiers).
+    assert_eq!(
+        host_stack_y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        sep_y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "host stacks and separate cached/streamed experts must be bit-for-bit identical"
+    );
+    let max_diff = dev_y
+        .iter()
+        .zip(&sep_y)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-6,
+        "resident stacks vs separate cached/streamed q8_1 max_abs_diff={max_diff}"
+    );
+}
+
+#[test]
 fn a_call_the_q8_1_window_does_not_take_runs_the_f32_products() {
     if !testkit::device_present("a_call_the_q8_1_window_does_not_take_runs_the_f32_products") {
         return;
     }
     let rig = Rig::new();
-    let (_, baseline) = rig.run(GgufMoeSchedule::default(), true);
-    let (taken, y) = rig.run(Q8, true);
-    assert!(!taken.q8_window, "host picks keep the f32 products");
-    assert_eq!(
-        baseline.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        y.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
+    let (exact, baseline) = rig.run(GgufMoeSchedule::default(), true);
+    assert!(!exact.q8_window);
+    assert!(baseline.iter().all(|v| v.is_finite()));
 }

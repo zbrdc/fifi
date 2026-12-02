@@ -29,7 +29,7 @@ use crate::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedUploader,
         plan::{Demand, admit},
         resident::dense_gemv::{
-            DenseDtype, GgufMoeCall, GgufMoePicks, GgufMoeShape, GgufMoeWeights,
+            DenseDtype, GgufMoeCall, GgufMoePicks, GgufMoeSchedule, GgufMoeShape, GgufMoeWeights,
         },
     },
     sched::job::PrefillBankReport,
@@ -1704,7 +1704,12 @@ impl GgufCuda {
         let mut preseeded_bytes = 0u64;
         {
             let mut rt = rt_cell.borrow_mut();
-            let frac = rt.controller.preseed_fraction();
+            let now_secs = rt.started_at.elapsed().as_secs_f64();
+            let frac = rt.controller.effective_preseed_fraction(
+                new_cache_bytes,
+                expected_decode_tokens,
+                now_secs,
+            );
             if frac > 0.0 {
                 let layer_map: BTreeMap<u32, &ExpertLayer<'_>> =
                     layers.iter().map(|l| (l.layer, l)).collect();
@@ -3265,21 +3270,29 @@ impl GgufCuda {
             return Err(bad("CUDA GGUF expert group input width differs"));
         }
         let scratch = moe.scratch.range(0, moe.scratch.bytes())?;
+        let schedule = GgufMoeSchedule {
+            exact_q2_down: self.decode_exact_q2_down,
+            q8_window: Switch::DecodeQ8Experts.on(),
+            ..GgufMoeSchedule::default()
+        };
         self.step
             .run_layer(&self.context, stream, group.route.input, |stream, x, y| {
-                self.context.gguf_moe(
-                    stream,
-                    GgufMoeCall {
-                        shape: moe.shape,
-                        dtypes: group.dtypes,
-                        caps: group.route.caps,
-                        picks: GgufMoePicks::Host(group.picks),
-                        weights,
-                        x,
-                        scratch,
-                        y,
-                    },
-                )
+                self.context
+                    .gguf_moe_scheduled(
+                        stream,
+                        GgufMoeCall {
+                            shape: moe.shape,
+                            dtypes: group.dtypes,
+                            caps: group.route.caps,
+                            picks: GgufMoePicks::Host(group.picks),
+                            weights,
+                            x,
+                            scratch,
+                            y,
+                        },
+                        schedule,
+                    )
+                    .map(|_| ())
             })
     }
 
@@ -3454,12 +3467,16 @@ mod moe_evict_tests {
         use super::batch_streamed_for_env;
         // No-pressure full-resident load with default unset switch: stays off (zero extra VRAM).
         assert!(!batch_streamed_for_env(false, false, true, false));
+        // Constrained partial-fit load with default unset switch: auto-arms qualified batched
+        // streaming without manual env vars.
+        assert!(batch_streamed_for_env(false, false, false, false));
         // Eviction active (explicit FIFI_MOE_EVICT=1 or conditional-default fallback), switch unset:
         // auto-arms batched gguf_moe execution for compacted/evicted layers.
         assert!(batch_streamed_for_env(false, false, true, true));
         assert!(batch_streamed_for_env(false, false, false, true));
         // Explicit FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0 rollback: always disables even when
-        // eviction is active.
+        // partial-fit or eviction is active.
+        assert!(!batch_streamed_for_env(true, false, false, false));
         assert!(!batch_streamed_for_env(true, false, true, true));
         assert!(!batch_streamed_for_env(true, false, false, true));
         // Explicit FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=1 opt-in: enables when partial-fit or
@@ -3512,7 +3529,7 @@ fn batch_streamed_for_env(
     if explicit_override {
         switch_on && (!full_expert_fit || evict_active)
     } else {
-        evict_active
+        !full_expert_fit || evict_active
     }
 }
 

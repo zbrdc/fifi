@@ -411,6 +411,7 @@ pub(crate) struct PhaseResidencyConfig {
     pub(crate) decode_cache_fraction: f64,
     pub(crate) prefill_cache_fraction: f64,
     pub(crate) preseed_fraction: f64,
+    pub(crate) preseed_override: Option<f64>,
     pub(crate) ewma_alpha: f64,
 }
 
@@ -425,6 +426,7 @@ impl Default for PhaseResidencyConfig {
             decode_cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
             prefill_cache_fraction: DEFAULT_PREFILL_CACHE_FRACTION,
             preseed_fraction: DEFAULT_PRESEED_FRACTION,
+            preseed_override: None,
             ewma_alpha: 0.25,
         }
     }
@@ -467,6 +469,7 @@ impl PhaseResidencyConfig {
                 )));
             }
             cfg.preseed_fraction = v;
+            cfg.preseed_override = Some(v);
         }
         Ok(cfg)
     }
@@ -599,6 +602,37 @@ impl PhaseResidencyController {
 
     pub(crate) fn preseed_fraction(&self) -> f64 {
         self.config.preseed_fraction
+    }
+
+    /// Resolves the effective hot-expert pre-seed fraction for an `I -> H` transition: honors an
+    /// explicit `FIFI_PHASE_RESIDENCY_PRESEED_FRACTION` override when set, otherwise queries
+    /// [`ResourceCostEstimator::should_preseed_decode_cache`] so eager pre-seeding activates
+    /// automatically only when calibrated PCIe H2D speed and decode length amortize the transfer.
+    pub(crate) fn effective_preseed_fraction(
+        &self,
+        total_cache_bytes: u64,
+        expected_decode_tokens: usize,
+        now_secs: f64,
+    ) -> f64 {
+        if let Some(explicit) = self.config.preseed_override {
+            return explicit;
+        }
+        const AUTO_CANDIDATE_FRACTION: f64 = 0.50;
+        let candidate_bytes = ((total_cache_bytes as f64) * AUTO_CANDIDATE_FRACTION) as u64;
+        // Conservative warmup savings estimate: ~2.5 ms/token over the first min(decode, 128) tokens
+        // when cache warmth avoids cold-cache streaming misses after an I -> H rebuild.
+        let est_savings_ms = (expected_decode_tokens.min(128) as f64) * 2.5;
+        if self.cost_estimator.should_preseed_decode_cache(
+            candidate_bytes,
+            expected_decode_tokens,
+            est_savings_ms,
+            self.config.breakeven_margin,
+            now_secs,
+        ) {
+            AUTO_CANDIDATE_FRACTION
+        } else {
+            self.config.preseed_fraction
+        }
     }
 
     pub(crate) fn cost_estimator(&self) -> &ResourceCostEstimator {

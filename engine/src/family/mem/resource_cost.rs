@@ -1363,6 +1363,39 @@ impl ResourceCostEstimator {
         (est, structural_ms)
     }
 
+    /// Checks whether eagerly pre-seeding `preseed_bytes` of hot experts during an `I -> H`
+    /// decode transition clears breakeven (`expected_miss_savings_ms >= breakeven_margin *
+    /// conservative_h2d_ms + min_net_gain_ms`). Automatically disables pre-seeding on slow PCIe
+    /// links or short decode turns (such as Gen 1 x8 128-token replies) while enabling it on fast
+    /// links or long decode phases when calibrated H2D transfer cost is well amortized.
+    pub(crate) fn should_preseed_decode_cache(
+        &self,
+        preseed_bytes: u64,
+        expected_decode_tokens: usize,
+        estimated_miss_savings_ms: f64,
+        breakeven_margin: f64,
+        now_secs: f64,
+    ) -> bool {
+        if preseed_bytes == 0
+            || expected_decode_tokens < 64
+            || !estimated_miss_savings_ms.is_finite()
+            || estimated_miss_savings_ms <= 0.0
+        {
+            return false;
+        }
+        let (_exp_ms, cons_ms, _conf, _age) = self.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            preseed_bytes,
+            ContentionState::Idle,
+            now_secs,
+        );
+        if !cons_ms.is_finite() || cons_ms <= 0.0 {
+            return false;
+        }
+        let margin = breakeven_margin.max(1.0);
+        estimated_miss_savings_ms >= cons_ms * margin + 100.0
+    }
+
     /// Checks whether both steady-state and total temporary-peak memory requirements of `estimate`
     /// fit within `headroom` (supplied by `ResourceLedgerSnapshot`).
     pub(crate) fn check_memory_admission(
@@ -1831,5 +1864,30 @@ mod tests {
         );
         assert_eq!(h2d_after.sample_count, 0);
         assert_eq!(nvme_after.sample_count, 1);
+    }
+
+    #[test]
+    fn adaptive_preseed_rejects_slow_pcie_short_decode_and_admits_fast_pcie_long_decode() {
+        let mut slow = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        slow.record_transfer(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            1_000.0, // ~1.0 GB/s (Gen 1 x8)
+            ContentionState::Idle,
+            10.0,
+        );
+        // 1 GiB preseed on 1 GB/s link (~1000 ms transfer) cannot amortize ~350 ms savings.
+        assert!(!slow.should_preseed_decode_cache(1 << 30, 128, 350.0, 1.25, 12.0));
+
+        let mut fast = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        fast.record_transfer(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            100.0, // ~10.0 GB/s (Gen 4 x8)
+            ContentionState::Idle,
+            10.0,
+        );
+        // Same 1 GiB preseed on 10 GB/s link (~100 ms transfer) easily clears 500 ms savings.
+        assert!(fast.should_preseed_decode_cache(1 << 30, 512, 500.0, 1.25, 12.0));
     }
 }

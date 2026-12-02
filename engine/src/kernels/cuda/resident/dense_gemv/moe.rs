@@ -12,7 +12,7 @@ use crate::{
         },
         resident::{
             matvec_expert::ExpertMatvecCall,
-            matvec_q::QuantType,
+            matvec_q::{MatvecCall, QuantType, ROWS_MULTIPLE},
             quantize_q8_1::{QuantizeCall, q8_1_bytes},
         },
     },
@@ -60,6 +60,7 @@ pub(crate) struct GgufMoeCall<'a> {
 }
 
 impl CudaContext {
+    #[cfg(test)]
     pub(crate) fn gguf_moe(
         &self,
         stream: &DeviceStream,
@@ -93,43 +94,47 @@ impl CudaContext {
     /// The q8_1 schedule of a checked `call`: the expert input quantized into the down rows,
     /// the gate and up products of every pick into the start of the scratch, the activation,
     /// the middle rows quantized into the dead products, the down products into the down rows,
-    /// and the weighted sum. Returns false, with nothing queued, unless the picks are on the
-    /// device over stacks and both products have a q8_1 case for their types and row lengths.
+    /// and the weighted sum.
+    ///
+    /// Supports both device-routed resident stacks (`GgufMoePicks::Device` + `Stacks`) and
+    /// host-routed resident/cached/streamed experts (`GgufMoePicks::Host` + `Stacks` or
+    /// `Separate`) so decode activation precision (`q8_1`) is invariant across physical memory
+    /// tiers. Returns false, with nothing queued, unless both products have a `q8_1` case for
+    /// their types and row lengths.
     fn gguf_moe_q8(&self, stream: &DeviceStream, c: &GgufMoeCall<'_>) -> Result<bool, EngError> {
-        let (
-            GgufMoePicks::Device { count, ids, .. },
-            GgufMoeWeights::Stacks([gate, down]),
-            [
-                DenseDtype::PackedGguf(gate_type),
-                DenseDtype::PackedGguf(down_type),
-            ],
-        ) = (&c.picks, &c.weights, c.dtypes)
+        let [
+            DenseDtype::PackedGguf(gate_gguf),
+            DenseDtype::PackedGguf(down_gguf),
+        ] = c.dtypes
         else {
             return Ok(false);
         };
         let (Some(gate_type), Some(down_type)) = (
-            QuantType::from_gguf(gate_type),
-            QuantType::from_gguf(down_type),
+            QuantType::from_gguf(gate_gguf),
+            QuantType::from_gguf(down_gguf),
         ) else {
             return Ok(false);
         };
-        let (
-            count,
-            GgufMoeShape {
-                hidden,
-                middle,
-                experts,
-            },
-        ) = (*count, c.shape);
+        let count = c.picks.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let GgufMoeShape {
+            hidden,
+            middle,
+            experts,
+        } = c.shape;
         let word = size_of::<f32>();
         let products = c.scratch.slice(0, count * 2 * middle * word)?;
         let middles = c.scratch.slice(products.bytes(), count * middle * word)?;
         let downs = c
             .scratch
             .slice(products.bytes() + middles.bytes(), count * hidden * word)?;
-        let (Some(input_bytes), Some(middle_bytes)) =
-            (q8_1_bytes(hidden, 1), q8_1_bytes(middle, count))
-        else {
+        let (Some(input_bytes), Some(middle_bytes), Some(mid_row_bytes)) = (
+            q8_1_bytes(hidden, 1),
+            q8_1_bytes(middle, count),
+            q8_1_bytes(middle, 1),
+        ) else {
             return Ok(false);
         };
         if input_bytes > downs.bytes() || middle_bytes > products.bytes() {
@@ -137,61 +142,153 @@ impl CudaContext {
         }
         let input_q8 = downs.slice(0, input_bytes)?;
         let middle_q8 = products.slice(0, middle_bytes)?;
-        let product = |ty, w_stack, x_q8, x_per_slot, y, [k, rows]: [usize; 2]| ExpertMatvecCall {
-            ty,
-            w_stack,
-            ids: *ids,
-            x_q8,
-            x_per_slot,
-            y,
-            y_slot_stride: rows,
-            k,
-            rows,
-            n_expert: experts,
-            n_used: count,
-            glu_gate: None,
-        };
-        let gate_up = product(
-            gate_type,
-            *gate,
-            input_q8,
-            false,
-            products,
-            [hidden, 2 * middle],
-        );
-        let down = product(down_type, *down, middle_q8, true, downs, [middle, hidden]);
-        if !self.matvec_expert_takes(&gate_up) || !self.matvec_expert_takes(&down) {
-            return Ok(false);
-        }
         let phase = |phase| {
             let raw = self.plan_gguf_moe(c)?;
             self.launch_on(stream, |stream_raw| {
                 launch_gguf_moe_phase(stream_raw, raw, phase)
             })
         };
-        self.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: c.x,
-                y: input_q8,
-                k: hidden,
-                ncols: 1,
-            },
-        )?;
-        self.matvec_expert(stream, gate_up)?;
-        phase(GgufMoePhase::Activate)?;
-        self.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: middles,
-                y: middle_q8,
-                k: middle,
-                ncols: count,
-            },
-        )?;
-        self.matvec_expert(stream, down)?;
-        phase(GgufMoePhase::Sum)?;
-        Ok(true)
+
+        match (&c.picks, &c.weights) {
+            (GgufMoePicks::Device { ids, .. }, GgufMoeWeights::Stacks([gate, down])) => {
+                let product =
+                    |ty, w_stack, x_q8, x_per_slot, y, [k, rows]: [usize; 2]| ExpertMatvecCall {
+                        ty,
+                        w_stack,
+                        ids: *ids,
+                        x_q8,
+                        x_per_slot,
+                        y,
+                        y_slot_stride: rows,
+                        k,
+                        rows,
+                        n_expert: experts,
+                        n_used: count,
+                        glu_gate: None,
+                    };
+                let gate_up = product(
+                    gate_type,
+                    *gate,
+                    input_q8,
+                    false,
+                    products,
+                    [hidden, 2 * middle],
+                );
+                let down = product(down_type, *down, middle_q8, true, downs, [middle, hidden]);
+                if !self.matvec_expert_takes(&gate_up) || !self.matvec_expert_takes(&down) {
+                    return Ok(false);
+                }
+                self.quantize_q8_1(
+                    stream,
+                    QuantizeCall {
+                        x: c.x,
+                        y: input_q8,
+                        k: hidden,
+                        ncols: 1,
+                    },
+                )?;
+                self.matvec_expert(stream, gate_up)?;
+                phase(GgufMoePhase::Activate)?;
+                self.quantize_q8_1(
+                    stream,
+                    QuantizeCall {
+                        x: middles,
+                        y: middle_q8,
+                        k: middle,
+                        ncols: count,
+                    },
+                )?;
+                self.matvec_expert(stream, down)?;
+                phase(GgufMoePhase::Sum)?;
+                Ok(true)
+            }
+            (GgufMoePicks::Host(picks), weights) => {
+                // Verify both quant shapes are accepted by `matvec_q` BEFORE queueing any work.
+                let (Some(gate_bytes), Some(down_bytes)) = (
+                    gate_type.weight_bytes(2 * middle, hidden),
+                    down_type.weight_bytes(hidden, middle),
+                ) else {
+                    return Ok(false);
+                };
+                if !(2 * middle).is_multiple_of(ROWS_MULTIPLE)
+                    || !hidden.is_multiple_of(ROWS_MULTIPLE)
+                {
+                    return Ok(false);
+                }
+                let mut pairs: Vec<[DeviceRange<'_>; 2]> = Vec::with_capacity(count);
+                match weights {
+                    GgufMoeWeights::Separate(parts) => {
+                        if parts.len() != count {
+                            return Ok(false);
+                        }
+                        for &[g, d] in *parts {
+                            if g.bytes() < gate_bytes || d.bytes() < down_bytes {
+                                return Ok(false);
+                            }
+                            pairs.push([g.slice(0, gate_bytes)?, d.slice(0, down_bytes)?]);
+                        }
+                    }
+                    GgufMoeWeights::Stacks([gate, down]) => {
+                        for pick in *picks {
+                            let e = pick.expert as usize;
+                            let g = gate.slice(e * gate_bytes, gate_bytes)?;
+                            let d = down.slice(e * down_bytes, down_bytes)?;
+                            pairs.push([g, d]);
+                        }
+                    }
+                }
+                self.quantize_q8_1(
+                    stream,
+                    QuantizeCall {
+                        x: c.x,
+                        y: input_q8,
+                        k: hidden,
+                        ncols: 1,
+                    },
+                )?;
+                for (i, pair) in pairs.iter().enumerate() {
+                    self.matvec_q(
+                        stream,
+                        MatvecCall {
+                            ty: gate_type,
+                            w: pair[0],
+                            x_q8: input_q8,
+                            y: products.slice(i * 2 * middle * word, 2 * middle * word)?,
+                            k: hidden,
+                            rows: 2 * middle,
+                            ncols: 1,
+                        },
+                    )?;
+                }
+                phase(GgufMoePhase::Activate)?;
+                self.quantize_q8_1(
+                    stream,
+                    QuantizeCall {
+                        x: middles,
+                        y: middle_q8,
+                        k: middle,
+                        ncols: count,
+                    },
+                )?;
+                for (i, pair) in pairs.iter().enumerate() {
+                    self.matvec_q(
+                        stream,
+                        MatvecCall {
+                            ty: down_type,
+                            w: pair[1],
+                            x_q8: middle_q8.slice(i * mid_row_bytes, mid_row_bytes)?,
+                            y: downs.slice(i * hidden * word, hidden * word)?,
+                            k: middle,
+                            rows: hidden,
+                            ncols: 1,
+                        },
+                    )?;
+                }
+                phase(GgufMoePhase::Sum)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn plan_gguf_moe<'a>(&self, c: &GgufMoeCall<'a>) -> Result<GgufMoeRaw<'a>, EngError> {
