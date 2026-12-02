@@ -2481,7 +2481,7 @@ pub(crate) enum AttentionVisitKind {
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
         )
     )]
     LocalWindow { window_rows: usize },
@@ -2496,7 +2496,7 @@ pub(crate) struct AttentionVisitMeta {
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
         )
     )]
     pub(crate) row_bytes: usize,
@@ -2514,7 +2514,7 @@ pub(crate) enum RecurrentKind {
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
         )
     )]
     ConvOnly,
@@ -2527,7 +2527,7 @@ pub(crate) enum RecurrentKind {
     not(test),
     allow(
         dead_code,
-        reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
     )
 )]
 pub(crate) fn modular_ring_live_spans(fed: usize, window_rows: usize) -> Vec<(usize, usize)> {
@@ -2553,7 +2553,7 @@ pub(crate) fn modular_ring_live_spans(fed: usize, window_rows: usize) -> Vec<(us
     not(test),
     allow(
         dead_code,
-        reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
     )
 )]
 pub(crate) fn modular_ring_restore_spans(
@@ -3145,7 +3145,7 @@ impl SessionParkStore {
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
         )
     )]
     pub(crate) fn visit_meta(&self) -> &[AttentionVisitMeta] {
@@ -3156,7 +3156,7 @@ impl SessionParkStore {
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
         )
     )]
     pub(crate) fn recurrent_kind(&self) -> RecurrentKind {
@@ -3813,7 +3813,7 @@ impl SessionParkStore {
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
         )
     )]
     pub(crate) fn save_mixed_anchor_with_blocks(
