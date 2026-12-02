@@ -29,7 +29,15 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::EngError;
+use crate::family::kv_disk::cost_model::{
+    OverlapBackend, OverlapContext, PayloadSizeBucket, ReadDistributionTracker, RestoreAction,
+    RestorePipelineMode, ShadowAuditCounters, StorageAccessPattern, StorageDeviceProfile,
+    StorageWorkloadLoad, estimate_restore_cost, shadow_observe_restore,
+};
 use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::mem::resource_cost::{
+    ContentionState, HardwareClass, ResourceCostEstimator, TransferChannel,
+};
 #[cfg(any(feature = "native-cuda", test))]
 use crate::family::parking::{PARK_FORMAT_VERSION, ParkProfile};
 use crate::family::parking::{ParkIdentity, ParkKey, ParkStore, ParkedPayload};
@@ -1581,6 +1589,256 @@ impl TierThroughputEstimator {
     }
 }
 
+/// Read-only shadow-mode telemetry bridge feeding Honeycomb's observed NVMe/RAM restoration
+/// latencies and wave-overlapped NVMe+H2D stage overlap into the shared
+/// [`ResourceCostEstimator`] and [`ReadDistributionTracker`] without altering live parking,
+/// eviction, or restoration decisions (`FIFI_COST_MODEL_SHADOW=1`, default OFF).
+#[derive(Clone, Debug)]
+pub(crate) struct HoneycombCostShadow {
+    estimator: ResourceCostEstimator,
+    read_dist: ReadDistributionTracker,
+    audit: ShadowAuditCounters,
+    ewma_nvme_bps: Option<f64>,
+    ewma_nvme_dev_bps: Option<f64>,
+    nvme_samples: u32,
+    started_at: Instant,
+    /// Set by wave-overlapped CUDA restore so the immediately following `commit_loaded_restore`
+    /// does not double-record the same restoration into shadow audit counters.
+    skip_next_commit_shadow: bool,
+}
+
+impl Default for HoneycombCostShadow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HoneycombCostShadow {
+    pub(crate) fn new() -> Self {
+        let hardware = if cfg!(feature = "native-cuda") {
+            HardwareClass::DiscreteCuda
+        } else if cfg!(all(
+            feature = "native-mlx",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )) {
+            HardwareClass::UnifiedMlx
+        } else {
+            HardwareClass::CpuHost
+        };
+        Self {
+            estimator: ResourceCostEstimator::new(hardware),
+            read_dist: ReadDistributionTracker::default(),
+            audit: ShadowAuditCounters::default(),
+            ewma_nvme_bps: None,
+            ewma_nvme_dev_bps: None,
+            nvme_samples: 0,
+            started_at: Instant::now(),
+            skip_next_commit_shadow: false,
+        }
+    }
+
+    fn overlap_backend() -> OverlapBackend {
+        if cfg!(feature = "native-cuda") {
+            OverlapBackend::Cuda
+        } else if cfg!(all(
+            feature = "native-mlx",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )) {
+            OverlapBackend::Mlx
+        } else {
+            OverlapBackend::Host
+        }
+    }
+
+    fn storage_profile_for(&self, bytes: u64, fallback_nvme_bps: f64) -> StorageDeviceProfile {
+        let bucket = self.read_dist.bucket_calibration(bytes);
+        let q = bucket
+            .map(|b| b.quantiles)
+            .unwrap_or_else(|| self.read_dist.quantiles());
+        let (read_bps, read_dev_bps, samples) = match bucket {
+            Some(b) => (Some(b.ewma_bps), Some(b.dev_bps), b.samples),
+            None => (
+                self.ewma_nvme_bps,
+                self.ewma_nvme_dev_bps,
+                self.nvme_samples,
+            ),
+        };
+        let mut prof = StorageDeviceProfile::from_calibration(
+            fallback_nvme_bps.max(100.0 * 1024.0 * 1024.0),
+            read_bps,
+            read_dev_bps,
+            q.p95_tail_bps,
+            samples,
+            0,
+            self.read_dist.max_observed_bytes(),
+            None,
+            None,
+            0,
+            None,
+            None,
+            false,
+        );
+        prof.seq_read_p99_bps = q.p99_tail_bps;
+        prof.recovery_trend = self.read_dist.recovery_trend();
+        let ctx = OverlapContext {
+            backend: Self::overlap_backend(),
+            size_bucket: PayloadSizeBucket::of_bytes(bytes),
+            contended: false,
+        };
+        prof.learned_overlap_ratio = self.read_dist.learned_overlap_for(ctx);
+        prof
+    }
+
+    /// Records one completed Honeycomb restoration (either serialized or wave-overlapped) in
+    /// read-only shadow mode: audits out-of-sample predicted vs. actual latency, updates the
+    /// shared [`ResourceCostEstimator`], and learns empirical NVMe+H2D stage overlap when
+    /// `waves > 1`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit scalar stage timings avoid intermediate allocations on restore path"
+    )]
+    pub(crate) fn record_restore_shadow(
+        &mut self,
+        nvme_bytes: u64,
+        io_verify_ms: f64,
+        h2d_bytes: u64,
+        h2d_ms: f64,
+        wall_body_ms: f64,
+        prefix_tokens: usize,
+        waves: u64,
+        chunk_bytes: u64,
+        fallback_nvme_bps: f64,
+    ) {
+        let now_secs = self.started_at.elapsed().as_secs_f64();
+        let include_h2d = h2d_bytes > 0 && h2d_ms.is_finite() && h2d_ms > 0.0;
+        let pipeline = if waves > 1 {
+            RestorePipelineMode::Pipelined {
+                chunk_bytes: chunk_bytes.max(64 << 10),
+                overlaps_verify: true,
+                overlaps_h2d: include_h2d,
+            }
+        } else {
+            RestorePipelineMode::Serialized
+        };
+
+        if nvme_bytes > 0 && wall_body_ms.is_finite() && wall_body_ms > 0.0 {
+            let pre_profile = self.storage_profile_for(nvme_bytes, fallback_nvme_bps);
+            let pre_est = estimate_restore_cost(
+                nvme_bytes,
+                &pre_profile,
+                StorageAccessPattern::Sequential,
+                pipeline,
+                StorageWorkloadLoad::default(),
+                include_h2d,
+            );
+            shadow_observe_restore(
+                &mut self.audit,
+                "honeycomb_restore",
+                nvme_bytes,
+                prefix_tokens,
+                None,
+                &pre_profile,
+                pre_est,
+                wall_body_ms,
+                Some(RestoreAction::Restore),
+            );
+
+            let io_ms = if io_verify_ms.is_finite() && io_verify_ms > 0.0 {
+                io_verify_ms
+            } else {
+                wall_body_ms
+            };
+            let sample_bps = (nvme_bytes as f64) / (io_ms / 1_000.0);
+            if sample_bps.is_finite() && sample_bps > 0.0 {
+                let baseline = self.ewma_nvme_bps.unwrap_or(sample_bps);
+                self.read_dist.record_read(nvme_bytes, sample_bps, baseline);
+                match self.ewma_nvme_bps {
+                    Some(prev) => {
+                        let abs_err = (sample_bps - prev).abs();
+                        self.ewma_nvme_bps = Some(0.30 * sample_bps + 0.70 * prev);
+                        self.ewma_nvme_dev_bps = Some(match self.ewma_nvme_dev_bps {
+                            Some(d) => 0.30 * abs_err + 0.70 * d,
+                            None => abs_err,
+                        });
+                    }
+                    None => {
+                        self.ewma_nvme_bps = Some(sample_bps);
+                        self.ewma_nvme_dev_bps = Some(sample_bps * 0.15);
+                    }
+                }
+                self.nvme_samples = self.nvme_samples.saturating_add(1);
+            }
+
+            if waves > 1 && io_verify_ms.is_finite() && io_verify_ms > 0.0 && include_h2d {
+                let serial_sum_ms = io_verify_ms + h2d_ms;
+                let bottleneck_ms = io_verify_ms.max(h2d_ms);
+                let ctx = OverlapContext {
+                    backend: Self::overlap_backend(),
+                    size_bucket: PayloadSizeBucket::of_bytes(nvme_bytes),
+                    contended: false,
+                };
+                self.read_dist.record_pipeline_overlap(
+                    ctx,
+                    serial_sum_ms,
+                    bottleneck_ms,
+                    wall_body_ms,
+                );
+                let max_savings = serial_sum_ms - bottleneck_ms;
+                if max_savings.is_finite() && max_savings > 1.0 && serial_sum_ms > 0.0 {
+                    // Convert inter-stage overlap into exposed-latency reduction fraction so
+                    // `ResourceCostEstimator::estimate_kv_restore` (`nv_exp * (1 - overlap)`)
+                    // never double-discounts the non-overlapped bottleneck stage.
+                    let hidden_frac =
+                        ((serial_sum_ms - wall_body_ms) / serial_sum_ms).clamp(0.0, 0.95);
+                    self.estimator.record_transfer_overlap(
+                        TransferChannel::NvmeRead,
+                        nvme_bytes,
+                        hidden_frac,
+                    );
+                }
+            }
+
+            self.estimator.record_transfer(
+                TransferChannel::NvmeRead,
+                nvme_bytes,
+                io_ms,
+                ContentionState::Idle,
+                now_secs,
+            );
+            let post_profile = self.storage_profile_for(nvme_bytes, fallback_nvme_bps);
+            let mut post_input = post_profile.to_resource_calibration_input(nvme_bytes);
+            // Overlap for `ResourceCostEstimator` is recorded directly as exposed-latency
+            // reduction above rather than overwritten with the inter-stage ratio.
+            post_input.learned_overlap = None;
+            self.estimator.ingest_storage_profile(post_input, now_secs);
+        }
+
+        if include_h2d {
+            self.estimator.record_transfer(
+                TransferChannel::HostToDevicePcie,
+                h2d_bytes,
+                h2d_ms,
+                ContentionState::Idle,
+                now_secs,
+            );
+        }
+    }
+
+    pub(crate) fn audit(&self) -> ShadowAuditCounters {
+        self.audit
+    }
+
+    pub(crate) fn estimator(&self) -> &ResourceCostEstimator {
+        &self.estimator
+    }
+
+    pub(crate) fn read_dist(&self) -> &ReadDistributionTracker {
+        &self.read_dist
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SpillSlotMeta {
     slot_idx: usize,
@@ -2967,6 +3225,7 @@ pub(crate) struct SessionParkStore {
     anchors: Vec<SemanticGdnAnchor>,
     anchor_seq: u64,
     throughput: TierThroughputEstimator,
+    cost_shadow: HoneycombCostShadow,
     telemetry: Arc<SessionParkTelemetry>,
 }
 
@@ -3133,6 +3392,7 @@ impl SessionParkStore {
             anchors: Vec::new(),
             anchor_seq: 0,
             throughput: TierThroughputEstimator::default(),
+            cost_shadow: HoneycombCostShadow::new(),
             telemetry,
         })
     }
@@ -3822,8 +4082,10 @@ impl SessionParkStore {
         kind: AnchorKind,
         cancel: &AtomicBool,
         read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
-        read_tail_local_and_recurrent: impl FnMut()
-            -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
+        read_tail_local_and_recurrent: impl FnMut() -> Result<
+            Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>,
+            EngError,
+        >,
     ) -> Result<bool, EngError> {
         let hint = self.telemetry.take_save_hint();
         self.save_mixed_anchor_with_hint(
@@ -3843,8 +4105,10 @@ impl SessionParkStore {
         cancel: &AtomicBool,
         hint: SaveHint,
         mut read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
-        mut read_tail_local_and_recurrent: impl FnMut()
-            -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
+        mut read_tail_local_and_recurrent: impl FnMut() -> Result<
+            Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>,
+            EngError,
+        >,
     ) -> Result<bool, EngError> {
         if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
         {
@@ -4044,7 +4308,9 @@ impl SessionParkStore {
         skip_blocks: usize,
     ) -> Result<Vec<LoadedBlock>, EngError> {
         let total = anchor.block_chunks.len();
-        let mut out: Vec<LoadedBlock> = (0..total).map(|_| (BlockTier::Peer, Vec::new(), 0)).collect();
+        let mut out: Vec<LoadedBlock> = (0..total)
+            .map(|_| (BlockTier::Peer, Vec::new(), 0))
+            .collect();
         let skip_chunks = skip_blocks.min(anchor.full_blocks) * self.global_slots();
         let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
 
@@ -4163,6 +4429,10 @@ impl SessionParkStore {
         self.telemetry.prefix_report()
     }
 
+    pub(crate) fn cost_shadow(&self) -> &HoneycombCostShadow {
+        &self.cost_shadow
+    }
+
     pub(crate) fn commit_loaded_restore(
         &mut self,
         idx: usize,
@@ -4176,13 +4446,39 @@ impl SessionParkStore {
         let vram_only = anchor.full_blocks > 0 && timings.is_empty();
         let mut nvme_bytes = 0u64;
         let mut nvme_ns = 0u64;
+        let mut ram_bytes = 0u64;
+        let mut ram_ns = 0u64;
         for (tier, bytes, ns) in timings {
-            if tier == BlockTier::Nvme {
-                nvme_bytes = nvme_bytes.saturating_add(bytes);
-                nvme_ns = nvme_ns.saturating_add(ns);
+            match tier {
+                BlockTier::Nvme => {
+                    nvme_bytes = nvme_bytes.saturating_add(bytes);
+                    nvme_ns = nvme_ns.saturating_add(ns);
+                }
+                BlockTier::HostRam => {
+                    ram_bytes = ram_bytes.saturating_add(bytes);
+                    ram_ns = ram_ns.saturating_add(ns);
+                }
+                BlockTier::Peer => {}
             }
             self.telemetry.record_restore(tier, ns);
             self.throughput.record(tier, bytes, ns);
+        }
+        if self.cost_shadow.skip_next_commit_shadow {
+            self.cost_shadow.skip_next_commit_shadow = false;
+        } else if nvme_bytes > 0 || ram_bytes > 0 {
+            let nvme_ms = (nvme_ns as f64) / 1.0e6;
+            let ram_ms = (ram_ns as f64) / 1.0e6;
+            self.cost_shadow.record_restore_shadow(
+                nvme_bytes,
+                nvme_ms,
+                ram_bytes,
+                ram_ms,
+                nvme_ms,
+                anchor.key.len(),
+                1,
+                self.full_block_bytes as u64,
+                self.throughput.rate_bps(BlockTier::Nvme),
+            );
         }
         let hit = match anchor.kind {
             AnchorKind::Root => crate::sched::job::PrefixHit::Root,
@@ -4415,7 +4711,16 @@ fn write_q8_slices_chunked(
     valid_tokens: usize,
     payload: &[u8],
 ) -> Result<(), EngError> {
-    write_q8_slices_chunked_async(ctx, stream, staging, layout, planes, block_idx, valid_tokens, payload)?;
+    write_q8_slices_chunked_async(
+        ctx,
+        stream,
+        staging,
+        layout,
+        planes,
+        block_idx,
+        valid_tokens,
+        payload,
+    )?;
     staging.drain_all(stream)
 }
 
@@ -4495,7 +4800,9 @@ fn write_f16_span_chunked(
     row_bytes: usize,
     payload: &[u8],
 ) -> Result<(), EngError> {
-    write_f16_span_chunked_async(ctx, stream, staging, k_buf, v_buf, start_row, rows, row_bytes, payload)?;
+    write_f16_span_chunked_async(
+        ctx, stream, staging, k_buf, v_buf, start_row, rows, row_bytes, payload,
+    )?;
     staging.drain_all(stream)
 }
 
@@ -4520,8 +4827,20 @@ fn write_f16_span_chunked_async(
         return Err(bad_request("F16 span payload length mismatch"));
     }
     let off = start_row * row_bytes;
-    staging.write_device_chunked_async(ctx, stream, k_buf.0, k_buf.1 + off, &payload[..plane_len])?;
-    staging.write_device_chunked_async(ctx, stream, v_buf.0, v_buf.1 + off, &payload[plane_len..])?;
+    staging.write_device_chunked_async(
+        ctx,
+        stream,
+        k_buf.0,
+        k_buf.1 + off,
+        &payload[..plane_len],
+    )?;
+    staging.write_device_chunked_async(
+        ctx,
+        stream,
+        v_buf.0,
+        v_buf.1 + off,
+        &payload[plane_len..],
+    )?;
     Ok(())
 }
 
@@ -4609,8 +4928,12 @@ fn write_f16_span_sync(
         return Err(bad_request("F16 span payload length mismatch"));
     }
     let off = start_row * row_bytes;
-    k_buf.0.write_at(stream, k_buf.1 + off, &payload[..plane_len])?;
-    v_buf.0.write_at(stream, v_buf.1 + off, &payload[plane_len..])?;
+    k_buf
+        .0
+        .write_at(stream, k_buf.1 + off, &payload[..plane_len])?;
+    v_buf
+        .0
+        .write_at(stream, v_buf.1 + off, &payload[plane_len..])?;
     Ok(())
 }
 
@@ -5408,13 +5731,18 @@ impl SessionParkStore {
             let mut timings: Vec<(BlockTier, u64, u64)> =
                 Vec::with_capacity(anchor.block_chunks.len());
             let mut io_wait_ns = 0u64;
+            let mut total_wave_io_ns = 0u64;
             let mut kv_h2d_ns = 0u64;
+            let mut total_nvme_bytes = 0u64;
+            let mut total_h2d_bytes = 0u64;
+            let mut wave_wall_ns = 0u64;
             let mut total_coalesced = 0u64;
             let mut total_blocks = 0u64;
             let mut io_corruption: Option<Vec<ChunkId>> = None;
             let mut gpu_err: Option<EngError> = None;
 
             if !waves.is_empty() {
+                let wave_loop_t0 = Instant::now();
                 let nvme_ref = self.nvme.as_ref();
                 let recycle_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
                 std::thread::scope(|scope| {
@@ -5483,6 +5811,7 @@ impl SessionParkStore {
                             }
                         };
                         total_coalesced = total_coalesced.saturating_add(wave.coalesced as u64);
+                        total_wave_io_ns = total_wave_io_ns.saturating_add(wave.io_ns);
 
                         let wave_chunks = wave.w_blocks * attend_slots;
                         let mut slice_map: Vec<(&[u8], BlockTier)> =
@@ -5593,8 +5922,7 @@ impl SessionParkStore {
                             }
                             Ok(())
                         })();
-                        let h2d_ns =
-                            u64::try_from(h2d_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        let h2d_ns = u64::try_from(h2d_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         kv_h2d_ns = kv_h2d_ns.saturating_add(h2d_ns);
 
                         if let Err(e) = wave_h2d_res {
@@ -5604,13 +5932,18 @@ impl SessionParkStore {
 
                         let per_chunk_ns = (wave.io_ns.saturating_add(h2d_ns)
                             / (wave_chunks.max(1) as u64))
-                        .max(1);
+                            .max(1);
                         for &(bytes, tier) in &slice_map {
                             if bytes.is_empty() && full_block_bytes > 0 {
                                 continue;
                             }
+                            let blen = bytes.len() as u64;
+                            if tier == BlockTier::Nvme {
+                                total_nvme_bytes = total_nvme_bytes.saturating_add(blen);
+                            }
+                            total_h2d_bytes = total_h2d_bytes.saturating_add(blen);
                             total_blocks = total_blocks.saturating_add(1);
-                            timings.push((tier, bytes.len() as u64, per_chunk_ns));
+                            timings.push((tier, blen, per_chunk_ns));
                         }
                         // Return pre-faulted run buffers to the bounded wave pool (<= 16 x 4 MiB =
                         // 64 MiB cap; dropped automatically when restore exits -> zero RSS retention).
@@ -5625,6 +5958,7 @@ impl SessionParkStore {
                         }
                     }
                 });
+                wave_wall_ns = u64::try_from(wave_loop_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             }
 
             if let Some(bad_cids) = io_corruption {
@@ -5726,17 +6060,34 @@ impl SessionParkStore {
 
             self.touch_blocks_batch(&restored_cids);
             let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.telemetry.set_last_restore_stages(RestoreStageBreakdown {
-                plan_ns,
-                io_verify_ns: io_wait_ns,
-                gdn_h2d_ns,
-                kv_h2d_ns,
-                drain_ns,
-                total_ns,
-                waves: num_waves,
-                coalesced_reads: total_coalesced,
-                blocks_restored: total_blocks,
-            });
+            self.telemetry
+                .set_last_restore_stages(RestoreStageBreakdown {
+                    plan_ns,
+                    io_verify_ns: io_wait_ns,
+                    gdn_h2d_ns,
+                    kv_h2d_ns,
+                    drain_ns,
+                    total_ns,
+                    waves: num_waves,
+                    coalesced_reads: total_coalesced,
+                    blocks_restored: total_blocks,
+                });
+            if total_nvme_bytes > 0 || total_h2d_bytes > 0 {
+                let wave_chunk_bytes =
+                    (RESTORE_WAVE_BLOCKS.max(1) * attend_slots.max(1) * full_block_bytes) as u64;
+                self.cost_shadow.record_restore_shadow(
+                    total_nvme_bytes,
+                    (total_wave_io_ns as f64) / 1.0e6,
+                    total_h2d_bytes,
+                    (kv_h2d_ns as f64) / 1.0e6,
+                    (wave_wall_ns as f64) / 1.0e6,
+                    anchor.key.len(),
+                    num_waves,
+                    wave_chunk_bytes,
+                    self.throughput.rate_bps(BlockTier::Nvme),
+                );
+                self.cost_shadow.skip_next_commit_shadow = true;
+            }
             self.commit_loaded_restore(idx, &anchor, timings);
             break Ok(anchor.key.len());
         };
@@ -5744,13 +6095,9 @@ impl SessionParkStore {
         match res {
             Ok(n) => Ok(n),
             Err(e @ EngError::BadRequest(_)) => Err(e),
-            Err(_) => self.restore_loop_step_anchor_sync(
-                stream,
-                state,
-                prompt,
-                limit,
-                layout.as_ref(),
-            ),
+            Err(_) => {
+                self.restore_loop_step_anchor_sync(stream, state, prompt, limit, layout.as_ref())
+            }
         }
     }
 
@@ -5947,17 +6294,18 @@ impl SessionParkStore {
         stream.synchronize()?;
         let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.telemetry.set_last_restore_stages(RestoreStageBreakdown {
-            plan_ns: 0,
-            io_verify_ns: 0,
-            gdn_h2d_ns,
-            kv_h2d_ns,
-            drain_ns: 0,
-            total_ns,
-            waves: 0,
-            coalesced_reads: 0,
-            blocks_restored,
-        });
+        self.telemetry
+            .set_last_restore_stages(RestoreStageBreakdown {
+                plan_ns: 0,
+                io_verify_ns: 0,
+                gdn_h2d_ns,
+                kv_h2d_ns,
+                drain_ns: 0,
+                total_ns,
+                waves: 0,
+                coalesced_reads: 0,
+                blocks_restored,
+            });
         let restored_len = anchor.key.len();
         self.commit_loaded_restore(idx, &anchor, timings);
         Ok(restored_len)
@@ -6609,6 +6957,93 @@ fn namespace_for_qwen36(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn honeycomb_cost_shadow_learns_pipelined_overlap_and_feeds_shared_estimator() {
+        let mut shadow = HoneycombCostShadow::new();
+        let bytes = 256 << 20;
+        let chunk_bytes = 32 << 20;
+
+        // Wave-overlapped restore #1: IO+verify 400 ms, H2D 200 ms, actual overlapped wall 450 ms.
+        // Serial sum = 600 ms, bottleneck = 400 ms -> max savings 200 ms, actual savings 150 ms
+        // -> empirical overlap ratio = 0.75.
+        shadow.record_restore_shadow(
+            bytes,
+            400.0,
+            bytes,
+            200.0,
+            450.0,
+            32_768,
+            8,
+            chunk_bytes,
+            DEFAULT_NVME_BPS,
+        );
+        assert_eq!(shadow.audit().observations, 1);
+
+        let ctx = OverlapContext {
+            backend: HoneycombCostShadow::overlap_backend(),
+            size_bucket: PayloadSizeBucket::of_bytes(bytes),
+            contended: false,
+        };
+        let dist_ov = shadow
+            .read_dist()
+            .learned_overlap_for(ctx)
+            .expect("ReadDistributionTracker must record pipelined overlap");
+        assert!(
+            (dist_ov - 0.75).abs() < 1e-6,
+            "expected learned overlap 0.75, got {dist_ov}"
+        );
+
+        let est_ov = shadow
+            .estimator()
+            .learned_overlap_ratio(TransferChannel::NvmeRead, bytes);
+        assert!(
+            (est_ov - 0.25).abs() < 1e-6,
+            "shared ResourceCostEstimator must learn 0.25 exposed-latency reduction (150/600), got {est_ov}"
+        );
+
+        // Wave-overlapped restore #2 at matching rate: out-of-sample prediction must cover 450 ms
+        // and keep MAPE low once calibrated.
+        shadow.record_restore_shadow(
+            bytes,
+            400.0,
+            bytes,
+            200.0,
+            450.0,
+            32_768,
+            8,
+            chunk_bytes,
+            DEFAULT_NVME_BPS,
+        );
+        assert_eq!(shadow.audit().observations, 2);
+        assert!(shadow.audit().conservative_coverage() >= 0.5);
+
+        // Shared ResourceCostEstimator must now serve calibrated NVMe restore estimates directly.
+        let mut est = shadow.estimator().clone();
+        est.sync_from_phase_throughput(
+            crate::family::mem::phase_residency::PhaseThroughput {
+                prefill_tok_s: 4_000.0,
+                decode_tok_s: 80.0,
+            },
+            1.0,
+        );
+        let kv_eval = est
+            .estimate_kv_restore(
+                crate::family::mem::resource_cost::KvRestoreRequest {
+                    total_prompt_tokens: 32_768,
+                    ram_best_len: 0,
+                    candidate_key_len: 32_768,
+                    snapshot_bytes: bytes,
+                    temporary_stage_bytes: 32 << 20,
+                    contention: ContentionState::Idle,
+                },
+                1.0,
+            )
+            .expect("calibrated Honeycomb shadow estimator must evaluate KvRestore");
+        assert!(kv_eval.confidence.sample_count >= 2);
+        assert!(kv_eval.expected_latency_ms > 200.0);
+        assert!(kv_eval.conservative_latency_ms >= kv_eval.expected_latency_ms);
+    }
 
     fn test_ns_and_ident() -> (CausalChunkNamespace, ParkIdentity) {
         let model = [1u8; 32];
@@ -9477,7 +9912,11 @@ mod tests {
                     .collect())
             })
             .unwrap();
-        assert_eq!(healed, tpt.len(), "healed TurnPreThink must restore in full");
+        assert_eq!(
+            healed,
+            tpt.len(),
+            "healed TurnPreThink must restore in full"
+        );
 
         store.clear_all_anchors_for_test();
         assert_eq!(store.chunk_refcount_len(), 0);
@@ -9688,7 +10127,10 @@ mod tests {
                 assert_eq!(loaded[1].1, vec![12u8; full_block_bytes]);
                 assert_eq!(loaded[2].1, vec![16u8; full_block_bytes]);
                 assert_eq!(loaded[3].1, vec![18u8; full_block_bytes]);
-                assert_eq!(anchor.local_window_kv, vec![local_290_a.clone(), local_290_b.clone()]);
+                assert_eq!(
+                    anchor.local_window_kv,
+                    vec![local_290_a.clone(), local_290_b.clone()]
+                );
                 assert_eq!(anchor.gdn.buffers, vec![conv_290.clone()]);
                 Ok(loaded
                     .iter()
@@ -9704,7 +10146,10 @@ mod tests {
             .restore_longest_prefix(&prompt_3, prompt_3.len() - 1, |anchor, loaded| {
                 assert!(loaded.is_empty());
                 assert_eq!(anchor.key.as_ref(), k1.as_slice());
-                assert_eq!(anchor.local_window_kv, vec![local_40_a.clone(), local_40_b.clone()]);
+                assert_eq!(
+                    anchor.local_window_kv,
+                    vec![local_40_a.clone(), local_40_b.clone()]
+                );
                 assert_eq!(anchor.gdn.buffers, vec![conv_40.clone()]);
                 Ok(Vec::new())
             })
@@ -9805,32 +10250,90 @@ mod tests {
         // 1. Three-way pool preference parser: unset/auto -> Auto, 0/false/off/no -> ForceSerial,
         // 1/true/on/yes -> ForcePooled, invalid values rejected.
         assert_eq!(
-            parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", None, "FIFI_RAON_MAX_SEQS", None, 4, 16)
-                .unwrap(),
+            parse_pool_preference(
+                "FIFI_RAON_POOLED_SESSIONS",
+                None,
+                "FIFI_RAON_MAX_SEQS",
+                None,
+                4,
+                16
+            )
+            .unwrap(),
             PoolPreference::Auto(4)
         );
         assert_eq!(
-            parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some("auto"), "FIFI_RAON_MAX_SEQS", Some("8"), 4, 16)
-                .unwrap(),
+            parse_pool_preference(
+                "FIFI_RAON_POOLED_SESSIONS",
+                Some("auto"),
+                "FIFI_RAON_MAX_SEQS",
+                Some("8"),
+                4,
+                16
+            )
+            .unwrap(),
             PoolPreference::Auto(8)
         );
         for off in ["0", "false", "FALSE", "off", "no"] {
             assert_eq!(
-                parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some(off), "FIFI_RAON_MAX_SEQS", None, 4, 16)
-                    .unwrap(),
+                parse_pool_preference(
+                    "FIFI_RAON_POOLED_SESSIONS",
+                    Some(off),
+                    "FIFI_RAON_MAX_SEQS",
+                    None,
+                    4,
+                    16
+                )
+                .unwrap(),
                 PoolPreference::ForceSerial
             );
         }
         for on in ["1", "TRUE", "yes", "on"] {
             assert_eq!(
-                parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some(on), "FIFI_RAON_MAX_SEQS", Some("6"), 4, 16)
-                    .unwrap(),
+                parse_pool_preference(
+                    "FIFI_RAON_POOLED_SESSIONS",
+                    Some(on),
+                    "FIFI_RAON_MAX_SEQS",
+                    Some("6"),
+                    4,
+                    16
+                )
+                .unwrap(),
                 PoolPreference::ForcePooled(6)
             );
         }
-        assert!(parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some("maybe"), "FIFI_RAON_MAX_SEQS", None, 4, 16).is_err());
-        assert!(parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", None, "FIFI_RAON_MAX_SEQS", Some("0"), 4, 16).is_err());
-        assert!(parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", None, "FIFI_RAON_MAX_SEQS", Some("17"), 4, 16).is_err());
+        assert!(
+            parse_pool_preference(
+                "FIFI_RAON_POOLED_SESSIONS",
+                Some("maybe"),
+                "FIFI_RAON_MAX_SEQS",
+                None,
+                4,
+                16
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pool_preference(
+                "FIFI_RAON_POOLED_SESSIONS",
+                None,
+                "FIFI_RAON_MAX_SEQS",
+                Some("0"),
+                4,
+                16
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pool_preference(
+                "FIFI_RAON_POOLED_SESSIONS",
+                None,
+                "FIFI_RAON_MAX_SEQS",
+                Some("17"),
+                4,
+                16
+            )
+            .is_err()
+        );
 
         // 2. Hardware + post-weight VRAM admission check (not SM80+ alone).
         let rtx3090 = ScopedAutoPoolInput {
