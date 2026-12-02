@@ -48,7 +48,7 @@ use crate::family::kv_ring::KvRing;
 use crate::family::spec::{AttentionKind, NEMOTRON_BOLT_E4B};
 use crate::kernels::cuda::DeviceRange;
 use crate::kernels::cuda::prefill::attn_prefill::{
-    WideAttention, WideCall, WideGeometry, WideLoad,
+    WideAttention, WideBlockTable, WideCall, WideGeometry, WideLoad,
 };
 use crate::kernels::cuda::prefill::dense_chunk_gemm::DenseChunkGemm;
 use crate::kernels::cuda::prefill::gemm_q::{dense_gemm_q_serves, dense_takes};
@@ -2779,6 +2779,28 @@ impl Bolt {
                         )?;
                     }
                     self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, m * kv_rows * 4);
+                    let wide_call = WideCall::new(
+                        pool.layer_plane_buffers(g_idx)?,
+                        sc.q_normed.buf.range(0, m * q_rows * 4)?,
+                        sc.ctx_out.buf.range(0, m * q_rows * 4)?,
+                        m,
+                        *pos,
+                    )
+                    .with_cells(pool.shape().cells())
+                    .with_block_table(WideBlockTable {
+                        block_table: handle.device_table_range()?,
+                        max_blocks: seq_cow.max_blocks,
+                        status: Some(sc.status.range(0, 4)?),
+                    });
+                    if WideAttention::try_attend(
+                        self.wide_prefill.as_ref(),
+                        m > 1,
+                        ctx,
+                        stream,
+                        wide_call,
+                    )? {
+                        return Ok(());
+                    }
                     return ctx.kv8_bt_prefill(
                         stream,
                         Kv8BtPrefillCall {

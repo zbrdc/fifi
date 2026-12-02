@@ -41,13 +41,32 @@ struct D512Raw {
     float ks[2], vs[2];
 };
 
+template <bool Paged>
 __device__ inline void d512_load_raw(const Args &a, const Block &b,
                                      const inference_cuda_attn_kv_pair &views, int kvh,
-                                     int base, D512Raw &r) {
+                                     int base, D512Raw &r, int *invalid_flag) {
     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
     r = D512Raw{};
     if (base + j >= b.k_end) return;  // beyond the split: zero codes, zero scales
-    const int row = cache_row(a, b.first, base + j);
+    int row;
+    if constexpr (Paged) {
+        const int pos = b.first + base + j;
+        if (pos > b.max_p || (a.window > 0 && pos <= (a.p0 + b.t0) - a.window)) return;
+        const int lb = pos >> 7;
+        if (lb < 0 || lb >= a.max_blocks) {
+            if (lane == 0) atomicOr(invalid_flag, 1);
+            return;
+        }
+        const unsigned int phys = a.block_table[lb];
+        if (phys == 0u || ((unsigned long long)phys + 1ULL) * 128ULL > (unsigned long long)a.cache_rows) {
+            if (lane == 0) atomicOr(invalid_flag, 1);
+            return;
+        }
+        row = (int)(phys << 7) | (pos & 127);
+    } else {
+        (void)invalid_flag;
+        row = cache_row(a, b.first, base + j);
+    }
     const unsigned char *kp = (const unsigned char *)views.k.payload +
                               (size_t)row * views.k.payload_time_stride_bytes +
                               (size_t)kvh * views.k.payload_head_stride_bytes + 8 * lane;
@@ -107,6 +126,7 @@ __device__ inline void d512_store_stage(const D512Raw &r, bool k_signed, bool v_
 }
 #endif
 
+template <bool Paged>
 __global__ void __launch_bounds__(kD512Threads, 1)
     attn_prefill_part_q8_d512_k(Args a, inference_cuda_attn_kv_pair views) {
 #if __CUDA_ARCH__ >= 800
@@ -115,6 +135,12 @@ __global__ void __launch_bounds__(kD512Threads, 1)
         return;  // no partial
     }
     extern __shared__ __align__(16) unsigned char d512smem[];
+    __shared__ int paged_invalid;
+    if constexpr (Paged) {
+        if (threadIdx.x == 0) paged_invalid = 0;
+        __syncthreads();
+    }
+    int *const invalid_flag = Paged ? &paged_invalid : nullptr;
     const int q_tiles = (a.m + kQTile - 1) / kQTile;
     const int tile = q_tiles - 1 - (int)blockIdx.x, kvh = blockIdx.y, s = blockIdx.z;
     Block b;
@@ -168,7 +194,7 @@ __global__ void __launch_bounds__(kD512Threads, 1)
     D512Raw raw;
     const bool has_tile = b.k_begin < b.k_end && b.first + b.k_begin <= b.max_p;
     if (has_tile) {
-        d512_load_raw(a, b, views, kvh, b.k_begin, raw);
+        d512_load_raw<Paged>(a, b, views, kvh, b.k_begin, raw, invalid_flag);
         d512_store_stage(raw, k_signed, v_signed, d512smem);
     }
     __syncthreads();
@@ -178,7 +204,7 @@ __global__ void __launch_bounds__(kD512Threads, 1)
          base += kD512KeyTile, ++n) {
         const int next = base + kD512KeyTile;
         const bool more = next < b.k_end && b.first + next <= b.max_p;
-        if (more) d512_load_raw(a, b, views, kvh, next, raw);  // in flight during the MMAs
+        if (more) d512_load_raw<Paged>(a, b, views, kvh, next, raw, invalid_flag);  // in flight during the MMAs
         const unsigned kst = stages + (n & 1) * kD512StageBytes, vst = kst + kD512PlaneBytes;
 
         /* This dim part's S over 16 keys: 4 k16 steps x 2 n8 key blocks. */
@@ -300,6 +326,22 @@ __global__ void __launch_bounds__(kD512Threads, 1)
             d512_store_stage(raw, k_signed, v_signed,
                              d512smem + ((n + 1) & 1) * kD512StageBytes);
         __syncthreads();  // tile n + 1 visible; this stage and the exchange free
+    }
+
+    if constexpr (Paged) {
+        if (paged_invalid != 0) {
+            if (threadIdx.x == 0 && a.status != NULL) {
+                atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
+            }
+            m_run[0] = NAN;
+            m_run[1] = NAN;
+            l_run[0] = NAN;
+            l_run[1] = NAN;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) o[j][e] = NAN;
+        }
     }
 
     /* The partial cell: rows r0 and r1 of the tile, stats once per row, 64 dims per warp. */

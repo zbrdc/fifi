@@ -36,8 +36,9 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::prefill::attn_prefill::{
-    AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw, attn_prefill_d512_supported,
-    attn_prefill_f16_group4_supported, attn_prefill_launch, attn_prefill_q8_d256_supported,
+    AttnBlockTableRaw, AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw, attn_prefill_d512_supported,
+    attn_prefill_f16_group4_supported, attn_prefill_launch, attn_prefill_paged_launch,
+    attn_prefill_q8_d256_supported,
 };
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, MAX_ROWS, MAX_TOKENS};
 use crate::tensor::Dtype;
@@ -1214,6 +1215,14 @@ fn raw_kv<'b>(ctx: &CudaContext, view: &AttnKvView<'b>) -> Result<AttnKvRaw<'b>,
     })
 }
 
+/// Block-table descriptor for paged `head_dim = 512` prefill over 128-token KV8 slab blocks.
+pub(crate) struct AttnBlockTable<'a> {
+    /// Device `u32[max_blocks]` physical block IDs (`0` is reserved `NULL_BLOCK`).
+    pub(crate) block_table: DeviceRange<'a>,
+    /// Logical capacity of `block_table` in 128-token blocks (`>= 1`).
+    pub(crate) max_blocks: usize,
+}
+
 impl CudaContext {
     /// Queues the chunked-prefill attention of `call` on `stream`: the part kernel (one
     /// partial per query row per active split; on sm_80 and later the head_dim-quarter
@@ -1245,6 +1254,142 @@ impl CudaContext {
         call: AttnPrefillCall<'_>,
     ) -> Result<(), EngError> {
         self.attn_prefill_enqueue(stream, call, AttnPrefillLaunch::Full)
+    }
+
+    /// Queues paged `head_dim = 512` chunked-prefill attention over 128-token KV8 slab blocks
+    /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
+    /// [`Self::attn_prefill`].
+    pub(crate) fn attn_prefill_paged(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrefillCall<'_>,
+        paged: AttnBlockTable<'_>,
+    ) -> Result<(), EngError> {
+        const BLOCK_TOKENS: usize = 128;
+        if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM {
+            return Err(rule(
+                "paged",
+                &format!("paged prefill requires head_dim {CPF_ATTN_WIDE_HEAD_DIM}"),
+            ));
+        }
+        if call.span.window != 0 || call.span.ring != 0 {
+            return Err(rule("paged", "paged prefill requires zero window and ring"));
+        }
+        if paged.max_blocks == 0 {
+            return Err(rule("paged", "max_blocks must be >= 1"));
+        }
+        if call.shape.cache_rows < BLOCK_TOKENS
+            || !call.shape.cache_rows.is_multiple_of(BLOCK_TOKENS)
+        {
+            return Err(rule(
+                "paged",
+                "physical slab cache_rows must be a positive multiple of 128",
+            ));
+        }
+        check_storage(call.storage, call.shape.head_dim)?;
+        if !matches!(call.storage, AttnKvStorage::Q8Affine { .. }) || call.kv_views.is_none() {
+            return Err(rule(
+                "kv_views",
+                "paged prefill requires Q8 affine KV plane views",
+            ));
+        }
+        self.ensure_usable()?;
+        let mut ints = check_shape_mode(&call.shape, call.q_tile, true, call.storage)?;
+        let logical_end = usize::try_from(call.shape.p0)
+            .ok()
+            .and_then(|p0| p0.checked_add(call.shape.m))
+            .ok_or_else(|| rule("p0", "p0 + m overflows"))?;
+        let logical_cap = paged
+            .max_blocks
+            .checked_mul(BLOCK_TOKENS)
+            .ok_or_else(|| rule("paged", "max_blocks * 128 overflows"))?;
+        if logical_end > logical_cap {
+            return Err(rule(
+                "p0",
+                &format!("p0 + m is {logical_end}, above paged capacity {logical_cap}"),
+            ));
+        }
+        ints.ld = if call.proj.is_some() { ints.ld } else { 0 };
+        check_span_split(&call)?;
+        if call.split.max_splits.saturating_mul(call.split.min_keys) < logical_end {
+            return Err(rule(
+                "wide split",
+                &format!(
+                    "paged wide prefill needs max_splits * min_keys >= {logical_end}, got {} * {}",
+                    call.split.max_splits, call.split.min_keys
+                ),
+            ));
+        }
+        let bytes = cpf_attn_part_bytes(geometry(&call.shape), plan_of(&call.split))?;
+        if bytes > CPF_ATTN_PART_CAP {
+            return Err(EngError::MemoryPlan(format!(
+                "attn_prefill: part cap: paged partials need {bytes} bytes, above {CPF_ATTN_PART_CAP}"
+            )));
+        }
+        let need = needs(&call)?;
+        check_fit(&call, &need)?;
+        check_apart(&call, &need)?;
+        let table_bytes = paged
+            .max_blocks
+            .checked_mul(4)
+            .ok_or_else(|| rule("paged", "block_table byte length overflows"))?;
+        require_fit("block_table", &paged.block_table, table_bytes, 4)?;
+        let bt_claim = Claim::of("block_table", &paged.block_table, table_bytes);
+        require_apart(&bt_claim, &Claim::of("out", &call.out, need.out))?;
+        require_apart(&bt_claim, &Claim::of("part", &call.part, need.part))?;
+        if let Some(status) = &call.status {
+            require_apart(&bt_claim, &Claim::of("status", status, 4))?;
+        }
+        check_kv_views(self, &call, &need)?;
+        self.check_wide_device()?;
+        ints.max_splits = to_int("max_splits", call.split.max_splits)?;
+        ints.min_keys = to_int("min_keys", call.split.min_keys)?;
+        ints.window = 0;
+        ints.ring = 0;
+        let max_blocks = to_int("max_blocks", paged.max_blocks)?;
+        let (q, k_cache, v_cache, part, out, block_table) = (
+            self.raw_range(&call.q)?,
+            self.raw_range(&call.k_cache)?,
+            self.raw_range(&call.v_cache)?,
+            self.raw_range(&call.part)?,
+            self.raw_range(&call.out)?,
+            self.raw_range(&paged.block_table)?,
+        );
+        let proj = call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?;
+        let status = call
+            .status
+            .as_ref()
+            .map(|r| self.raw_range(r))
+            .transpose()?;
+        let sinks = call.sinks.as_ref().map(|r| self.raw_range(r)).transpose()?;
+        let kv_views = match call.kv_views.as_ref() {
+            Some([k, v]) => Some([raw_kv(self, k)?, raw_kv(self, v)?]),
+            None => None,
+        };
+        let scale = call.scale;
+        self.launch_on(stream, move |raw| {
+            attn_prefill_paged_launch(
+                raw,
+                AttnPrefillRaw {
+                    q,
+                    proj,
+                    k_cache,
+                    v_cache,
+                    kv_views,
+                    part,
+                    out,
+                    status,
+                    sinks,
+                    ints,
+                    scale,
+                },
+                AttnBlockTableRaw {
+                    block_table,
+                    max_blocks,
+                    block_tokens: BLOCK_TOKENS as c_int,
+                },
+            )
+        })
     }
 
     /// Explicit sink-aware decode correctness path; default resident dispatch is unchanged.
@@ -1552,7 +1697,7 @@ fn i64_int(name: &str, value: i64) -> Result<c_int, EngError> {
 }
 
 mod wide;
-pub(crate) use wide::{WideAttention, WideCall, WideGeometry, WideLoad};
+pub(crate) use wide::{WideAttention, WideBlockTable, WideCall, WideGeometry, WideLoad};
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod tests;
@@ -1572,3 +1717,7 @@ mod storage_tests;
 #[cfg(all(test, feature = "native-cuda"))]
 #[path = "attn_prefill/kv_view_tests.rs"]
 mod kv_view_tests;
+
+#[cfg(all(test, feature = "native-cuda"))]
+#[path = "attn_prefill/wide_paged_tests.rs"]
+mod wide_paged_tests;

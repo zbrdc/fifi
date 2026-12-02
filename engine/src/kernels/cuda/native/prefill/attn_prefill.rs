@@ -150,6 +150,21 @@ const _: () = assert!(
         && offset_of!(AttnPrefillArgsRaw, kv_views) == 152
 );
 
+#[repr(C)]
+struct AttnBlockTableC {
+    block_table: *const c_void,
+    max_blocks: c_int,
+    block_tokens: c_int,
+}
+
+const _: () = assert!(
+    size_of::<AttnBlockTableC>() == 16
+        && align_of::<AttnBlockTableC>() == 8
+        && offset_of!(AttnBlockTableC, block_table) == 0
+        && offset_of!(AttnBlockTableC, max_blocks) == 8
+        && offset_of!(AttnBlockTableC, block_tokens) == 12
+);
+
 unsafe extern "C" {
     #[link_name = "inference_cuda_attn_prefill_part_floats"]
     fn attn_prefill_part_floats_raw(
@@ -168,6 +183,13 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_attn_prefill_launch"]
     fn attn_prefill_launch_raw(
         args: *const AttnPrefillArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_attn_prefill_paged_launch"]
+    fn attn_prefill_paged_launch_raw(
+        args: *const AttnPrefillArgsRaw,
+        paged: *const AttnBlockTableC,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -733,6 +755,56 @@ pub(in crate::kernels::cuda) fn attn_prefill_launch(
             }
         }
     };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct AttnBlockTableRaw<'a> {
+    pub(in crate::kernels::cuda) block_table: RawRange<'a>,
+    pub(in crate::kernels::cuda) max_blocks: c_int,
+    pub(in crate::kernels::cuda) block_tokens: c_int,
+}
+
+pub(in crate::kernels::cuda) fn attn_prefill_paged_launch(
+    stream: &RawStream,
+    io: AttnPrefillRaw<'_>,
+    paged: AttnBlockTableRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let need = needs(&io)?;
+    check_attn(&io)?;
+    if paged.max_blocks < 1 || paged.block_tokens != 128 {
+        return Err(invalid_argument());
+    }
+    let table_bytes = product(&[size(paged.max_blocks)?, 4])?;
+    if paged.block_table.bytes() < table_bytes || !paged.block_table.offset().is_multiple_of(4) {
+        return Err(invalid_argument());
+    }
+    let bt_span = Span::of(&paged.block_table, table_bytes);
+    let out = Span::of(&io.out, need.out);
+    let part = Span::of(&io.part, need.part);
+    if !bt_span.apart(&out)
+        || !bt_span.apart(&part)
+        || io
+            .status
+            .as_ref()
+            .is_some_and(|s| !bt_span.apart(&Span::of(s, 4)))
+    {
+        return Err(invalid_argument());
+    }
+    let views = c_views(&io)?;
+    let args = c_args(&io, views.as_ref());
+    let c_paged = AttnBlockTableC {
+        block_table: paged.block_table.address().cast_const(),
+        max_blocks: paged.max_blocks,
+        block_tokens: paged.block_tokens,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_attn` proved every `io` range inside its live allocation, large enough,
+    // aligned, and disjoint from `out`/`part`/`status`. Above we proved `paged.block_table` is
+    // 4-byte aligned, covers `max_blocks * 4` bytes inside its live allocation, and is disjoint
+    // from all writable outputs (`out`, `part`, `status`). `args`, `views`, and `c_paged` live
+    // across the synchronous enqueue call and the C entry copies them into kernel parameters.
+    let status =
+        unsafe { attn_prefill_paged_launch_raw(&args, &c_paged, stream.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 

@@ -49,10 +49,12 @@ struct Args {
     const float *sinks; // NULL or raw per-query-head logits
     const __half *k_cache;
     const __half *v_cache;
+    const unsigned int *block_table;  // NULL (contiguous) or device u32[max_blocks]
     float *part;
     float *out;
     int *status;
     int ld, p0, m, n_head, n_kv_head, head_dim, cache_rows, max_splits, min_keys, window, ring;
+    int max_blocks, block_tokens;
     float scale;
     int mode, key_origin, key_rows, part_index;  // 0 full, 1 segment part, 2 all-slot combine
 };
@@ -115,6 +117,11 @@ __device__ inline int cache_row(const Args &a, int first, int i) {
  * once; the caller's writes (or their absence) are the callers'. */
 __device__ inline bool bounds_ok(const Args &a) {
     const long long end = (long long)a.p0 + a.m;
+    if (a.block_table != NULL) {
+        if (a.max_blocks < 1 || a.block_tokens != 128 || a.cache_rows < a.block_tokens)
+            return false;
+        return a.p0 >= 0 && a.m >= 1 && end <= (long long)a.max_blocks * a.block_tokens;
+    }
     if (a.p0 < 0 || a.m < 1 || end > (a.mode == 0 && a.ring == 0 ? a.cache_rows : kMaxRows)) return false;
     return a.mode != 1 ||
            (a.key_origin >= 0 && a.key_rows > 0 && a.key_rows <= a.cache_rows &&
@@ -807,10 +814,18 @@ bool d512_views(const inference_cuda_attn_kv_pair &views, const inference_cuda_a
 
 /* The wrapper mirrors every rule here, so the native entry cannot return INVALID_ARGUMENT
  * (which would latch the backend); a C caller gets the same refusal before any launch. */
-bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false) {
+bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false,
+           const inference_cuda_attn_block_table *paged = NULL) {
     if (a == NULL || a->q == NULL || a->part == NULL || a->out == NULL ||
         a->k_cache == NULL || a->v_cache == NULL)
         return false;
+    if (paged != NULL) {
+        if (segmented || paged->block_table == NULL || !aligned_to(paged->block_table, 4) ||
+            paged->max_blocks < 1 || paged->block_tokens != 128 || a->head_dim != kD512 ||
+            a->window != 0 || a->ring != 0 || a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW ||
+            a->cache_rows < paged->block_tokens || a->cache_rows % paged->block_tokens != 0)
+            return false;
+    }
     const bool tagged = a->kv_mode == INFERENCE_CUDA_PREFILL_KV_VIEW;
     if (tagged ? (a->kv_views == NULL || !aligned_to(a->kv_views, alignof(inference_cuda_attn_kv_pair)))
                : (a->kv_mode != INFERENCE_CUDA_PREFILL_KV_FP16 || a->kv_views != NULL))
@@ -829,8 +844,10 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false) {
     const bool ring_ok = a->window >= 0 && a->ring >= 0 &&
                          (a->ring == 0 || (a->window > 0 && a->ring <= a->cache_rows &&
                                            (long long)a->ring >= (long long)a->window + a->m - 1));
-    const bool bounds = a->p0 >= 0 && (long long)a->p0 + a->m <=
-                        (segmented || a->ring > 0 ? kMaxRows : a->cache_rows);
+    const long long logical_limit =
+        paged != NULL ? (long long)paged->max_blocks * paged->block_tokens
+                      : (segmented || a->ring > 0 ? (long long)kMaxRows : (long long)a->cache_rows);
+    const bool bounds = a->p0 >= 0 && (long long)a->p0 + a->m <= logical_limit;
     const bool plan = a->max_splits >= 1 && a->max_splits <= kMaxSplits &&
                       a->min_keys >= kTile && a->min_keys % kTile == 0 &&
                       a->min_keys <= kMaxMinKeys;
@@ -857,11 +874,14 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false) {
         return false;
     if (a->head_dim == kD512 && !d512_views(views, *a)) return false;
     /* The fixed-stride split plan of head_dim 512 must reach the last key a tile can see: the cache
-     * rows, or the window, one tile of rows and the stride the first visible key is rounded down by. */
+     * rows (or the call's logical end when paged), or the window, one tile of rows and the stride
+     * the first visible key is rounded down by. */
+    const long long required_reach =
+        paged != NULL ? (long long)a->p0 + a->m
+                      : (a->window > 0 ? (long long)a->window + kQTile + a->min_keys - 1
+                                       : (long long)a->cache_rows);
     if (a->head_dim == kD512 && !segmented &&
-        (long long)a->max_splits * a->min_keys <
-            (a->window > 0 ? (long long)a->window + kQTile + a->min_keys - 1
-                           : (long long)a->cache_rows))
+        (long long)a->max_splits * a->min_keys < required_reach)
         return false;
     /* Uniform q8: both planes q8 with matching group geometry. Mixed ("q8k"):
      * K q8, V f16. */
@@ -1439,16 +1459,28 @@ D512Arm d512_arm(int device) {
     arm.err = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     if (arm.err == cudaSuccess)
         arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
-    cudaFuncAttributes attr = {};
-    if (arm.err == cudaSuccess) arm.err = cudaFuncGetAttributes(&attr, attn_prefill_part_q8_d512_k);
+    cudaFuncAttributes attr_linear = {}, attr_paged = {};
+    if (arm.err == cudaSuccess)
+        arm.err = cudaFuncGetAttributes(&attr_linear, attn_prefill_part_q8_d512_k<false>);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaFuncGetAttributes(&attr_paged, attn_prefill_part_q8_d512_k<true>);
     if (arm.err != cudaSuccess) return arm;
-    arm.ok = attn_prefill_plan::d512_available(attr.ptxVersion, limit > 0 ? size_t(limit) : 0,
-                                               attr.sharedSizeBytes, kD512SmemBytes,
-                                               device_threads, attr.maxThreadsPerBlock);
-    if (arm.ok)
-        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_d512_k,
+    const bool linear_ok = attn_prefill_plan::d512_available(
+        attr_linear.ptxVersion, limit > 0 ? size_t(limit) : 0, attr_linear.sharedSizeBytes,
+        kD512SmemBytes, device_threads, attr_linear.maxThreadsPerBlock);
+    const bool paged_ok = attn_prefill_plan::d512_available(
+        attr_paged.ptxVersion, limit > 0 ? size_t(limit) : 0, attr_paged.sharedSizeBytes,
+        kD512SmemBytes, device_threads, attr_paged.maxThreadsPerBlock);
+    arm.ok = linear_ok && paged_ok;
+    if (arm.ok) {
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_d512_k<false>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        kD512SmemBytes);
+        if (arm.err == cudaSuccess)
+            arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_d512_k<true>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           kD512SmemBytes);
+    }
     if (arm.err == cudaSuccess) arms.emplace(device, arm);
     return arm;
 }
@@ -1472,8 +1504,14 @@ static Failure enqueue_q8_d512(const Args &k, inference_cuda_attn_kv_pair views,
     if (!failure.ok()) return failure;
     if (k.mode != 2) {
         const int q_tiles = (k.m + kQTile - 1) / kQTile;
-        attn_prefill_part_q8_d512_k<<<dim3(q_tiles, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits),
-                                      kD512Threads, kD512SmemBytes, (cudaStream_t)stream>>>(k, views);
+        const dim3 grid(q_tiles, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits);
+        if (k.block_table != NULL) {
+            attn_prefill_part_q8_d512_k<true>
+                <<<grid, kD512Threads, kD512SmemBytes, (cudaStream_t)stream>>>(k, views);
+        } else {
+            attn_prefill_part_q8_d512_k<false>
+                <<<grid, kD512Threads, kD512SmemBytes, (cudaStream_t)stream>>>(k, views);
+        }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
     if (failure.ok() && k.mode != 1) {
@@ -1677,6 +1715,26 @@ extern "C" int inference_cuda_attn_prefill_launch(const inference_cuda_attn_pref
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const Args k = to_args(a);
+        const Failure failure = enqueue(k, stream, a->kv_views);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_paged_launch(
+    const inference_cuda_attn_prefill_args *a, const inference_cuda_attn_block_table *paged,
+    void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (paged == NULL || !valid(a, false, paged)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Args k = to_args(a);
+        k.block_table = paged->block_table;
+        k.max_blocks = paged->max_blocks;
+        k.block_tokens = paged->block_tokens;
         const Failure failure = enqueue(k, stream, a->kv_views);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

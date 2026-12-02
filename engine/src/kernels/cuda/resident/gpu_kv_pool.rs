@@ -354,6 +354,15 @@ impl GpuKvBlockPool {
             .as_slab()
     }
 
+    /// Returns the four underlying slab device buffers (`[k_codes, k_scales, v_codes, v_scales]`)
+    /// for `layer`, suitable for passing into paged `WideAttention`.
+    pub(crate) fn layer_plane_buffers(&self, layer: usize) -> Result<[&DeviceBuffer; 4], EngError> {
+        let slab = self.layers.get(layer).ok_or_else(|| {
+            EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
+        })?;
+        Ok([&slab.k_codes, &slab.k_scales, &slab.v_codes, &slab.v_scales])
+    }
+
     pub(crate) fn total_vram_bytes(&self) -> usize {
         self.layers.iter().map(GpuKvLayerSlab::vram_bytes).sum()
     }

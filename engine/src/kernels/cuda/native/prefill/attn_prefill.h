@@ -189,6 +189,23 @@ int inference_cuda_attn_prefill_f16_group4_supported(int *out_supported);
 int inference_cuda_attn_prefill_launch(const inference_cuda_attn_prefill_args *args,
                                        void *stream, int *out_stage);
 
+/* Block-table descriptor for paged Q8 prefill (`inference_cuda_attn_prefill_paged_launch`).
+ * Logical key position `pos` maps to physical slab row
+ * `(block_table[pos / block_tokens] * block_tokens) + (pos % block_tokens)` inside the
+ * Q8 affine KV planes (`cache_rows` physical slab rows = `total_blocks * block_tokens`).
+ * Block 0 (`NULL_BLOCK`) or any entry whose physical block exceeds `cache_rows` is invalid:
+ * the kernel skips the invalid global load, ORs `INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION`
+ * into `*args->status` when non-null, and poisons the affected outputs to `NaN`. */
+typedef struct inference_cuda_attn_block_table {
+    const unsigned int *block_table; /* device u32[max_blocks], 4-byte aligned */
+    int max_blocks;                  /* >= 1 */
+    int block_tokens;                /* must be 128 */
+} inference_cuda_attn_block_table;
+
+int inference_cuda_attn_prefill_paged_launch(const inference_cuda_attn_prefill_args *args,
+                                             const inference_cuda_attn_block_table *paged,
+                                             void *stream, int *out_stage);
+
 /* Bounded staging: cache_rows is the physical stage extent, p0 stays absolute, window
  * and ring must be zero, max_splits is N total segment slots (partials <=64MiB).
  * PART reads stage rows 0..key_rows and writes only part_index, including neutral rows
@@ -296,6 +313,13 @@ INFERENCE_CUDA_ATTN_ABI_ASSERT(sizeof(inference_cuda_attn_prefill_args) == 160 &
     offsetof(inference_cuda_attn_prefill_args, sinks) == 144 &&
     offsetof(inference_cuda_attn_prefill_args, kv_views) == 152,
     "inference_cuda_attn_prefill_args layout");
+
+INFERENCE_CUDA_ATTN_ABI_ASSERT(sizeof(inference_cuda_attn_block_table) == 16 &&
+    INFERENCE_CUDA_ATTN_ABI_ALIGNOF(inference_cuda_attn_block_table) == 8 &&
+    offsetof(inference_cuda_attn_block_table, block_table) == 0 &&
+    offsetof(inference_cuda_attn_block_table, max_blocks) == 8 &&
+    offsetof(inference_cuda_attn_block_table, block_tokens) == 12,
+    "inference_cuda_attn_block_table layout");
 
 #undef INFERENCE_CUDA_ATTN_ABI_ALIGNOF
 #undef INFERENCE_CUDA_ATTN_ABI_ASSERT

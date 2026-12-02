@@ -10,9 +10,9 @@
 //! virtual head reads the one real head.
 
 use super::{
-    AttnKvView, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CPF_ATTN_WIDE_HEAD_DIM,
-    CpfAttnGeometry, CpfAttnPlan, CpfAttnSpan, cpf_attn_part_bytes, cpf_attn_wide_split,
-    kv8_plane_view, rule,
+    AttnBlockTable, AttnKvView, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE,
+    CPF_ATTN_WIDE_HEAD_DIM, CpfAttnGeometry, CpfAttnPlan, CpfAttnSpan, cpf_attn_part_bytes,
+    cpf_attn_wide_split, kv8_plane_view, rule,
 };
 use crate::EngError;
 use crate::kernels::cuda::DeviceBuffer;
@@ -194,6 +194,17 @@ pub(crate) fn wide_prefill_gate(
     ))
 }
 
+/// Optional block-table indirection for paged 128-token KV8 slabs.
+#[derive(Clone, Copy)]
+pub(crate) struct WideBlockTable<'a> {
+    /// Device `u32[max_blocks]` physical block IDs (`0` is reserved `NULL_BLOCK`).
+    pub(crate) block_table: DeviceRange<'a>,
+    /// Logical capacity of `block_table` in 128-token blocks.
+    pub(crate) max_blocks: usize,
+    /// Optional device `i32` status word receiving `BOUND_VIOLATION` on invalid block entries.
+    pub(crate) status: Option<DeviceRange<'a>>,
+}
+
 /// The planes of one layer and the rows of one call.
 pub(crate) struct WideCall<'a> {
     /// K codes, K scales, V codes and V scales.
@@ -209,6 +220,8 @@ pub(crate) struct WideCall<'a> {
     /// session sized to its request. The key split stays the geometry's, so a row's output does
     /// not depend on how many cells its session holds.
     cells: Option<usize>,
+    /// Optional block-table mapping for paged KV8 slabs.
+    paged: Option<WideBlockTable<'a>>,
 }
 
 impl<'a> WideCall<'a> {
@@ -226,12 +239,19 @@ impl<'a> WideCall<'a> {
             rows,
             p0,
             cells: None,
+            paged: None,
         }
     }
 
     /// The call over planes of `cells` cells per head.
     pub(crate) fn with_cells(mut self, cells: usize) -> Self {
         self.cells = Some(cells);
+        self
+    }
+
+    /// Routes the call through the compile-time specialized paged `d512` MMA kernel.
+    pub(crate) fn with_block_table(mut self, paged: WideBlockTable<'a>) -> Self {
+        self.paged = Some(paged);
         self
     }
 }
@@ -419,6 +439,7 @@ impl WideAttention {
                     rows,
                     p0: call.p0 + done,
                     cells: call.cells,
+                    paged: call.paged,
                 },
             )?;
             done += rows;
@@ -449,35 +470,45 @@ impl WideAttention {
             },
         )?;
         self.launches.fetch_add(1, Ordering::Relaxed);
-        ctx.attn_prefill(
-            stream,
-            AttnPrefillCall {
-                storage: views[0].layout.storage,
-                shape: AttnPrefillShape {
-                    m: call.rows,
-                    n_head: g.n_head,
-                    n_kv_head: g.virtual_kv()?,
-                    head_dim: CPF_ATTN_WIDE_HEAD_DIM,
-                    cache_rows: cells,
-                    ld: 0,
-                    p0: i64::try_from(call.p0)
-                        .map_err(|_| rule("wide rows", "the first position overflows"))?,
-                },
-                span: CpfAttnSpan::FULL,
-                split,
-                q_tile: CPF_ATTN_Q_TILE,
-                scale: g.scale,
-                q: call.q,
-                proj: None,
-                k_cache: views[0].payload,
-                v_cache: views[1].payload,
-                kv_views: Some(views),
-                part: self.part.range(0, part_bytes)?,
-                out: call.out,
-                status: None,
-                sinks: None,
+        let status = call.paged.and_then(|p| p.status);
+        let prefill_call = AttnPrefillCall {
+            storage: views[0].layout.storage,
+            shape: AttnPrefillShape {
+                m: call.rows,
+                n_head: g.n_head,
+                n_kv_head: g.virtual_kv()?,
+                head_dim: CPF_ATTN_WIDE_HEAD_DIM,
+                cache_rows: cells,
+                ld: 0,
+                p0: i64::try_from(call.p0)
+                    .map_err(|_| rule("wide rows", "the first position overflows"))?,
             },
-        )?;
+            span: CpfAttnSpan::FULL,
+            split,
+            q_tile: CPF_ATTN_Q_TILE,
+            scale: g.scale,
+            q: call.q,
+            proj: None,
+            k_cache: views[0].payload,
+            v_cache: views[1].payload,
+            kv_views: Some(views),
+            part: self.part.range(0, part_bytes)?,
+            out: call.out,
+            status,
+            sinks: None,
+        };
+        if let Some(paged) = call.paged {
+            ctx.attn_prefill_paged(
+                stream,
+                prefill_call,
+                AttnBlockTable {
+                    block_table: paged.block_table,
+                    max_blocks: paged.max_blocks,
+                },
+            )?;
+        } else {
+            ctx.attn_prefill(stream, prefill_call)?;
+        }
         Ok(())
     }
 }
