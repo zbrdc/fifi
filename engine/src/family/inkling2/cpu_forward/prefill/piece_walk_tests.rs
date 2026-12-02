@@ -141,8 +141,10 @@ fn card_runs_the_lineage_in_pieces() {
         .map(|list| list.split(',').map(|k| k.parse().unwrap()).collect())
         .unwrap_or_else(|_| vec![1]);
     for &piece in &pieces {
+        let opened = std::time::Instant::now();
         let mut model = CpuForward::open(Path::new(&dir), count + 1).unwrap();
         model.enable_cuda(0).unwrap();
+        let loaded = std::time::Instant::now();
         let vocab = model.spec.unpadded_vocab_size as usize;
         let ids = ids_of(&format!("{out}.ids"), count, vocab);
         let start = if piece == 1 { 0 } else { count - DECODE_ROWS };
@@ -152,7 +154,11 @@ fn card_runs_the_lineage_in_pieces() {
             rows: Vec::new(),
         };
         stepper.run_pieces(&ids[..start]).unwrap();
+        let pieced = std::time::Instant::now();
+        // The tail decodes one row at a time, whatever the pieces were.
+        stepper.piece = 1;
         let logits = walk::feed(&mut stepper, &ids[start..], start, HeadRows::All).unwrap();
+        let decoded = std::time::Instant::now();
         assert_eq!(logits.len(), count - start);
         let mut file = fs::File::create(format!("{out}.k{piece}")).unwrap();
         for row in &logits {
@@ -161,6 +167,12 @@ fn card_runs_the_lineage_in_pieces() {
         }
         eprintln!(
             "FIFI_INKLING_K_ROWS {piece}: vocab {vocab}, tokens {count}, positions {start}..{count} decoded one row at a time after pieces of {piece}, one logits row per position written"
+        );
+        eprintln!(
+            "FIFI_INKLING_TIMING {piece}: load {:.2} s, pieces {:.2} s over positions 0..{start}, decode {:.2} s over {start}..{count}",
+            (loaded - opened).as_secs_f32(),
+            (pieced - loaded).as_secs_f32(),
+            (decoded - pieced).as_secs_f32()
         );
     }
 }
