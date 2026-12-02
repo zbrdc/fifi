@@ -59,11 +59,6 @@ const TAIL_WINDOW_CAPACITY: usize = 32;
 /// Opt-in experimental env knob allowing healthy reads to stay concurrent during NAND write-GC
 /// degradation (`!write_healthy && read_healthy`). Defaults to `false` (conservative clamp).
 pub(crate) const GC_ALLOW_CONCURRENT_READS_VAR: &str = "FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS";
-/// Opt-in shadow-mode telemetry knob (`FIFI_COST_MODEL_SHADOW=1`, shared with
-/// `family::mem::resource_cost`): emits structured `fifi: cost_model_shadow` JSON records
-/// comparing proposed F3d decisions and predicted costs against actual outcomes and existing
-/// production decisions without changing allocation behavior.
-pub(crate) use crate::family::mem::resource_cost::COST_MODEL_SHADOW_VAR;
 
 /// Tri-state parser for `FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS` (`Some(true)` = explicit opt-in,
 /// `Some(false)` = explicit rollback, `None` = follow capability-qualified default).

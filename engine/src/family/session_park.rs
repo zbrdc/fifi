@@ -1826,14 +1826,17 @@ impl HoneycombCostShadow {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn audit(&self) -> ShadowAuditCounters {
         self.audit
     }
 
+    #[cfg(test)]
     pub(crate) fn estimator(&self) -> &ResourceCostEstimator {
         &self.estimator
     }
 
+    #[cfg(test)]
     pub(crate) fn read_dist(&self) -> &ReadDistributionTracker {
         &self.read_dist
     }
@@ -4429,6 +4432,14 @@ impl SessionParkStore {
         self.telemetry.prefix_report()
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "read-only Honeycomb cost shadow accessor for live shadow qualification"
+        )
+    )]
+    #[cfg(not(test))]
     pub(crate) fn cost_shadow(&self) -> &HoneycombCostShadow {
         &self.cost_shadow
     }
