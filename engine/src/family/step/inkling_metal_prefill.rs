@@ -36,11 +36,15 @@ use super::inkling_metal_decode::{
 
 pub(crate) const MAX_RESIDENT_PREFILL_M: usize = 64;
 
-/// Opt-in rollback switch for GPU-resident multi-row Inkling prefill (default-off until qualified).
+/// Default-on switch for GPU-resident multi-row Inkling prefill. Qualified on M4 Max (live
+/// `enginesrv` 1111 vs 111 vs 00, full-vocab KLD, cancellation/restore, zero allocation drift,
+/// flat 4x lifecycle `phys_footprint`). Set `FIFI_METAL_INKLING_RESIDENT_PREFILL=0` (or any
+/// non-true / malformed value) to roll back to the legacy grouped prefill path.
 pub(crate) fn resident_prefill_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_RESIDENT_PREFILL").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        crate::env_switch::env_allows_default_on("FIFI_METAL_INKLING_RESIDENT_PREFILL")
+    })
 }
 
 /// Independent phase/sync/traffic attribution counters for GPU-resident prefill
@@ -1302,5 +1306,68 @@ impl MetalSafetensorsProjection {
         }
         let _ = self.resident_prefill_workspace_bytes();
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resident_prefill_enabled;
+
+    #[test]
+    fn resident_prefill_env_switch_follows_fail_safe_default_on_policy() {
+        const CHILD: &str = "family::step::inkling_metal_prefill::tests::resident_prefill_env_switch_follows_fail_safe_default_on_policy";
+        if std::env::var_os("INKLING_SLICE4_SWITCH_CHILD").is_some() {
+            println!("resident_prefill={}", resident_prefill_enabled());
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary");
+        let cases: &[(Option<&str>, bool)] = &[
+            (None, true),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some(" ON "), true),
+            (Some("yes"), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("off"), false),
+            (Some(""), false),
+            (Some("maybe"), false),
+            (Some("0\r"), false),
+            (Some("flase"), false),
+        ];
+        for &(val, want) in cases {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+                .env("INKLING_SLICE4_SWITCH_CHILD", "1")
+                .env_remove("FIFI_METAL_INKLING_RESIDENT_PREFILL");
+            if let Some(v) = val {
+                cmd.env("FIFI_METAL_INKLING_RESIDENT_PREFILL", v);
+            }
+            let out = cmd.output().expect("spawn slice4 switch child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let needle = format!("resident_prefill={want}");
+            assert!(
+                out.status.success() && stdout.contains(&needle),
+                "case ({val:?}) expected {needle:?}, got status={} stdout:\n{stdout}",
+                out.status
+            );
+        }
+        // Non-UTF-8 rollback value must fail safe to disabled.
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+                .env("INKLING_SLICE4_SWITCH_CHILD", "1")
+                .env(
+                    "FIFI_METAL_INKLING_RESIDENT_PREFILL",
+                    std::ffi::OsStr::from_bytes(b"\xff"),
+                );
+            let out = cmd.output().expect("spawn non-utf8 slice4 switch child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("resident_prefill=false"),
+                "non-UTF-8 rollback failed:\n{stdout}"
+            );
+        }
     }
 }
