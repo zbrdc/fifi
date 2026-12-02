@@ -1368,6 +1368,120 @@ impl MetalSafetensorsProjection {
         !self.rel_rings.borrow().is_empty()
     }
 
+    /// Returns the active [`crate::kernels::metal::RelativeKvFormat`] of `visit_slot`'s ring.
+    pub(crate) fn relative_ring_format(
+        &self,
+        visit_slot: usize,
+    ) -> Option<crate::kernels::metal::RelativeKvFormat> {
+        self.rel_rings
+            .borrow()
+            .get(visit_slot)
+            .map(|r| r.shape.format)
+    }
+
+    /// Reads logical positions `first_pos..first_pos + count` directly from `visit_slot`'s Metal
+    /// K and V rings in canonical oldest-first raw-byte order (zero float conversion), handling
+    /// ring wraparound in at most two contiguous bulk transfers per plane.
+    pub(crate) fn read_relative_ring_raw_range(
+        &self,
+        visit_slot: usize,
+        position: usize,
+        first_pos: usize,
+        count: usize,
+        k_out: &mut [u8],
+        v_out: &mut [u8],
+    ) -> Result<(), EngError> {
+        let rings = self.rel_rings.borrow();
+        let Some(ring) = rings.get(visit_slot) else {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal raw ring read: missing visit {visit_slot}"
+            )));
+        };
+        let capacity = ring.shape.capacity;
+        let row_bytes = ring.shape.kv_heads * ring.shape.format.head_bytes();
+        let need_bytes = count.checked_mul(row_bytes).ok_or_else(|| {
+            EngError::MemoryPlan("Inkling Metal raw ring read byte size overflows".into())
+        })?;
+        if k_out.len() != need_bytes || v_out.len() != need_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal raw ring read visit {visit_slot}: buffer len ({}, {}) != expected {need_bytes}",
+                k_out.len(),
+                v_out.len()
+            )));
+        }
+        let oldest = position.saturating_sub(capacity);
+        if first_pos < oldest || first_pos.saturating_add(count) > position {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal raw ring read visit {visit_slot}: range {first_pos}..{} outside active {oldest}..{position}",
+                first_pos.saturating_add(count)
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let start_slot = first_pos % capacity;
+        let first_chunk = count.min(capacity - start_slot);
+        let second_chunk = count - first_chunk;
+        let first_bytes = first_chunk * row_bytes;
+        k_out[..first_bytes]
+            .copy_from_slice(&ring.k_cache.read(start_slot * row_bytes, first_bytes)?);
+        v_out[..first_bytes]
+            .copy_from_slice(&ring.v_cache.read(start_slot * row_bytes, first_bytes)?);
+        if second_chunk > 0 {
+            let second_bytes = second_chunk * row_bytes;
+            k_out[first_bytes..].copy_from_slice(&ring.k_cache.read(0, second_bytes)?);
+            v_out[first_bytes..].copy_from_slice(&ring.v_cache.read(0, second_bytes)?);
+        }
+        Ok(())
+    }
+
+    /// Writes `count` logical rows starting at `first_pos` (canonical oldest-first raw native
+    /// bytes) directly into `visit_slot`'s Metal K (`is_value = false`) or V (`is_value = true`)
+    /// ring at their exact modulo-capacity ring slots in at most two bulk transfers.
+    pub(crate) fn write_relative_ring_raw_slice(
+        &self,
+        visit_slot: usize,
+        first_pos: usize,
+        count: usize,
+        is_value: bool,
+        src: &[u8],
+    ) -> Result<(), EngError> {
+        let rings = self.rel_rings.borrow();
+        let Some(ring) = rings.get(visit_slot) else {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal raw ring write: missing visit {visit_slot}"
+            )));
+        };
+        let capacity = ring.shape.capacity;
+        let row_bytes = ring.shape.kv_heads * ring.shape.format.head_bytes();
+        let need_bytes = count.checked_mul(row_bytes).ok_or_else(|| {
+            EngError::MemoryPlan("Inkling Metal raw ring write byte size overflows".into())
+        })?;
+        if count > capacity || src.len() != need_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling Metal raw ring write visit {visit_slot}: count={count} capacity={capacity} len={} != {need_bytes}",
+                src.len()
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let target = if is_value {
+            &ring.v_cache
+        } else {
+            &ring.k_cache
+        };
+        let start_slot = first_pos % capacity;
+        let first_chunk = count.min(capacity - start_slot);
+        let second_chunk = count - first_chunk;
+        let first_bytes = first_chunk * row_bytes;
+        target.write(start_slot * row_bytes, &src[..first_bytes])?;
+        if second_chunk > 0 {
+            target.write(0, &src[first_bytes..])?;
+        }
+        Ok(())
+    }
+
     /// Reads the active K and V rows (`min(position, capacity)`) for `visit_slot` from the
     /// persistent Metal relative-attention rings (`F32`, `F16`, or `Int8`), returning
     /// `(keys, values)` in canonical newest-first order widened to `f32`.
@@ -2880,6 +2994,43 @@ fn pack_f16_ring_newest_first(
     Ok(out)
 }
 
+/// Maps a Metal relative-ring KV format enum to the canonical snapshot [`KvFormat`].
+pub(crate) fn map_relative_kv_format(
+    fmt: crate::kernels::metal::RelativeKvFormat,
+) -> crate::family::kv_format::KvFormat {
+    match fmt {
+        crate::kernels::metal::RelativeKvFormat::F32 => crate::family::kv_format::KvFormat::F32,
+        crate::kernels::metal::RelativeKvFormat::F16 => crate::family::kv_format::KvFormat::F16,
+        crate::kernels::metal::RelativeKvFormat::Int8 => crate::family::kv_format::KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        },
+    }
+}
+
+/// Emits one structured `inkling_metal_prefix_io` timing event when prefix restore timing is active.
+pub(crate) fn emit_native_prefix_io_log(
+    op: &str,
+    rows: usize,
+    packed_bytes: u64,
+    io_field: &str,
+    io_us: u64,
+    t_all: Option<std::time::Instant>,
+) {
+    if let Some(t0) = t_all {
+        eprintln!(
+            "inkling_metal_prefix_io {}",
+            serde_json::json!({
+                "op": op,
+                "rows": rows,
+                "packed_bytes": packed_bytes,
+                io_field: io_us,
+                "total_us": t0.elapsed().as_micros() as u64,
+            })
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3222,6 +3373,90 @@ mod tests {
                     && stdout.contains("slice12_switches: grouped_moe=false tiled_rel_attn=false"),
                 "non-UTF-8 rollback failed:\n{stdout}"
             );
+        }
+    }
+
+    #[test]
+    fn metal_raw_ring_range_io_roundtrips_wrapped_f16_and_int8_gpu() {
+        use crate::kernels::metal::RelativeKvFormat;
+
+        let ctx = MetalContext::new().expect("Metal context");
+        let capacity = 64usize;
+        let kv_heads = 8usize;
+        for fmt in [RelativeKvFormat::F16, RelativeKvFormat::Int8] {
+            let row_bytes = kv_heads * fmt.head_bytes();
+            let ring_bytes = capacity * row_bytes;
+            let k_cache = ctx.allocate(ring_bytes).expect("k_cache");
+            let v_cache = ctx.allocate(ring_bytes).expect("v_cache");
+            for &position in &[17usize, 64, 95, 193] {
+                let oldest = position.saturating_sub(capacity);
+                let stored = position - oldest;
+                // Generate deterministic per-position native rows (oldest..position).
+                let mut k_expect = Vec::with_capacity(stored * row_bytes);
+                let mut v_expect = Vec::with_capacity(stored * row_bytes);
+                for pos in oldest..position {
+                    for b in 0..row_bytes {
+                        k_expect.push(((pos * 37 + b * 13) & 0xFF) as u8);
+                        v_expect.push(((pos * 53 + b * 7 + 19) & 0xFF) as u8);
+                    }
+                }
+                // Write in 3 arbitrary chunks across modulo wrap boundaries (mirroring streaming restore).
+                let splits = [0usize, stored / 3, (stored * 2) / 3, stored];
+                for win in splits.windows(2) {
+                    let lo = win[0];
+                    let hi = win[1];
+                    let cnt = hi - lo;
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let first_pos = oldest + lo;
+                    let start_slot = first_pos % capacity;
+                    let first_chunk = cnt.min(capacity - start_slot);
+                    let second_chunk = cnt - first_chunk;
+                    let fb = first_chunk * row_bytes;
+                    let k_slice = &k_expect[lo * row_bytes..hi * row_bytes];
+                    let v_slice = &v_expect[lo * row_bytes..hi * row_bytes];
+                    k_cache
+                        .write(start_slot * row_bytes, &k_slice[..fb])
+                        .expect("k w1");
+                    v_cache
+                        .write(start_slot * row_bytes, &v_slice[..fb])
+                        .expect("v w1");
+                    if second_chunk > 0 {
+                        k_cache.write(0, &k_slice[fb..]).expect("k w2");
+                        v_cache.write(0, &v_slice[fb..]).expect("v w2");
+                    }
+                }
+                // Read back an arbitrary sub-range (testing sparse dirty readback across wraparound).
+                let sub_start = oldest + stored / 4;
+                let sub_count = stored - stored / 4;
+                let start_slot = sub_start % capacity;
+                let first_chunk = sub_count.min(capacity - start_slot);
+                let second_chunk = sub_count - first_chunk;
+                let fb = first_chunk * row_bytes;
+                let mut k_got = vec![0u8; sub_count * row_bytes];
+                let mut v_got = vec![0u8; sub_count * row_bytes];
+                k_got[..fb]
+                    .copy_from_slice(&k_cache.read(start_slot * row_bytes, fb).expect("k r1"));
+                v_got[..fb]
+                    .copy_from_slice(&v_cache.read(start_slot * row_bytes, fb).expect("v r1"));
+                if second_chunk > 0 {
+                    let sb = second_chunk * row_bytes;
+                    k_got[fb..].copy_from_slice(&k_cache.read(0, sb).expect("k r2"));
+                    v_got[fb..].copy_from_slice(&v_cache.read(0, sb).expect("v r2"));
+                }
+                let off = (sub_start - oldest) * row_bytes;
+                assert_eq!(
+                    k_got,
+                    k_expect[off..off + sub_count * row_bytes],
+                    "fmt={fmt:?} pos={position}"
+                );
+                assert_eq!(
+                    v_got,
+                    v_expect[off..off + sub_count * row_bytes],
+                    "fmt={fmt:?} pos={position}"
+                );
+            }
         }
     }
 }

@@ -835,6 +835,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             }
             if let Some(disk_tier) = reuse.disk_tier.as_mut() {
                 disk_tier.record_prefill_sample(fed_rows, elapsed_ms);
+                disk_tier.pump_background(crate::family::kv_disk::PUMP_PREFILL_BYTES);
             }
         }
         Ok(())
@@ -995,24 +996,42 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
                 })
             );
         }
-        if saved
-            && let Some(disk_tier) = reuse.disk_tier.as_mut()
+        let mut spilled_to_disk = false;
+        if let Some(disk_tier) = reuse.disk_tier.as_mut()
             && disk_tier.would_spill(key)
         {
-            if self.step.supports_full_snapshot() {
-                if let Ok(Some(snap)) = self.step.export_snapshot() {
-                    let _ = disk_tier.spill_snapshot(key, kind, snap);
+            if self.step.supports_streaming_disk_io() {
+                disk_tier.flush_pending_before_spill(std::time::Duration::from_secs(30));
+                if let Ok((reused, skip_prefix_rows)) = disk_tier.reusable_chunks_for(key)
+                    && let Ok(Some((positions, total_bytes, slot))) =
+                        self.step.export_sparse_slot(skip_prefix_rows)
+                {
+                    spilled_to_disk = disk_tier.spill_sparse_slot(
+                        key,
+                        kind,
+                        positions,
+                        total_bytes,
+                        slot,
+                        reused,
+                    );
                 }
-            } else if let Some(kept) = reuse
-                .store
-                .entries_lru()
-                .find(|(stored_key, _, _)| *stored_key == key)
-                .map(|(_, _, kept)| kept)
-            {
-                let _ = disk_tier.spill_if_eligible(&reuse.store, key, path, kind, kept);
+            } else if saved {
+                if self.step.supports_full_snapshot() {
+                    if let Ok(Some(snap)) = self.step.export_snapshot() {
+                        spilled_to_disk = disk_tier.spill_snapshot(key, kind, snap);
+                    }
+                } else if let Some(kept) = reuse
+                    .store
+                    .entries_lru()
+                    .find(|(stored_key, _, _)| *stored_key == key)
+                    .map(|(_, _, kept)| kept)
+                {
+                    spilled_to_disk =
+                        disk_tier.spill_if_eligible(&reuse.store, key, path, kind, kept);
+                }
             }
         }
-        Ok(saved)
+        Ok(saved || spilled_to_disk)
     }
 
     fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
@@ -1043,7 +1062,25 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         };
         let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
         let restore_began = std::time::Instant::now();
-        if self.step.supports_full_snapshot()
+        if self.step.supports_streaming_disk_io() {
+            if let Some(disk_tier) = reuse.disk_tier.as_mut()
+                && let Some(key_len) = disk_tier.promote_streaming_for_prompt(
+                    &mut self.step,
+                    below,
+                    prompt.len(),
+                    ram_best,
+                    reuse.piece,
+                )
+            {
+                st.apply_restored_prefix(&below[..key_len]);
+                let new_path = (self.step.kept_generation(), reuse.piece);
+                reuse.store.retain_path(&new_path);
+                if !self.step.keeps_full_state_in_ram() {
+                    reuse.store.drop_above(key_len);
+                }
+                return Ok(key_len);
+            }
+        } else if self.step.supports_full_snapshot()
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
             && let Some((key_len, snap)) =
                 disk_tier.promote_snapshot_for_prompt(below, prompt.len(), ram_best, reuse.piece)
@@ -1341,6 +1378,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             }
             if let Some(disk_tier) = reuse.disk_tier.as_mut() {
                 disk_tier.record_prefill_sample(fed_rows, elapsed_ms);
+                disk_tier.pump_background(crate::family::kv_disk::PUMP_PREFILL_BYTES);
             }
         }
         Ok(())

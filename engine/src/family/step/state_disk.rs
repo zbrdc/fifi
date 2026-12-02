@@ -119,6 +119,9 @@ pub(crate) fn family_contract(
 pub(crate) struct StateFamily<'a, P> {
     shape: &'a SnapshotShape,
     longest: usize,
+    /// When set, slices linear global attention visits into row-major `PageChunk` frames of this
+    /// height (e.g. for Inkling Metal F16/Int8 rings).
+    row_major_frame_rows: Option<usize>,
     /// The host memory one more stored entry may take, read when a read begins and after a save:
     /// the figure a save of an entry is admitted against, so a read lands exactly the entries the
     /// store would keep, and the store goes to disk when a save would be refused.
@@ -131,9 +134,16 @@ impl<'a, P> StateFamily<'a, P> {
         Self {
             shape,
             longest,
+            row_major_frame_rows: None,
             available: crate::family::mem::entry_room_bytes,
             path: PhantomData,
         }
+    }
+
+    /// Configures row-major `PageChunk` framing for linear attention visits.
+    pub(crate) fn with_row_major_frames(mut self, frame_rows: Option<usize>) -> Self {
+        self.row_major_frame_rows = frame_rows;
+        self
     }
 
     /// The family on a host whose free memory `available` reports.
@@ -173,6 +183,9 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
                 "a kv disk entry of {positions} positions is longer than the {} this load can hold",
                 self.longest
             )));
+        }
+        if let Some(frame_rows) = self.row_major_frame_rows {
+            return entry_layout_framed_row_major(self.shape, positions, frame_rows);
         }
         entry_layout(self.shape, positions)
     }
@@ -462,6 +475,138 @@ pub(crate) fn entry_layout_framed(
     Ok(layout)
 }
 
+/// Incremental `ObjectRole::PageChunk` layout for a row-major canonical `StateSnapshot` (where
+/// each attention plane is stored `[pos 0..fed][heads_kv * head_bytes]`, as in native Metal
+/// relative-attention rings). Fixed-state objects come first, each full linear global visit is
+/// sliced into immutable `frame_rows`-row `PageChunk` objects (one contiguous K frame + one
+/// contiguous V frame), and windowed/indexed visits emit whole `Pages`.
+#[allow(
+    dead_code,
+    reason = "used by Inkling Metal PageChunk snapshot persistence"
+)]
+pub(crate) fn entry_layout_framed_row_major(
+    shape: &SnapshotShape,
+    positions: usize,
+    frame_rows: usize,
+) -> Result<SlabLayout, EngError> {
+    let overflow =
+        || EngError::MemoryPlan("a framed row-major kv disk entry's size overflows".into());
+    let mut at = 0usize;
+    let mut layout = SlabLayout {
+        objects: Vec::new(),
+        roles: Vec::new(),
+    };
+    if let Some(bytes) = shape.ring.filter(|&n| n > 0) {
+        layout.objects.push(vec![Run { slab: at, bytes }]);
+        layout.roles.push(ObjectRole::FixedState {
+            kind: shape.ring_role_kind(),
+        });
+        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    }
+    if let Some(bytes) = shape.record.filter(|&n| n > 0) {
+        layout.objects.push(vec![Run { slab: at, bytes }]);
+        layout.roles.push(ObjectRole::FixedState {
+            kind: shape.record_role_kind(),
+        });
+        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    }
+    if let Some(bytes) = shape.extra_fixed.filter(|&n| n > 0) {
+        layout.objects.push(vec![Run { slab: at, bytes }]);
+        layout
+            .roles
+            .push(ObjectRole::FixedState { kind: "adapter" });
+        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    }
+    for (visit_idx, visit) in shape.visits.iter().enumerate() {
+        let range = visit.stored_range(positions);
+        let rows = range.end.saturating_sub(range.start);
+        let k_row_bytes = usize::try_from(visit.k_format.plane_position_bytes(visit.row_shape)?)
+            .map_err(|_| overflow())?;
+        let v_row_bytes = match visit.v_format {
+            Some(vf) => Some(
+                usize::try_from(vf.plane_position_bytes(visit.row_shape)?)
+                    .map_err(|_| overflow())?,
+            ),
+            None => None,
+        };
+        if visit.window.is_none() && visit.indexer.is_none() {
+            if rows == 0 {
+                continue;
+            }
+            let k_base = at;
+            let k_total = rows.checked_mul(k_row_bytes).ok_or_else(overflow)?;
+            at = at.checked_add(k_total).ok_or_else(overflow)?;
+            let v_info = if let Some(v_rb) = v_row_bytes {
+                let v_base = at;
+                let v_total = rows.checked_mul(v_rb).ok_or_else(overflow)?;
+                at = at.checked_add(v_total).ok_or_else(overflow)?;
+                Some((v_base, v_rb))
+            } else {
+                None
+            };
+            let layer = u32::try_from(visit_idx)
+                .map_err(|_| EngError::BadRequest("attention visit index overflows u32".into()))?;
+            layout.push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                let mut runs = Vec::with_capacity(2);
+                let k_off = first_pos.checked_mul(k_row_bytes).ok_or_else(overflow)?;
+                let k_span = valid_rows.checked_mul(k_row_bytes).ok_or_else(overflow)?;
+                runs.push(Run {
+                    slab: k_base.checked_add(k_off).ok_or_else(overflow)?,
+                    bytes: k_span,
+                });
+                if let Some((v_base, v_rb)) = v_info {
+                    let v_off = first_pos.checked_mul(v_rb).ok_or_else(overflow)?;
+                    let v_span = valid_rows.checked_mul(v_rb).ok_or_else(overflow)?;
+                    runs.push(Run {
+                        slab: v_base.checked_add(v_off).ok_or_else(overflow)?,
+                        bytes: v_span,
+                    });
+                }
+                Ok(runs)
+            })?;
+        } else {
+            let k_bytes = rows.checked_mul(k_row_bytes).ok_or_else(overflow)?;
+            if k_bytes > 0 {
+                layout.objects.push(vec![Run {
+                    slab: at,
+                    bytes: k_bytes,
+                }]);
+                layout.roles.push(ObjectRole::Pages);
+                at = at.checked_add(k_bytes).ok_or_else(overflow)?;
+            }
+            if let Some(v_rb) = v_row_bytes {
+                let v_bytes = rows.checked_mul(v_rb).ok_or_else(overflow)?;
+                if v_bytes > 0 {
+                    layout.objects.push(vec![Run {
+                        slab: at,
+                        bytes: v_bytes,
+                    }]);
+                    layout.roles.push(ObjectRole::Pages);
+                    at = at.checked_add(v_bytes).ok_or_else(overflow)?;
+                }
+            }
+            if let Some(idx) = visit.indexer {
+                let idx_bytes = idx.index_key_bytes(positions)?;
+                if idx_bytes > 0 {
+                    layout.objects.push(vec![Run {
+                        slab: at,
+                        bytes: idx_bytes,
+                    }]);
+                    layout.roles.push(ObjectRole::Pages);
+                    at = at.checked_add(idx_bytes).ok_or_else(overflow)?;
+                }
+            }
+        }
+    }
+    let expected = shape.bytes(positions)?;
+    if at != expected {
+        return Err(EngError::BadRequest(format!(
+            "framed row-major layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
+        )));
+    }
+    Ok(layout)
+}
+
 /// What names a shared-step load to an entry kept outside the process: the checkpoint, the
 /// tokenizer and template digests, the dynamic [`FamilyContract`], the canonical per-visit
 /// layout description under [`LAYOUT_TAG`], the numeric path, and the looped-depth walk the
@@ -578,6 +723,7 @@ pub(crate) struct StepDiskTier {
     disk: HostStoreDisk,
     shape: SnapshotShape,
     longest: usize,
+    row_major_frame_rows: Option<usize>,
     plan: CheckpointPlan,
     part_lengths: Vec<usize>,
     available: fn(&'static str) -> Option<u64>,
@@ -629,6 +775,7 @@ impl StepDiskTier {
             disk,
             shape,
             longest,
+            row_major_frame_rows: None,
             plan,
             part_lengths,
             available: crate::family::mem::entry_room_bytes,
@@ -640,6 +787,19 @@ impl StepDiskTier {
             cost: RestoreCostModel::default(),
             active_tenant: None,
         }
+    }
+
+    /// Enables row-major `PageChunk` framing for linear global visits (incremental reuse &
+    /// sparse readback).
+    pub(crate) fn with_row_major_frames(mut self, frame_rows: usize) -> Self {
+        self.row_major_frame_rows = Some(frame_rows);
+        self
+    }
+
+    /// Returns the configured row-major `PageChunk` frame height, when armed.
+    #[allow(dead_code)]
+    pub(crate) fn row_major_frame_rows(&self) -> Option<usize> {
+        self.row_major_frame_rows
     }
 
     fn has_prefill_calibration(&self) -> bool {
@@ -680,7 +840,247 @@ impl StepDiskTier {
     }
 
     fn family(&self) -> StateFamily<'_, ()> {
-        StateFamily::new(&self.shape, self.longest).with_available(self.available)
+        StateFamily::new(&self.shape, self.longest)
+            .with_row_major_frames(self.row_major_frame_rows)
+            .with_available(self.available)
+    }
+
+    /// Resolves already-persisted `PageChunk` dependencies for `key` and returns
+    /// `(reused_objects, skip_prefix_rows)` so a streaming stepper only reads back dirty global
+    /// rows `skip_prefix_rows..positions`.
+    pub(crate) fn reusable_chunks_for(
+        &self,
+        key: &[u32],
+    ) -> Result<
+        (
+            Vec<Option<crate::family::expert_bank::disk_store::Dependency>>,
+            usize,
+        ),
+        EngError,
+    > {
+        if key.len() < 2 {
+            return Ok((Vec::new(), 0));
+        }
+        let positions = key.len() - 1;
+        let shape = self.family().layout(positions)?;
+        if !shape
+            .roles
+            .iter()
+            .any(|role| matches!(role, ObjectRole::PageChunk { .. }))
+        {
+            return Ok((Vec::new(), 0));
+        }
+        let reusable = self.disk.tier.cache.reusable_page_chunks(key);
+        if reusable.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let obj_bytes = shape.object_bytes();
+        let mut reused = Vec::with_capacity(shape.roles.len());
+        let mut min_dirty_pos = positions;
+        let mut any_reused = false;
+        for (idx, role) in shape.roles.iter().enumerate() {
+            match *role {
+                ObjectRole::PageChunk {
+                    layer,
+                    first_pos,
+                    valid_rows,
+                } => {
+                    if let Some(dep) = reusable.get(&(layer, first_pos, valid_rows))
+                        && dep.file_bytes == obj_bytes[idx]
+                    {
+                        reused.push(Some(dep.clone()));
+                        any_reused = true;
+                    } else {
+                        min_dirty_pos = min_dirty_pos.min(first_pos as usize);
+                        reused.push(None);
+                    }
+                }
+                ObjectRole::FixedState { .. } | ObjectRole::Pages => {
+                    reused.push(None);
+                }
+            }
+        }
+        if any_reused {
+            Ok((reused, min_dirty_pos))
+        } else {
+            Ok((Vec::new(), 0))
+        }
+    }
+
+    /// Enqueues a sparse incremental [`SlotBytes`] (with optional reused `PageChunk` dependencies)
+    /// for non-blocking background persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spill_sparse_slot(
+        &mut self,
+        key: &[u32],
+        kind: SaveKind,
+        positions: usize,
+        total_bytes: u64,
+        slot: Rc<dyn SlotBytes>,
+        reused_objects: Vec<Option<crate::family::expert_bank::disk_store::Dependency>>,
+    ) -> bool {
+        if key.len() < 2 || key.len() != positions + 1 {
+            return false;
+        }
+        if positions < MIN_POSITIONS || positions > self.longest {
+            return false;
+        }
+        let tenant_scope = self.active_tenant.as_deref();
+        if self.disk.tier.has_scoped(key, tenant_scope) {
+            return false;
+        }
+        let capture = match kind {
+            SaveKind::Tip => Capture::Tip,
+            SaveKind::Root | SaveKind::Periodic | SaveKind::Block => Capture::Periodic,
+        };
+        let offer = crate::family::kv_disk::Held {
+            reason: Reason::Watermark,
+            slot,
+            key: key.to_vec(),
+            tenant_scope: self.active_tenant.clone(),
+            capture,
+            positions,
+            bytes: total_bytes,
+            reused_objects,
+        };
+        self.disk.tier.enqueue(offer);
+        self.stats.spills += 1;
+        self.max_enqueued_positions = Some(
+            self.max_enqueued_positions
+                .map_or(positions, |prev| prev.max(positions)),
+        );
+        self.pump_background(PUMP_EMIT_BYTES);
+        let tenant_scope = self.active_tenant.as_deref();
+        if self.disk.tier.cache.has_exact_in_scope(key, tenant_scope) {
+            self.last_durable_positions = Some(
+                self.last_durable_positions
+                    .map_or(positions, |prev| prev.max(positions)),
+            );
+        }
+        true
+    }
+
+    /// Streams the best admissible `piece`-aligned verified disk checkpoint strictly longer than
+    /// `ram_best_len` directly into `stepper`'s device KV rings without allocating a monolithic
+    /// host `Vec<u8>` landing. Honors the shared F3d breakeven cost gate and rolls back cleanly
+    /// (`stepper.abort_streaming_restore()`) on any corrupt or unreadable object before trying
+    /// shorter candidates.
+    pub(crate) fn promote_streaming_for_prompt<S: crate::family::session::TokenStepper>(
+        &mut self,
+        stepper: &mut S,
+        below: &[u32],
+        total_prompt_tokens: usize,
+        ram_best_len: usize,
+        piece: usize,
+    ) -> Option<usize> {
+        self.last_tier = PrefixTier::default();
+        let candidates = self.disk.tier.cache.lookup_all(below);
+        if candidates.is_empty() {
+            return None;
+        }
+        let check_cost = cost_gate_enabled() && self.has_prefill_calibration();
+        let mut skipped_longer = false;
+        let mut skipped_by_cost = false;
+        let mut eligible = Vec::new();
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            if candidate.key_len <= ram_best_len || candidate.key_len < 2 {
+                break;
+            }
+            if piece > 1 && !candidate.key_len.is_multiple_of(piece) {
+                skipped_longer = true;
+                continue;
+            }
+            let positions = candidate.key_len - 1;
+            if positions > self.longest {
+                skipped_longer = true;
+                continue;
+            }
+            if check_cost {
+                let prompt_tokens = total_prompt_tokens.max(below.len());
+                if let Some(cost) =
+                    self.estimate_restore_cost(prompt_tokens, ram_best_len, candidate.key_len)
+                {
+                    #[cfg(test)]
+                    push_cost_decision_for_test(prompt_tokens, candidate.key_len, cost);
+                    if !cost.favors_restore() {
+                        skipped_by_cost = true;
+                        continue;
+                    }
+                    eligible.push((idx, candidate, Some(cost.total_restored_ms())));
+                    continue;
+                }
+            }
+            eligible.push((idx, candidate, None));
+        }
+        if eligible.is_empty() {
+            if skipped_by_cost {
+                self.stats.cost_skipped_promotions += 1;
+            }
+            self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
+            return None;
+        }
+        if check_cost {
+            eligible.sort_by(|a, b| match (a.2, b.2) {
+                (Some(ca), Some(cb)) => ca.total_cmp(&cb).then_with(|| a.0.cmp(&b.0)),
+                _ => a.0.cmp(&b.0),
+            });
+        }
+        let mut tried_longer = skipped_longer;
+        for (_, candidate, _) in eligible {
+            let positions = candidate.key_len - 1;
+            let Ok(slab_layout) = self.family().layout(positions) else {
+                tried_longer = true;
+                continue;
+            };
+            if stepper.begin_streaming_restore(positions).is_err() {
+                stepper.abort_streaming_restore();
+                tried_longer = true;
+                continue;
+            }
+            let began = Instant::now();
+            let read_res =
+                self.disk
+                    .tier
+                    .read_into(&candidate, below, &slab_layout, &mut |slab, part| {
+                        stepper.place_streaming_chunk(slab, part)
+                    });
+            match read_res {
+                Ok(stats) => {
+                    if stepper.finish_streaming_restore(positions).is_err() {
+                        stepper.abort_streaming_restore();
+                        self.disk.tier.counters.missed += 1;
+                        tried_longer = true;
+                        continue;
+                    }
+                    self.disk.tier.counters.restored += 1;
+                    self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
+                        key_len: candidate.key_len,
+                        bytes: stats.bytes,
+                        ms: stats.ms,
+                    });
+                    self.last_tier = restore_tier(Some(&mut self.disk), candidate.key_len, None);
+                    self.stats.promotions += 1;
+                    if tried_longer {
+                        self.stats.shortened_promotions += 1;
+                    }
+                    let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
+                    self.record_restore_sample(stats.bytes, elapsed_ms);
+                    return Some(candidate.key_len);
+                }
+                Err(removed) => {
+                    stepper.abort_streaming_restore();
+                    if removed {
+                        self.stats.corrupt_rejects += 1;
+                    }
+                    tried_longer = true;
+                }
+            }
+        }
+        if skipped_by_cost {
+            self.stats.cost_skipped_promotions += 1;
+        }
+        self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
+        None
     }
 
     /// Whether `key` is eligible to be spilled to disk (avoiding unnecessary GPU D2H exports
@@ -868,8 +1268,9 @@ impl StepDiskTier {
                 entries: 1,
             });
             let shape = self.shape.clone();
-            let mut family =
-                StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+            let mut family = StateFamily::<()>::new(&shape, self.longest)
+                .with_row_major_frames(self.row_major_frame_rows)
+                .with_available(self.available);
             self.disk.tier.hit = None;
             self.disk
                 .promote(&mut family, &mut temp, &(), &below[..candidate.key_len + 1]);
@@ -964,8 +1365,9 @@ impl StepDiskTier {
                 }
             }
             let shape = self.shape.clone();
-            let mut family =
-                StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+            let mut family = StateFamily::<()>::new(&shape, self.longest)
+                .with_row_major_frames(self.row_major_frame_rows)
+                .with_available(self.available);
             let Ok(slab_layout) = family.layout(positions) else {
                 continue;
             };
@@ -1042,8 +1444,25 @@ impl StepDiskTier {
     /// Pumps queued background disk writes up to `budget` bytes.
     pub(crate) fn pump_background(&mut self, budget: usize) {
         let shape = self.shape.clone();
-        let family = StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+        let family = StateFamily::<()>::new(&shape, self.longest)
+            .with_row_major_frames(self.row_major_frame_rows)
+            .with_available(self.available);
         self.disk.pump_with(&family, budget);
+    }
+
+    /// Completes any in-flight background spill before queuing the next sparse checkpoint so the
+    /// previous slab's RAM is released and its `PageChunk` objects become immediately reusable.
+    pub(crate) fn flush_pending_before_spill(&mut self, timeout: std::time::Duration) {
+        if !self.pending() {
+            return;
+        }
+        let started = Instant::now();
+        while self.pending() && started.elapsed() < timeout {
+            self.pump_background(crate::family::kv_disk::PUMP_IDLE_BYTES);
+            if self.pending() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
 
     /// Whether any background disk write is still queued or running.
@@ -1063,7 +1482,9 @@ impl StepDiskTier {
         bound_of: &dyn Fn(u64, Option<f64>) -> std::time::Duration,
     ) -> DrainOutcome {
         let shape = self.shape.clone();
-        let family = StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+        let family = StateFamily::<()>::new(&shape, self.longest)
+            .with_row_major_frames(self.row_major_frame_rows)
+            .with_available(self.available);
         let failed_before = self.disk.tier.counters.failed;
         self.disk.tier.drain_pending_spills(
             &|positions| family.layout(positions),
@@ -1312,6 +1733,711 @@ pub(crate) fn open_serial_disk_tier(
         plan,
         Vec::new(),
     )))
+}
+
+/// Plans and opens a [`StepDiskTier`] using row-major incremental `PageChunk` framing
+/// (`entry_layout_framed_row_major`). Embeds `row_major; frame_rows={frame_rows}` into the load
+/// identity's `layout` so framed native snapshots never collide with unframed or F32 entries.
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "used by Inkling Metal framed PageChunk persistence and tests"
+)]
+pub(crate) fn open_serial_disk_tier_framed_row_major(
+    label: &'static str,
+    family_dir: &'static str,
+    adapter: &'static str,
+    backend_tag: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    weights_hex: String,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    shape: &SnapshotShape,
+    longest: usize,
+    position_encoding: &PositionEncoding,
+    piece: usize,
+    numeric_path: String,
+    frame_rows: usize,
+    default_on: bool,
+) -> Result<Option<StepDiskTier>, EngError> {
+    if !prefix_reuse {
+        eprintln!("{label}: kv disk tier off: prefix reuse is off");
+        return Ok(None);
+    }
+    let planned = if default_on {
+        crate::family::kv_disk::plan_tier(kv_cache, family_dir, label)?
+    } else {
+        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, label)?
+    };
+    let Some((resolved, origin)) = planned else {
+        return Ok(None);
+    };
+    let identity = PrefixIdentity::pinned(
+        weights_hex,
+        crate::weights::sha256_hex(&text_identity.tokenizer_json),
+        crate::weights::sha256_hex(&text_identity.chat_template_jinja),
+    );
+    let contract = family_contract(adapter, backend_tag, shape, position_encoding, "chat");
+    let mut load = load_identity(&identity, shape, contract, numeric_path);
+    load.layout = format!("{}; row_major; frame_rows={frame_rows}", load.layout);
+    let Some(disk) = HostStoreDisk::open(label, &resolved, origin, &load, 4) else {
+        return Ok(None);
+    };
+    let plan = CheckpointPlan::new(piece.max(1), 2, shape.has_recurrent(), None, 1)?;
+    Ok(Some(
+        StepDiskTier::with_shape(disk, shape.clone(), longest, plan, Vec::new())
+            .with_row_major_frames(frame_rows),
+    ))
+}
+
+/// Hard default bound on simultaneously incomplete rows buffered in host memory during concurrent
+/// streaming restore. With `<= 4` concurrent readers, at most 1–2 rows per reader are split across
+/// chunk boundaries simultaneously; capping pending fragments guarantees bounded host RAM even
+/// under adversarial or heavily fragmented chunk schedules.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared streaming slab constant used by native Metal disk restore and tests"
+    )
+)]
+pub(crate) const STREAMING_MAX_PENDING_ROWS: usize = 64;
+
+/// Hard default bound (256 KiB) on total host bytes buffered across incomplete rows during
+/// concurrent streaming restore.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared streaming slab constant used by native Metal disk restore and tests"
+    )
+)]
+pub(crate) const STREAMING_MAX_PENDING_BYTES: usize = 256 << 10;
+
+/// Contiguous byte span of one row-major KV plane inside a canonical `StateSnapshot` slab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RowPlaneSpan {
+    pub(crate) slab_start: usize,
+    pub(crate) slab_end: usize,
+    pub(crate) visit_slot: usize,
+    pub(crate) is_value: bool,
+    pub(crate) first_logical_pos: usize,
+    pub(crate) row_bytes: usize,
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared streaming slab fragment buffer used by native Metal disk restore and tests"
+    )
+)]
+struct PartialRowBuffer {
+    data: Vec<u8>,
+    filled: usize,
+}
+
+/// Shared, backend-agnostic streaming reassembler for row-major canonical `StateSnapshot` slabs
+/// delivered by concurrent storage readers.
+///
+/// Guarantees:
+/// - Independent fragment reconstruction per `(plane, row)` across arbitrary chunk boundaries
+///   (including non-power-of-two quantized row strides such as Int8 `1088 B/row`).
+/// - Arbitrary out-of-order completion (tail fragments may arrive before head fragments).
+/// - Strict detection of out-of-bounds, duplicate, overlapping, or missing byte ranges across the
+///   entire canonical slab `[0..total_bytes)` via merged interval tracking.
+/// - Bounded pending-fragment host memory (`max_pending_rows`, `max_pending_bytes`).
+/// - Zero-copy bulk emission for aligned full rows (>99.9% of payload) directly to the caller's
+///   device ring sink.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared streaming slab reassembler used by native Metal disk restore and tests"
+    )
+)]
+pub(crate) struct RowStreamingReassembler {
+    positions: usize,
+    total_bytes: usize,
+    fixed_bytes: usize,
+    fixed_buf: Vec<u8>,
+    planes: Vec<RowPlaneSpan>,
+    /// Disjoint merged `[start, end)` intervals of bytes received across `[0..total_bytes)`.
+    covered: std::collections::BTreeMap<usize, usize>,
+    /// In-flight split rows keyed by `(plane_idx, row_idx)`.
+    pending_rows: std::collections::BTreeMap<(usize, usize), PartialRowBuffer>,
+    pending_bytes: usize,
+    max_pending_rows: usize,
+    max_pending_bytes: usize,
+}
+
+/// Plans the canonical byte layout of a row-major [`SnapshotShape`] slab at `positions`,
+/// returning `(total_bytes, fixed_bytes, plane_spans)`.
+///
+/// Fails closed if any visit carries a pooled QSA indexer plane, since row-major slab streaming
+/// does not cover `IndexKeys`.
+pub(crate) fn plan_snapshot_slab(
+    shape: &SnapshotShape,
+    positions: usize,
+) -> Result<(usize, usize, Vec<RowPlaneSpan>), EngError> {
+    if shape.visits.iter().any(|v| v.indexer.is_some()) {
+        return Err(EngError::BadRequest(
+            "row-major slab persistence does not support QSA indexer planes".into(),
+        ));
+    }
+    let total_bytes = shape.bytes(positions)?;
+    let fixed_bytes = shape
+        .ring
+        .unwrap_or(0)
+        .checked_add(shape.record.unwrap_or(0))
+        .and_then(|n| n.checked_add(shape.extra_fixed.unwrap_or(0)))
+        .ok_or_else(|| EngError::MemoryPlan("snapshot slab fixed size overflows".into()))?;
+    let mut slab = fixed_bytes;
+    let mut planes = Vec::with_capacity(shape.visits.len() * 2);
+    for (slot, vshape) in shape.visits.iter().enumerate() {
+        let range = vshape.stored_range(positions);
+        let rows = range.end.saturating_sub(range.start);
+        let k_row_bytes = usize::try_from(vshape.k_format.plane_position_bytes(vshape.row_shape)?)
+            .map_err(|_| EngError::MemoryPlan("snapshot slab K row overflows".into()))?;
+        let k_plane_bytes = rows
+            .checked_mul(k_row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("snapshot slab K plane overflows".into()))?;
+        if k_plane_bytes > 0 {
+            planes.push(RowPlaneSpan {
+                slab_start: slab,
+                slab_end: slab + k_plane_bytes,
+                visit_slot: slot,
+                is_value: false,
+                first_logical_pos: range.start,
+                row_bytes: k_row_bytes,
+            });
+            slab += k_plane_bytes;
+        }
+        if let Some(v_fmt) = vshape.v_format {
+            let v_row_bytes = usize::try_from(v_fmt.plane_position_bytes(vshape.row_shape)?)
+                .map_err(|_| EngError::MemoryPlan("snapshot slab V row overflows".into()))?;
+            let v_plane_bytes = rows
+                .checked_mul(v_row_bytes)
+                .ok_or_else(|| EngError::MemoryPlan("snapshot slab V plane overflows".into()))?;
+            if v_plane_bytes > 0 {
+                planes.push(RowPlaneSpan {
+                    slab_start: slab,
+                    slab_end: slab + v_plane_bytes,
+                    visit_slot: slot,
+                    is_value: true,
+                    first_logical_pos: range.start,
+                    row_bytes: v_row_bytes,
+                });
+                slab += v_plane_bytes;
+            }
+        }
+    }
+    if slab != total_bytes {
+        return Err(EngError::Checkpoint(format!(
+            "snapshot slab plan {slab} B != shape {total_bytes} B"
+        )));
+    }
+    Ok((total_bytes, fixed_bytes, planes))
+}
+
+/// Packs `fixed_bytes` followed by each visit's native row-major K and optional V plane into one
+/// canonical [`StateSnapshot`] without F32 expansion.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared canonical slab helper used by native Metal snapshot persistence and tests"
+    )
+)]
+pub(crate) fn pack_snapshot_planes(
+    shape: &SnapshotShape,
+    positions: usize,
+    mut fixed_bytes: Vec<u8>,
+    mut read_visit: impl FnMut(
+        usize,
+        usize,
+        usize,
+        &mut [u8],
+        Option<&mut [u8]>,
+    ) -> Result<(), EngError>,
+) -> Result<StateSnapshot, EngError> {
+    let (total_bytes, expected_fixed, _planes) = plan_snapshot_slab(shape, positions)?;
+    if fixed_bytes.len() != expected_fixed {
+        return Err(EngError::Checkpoint(format!(
+            "snapshot pack fixed prefix {} B != expected {expected_fixed} B",
+            fixed_bytes.len()
+        )));
+    }
+    let mut buf = Vec::with_capacity(total_bytes);
+    buf.append(&mut fixed_bytes);
+    for (slot, vshape) in shape.visits.iter().enumerate() {
+        let range = vshape.stored_range(positions);
+        let rows = range.end.saturating_sub(range.start);
+        if rows == 0 {
+            continue;
+        }
+        let k_bytes = rows
+            * usize::try_from(vshape.k_format.plane_position_bytes(vshape.row_shape)?)
+                .map_err(|_| EngError::MemoryPlan("snapshot pack K row overflows".into()))?;
+        let v_bytes = match vshape.v_format {
+            Some(vf) => {
+                rows * usize::try_from(vf.plane_position_bytes(vshape.row_shape)?)
+                    .map_err(|_| EngError::MemoryPlan("snapshot pack V row overflows".into()))?
+            }
+            None => 0,
+        };
+        let start = buf.len();
+        buf.resize(start + k_bytes + v_bytes, 0);
+        let (k_slice, v_tail) = buf[start..].split_at_mut(k_bytes);
+        let v_opt = (v_bytes > 0).then_some(v_tail);
+        read_visit(slot, range.start, rows, k_slice, v_opt)?;
+    }
+    if buf.len() != total_bytes {
+        return Err(EngError::Checkpoint(format!(
+            "snapshot pack wrote {} B != expected {total_bytes} B",
+            buf.len()
+        )));
+    }
+    StateSnapshot::from_parts(shape.clone(), positions, buf)
+}
+
+/// Validates `data` against `shape` at `positions`, writes each visit's K and optional V plane
+/// in place through `write_plane`, and returns the leading fixed-state slice.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared canonical slab helper used by native Metal snapshot restore and tests"
+    )
+)]
+pub(crate) fn unpack_snapshot_planes<'a>(
+    shape: &SnapshotShape,
+    positions: usize,
+    data: &'a [u8],
+    mut write_plane: impl FnMut(usize, usize, usize, bool, &[u8]) -> Result<(), EngError>,
+) -> Result<&'a [u8], EngError> {
+    let (total_bytes, fixed_bytes, planes) = plan_snapshot_slab(shape, positions)?;
+    if data.len() != total_bytes {
+        return Err(EngError::Checkpoint(format!(
+            "snapshot restore buffer {} B != expected {total_bytes} B",
+            data.len()
+        )));
+    }
+    for span in planes {
+        let rows = (span.slab_end - span.slab_start) / span.row_bytes;
+        write_plane(
+            span.visit_slot,
+            span.first_logical_pos,
+            rows,
+            span.is_value,
+            &data[span.slab_start..span.slab_end],
+        )?;
+    }
+    Ok(&data[..fixed_bytes])
+}
+
+/// Exported sparse slot payload: `(positions, total_canonical_bytes, sparse_slot)`.
+pub(crate) type SparseSlotParts = (usize, u64, Rc<dyn SlotBytes>);
+
+/// Builds a sparse [`crate::family::kv_disk::SparseCanonicalSlot`] carrying fixed bytes, full
+/// active sliding-window planes, and only the dirty tail `skip_prefix_rows..positions` for
+/// full-attention visits at their exact canonical slab offsets.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared sparse slab helper used by native Metal disk spill and tests"
+    )
+)]
+pub(crate) fn export_sparse_snapshot_slot(
+    shape: &SnapshotShape,
+    positions: usize,
+    skip_prefix_rows: usize,
+    fixed_bytes: Vec<u8>,
+    mut read_visit: impl FnMut(
+        usize,
+        usize,
+        usize,
+        &mut [u8],
+        Option<&mut [u8]>,
+    ) -> Result<(), EngError>,
+) -> Result<SparseSlotParts, EngError> {
+    let (total_bytes, expected_fixed, _planes) = plan_snapshot_slab(shape, positions)?;
+    if fixed_bytes.len() != expected_fixed {
+        return Err(EngError::Checkpoint(format!(
+            "sparse export fixed prefix {} B != expected {expected_fixed} B",
+            fixed_bytes.len()
+        )));
+    }
+    let mut segments: Vec<(usize, Vec<u8>)> = Vec::with_capacity(1 + shape.visits.len() * 2);
+    if !fixed_bytes.is_empty() {
+        segments.push((0, fixed_bytes));
+    }
+    let mut slab = expected_fixed;
+    for (slot, vshape) in shape.visits.iter().enumerate() {
+        let range = vshape.stored_range(positions);
+        let rows = range.end.saturating_sub(range.start);
+        let k_row_bytes = usize::try_from(vshape.k_format.plane_position_bytes(vshape.row_shape)?)
+            .map_err(|_| EngError::MemoryPlan("sparse export K row overflows".into()))?;
+        let k_plane_bytes = rows
+            .checked_mul(k_row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("sparse export K plane overflows".into()))?;
+        let k_slab = slab;
+        slab = k_slab
+            .checked_add(k_plane_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("sparse export slab overflows".into()))?;
+        let v_info = match vshape.v_format {
+            Some(vf) => {
+                let v_row_bytes = usize::try_from(vf.plane_position_bytes(vshape.row_shape)?)
+                    .map_err(|_| EngError::MemoryPlan("sparse export V row overflows".into()))?;
+                let v_plane_bytes = rows.checked_mul(v_row_bytes).ok_or_else(|| {
+                    EngError::MemoryPlan("sparse export V plane overflows".into())
+                })?;
+                let v_slab = slab;
+                slab = v_slab
+                    .checked_add(v_plane_bytes)
+                    .ok_or_else(|| EngError::MemoryPlan("sparse export slab overflows".into()))?;
+                Some((v_slab, v_row_bytes))
+            }
+            None => None,
+        };
+        if rows == 0 {
+            continue;
+        }
+        let (read_start, read_rows, skip_rows) = if vshape.window.is_none() {
+            let clamped = skip_prefix_rows.min(rows);
+            (range.start + clamped, rows - clamped, clamped)
+        } else {
+            (range.start, rows, 0usize)
+        };
+        if read_rows == 0 {
+            continue;
+        }
+        let mut k_seg = vec![0u8; read_rows * k_row_bytes];
+        let mut v_seg = v_info.map(|(_, rb)| vec![0u8; read_rows * rb]);
+        read_visit(
+            slot,
+            read_start,
+            read_rows,
+            &mut k_seg,
+            v_seg.as_deref_mut(),
+        )?;
+        segments.push((k_slab + skip_rows * k_row_bytes, k_seg));
+        if let (Some((v_slab, v_row_bytes)), Some(v_bytes)) = (v_info, v_seg) {
+            segments.push((v_slab + skip_rows * v_row_bytes, v_bytes));
+        }
+    }
+    if slab != total_bytes {
+        return Err(EngError::Checkpoint(format!(
+            "sparse export slab {slab} B != expected {total_bytes} B"
+        )));
+    }
+    let slot = crate::family::kv_disk::SparseCanonicalSlot::new(segments)?;
+    Ok((positions, total_bytes as u64, Rc::new(slot)))
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared streaming slab reassembler methods used by native Metal disk restore and tests"
+    )
+)]
+impl RowStreamingReassembler {
+    /// Builds a streaming reassembler matching `shape` at `positions` (fixed prefix bytes first,
+    /// followed by each visit's K then V row-major planes).
+    pub(crate) fn from_snapshot_shape(
+        shape: &SnapshotShape,
+        positions: usize,
+    ) -> Result<Self, EngError> {
+        let (total_bytes, fixed_bytes, planes) = plan_snapshot_slab(shape, positions)?;
+        Ok(Self {
+            positions,
+            total_bytes,
+            fixed_bytes,
+            fixed_buf: vec![0u8; fixed_bytes],
+            planes,
+            covered: std::collections::BTreeMap::new(),
+            pending_rows: std::collections::BTreeMap::new(),
+            pending_bytes: 0,
+            max_pending_rows: STREAMING_MAX_PENDING_ROWS,
+            max_pending_bytes: STREAMING_MAX_PENDING_BYTES,
+        })
+    }
+
+    /// Overrides the pending-fragment limits (used in bounded-memory regression tests).
+    #[cfg(test)]
+    pub(crate) fn with_pending_bounds(
+        mut self,
+        max_pending_rows: usize,
+        max_pending_bytes: usize,
+    ) -> Self {
+        self.max_pending_rows = max_pending_rows;
+        self.max_pending_bytes = max_pending_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    fn record_range(&mut self, start: usize, end: usize) -> Result<(), EngError> {
+        if start > end || end > self.total_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "streaming restore chunk {start}..{end} exceeds slab size {}",
+                self.total_bytes
+            )));
+        }
+        if start == end {
+            return Ok(());
+        }
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut remove_prev = None;
+        if let Some((&p_start, &p_end)) = self.covered.range(..=start).next_back() {
+            if p_end > start {
+                return Err(EngError::Checkpoint(format!(
+                    "streaming restore duplicate or overlapping chunk {start}..{end} against {p_start}..{p_end}"
+                )));
+            }
+            if p_end == start {
+                merged_start = p_start;
+                remove_prev = Some(p_start);
+            }
+        }
+        let mut remove_next = None;
+        if let Some((&n_start, &n_end)) = self.covered.range(start..).next() {
+            if n_start < end {
+                return Err(EngError::Checkpoint(format!(
+                    "streaming restore duplicate or overlapping chunk {start}..{end} against {n_start}..{n_end}"
+                )));
+            }
+            if n_start == end {
+                merged_end = n_end;
+                remove_next = Some(n_start);
+            }
+        }
+        if let Some(k) = remove_prev {
+            self.covered.remove(&k);
+        }
+        if let Some(k) = remove_next {
+            self.covered.remove(&k);
+        }
+        self.covered.insert(merged_start, merged_end);
+        Ok(())
+    }
+
+    /// Places one verified byte fragment at `slab_offset`, calling `write_rows(visit_slot,
+    /// first_logical_pos, count, is_value, raw_bytes)` for every complete aligned row or run of
+    /// full rows.
+    pub(crate) fn place_chunk<F>(
+        &mut self,
+        mut slab_offset: usize,
+        mut bytes: &[u8],
+        mut write_rows: F,
+    ) -> Result<(), EngError>
+    where
+        F: FnMut(usize, usize, usize, bool, &[u8]) -> Result<(), EngError>,
+    {
+        let end = slab_offset.checked_add(bytes.len()).ok_or_else(|| {
+            EngError::Checkpoint("streaming restore chunk offset overflows usize".into())
+        })?;
+        // Record and validate non-overlap across the entire canonical slab BEFORE mutating state.
+        // Because every accepted range is disjoint, per-row byte counts are exact even under
+        // arbitrary out-of-order fragment delivery.
+        self.record_range(slab_offset, end)?;
+
+        while !bytes.is_empty() {
+            if slab_offset < self.fixed_bytes {
+                let take = (self.fixed_bytes - slab_offset).min(bytes.len());
+                self.fixed_buf[slab_offset..slab_offset + take].copy_from_slice(&bytes[..take]);
+                slab_offset += take;
+                bytes = &bytes[take..];
+                continue;
+            }
+            let span_idx = self
+                .planes
+                .partition_point(|p| p.slab_start <= slab_offset)
+                .checked_sub(1)
+                .ok_or_else(|| {
+                    EngError::Checkpoint("streaming restore chunk outside plane spans".into())
+                })?;
+            let span = self.planes[span_idx].clone();
+            if slab_offset >= span.slab_end {
+                return Err(EngError::Checkpoint(
+                    "streaming restore chunk past plane span end".into(),
+                ));
+            }
+            let take = (span.slab_end - slab_offset).min(bytes.len());
+            let mut piece = &bytes[..take];
+            let mut cur_slab = slab_offset;
+            let row_bytes = span.row_bytes;
+
+            // 1. Leading partial row (when chunk starts mid-row, regardless of fragment order).
+            let rel_start = cur_slab - span.slab_start;
+            let lead_off = rel_start % row_bytes;
+            if lead_off != 0 {
+                let row_idx = rel_start / row_bytes;
+                let copy = (row_bytes - lead_off).min(piece.len());
+                self.merge_partial_row(
+                    span_idx,
+                    &span,
+                    row_idx,
+                    lead_off,
+                    &piece[..copy],
+                    &mut write_rows,
+                )?;
+                cur_slab += copy;
+                piece = &piece[copy..];
+            }
+
+            // 2. Aligned full rows: emit zero-copy directly to the device ring sink.
+            if !piece.is_empty() {
+                let full_rows = piece.len() / row_bytes;
+                if full_rows > 0 {
+                    let full_bytes = full_rows * row_bytes;
+                    let row_idx = (cur_slab - span.slab_start) / row_bytes;
+                    write_rows(
+                        span.visit_slot,
+                        span.first_logical_pos + row_idx,
+                        full_rows,
+                        span.is_value,
+                        &piece[..full_bytes],
+                    )?;
+                    cur_slab += full_bytes;
+                    piece = &piece[full_bytes..];
+                }
+            }
+
+            // 3. Trailing partial row (when chunk ends mid-row; may complete an earlier tail!).
+            if !piece.is_empty() {
+                let row_idx = (cur_slab - span.slab_start) / row_bytes;
+                self.merge_partial_row(span_idx, &span, row_idx, 0, piece, &mut write_rows)?;
+            }
+
+            slab_offset += take;
+            bytes = &bytes[take..];
+        }
+        Ok(())
+    }
+
+    fn merge_partial_row<F>(
+        &mut self,
+        span_idx: usize,
+        span: &RowPlaneSpan,
+        row_idx: usize,
+        row_offset: usize,
+        fragment: &[u8],
+        write_rows: &mut F,
+    ) -> Result<(), EngError>
+    where
+        F: FnMut(usize, usize, usize, bool, &[u8]) -> Result<(), EngError>,
+    {
+        let key = (span_idx, row_idx);
+        let row_bytes = span.row_bytes;
+        if !self.pending_rows.contains_key(&key) {
+            if self.pending_rows.len() >= self.max_pending_rows
+                || self.pending_bytes.saturating_add(row_bytes) > self.max_pending_bytes
+            {
+                return Err(EngError::MemoryPlan(format!(
+                    "streaming restore exceeded pending-fragment bound (rows={}/{}, bytes={}/{})",
+                    self.pending_rows.len() + 1,
+                    self.max_pending_rows,
+                    self.pending_bytes.saturating_add(row_bytes),
+                    self.max_pending_bytes,
+                )));
+            }
+            self.pending_bytes += row_bytes;
+            self.pending_rows.insert(
+                key,
+                PartialRowBuffer {
+                    data: vec![0u8; row_bytes],
+                    filled: 0,
+                },
+            );
+        }
+        let complete = {
+            let entry = self
+                .pending_rows
+                .get_mut(&key)
+                .expect("pending row inserted above");
+            entry.data[row_offset..row_offset + fragment.len()].copy_from_slice(fragment);
+            entry.filled += fragment.len();
+            entry.filled == row_bytes
+        };
+        if complete {
+            let finished = self
+                .pending_rows
+                .remove(&key)
+                .expect("completed pending row exists");
+            self.pending_bytes = self.pending_bytes.saturating_sub(row_bytes);
+            write_rows(
+                span.visit_slot,
+                span.first_logical_pos + row_idx,
+                1,
+                span.is_value,
+                &finished.data,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Verifies exact complete coverage of `[0..total_bytes)` with zero missing bytes and zero
+    /// unfinished partial rows, returning the reconstructed fixed-state prefix buffer.
+    pub(crate) fn finish(self, expected_positions: usize) -> Result<Vec<u8>, EngError> {
+        if self.positions != expected_positions {
+            return Err(EngError::Checkpoint(format!(
+                "streaming restore position mismatch: {} != {expected_positions}",
+                self.positions
+            )));
+        }
+        if !self.pending_rows.is_empty() {
+            return Err(EngError::Checkpoint(format!(
+                "streaming restore incomplete: {} unfinished partial rows ({} B)",
+                self.pending_rows.len(),
+                self.pending_bytes,
+            )));
+        }
+        let complete = if self.total_bytes == 0 {
+            self.covered.is_empty()
+        } else {
+            self.covered.len() == 1 && self.covered.get(&0) == Some(&self.total_bytes)
+        };
+        if !complete {
+            let received: usize = self.covered.iter().map(|(&s, &e)| e - s).sum();
+            return Err(EngError::Checkpoint(format!(
+                "streaming restore missing fragments: received {received}/{} B across {} intervals",
+                self.total_bytes,
+                self.covered.len(),
+            )));
+        }
+        Ok(self.fixed_buf)
+    }
 }
 
 /// Plans and opens an opt-in [`StepDiskTier`] from a [`PrefixIdentity`] and [`SnapshotShape`].
@@ -2894,5 +4020,913 @@ mod tests {
             }
             assert_eq!(compared, 20, "10 layers x 2 full frames compared");
         }
+    }
+
+    #[test]
+    fn entry_layout_framed_row_major_preserves_full_frames_for_mixed_f16_and_int8() {
+        use super::super::snapshot::{VisitSnapshotShape, WindowSnapshotSpec};
+
+        let int8_fmt = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let build_inkling_shape = |global_fmt: KvFormat| {
+            let mut visits = Vec::with_capacity(48);
+            for slot in 0..48 {
+                let is_global = slot % 6 == 5;
+                let fmt = if is_global { global_fmt } else { KvFormat::F16 };
+                visits.push(VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 8,
+                        head_dim: 128,
+                    },
+                    k_format: fmt,
+                    v_format: Some(fmt),
+                    window: (!is_global).then_some(WindowSnapshotSpec {
+                        window: 1024,
+                        rollback_slack: 0,
+                    }),
+                    indexer: None,
+                });
+            }
+            SnapshotShape::from_visits(Some(48 * 3 * 2560 * 4), None, visits)
+        };
+
+        let f16_shape = build_inkling_shape(KvFormat::F16);
+        let int8_shape = build_inkling_shape(int8_fmt);
+        let f32_shape = {
+            let mut s = build_inkling_shape(KvFormat::F32);
+            for v in &mut s.visits {
+                v.k_format = KvFormat::F32;
+                v.v_format = Some(KvFormat::F32);
+            }
+            s
+        };
+
+        // Frame geometry stays within Honeycomb's 256-dependency manifest bound up to 512K.
+        assert_eq!(framed_layout_rows(&f16_shape, 65_536).unwrap(), 4_096);
+        assert_eq!(framed_layout_rows(&f16_shape, 262_144).unwrap(), 16_384);
+        assert_eq!(framed_layout_rows(&int8_shape, 524_288).unwrap(), 32_768);
+        let layout_512k = entry_layout_framed_row_major(&int8_shape, 524_288, 32_768).unwrap();
+        assert_eq!(layout_512k.objects.len(), 1 + 80 + 8 * 16);
+        assert!(layout_512k.objects.len() <= 256);
+
+        // Native compact format cuts snapshot footprint by ~2.0x (F16) and ~3.7x (Int8) vs F32.
+        let bytes_256k_f16 = f16_shape.bytes(262_144).unwrap();
+        let bytes_256k_f32 = f32_shape.bytes(262_144).unwrap();
+        assert!(bytes_256k_f32 as f64 / bytes_256k_f16 as f64 > 1.99);
+        let bytes_512k_int8 = int8_shape.bytes(524_288).unwrap();
+        let bytes_512k_f32 = f32_shape.bytes(524_288).unwrap();
+        assert!(bytes_512k_f32 as f64 / bytes_512k_int8 as f64 > 3.70);
+
+        // Verify exact byte partition and full-frame invariance across growth for F16 and Int8.
+        for global_fmt in [KvFormat::F16, int8_fmt] {
+            let shape = SnapshotShape::from_visits(
+                Some(256),
+                None,
+                vec![
+                    VisitSnapshotShape {
+                        row_shape: KvRowShape {
+                            heads_kv: 8,
+                            head_dim: 128,
+                        },
+                        k_format: KvFormat::F16,
+                        v_format: Some(KvFormat::F16),
+                        window: Some(WindowSnapshotSpec {
+                            window: 64,
+                            rollback_slack: 0,
+                        }),
+                        indexer: None,
+                    },
+                    VisitSnapshotShape {
+                        row_shape: KvRowShape {
+                            heads_kv: 8,
+                            head_dim: 128,
+                        },
+                        k_format: global_fmt,
+                        v_format: Some(global_fmt),
+                        window: None,
+                        indexer: None,
+                    },
+                ],
+            );
+            let frame_rows = 512usize;
+            let build_row_major_slab = |positions: usize, fixed_tag: u8| -> Vec<u8> {
+                let mut slab = vec![fixed_tag; shape.ring.unwrap()];
+                for (visit_idx, visit) in shape.visits.iter().enumerate() {
+                    let range = visit.stored_range(positions);
+                    let row_bytes = visit
+                        .k_format
+                        .plane_position_bytes(visit.row_shape)
+                        .unwrap() as usize;
+                    for plane in 0..2usize {
+                        for pos in range.clone() {
+                            let b = ((visit_idx * 41 + plane * 19 + pos) & 0xFF) as u8;
+                            slab.extend(std::iter::repeat_n(b, row_bytes));
+                        }
+                    }
+                }
+                assert_eq!(slab.len(), shape.bytes(positions).unwrap());
+                slab
+            };
+
+            let slab_short = build_row_major_slab(1_280, 0x33);
+            let slab_long = build_row_major_slab(2_048, 0x44);
+            let layout_short = entry_layout_framed_row_major(&shape, 1_280, frame_rows).unwrap();
+            let layout_long = entry_layout_framed_row_major(&shape, 2_048, frame_rows).unwrap();
+            for (layout, slab) in [(&layout_short, &slab_short), (&layout_long, &slab_long)] {
+                let mut covered = vec![0u8; slab.len()];
+                for run in layout.flat() {
+                    for slot in &mut covered[run.slab..run.slab + run.bytes] {
+                        *slot += 1;
+                    }
+                }
+                assert!(covered.iter().all(|&c| c == 1));
+            }
+            let extract = |layout: &SlabLayout, slab: &[u8], obj_idx: usize| -> Vec<u8> {
+                let mut out = Vec::new();
+                for run in &layout.objects[obj_idx] {
+                    out.extend_from_slice(&slab[run.slab..run.slab + run.bytes]);
+                }
+                out
+            };
+            let mut compared = 0usize;
+            for (idx_s, role_s) in layout_short.roles.iter().enumerate() {
+                if let ObjectRole::PageChunk {
+                    layer,
+                    first_pos,
+                    valid_rows,
+                } = *role_s
+                    && valid_rows == frame_rows as u64
+                {
+                    let idx_l = layout_long
+                        .roles
+                        .iter()
+                        .position(|r| {
+                            *r == ObjectRole::PageChunk {
+                                layer,
+                                first_pos,
+                                valid_rows,
+                            }
+                        })
+                        .expect("matching full frame in longer layout");
+                    assert_eq!(
+                        extract(&layout_short, &slab_short, idx_s),
+                        extract(&layout_long, &slab_long, idx_l),
+                        "row-major full frame (layer={layer}, first_pos={first_pos}) must be invariant"
+                    );
+                    compared += 1;
+                }
+            }
+            assert_eq!(compared, 2, "1 global visit x 2 full frames compared");
+        }
+    }
+
+    #[test]
+    fn streaming_disk_tier_incremental_reuse_fork_and_corrupt_abort() {
+        use super::super::snapshot::VisitSnapshotShape;
+        use crate::family::executor::{ExecutorOps, KEPT_LIMITS, SerialDecode};
+        use crate::family::kv_disk::{KvCacheSettings, SlotBytes, SparseCanonicalSlot};
+        use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct MockStreamingStepper {
+            shape: SnapshotShape,
+            ring_bytes: Vec<u8>,
+            k_rows: Vec<Vec<u8>>,
+            v_rows: Vec<Vec<u8>>,
+            fed: usize,
+            staging: Option<(usize, Vec<u8>)>,
+            aborts: usize,
+            exported_skips: Vec<usize>,
+            exported_bytes: Vec<usize>,
+            restored_count: usize,
+        }
+
+        impl MockStreamingStepper {
+            fn new(shape: SnapshotShape) -> Self {
+                Self {
+                    shape,
+                    ring_bytes: Vec::new(),
+                    k_rows: Vec::new(),
+                    v_rows: Vec::new(),
+                    fed: 0,
+                    staging: None,
+                    aborts: 0,
+                    exported_skips: Vec::new(),
+                    exported_bytes: Vec::new(),
+                    restored_count: 0,
+                }
+            }
+
+            fn row_bytes(&self) -> usize {
+                self.shape.visits[0]
+                    .k_format
+                    .plane_position_bytes(self.shape.visits[0].row_shape)
+                    .unwrap() as usize
+            }
+        }
+
+        impl TokenStepper for MockStreamingStepper {
+            const OPERATION: &'static str = "mock_streaming_stepper";
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.ring_bytes.clear();
+                self.k_rows.clear();
+                self.v_rows.clear();
+                self.fed = 0;
+                self.staging = None;
+                Ok(())
+            }
+
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                let rb = self.row_bytes();
+                let pos = self.fed;
+                let seed = (token
+                    .wrapping_mul(31)
+                    .wrapping_add((pos as u32).wrapping_mul(7))
+                    .wrapping_add(((pos >> 8) as u32).wrapping_mul(13))
+                    & 0xFF) as u8;
+                self.ring_bytes = vec![seed.wrapping_add(3); self.shape.ring.unwrap()];
+                self.k_rows.push(vec![seed; rb]);
+                self.v_rows.push(vec![seed ^ 0xA5; rb]);
+                self.fed += 1;
+                Ok(())
+            }
+
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.feed(token)?;
+                Ok(vec![self.fed as f32; 8])
+            }
+
+            fn fed(&self) -> usize {
+                self.fed
+            }
+
+            fn kept_bytes(&self) -> Option<u64> {
+                Some(self.shape.bytes(self.fed).unwrap() as u64)
+            }
+
+            fn keep(&mut self) -> Result<Kept, EngError> {
+                let total = self.shape.bytes(self.fed)?;
+                Ok(Kept {
+                    rows: self.fed,
+                    parts: vec![vec![0u8; total]],
+                })
+            }
+
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+
+            fn supports_streaming_disk_io(&self) -> bool {
+                true
+            }
+
+            fn export_sparse_slot(
+                &mut self,
+                skip_prefix_rows: usize,
+            ) -> Result<Option<(usize, u64, Rc<dyn SlotBytes>)>, EngError> {
+                let positions = self.fed;
+                let total = self.shape.bytes(positions)?;
+                let rb = self.row_bytes();
+                let mut chunks: Vec<(usize, Vec<u8>)> = Vec::new();
+                let mut at = 0usize;
+                chunks.push((at, self.ring_bytes.clone()));
+                at += self.shape.ring.unwrap();
+                let skip = skip_prefix_rows.min(positions);
+                let dirty = positions - skip;
+                let k_base = at;
+                let v_base = at + positions * rb;
+                if dirty > 0 {
+                    let mut k_dirty = Vec::with_capacity(dirty * rb);
+                    let mut v_dirty = Vec::with_capacity(dirty * rb);
+                    for row in skip..positions {
+                        k_dirty.extend_from_slice(&self.k_rows[row]);
+                        v_dirty.extend_from_slice(&self.v_rows[row]);
+                    }
+                    chunks.push((k_base + skip * rb, k_dirty));
+                    chunks.push((v_base + skip * rb, v_dirty));
+                }
+                let dirty_bytes: usize = chunks.iter().map(|(_, b)| b.len()).sum();
+                self.exported_skips.push(skip);
+                self.exported_bytes.push(dirty_bytes);
+                let slot = SparseCanonicalSlot::new(chunks)?;
+                Ok(Some((positions, total as u64, Rc::new(slot))))
+            }
+
+            fn begin_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+                let total = self.shape.bytes(positions)?;
+                self.staging = Some((positions, vec![0u8; total]));
+                Ok(())
+            }
+
+            fn place_streaming_chunk(
+                &mut self,
+                slab_offset: usize,
+                bytes: &[u8],
+            ) -> Result<(), EngError> {
+                let (_, buf) = self.staging.as_mut().expect("staging active");
+                buf[slab_offset..slab_offset + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+
+            fn finish_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+                let (staged_pos, buf) = self.staging.take().expect("staging active");
+                assert_eq!(staged_pos, positions);
+                let ring_len = self.shape.ring.unwrap();
+                let rb = self.row_bytes();
+                self.ring_bytes = buf[..ring_len].to_vec();
+                let mut at = ring_len;
+                self.k_rows.clear();
+                self.v_rows.clear();
+                for _ in 0..positions {
+                    self.k_rows.push(buf[at..at + rb].to_vec());
+                    at += rb;
+                }
+                for _ in 0..positions {
+                    self.v_rows.push(buf[at..at + rb].to_vec());
+                    at += rb;
+                }
+                self.fed = positions;
+                self.restored_count += 1;
+                Ok(())
+            }
+
+            fn abort_streaming_restore(&mut self) {
+                self.staging = None;
+                self.aborts += 1;
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kv_dir = dir.path().join("kv");
+        let int8_fmt = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let shape = SnapshotShape::from_visits(
+            Some(128),
+            None,
+            vec![VisitSnapshotShape {
+                row_shape: KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                k_format: int8_fmt,
+                v_format: Some(int8_fmt),
+                window: None,
+                indexer: None,
+            }],
+        );
+        let frame_rows = 512usize;
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [0x11; 32],
+            tokenizer_config_json: [0x33; 32],
+            chat_template_jinja: [0x22; 32],
+            generation_config_json: [0x44; 32],
+        };
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir.clone()),
+            quota_bytes: Some(256 << 20),
+        };
+        let open_tier = || {
+            open_serial_disk_tier_framed_row_major(
+                "mock streaming",
+                "mock_streaming",
+                "mock.metal",
+                "metal.apple-silicon",
+                Some(&kv_cfg),
+                true,
+                "a".repeat(64),
+                &text_id,
+                &shape,
+                4_096,
+                &PositionEncoding::Relative,
+                64,
+                "metal;kv=int8;prefill=64".to_owned(),
+                frame_rows,
+                false,
+            )
+            .expect("open tier")
+            .expect("tier active")
+        };
+
+        let prompt_a: Vec<u32> = (10..1_674).collect(); // 1,664 tokens (multiple of 64)
+        let mut prompt_b = prompt_a[..1_152].to_vec();
+        prompt_b.extend((3_000..3_512).collect::<Vec<u32>>()); // 1,664 tokens sharing [0..1_152) (2 full frames 0..1_024)
+
+        // 1. Run with RAM budget = 1 byte so RAM refuses while streaming disk still persists!
+        let mut exec =
+            SerialDecode::new(MockStreamingStepper::new(shape.clone()), vec![], 8, 4_096)
+                .with_reuse_limits(
+                    64,
+                    Some(1),
+                    |_| Ok(()),
+                    StoreLimits {
+                        roots: 0,
+                        entries: 16,
+                    },
+                )
+                .with_disk_tier(open_tier());
+        let mut st = DecodeSession::default();
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &prompt_a[..1_152]).unwrap(); // fed = 1,151 -> completes frames 0 and 1 (0..1,024)
+        assert!(
+            exec.save_prefix(&st, &prompt_a[..1_152], SaveKind::Periodic)
+                .unwrap()
+        );
+        // Drain the 1,152 checkpoint and record its object files so we can later corrupt only
+        // an object exclusive to the 1,664 tip.
+        let list_objects = |root: &Path| -> std::collections::BTreeSet<std::path::PathBuf> {
+            fn walk(dir: &Path, out: &mut std::collections::BTreeSet<std::path::PathBuf>) {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            walk(&p, out);
+                        } else {
+                            out.insert(p);
+                        }
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeSet::new();
+            walk(&root.join("objects"), &mut out);
+            out
+        };
+        exec.background_drain();
+        let objects_after_mid = list_objects(&kv_dir);
+        assert!(
+            !objects_after_mid.is_empty(),
+            "expected mid checkpoint objects on disk"
+        );
+        exec.prefill(&mut st, &prompt_a[1_152..1_664]).unwrap(); // fed = 1,663 -> frames 0..1 already durable!
+        assert!(
+            exec.save_prefix(&st, &prompt_a[..1_664], SaveKind::Tip)
+                .unwrap()
+        );
+        let expected_ring = exec.step().ring_bytes.clone();
+        let expected_k = exec.step().k_rows.clone();
+        let expected_v = exec.step().v_rows.clone();
+
+        // Second spill must reuse frames 0..1 (skip_prefix_rows == 1,024) and export strictly fewer bytes.
+        assert_eq!(exec.step().exported_skips, vec![0, 1_024]);
+        let full_1663 = shape.bytes(1_663).unwrap();
+        assert!(
+            exec.step().exported_bytes[1] < full_1663,
+            "sparse export {} must be strictly smaller than full {}",
+            exec.step().exported_bytes[1],
+            full_1663
+        );
+
+        // Session fork sharing first 1,152 tokens must also reuse frames 0..1 (skip_prefix_rows == 1,024).
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &prompt_b[..1_664]).unwrap();
+        assert!(
+            exec.save_prefix(&st, &prompt_b[..1_664], SaveKind::Tip)
+                .unwrap()
+        );
+        assert_eq!(exec.step().exported_skips[2], 1_024);
+
+        exec.background_drain();
+        let objects_after_all = list_objects(&kv_dir);
+        drop(exec);
+
+        // 2. Reopen fresh executor (simulated restart) and stream-restore prompt_a from NVMe.
+        let mut prompt_a_query = prompt_a.clone();
+        prompt_a_query.push(99_999);
+        let mut exec2 =
+            SerialDecode::new(MockStreamingStepper::new(shape.clone()), vec![], 8, 4_096)
+                .with_reuse_limits(64, Some(1), |_| Ok(()), KEPT_LIMITS)
+                .with_disk_tier(open_tier());
+        let mut st2 = DecodeSession::default();
+        let restored = exec2.restore_prefix(&mut st2, &prompt_a_query).unwrap();
+        assert_eq!(restored, 1_664);
+        assert_eq!(exec2.step().restored_count, 1);
+        assert_eq!(exec2.step().ring_bytes, expected_ring);
+        assert_eq!(exec2.step().k_rows, expected_k);
+        assert_eq!(exec2.step().v_rows, expected_v);
+        drop(exec2);
+
+        // 3. Corrupt all objects exclusive to the 1,664 tips (preserving all 1,152 objects) so
+        // 1,664-token streaming restore aborts cleanly and falls back to the 1,152-token checkpoint!
+        let exclusive_tip_objects: Vec<_> = objects_after_all
+            .difference(&objects_after_mid)
+            .cloned()
+            .collect();
+        assert!(
+            !exclusive_tip_objects.is_empty(),
+            "expected tip-exclusive objects on disk"
+        );
+        for victim in &exclusive_tip_objects {
+            let mut data = std::fs::read(victim).unwrap();
+            let mid = data.len() / 2;
+            data[mid] ^= 0xFF;
+            std::fs::write(victim, &data).unwrap();
+        }
+        let mut exec3 =
+            SerialDecode::new(MockStreamingStepper::new(shape.clone()), vec![], 8, 4_096)
+                .with_reuse_limits(64, Some(1), |_| Ok(()), KEPT_LIMITS)
+                .with_disk_tier(open_tier());
+        let mut st3 = DecodeSession::default();
+        let fallback = exec3.restore_prefix(&mut st3, &prompt_a_query).unwrap();
+        assert_eq!(
+            fallback, 1_152,
+            "corrupt 1,664-token tip must fall back to valid 1,152-token block"
+        );
+        assert_eq!(
+            exec3.step().aborts,
+            1,
+            "failed streaming restore must call abort"
+        );
+    }
+
+    #[test]
+    fn row_streaming_reassembler_handles_1_2_4_interleaved_out_of_order_readers_and_nonaligned_chunks()
+     {
+        use super::super::snapshot::{VisitSnapshotShape, WindowSnapshotSpec};
+
+        let int8_fmt = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let shape = SnapshotShape::from_visits(
+            Some(384),
+            None,
+            vec![
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 8,
+                        head_dim: 128,
+                    },
+                    k_format: KvFormat::F16,
+                    v_format: Some(KvFormat::F16),
+                    window: Some(WindowSnapshotSpec {
+                        window: 64,
+                        rollback_slack: 0,
+                    }),
+                    indexer: None,
+                },
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 8,
+                        head_dim: 128,
+                    },
+                    k_format: int8_fmt,
+                    v_format: Some(int8_fmt),
+                    window: None,
+                    indexer: None,
+                },
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 8,
+                        head_dim: 128,
+                    },
+                    k_format: KvFormat::F16,
+                    v_format: Some(KvFormat::F16),
+                    window: Some(WindowSnapshotSpec {
+                        window: 64,
+                        rollback_slack: 0,
+                    }),
+                    indexer: None,
+                },
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 8,
+                        head_dim: 128,
+                    },
+                    k_format: int8_fmt,
+                    v_format: Some(int8_fmt),
+                    window: None,
+                    indexer: None,
+                },
+            ],
+        );
+        let positions = 300usize;
+        let frame_rows = 256usize;
+        let total = shape.bytes(positions).unwrap();
+        let layout = entry_layout_framed_row_major(&shape, positions, frame_rows).unwrap();
+
+        // Build deterministic reference slab covering fixed state + all K/V planes.
+        let slab: Vec<u8> = (0..total)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 7).wrapping_mul(13)) & 0xFF) as u8)
+            .collect();
+
+        // Test 1, 2, and 4 deterministic readers with non-aligned chunk sizes and out-of-order
+        // fragment arrival (including tail-before-head split Int8 1088 B/row chunks!).
+        for &(readers, chunk_size, reverse_within_object) in &[
+            (1usize, 4_097usize, false),
+            (2usize, 4_097usize, false),
+            (4usize, 4_097usize, false),
+            (4usize, 500usize, true),
+            (2usize, 17_000usize, true),
+        ] {
+            // Partition object runs into per-reader streams of (slab_offset, bytes) fragments.
+            let mut per_reader: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); readers];
+            for (obj_idx, runs) in layout.objects.iter().enumerate() {
+                let mut obj_frags = Vec::new();
+                for run in runs {
+                    let mut off = 0usize;
+                    while off < run.bytes {
+                        let len = (run.bytes - off).min(chunk_size);
+                        let start = run.slab + off;
+                        obj_frags.push((start, slab[start..start + len].to_vec()));
+                        off += len;
+                    }
+                }
+                if reverse_within_object {
+                    obj_frags.reverse();
+                }
+                let r = if reverse_within_object {
+                    (layout.objects.len() - 1 - obj_idx) % readers
+                } else {
+                    obj_idx % readers
+                };
+                per_reader[r].extend(obj_frags);
+            }
+
+            // Deterministically interleave fragments round-robin across readers.
+            let mut schedule = Vec::new();
+            let mut cursors = vec![0usize; readers];
+            loop {
+                let mut progressed = false;
+                for r in 0..readers {
+                    if cursors[r] < per_reader[r].len() {
+                        schedule.push(per_reader[r][cursors[r]].clone());
+                        cursors[r] += 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+
+            let mut reassembler =
+                RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+            let mut k_planes: Vec<Vec<u8>> = shape
+                .visits
+                .iter()
+                .map(|v| {
+                    let range = v.stored_range(positions);
+                    let rb = v.k_format.plane_position_bytes(v.row_shape).unwrap() as usize;
+                    vec![0u8; (range.end - range.start) * rb]
+                })
+                .collect();
+            let mut v_planes = k_planes.clone();
+            let mut peak_pending = 0usize;
+
+            for (slab_offset, frag) in schedule {
+                reassembler
+                    .place_chunk(
+                        slab_offset,
+                        &frag,
+                        |visit_slot, first_pos, count, is_value, raw| {
+                            let vshape = &shape.visits[visit_slot];
+                            let range = vshape.stored_range(positions);
+                            let rb = vshape
+                                .k_format
+                                .plane_position_bytes(vshape.row_shape)
+                                .unwrap() as usize;
+                            assert!(first_pos >= range.start && first_pos + count <= range.end);
+                            let dst_off = (first_pos - range.start) * rb;
+                            let target = if is_value {
+                                &mut v_planes[visit_slot]
+                            } else {
+                                &mut k_planes[visit_slot]
+                            };
+                            target[dst_off..dst_off + raw.len()].copy_from_slice(raw);
+                            Ok(())
+                        },
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "readers={readers} chunk={chunk_size} rev={reverse_within_object}: {e:?}"
+                        )
+                    });
+                peak_pending = peak_pending.max(reassembler.pending_bytes());
+            }
+
+            assert!(
+                peak_pending <= STREAMING_MAX_PENDING_BYTES,
+                "peak pending {peak_pending} exceeded bound"
+            );
+            let fixed = reassembler.finish(positions).unwrap();
+            let mut reconstructed = fixed;
+            for slot in 0..shape.visits.len() {
+                reconstructed.extend_from_slice(&k_planes[slot]);
+                reconstructed.extend_from_slice(&v_planes[slot]);
+            }
+            assert_eq!(
+                reconstructed, slab,
+                "mismatch for readers={readers} chunk={chunk_size} rev={reverse_within_object}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_streaming_reassembler_rejects_duplicate_overlap_missing_and_unbounded_fragments() {
+        use super::super::snapshot::VisitSnapshotShape;
+
+        let int8_fmt = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let shape = SnapshotShape::from_visits(
+            Some(64),
+            None,
+            vec![VisitSnapshotShape {
+                row_shape: KvRowShape {
+                    heads_kv: 8,
+                    head_dim: 128,
+                },
+                k_format: int8_fmt,
+                v_format: Some(int8_fmt),
+                window: None,
+                indexer: None,
+            }],
+        );
+        let positions = 8usize;
+        let total = shape.bytes(positions).unwrap(); // 64 + 8 * 1088 * 2 = 17,472 B
+        let noop = |_: usize, _: usize, _: usize, _: bool, _: &[u8]| Ok(());
+
+        // 1. Out-of-bounds fragment is rejected.
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+        assert!(r.place_chunk(total - 10, &[0u8; 16], noop).is_err());
+
+        // 2. Exact duplicate fragment is rejected.
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+        r.place_chunk(64, &[1u8; 500], noop).unwrap();
+        assert!(r.place_chunk(64, &[1u8; 500], noop).is_err());
+
+        // 3. Partially overlapping fragment across a split Int8 row is rejected.
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+        r.place_chunk(64, &[1u8; 700], noop).unwrap();
+        assert!(r.place_chunk(64 + 699, &[2u8; 500], noop).is_err());
+        // Reverse-order overlap (tail arrives first, then overlapping head) is also rejected.
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+        r.place_chunk(64 + 600, &[2u8; 488], noop).unwrap();
+        assert!(r.place_chunk(64, &[1u8; 601], noop).is_err());
+
+        // 4. Missing even 1 byte is rejected at finish() without publishing.
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+        r.place_chunk(0, &vec![0u8; total - 1], noop).unwrap();
+        assert!(r.finish(positions).is_err());
+
+        // 5. Missing middle gap with matching total_bytes is impossible because overlaps are rejected,
+        // and any gap fails finish().
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions).unwrap();
+        r.place_chunk(0, &vec![0u8; 64 + 1088], noop).unwrap();
+        r.place_chunk(64 + 2 * 1088, &vec![0u8; total - (64 + 2 * 1088)], noop)
+            .unwrap();
+        assert!(r.finish(positions).is_err());
+
+        // 6. Pending-fragment row & byte bounds are strictly enforced.
+        let mut r = RowStreamingReassembler::from_snapshot_shape(&shape, positions)
+            .unwrap()
+            .with_pending_bounds(2, 1088 * 2);
+        r.place_chunk(64, &[1u8; 100], noop).unwrap(); // row 0 pending (1088 B)
+        r.place_chunk(64 + 1088, &[2u8; 100], noop).unwrap(); // row 1 pending (2176 B)
+        // Row 2 would exceed max_pending_rows=2 / max_pending_bytes=2176 -> refused!
+        assert!(r.place_chunk(64 + 2 * 1088, &[3u8; 100], noop).is_err());
+    }
+
+    #[test]
+    fn shared_slab_pack_unpack_and_sparse_export_roundtrip_mixed_and_single_plane() {
+        use super::super::snapshot::VisitSnapshotShape;
+        use super::super::snapshot::WindowSnapshotSpec;
+
+        let f16_fmt = KvFormat::F16;
+        let shape = SnapshotShape::from_visits(
+            Some(32),
+            None,
+            vec![
+                // SWA dual plane (window = 4)
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 4,
+                    },
+                    k_format: f16_fmt,
+                    v_format: Some(f16_fmt),
+                    window: Some(WindowSnapshotSpec {
+                        window: 4,
+                        rollback_slack: 0,
+                    }),
+                    indexer: None,
+                },
+                // Global single K plane (v_format = None, e.g. MLA latent)
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 1,
+                        head_dim: 8,
+                    },
+                    k_format: f16_fmt,
+                    v_format: None,
+                    window: None,
+                    indexer: None,
+                },
+            ],
+        );
+        let positions = 10usize;
+        let fixed = vec![0xABu8; 32];
+        let row_bytes = 16usize;
+        let fill_k = |slot: usize, pos: usize| -> Vec<u8> {
+            (0..row_bytes)
+                .map(|b| ((slot * 41 + pos * 17 + b) & 0xFF) as u8)
+                .collect()
+        };
+        let fill_v = |slot: usize, pos: usize| -> Vec<u8> {
+            (0..row_bytes)
+                .map(|b| ((slot * 73 + pos * 29 + b + 5) & 0xFF) as u8)
+                .collect()
+        };
+
+        let snap = pack_snapshot_planes(
+            &shape,
+            positions,
+            fixed.clone(),
+            |slot, start, rows, k_dst, mut v_opt| {
+                for i in 0..rows {
+                    k_dst[i * row_bytes..(i + 1) * row_bytes]
+                        .copy_from_slice(&fill_k(slot, start + i));
+                    if let Some(v_dst) = v_opt.as_deref_mut() {
+                        v_dst[i * row_bytes..(i + 1) * row_bytes]
+                            .copy_from_slice(&fill_v(slot, start + i));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("pack shared slab");
+
+        let mut restored_planes = Vec::new();
+        let got_fixed = unpack_snapshot_planes(
+            &shape,
+            positions,
+            snap.buffer(),
+            |slot, start, rows, is_value, bytes| {
+                restored_planes.push((slot, start, rows, is_value, bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .expect("unpack shared slab");
+        assert_eq!(got_fixed, fixed.as_slice());
+        assert_eq!(restored_planes.len(), 3);
+
+        let (exp_pos, total_bytes, slot) = export_sparse_snapshot_slot(
+            &shape,
+            positions,
+            6,
+            fixed,
+            |slot, start, rows, k_dst, mut v_opt| {
+                for i in 0..rows {
+                    k_dst[i * row_bytes..(i + 1) * row_bytes]
+                        .copy_from_slice(&fill_k(slot, start + i));
+                    if let Some(v_dst) = v_opt.as_deref_mut() {
+                        v_dst[i * row_bytes..(i + 1) * row_bytes]
+                            .copy_from_slice(&fill_v(slot, start + i));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("sparse export");
+        assert_eq!(exp_pos, positions);
+        assert_eq!(total_bytes as usize, snap.buffer().len());
+        // Each SparseCanonicalSlot segment reads within its contiguous span (fixed, swa_k, swa_v,
+        // global_tail); reading across segments is explicitly refused on skipped prefix boundaries.
+        let fixed_len = 32usize;
+        let swa_plane_len = 4 * row_bytes;
+        let mut seg = vec![0u8; fixed_len];
+        slot.read(0, &mut seg).expect("read fixed prefix");
+        assert_eq!(seg, snap.buffer()[..fixed_len]);
+
+        let mut swa_k = vec![0u8; swa_plane_len];
+        slot.read(fixed_len, &mut swa_k).expect("read swa K plane");
+        assert_eq!(swa_k, snap.buffer()[fixed_len..fixed_len + swa_plane_len]);
+
+        let mut swa_v = vec![0u8; swa_plane_len];
+        slot.read(fixed_len + swa_plane_len, &mut swa_v)
+            .expect("read swa V plane");
+        assert_eq!(
+            swa_v,
+            snap.buffer()[fixed_len + swa_plane_len..fixed_len + 2 * swa_plane_len]
+        );
+
+        let head_len = fixed_len + 2 * swa_plane_len;
+        let g_tail_off = head_len + 6 * row_bytes;
+        let mut skipped_probe = vec![0u8; row_bytes];
+        assert!(
+            slot.read(head_len, &mut skipped_probe).is_err(),
+            "reading skipped prefix range must fail closed"
+        );
+        let mut g_tail_buf = vec![0u8; (total_bytes as usize) - g_tail_off];
+        slot.read(g_tail_off, &mut g_tail_buf)
+            .expect("read dirty global suffix");
+        assert_eq!(g_tail_buf, snap.buffer()[g_tail_off..]);
     }
 }

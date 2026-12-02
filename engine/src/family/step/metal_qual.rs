@@ -2644,3 +2644,346 @@ fn inkling_populated_long_context_qual() {
         "metal_buffers_end": bufs_end,
     }));
 }
+
+/// Real-checkpoint Inkling 2 Mini Metal compact native persistence qualification:
+/// - Persists multi-frame incremental F16 or Int8 `PageChunk` checkpoints via `SerialDecode` +
+///   `StepDiskTier` (`open_serial_disk_tier_framed_row_major`), verifying sparse dirty readback
+///   and `PageChunk` object reuse on disk.
+/// - Exercises an independent session fork sharing the prefix frames to verify content-addressed
+///   deduplication.
+/// - Drops the entire engine and reopens a fresh `CpuForward` + `StepDiskTier` (simulating a full
+///   process restart), streaming the checkpoint directly from NVMe into Metal GPU rings, and
+///   asserting bit-exact first-token logits (`max_abs == 0.0`) and 32/32 identical greedy tokens.
+/// - Verifies format isolation (opposite F16 <-> Int8 identity misses cleanly without cross-restore).
+#[test]
+#[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
+fn inkling_metal_native_persistence_restart_and_fork_parity() {
+    use crate::family::executor::{ExecutorOps, SerialDecode};
+    use crate::family::inkling2::CpuForward;
+    use crate::family::kv_disk::KvCacheSettings;
+    use crate::family::session::{DecodeSession, SaveKind, StoreLimits, TokenStepper};
+    use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::state_disk::{
+        framed_layout_rows, open_serial_disk_tier_framed_row_major,
+    };
+    use crate::kernels::metal::RelativeKvFormat;
+
+    const PREFILL_CHUNK: usize = 64;
+    const DECODE_STEPS: usize = 32;
+
+    let target_ctx: usize = std::env::var("FIFI_PERSIST_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(65_536);
+    let fmt_str = std::env::var("FIFI_PERSIST_FMT").unwrap_or_else(|_| "f16".into());
+    let (kv_fmt, opposite_fmt, fmt_label, opp_label) =
+        match fmt_str.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => (RelativeKvFormat::F16, RelativeKvFormat::Int8, "f16", "int8"),
+            "int8" | "q8" => (RelativeKvFormat::Int8, RelativeKvFormat::F16, "int8", "f16"),
+            other => panic!("FIFI_PERSIST_FMT must be f16 or int8, got {other:?}"),
+        };
+    let prompt_tokens: usize = std::env::var("FIFI_PERSIST_PROMPT_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9_216);
+    assert!(
+        prompt_tokens >= 4_608 && prompt_tokens.is_multiple_of(PREFILL_CHUNK),
+        "prompt_tokens ({prompt_tokens}) must be >= 4608 and a multiple of {PREFILL_CHUNK}"
+    );
+
+    let model_dir = default_inkling_dir();
+    let bundle = crate::family::inkling2_mini::factory::load_tokenizer(&model_dir)
+        .expect("load inkling tokenizer");
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab_size = bundle.vocab_size();
+    let weights_hex = CpuForward::weights_identity_digest(&model_dir).expect("weights digest");
+
+    // Build deterministic multi-frame real-tokenizer prompt + independent fork suffix.
+    let seed_text = concat!(
+        "<|message_system|><|content_text|>You are a careful systems engineer.<|end_message|>",
+        "<|message_user|><|content_text|>Analyze the following Rust engine telemetry archive:\n",
+    );
+    let mut prompt = bundle.tokenizer().encode(seed_text).expect("encode header");
+    let filler = bundle
+        .tokenizer()
+        .encode(
+            "Record frame: latency 12.4 ms, active pages 256, checksum ok, ring head aligned.\n",
+        )
+        .expect("encode filler");
+    while prompt.len() < prompt_tokens {
+        prompt.extend_from_slice(&filler);
+    }
+    prompt.truncate(prompt_tokens);
+    let tail_q = bundle
+        .tokenizer()
+        .encode("\nSummarize the key invariant.<|end_message|><|message_model|><|content_text|>")
+        .expect("encode tail query");
+    let fork_suffix = bundle
+        .tokenizer()
+        .encode(
+            "\nList three edge cases for rollback.<|end_message|><|message_model|><|content_text|>",
+        )
+        .expect("encode fork suffix");
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = temp_dir.path().join("kv_cache");
+    let kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(cache_dir.clone()),
+        quota_bytes: Some(32u64 << 30),
+    };
+
+    let dir_bytes = |root: &std::path::Path| -> u64 {
+        fn walk(p: &std::path::Path) -> u64 {
+            let mut sum = 0u64;
+            if let Ok(entries) = std::fs::read_dir(p) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        sum += walk(&path);
+                    } else if let Ok(m) = entry.metadata() {
+                        sum += m.len();
+                    }
+                }
+            }
+            sum
+        }
+        walk(root)
+    };
+
+    let open_exec = |fmt: RelativeKvFormat, label: &str| -> (SerialDecode<CpuForward>, usize) {
+        let mut fwd = CpuForward::open(&model_dir, target_ctx).expect("open inkling");
+        fwd.validate_tokenizer(vocab_size, &eos)
+            .expect("validate tok");
+        fwd.enable_metal_with_global_kv_format(fmt)
+            .expect("enable metal");
+        let _ = fwd
+            .arm_metal_prefix_reuse(PREFILL_CHUNK)
+            .expect("arm prefix reuse");
+        let shape = fwd
+            .armed_snapshot_shape()
+            .cloned()
+            .expect("armed snapshot shape");
+        let frame_rows = framed_layout_rows(&shape, target_ctx).expect("frame_rows");
+        let tier = open_serial_disk_tier_framed_row_major(
+            "inkling2_mini metal qual",
+            "inkling2_mini",
+            "inkling2_mini.metal",
+            "metal.apple-silicon",
+            Some(&kv_cfg),
+            true,
+            weights_hex.clone(),
+            &text_identity,
+            &shape,
+            target_ctx,
+            &PositionEncoding::Relative,
+            PREFILL_CHUNK,
+            format!("metal;kv={label};prefill={PREFILL_CHUNK}"),
+            frame_rows,
+            false,
+        )
+        .expect("open tier")
+        .expect("tier active");
+        let sampler_vocab = fwd.vocab_size() as usize;
+        // RAM budget = 1 byte forces pure NVMe persistence & streaming restore path (same as 256K/512K).
+        let exec = SerialDecode::new(fwd, eos.clone(), sampler_vocab, target_ctx)
+            .with_reuse_limits(
+                PREFILL_CHUNK,
+                Some(1),
+                |_| Ok(()),
+                StoreLimits {
+                    roots: 0,
+                    entries: 34,
+                },
+            )
+            .with_blocks_per_lineage()
+            .with_disk_tier(tier);
+        (exec, frame_rows)
+    };
+
+    // Phase 1: Populate multi-frame prompt with incremental checkpoints + capture reference continuation.
+    let (mut exec1, frame_rows) = open_exec(kv_fmt, fmt_label);
+    let mid_cut = ((frame_rows + PREFILL_CHUNK) / PREFILL_CHUNK) * PREFILL_CHUNK;
+    assert!(
+        mid_cut < prompt_tokens,
+        "mid_cut ({mid_cut}) must be strictly below prompt_tokens ({prompt_tokens})"
+    );
+    let mut st1 = DecodeSession::default();
+    exec1.reset(&mut st1).expect("reset1");
+    let t_save_start = Instant::now();
+    for start in (0..mid_cut).step_by(PREFILL_CHUNK) {
+        exec1
+            .prefill(&mut st1, &prompt[start..start + PREFILL_CHUNK])
+            .expect("prefill part1");
+    }
+    assert!(
+        exec1
+            .save_prefix(&st1, &prompt[..mid_cut], SaveKind::Periodic)
+            .expect("save mid"),
+        "expected mid checkpoint spill"
+    );
+    for start in (mid_cut..prompt_tokens).step_by(PREFILL_CHUNK) {
+        exec1
+            .prefill(&mut st1, &prompt[start..start + PREFILL_CHUNK])
+            .expect("prefill part2");
+    }
+    assert!(
+        exec1
+            .save_prefix(&st1, &prompt[..prompt_tokens], SaveKind::Tip)
+            .expect("save tip"),
+        "expected tip checkpoint spill"
+    );
+    exec1.background_drain();
+    let save_total_s = t_save_start.elapsed().as_secs_f64();
+    let disk_after_primary = dir_bytes(&cache_dir);
+
+    // Reference continuation directly from live Metal GPU state (before restart).
+    let fwd1 = exec1.step_mut();
+    fwd1.feed(prompt[prompt_tokens - 1])
+        .expect("ref pending tok");
+    fwd1.prefill_metal_grouped(&tail_q[..tail_q.len() - 1])
+        .expect("ref tail prefill");
+    let ref_logits = fwd1
+        .logits(*tail_q.last().unwrap())
+        .expect("ref first logits");
+    let mut ref_tokens = vec![argmax_low_id(&ref_logits).0];
+    for _ in 1..DECODE_STEPS {
+        let l = fwd1
+            .logits(*ref_tokens.last().unwrap())
+            .expect("ref decode");
+        ref_tokens.push(argmax_low_id(&l).0);
+    }
+
+    // Phase 2: Forked session sharing [0..mid_cut) (complete frame 0) + divergent suffix.
+    let mut fork_prompt = prompt[..mid_cut].to_vec();
+    while fork_prompt.len() < prompt_tokens {
+        fork_prompt.extend_from_slice(&fork_suffix);
+    }
+    fork_prompt.truncate(prompt_tokens);
+    let mut st_fork = DecodeSession::default();
+    let fork_restored = exec1
+        .restore_prefix(&mut st_fork, &fork_prompt)
+        .expect("fork restore");
+    assert_eq!(
+        fork_restored, mid_cut,
+        "fork must stream-restore shared mid checkpoint"
+    );
+    for start in (mid_cut..prompt_tokens).step_by(PREFILL_CHUNK) {
+        exec1
+            .prefill(&mut st_fork, &fork_prompt[start..start + PREFILL_CHUNK])
+            .expect("fork prefill");
+    }
+    assert!(
+        exec1
+            .save_prefix(&st_fork, &fork_prompt[..prompt_tokens], SaveKind::Tip)
+            .expect("save fork tip"),
+        "expected fork tip spill"
+    );
+    exec1.background_drain();
+    let disk_after_fork = dir_bytes(&cache_dir);
+    let fork_delta_bytes = disk_after_fork.saturating_sub(disk_after_primary);
+
+    // Drop everything to simulate full process restart.
+    drop(exec1);
+
+    // Phase 3: Reopen fresh engine, stream-restore directly into Metal rings, verify exact parity.
+    let mut query_prompt = prompt.clone();
+    query_prompt.extend_from_slice(&tail_q);
+    let (mut exec2, _) = open_exec(kv_fmt, fmt_label);
+    let (live_before, _) = exec2.step().metal_stats();
+    let mut st2 = DecodeSession::default();
+    let t_restore = Instant::now();
+    let restored = exec2
+        .restore_prefix(&mut st2, &query_prompt)
+        .expect("streaming restore after restart");
+    let restore_ms = t_restore.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(
+        restored, prompt_tokens,
+        "expected full streaming restore of {prompt_tokens} tokens"
+    );
+    let (live_after, _) = exec2.step().metal_stats();
+    let fwd2 = exec2.step_mut();
+    fwd2.feed(prompt[prompt_tokens - 1])
+        .expect("restored pending tok");
+    fwd2.prefill_metal_grouped(&tail_q[..tail_q.len() - 1])
+        .expect("restored tail prefill");
+    let got_logits = fwd2
+        .logits(*tail_q.last().unwrap())
+        .expect("restored first logits");
+    let mut max_abs = 0.0f32;
+    for (&a, &b) in ref_logits.iter().zip(&got_logits) {
+        max_abs = max_abs.max((a - b).abs());
+    }
+    let mut got_tokens = vec![argmax_low_id(&got_logits).0];
+    for _ in 1..DECODE_STEPS {
+        let l = fwd2
+            .logits(*got_tokens.last().unwrap())
+            .expect("restored decode");
+        got_tokens.push(argmax_low_id(&l).0);
+    }
+    let exact_matches = ref_tokens
+        .iter()
+        .zip(&got_tokens)
+        .filter(|(a, b)| a == b)
+        .count();
+    let snap_bytes = exec2
+        .step()
+        .armed_snapshot_shape()
+        .unwrap()
+        .bytes(prompt_tokens - 1)
+        .unwrap();
+    let restore_mb_s = (snap_bytes as f64 / (1024.0 * 1024.0)) / (restore_ms / 1e3);
+    println!(
+        "PERSIST_PARITY ctx={target_ctx} fmt={fmt_label} prompt={prompt_tokens} frame_rows={frame_rows} | snap_mib={:.2} disk_primary_mib={:.2} fork_delta_mib={:.2} | restore_ms={restore_ms:.1} ({restore_mb_s:.1} MiB/s) | max_abs={max_abs:.6e} greedy={exact_matches}/{DECODE_STEPS} | metal_live_mib={:.2}->{:.2}",
+        snap_bytes as f64 / (1024.0 * 1024.0),
+        disk_after_primary as f64 / (1024.0 * 1024.0),
+        fork_delta_bytes as f64 / (1024.0 * 1024.0),
+        live_before as f64 / (1024.0 * 1024.0),
+        live_after as f64 / (1024.0 * 1024.0),
+    );
+    assert_eq!(
+        max_abs, 0.0,
+        "streaming NVMe -> Metal GPU restore must match live logits bit-identically"
+    );
+    assert_eq!(
+        got_tokens, ref_tokens,
+        "32/32 greedy continuation must match identically after restart"
+    );
+    assert!(
+        fork_delta_bytes < snap_bytes as u64,
+        "fork delta ({fork_delta_bytes} B) must be strictly smaller than full snapshot ({snap_bytes} B) via PageChunk dedup"
+    );
+    drop(exec2);
+
+    // Phase 4: Format isolation (opposite KV format must cleanly miss on the same cache_dir).
+    let (mut exec_opp, _) = open_exec(opposite_fmt, opp_label);
+    let mut st_opp = DecodeSession::default();
+    let opp_restored = exec_opp
+        .restore_prefix(&mut st_opp, &query_prompt)
+        .expect("opposite format lookup");
+    assert_eq!(
+        opp_restored, 0,
+        "opposite KV format ({opp_label}) must not cross-restore {fmt_label} checkpoints"
+    );
+    println!("PERSIST_ISOLATION {fmt_label} -> {opp_label}: restored={opp_restored} (clean miss)");
+    write_optional_json(&json!({
+        "context": target_ctx,
+        "kv_format": fmt_label,
+        "prompt_tokens": prompt_tokens,
+        "frame_rows": frame_rows,
+        "snapshot_bytes": snap_bytes,
+        "disk_after_primary_bytes": disk_after_primary,
+        "disk_after_fork_bytes": disk_after_fork,
+        "fork_delta_bytes": fork_delta_bytes,
+        "save_phase_s": save_total_s,
+        "restore_ms": restore_ms,
+        "restore_mib_s": restore_mb_s,
+        "max_abs_logit_diff": max_abs,
+        "greedy_matches": exact_matches,
+        "greedy_total": DECODE_STEPS,
+        "opposite_format_restored": opp_restored,
+        "metal_live_before_mib": live_before as f64 / (1024.0 * 1024.0),
+        "metal_live_after_mib": live_after as f64 / (1024.0 * 1024.0),
+    }));
+}

@@ -778,11 +778,18 @@ fn start_inkling(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(crate::family::kv_disk::KvCacheOptions::checked)
+        .transpose()
+        .map_err(EngError::BadRequest)?;
     let (engine, bundle, context_limit) = inkling2_mini::factory::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,
         prefix_reuse,
+        kv_cache,
         ready_note,
     )?;
     Ok(StartedEngine {

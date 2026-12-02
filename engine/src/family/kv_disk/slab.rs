@@ -8,24 +8,18 @@ use crate::EngError;
 /// Sparse host copy of a canonical snapshot when immutable prefix frames (`0..skip_prefix_rows`)
 /// are already persisted on disk. Holds only non-overlapping `(slab_offset, bytes)` segments for
 /// fixed/windowed state and newly appended attention slices at their exact canonical slab offsets.
-#[cfg_attr(
-    not(any(
-        test,
-        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-    )),
-    allow(dead_code, reason = "used by incremental MLX snapshot persistence")
+#[allow(
+    dead_code,
+    reason = "used by incremental MLX and Metal snapshot persistence"
 )]
 pub(crate) struct SparseCanonicalSlot {
     /// Non-overlapping `(slab_offset, bytes)` segments in strictly ascending `slab_offset` order.
     segments: Vec<(usize, Vec<u8>)>,
 }
 
-#[cfg_attr(
-    not(any(
-        test,
-        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-    )),
-    allow(dead_code, reason = "used by incremental MLX snapshot persistence")
+#[allow(
+    dead_code,
+    reason = "used by incremental MLX and Metal snapshot persistence"
 )]
 impl SparseCanonicalSlot {
     /// Validates that `segments` are non-overlapping and in strictly ascending `slab_offset` order.

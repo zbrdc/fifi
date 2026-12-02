@@ -1082,6 +1082,21 @@ pub(crate) fn inkling2_mini_metal_prefix_reuse_allowed(
     )
 }
 
+/// Returns `true` when compact native-format streaming NVMe persistence qualifies for automatic
+/// default-on activation on Inkling 2 Mini Metal: qualified Apple M4 Max (`>= 28 GiB` working set),
+/// FP16 global KV, and context ceiling through [`METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT`]
+/// (`262,144`). Explicit rollback via `FIFI_KV_CACHE=0` or `kv_cache.enabled = false` remains
+/// honored by [`crate::family::kv_disk::plan_tier`].
+pub(crate) fn resolve_inkling_metal_disk_tier_default(
+    context_limit: u32,
+    global_kv: InklingMetalKvFormat,
+    device_profile: Option<(&str, usize)>,
+) -> bool {
+    global_kv == InklingMetalKvFormat::F16
+        && context_limit <= METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT
+        && device_profile.is_some_and(|(name, ws)| is_qualified_m4_max_profile(name, ws))
+}
+
 /// Validates that this build supports native Metal serving for Inkling 2 Mini.
 pub(crate) fn check_inkling2_mini_metal_backend() -> Result<(), EngError> {
     check_inkling2_mini_metal_backend_with(cfg!(all(
@@ -1180,19 +1195,24 @@ pub(crate) fn start_mellum_entry(
 }
 
 /// Starts an Inkling 2 Mini safetensors engine on native Metal (`CpuForward::enable_metal` +
-/// shared `SerialDecode` with optional opt-in warm prefix reuse).
+/// shared `SerialDecode` with optional warm prefix reuse and compact framed NVMe persistence).
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn start_inkling2_mini_entry(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context: u32,
     prefix_reuse: bool,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     selection: InklingMetalSelection,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use crate::family::executor::{KEPT_LIMITS, SerialDecode};
     use crate::family::inkling2::CpuForward;
-    use crate::family::session::{DecodeSession, TokenStepper};
+    use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
+    use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::state_disk::{
+        framed_layout_rows, open_serial_disk_tier_framed_row_major,
+    };
     use crate::sched::worker::spawn_engine_noted;
 
     const INKLING_METAL_PREFILL_CHUNK: usize = 64;
@@ -1203,7 +1223,8 @@ pub(crate) fn start_inkling2_mini_entry(
         .metadata()
         .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
         .unwrap_or(0);
-    let working_set_bytes = probe_metal_device_profile().map_or(0, |(_, ws)| ws);
+    let device_profile = probe_metal_device_profile();
+    let working_set_bytes = device_profile.as_ref().map_or(0, |(_, ws)| *ws);
     let kv_env = std::env::var("FIFI_METAL_INKLING_KV_FORMAT").ok();
     let global_kv = resolve_inkling_metal_global_kv_format(
         kv_env.as_deref(),
@@ -1211,6 +1232,11 @@ pub(crate) fn start_inkling2_mini_entry(
         weights_bytes,
         working_set_bytes,
     )?;
+    let disk_tier_default_on = resolve_inkling_metal_disk_tier_default(
+        context,
+        global_kv,
+        device_profile.as_ref().map(|(n, w)| (n.as_str(), *w)),
+    );
     let (kv_bytes, scratch_bytes) =
         inkling2_mini_metal_working_set_estimate_for(context, global_kv);
     check_metal_working_set_admission(
@@ -1222,6 +1248,7 @@ pub(crate) fn start_inkling2_mini_entry(
         working_set_bytes,
     )?;
     let bundle = crate::family::inkling2_mini::factory::load_tokenizer(tokenizer_dir)?;
+    let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let vocab_size = bundle.vocab_size();
     let root = model_dir.to_path_buf();
@@ -1238,6 +1265,48 @@ pub(crate) fn start_inkling2_mini_entry(
         } else {
             None
         };
+        let mut disk_tier_note = String::new();
+        let disk_tier = if prefix_reuse {
+            let snapshot_shape = forward.armed_snapshot_shape().cloned().ok_or_else(|| {
+                EngError::BadRequest(
+                    "Inkling Metal prefix reuse armed without snapshot shape".into(),
+                )
+            })?;
+            let frame_rows = framed_layout_rows(&snapshot_shape, context as usize)?;
+            let weights_hex = CpuForward::weights_identity_digest(&root)?;
+            let numeric_path = format!(
+                "metal;kv={};prefill={INKLING_METAL_PREFILL_CHUNK}",
+                global_kv.label()
+            );
+            let opened = open_serial_disk_tier_framed_row_major(
+                "inkling2_mini metal",
+                "inkling2_mini",
+                "inkling2_mini.metal",
+                "metal.apple-silicon",
+                kv_cache.as_ref(),
+                prefix_reuse,
+                weights_hex,
+                &text_identity,
+                &snapshot_shape,
+                context as usize,
+                &PositionEncoding::Relative,
+                INKLING_METAL_PREFILL_CHUNK,
+                numeric_path,
+                frame_rows,
+                disk_tier_default_on,
+            )?;
+            if opened.is_some() {
+                let mode = if disk_tier_default_on && kv_cache.is_none() {
+                    ", auto"
+                } else {
+                    ""
+                };
+                disk_tier_note = format!(", disk_tier=on (frame_rows={frame_rows}{mode})");
+            }
+            opened
+        } else {
+            None
+        };
         stages.begin("warming Metal pipelines");
         let _ = forward.logits(0)?;
         forward.reset()?;
@@ -1250,17 +1319,32 @@ pub(crate) fn start_inkling2_mini_entry(
                 let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
                 let max_kept_mib = max_kept as f64 / (1024.0 * 1024.0);
                 let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+                // When the persistent disk tier is active, allow worker.rs to emit all periodic
+                // checkpoints across up to 512K (32 * 16K + block + tip) so long cold prefills
+                // persist incremental PageChunk frames continuously while RAM stays capped by
+                // `budget`.
+                let limits = if disk_tier.is_some() {
+                    StoreLimits {
+                        roots: 0,
+                        entries: 34,
+                    }
+                } else {
+                    KEPT_LIMITS
+                };
                 exec = exec
                     .with_reuse_limits(
                         INKLING_METAL_PREFILL_CHUNK,
                         budget,
                         admit_metal_kept,
-                        KEPT_LIMITS,
+                        limits,
                     )
                     .with_blocks_per_lineage();
+                if let Some(tier) = disk_tier {
+                    exec = exec.with_disk_tier(tier);
+                }
                 format!(
-                    ", prefix_reuse=true (entries={}, max_kept_mib={max_kept_mib:.1}, budget_mib={budget_mib:.1})",
-                    KEPT_LIMITS.entries
+                    ", prefix_reuse=true (entries={}, max_kept_mib={max_kept_mib:.1}, budget_mib={budget_mib:.1}{disk_tier_note})",
+                    limits.entries
                 )
             }
             None => ", prefix_reuse=false".to_owned(),
@@ -1283,6 +1367,7 @@ pub(crate) fn start_inkling2_mini_entry(
     _tokenizer_dir: &Path,
     _context: u32,
     _prefix_reuse: bool,
+    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _selection: InklingMetalSelection,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
@@ -2080,5 +2165,61 @@ mod tests {
             matches!(err, EngError::BadRequest(ref msg) if msg.contains("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn inkling_metal_disk_tier_default_promotes_qualified_m4_max_f16_through_256k() {
+        let m4_max = Some(("Apple M4 Max", 31usize << 30));
+        let m4_max_low_mem = Some(("Apple M4 Max", 24usize << 30));
+        let m3_max = Some(("Apple M3 Max", 36usize << 30));
+
+        // Qualified M4 Max (>= 28 GiB) + F16 + context <= 256K -> automatic default-on.
+        assert!(resolve_inkling_metal_disk_tier_default(
+            32_768,
+            InklingMetalKvFormat::F16,
+            m4_max
+        ));
+        assert!(resolve_inkling_metal_disk_tier_default(
+            65_536,
+            InklingMetalKvFormat::F16,
+            m4_max
+        ));
+        assert!(resolve_inkling_metal_disk_tier_default(
+            262_144,
+            InklingMetalKvFormat::F16,
+            m4_max
+        ));
+
+        // Int8 global KV, >256K context, low working set, and other SKUs remain explicit opt-in.
+        assert!(!resolve_inkling_metal_disk_tier_default(
+            65_536,
+            InklingMetalKvFormat::Int8,
+            m4_max
+        ));
+        assert!(!resolve_inkling_metal_disk_tier_default(
+            524_288,
+            InklingMetalKvFormat::Int8,
+            m4_max
+        ));
+        assert!(!resolve_inkling_metal_disk_tier_default(
+            262_145,
+            InklingMetalKvFormat::F16,
+            m4_max
+        ));
+        assert!(!resolve_inkling_metal_disk_tier_default(
+            65_536,
+            InklingMetalKvFormat::F16,
+            m4_max_low_mem
+        ));
+        assert!(!resolve_inkling_metal_disk_tier_default(
+            65_536,
+            InklingMetalKvFormat::F16,
+            m3_max
+        ));
+        assert!(!resolve_inkling_metal_disk_tier_default(
+            65_536,
+            InklingMetalKvFormat::F16,
+            None
+        ));
     }
 }

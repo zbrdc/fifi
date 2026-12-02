@@ -117,6 +117,50 @@ pub(crate) trait TokenStepper {
     fn supports_full_snapshot(&self) -> bool {
         false
     }
+    /// Whether this stepper supports zero-expansion sparse incremental disk spills and streaming
+    /// chunk-by-chunk NVMe restoration directly into device KV buffers (bypassing monolithic host
+    /// `Vec<u8>` landings for 256K–512K contexts on unified-memory hosts).
+    fn supports_streaming_disk_io(&self) -> bool {
+        false
+    }
+    /// Exports a sparse [`crate::family::kv_disk::SlotBytes`] carrying fixed/windowed state plus
+    /// only dirty global rows `skip_prefix_rows..self.fed()` at their exact canonical slab offsets.
+    /// Returns `(positions, full_snapshot_bytes, slot)`.
+    #[allow(clippy::type_complexity)]
+    fn export_sparse_slot(
+        &mut self,
+        _skip_prefix_rows: usize,
+    ) -> Result<
+        Option<(
+            usize,
+            u64,
+            std::rc::Rc<dyn crate::family::kv_disk::SlotBytes>,
+        )>,
+    > {
+        Ok(None)
+    }
+    /// Prepares the stepper to receive a verified disk checkpoint of `positions` rows via
+    /// [`Self::place_streaming_chunk`] followed by [`Self::finish_streaming_restore`].
+    fn begin_streaming_restore(&mut self, _positions: usize) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this stepper does not support streaming disk restore".to_string(),
+        ))
+    }
+    /// Places one verified chunk at `slab_offset` directly into the stepper's device rings or
+    /// recurrent state during a streaming disk restore.
+    fn place_streaming_chunk(&mut self, _slab_offset: usize, _bytes: &[u8]) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this stepper does not support streaming disk restore".to_string(),
+        ))
+    }
+    /// Commits a completed streaming restore of `positions` rows, advancing `self.fed()`.
+    fn finish_streaming_restore(&mut self, _positions: usize) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this stepper does not support streaming disk restore".to_string(),
+        ))
+    }
+    /// Discards any partial state from an aborted or corrupt streaming disk restore.
+    fn abort_streaming_restore(&mut self) {}
     /// Exports a full self-contained [`StateSnapshot`] at `self.fed()` positions, when supported.
     fn export_snapshot(&mut self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
         Ok(None)

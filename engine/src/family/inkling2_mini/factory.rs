@@ -45,11 +45,9 @@ pub(crate) fn check_backend_for_entry(
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn uses_mlx_backend(model_dir: &Path, context: Option<u32>) -> bool {
-    let use_metal = crate::family::step::metal_serve::inkling2_mini_metal_selection(
-        model_dir,
-        context,
-    )
-    .is_ok_and(|selection| selection.use_metal());
+    let use_metal =
+        crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)
+            .is_ok_and(|selection| selection.use_metal());
     !use_metal && check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref()).is_ok()
 }
 
@@ -93,6 +91,7 @@ pub(crate) fn start_engine(
     tokenizer_dir: &Path,
     context: Option<u32>,
     prefix_reuse: bool,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let selection =
@@ -105,6 +104,7 @@ pub(crate) fn start_engine(
             tokenizer_dir,
             context,
             prefix_reuse,
+            kv_cache,
             selection,
             ready_note,
         );

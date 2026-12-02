@@ -316,7 +316,12 @@ pub(crate) struct CpuForward {
     last_idle_restore_probe: Option<std::time::Instant>,
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     resident_pair: [std::cell::RefCell<Option<resident_visit::Pair>>; 2],
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    metal_streaming_restore: Option<MetalStreamingRestore>,
 }
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+type MetalStreamingRestore = crate::family::step::state_disk::RowStreamingReassembler;
 
 pub(super) struct PrefixState {
     position: usize,
@@ -343,6 +348,8 @@ pub(super) struct InklingSnapshotSpec {
     global_head_dim: u64,
     window: usize,
     taps: Vec<usize>,
+    local_kv_format: crate::family::kv_format::KvFormat,
+    global_kv_format: crate::family::kv_format::KvFormat,
 }
 
 impl InklingSnapshotSpec {
@@ -363,6 +370,8 @@ impl InklingSnapshotSpec {
             global_head_dim: spec.head_dim,
             window: spec.sliding_window_size as usize,
             taps: Vec::new(),
+            local_kv_format: crate::family::kv_format::KvFormat::F32,
+            global_kv_format: crate::family::kv_format::KvFormat::F32,
         }
     }
 
@@ -415,8 +424,12 @@ impl InklingSnapshotSpec {
         for visit in &self.visits {
             let (heads_kv, head_dim, _) = self.visit_dims(visit.attention);
             let window = (visit.attention == Attention::Local).then_some(sliding);
+            let format = match visit.attention {
+                Attention::Local => self.local_kv_format,
+                Attention::Global => self.global_kv_format,
+            };
             builder = builder.push_attention(AttentionSpec::uniform(
-                KvFormat::F32,
+                format,
                 KvRowShape { heads_kv, head_dim },
                 window,
             ));
@@ -815,6 +828,8 @@ impl CpuForward {
             last_idle_restore_probe: None,
             #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
             resident_pair: Default::default(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            metal_streaming_restore: None,
         })
     }
 
@@ -1577,6 +1592,241 @@ impl CpuForward {
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn armed_snapshot_shape(
+        &self,
+    ) -> Option<&crate::family::step::snapshot::SnapshotShape> {
+        self.serve.as_ref().map(|s| &s.snapshot_shape)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn has_metal_relative_rings(&self) -> bool {
+        self.metal_relative_ref().is_ok()
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn metal_relative_ref(
+        &self,
+    ) -> Result<&crate::family::step::inkling_metal::MetalSafetensorsProjection, EngError> {
+        self.weights
+            .metal_ref()
+            .filter(|(metal, _, _)| metal.has_relative_rings())
+            .map(|(metal, _, _)| metal)
+            .ok_or_else(|| bad("Inkling Metal native persistence requires active Metal rings"))
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn pack_metal_conv_ring(
+        &mut self,
+        positions: usize,
+        fixed_cap: usize,
+    ) -> Result<Vec<u8>, EngError> {
+        self.sync_metal_resident_convs_to_host()?;
+        let spec = self.snapshot_spec();
+        let mut buf = Vec::with_capacity(fixed_cap);
+        for (visit_spec, visit_state) in self.visits.iter().zip(&self.state) {
+            if visit_state.position() != positions {
+                return Err(bad(format!(
+                    "Inkling Metal visit {} position {} != state position {positions}",
+                    visit_spec.state_slot,
+                    visit_state.position(),
+                )));
+            }
+            let (_, _, kv_width) = spec.visit_dims(visit_spec.attention);
+            visit_state.append_convs_le(spec.past, kv_width, spec.hidden, &mut buf)?;
+        }
+        Ok(buf)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn commit_metal_restore(&mut self, positions: usize, conv_buf: &[u8]) -> Result<(), EngError> {
+        let spec = self.snapshot_spec();
+        let mut cursor = 0usize;
+        let mut visits = Vec::with_capacity(self.visits.len());
+        for visit_spec in &self.visits {
+            let conv_len = spec.visit_conv_bytes(visit_spec.attention)?;
+            let (_, _, kv_width) = spec.visit_dims(visit_spec.attention);
+            visits.push(VisitState::from_snapshot_convs_only(
+                positions,
+                spec.past,
+                kv_width,
+                spec.hidden,
+                &conv_buf[cursor..cursor + conv_len],
+            )?);
+            cursor += conv_len;
+        }
+        if let Some((metal, _, _)) = self.weights.metal_ref() {
+            metal.invalidate_resident_decode_convs();
+        }
+        self.window = None;
+        self.features.clear();
+        self.state = visits;
+        self.position = positions;
+        self.failed = false;
+        self.metal_streaming_restore = None;
+        Ok(())
+    }
+
+    /// Packs the active Metal state (fixed conv ring + native F16/Int8 K and V ring bytes)
+    /// directly into one compact [`crate::family::step::snapshot::StateSnapshot`] via shared
+    /// [`crate::family::step::state_disk::pack_snapshot_planes`].
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn pack_metal_native(
+        &mut self,
+        shape: &crate::family::step::snapshot::SnapshotShape,
+    ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
+        let positions = self.position;
+        let conv_buf = self.pack_metal_conv_ring(positions, shape.ring.unwrap_or(0))?;
+        let metal = self.metal_relative_ref()?;
+        crate::family::step::state_disk::pack_snapshot_planes(
+            shape,
+            positions,
+            conv_buf,
+            |slot, start, rows, k_dst, v_opt| {
+                let v_dst = v_opt.ok_or_else(|| bad("Inkling Metal visit requires V plane"))?;
+                metal.read_relative_ring_raw_range(slot, positions, start, rows, k_dst, v_dst)
+            },
+        )
+    }
+
+    /// Restores a compact native F16/Int8 [`crate::family::step::snapshot::StateSnapshot`] buffer
+    /// directly into Metal rings and host conv tails via shared
+    /// [`crate::family::step::state_disk::unpack_snapshot_planes`].
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn restore_metal_native(
+        &mut self,
+        shape: &crate::family::step::snapshot::SnapshotShape,
+        fed: usize,
+        data: &[u8],
+    ) -> Result<(), EngError> {
+        if fed > self.context {
+            return Err(bad(format!(
+                "Inkling Metal native restore fed {fed} > context {}",
+                self.context
+            )));
+        }
+        let metal = self.metal_relative_ref()?;
+        let conv_bytes = crate::family::step::state_disk::unpack_snapshot_planes(
+            shape,
+            fed,
+            data,
+            |slot, first_pos, count, is_value, raw| {
+                metal.write_relative_ring_raw_slice(slot, first_pos, count, is_value, raw)
+            },
+        )?;
+        self.commit_metal_restore(fed, conv_bytes)
+    }
+
+    /// Exports a sparse [`crate::family::kv_disk::SparseCanonicalSlot`] carrying fixed conv state,
+    /// all 40 local SWA windows (`160 MiB`), and ONLY the dirty global rows
+    /// `skip_prefix_rows..self.position` across the 8 global visits via shared
+    /// [`crate::family::step::state_disk::export_sparse_snapshot_slot`].
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn export_metal_sparse_slot(
+        &mut self,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<crate::family::step::state_disk::SparseSlotParts>, EngError> {
+        let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
+            return Ok(None);
+        };
+        if !self.has_metal_relative_rings() {
+            return Ok(None);
+        }
+        let positions = self.position;
+        let conv_buf = self.pack_metal_conv_ring(positions, shape.ring.unwrap_or(0))?;
+        let metal = self.metal_relative_ref()?;
+        crate::family::step::state_disk::export_sparse_snapshot_slot(
+            &shape,
+            positions,
+            skip_prefix_rows,
+            conv_buf,
+            |slot, read_start, read_rows, k_seg, v_opt| {
+                let v_seg = v_opt.ok_or_else(|| bad("Inkling Metal visit requires V plane"))?;
+                metal.read_relative_ring_raw_range(
+                    slot, positions, read_start, read_rows, k_seg, v_seg,
+                )
+            },
+        )
+        .map(Some)
+    }
+
+    /// Initializes bounded-RAM streaming NVMe restoration directly into Metal rings via
+    /// [`crate::family::step::state_disk::RowStreamingReassembler`].
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn begin_metal_streaming_restore(
+        &mut self,
+        positions: usize,
+    ) -> Result<(), EngError> {
+        let shape = self
+            .serve
+            .as_ref()
+            .ok_or_else(|| bad("streaming restore requires an armed Inkling serve state"))?
+            .snapshot_shape
+            .clone();
+        if !self.has_metal_relative_rings() {
+            return Err(bad("streaming restore requires active Metal rings"));
+        }
+        if positions > self.context {
+            return Err(bad(format!(
+                "streaming restore positions {positions} > context {}",
+                self.context
+            )));
+        }
+        self.metal_streaming_restore = Some(
+            crate::family::step::state_disk::RowStreamingReassembler::from_snapshot_shape(
+                &shape, positions,
+            )?,
+        );
+        Ok(())
+    }
+
+    /// Places one verified chunk directly into Metal rings or fixed conv staging.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn place_metal_streaming_chunk(
+        &mut self,
+        slab_offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), EngError> {
+        let metal = self
+            .weights
+            .metal_ref()
+            .filter(|(m, _, _)| m.has_relative_rings())
+            .map(|(m, _, _)| m)
+            .ok_or_else(|| bad("streaming restore requires active Metal rings"))?;
+        let Some(ref mut reassembler) = self.metal_streaming_restore else {
+            return Err(bad("streaming restore chunk arrived before begin"));
+        };
+        reassembler.place_chunk(
+            slab_offset,
+            bytes,
+            |visit_slot, first_pos, count, is_value, raw| {
+                metal.write_relative_ring_raw_slice(visit_slot, first_pos, count, is_value, raw)
+            },
+        )
+    }
+
+    /// Commits a completed streaming restore into `self` after full-slab verification.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn finish_metal_streaming_restore(
+        &mut self,
+        positions: usize,
+    ) -> Result<(), EngError> {
+        let Some(reassembler) = self.metal_streaming_restore.take() else {
+            return Err(bad(
+                "streaming restore finish called without active session",
+            ));
+        };
+        let conv_buf = reassembler.finish(positions)?;
+        self.commit_metal_restore(positions, &conv_buf)
+    }
+
+    /// Aborts a failed or corrupt streaming restore and resets sequence state cleanly.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn abort_metal_streaming_restore(&mut self) {
+        self.metal_streaming_restore = None;
+        self.reset();
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn restore_metal(&mut self, saved: &PrefixState) -> Result<(), EngError> {
         self.restore(saved);
         if let Some((metal, _, _)) = self.weights.metal_ref() {
@@ -1625,7 +1875,34 @@ impl CpuForward {
         self.failed
     }
 
+    fn metal_kv_formats(
+        &self,
+    ) -> (
+        crate::family::kv_format::KvFormat,
+        crate::family::kv_format::KvFormat,
+    ) {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Ok(metal) = self.metal_relative_ref() {
+            let find_fmt = |kind: Attention| {
+                self.visits
+                    .iter()
+                    .position(|v| v.attention == kind)
+                    .and_then(|i| metal.relative_ring_format(i))
+                    .map_or(
+                        crate::family::kv_format::KvFormat::F16,
+                        crate::family::step::inkling_metal::map_relative_kv_format,
+                    )
+            };
+            return (find_fmt(Attention::Local), find_fmt(Attention::Global));
+        }
+        (
+            crate::family::kv_format::KvFormat::F32,
+            crate::family::kv_format::KvFormat::F32,
+        )
+    }
+
     pub(super) fn snapshot_spec(&self) -> InklingSnapshotSpec {
+        let (local_kv_format, global_kv_format) = self.metal_kv_formats();
         InklingSnapshotSpec {
             visits: self.visits.clone(),
             context: self.context,
@@ -1637,6 +1914,8 @@ impl CpuForward {
             global_head_dim: self.spec.head_dim,
             window: self.spec.sliding_window_size as usize,
             taps: self.taps.clone(),
+            local_kv_format,
+            global_kv_format,
         }
     }
 
@@ -1658,7 +1937,7 @@ impl CpuForward {
     /// Computes a stable cryptographic identity digest for the loaded Inkling-2 checkpoint
     /// (GGUF header + payload identity for GGUF files, or config + safetensors index + shard
     /// lengths for native safetensors directories).
-    pub(super) fn weights_identity_digest(model_dir: &Path) -> Result<String, EngError> {
+    pub(crate) fn weights_identity_digest(model_dir: &Path) -> Result<String, EngError> {
         if let Some(gguf_path) = super::gguf_weights::gguf_path(model_dir)? {
             let file = fs::File::open(&gguf_path)
                 .map_err(|error| bad(format!("open Inkling GGUF for identity: {error}")))?;
@@ -3192,6 +3471,8 @@ mod query_scale_tests {
             global_head_dim: 8,
             window: 8,
             taps,
+            local_kv_format: crate::family::kv_format::KvFormat::F32,
+            global_kv_format: crate::family::kv_format::KvFormat::F32,
         }
     }
 

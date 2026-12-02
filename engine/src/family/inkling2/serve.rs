@@ -529,6 +529,22 @@ impl TokenStepper for CpuForward {
             .ok_or_else(|| super::bad("prefix keep requires an armed Inkling serve state"))?
             .snapshot_shape
             .clone();
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal_relative_rings() {
+            let t_read = timing_on.then(std::time::Instant::now);
+            let snap = self.pack_metal_native(&shape)?;
+            let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let kept = snap.into_single_kept();
+            crate::family::step::inkling_metal::emit_native_prefix_io_log(
+                "save_native",
+                kept.rows,
+                kept.bytes(),
+                "gpu_read_us",
+                gpu_read_us,
+                t_all,
+            );
+            return Ok(kept);
+        }
         let t_read = timing_on.then(std::time::Instant::now);
         let state = self.snapshot()?;
         let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
@@ -569,6 +585,20 @@ impl TokenStepper for CpuForward {
                 kept.parts.len()
             )));
         };
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal_relative_rings() {
+            let t_write = timing_on.then(std::time::Instant::now);
+            self.restore_metal_native(&shape, kept.rows, bytes)?;
+            crate::family::step::inkling_metal::emit_native_prefix_io_log(
+                "restore_native",
+                kept.rows,
+                bytes.len() as u64,
+                "gpu_write_us",
+                t_write.map_or(0, |t| t.elapsed().as_micros() as u64),
+                t_all,
+            );
+            return Ok(());
+        }
         let t_unpack = timing_on.then(std::time::Instant::now);
         let state = self
             .snapshot_spec()
@@ -620,10 +650,47 @@ impl TokenStepper for CpuForward {
         self.serve.is_some()
     }
 
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn supports_streaming_disk_io(&self) -> bool {
+        self.serve.is_some() && self.has_metal_relative_rings()
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn export_sparse_slot(
+        &mut self,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<crate::family::step::state_disk::SparseSlotParts>, EngError> {
+        self.export_metal_sparse_slot(skip_prefix_rows)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn begin_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        self.begin_metal_streaming_restore(positions)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn place_streaming_chunk(&mut self, slab_offset: usize, bytes: &[u8]) -> Result<(), EngError> {
+        self.place_metal_streaming_chunk(slab_offset, bytes)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn finish_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        self.finish_metal_streaming_restore(positions)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn abort_streaming_restore(&mut self) {
+        self.abort_metal_streaming_restore();
+    }
+
     fn export_snapshot(&mut self) -> Result<Option<StateSnapshot>, EngError> {
         let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
             return Ok(None);
         };
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal_relative_rings() {
+            return self.pack_metal_native(&shape).map(Some);
+        }
         let state = self.snapshot()?;
         self.snapshot_spec()
             .pack_with_shape(&shape, &state, true)
@@ -635,6 +702,16 @@ impl TokenStepper for CpuForward {
             return Err(super::bad(
                 "snapshot import requires an armed Inkling serve state",
             ));
+        }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal_relative_rings() {
+            let expected_shape = self.snapshot_spec().shape()?;
+            if snap.shape() != &expected_shape {
+                return Err(super::bad(
+                    "Inkling snapshot shape does not match active load",
+                ));
+            }
+            return self.restore_metal_native(&expected_shape, snap.fed(), snap.buffer());
         }
         let state = self.snapshot_spec().unpack(snap)?;
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]

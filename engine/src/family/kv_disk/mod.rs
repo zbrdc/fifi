@@ -49,13 +49,9 @@ pub(crate) use host_store::{
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
 #[allow(
     unused_imports,
-    reason = "re-exported for macOS MLX sparse readback callers"
+    reason = "re-exported for incremental MLX and Metal sparse readback callers"
 )]
 pub(crate) use slab::SparseCanonicalSlot;
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, ObjectRole, Put, Run, SlabLayout, effective_frame_rows};
@@ -3044,7 +3040,11 @@ fn read_inner_on(
     for (obj_idx, &(dep_idx, byte_offset, byte_length)) in logical.iter().enumerate() {
         targets_by_dep[dep_idx].push((obj_idx, byte_offset, byte_length));
     }
-    let workers = rings.len().min(deps.len());
+    let worker_cap = std::env::var("FIFI_KV_DISK_READ_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(rings.len(), |n| n.clamp(1, rings.len()));
+    let workers = worker_cap.min(deps.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (tx, rx) = mpsc::sync_channel::<Piece>(2 * READ_WORKERS + 4);

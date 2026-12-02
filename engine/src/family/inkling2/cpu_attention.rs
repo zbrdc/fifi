@@ -1214,6 +1214,19 @@ impl VisitState {
         })
     }
 
+    /// Reconstructs a host [`VisitState`] carrying only convolution tails and `position` (leaving
+    /// host K/V empty when K/V planes live natively in Metal device rings).
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn from_snapshot_convs_only(
+        position: usize,
+        past: usize,
+        kv_width: usize,
+        hidden: usize,
+        conv_bytes: &[u8],
+    ) -> Result<Self, EngError> {
+        Self::from_snapshot_parts(position, past, kv_width, hidden, 0, conv_bytes, &[], &[])
+    }
+
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn conv_histories_raw(&self) -> [&VecDeque<Vec<f32>>; 4] {
         [
