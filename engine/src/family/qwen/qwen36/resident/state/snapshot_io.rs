@@ -17,6 +17,7 @@ use super::super::{
 use super::{
     BUFFER_GENERATION, LayerState, ResidentSnapshot, ResidentState, fixed_bytes, kv_bytes,
 };
+use crate::family::host_store::HostCopy;
 use crate::{
     EngError,
     family::{
@@ -32,12 +33,7 @@ use crate::{
     sched::SessionBudget,
     tensor::{Dtype, ExecutionTensor, Tensor},
 };
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-    sync::atomic::Ordering,
-    time::Instant,
-};
+use std::{rc::Rc, sync::atomic::Ordering, time::Instant};
 
 /// Builds the canonical [`StepStateLayout`] for a Qwen3.6 MLX model at `rows` logical positions.
 ///
@@ -213,27 +209,6 @@ pub(in crate::family::qwen::qwen36::resident) fn object_bytes(
         }
     }
     Ok(out)
-}
-
-/// The host copy of one snapshot: its objects back to back in one buffer, read from the device
-/// when the disk tier asks for it. The snapshot keeps no strong hold: the copy lives while a
-/// queued write holds it, and its memory is back when the write ends.
-#[derive(Default)]
-pub(in crate::family::qwen::qwen36::resident) struct HostCopy(RefCell<Weak<Vec<u8>>>);
-
-impl HostCopy {
-    pub(in crate::family::qwen::qwen36::resident) fn get(&self) -> Option<Rc<Vec<u8>>> {
-        self.0.borrow().upgrade()
-    }
-
-    fn set(&self, bytes: Vec<u8>) -> Rc<Vec<u8>> {
-        self.set_rc(Rc::new(bytes))
-    }
-
-    fn set_rc(&self, bytes: Rc<Vec<u8>>) -> Rc<Vec<u8>> {
-        *self.0.borrow_mut() = Rc::downgrade(&bytes);
-        bytes
-    }
 }
 
 fn tensor_bytes(kernels: &mut MlxKernels, tensor: &ExecutionTensor) -> Result<Tensor, EngError> {

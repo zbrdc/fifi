@@ -256,6 +256,7 @@ impl ChunkCachePlan {
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod native {
     use super::*;
+    use crate::family::host_store::HostCopy;
     use crate::{
         family::{
             kv_disk::{cut_rows, pad_rows},
@@ -264,26 +265,7 @@ mod native {
         kernels::MlxKernels,
         tensor::{Dtype, ExecutionTensor, Tensor},
     };
-    use std::{
-        cell::RefCell,
-        rc::{Rc, Weak},
-    };
-
-    /// Weak reference to an in-flight canonical host snapshot buffer while the disk writer
-    /// streams it out; releases immediately when the writer drops its strong `Rc`.
-    #[derive(Default)]
-    pub(in crate::family::flint) struct HostCopy(RefCell<Weak<Vec<u8>>>);
-
-    impl HostCopy {
-        pub(in crate::family::flint) fn get(&self) -> Option<Rc<Vec<u8>>> {
-            self.0.borrow().upgrade()
-        }
-
-        fn set_rc(&self, bytes: Rc<Vec<u8>>) -> Rc<Vec<u8>> {
-            *self.0.borrow_mut() = Rc::downgrade(&bytes);
-            bytes
-        }
-    }
+    use std::rc::Rc;
 
     pub(in crate::family::flint) struct Plane {
         key: ExecutionTensor,

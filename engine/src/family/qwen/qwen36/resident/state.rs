@@ -287,7 +287,7 @@ pub(crate) struct ResidentSnapshot {
     kv_permits: Vec<GrowthPermit>,
     generation: u64,
     /// The snapshot's bytes on the host, made when the disk tier first asks for them.
-    host: snapshot_io::HostCopy,
+    host: crate::family::host_store::HostCopy,
 }
 
 impl ResidentSnapshot {
@@ -690,7 +690,7 @@ impl ResidentState {
             charge,
             kv_permits,
             generation: self.generation,
-            host: snapshot_io::HostCopy::default(),
+            host: crate::family::host_store::HostCopy::default(),
         })
     }
 

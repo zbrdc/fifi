@@ -53,13 +53,17 @@ pub(in crate::family) mod graph_state;
 )]
 pub(crate) mod host_rows;
 pub(crate) mod host_shape;
-/// The shared plan of a prefix store whose entries live in host memory.
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+/// The shared plan of a prefix store whose entries live in host memory, plus the MLX host copy handle.
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
 #[cfg_attr(
     not(all(feature = "native-cuda", target_os = "linux")),
     allow(
         dead_code,
-        reason = "the CUDA starts are the callers; host builds test the plan"
+        reason = "the CUDA starts are the callers; host builds test the plan; MLX reads HostCopy"
     )
 )]
 pub(crate) mod host_store;

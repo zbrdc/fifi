@@ -180,6 +180,45 @@ impl HostStorePlan {
     }
 }
 
+/// Weak handle to an on-demand host snapshot copy while the disk writer streams it out; releases
+/// immediately once the writer drops its strong `Rc`.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+#[derive(Default)]
+pub(crate) struct HostCopy(std::cell::RefCell<std::rc::Weak<Vec<u8>>>);
+
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+impl HostCopy {
+    /// Returns the live strong host buffer if a queued write still holds it.
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn get(&self) -> Option<std::rc::Rc<Vec<u8>>> {
+        self.0.borrow().upgrade()
+    }
+
+    /// Registers a freshly allocated host buffer weakly and returns its strong `Rc`.
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn set(&self, bytes: Vec<u8>) -> std::rc::Rc<Vec<u8>> {
+        self.set_rc(std::rc::Rc::new(bytes))
+    }
+
+    /// Registers an already reference-counted host buffer weakly and returns it.
+    pub(crate) fn set_rc(&self, bytes: std::rc::Rc<Vec<u8>>) -> std::rc::Rc<Vec<u8>> {
+        *self.0.borrow_mut() = std::rc::Rc::downgrade(&bytes);
+        bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
