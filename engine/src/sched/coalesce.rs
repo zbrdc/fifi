@@ -5,12 +5,19 @@
 //! compatible followers until the leader checkpoints the shared prefix eliminates redundant cold
 //! prefill computation (`N × L` -> `1 × L`) without requiring a separate GPU copy-on-write path.
 //!
-//! Opt-in and default-off (`FIFI_HONEYCOMB_COALESCE=1`) until qualified.
+//! Uses tri-state activation (`env_override.unwrap_or(qualified_default)`): qualified executors
+//! and hardware enable coalescing automatically when `FIFI_HONEYCOMB_COALESCE` is unset, while
+//! retaining `FIFI_HONEYCOMB_COALESCE=0|off|false` as an unconditional fail-safe rollback override
+//! and `FIFI_HONEYCOMB_COALESCE=1|on|true` as explicit opt-in on unqualified paths.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 
-use crate::sched::slo::PrefixCatalogEntry;
 use crate::family::session::SaveKind;
+use crate::sched::slo::PrefixCatalogEntry;
+
+/// Environment switch for in-flight cold-prefix coalescing (`1/true/on` or `0/false/off/no`).
+pub(crate) const COALESCE_VAR: &str = "FIFI_HONEYCOMB_COALESCE";
 
 /// Default minimum uncached shared prefix length (tokens) required to coalesce a follower behind
 /// an in-flight cold leader. Avoids delaying requests that share only short chat-template headers.
@@ -36,33 +43,73 @@ impl Default for CoalesceConfig {
 }
 
 impl CoalesceConfig {
-    /// Parses `FIFI_HONEYCOMB_COALESCE` (opt-in, default off) and optional
-    /// `FIFI_HONEYCOMB_COALESCE_MIN_TOKENS`.
+    /// Parses `FIFI_HONEYCOMB_COALESCE` with default-off polarity (for unqualified executors) and
+    /// optional `FIFI_HONEYCOMB_COALESCE_MIN_TOKENS`.
     pub(crate) fn from_env() -> Self {
-        Self::from_raw(
-            std::env::var("FIFI_HONEYCOMB_COALESCE").ok().as_deref(),
-            std::env::var("FIFI_HONEYCOMB_COALESCE_MIN_TOKENS")
-                .ok()
-                .as_deref(),
-        )
+        Self::from_env_with_default(false)
     }
 
+    /// Parses `FIFI_HONEYCOMB_COALESCE` with tri-state polarity
+    /// (`env_override.unwrap_or(qualified_default)`), failing closed to `false` with a diagnostic
+    /// warning when `qualified_default` is `true` and an unrecognized or non-UTF-8 override is set.
+    pub(crate) fn from_env_with_default(qualified_default: bool) -> Self {
+        let enabled_raw = std::env::var_os("FIFI_HONEYCOMB_COALESCE");
+        let min_tokens_raw = std::env::var("FIFI_HONEYCOMB_COALESCE_MIN_TOKENS").ok();
+        let (cfg, warning) = Self::from_os_with_default(
+            enabled_raw.as_deref(),
+            min_tokens_raw.as_deref(),
+            qualified_default,
+        );
+        if let Some(msg) = warning {
+            eprintln!("{msg}");
+        }
+        cfg
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_raw(enabled_raw: Option<&str>, min_tokens_raw: Option<&str>) -> Self {
-        let enabled = enabled_raw.is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on"
-            )
-        });
+        Self::from_raw_with_default(enabled_raw, min_tokens_raw, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_with_default(
+        enabled_raw: Option<&str>,
+        min_tokens_raw: Option<&str>,
+        qualified_default: bool,
+    ) -> Self {
+        Self::from_os_with_default(
+            enabled_raw.map(OsStr::new),
+            min_tokens_raw,
+            qualified_default,
+        )
+        .0
+    }
+
+    pub(crate) fn from_os_with_default(
+        enabled_raw: Option<&OsStr>,
+        min_tokens_raw: Option<&str>,
+        qualified_default: bool,
+    ) -> (Self, Option<String>) {
+        let (enabled, warning) = match enabled_raw {
+            None => (qualified_default, None),
+            Some(raw) => {
+                let (flag, warn) =
+                    crate::env_switch::eval_rollback_default_on(COALESCE_VAR, Some(raw));
+                (flag, if qualified_default { warn } else { None })
+            }
+        };
         let min_tokens = min_tokens_raw
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .map_or(DEFAULT_MIN_COALESCE_TOKENS, |v| {
                 v.max(MIN_ALLOWED_COALESCE_TOKENS)
             });
-        Self {
-            enabled,
-            min_tokens,
-        }
+        (
+            Self {
+                enabled,
+                min_tokens,
+            },
+            warning,
+        )
     }
 }
 
@@ -234,11 +281,57 @@ mod tests {
         for on in ["1", "true", "on", " ON ", "True"] {
             assert!(CoalesceConfig::from_raw(Some(on), None).enabled, "{on}");
         }
-        assert_eq!(CoalesceConfig::from_raw(Some("1"), Some("4")).min_tokens, 16);
+        assert_eq!(
+            CoalesceConfig::from_raw(Some("1"), Some("4")).min_tokens,
+            16
+        );
         assert_eq!(
             CoalesceConfig::from_raw(Some("1"), Some("512")).min_tokens,
             512
         );
+    }
+
+    #[test]
+    fn config_tristate_supports_qualified_default_and_fails_closed_on_rollback() {
+        // Qualified path: unset defaults ON.
+        let (cfg, warn) = CoalesceConfig::from_os_with_default(None, None, true);
+        assert!(cfg.enabled);
+        assert!(warn.is_none());
+
+        // Explicit rollback words disarm cleanly without warning.
+        for off in ["0", "false", "off", "no", " OFF ", "False"] {
+            let (cfg, warn) =
+                CoalesceConfig::from_os_with_default(Some(OsStr::new(off)), None, true);
+            assert!(!cfg.enabled, "rollback word {off:?} must disable");
+            assert!(
+                warn.is_none(),
+                "valid rollback word {off:?} needs no warning"
+            );
+        }
+
+        // Explicit enable words keep it ON without warning.
+        for on in ["1", "true", "on", " ON ", "True"] {
+            let (cfg, warn) =
+                CoalesceConfig::from_os_with_default(Some(OsStr::new(on)), None, true);
+            assert!(cfg.enabled, "enable word {on:?} must keep ON");
+            assert!(warn.is_none());
+        }
+
+        // Unrecognized or empty values fail closed to OFF with a diagnostic warning.
+        for bad in ["", "maybe", "yes", "2"] {
+            let (cfg, warn) =
+                CoalesceConfig::from_os_with_default(Some(OsStr::new(bad)), None, true);
+            assert!(!cfg.enabled, "bad value {bad:?} must fail closed");
+            assert!(
+                warn.as_deref().is_some_and(|w| w.contains(COALESCE_VAR)),
+                "bad value {bad:?} must emit warning naming {COALESCE_VAR}"
+            );
+        }
+
+        // Unqualified path: unset stays OFF, explicit enable opts in.
+        assert!(!CoalesceConfig::from_raw_with_default(None, None, false).enabled);
+        assert!(CoalesceConfig::from_raw_with_default(Some("1"), None, false).enabled);
+        assert!(!CoalesceConfig::from_raw_with_default(Some("0"), None, false).enabled);
     }
 
     #[test]

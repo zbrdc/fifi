@@ -528,6 +528,13 @@ pub(crate) trait ExecutorOps {
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
         None
     }
+    /// Whether in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE`) is qualified to be
+    /// enabled automatically on this executor and hardware when the environment override is unset.
+    /// Unqualified executors and devices keep the default `false` (opt-in via `=1`); qualified
+    /// paths return `true` while honoring explicit `FIFI_HONEYCOMB_COALESCE=0` rollback.
+    fn coalesce_qualified_default(&self) -> bool {
+        false
+    }
 }
 
 /// Runs one model state through the shared decode policy. With [`Self::with_reuse`], a request

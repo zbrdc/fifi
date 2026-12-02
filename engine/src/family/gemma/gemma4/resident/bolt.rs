@@ -244,20 +244,52 @@ pub(crate) fn attn_split_wanted() -> Result<bool, EngError> {
     split_armed_from(std::env::var(ATTN_SPLIT_VAR).ok().as_deref())
 }
 
-/// Environment variable that opts into Honeycomb GPU Copy-on-Write physical KV8 block sharing on
+/// Environment variable that controls Honeycomb GPU Copy-on-Write physical KV8 block sharing on
 /// Bolt's four physical global attention layers (keeping the 20 local sliding-window rings private
-/// per session). Strictly default-off until qualified.
+/// per session).
+///
+/// Uses tri-state activation (`env_override.unwrap_or(qualified_default)`): enabled automatically
+/// on qualified compute capabilities with paged `WideAttention` active (`is_honeycomb_qualified_cc`),
+/// while retaining `0`/`off`/`false` as an unconditional rollback override and `1`/`on`/`true` as
+/// explicit opt-in on unqualified devices (such as SM72 Xavier fallback).
 pub(crate) const GPU_COW_VAR: &str = "FIFI_HONEYCOMB_GPU_COW";
 
-pub(crate) fn gpu_cow_armed_from(raw: Option<&str>) -> Result<bool, EngError> {
+/// Compute capabilities where Bolt E4B Honeycomb (in-flight cold-prefix coalescing + GPU CoW KV8
+/// with compile-time paged `WideAttention`) has passed full live qualification AND live
+/// automatic-dispatch + rollback verification:
+/// - Ampere SM86 (`(8, 6)`, RTX 3090): 3.5K/12.8K four-arm, 32K (`c=4,8`), 64K (`c=2,4`),
+///   partial-block CoW, mid-flight cancellation, mixed prefill/decode stress, and live
+///   zero-env-var auto-activation + `=0` rollback verification.
+/// - Ada SM89 (`(8, 9)`, RTX 4050): 3.5K & 12.8K four-arm recovery, 0-ULP live Bolt E2E, Compute
+///   Sanitizer memcheck/synccheck/racecheck 0 errors/0 hazards, 40/40 P0-A parity, and live
+///   zero-env-var auto-activation + `=0` rollback verification (8/8 exact parity).
+///
+/// Unqualified devices (including Volta SM72 Jetson AGX Xavier, where paged `WideAttention` is
+/// unsupported and fallback performance is not yet independently qualified) remain opt-in
+/// (`FIFI_HONEYCOMB_GPU_COW=1` / `FIFI_HONEYCOMB_COALESCE=1`).
+pub(crate) fn is_honeycomb_qualified_cc(cc: (u32, u32)) -> bool {
+    matches!(cc, (8, 6) | (8, 9))
+}
+
+pub(crate) fn gpu_cow_armed_from_with_default(
+    raw: Option<&str>,
+    qualified_default: bool,
+) -> Result<bool, EngError> {
     match raw {
-        None => Ok(false),
-        Some(v) => parse_switch(Some(v), &format!("honeycomb gpu cow kv: {GPU_COW_VAR}")),
+        None => Ok(qualified_default),
+        Some(v) => crate::env_switch::parse_bool_word(v, false).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "honeycomb gpu cow kv: {GPU_COW_VAR} accepts 1, true, on, 0, false or off; got {v:?}"
+            ))
+        }),
     }
 }
 
-pub(crate) fn gpu_cow_wanted() -> Result<bool, EngError> {
-    gpu_cow_armed_from(std::env::var(GPU_COW_VAR).ok().as_deref())
+pub(crate) fn gpu_cow_wanted_with_default(qualified_default: bool) -> Result<bool, EngError> {
+    gpu_cow_armed_from_with_default(
+        std::env::var("FIFI_HONEYCOMB_GPU_COW").ok().as_deref(),
+        qualified_default,
+    )
 }
 
 /// Derives a 32-byte tenant/model namespace digest from Bolt's `weights_identity` hex digest.
@@ -567,6 +599,9 @@ pub(crate) struct Bolt {
     /// Maps each Bolt layer (`0..LAYERS`) to its slab index (`0..4`) in `cow.pool` if it is a
     /// global layer (physical or KV-shared), or `None` for local sliding-window layers.
     global_cow_index: Vec<Option<usize>>,
+    /// CUDA compute capability `(major, minor)` of `ctx`, used for capability-scoped Honeycomb
+    /// automatic defaults.
+    cc: (u32, u32),
 }
 
 fn embed_scale() -> f32 {
@@ -689,7 +724,7 @@ pub(crate) fn load_with_gpu_cow(path: &std::path::Path, gpu_cow: bool) -> Result
             bytes,
         }],
         super::super::config::MaxSeqs::Count(1),
-        gpu_cow,
+        Some(gpu_cow),
         &|_| {},
     )
 }
@@ -702,18 +737,19 @@ pub(crate) fn load_choosing(
     seqs: super::super::config::MaxSeqs,
     planned: &dyn Fn(usize),
 ) -> Result<Bolt, EngError> {
-    load_choosing_inner(files, seqs, gpu_cow_wanted()?, planned)
+    load_choosing_inner(files, seqs, None, planned)
 }
 
 fn load_choosing_inner(
     files: &[crate::family::gguf_select::GgufFile],
     seqs: super::super::config::MaxSeqs,
-    gpu_cow: bool,
+    gpu_cow_override: Option<bool>,
     planned: &dyn Fn(usize),
 ) -> Result<Bolt, EngError> {
     let sessions = planned_sessions(seqs)?;
     let ctx = CudaContext::with_admission(&crate::family::project::cuda::served_admission())?;
     let stream = ctx.stream()?;
+    let cc = ctx.device_attributes()?.compute_capability;
     // Admit the device budget before allocating: weights + KV cache + scratch
     // plus headroom against free device memory, through the shared plan::admit
     // the other resident executors use. An exact fit of the allocations alone
@@ -726,6 +762,17 @@ fn load_choosing_inner(
     // override or the default says; the admission charges its buffer when it is built.
     let wide_load = WideLoad::read(&ctx, "gemma4 bolt", wide_geometry(MAX_CELLS))?;
     let wide = wide_load.passed();
+    let qualified_gpu_cow = is_honeycomb_qualified_cc(cc) && wide;
+    let (gpu_cow, gpu_cow_source) = match gpu_cow_override {
+        Some(v) => (v, "override"),
+        None => {
+            let env_set = std::env::var_os(GPU_COW_VAR).is_some();
+            (
+                gpu_cow_wanted_with_default(qualified_gpu_cow)?,
+                if env_set { "env" } else { "default" },
+            )
+        }
+    };
     // The cells a card carries for a file, the rows of one prefill chunk it takes, and the demand
     // of that load: one session holds at most the cells the file's header gives as its context,
     // and every session leases its cells from the pool of what the card carries.
@@ -1071,9 +1118,12 @@ fn load_choosing_inner(
         )?;
         let vram_mib = gpu_pool.total_vram_bytes() as f64 / (1024.0 * 1024.0);
         eprintln!(
-            "gemma4 bolt: honeycomb gpu cow kv ON ({global_physical_count} physical global layers, \
+            "gemma4 bolt: honeycomb gpu cow kv ON (source={gpu_cow_source}, sm_{}{}, \
+             {global_physical_count} physical global layers, \
              {usable_blocks} usable blocks / {total_blocks} total x {KV8_BT_BLOCK_TOKENS} tokens = \
              {vram_mib:.1} MiB shared slab; {} local sliding rings private)",
+            cc.0,
+            cc.1,
             PHYSICAL_LAYERS - global_physical_count
         );
         let max_cow_cells = cells.min(usable_blocks * KV8_BT_BLOCK_TOKENS);
@@ -1117,6 +1167,7 @@ fn load_choosing_inner(
         wide_prefill,
         cow,
         global_cow_index,
+        cc,
     })
 }
 
@@ -1193,6 +1244,12 @@ impl Bolt {
     /// Whether Honeycomb GPU CoW KV block sharing is active on the 4 physical global layers.
     pub(crate) fn gpu_cow_enabled(&self) -> bool {
         self.cow.is_some()
+    }
+
+    /// Whether in-flight cold-prefix coalescing is qualified for automatic default-on activation
+    /// on this device.
+    pub(crate) fn coalesce_qualified_default(&self) -> bool {
+        is_honeycomb_qualified_cc(self.cc)
     }
 
     /// Current Honeycomb GPU CoW block pool telemetry, if enabled.
@@ -4613,13 +4670,55 @@ mod tests {
     }
 
     #[test]
-    fn gpu_cow_switch_defaults_off_and_validates() {
-        assert!(!super::gpu_cow_armed_from(None).expect("default off"));
-        assert!(!super::gpu_cow_armed_from(Some("0")).expect("0 off"));
-        assert!(!super::gpu_cow_armed_from(Some("off")).expect("off"));
-        assert!(super::gpu_cow_armed_from(Some("1")).expect("1 on"));
-        assert!(super::gpu_cow_armed_from(Some("on")).expect("on"));
-        assert!(super::gpu_cow_armed_from(Some("maybe")).is_err());
+    fn gpu_cow_switch_tristate_scoping_and_validation() {
+        // Qualified hardware (Ampere SM86, Ada SM89) defaults ON; SM72 Xavier and unqualified CCs stay opt-in.
+        assert!(super::is_honeycomb_qualified_cc((8, 6)));
+        assert!(super::is_honeycomb_qualified_cc((8, 9)));
+        assert!(!super::is_honeycomb_qualified_cc((7, 2)));
+        assert!(!super::is_honeycomb_qualified_cc((7, 5)));
+        assert!(!super::is_honeycomb_qualified_cc((8, 0)));
+
+        // Unqualified default (`false`): unset stays off, explicit 1/on/true opts in.
+        assert!(!super::gpu_cow_armed_from_with_default(None, false).expect("default off"));
+        for off in ["0", "off", "false", " OFF "] {
+            assert!(
+                !super::gpu_cow_armed_from_with_default(Some(off), false).expect("off"),
+                "{off}"
+            );
+        }
+        for on in ["1", "on", "true", " ON "] {
+            assert!(
+                super::gpu_cow_armed_from_with_default(Some(on), false).expect("on"),
+                "{on}"
+            );
+        }
+
+        // Qualified default (`true`): unset defaults ON, explicit 0/off/false rolls back.
+        assert!(super::gpu_cow_armed_from_with_default(None, true).expect("qualified default on"));
+        for off in ["0", "off", "false", " FALSE "] {
+            assert!(
+                !super::gpu_cow_armed_from_with_default(Some(off), true).expect("rollback off"),
+                "{off}"
+            );
+        }
+        for on in ["1", "on", "true"] {
+            assert!(
+                super::gpu_cow_armed_from_with_default(Some(on), true).expect("explicit on"),
+                "{on}"
+            );
+        }
+
+        // Invalid values fail loudly under both defaults.
+        for bad in ["", "maybe", "yes", "2"] {
+            assert!(
+                super::gpu_cow_armed_from_with_default(Some(bad), false).is_err(),
+                "{bad}"
+            );
+            assert!(
+                super::gpu_cow_armed_from_with_default(Some(bad), true).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// End-to-end Bolt E4B verification of Honeycomb GPU CoW KV (`FIFI_HONEYCOMB_GPU_COW=1`):

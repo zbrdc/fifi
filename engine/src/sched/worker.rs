@@ -187,8 +187,9 @@ struct Shared {
     total_kv_cells: AtomicUsize,
     /// Maximum KV cells a single session can obtain on the device.
     max_session_cells: AtomicUsize,
-    /// Opt-in in-flight cold-prefix coalescing policy (`FIFI_HONEYCOMB_COALESCE=1`, default off).
-    coalesce: Mutex<crate::sched::coalesce::CoalesceConfig>,
+    /// In-flight cold-prefix coalescing policy (`FIFI_HONEYCOMB_COALESCE`) plus whether a test
+    /// explicitly pinned the value via `set_coalesce_config`.
+    coalesce: Mutex<(crate::sched::coalesce::CoalesceConfig, bool)>,
 }
 
 struct ActiveJob {
@@ -222,17 +223,37 @@ impl Shared {
             has_session_capacity: AtomicBool::new(false),
             total_kv_cells: AtomicUsize::new(0),
             max_session_cells: AtomicUsize::new(0),
-            coalesce: Mutex::new(crate::sched::coalesce::CoalesceConfig::from_env()),
+            coalesce: Mutex::new((crate::sched::coalesce::CoalesceConfig::from_env(), false)),
         }
     }
 
     pub(super) fn coalesce_config(&self) -> crate::sched::coalesce::CoalesceConfig {
-        *lock(&self.coalesce)
+        lock(&self.coalesce).0
+    }
+
+    pub(super) fn apply_coalesce_default(&self, qualified_default: bool) {
+        let mut guard = lock(&self.coalesce);
+        if !guard.1 {
+            let resolved =
+                crate::sched::coalesce::CoalesceConfig::from_env_with_default(qualified_default);
+            if resolved.enabled {
+                let source = if std::env::var_os(crate::sched::coalesce::COALESCE_VAR).is_some() {
+                    "env"
+                } else {
+                    "default"
+                };
+                eprintln!(
+                    "sched: honeycomb prefix coalescing ON (source={source}, min_tokens={})",
+                    resolved.min_tokens
+                );
+            }
+            guard.0 = resolved;
+        }
     }
 
     #[cfg(test)]
     pub(super) fn set_coalesce_config(&self, cfg: crate::sched::coalesce::CoalesceConfig) {
-        *lock(&self.coalesce) = cfg;
+        *lock(&self.coalesce) = (cfg, true);
     }
 
     pub(super) fn sync_session_capacity(
@@ -1047,6 +1068,7 @@ fn work_loaded<E: ExecutorOps>(
     let max_seqs = executor.max_seqs();
     shared.slo.set_max_seqs(max_seqs);
     shared.sync_session_capacity(executor.session_capacity_bounds());
+    shared.apply_coalesce_default(executor.coalesce_qualified_default());
     sync_prefix_catalog(shared, &executor);
     shared.set_state(EngineState::Ready);
     shared.clear_load_stage();

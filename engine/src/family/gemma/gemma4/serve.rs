@@ -633,6 +633,10 @@ mod device {
             use crate::family::kv_disk::AsyncDiskOwner;
             self.cancel_async_disk_promote_owner(None);
         }
+
+        fn coalesce_qualified_default(&self) -> bool {
+            self.model.coalesce_qualified_default()
+        }
     }
 
     impl DiskOwner for BoltServe {
