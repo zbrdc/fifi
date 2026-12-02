@@ -2244,8 +2244,17 @@ impl FreelistSpillStore {
             let slice = &sorted[start..end];
             let first_slot = slice[0].slot_idx;
             let last_slot = slice[slice.len() - 1].slot_idx;
-            let span_slots = last_slot.saturating_sub(first_slot) + 1;
-            let run_bytes = span_slots.saturating_mul(stride);
+            let last_len = slice
+                .iter()
+                .rev()
+                .take_while(|it| it.slot_idx == last_slot)
+                .map(|it| it.len)
+                .max()
+                .unwrap_or(0);
+            let run_bytes = last_slot
+                .saturating_sub(first_slot)
+                .saturating_mul(stride)
+                .saturating_add(last_len);
             let mut buf = recycle_pool
                 .and_then(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).pop())
                 .unwrap_or_default();
@@ -2265,10 +2274,11 @@ impl FreelistSpillStore {
             }
             #[cfg(not(unix))]
             {
+                let span_slots = last_slot.saturating_sub(first_slot) + 1;
                 for s in 0..span_slots {
                     let dst_off = s * stride;
                     let src = &self.mem_slots[first_slot + s];
-                    let copy_len = src.len().min(stride);
+                    let copy_len = src.len().min(run_bytes.saturating_sub(dst_off));
                     buf[dst_off..dst_off + copy_len].copy_from_slice(&src[..copy_len]);
                 }
             }
@@ -2459,11 +2469,111 @@ impl Drop for FreelistSpillStore {
     }
 }
 
+/// Storage layout of one attention visit slot in [`SessionParkStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionVisitKind {
+    /// Linear full-context KV cache (`0..fed`) persisted as 128-token content-addressed
+    /// blocks plus `< 128` tail rows.
+    Global,
+    /// Bounded sliding-window modular ring (`physical_row = logical_row % window_rows`),
+    /// where only the trailing `min(fed, window_rows)` logical rows are live.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        )
+    )]
+    LocalWindow { window_rows: usize },
+}
+
+/// Per-slot attention metadata describing one visit in a model's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttentionVisitMeta {
+    pub(crate) kind: AttentionVisitKind,
+    /// Byte length of one logical `(K, V)` (or single-plane latent) row for this visit slot.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        )
+    )]
+    pub(crate) row_bytes: usize,
+}
+
+/// Recurrent state flavor carried alongside attention visits in [`GdnSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecurrentKind {
+    /// No recurrent state (`buffers` empty).
+    None,
+    /// Gated DeltaNet (`ring` + `record` buffers per recurrent slot).
+    DeltaNet,
+    /// 1D causal convolution ring only (`record_bytes == 0`, e.g. Inkling2).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        )
+    )]
+    ConvOnly,
+}
+
+/// Physical row spans `(physical_start_row, count)` covering the live trailing
+/// `min(fed, window_rows)` logical rows of a modular sliding-window ring
+/// (`physical_row = logical_row % window_rows`), ordered oldest-to-newest logical row.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+    )
+)]
+pub(crate) fn modular_ring_live_spans(fed: usize, window_rows: usize) -> Vec<(usize, usize)> {
+    if fed == 0 || window_rows == 0 {
+        return Vec::new();
+    }
+    let live = fed.min(window_rows);
+    let oldest = fed.saturating_sub(live);
+    let start = oldest % window_rows;
+    let first_len = (window_rows - start).min(live);
+    let rem = live - first_len;
+    if rem == 0 {
+        vec![(start, first_len)]
+    } else {
+        vec![(start, first_len), (0, rem)]
+    }
+}
+
+/// Maps logical chronological rows `[0 .. min(fed, window_rows))` of a serialized sliding-window
+/// payload back onto physical modular ring spans `(logical_offset_rows, physical_start_row, count)`
+/// so each logical row `r in fed.saturating_sub(window_rows)..fed` lands at `r % window_rows`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+    )
+)]
+pub(crate) fn modular_ring_restore_spans(
+    fed: usize,
+    window_rows: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut logical_off = 0usize;
+    let mut out = Vec::new();
+    for (phys_start, count) in modular_ring_live_spans(fed, window_rows) {
+        out.push((logical_off, phys_start, count));
+        logical_off += count;
+    }
+    out
+}
+
 /// Exact byte-for-byte GDN recurrent and convolution state snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GdnSnapshot {
     /// Raw little-endian f32 buffers (for `LoopStep`: `[ring, record]`; for `ResidentState`:
-    /// `[layer0_rec, layer0_conv, ...]`).
+    /// `[layer0_rec, layer0_conv, ...]`; for `RecurrentKind::ConvOnly`: `[conv0, ...]`).
     pub(crate) buffers: Vec<Vec<u8>>,
 }
 
@@ -2473,8 +2583,9 @@ impl GdnSnapshot {
     }
 }
 
-/// Anchored prefix checkpoint holding references to deduplicated 128-token KV blocks, tail KV
-/// rows (`< 128`), and exact byte-for-byte GDN recurrent/conv state.
+/// Anchored prefix checkpoint holding references to deduplicated 128-token KV blocks (Global
+/// visits), tail KV rows (`< 128`, Global visits), trailing modular-ring rows (LocalWindow
+/// visits), and exact byte-for-byte recurrent/conv state.
 #[derive(Clone, Debug)]
 pub(crate) struct SemanticGdnAnchor {
     pub(crate) key: Arc<[u32]>,
@@ -2483,6 +2594,7 @@ pub(crate) struct SemanticGdnAnchor {
     pub(crate) block_chunks: Vec<ChunkId>,
     pub(crate) tail_rows: usize,
     pub(crate) tail_kv: Vec<Vec<u8>>,
+    pub(crate) local_window_kv: Vec<Vec<u8>>,
     pub(crate) gdn: GdnSnapshot,
     pub(crate) last_used_seq: u64,
     pub(crate) vram_owner_slot: Option<u64>,
@@ -2491,7 +2603,11 @@ pub(crate) struct SemanticGdnAnchor {
 impl SemanticGdnAnchor {
     pub(crate) fn gdn_plus_tail_bytes(&self) -> u64 {
         let tail_bytes: u64 = self.tail_kv.iter().map(|v| v.len() as u64).sum();
-        self.gdn.byte_len().saturating_add(tail_bytes)
+        let local_bytes: u64 = self.local_window_kv.iter().map(|v| v.len() as u64).sum();
+        self.gdn
+            .byte_len()
+            .saturating_add(tail_bytes)
+            .saturating_add(local_bytes)
     }
 }
 
@@ -2828,6 +2944,10 @@ pub(crate) struct SessionParkStore {
     park_identity: ParkIdentity,
     attend_slots: usize,
     delta_slots: usize,
+    visit_meta: Vec<AttentionVisitMeta>,
+    global_slot_indices: Vec<usize>,
+    local_slot_indices: Vec<(usize, usize)>,
+    recurrent_kind: RecurrentKind,
     heads_kv: usize,
     head_dim: usize,
     q8_kv: bool,
@@ -2900,6 +3020,73 @@ impl SessionParkStore {
             q8_kv,
             single_plane,
         )?;
+        let row_bytes = if q8_kv {
+            full_block_bytes / config.block_tokens.max(1)
+        } else {
+            let planes = if single_plane { 1usize } else { 2usize };
+            heads_kv.saturating_mul(head_dim).saturating_mul(2 * planes)
+        };
+        let visit_meta = vec![
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::Global,
+                row_bytes,
+            };
+            attend_slots
+        ];
+        let recurrent_kind = if delta_slots > 0 {
+            RecurrentKind::DeltaNet
+        } else {
+            RecurrentKind::None
+        };
+        Self::new_host_mixed(
+            config,
+            namespace,
+            park_identity,
+            visit_meta,
+            delta_slots,
+            recurrent_kind,
+            heads_kv,
+            head_dim,
+            q8_kv,
+            single_plane,
+            full_block_bytes,
+        )
+    }
+
+    /// Constructs a host [`SessionParkStore`] supporting heterogeneous per-slot Global and
+    /// LocalWindow sliding-window attention visits plus selectable [`RecurrentKind`] (including
+    /// `ConvOnly` with `record_bytes == 0` for Inkling2 and `None` for pure attention models).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_host_mixed(
+        config: SessionParkConfig,
+        namespace: CausalChunkNamespace,
+        park_identity: ParkIdentity,
+        visit_meta: Vec<AttentionVisitMeta>,
+        delta_slots: usize,
+        recurrent_kind: RecurrentKind,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        single_plane: bool,
+        full_block_bytes: usize,
+    ) -> Result<Self, EngError> {
+        config.validate()?;
+        let attend_slots = visit_meta.len();
+        let mut global_slot_indices = Vec::new();
+        let mut local_slot_indices = Vec::new();
+        for (idx, meta) in visit_meta.iter().enumerate() {
+            match meta.kind {
+                AttentionVisitKind::Global => global_slot_indices.push(idx),
+                AttentionVisitKind::LocalWindow { window_rows } => {
+                    if window_rows == 0 {
+                        return Err(bad_request(
+                            "session_park: LocalWindow visit requires window_rows > 0",
+                        ));
+                    }
+                    local_slot_indices.push((idx, window_rows));
+                }
+            }
+        }
         let nvme = match &config.nvme_dir {
             Some(dir) if config.any_armed() => Some(FreelistSpillStore::open(
                 dir,
@@ -2923,6 +3110,10 @@ impl SessionParkStore {
             park_identity,
             attend_slots,
             delta_slots,
+            visit_meta,
+            global_slot_indices,
+            local_slot_indices,
+            recurrent_kind,
             heads_kv,
             head_dim,
             q8_kv,
@@ -2944,6 +3135,32 @@ impl SessionParkStore {
             throughput: TierThroughputEstimator::default(),
             telemetry,
         })
+    }
+
+    pub(crate) fn global_slots(&self) -> usize {
+        self.global_slot_indices.len()
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        )
+    )]
+    pub(crate) fn visit_meta(&self) -> &[AttentionVisitMeta] {
+        &self.visit_meta
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        )
+    )]
+    pub(crate) fn recurrent_kind(&self) -> RecurrentKind {
+        self.recurrent_kind
     }
 
     #[cfg(feature = "native-cuda")]
@@ -3558,8 +3775,8 @@ impl SessionParkStore {
         Ok(true)
     }
 
-    /// Saves a [`SemanticGdnAnchor`] with strict 128-token block deduplication. Only missing blocks
-    /// invoke `read_block`. Returns `Ok(false)` if unarmed, `fed == 0`, cancelled, or over budget.
+    /// Saves a [`SemanticGdnAnchor`] with strict 128-token block deduplication across Global
+    /// visits (existing uniform-Global helper).
     pub(crate) fn save_anchor_with_blocks(
         &mut self,
         key: &[u32],
@@ -3578,8 +3795,56 @@ impl SessionParkStore {
         kind: AnchorKind,
         cancel: &AtomicBool,
         hint: SaveHint,
-        mut read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
+        read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
         mut read_tail_and_gdn: impl FnMut() -> Result<Option<(Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
+    ) -> Result<bool, EngError> {
+        self.save_mixed_anchor_with_hint(key, kind, cancel, hint, read_block, move || {
+            Ok(read_tail_and_gdn()?.map(|(tail, gdn)| (tail, Vec::new(), gdn)))
+        })
+    }
+
+    /// Saves a [`SemanticGdnAnchor`] for heterogeneous Global + LocalWindow attention visits plus
+    /// selectable recurrent state (`DeltaNet`, `ConvOnly`, or `None`).
+    ///
+    /// Only `Global` visits allocate 128-token content-addressed blocks (`read_block(block_idx,
+    /// global_visit_slot)` receives the physical visit index). `LocalWindow` visits persist their
+    /// trailing `min(fed, window_rows)` logical rows directly in `local_window_kv`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged for Inkling2 I3-I5 mixed global/local-window Honeycomb integration"
+        )
+    )]
+    pub(crate) fn save_mixed_anchor_with_blocks(
+        &mut self,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
+        read_tail_local_and_recurrent: impl FnMut()
+            -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
+    ) -> Result<bool, EngError> {
+        let hint = self.telemetry.take_save_hint();
+        self.save_mixed_anchor_with_hint(
+            key,
+            kind,
+            cancel,
+            hint,
+            read_block,
+            read_tail_local_and_recurrent,
+        )
+    }
+
+    fn save_mixed_anchor_with_hint(
+        &mut self,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        hint: SaveHint,
+        mut read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
+        mut read_tail_local_and_recurrent: impl FnMut()
+            -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
     ) -> Result<bool, EngError> {
         if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
         {
@@ -3588,6 +3853,7 @@ impl SessionParkStore {
         let fed = key.len() - 1;
         let full_blocks = fed / self.config.block_tokens;
         let tail_rows = fed % self.config.block_tokens;
+        let global_slots = self.global_slot_indices.len();
 
         // Shared Root and Fork anchors, as well as R4 physical parking when mid-prompt semantic
         // anchors are unarmed, always export missing blocks immediately so complete recurrent and
@@ -3603,13 +3869,17 @@ impl SessionParkStore {
             SaveHint::MaterializeBlocksOnly { max_blocks, .. } => max_blocks.min(full_blocks),
             SaveHint::Full | SaveHint::DeferBlocks { .. } => full_blocks,
         };
-        let block_chunks = compute_block_chunks(
-            self.namespace,
-            self.config.block_tokens,
-            self.attend_slots,
-            self.delta_slots,
-            &key[..export_blocks * self.config.block_tokens],
-        )?;
+        let block_chunks = if global_slots > 0 && export_blocks > 0 {
+            compute_block_chunks(
+                self.namespace,
+                self.config.block_tokens,
+                global_slots,
+                self.delta_slots,
+                &key[..export_blocks * self.config.block_tokens],
+            )?
+        } else {
+            Vec::new()
+        };
 
         let mut tx = self.begin_tx();
         let mut reused = 0u64;
@@ -3618,12 +3888,13 @@ impl SessionParkStore {
         let mut deferred_owner: Option<u64> = None;
 
         for b in 0..export_blocks {
-            for layer_slot in 0..self.attend_slots {
+            for global_ord in 0..global_slots {
                 if cancel.load(Ordering::SeqCst) {
                     self.rollback_save(tx);
                     return Ok(false);
                 }
-                let cid = block_chunks[b * self.attend_slots + layer_slot];
+                let visit_slot = self.global_slot_indices[global_ord];
+                let cid = block_chunks[b * global_slots + global_ord];
                 if self.has_block(&cid) {
                     reused_cids.push(cid);
                     self.temp_pin(&mut tx, cid);
@@ -3634,7 +3905,7 @@ impl SessionParkStore {
                     deferred_owner = Some(slot_id);
                     continue;
                 }
-                let bytes = match read_block(b, layer_slot) {
+                let bytes = match read_block(b, visit_slot) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
                         self.rollback_save(tx);
@@ -3654,13 +3925,13 @@ impl SessionParkStore {
                         && let Some(victim) = self.pick_anchor_victim(inc_non_root)
                     {
                         self.evict_anchor_at(victim);
-                        return self.save_anchor_with_hint(
+                        return self.save_mixed_anchor_with_hint(
                             key,
                             kind,
                             cancel,
                             effective_hint,
                             read_block,
-                            read_tail_and_gdn,
+                            read_tail_local_and_recurrent,
                         );
                     }
                     return Err(err);
@@ -3689,8 +3960,8 @@ impl SessionParkStore {
             return Ok(true);
         }
 
-        let (tail_kv, gdn) = match read_tail_and_gdn() {
-            Ok(Some(pair)) => pair,
+        let (tail_kv, local_window_kv, gdn) = match read_tail_local_and_recurrent() {
+            Ok(Some(triple)) => triple,
             Ok(None) => {
                 self.rollback_save(tx);
                 return Ok(false);
@@ -3700,6 +3971,17 @@ impl SessionParkStore {
                 return Err(err);
             }
         };
+        if !self.local_slot_indices.is_empty()
+            && local_window_kv.len() != self.local_slot_indices.len()
+        {
+            recycle_gdn_snapshot(&mut self.gdn_buf_pool, gdn);
+            self.rollback_save(tx);
+            return Err(bad_request(format!(
+                "session_park: local_window_kv count {} != local_slots {}",
+                local_window_kv.len(),
+                self.local_slot_indices.len()
+            )));
+        }
         if cancel.load(Ordering::SeqCst) {
             recycle_gdn_snapshot(&mut self.gdn_buf_pool, gdn);
             self.rollback_save(tx);
@@ -3713,6 +3995,7 @@ impl SessionParkStore {
             block_chunks,
             tail_rows,
             tail_kv,
+            local_window_kv,
             gdn,
             last_used_seq: 0,
             vram_owner_slot: deferred_owner,
@@ -3762,7 +4045,7 @@ impl SessionParkStore {
     ) -> Result<Vec<LoadedBlock>, EngError> {
         let total = anchor.block_chunks.len();
         let mut out: Vec<LoadedBlock> = (0..total).map(|_| (BlockTier::Peer, Vec::new(), 0)).collect();
-        let skip_chunks = skip_blocks.min(anchor.full_blocks) * self.attend_slots;
+        let skip_chunks = skip_blocks.min(anchor.full_blocks) * self.global_slots();
         let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
 
         for (idx, &cid) in anchor.block_chunks.iter().enumerate() {
@@ -7183,6 +7466,9 @@ mod tests {
                 )
                 .unwrap()
         );
+        // Flush background spill writer so restore exercises on-disk coalesced pread even when
+        // blk_bytes < slot_stride_bytes.
+        store.nvme_mut().unwrap().flush();
         assert_eq!(
             store
                 .restore_longest_prefix(&hit_root, 130, |_, loaded| {
@@ -9196,6 +9482,237 @@ mod tests {
         store.clear_all_anchors_for_test();
         assert_eq!(store.chunk_refcount_len(), 0);
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn modular_ring_live_and_restore_spans_exact_across_all_wrap_positions() {
+        for window in 1..=17usize {
+            for fed in 0..=(4 * window) {
+                let mut ring = vec![None::<usize>; window];
+                for logical in 0..fed {
+                    ring[logical % window] = Some(logical);
+                }
+                let live_spans = modular_ring_live_spans(fed, window);
+                let mut extracted = Vec::new();
+                for &(phys_start, count) in &live_spans {
+                    for item in &ring[phys_start..phys_start + count] {
+                        extracted.push(item.expect("live slot populated"));
+                    }
+                }
+                let oldest = fed.saturating_sub(window);
+                let expected: Vec<usize> = (oldest..fed).collect();
+                assert_eq!(
+                    extracted, expected,
+                    "live extraction mismatch for fed={fed}, window={window}"
+                );
+
+                // Restore extracted chronological payload onto a fresh modular ring and verify
+                // every live logical row lands at exact `logical_row % window`.
+                let mut restored = vec![None::<usize>; window];
+                for (logical_off, phys_start, count) in modular_ring_restore_spans(fed, window) {
+                    for i in 0..count {
+                        restored[phys_start + i] = Some(extracted[logical_off + i]);
+                    }
+                }
+                for logical in oldest..fed {
+                    assert_eq!(
+                        restored[logical % window],
+                        Some(logical),
+                        "restore mismatch at logical={logical} (fed={fed}, window={window})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_global_and_local_window_with_conv_only_roundtrips_dedup_nvme_and_corrupt_fallback() {
+        let dir = temp_nvme_dir("mixed_global_local_conv");
+        let (ns, ident) = test_ns_and_ident();
+        let row_bytes = 32usize;
+        let block_tokens = 128usize;
+        let full_block_bytes = block_tokens * row_bytes;
+        let window_rows = 64usize;
+        // Inkling-style heterogeneous visit layout: Global(0), Local(1), Global(2), Local(3) + ConvOnly.
+        let visit_meta = vec![
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::Global,
+                row_bytes,
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                row_bytes,
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::Global,
+                row_bytes,
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                row_bytes,
+            },
+        ];
+        // Tight HostRam budget (holds ~2 blocks) forces older Global blocks onto NVMe spill.
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 64 * 1024 * 1024,
+            park_budget_bytes: (2 * full_block_bytes + 512) as u64,
+            nvme_dir: Some(dir.clone()),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host_mixed(
+            cfg,
+            ns,
+            ident,
+            visit_meta,
+            2,
+            RecurrentKind::ConvOnly,
+            2,
+            4,
+            false,
+            false,
+            full_block_bytes,
+        )
+        .expect("mixed store");
+        assert_eq!(store.global_slots(), 2);
+        assert_eq!(store.visit_meta().len(), 4);
+        assert_eq!(store.recurrent_kind(), RecurrentKind::ConvOnly);
+        let cancel = AtomicBool::new(false);
+
+        // Save 1 (fed = 40 < window_rows, 0 full blocks): Root anchor carries tail + partial local ring + ConvOnly.
+        let k1: Vec<u32> = (1..=41).collect();
+        let local_40_a = vec![0x11u8; 40 * row_bytes];
+        let local_40_b = vec![0x22u8; 40 * row_bytes];
+        let conv_40 = vec![0x33u8; 96];
+        let mut read_slots_1 = Vec::new();
+        assert!(
+            store
+                .save_mixed_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::Root,
+                    &cancel,
+                    |b, slot| {
+                        read_slots_1.push((b, slot));
+                        Ok(Some(vec![0u8; full_block_bytes]))
+                    },
+                    || Ok(Some((
+                        vec![vec![0xA1u8; 40 * row_bytes], vec![0xA2u8; 40 * row_bytes]],
+                        vec![local_40_a.clone(), local_40_b.clone()],
+                        GdnSnapshot {
+                            buffers: vec![conv_40.clone()],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert!(read_slots_1.is_empty());
+
+        // Save 2 (fed = 160 > block_tokens and > window_rows): 1 full block for Global slots {0, 2} ONLY,
+        // plus wrapped LocalWindow payload (exact 64 rows), plus ConvOnly ring.
+        let k2: Vec<u32> = (1..=161).collect();
+        let mut read_slots_2 = Vec::new();
+        let local_160_a = vec![0x44u8; window_rows * row_bytes];
+        let local_160_b = vec![0x55u8; window_rows * row_bytes];
+        let conv_160 = vec![0x66u8; 96];
+        assert!(
+            store
+                .save_mixed_anchor_with_blocks(
+                    &k2,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, slot| {
+                        read_slots_2.push((b, slot));
+                        Ok(Some(vec![(slot as u8) + 10; full_block_bytes]))
+                    },
+                    || Ok(Some((
+                        vec![vec![0xB1u8; 32 * row_bytes], vec![0xB2u8; 32 * row_bytes]],
+                        vec![local_160_a.clone(), local_160_b.clone()],
+                        GdnSnapshot {
+                            buffers: vec![conv_160.clone()],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        // Only physical Global visit slots 0 and 2 were exported as 128-token blocks!
+        assert_eq!(read_slots_2, vec![(0, 0), (0, 2)]);
+        assert_eq!(store.anchors()[1].block_chunks.len(), 2);
+
+        // Save 3 (fed = 290, 2 full blocks): block 0 dedups (0 reads for block 0!), block 1 spills block 0 to NVMe!
+        let k3: Vec<u32> = (1..=291).collect();
+        let mut read_slots_3 = Vec::new();
+        let local_290_a = vec![0x77u8; window_rows * row_bytes];
+        let local_290_b = vec![0x88u8; window_rows * row_bytes];
+        let conv_290 = vec![0x99u8; 96];
+        assert!(
+            store
+                .save_mixed_anchor_with_blocks(
+                    &k3,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, slot| {
+                        read_slots_3.push((b, slot));
+                        Ok(Some(vec![(b as u8) * 16 + (slot as u8); full_block_bytes]))
+                    },
+                    || Ok(Some((
+                        vec![vec![0xC1u8; 34 * row_bytes], vec![0xC2u8; 34 * row_bytes]],
+                        vec![local_290_a.clone(), local_290_b.clone()],
+                        GdnSnapshot {
+                            buffers: vec![conv_290.clone()],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            read_slots_3,
+            vec![(1, 0), (1, 2)],
+            "block 0 Global slots must deduplicate"
+        );
+        let c0 = store.anchors()[1].block_chunks[0];
+        assert_eq!(
+            store.block_tier(&c0),
+            Some(BlockTier::Nvme),
+            "older Global block must spill to NVMe under tight HostRam budget"
+        );
+
+        // Restore k3 prefix: verifies NVMe + HostRam Global blocks + LocalWindow rings + ConvOnly.
+        let mut prompt_3 = k3.clone();
+        prompt_3.push(999);
+        let got_len = store
+            .restore_longest_prefix(&prompt_3, prompt_3.len() - 1, |anchor, loaded| {
+                assert_eq!(loaded.len(), 4);
+                assert_eq!(loaded[0].1, vec![10u8; full_block_bytes]);
+                assert_eq!(loaded[1].1, vec![12u8; full_block_bytes]);
+                assert_eq!(loaded[2].1, vec![16u8; full_block_bytes]);
+                assert_eq!(loaded[3].1, vec![18u8; full_block_bytes]);
+                assert_eq!(anchor.local_window_kv, vec![local_290_a.clone(), local_290_b.clone()]);
+                assert_eq!(anchor.gdn.buffers, vec![conv_290.clone()]);
+                Ok(loaded
+                    .iter()
+                    .map(|(t, b, ns)| (*t, b.len() as u64, *ns))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(got_len, k3.len());
+
+        // Corrupt Global block 0 on NVMe -> k3 and k2 fall back cleanly to Root (k1, 0 blocks)!
+        assert!(store.nvme_mut().unwrap().corrupt_slot_for_test(&c0));
+        let fallback_len = store
+            .restore_longest_prefix(&prompt_3, prompt_3.len() - 1, |anchor, loaded| {
+                assert!(loaded.is_empty());
+                assert_eq!(anchor.key.as_ref(), k1.as_slice());
+                assert_eq!(anchor.local_window_kv, vec![local_40_a.clone(), local_40_b.clone()]);
+                assert_eq!(anchor.gdn.buffers, vec![conv_40.clone()]);
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(fallback_len, k1.len());
+
+        store.clear_all_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
