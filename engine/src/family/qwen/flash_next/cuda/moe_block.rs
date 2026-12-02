@@ -397,7 +397,7 @@ mod device {
         top_k: usize,
     ) -> Result<PairPlan, EngError> {
         let picks: Vec<i32> = sub.iter().map(|&at| ids[at]).collect();
-        let mut plan = plan_pairs(&picks, slots, top_k)?;
+        let mut plan = plan_pairs(&picks, slots, 1)?;
         let overflow = || refuse("the chunk's pair count exceeds i32".into());
         for (order, scatter) in plan.order.iter_mut().zip(&mut plan.scatter) {
             let pair = sub[*scatter as usize];
