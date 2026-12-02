@@ -52,6 +52,10 @@ pub(crate) use rows::{cut_rows, pad_rows};
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
+#[allow(
+    unused_imports,
+    reason = "re-exported for macOS MLX sparse readback callers"
+)]
 pub(crate) use slab::SparseCanonicalSlot;
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, ObjectRole, Put, Run, SlabLayout, effective_frame_rows};
 pub(crate) use tier::{
