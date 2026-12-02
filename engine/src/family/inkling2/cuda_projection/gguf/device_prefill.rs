@@ -17,11 +17,13 @@ use crate::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         prefill::{
             gemm_q::{
-                GemmQBuildIdsCall, GemmQIds, GemmQIdsOut, GemmQIdsShape, GemmQMmidCall,
-                GemmQQuantizeGatherCall, GemmQType, HostIds, K_ACT_GRID, K_MAX,
-                gemm_q_grouped_act_bytes, ids_dst_ints,
+                GemmQBuildIdsCall, GemmQIds, GemmQIdsOut, GemmQIdsShape, GemmQType, HostIds,
+                K_ACT_GRID, K_MAX, gemm_q_grouped_act_bytes, ids_dst_ints,
             },
-            grouped::{DqMmidCall, GroupedDqRows, GroupedWeight, SparseDqCall, grouped_dq_serves},
+            grouped::{
+                GroupedDqRows, GroupedWeight, Q8Cursor, RoutedGroupedCall, RoutedQuant,
+                SparseDqCall, grouped_dq_serves, routed_gemm_grouped, routed_gemm_q_stride,
+            },
             row_ops::{ClippedExpertCall, IndexedRankSumCall, RowGatherCall, RowShape},
         },
         resident::{
@@ -499,9 +501,9 @@ impl GgufCuda {
             return Ok(rows);
         };
         let mut admitted = rows;
-        let fully_resident =
-            self.resident.borrow().placement().full_layers().len() == spec.stored_layers()
-                && self.resident_attention.is_some();
+        let fully_resident = self.resident.borrow().placement().full_layers().len()
+            == spec.stored_layers()
+            && self.resident_attention.is_some();
         if let Some(req) = auto.filter(|r| r.max_rows > rows && fully_resident)
             && let Some(shape) = spec_geometry(
                 spec,
@@ -957,34 +959,32 @@ impl GgufCuda {
             return Ok(None);
         }
         let shapes = [[2 * middle, hidden], [hidden, middle]];
-        let (grouped_weights, grouped_experts, tc_weights, tc_experts) = if self
-            .device_prefill_grouped_dq
-            && self.device_prefill_wmma
-        {
-            let stacks = resident.original_layer(layer)?;
-            let weights = std::array::from_fn(|stage| {
-                grouped_weight(dtypes[stage], shapes[stage], stacks[stage])
-            });
-            let ampere = self.context.is_ampere().unwrap_or(false);
-            let whole = (ampere && Switch::PrefillTensorCoreExperts.on())
-                .then(|| resident.whole_layer(layer))
-                .flatten();
-            let tc = std::array::from_fn(|stage| {
-                whole.and_then(|stacks| {
-                    gemm_q_weight(&self.context, dtypes[stage], shapes[stage], stacks[stage])
-                })
-            });
-            fn experts<T>(weights: &[Option<GroupedWeight<'_, T>>; 2]) -> usize {
-                weights
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map_or(0, |w| w.base.bytes() / w.stride_bytes)
-            }
-            (weights, experts(&weights), tc, experts(&tc))
-        } else {
-            ([None, None], 0, [None, None], 0)
-        };
+        let (grouped_weights, grouped_experts, tc_weights, tc_experts) =
+            if self.device_prefill_grouped_dq && self.device_prefill_wmma {
+                let stacks = resident.original_layer(layer)?;
+                let weights = std::array::from_fn(|stage| {
+                    grouped_weight(dtypes[stage], shapes[stage], stacks[stage])
+                });
+                let ampere = self.context.is_ampere().unwrap_or(false);
+                let whole = (ampere && Switch::PrefillTensorCoreExperts.on())
+                    .then(|| resident.whole_layer(layer))
+                    .flatten();
+                let tc = std::array::from_fn(|stage| {
+                    whole.and_then(|stacks| {
+                        gemm_q_weight(&self.context, dtypes[stage], shapes[stage], stacks[stage])
+                    })
+                });
+                fn experts<T>(weights: &[Option<GroupedWeight<'_, T>>; 2]) -> usize {
+                    weights
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map_or(0, |w| w.base.bytes() / w.stride_bytes)
+                }
+                (weights, experts(&weights), tc, experts(&tc))
+            } else {
+                ([None, None], 0, [None, None], 0)
+            };
         Ok(Some(Projections {
             geometry: Geometry {
                 hidden,
@@ -1033,9 +1033,9 @@ fn grouped_weight(
     })
 }
 
-/// The stack of one stage on grouped `gemm_q_mmid`: a supported type (NVFP4 included; its
-/// per-expert global scale is a slot scale, applied after the product like every other type's),
-/// `k` on the type's reduction grid, and whole 16-byte-aligned expert matrices.
+/// The stack of one stage on grouped `gemm_q_mmid`: delegates Ampere+, `k`-grid, and 16-byte
+/// expert-stride eligibility to the shared [`routed_gemm_q_stride`] policy (NVFP4 included; its
+/// per-expert global scale is a slot scale, applied after the product like every other type's).
 fn gemm_q_weight<'a>(
     ctx: &CudaContext,
     dtype: DenseDtype,
@@ -1047,14 +1047,11 @@ fn gemm_q_weight<'a>(
         DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };
-    if !ty.prefill_k_valid(ctx, k) || !n.is_multiple_of(4) {
+    if !n.is_multiple_of(4) {
         return None;
     }
-    let stride_bytes = ty.weight_bytes(n, k)?;
-    if stride_bytes == 0
-        || !stride_bytes.is_multiple_of(16)
-        || !base.bytes().is_multiple_of(stride_bytes)
-    {
+    let stride_bytes = routed_gemm_q_stride(ctx, ty, n, k, base.bytes())?;
+    if !base.bytes().is_multiple_of(stride_bytes) {
         return None;
     }
     Some(GroupedWeight {
@@ -1479,7 +1476,15 @@ impl Scratch {
             },
         )?;
         if let Some(heat) = moe_heat {
-            heat.observe_range_gpu_only(cuda, &self.stream, layer as usize, true, rows, rank, picks)?;
+            heat.observe_range_gpu_only(
+                cuda,
+                &self.stream,
+                layer as usize,
+                true,
+                rows,
+                rank,
+                picks,
+            )?;
         }
         cuda.gemm_q_build_ids(
             &self.stream,
@@ -1502,9 +1507,8 @@ impl Scratch {
         cuda.copy_to_pinned(&self.stream, returned, &mut self.host, back.start)
     }
 
-    /// Runs one grouped expert stage in direct token-slot order on `ids`, picking `gemm_q_mmid`
-    /// when available and falling back to `gemm_dq_mmid` for all other quant types and pre-Ampere.
-    /// Launches one grouped expert stage on `stream` with device-built `ids`.
+    /// Runs one grouped expert stage in direct token-slot order on `ids` through the shared
+    /// [`routed_gemm_grouped`] dispatcher (`gemm_q_mmid` when eligible, `gemm_dq_mmid` fallback).
     fn project_device_stage(
         &self,
         cuda: &CudaContext,
@@ -1517,56 +1521,39 @@ impl Scratch {
         let mshape = ids.shape();
         let slots = mshape.total_cols();
         let x_per_slot = stage == 1;
-        if let (Some(w), Some(gemm_q)) = (projections.tc_weights[stage], self.gemm_q.as_ref())
-            && w.base.bytes() / w.stride_bytes == mshape.n_experts
-        {
-            let q8 = gemm_q
-                .buffer
-                .range(0, gemm_q_grouped_act_bytes(w.k, slots)?)?;
-            cuda.gemm_q_quantize_gather(
-                stream,
-                ids,
-                GemmQQuantizeGatherCall {
-                    k: w.k,
-                    row_stride: w.k,
-                    x_div: if x_per_slot { 1 } else { mshape.top_k },
-                    src_rows: if x_per_slot { slots } else { mshape.m },
-                    x,
-                    y: q8,
-                },
-            )?;
-            return cuda.gemm_q_mmid(
-                stream,
-                ids,
-                GemmQMmidCall {
-                    ty: w.ty,
-                    k: w.k,
-                    n: w.n,
-                    expert_stride: w.stride_bytes,
-                    ld: w.n,
-                    col_off: 0,
-                    w: w.base,
-                    y: q8,
-                    dst,
-                    y_scale: None,
-                },
-            );
-        }
-        let Some(weight) = projections.grouped_weights[stage] else {
-            return Err(bad("device-only expert stage has no grouped weight stack"));
+        let tc_weight = projections.tc_weights[stage]
+            .filter(|w| w.base.bytes() / w.stride_bytes == mshape.n_experts);
+        let dq_weight = projections.grouped_weights[stage];
+        let q8 = match (tc_weight, self.gemm_q.as_ref()) {
+            (Some(w), Some(gemm_q)) => Some(
+                gemm_q
+                    .buffer
+                    .range(0, gemm_q_grouped_act_bytes(w.k, slots)?)?,
+            ),
+            _ => None,
         };
-        cuda.gemm_dq_mmid(
+        let (k, n) = tc_weight
+            .map(|w| (w.k, w.n))
+            .or_else(|| dq_weight.map(|w| (w.k, w.n)))
+            .ok_or_else(|| bad("device-only expert stage has no grouped weight stack"))?;
+        let quant = RoutedQuant {
+            ids,
+            cursor: Q8Cursor::default(),
+        };
+        routed_gemm_grouped(
+            cuda,
             stream,
-            DqMmidCall {
-                shape: mshape,
-                weight,
+            RoutedGroupedCall {
+                tc_weight,
+                dq_weight,
                 ids,
-                x,
-                x_row_stride: weight.k,
-                x_per_slot,
-                y: dst,
-                ld: weight.n,
-                col_tile: 0,
+                q8,
+                rows: x,
+                row_stride: k,
+                per_slot: x_per_slot,
+                quant: &quant,
+                ld: n,
+                dst,
             },
         )
     }
@@ -1944,9 +1931,9 @@ impl Scratch {
         Ok([gate, down])
     }
 
-    /// One stage over every slot on grouped `gemm_q_mmid`: the compact input rows are quantized
-    /// to universal Q8_1 columns, then each expert's columns run through its matrix into the
-    /// compact output rows.
+    /// One stage over every slot on grouped `gemm_q_mmid` via the shared [`routed_gemm_grouped`]
+    /// dispatcher: compact input rows are quantized to universal Q8_1 columns, then each expert's
+    /// columns run through its matrix into the compact output rows.
     fn project_gemm_q(
         &self,
         cuda: &CudaContext,
@@ -1983,32 +1970,24 @@ impl Scratch {
         let q8 = scratch
             .buffer
             .range(0, gemm_q_grouped_act_bytes(weight.k, shape.total_cols())?)?;
-        cuda.gemm_q_quantize_gather(
+        let quant = RoutedQuant {
+            ids: &ids,
+            cursor: Q8Cursor::default(),
+        };
+        routed_gemm_grouped(
+            cuda,
             &self.stream,
-            &ids,
-            GemmQQuantizeGatherCall {
-                k: weight.k,
+            RoutedGroupedCall {
+                tc_weight: Some(weight),
+                dq_weight: None,
+                ids: &ids,
+                q8: Some(q8),
+                rows: range(x_span)?,
                 row_stride: weight.k,
-                x_div: 1,
-                src_rows: shape.total_cols(),
-                x: range(x_span)?,
-                y: q8,
-            },
-        )?;
-        cuda.gemm_q_mmid(
-            &self.stream,
-            &ids,
-            GemmQMmidCall {
-                ty: weight.ty,
-                k: weight.k,
-                n: weight.n,
-                expert_stride: weight.stride_bytes,
+                per_slot: true,
+                quant: &quant,
                 ld: weight.n,
-                col_off: 0,
-                w: weight.base,
-                y: q8,
                 dst: range(y_span)?,
-                y_scale: None,
             },
         )
     }

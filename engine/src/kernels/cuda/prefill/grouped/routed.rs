@@ -81,6 +81,55 @@ pub(crate) struct RoutedX<'a, 'q> {
     pub(crate) quant: RoutedQuant<'q>,
 }
 
+/// Shared grouped routed-expert dispatch call accepting pre-built [`GroupedWeight`] descriptors
+/// for callers (such as Inkling's device-only expert prefill) that manage contiguous expert stacks
+/// outside [`NativeWeight`].
+pub(crate) struct RoutedGroupedCall<'a, 'q> {
+    pub(crate) tc_weight: Option<GroupedWeight<'a, GemmQType>>,
+    pub(crate) dq_weight: Option<GroupedWeight<'a, QuantType>>,
+    pub(crate) ids: &'q GemmQIds<'q>,
+    pub(crate) q8: Option<DeviceRange<'a>>,
+    pub(crate) rows: DeviceRange<'a>,
+    pub(crate) row_stride: usize,
+    pub(crate) per_slot: bool,
+    pub(crate) quant: &'q RoutedQuant<'q>,
+    pub(crate) ld: usize,
+    pub(crate) dst: DeviceRange<'a>,
+}
+
+/// Pure eligibility check for the per-expert byte stride of one `gemm_q_mmid` stack.
+fn routed_gemm_q_stride_for(
+    is_ampere: bool,
+    ty: GemmQType,
+    k_valid: bool,
+    n: usize,
+    k: usize,
+    buf_bytes: usize,
+) -> Option<usize> {
+    if !is_ampere || !k_valid || n == 0 {
+        return None;
+    }
+    let stride = ty.weight_bytes(n, k)?;
+    if stride == 0 || !stride.is_multiple_of(16) || buf_bytes < stride {
+        return None;
+    }
+    Some(stride)
+}
+
+/// Returns the 16-byte-aligned per-expert byte stride when a grouped stack of `(ty, n, k)` is
+/// eligible for Ampere INT8 `gemm_q_mmid` on `ctx`, or `None` when it must stay on fallback.
+pub(crate) fn routed_gemm_q_stride(
+    ctx: &CudaContext,
+    ty: GemmQType,
+    n: usize,
+    k: usize,
+    buf_bytes: usize,
+) -> Option<usize> {
+    let is_ampere = ctx.is_ampere().unwrap_or(false);
+    let k_valid = ty.prefill_k_valid(ctx, k);
+    routed_gemm_q_stride_for(is_ampere, ty, k_valid, n, k, buf_bytes)
+}
+
 /// Pure eligibility check for dispatching a routed stack to Ampere INT8 `gemm_q_mmid`.
 fn routed_gemm_q_type_for(
     is_ampere: bool,
@@ -91,19 +140,13 @@ fn routed_gemm_q_type_for(
     k: usize,
     buf_bytes: usize,
 ) -> Option<GemmQType> {
-    if !is_ampere || !k_valid || experts == 0 || !n_rows.is_multiple_of(experts) {
+    if experts == 0 || !n_rows.is_multiple_of(experts) {
         return None;
     }
     let ty = ty?;
     let n = n_rows / experts;
-    if n == 0 {
-        return None;
-    }
-    let stride = ty.weight_bytes(n, k)?;
-    if !stride.is_multiple_of(16) {
-        return None;
-    }
-    let need = ty.weight_bytes(n_rows, k)?;
+    let stride = routed_gemm_q_stride_for(is_ampere, ty, k_valid, n, k, buf_bytes)?;
+    let need = stride.checked_mul(experts)?;
     (buf_bytes >= need).then_some(ty)
 }
 
@@ -139,6 +182,84 @@ pub(crate) fn routed_serves(weight: &NativeWeight) -> bool {
             .is_some_and(|need| weight.buffer().bytes() >= need)
 }
 
+/// Shared grouped routed-expert GEMM dispatcher: runs `gemm_q_mmid` (quantizing universal Q8_1
+/// activations on demand through `call.quant.cursor`) when `call.tc_weight` and `call.q8` satisfy
+/// Ampere INT8 eligibility and expert count bounds, and falls back to `gemm_dq_mmid` via
+/// `call.dq_weight` otherwise.
+pub(crate) fn routed_gemm_grouped(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    call: RoutedGroupedCall<'_, '_>,
+) -> Result<(), EngError> {
+    let n_experts = call.ids.shape().n_experts;
+    if let (Some(w), Some(q8)) = (call.tc_weight, call.q8)
+        && w.stride_bytes > 0
+        && w.stride_bytes.is_multiple_of(16)
+        && w.base.bytes() / w.stride_bytes >= n_experts
+        && ctx.is_ampere().unwrap_or(false)
+        && w.ty.prefill_k_valid(ctx, w.k)
+    {
+        let q_shape = call.quant.ids.shape();
+        let x_div = if call.per_slot { 1 } else { q_shape.top_k };
+        let src_rows = if call.per_slot {
+            q_shape.total_cols()
+        } else {
+            q_shape.m
+        };
+        call.quant.cursor.ensure(|| {
+            ctx.gemm_q_quantize_gather(
+                stream,
+                call.quant.ids,
+                GemmQQuantizeGatherCall {
+                    k: w.k,
+                    row_stride: call.row_stride,
+                    x_div,
+                    src_rows,
+                    x: call.rows,
+                    y: q8,
+                },
+            )
+        })?;
+        return ctx.gemm_q_mmid(
+            stream,
+            call.ids,
+            GemmQMmidCall {
+                ty: w.ty,
+                k: w.k,
+                n: w.n,
+                expert_stride: w.stride_bytes,
+                ld: call.ld,
+                col_off: 0,
+                w: w.base,
+                y: q8,
+                dst: call.dst,
+                y_scale: None,
+            },
+        );
+    }
+    if let Some(routed) = call.dq_weight
+        && grouped_dq_serves(routed.ty)
+    {
+        return ctx.gemm_dq_mmid(
+            stream,
+            DqMmidCall {
+                shape: call.ids.shape(),
+                weight: routed,
+                ids: call.ids,
+                x: call.rows,
+                x_row_stride: call.row_stride,
+                x_per_slot: call.per_slot,
+                y: call.dst,
+                ld: call.ld,
+                col_tile: 0,
+            },
+        );
+    }
+    Err(EngError::BadRequest(
+        "routed_gemm: weight stack has no supported grouped kernel".to_owned(),
+    ))
+}
+
 /// One routed GEMM of `weight` over `ids`: `gemm_q_mmid` on Ampere+ for prefill-eligible formats
 /// on their `k` grid with 16-byte-aligned expert strides, and `gemm_dq_mmid` otherwise. `dst`
 /// receives the FP32 slot rows at stride `ld`.
@@ -162,65 +283,29 @@ pub(crate) fn routed_gemm(
     }
     let n = weight.n_rows() / experts;
     let routed = routed_weight(weight, weight.k(), n)?;
-    if let Some(ty) = gemm_q_weight_type(ctx, weight) {
-        let q_shape = x.quant.ids.shape();
-        let x_div = if x.per_slot { 1 } else { q_shape.top_k };
-        let src_rows = if x.per_slot {
-            q_shape.total_cols()
-        } else {
-            q_shape.m
-        };
-        x.quant.cursor.ensure(|| {
-            ctx.gemm_q_quantize_gather(
-                stream,
-                x.quant.ids,
-                GemmQQuantizeGatherCall {
-                    k: weight.k(),
-                    row_stride: x.row_stride,
-                    x_div,
-                    src_rows,
-                    x: x.rows,
-                    y: x.q8,
-                },
-            )
-        })?;
-        ctx.gemm_q_mmid(
-            stream,
+    let tc_weight = gemm_q_weight_type(ctx, weight).map(|ty| GroupedWeight {
+        base: routed.base,
+        ty,
+        k: routed.k,
+        n: routed.n,
+        stride_bytes: routed.stride_bytes,
+    });
+    routed_gemm_grouped(
+        ctx,
+        stream,
+        RoutedGroupedCall {
+            tc_weight,
+            dq_weight: Some(routed),
             ids,
-            GemmQMmidCall {
-                ty,
-                k: routed.k,
-                n: routed.n,
-                expert_stride: routed.stride_bytes,
-                ld,
-                col_off: 0,
-                w: routed.base,
-                y: x.q8,
-                dst,
-                y_scale: None,
-            },
-        )
-    } else if grouped_dq_serves(routed.ty) {
-        ctx.gemm_dq_mmid(
-            stream,
-            DqMmidCall {
-                shape: ids.shape(),
-                weight: routed,
-                ids,
-                x: x.rows,
-                x_row_stride: x.row_stride,
-                x_per_slot: x.per_slot,
-                y: dst,
-                ld,
-                col_tile: 0,
-            },
-        )
-    } else {
-        Err(EngError::BadRequest(format!(
-            "routed_gemm: {:?} has no supported grouped kernel",
-            routed.ty
-        )))
-    }
+            q8: Some(x.q8),
+            rows: x.rows,
+            row_stride: x.row_stride,
+            per_slot: x.per_slot,
+            quant: &x.quant,
+            ld,
+            dst,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -627,5 +712,114 @@ mod tests {
                 "{ty:?} fallback worst rel err {worst:e} >= 2e-3"
             );
         }
+    }
+
+    #[test]
+    fn routed_gemm_q_stride_policy_covers_alignment_bounds_and_nvfp4() {
+        for (ty, n, k) in [
+            (GemmQType::Q4K, 512, 2048),
+            (GemmQType::Q5K, 512, 2048),
+            (GemmQType::Q6K, 512, 2048),
+            (GemmQType::Q80, 512, 2048),
+            (GemmQType::Nvfp4, 512, 2048),
+            (GemmQType::Iq4Xs, 2048, 512),
+            (GemmQType::Iq3Xxs, 2048, 512),
+            (GemmQType::Iq4Nl, 256, 384),
+        ] {
+            let stride = ty.weight_bytes(n, k).expect("stride");
+            assert_eq!(
+                routed_gemm_q_stride_for(true, ty, true, n, k, stride * 8),
+                Some(stride),
+                "{ty:?} should be eligible on Ampere+"
+            );
+            assert_eq!(
+                routed_gemm_q_stride_for(false, ty, true, n, k, stride * 8),
+                None,
+                "{ty:?} must be ineligible on pre-Ampere"
+            );
+            assert_eq!(
+                routed_gemm_q_stride_for(true, ty, false, n, k, stride * 8),
+                None,
+                "{ty:?} must be ineligible off k-grid"
+            );
+            assert_eq!(
+                routed_gemm_q_stride_for(true, ty, true, n, k, stride - 1),
+                None,
+                "{ty:?} must be ineligible when buffer is smaller than one expert"
+            );
+        }
+        // Unaligned 1-row IQ3_XXS stride (98 bytes, not % 16) must be rejected.
+        let unaligned = GemmQType::Iq3Xxs.weight_bytes(1, 256).expect("stride");
+        assert!(!unaligned.is_multiple_of(16));
+        assert_eq!(
+            routed_gemm_q_stride_for(true, GemmQType::Iq3Xxs, true, 1, 256, unaligned * 8),
+            None
+        );
+    }
+
+    #[test]
+    fn no_family_bypasses_shared_routed_gemm_dispatcher() {
+        fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read family dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    if path
+                        .file_name()
+                        .is_some_and(|n| n == "testdata" || n == "tests")
+                    {
+                        continue;
+                    }
+                    collect_rs(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name == "tests.rs" || name.ends_with("_tests.rs") {
+                        continue;
+                    }
+                    out.push(path);
+                }
+            }
+        }
+
+        // Scan the exact source tree this binary was compiled from. A copied test binary on a
+        // remote GPU host has no matching checkout, so it reports SKIPPED; the guard is enforced
+        // by the build-container run, where CARGO_MANIFEST_DIR is the compiled source tree.
+        let family_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/family");
+        if !family_root.is_dir() {
+            println!(
+                "SKIPPED no_family_bypasses_shared_routed_gemm_dispatcher: compiled source tree {} \
+                 is not present on this host",
+                family_root.display()
+            );
+            return;
+        }
+        let mut files = Vec::new();
+        collect_rs(&family_root, &mut files);
+        assert!(!files.is_empty(), "expected non-empty engine/src/family");
+
+        let mut bypasses = Vec::new();
+        for path in files {
+            let src = std::fs::read_to_string(&path).expect("read source");
+            // Exclude inline #[cfg(test)] sections at the bottom of production files.
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for (idx, line) in prod.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains(".gemm_q_mmid(") || code.contains(".gemm_dq_mmid(") {
+                    let rel = path.strip_prefix(&family_root).unwrap_or(&path);
+                    bypasses.push(format!(
+                        "src/family/{}:{}: {}",
+                        rel.display(),
+                        idx + 1,
+                        code.trim()
+                    ));
+                }
+            }
+        }
+        assert!(
+            bypasses.is_empty(),
+            "production model-family code must route grouped expert prefill through \
+             kernels::cuda::prefill::grouped::{{routed_gemm, routed_gemm_grouped}} instead of \
+             calling .gemm_q_mmid()/.gemm_dq_mmid() directly:\n{}",
+            bypasses.join("\n")
+        );
     }
 }

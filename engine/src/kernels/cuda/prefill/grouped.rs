@@ -9,7 +9,10 @@ pub(crate) mod routed;
 
 pub(crate) use dq::{DqMmidCall, SparseDqCall, grouped_dq_serves};
 pub(crate) use dq_rows::GroupedDqRows;
-pub(crate) use routed::{Q8Cursor, RoutedQuant, RoutedX, routed_gemm, routed_serves};
+pub(crate) use routed::{
+    Q8Cursor, RoutedGroupedCall, RoutedQuant, RoutedX, routed_gemm, routed_gemm_grouped,
+    routed_gemm_q_stride, routed_serves,
+};
 
 use crate::EngError;
 use crate::kernels::cuda::context::DeviceRange;
