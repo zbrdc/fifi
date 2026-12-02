@@ -45,19 +45,23 @@ pub(crate) fn fused_moe_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_FUSED_MOE").as_deref() != Ok("0"))
 }
 
-/// Expert-grouped multi-row MoE prefill (default-off; `FIFI_METAL_INKLING_GROUPED_MOE=1`
-/// enables grouped MMA dispatch over token-major `fp_quant_moe`).
+/// Expert-grouped multi-row MoE prefill (default-on for qualified native Metal prefill;
+/// fail-safe rollback via `env_switch::env_allows_default_on` — `FIFI_METAL_INKLING_GROUPED_MOE=0`
+/// or any non-enable value restores token-major `fp_quant_moe`).
 pub(crate) fn grouped_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_GROUPED_MOE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| crate::env_switch::env_allows_default_on("FIFI_METAL_INKLING_GROUPED_MOE"))
 }
 
-/// Q-tiled multi-query relative attention prefill (default-off;
-/// `FIFI_METAL_INKLING_TILED_REL_ATTN=1` enables batched `relative_attention_batch`).
+/// Q-tiled multi-query relative attention prefill (default-on for qualified native Metal prefill;
+/// fail-safe rollback via `env_switch::env_allows_default_on` —
+/// `FIFI_METAL_INKLING_TILED_REL_ATTN=0` or any non-enable value restores token-by-token
+/// `relative_attention`).
 pub(crate) fn tiled_rel_attn_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_TILED_REL_ATTN").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        crate::env_switch::env_allows_default_on("FIFI_METAL_INKLING_TILED_REL_ATTN")
+    })
 }
 
 /// Empirical expert-reuse counters for profiling grouped MoE prefill traffic.
@@ -2687,6 +2691,69 @@ mod tests {
             let v_after = v_cache.read(0, read_slots * row_bytes).expect("verify v");
             assert_eq!(k_after, k_raw, "K ring mismatch at position={position}");
             assert_eq!(v_after, v_raw, "V ring mismatch at position={position}");
+        }
+    }
+
+    #[test]
+    fn slice12_env_switches_follow_fail_safe_default_on_policy() {
+        const CHILD: &str =
+            "family::step::inkling_metal::tests::slice12_env_switches_follow_fail_safe_default_on_policy";
+        if std::env::var_os("INKLING_SLICE12_SWITCH_CHILD").is_some() {
+            println!(
+                "slice12_switches: grouped_moe={} tiled_rel_attn={}",
+                grouped_moe_enabled(),
+                tiled_rel_attn_enabled()
+            );
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary");
+        let cases: &[(Option<&str>, Option<&str>, bool, bool)] = &[
+            (None, None, true, true),
+            (Some("1"), Some("1"), true, true),
+            (Some("true"), Some(" ON "), true, true),
+            (Some("0"), None, false, true),
+            (None, Some("0"), true, false),
+            (Some("0"), Some("0"), false, false),
+            (Some("false"), Some("off"), false, false),
+            (Some(""), Some("maybe"), false, false),
+            (Some("0\r"), Some("flase"), false, false),
+        ];
+        for &(moe_val, attn_val, want_moe, want_attn) in cases {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+                .env("INKLING_SLICE12_SWITCH_CHILD", "1")
+                .env_remove("FIFI_METAL_INKLING_GROUPED_MOE")
+                .env_remove("FIFI_METAL_INKLING_TILED_REL_ATTN");
+            if let Some(v) = moe_val {
+                cmd.env("FIFI_METAL_INKLING_GROUPED_MOE", v);
+            }
+            if let Some(v) = attn_val {
+                cmd.env("FIFI_METAL_INKLING_TILED_REL_ATTN", v);
+            }
+            let out = cmd.output().expect("spawn switch child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let want = format!("slice12_switches: grouped_moe={want_moe} tiled_rel_attn={want_attn}");
+            assert!(
+                out.status.success() && stdout.contains(&want),
+                "case ({moe_val:?}, {attn_val:?}) expected {want:?}, got status={} stdout:\n{stdout}",
+                out.status
+            );
+        }
+        // Non-UTF-8 rollback values must fail safe to disabled on both switches.
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+                .env("INKLING_SLICE12_SWITCH_CHILD", "1")
+                .env("FIFI_METAL_INKLING_GROUPED_MOE", std::ffi::OsStr::from_bytes(b"\xff"))
+                .env("FIFI_METAL_INKLING_TILED_REL_ATTN", std::ffi::OsStr::from_bytes(b"\xff"));
+            let out = cmd.output().expect("spawn non-utf8 switch child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success()
+                    && stdout.contains("slice12_switches: grouped_moe=false tiled_rel_attn=false"),
+                "non-UTF-8 rollback failed:\n{stdout}"
+            );
         }
     }
 }
