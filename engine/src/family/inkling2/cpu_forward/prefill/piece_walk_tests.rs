@@ -1,6 +1,8 @@
 //! The lineage walk of inkling2 on a card through the shared `family::step::walk::feed`: one
-//! token stream in pieces of each requested size, every position's logits row written to a
-//! file, compared outside against the one-row walk. Test-only; production code is unchanged.
+//! token stream in pieces of each requested size, then one row at a time; every decode row's
+//! logits written to a file and compared outside against the same positions of the one-row walk
+//! (a served piece reads no head, and the unified Walk keeps a piece's rows on the device).
+//! Test-only; production code is unchanged.
 
 use std::{fs, io::Write, path::Path};
 
@@ -8,9 +10,13 @@ use super::CpuForward;
 use crate::EngError;
 use crate::family::step::walk::{self, ChunkStep, HeadRows};
 
+/// The positions decoded one row at a time after the pieces; their logits depend on every
+/// earlier position's state, so they compare the pieces' state with the one-row walk's.
+const DECODE_ROWS: usize = 128;
+
 /// The production CUDA stepper as the shared walk sees it. The dispatch is `feed_rows`': a
 /// piece of more than one row takes the grouped prefill when it is supported, one row takes
-/// the decode path. The served piece reads no head; this reads every row's.
+/// the decode path. The served piece reads no head; this reads the decode rows'.
 struct Stepper<'a> {
     model: &'a mut CpuForward,
     /// The piece under test, which the walk cuts.
@@ -81,6 +87,14 @@ impl Stepper<'_> {
         self.rows = logits;
         Ok(())
     }
+
+    /// The stream in this stepper's pieces, cut as the walk cuts them, without reading a head.
+    fn run_pieces(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        for (i, piece) in tokens.chunks(self.piece).enumerate() {
+            self.run_chunk(piece, i * self.piece)?;
+        }
+        Ok(())
+    }
 }
 
 /// The stream of the walk: `<path>` when it is there, else `count` hashed ids inside the
@@ -107,10 +121,11 @@ fn ids_of(path: &str, count: usize, vocab: usize) -> Vec<u32> {
     ids
 }
 
-/// Teacher-forces `FIFI_INKLING_TOKENS` tokens (default 2056) through the CUDA forward in pieces of
-/// each row count of `FIFI_INKLING_K_ROWS` (comma list, default `1`), writing every position's
-/// logits row to `<FIFI_INKLING_ROWS_OUT>.k<rows>` as f32. The one-row piece is the reference. Not a
-/// gate: the rows are compared outside.
+/// Teacher-forces `FIFI_INKLING_TOKENS` tokens (default 2056) through the CUDA forward: the first
+/// positions in pieces of `FIFI_INKLING_K_ROWS` (comma list, default `1`) rows, then [`DECODE_ROWS`]
+/// one at a time, writing each decode row's logits to `<FIFI_INKLING_ROWS_OUT>.k<rows>` as f32. The
+/// one-row piece decodes every position and is the reference. Not a gate: the rows are compared
+/// outside.
 #[test]
 #[ignore = "needs FIFI_INKLING_MODEL_DIR, FIFI_INKLING_ROWS_OUT and a CUDA device; run with --ignored"]
 fn card_runs_the_lineage_in_pieces() {
@@ -130,20 +145,22 @@ fn card_runs_the_lineage_in_pieces() {
         model.enable_cuda(0).unwrap();
         let vocab = model.spec.unpadded_vocab_size as usize;
         let ids = ids_of(&format!("{out}.ids"), count, vocab);
+        let start = if piece == 1 { 0 } else { count - DECODE_ROWS };
         let mut stepper = Stepper {
             model: &mut model,
             piece,
             rows: Vec::new(),
         };
-        let logits = walk::feed(&mut stepper, &ids, 0, HeadRows::All).unwrap();
-        assert_eq!(logits.len(), count);
+        stepper.run_pieces(&ids[..start]).unwrap();
+        let logits = walk::feed(&mut stepper, &ids[start..], start, HeadRows::All).unwrap();
+        assert_eq!(logits.len(), count - start);
         let mut file = fs::File::create(format!("{out}.k{piece}")).unwrap();
         for row in &logits {
             let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
             file.write_all(&bytes).unwrap();
         }
         eprintln!(
-            "FIFI_INKLING_K_ROWS {piece}: vocab {vocab}, tokens {count}, one logits row per position written"
+            "FIFI_INKLING_K_ROWS {piece}: vocab {vocab}, tokens {count}, positions {start}..{count} decoded one row at a time after pieces of {piece}, one logits row per position written"
         );
     }
 }
