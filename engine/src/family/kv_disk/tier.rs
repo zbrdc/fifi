@@ -928,8 +928,13 @@ pub(crate) fn start_line(
     report: &OpenReport,
     retained: usize,
 ) -> String {
+    let legacy_note = if report.legacy > 0 {
+        format!("{} legacy migratable, ", report.legacy)
+    } else {
+        String::new()
+    };
     format!(
-        "{label}: kv disk tier on ({origin}), dir {dir}, quota {quota} B, {} entries of this load found ({} of other loads, {} removed, {} stray objects removed, {} evicted to fit the quota), {} B used; written only when the host's memory is short (a store of {retained} entries, from {} of them) and at a graceful stop, which may wait up to {} s for unsaved prefixes (a second stop signal ends the wait); conversations (their exact token lists and model state) persist on disk at {dir} up to {quota} B; turn it off with kv_cache.enabled false or FIFI_KV_CACHE=0; purge with --purge-kv-cache",
+        "{label}: kv disk tier on ({origin}), dir {dir}, quota {quota} B, {} entries of this load found ({legacy_note}{} of other loads, {} removed, {} stray objects removed, {} evicted to fit the quota), {} B used; written only when the host's memory is short (a store of {retained} entries, from {} of them) and at a graceful stop, which may wait up to {} s for unsaved prefixes (a second stop signal ends the wait); conversations (their exact token lists and model state) persist on disk at {dir} up to {quota} B; turn it off with kv_cache.enabled false or FIFI_KV_CACHE=0; purge with --purge-kv-cache",
         report.entries,
         report.foreign,
         report.dropped,

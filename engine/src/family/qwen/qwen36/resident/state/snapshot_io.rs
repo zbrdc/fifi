@@ -109,10 +109,6 @@ pub(in crate::family::qwen::qwen36::resident) fn canonical_snapshot_shape(
 /// (`[per-layer Delta(rec, ring) or Attn(K, V)]`) into a canonical `step-state-v2`
 /// [`StateSnapshot`] (`[all Delta rings, all Delta records, per-Attn-visit (K, V)]`) without any
 /// device round-trip. Fails closed on any byte-length mismatch.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "validated v1-to-v2 byte migration converter")
-)]
 pub(in crate::family::qwen::qwen36::resident) fn v1_payload_to_canonical_snapshot(
     weights: &ResidentWeights,
     positions: usize,

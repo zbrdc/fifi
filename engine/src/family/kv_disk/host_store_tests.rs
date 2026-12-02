@@ -885,3 +885,291 @@ fn failed_durability_drain_does_not_claim_completion_or_persistence() {
     assert_eq!(out3.unwritten, 0, "{out3:?}");
     assert_eq!(out3.failed, 0, "{out3:?}");
 }
+
+#[test]
+fn legacy_entries_migrate_losslessly_and_preserve_canonical_priority_and_fail_closed() {
+    use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, with_test_probe_rate};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    fn canonical_load(weights: &str) -> LoadIdentity {
+        let mut id = load();
+        id.weights = weights.into();
+        id.layout = "step-state-v2".into();
+        id.family.snapshot_schema = "step.state-snapshot.v2";
+        id.family.payload_abi = "test.payload.v2";
+        id
+    }
+
+    fn legacy_load(weights: &str) -> LoadIdentity {
+        let mut id = load();
+        id.weights = weights.into();
+        id
+    }
+
+    fn permute_v1_to_v2(v1: &[u8]) -> Vec<u8> {
+        let third = v1.len() / 3;
+        let mut out = Vec::with_capacity(v1.len());
+        out.extend_from_slice(&v1[2 * third..]);
+        out.extend_from_slice(&v1[..third]);
+        out.extend_from_slice(&v1[third..2 * third]);
+        out
+    }
+
+    struct MigratingV2Family;
+
+    impl HostFamily for MigratingV2Family {
+        type Snapshot = Snap;
+        type Path = u8;
+        type Landing = Vec<u8>;
+
+        fn view(&self, snapshot: &Snap) -> Option<SnapshotView> {
+            Fake.view(snapshot)
+        }
+        fn layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+            let total = Fake::bytes_of(positions);
+            let half = total / 2;
+            Ok(SlabLayout {
+                objects: vec![
+                    vec![Run {
+                        slab: 0,
+                        bytes: half,
+                    }],
+                    vec![Run {
+                        slab: half,
+                        bytes: total - half,
+                    }],
+                ],
+                roles: vec![
+                    ObjectRole::FixedState { kind: "deltanet" },
+                    ObjectRole::Pages,
+                ],
+            })
+        }
+        fn legacy_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+            Fake.layout(positions)
+        }
+        fn begin_landing(
+            &mut self,
+            tier: &mut DiskTier,
+            positions: usize,
+            layout: &SlabLayout,
+        ) -> Result<Vec<u8>, EngError> {
+            Fake.begin_landing(tier, positions, layout)
+        }
+        fn place(&self, landing: &mut Vec<u8>, slab: usize, part: &[u8]) -> Result<(), EngError> {
+            Fake.place(landing, slab, part)
+        }
+        fn finish_landing(&mut self, landing: Vec<u8>, positions: usize) -> Result<Snap, EngError> {
+            Fake.finish_landing(landing, positions)
+        }
+        fn finish_legacy_landing(
+            &mut self,
+            landing: Vec<u8>,
+            positions: usize,
+        ) -> Result<Snap, EngError> {
+            Ok(Snap {
+                positions,
+                data: Rc::new(permute_v1_to_v2(&landing)),
+            })
+        }
+    }
+
+    let open_with = |dir: &std::path::Path, id: &LoadIdentity, legacy: Option<&LoadIdentity>| {
+        let resolved = Resolved {
+            dir: dir.join("cache"),
+            quota_bytes: 1 << 30,
+            host_bytes: None,
+        };
+        with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+            HostStoreDisk::open_with_legacy("fake", &resolved, "test", id, legacy, 4)
+        })
+        .expect("tier opens")
+    };
+
+    // 1. Write a legacy v1 entry and drain to disk.
+    let dir = tempfile::tempdir().unwrap();
+    let v1_id = legacy_load("w-same");
+    let v2_id = canonical_load("w-same");
+    let entry_len = MIN_POSITIONS + 16;
+    let prompt_key = key(entry_len, 41);
+    let mut prompt = prompt_key.clone();
+    prompt.push(999);
+    let original_v1 = snap(entry_len - 1, 17);
+    let expected_v2 = permute_v1_to_v2(&original_v1.data);
+    {
+        let mut disk = open_with(dir.path(), &v1_id, None);
+        let mut st = store(4);
+        assert!(
+            st.save_loaded(
+                &prompt_key,
+                *prompt_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                original_v1.clone(),
+            )
+            .unwrap()
+        );
+        disk.drain_within(&Fake, &st, &PATIENT);
+        assert_eq!(disk.tier.cache.entry_count(), 1);
+    }
+
+    // 2. Reopen as canonical v2 with legacy migration enabled -> sync promote migrates losslessly,
+    //    `has_exact` stays false (not yet persisted as v2), and drain persists native v2.
+    {
+        let mut disk = open_with(dir.path(), &v2_id, Some(&v1_id));
+        let cand = disk
+            .tier
+            .cache
+            .lookup(&prompt)
+            .expect("legacy candidate found");
+        assert!(
+            cand.legacy,
+            "first lookup must identify legacy v1 candidate"
+        );
+        assert!(!disk.tier.cache.has_exact(&prompt_key));
+
+        let mut st = store(4);
+        let mut fam = MigratingV2Family;
+        disk.promote(&mut fam, &mut st, &0, &prompt);
+        let restored = st
+            .snapshots()
+            .next()
+            .expect("migrated snapshot restored into host store");
+        assert_eq!(restored.data.as_slice(), expected_v2.as_slice());
+
+        // Graceful drain writes the migrated entry under the canonical v2 namespace.
+        disk.drain_within(&fam, &st, &PATIENT);
+        assert_eq!(
+            disk.tier.cache.entry_count(),
+            1,
+            "canonical namespace must now hold the migrated entry"
+        );
+        assert!(disk.tier.cache.has_exact(&prompt_key));
+    }
+
+    // 3. Reopen as canonical v2 with legacy still configured -> canonical wins on tie (`legacy=false`).
+    {
+        let disk = open_with(dir.path(), &v2_id, Some(&v1_id));
+        let cand = disk
+            .tier
+            .cache
+            .lookup(&prompt)
+            .expect("canonical candidate");
+        assert!(
+            !cand.legacy,
+            "canonical v2 entry must take priority over legacy v1 at equal length"
+        );
+    }
+
+    // 4. Reopen as canonical v2 WITHOUT legacy -> restores directly from persisted v2.
+    {
+        let mut disk = open_with(dir.path(), &v2_id, None);
+        let mut st = store(4);
+        let mut fam = MigratingV2Family;
+        disk.promote(&mut fam, &mut st, &0, &prompt);
+        let restored = st
+            .snapshots()
+            .next()
+            .expect("native v2 entry restores without legacy fallback");
+        assert_eq!(restored.data.as_slice(), expected_v2.as_slice());
+    }
+
+    // 5. Foreign weights legacy load never matches (strictly fail-closed).
+    {
+        let foreign_v2 = canonical_load("w-other");
+        let foreign_v1 = legacy_load("w-other");
+        let disk = open_with(dir.path(), &foreign_v2, Some(&foreign_v1));
+        assert!(
+            disk.tier.cache.lookup(&prompt).is_none(),
+            "different-weights load must never match another model's legacy entries"
+        );
+    }
+
+    // 6. Async promotion also migrates a legacy v1 entry losslessly.
+    let dir_async = tempfile::tempdir().unwrap();
+    {
+        let mut disk = open_with(dir_async.path(), &v1_id, None);
+        let mut st = store(4);
+        assert!(
+            st.save_loaded(
+                &prompt_key,
+                *prompt_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                original_v1.clone(),
+            )
+            .unwrap()
+        );
+        disk.drain_within(&Fake, &st, &PATIENT);
+    }
+    {
+        let mut disk = open_with(dir_async.path(), &v2_id, Some(&v1_id));
+        let mut st = store(4);
+        let mut fam = MigratingV2Family;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = disk.begin_async_promote(&fam, &st, &0, &prompt, cancel);
+        assert!(
+            matches!(started, AsyncPromoteStart::Started(_)),
+            "expected async migration to start, got {started:?}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut ok = false;
+        while std::time::Instant::now() < deadline {
+            let done = disk.poll_async_promotes(&mut fam, &mut st, &0);
+            if let Some((_, promoted)) = done.first() {
+                ok = *promoted;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ok, "async legacy migration must succeed");
+        let restored = st
+            .snapshots()
+            .next()
+            .expect("async migrated snapshot present");
+        assert_eq!(restored.data.as_slice(), expected_v2.as_slice());
+    }
+
+    // 7. Corrupt legacy object fails closed and removes the damaged legacy entry.
+    let dir_corrupt = tempfile::tempdir().unwrap();
+    {
+        let mut disk = open_with(dir_corrupt.path(), &v1_id, None);
+        let mut st = store(4);
+        assert!(
+            st.save_loaded(
+                &prompt_key,
+                *prompt_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                original_v1,
+            )
+            .unwrap()
+        );
+        disk.drain_within(&Fake, &st, &PATIENT);
+    }
+    let obj_dir = dir_corrupt.path().join("cache").join("objects");
+    let first_obj = std::fs::read_dir(&obj_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .expect("at least one object file");
+    let mut raw = std::fs::read(&first_obj).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0xFF;
+    std::fs::write(&first_obj, &raw).unwrap();
+    {
+        let mut disk = open_with(dir_corrupt.path(), &v2_id, Some(&v1_id));
+        let mut st = store(4);
+        let mut fam = MigratingV2Family;
+        disk.promote(&mut fam, &mut st, &0, &prompt);
+        assert!(
+            st.snapshots().next().is_none(),
+            "corrupted legacy entry must never restore"
+        );
+        assert!(
+            disk.tier.cache.lookup(&prompt).is_none(),
+            "corrupted legacy entry must be removed from index"
+        );
+    }
+}

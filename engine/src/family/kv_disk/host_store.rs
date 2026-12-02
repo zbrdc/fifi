@@ -81,6 +81,12 @@ pub(crate) trait HostFamily {
     }
     /// The layout of an entry of `positions`, or why this load cannot hold one that long.
     fn layout(&self, positions: usize) -> Result<SlabLayout, EngError>;
+    /// The layout of a compatible legacy entry of `positions` admitted for lossless migration.
+    fn legacy_layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
+        Err(EngError::BadRequest(
+            "this family does not support legacy disk migration".into(),
+        ))
+    }
     /// Makes room for a snapshot of `positions` laid out as `layout`: a free slot, or host memory.
     /// `tier` lets a family give up the spills that hold the slots it needs.
     fn begin_landing(
@@ -97,6 +103,16 @@ pub(crate) trait HostFamily {
         landing: Self::Landing,
         positions: usize,
     ) -> Result<Self::Snapshot, EngError>;
+    /// Losslessly converts a verified legacy landing into a live canonical snapshot.
+    fn finish_legacy_landing(
+        &mut self,
+        _landing: Self::Landing,
+        _positions: usize,
+    ) -> Result<Self::Snapshot, EngError> {
+        Err(EngError::BadRequest(
+            "this family does not support legacy disk migration".into(),
+        ))
+    }
 }
 
 /// The layout of an entry that is one object per part, the parts back to back in one slab in the
@@ -306,7 +322,20 @@ impl HostStoreDisk {
         load: &LoadIdentity,
         retained: usize,
     ) -> Option<Self> {
-        match KvDisk::open(&resolved.dir, resolved.quota_bytes, load) {
+        Self::open_with_legacy(label, resolved, origin, load, None, retained)
+    }
+
+    /// Opens the tier at `resolved`, optionally admitting verified reads from one compatible
+    /// `legacy` load identity for lossless read-time migration into the current schema.
+    pub(crate) fn open_with_legacy(
+        label: &'static str,
+        resolved: &Resolved,
+        origin: &str,
+        load: &LoadIdentity,
+        legacy: Option<&LoadIdentity>,
+        retained: usize,
+    ) -> Option<Self> {
+        match KvDisk::open_with_legacy(&resolved.dir, resolved.quota_bytes, load, legacy) {
             Ok((cache, report)) => {
                 eprintln!("{}", start_line(label, resolved, origin, &report, retained));
                 let host_bytes = resolved.host_bytes;
@@ -552,7 +581,11 @@ impl HostStoreDisk {
         }
         let began = Instant::now();
         let positions = candidate.key_len - 1;
-        let shape = match family.layout(positions) {
+        let shape = match if candidate.legacy {
+            family.legacy_layout(positions)
+        } else {
+            family.layout(positions)
+        } {
             Ok(shape) => shape,
             Err(error) => {
                 eprintln!("{label}: kv disk restore skipped: {error:?}");
@@ -573,7 +606,11 @@ impl HostStoreDisk {
             Ok(stats) => stats,
             Err(removed) => return removed,
         };
-        let snapshot = match family.finish_landing(landing, positions) {
+        let snapshot = match if candidate.legacy {
+            family.finish_legacy_landing(landing, positions)
+        } else {
+            family.finish_landing(landing, positions)
+        } {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tier.counters.missed += 1;
@@ -600,10 +637,17 @@ impl HostStoreDisk {
                     ms: stats.ms,
                 });
                 let wall_ms = (began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
-                eprintln!(
-                    "{label}: kv disk read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms with the lookup",
-                    stats.bytes, stats.ms, wall_ms
-                );
+                if candidate.legacy {
+                    eprintln!(
+                        "{label}: kv disk migrated legacy entry {positions} positions, {} B, {:.1} ms (verified), {:.1} ms with the lookup",
+                        stats.bytes, stats.ms, wall_ms
+                    );
+                } else {
+                    eprintln!(
+                        "{label}: kv disk read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms with the lookup",
+                        stats.bytes, stats.ms, wall_ms
+                    );
+                }
                 self.record_read_sample(stats.bytes, wall_ms);
             }
             Ok(false) => {
@@ -734,7 +778,11 @@ impl HostStoreDisk {
             return AsyncCandidateStart::Busy;
         }
         let positions = candidate.key_len - 1;
-        let shape = match family.layout(positions) {
+        let shape = match if candidate.legacy {
+            family.legacy_layout(positions)
+        } else {
+            family.layout(positions)
+        } {
             Ok(shape) => shape,
             Err(error) => {
                 eprintln!("{label}: kv disk async restore skipped: {error:?}");
@@ -818,7 +866,11 @@ impl HostStoreDisk {
             match result {
                 Ok((landing, stats)) => {
                     let positions = candidate.key_len.saturating_sub(1);
-                    let snapshot = match family.finish_landing(landing, positions) {
+                    let snapshot = match if candidate.legacy {
+                        family.finish_legacy_landing(landing, positions)
+                    } else {
+                        family.finish_landing(landing, positions)
+                    } {
                         Ok(snapshot) => snapshot,
                         Err(error) => {
                             self.tier.counters.missed += 1;
@@ -848,10 +900,17 @@ impl HostStoreDisk {
                             });
                             let wall_ms =
                                 (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
-                            eprintln!(
-                                "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
-                                stats.bytes, stats.ms, wall_ms
-                            );
+                            if candidate.legacy {
+                                eprintln!(
+                                    "{label}: kv disk async migrated legacy entry {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
+                                    stats.bytes, stats.ms, wall_ms
+                                );
+                            } else {
+                                eprintln!(
+                                    "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
+                                    stats.bytes, stats.ms, wall_ms
+                                );
+                            }
                             self.record_read_sample(stats.bytes, wall_ms);
                             finished.push((job.job_id, true));
                         }
@@ -1001,10 +1060,26 @@ pub(crate) trait VecFamily {
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
         Ok(object_per_part(&self.part_bytes(positions)?))
     }
+    /// The slab layout of a compatible legacy entry of `positions` admitted for migration.
+    fn legacy_slab_layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
+        Err(EngError::BadRequest(
+            "this family does not support legacy disk migration".into(),
+        ))
+    }
     /// What the disk may take of a snapshot, as [`HostFamily::view`].
     fn view_of(&self, snapshot: &Self::Snapshot) -> Option<SnapshotView>;
     /// The snapshot a filled landing becomes.
     fn finish(&mut self, landing: Vec<u8>, positions: usize) -> Result<Self::Snapshot, EngError>;
+    /// Losslessly converts a verified legacy landing into a live canonical snapshot.
+    fn finish_legacy(
+        &mut self,
+        _landing: Vec<u8>,
+        _positions: usize,
+    ) -> Result<Self::Snapshot, EngError> {
+        Err(EngError::BadRequest(
+            "this family does not support legacy disk migration".into(),
+        ))
+    }
     /// The host memory a stored entry may still take, as [`HostFamily::host_available`].
     fn available_bytes(&self) -> Option<u64> {
         crate::family::mem::entry_room_bytes(Self::LABEL)
@@ -1066,6 +1141,16 @@ impl<T: VecFamily> HostFamily for T {
         self.slab_layout(positions)
     }
 
+    fn legacy_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+        let longest = self.longest_entry();
+        if positions > longest {
+            return Err(EngError::ContextLimit(format!(
+                "a legacy kv disk entry of {positions} positions is longer than the {longest} this load can hold"
+            )));
+        }
+        self.legacy_slab_layout(positions)
+    }
+
     fn begin_landing(
         &mut self,
         _tier: &mut DiskTier,
@@ -1086,6 +1171,14 @@ impl<T: VecFamily> HostFamily for T {
         positions: usize,
     ) -> Result<Self::Snapshot, EngError> {
         self.finish(landing, positions)
+    }
+
+    fn finish_legacy_landing(
+        &mut self,
+        landing: Vec<u8>,
+        positions: usize,
+    ) -> Result<Self::Snapshot, EngError> {
+        self.finish_legacy(landing, positions)
     }
 }
 

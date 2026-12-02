@@ -6243,6 +6243,108 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_v1_landing_migrates_through_the_canonical_adapter_bit_for_bit() {
+        use super::kv_tier::{MlxFamily, Restore};
+        use crate::family::kv_disk::HostFamily;
+        let _serial = crate::native_test_lock();
+        let (mut executor, mut session) = build(prefix_rules());
+        let want = run_job(&mut executor, &mut session, &PREFIX_PROMPT, 6);
+        assert!(save_key(&mut executor, &mut session));
+        let snapshot = executor.decoder.snapshot(&session.state).unwrap();
+        let positions = snapshot.pos() as usize;
+        let context_limit = executor.context_limit;
+        let shape = session.state.load_shape();
+        let decoder = &mut executor.decoder;
+
+        // Capture a legacy v1 host payload via the legacy family adapter.
+        let v1_bytes = {
+            let legacy_family = MlxFamily {
+                kernels: std::cell::RefCell::new(&mut decoder.kernels),
+                weights: &decoder.weights,
+                budget: &mut decoder.budget,
+                context_limit,
+                canonical: false,
+                restore: Some(Restore { shape, charged: 0 }),
+                room: None,
+                held: 0,
+                cap: None,
+            };
+            assert!(
+                legacy_family.legacy_layout(positions).is_err(),
+                "non-canonical adapter must refuse legacy migration hook"
+            );
+            let copy = legacy_family.prepare(&snapshot).unwrap().unwrap();
+            let mut view = legacy_family.view(&snapshot).unwrap();
+            view.slot = copy;
+            let mut bytes = vec![0u8; view.bytes as usize];
+            view.slot.read(0, &mut bytes).unwrap();
+            bytes
+        };
+        drop(snapshot);
+
+        // Migrate that legacy v1 payload through the canonical adapter's legacy hooks.
+        let loaded = {
+            let mut canonical_family = MlxFamily {
+                kernels: std::cell::RefCell::new(&mut decoder.kernels),
+                weights: &decoder.weights,
+                budget: &mut decoder.budget,
+                context_limit,
+                canonical: true,
+                restore: Some(Restore { shape, charged: 0 }),
+                room: None,
+                held: 0,
+                cap: None,
+            };
+            let legacy_layout = canonical_family.legacy_layout(positions).unwrap();
+            assert_eq!(
+                legacy_layout.object_bytes().iter().sum::<u64>() as usize,
+                v1_bytes.len()
+            );
+            let mut landing = vec![0u8; v1_bytes.len()];
+            for run in legacy_layout.flat() {
+                canonical_family
+                    .place(
+                        &mut landing,
+                        run.slab,
+                        &v1_bytes[run.slab..run.slab + run.bytes],
+                    )
+                    .unwrap();
+            }
+            assert!(
+                canonical_family
+                    .finish_legacy_landing(landing[..landing.len() - 1].to_vec(), positions)
+                    .is_err(),
+                "truncated legacy landing must fail closed"
+            );
+            canonical_family
+                .finish_legacy_landing(landing, positions)
+                .unwrap()
+        };
+
+        executor.reset(&mut session).unwrap();
+        executor
+            .decoder
+            .restore(&mut session.state, &loaded)
+            .unwrap();
+        for &token in &PREFIX_PROMPT[positions..PREFIX_PROMPT.len() - 1] {
+            executor
+                .decoder
+                .step(&mut session.state, token, StepMode::Prompt)
+                .unwrap();
+        }
+        let last = *PREFIX_PROMPT.last().unwrap();
+        for (n, token) in std::iter::once(last).chain(FORCED).enumerate() {
+            let row = executor
+                .decoder
+                .step(&mut session.state, token, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+            assert_eq!(bits(&row), bits(&want.rows[n]), "migrated logits row {n}");
+        }
+    }
+
+    #[test]
     fn a_restored_prefix_gives_bitwise_equal_logits_after_the_suffix() {
         let _serial = crate::native_test_lock();
         let (mut executor, mut session) = build(prefix_rules());

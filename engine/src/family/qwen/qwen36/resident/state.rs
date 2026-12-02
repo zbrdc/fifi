@@ -21,10 +21,9 @@
 //! charges it once with its entry.
 
 mod snapshot_io;
-#[cfg(test)]
-pub(in crate::family::qwen::qwen36::resident) use snapshot_io::v1_payload_to_canonical_snapshot;
 pub(in crate::family::qwen::qwen36::resident) use snapshot_io::{
     LoadShape, canonical_snapshot_shape, object_bytes, step_state_layout,
+    v1_payload_to_canonical_snapshot,
 };
 
 use super::attn::KvCache;

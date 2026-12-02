@@ -15,7 +15,10 @@ use crate::{
         },
         qwen::qwen36::{
             resident::{
-                state::{LoadShape, ResidentSnapshot, canonical_snapshot_shape, object_bytes},
+                state::{
+                    LoadShape, ResidentSnapshot, canonical_snapshot_shape, object_bytes,
+                    v1_payload_to_canonical_snapshot,
+                },
                 weights::ResidentWeights,
             },
             settings::{Q36Settings, tokenizer_pin_for_spec},
@@ -109,6 +112,18 @@ impl VecFamily for MlxFamily<'_> {
         Ok(crate::family::kv_disk::object_per_part(
             &self.part_bytes(positions)?,
         ))
+    }
+
+    fn legacy_slab_layout(&self, positions: usize) -> Result<SlabLayout> {
+        if !self.canonical {
+            return Err(EngError::BadRequest(
+                "legacy v1 migration applies only to canonical Q36 loads".into(),
+            ));
+        }
+        Ok(crate::family::kv_disk::object_per_part(&object_bytes(
+            self.weights,
+            positions,
+        )?))
     }
 
     fn prepare_slot(&self, snapshot: &ResidentSnapshot) -> Result<Option<Rc<dyn SlotBytes>>> {
@@ -211,6 +226,24 @@ impl VecFamily for MlxFamily<'_> {
             &parts,
         )
     }
+
+    fn finish_legacy(&mut self, landing: Vec<u8>, positions: usize) -> Result<ResidentSnapshot> {
+        if !self.canonical {
+            return Err(EngError::BadRequest(
+                "legacy v1 migration applies only to canonical Q36 loads".into(),
+            ));
+        }
+        let restore = self
+            .restore
+            .ok_or_else(|| EngError::MemoryPlan("no session to restore into".into()))?;
+        let snapshot = v1_payload_to_canonical_snapshot(self.weights, positions, &landing)?;
+        restore.shape.snapshot_from_canonical(
+            self.kernels.get_mut(),
+            self.weights,
+            self.budget,
+            &snapshot,
+        )
+    }
 }
 
 /// What names this load to an entry kept outside the process.
@@ -304,19 +337,30 @@ impl Q36Executor {
             self.prefill_path(),
             canonical,
         )?;
+        let legacy_load = if canonical {
+            Some(load_identity(
+                &identity,
+                &self.decoder.weights,
+                self.prefill_path(),
+                false,
+            )?)
+        } else {
+            None
+        };
         self.canonical_disk = canonical;
-        self.disk = HostStoreDisk::open(
+        self.disk = HostStoreDisk::open_with_legacy(
             TIER_LABEL,
             &resolved,
             origin,
             &load,
+            legacy_load.as_ref(),
             limits.roots + limits.entries,
         );
         if self.disk.is_some() {
             eprintln!(
                 "{TIER_LABEL}: kv disk snapshot format: {}",
                 if canonical {
-                    "step-state-v2 (canonical)"
+                    "step-state-v2 (canonical; auto-migrates compatible v1 entries)"
                 } else {
                     "qwen36.resident-state.v1 (legacy)"
                 }

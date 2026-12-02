@@ -363,6 +363,8 @@ impl State {
 struct Shared {
     root: DiskRoot,
     namespace: [u8; 32],
+    /// Optional compatible legacy schema namespace admitted for lossless read-time migration.
+    legacy_namespace: Option<[u8; 32]>,
     identity: Identity,
     state: Mutex<State>,
 }
@@ -418,6 +420,8 @@ impl Shared {
 pub(crate) struct OpenReport {
     /// Entries of this load.
     pub(crate) entries: usize,
+    /// Entries of a configured compatible legacy schema eligible for lossless migration.
+    pub(crate) legacy: usize,
     /// Entries of another load (kept, evicted by use order like any other).
     pub(crate) foreign: usize,
     /// Entries removed at open: unreadable, corrupt, or missing an object.
@@ -437,6 +441,9 @@ pub(crate) struct Candidate {
     /// The key length: positions + 1, the tokens a restore covers.
     pub(crate) key_len: usize,
     pub(crate) capture: Capture,
+    /// True when this candidate belongs to `Shared::legacy_namespace` and must be migrated
+    /// losslessly into the current canonical representation before restoring.
+    pub(crate) legacy: bool,
 }
 
 /// What a verified read cost.
@@ -831,10 +838,24 @@ impl KvDisk {
         quota_bytes: u64,
         load: &LoadIdentity,
     ) -> Result<(Self, OpenReport), String> {
+        Self::open_with_legacy(dir, quota_bytes, load, None)
+    }
+
+    /// Opens (or creates) the cache under `dir` for `load`, optionally admitting verified reads
+    /// from one compatible `legacy` load identity for lossless read-time migration.
+    pub(crate) fn open_with_legacy(
+        dir: &Path,
+        quota_bytes: u64,
+        load: &LoadIdentity,
+        legacy: Option<&LoadIdentity>,
+    ) -> Result<(Self, OpenReport), String> {
         if !load.is_complete() {
             return Err(
                 "the load identity is incomplete: no cache entry is written or read".into(),
             );
+        }
+        if legacy.is_some_and(|l| !l.is_complete()) {
+            return Err("the legacy load identity is incomplete".into());
         }
         let lock = lock_dir(dir)?;
         let dir =
@@ -853,6 +874,9 @@ impl KvDisk {
             .map_err(|e| format!("opening the cache root: {e}"))?;
         let identity = load.record();
         let namespace = identity.namespace();
+        let legacy_namespace = legacy
+            .map(|l| l.record().namespace())
+            .filter(|ns| *ns != namespace);
         let mut report = OpenReport {
             quota_bytes,
             ..OpenReport::default()
@@ -883,6 +907,8 @@ impl KvDisk {
                     };
                     if manifest.namespace.0 == namespace {
                         report.entries += 1;
+                    } else if legacy_namespace == Some(manifest.namespace.0) {
+                        report.legacy += 1;
                     } else {
                         report.foreign += 1;
                     }
@@ -939,6 +965,7 @@ impl KvDisk {
         let shared = Arc::new(Shared {
             root,
             namespace,
+            legacy_namespace,
             identity,
             state: Mutex::new(state),
         });
@@ -1063,26 +1090,35 @@ impl KvDisk {
             .count()
     }
 
-    /// The longest stored key that is a strict prefix of `prompt`.
+    /// The longest stored key that is a strict prefix of `prompt`. When both canonical and
+    /// configured legacy entries exist at equal length, canonical always wins.
     pub(crate) fn lookup(&self, prompt: &[u32]) -> Option<Candidate> {
         let state = self.shared.lock();
         state
             .records
             .iter()
             .filter(|record| {
-                record.namespace == self.shared.namespace
+                (record.namespace == self.shared.namespace
+                    || self.shared.legacy_namespace == Some(record.namespace))
                     && record.tokens.len() < prompt.len()
                     && prompt.starts_with(&record.tokens)
             })
-            .max_by_key(|record| record.tokens.len())
+            .max_by_key(|record| {
+                (
+                    record.tokens.len(),
+                    record.namespace == self.shared.namespace,
+                )
+            })
             .map(|record| Candidate {
                 sha: record.sha,
                 key_len: record.tokens.len(),
                 capture: record.capture,
+                legacy: record.namespace != self.shared.namespace,
             })
     }
 
-    /// Every stored key of this load that is a strict prefix of `prompt`, longest first.
+    /// Every stored key of this load (or configured legacy migration namespace) that is a strict
+    /// prefix of `prompt`, longest first (canonical before legacy on ties).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lookup_all(&self, prompt: &[u32]) -> Vec<Candidate> {
         let state = self.shared.lock();
@@ -1090,7 +1126,8 @@ impl KvDisk {
             .records
             .iter()
             .filter(|record| {
-                record.namespace == self.shared.namespace
+                (record.namespace == self.shared.namespace
+                    || self.shared.legacy_namespace == Some(record.namespace))
                     && record.tokens.len() < prompt.len()
                     && prompt.starts_with(&record.tokens)
             })
@@ -1098,9 +1135,10 @@ impl KvDisk {
                 sha: record.sha,
                 key_len: record.tokens.len(),
                 capture: record.capture,
+                legacy: record.namespace != self.shared.namespace,
             })
             .collect();
-        found.sort_by_key(|candidate| std::cmp::Reverse(candidate.key_len));
+        found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
         found
     }
 
@@ -1346,6 +1384,7 @@ impl KvDisk {
                             sha: H64([0u8; 32]),
                             key_len: 0,
                             capture: Capture::Periodic,
+                            legacy: false,
                         },
                         Err(DiskMiss::Refused(
                             "kv-disk-reader thread exited unexpectedly".into(),
@@ -1464,7 +1503,14 @@ fn read_inner_on(
         return Err(DiskMiss::Refused("the read was cancelled".into()));
     }
     let manifest = shared.root.read_entry(&candidate.sha)?;
-    if manifest.namespace.0 != shared.namespace {
+    let expected_namespace = if candidate.legacy {
+        shared.legacy_namespace.ok_or_else(|| {
+            DiskMiss::Incompatible("the legacy entry has no configured migration source".into())
+        })?
+    } else {
+        shared.namespace
+    };
+    if manifest.namespace.0 != expected_namespace {
         return Err(DiskMiss::Incompatible(
             "the entry belongs to another load".into(),
         ));
