@@ -65,26 +65,26 @@ pub(crate) const GC_ALLOW_CONCURRENT_READS_VAR: &str = "FIFI_KV_CACHE_GC_ALLOW_C
 /// production decisions without changing allocation behavior.
 pub(crate) use crate::family::mem::resource_cost::COST_MODEL_SHADOW_VAR;
 
-/// Returns whether the experimental GC read-concurrency override is enabled via environment.
-pub(crate) fn gc_allow_concurrent_reads_from_env() -> bool {
-    matches!(
-        std::env::var(GC_ALLOW_CONCURRENT_READS_VAR)
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "on")
-    )
+/// Tri-state parser for `FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS` (`Some(true)` = explicit opt-in,
+/// `Some(false)` = explicit rollback, `None` = follow capability-qualified default).
+pub(crate) fn gc_allow_concurrent_reads_override() -> Option<bool> {
+    let raw = std::env::var(GC_ALLOW_CONCURRENT_READS_VAR).ok()?;
+    crate::family::mem::resource_cost::parse_bool_flag(GC_ALLOW_CONCURRENT_READS_VAR, &raw).ok()
 }
 
-/// Returns whether F3d shadow-mode logging (`FIFI_COST_MODEL_SHADOW=1`) is enabled.
+/// Resolves GC read-concurrency policy via tri-state `env_override.unwrap_or(qualified_default)`.
+/// Currently `qualified_default = false` pending dedicated serving qualification under NAND GC;
+/// once qualified, `qualified_default` promotes to `true` for calibrated drives while retaining
+/// explicit `=0` rollback.
+pub(crate) fn gc_allow_concurrent_reads_from_env() -> bool {
+    let qualified_default = false;
+    gc_allow_concurrent_reads_override().unwrap_or(qualified_default)
+}
+
+/// Returns whether shadow-mode JSON logging (`FIFI_COST_MODEL_SHADOW=1`) is enabled via the shared
+/// fail-closed tri-state parser (`env_override.unwrap_or(false)`).
 pub(crate) fn cost_model_shadow_enabled() -> bool {
-    matches!(
-        std::env::var(COST_MODEL_SHADOW_VAR)
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "on")
-    )
+    crate::family::mem::resource_cost::cost_model_shadow_enabled_from_env().unwrap_or(false)
 }
 
 /// Execution backend class used to scope learned pipeline overlap coefficients so overlap
@@ -966,8 +966,10 @@ pub(crate) struct BreakevenDecision {
     pub(crate) reason: &'static str,
 }
 
-/// Decides whether restoring a cached prefix beats cold prefill recomputation using the
-/// conservative upper-bound restoration cost and optional TTFT SLO budget.
+/// Decides whether restoring a cached prefix beats cold prefill recomputation using a
+/// confidence-weighted risk-adjusted restoration cost (hedging more toward `conservative_ms` when
+/// calibration confidence is low) while enforcing full `conservative_ms` against any explicit
+/// `ttft_budget_ms` SLO.
 pub(crate) fn evaluate_restore_vs_recompute(
     prefix_tokens: usize,
     prefill_tok_per_s: f64,
@@ -981,6 +983,9 @@ pub(crate) fn evaluate_restore_vs_recompute(
     };
     let expected_savings_ms = recompute_ms - restore.expected_ms;
     let conservative_savings_ms = recompute_ms - restore.conservative_ms;
+    let risk_weight = 0.20 + 0.30 * (1.0 - restore.confidence.clamp(0.0, 1.0));
+    let risk_adjusted_ms = restore.expected_ms
+        + risk_weight * (restore.conservative_ms - restore.expected_ms).max(0.0);
 
     let (action, reason) = if prefix_tokens == 0 {
         (RestoreAction::Recompute, "no_prefix_tokens")
@@ -990,15 +995,15 @@ pub(crate) fn evaluate_restore_vs_recompute(
         && recompute_ms <= budget
     {
         (RestoreAction::Recompute, "conservative_restore_exceeds_slo")
-    } else if restore.conservative_ms < recompute_ms {
+    } else if risk_adjusted_ms < recompute_ms {
         (
             RestoreAction::Restore,
-            "conservative_restore_beats_recompute",
+            "risk_adjusted_restore_beats_recompute",
         )
     } else {
         (
             RestoreAction::Recompute,
-            "recompute_beats_conservative_restore",
+            "recompute_beats_risk_adjusted_restore",
         )
     };
 
