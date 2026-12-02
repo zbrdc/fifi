@@ -116,15 +116,58 @@ struct RingSlot {
     pending: bool,
 }
 
-/// One reusable cold-staging [`ExpertBank`] plus pinned DMA ring for a distinct `[GgufType; 3]`
-/// layer quant triple. Lazily allocated only while at least one layer is compacted.
-struct ColdStageBank {
-    quant: [GgufType; 3],
-    bank: ExpertBank,
-    cap: usize,
-    ring: Vec<RingSlot>,
+/// Deferred GPU-timed H2D sample polled non-blockingly via `done.query()` so `elapsed_ms_since`
+/// is never invoked on an incomplete [`TimingEvent`]. If a bank is reused before its prior
+/// sample completes, calibration is skipped for that transfer (`physical_reload_us_total`
+/// accumulates sampled transfers only while keeping `observed_pcie_gb_s` unbiased).
+struct CalibTiming {
     t_start: TimingEvent,
     t_end: TimingEvent,
+    done: DeviceEvent,
+    bytes: u64,
+    active: bool,
+}
+
+impl CalibTiming {
+    fn new(ctx: &CudaContext) -> Result<Self, EngError> {
+        Ok(Self {
+            t_start: ctx.event_timing()?,
+            t_end: ctx.event_timing()?,
+            done: ctx.event()?,
+            bytes: 0,
+            active: false,
+        })
+    }
+
+    fn try_harvest(&mut self) -> Result<Option<(u64, u64)>, EngError> {
+        if !self.active || !self.done.query()? {
+            return Ok(None);
+        }
+        self.active = false;
+        let ms = self.t_start.elapsed_ms_since(&self.t_end)?;
+        let elapsed_us = ((f64::from(ms.max(0.0)) * 1000.0).round() as u64).max(1);
+        Ok(Some((self.bytes, elapsed_us)))
+    }
+}
+
+/// Double-buffered cold-staging [`ExpertBank`] pair plus pinned DMA ring for a distinct
+/// `[GgufType; 3]` layer quant triple. Lazily allocated only while at least one layer is compacted.
+///
+/// Transfers run asynchronously on `CompactedExpertStore::copy_stream` and synchronize with
+/// `io.stream` exclusively via GPU-side [`DeviceEvent`] fences (`ready` RAW, `consumed` WAR).
+struct ColdStageBank {
+    quant: [GgufType; 3],
+    banks: [ExpertBank; 2],
+    /// Recorded on `copy_stream` after staging into `banks[i]`; awaited by `io.stream` (RAW).
+    ready: [DeviceEvent; 2],
+    /// Recorded on `io.stream` after compute finishes reading `banks[i]`; awaited by `copy_stream` (WAR).
+    consumed: [DeviceEvent; 2],
+    /// True once `consumed[i]` has been recorded (prevents waiting on an unrecorded event).
+    bank_live: [bool; 2],
+    cap: usize,
+    ring: Vec<RingSlot>,
+    ring_cursor: usize,
+    calib: [CalibTiming; 2],
 }
 
 impl ColdStageBank {
@@ -133,8 +176,9 @@ impl ColdStageBank {
         geometry: ExpertBankGeometry,
         cap: usize,
     ) -> Result<Self, EngError> {
-        let bank = ExpertBank::new(ctx, geometry, cap)?;
-        let max_slice = bank.slice_bytes()?.into_iter().max().unwrap_or(0);
+        let bank0 = ExpertBank::new(ctx, geometry, cap)?;
+        let bank1 = ExpertBank::new(ctx, geometry, cap)?;
+        let max_slice = bank0.slice_bytes()?.into_iter().max().unwrap_or(0);
         let slot_bytes = max_slice
             .checked_mul(RING_BATCH)
             .ok_or_else(|| EngError::BadRequest("cold stage pinned ring size overflows".into()))?;
@@ -146,35 +190,84 @@ impl ColdStageBank {
                 pending: false,
             });
         }
-        let t_start = ctx.event_timing()?;
-        let t_end = ctx.event_timing()?;
         Ok(Self {
             quant: geometry.quant,
-            bank,
+            banks: [bank0, bank1],
+            ready: [ctx.event()?, ctx.event()?],
+            consumed: [ctx.event()?, ctx.event()?],
+            bank_live: [false, false],
             cap,
             ring,
-            t_start,
-            t_end,
+            ring_cursor: 0,
+            calib: [CalibTiming::new(ctx)?, CalibTiming::new(ctx)?],
         })
     }
 
-    /// Stages `experts` (at most `self.cap`) into channels `0..experts.len()` for the requested
-    /// stack indices (`0` = gate, `1` = up, `2` = down). Returns `(bytes_copied, elapsed_us)`
-    /// measured on the device stream via CUDA [`TimingEvent`]s so prior queued GPU compute does
-    /// not bias PCIe bandwidth calibration.
+    fn vram_bytes(&self) -> u64 {
+        self.banks
+            .iter()
+            .map(|b| (b.gate().bytes() + b.up().bytes() + b.down().bytes()) as u64)
+            .sum()
+    }
+
+    /// Non-blockingly harvests any completed deferred PCIe timing samples on both banks.
+    fn harvest_completed_timings(&mut self) -> Result<Vec<(u64, u64)>, EngError> {
+        let mut out = Vec::new();
+        for c in &mut self.calib {
+            if let Some(sample) = c.try_harvest()? {
+                out.push(sample);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Synchronizes `copy_stream`, clears all in-flight [`PinnedBuf`] ring slots, and harvests
+    /// any completed timing samples. Safe to call on error paths, teardown, and `Drop`.
+    fn drain(&mut self, copy_stream: &DeviceStream) -> Vec<(u64, u64)> {
+        let sync_ok = copy_stream.synchronize().is_ok();
+        for slot in &mut self.ring {
+            if slot.pending && slot.buf.complete(copy_stream).is_ok() {
+                slot.pending = false;
+            }
+        }
+        let mut harvested = Vec::new();
+        for c in &mut self.calib {
+            if sync_ok && let Ok(Some(sample)) = c.try_harvest() {
+                harvested.push(sample);
+            }
+            c.active = false;
+        }
+        harvested
+    }
+
+    /// Asynchronously stages `experts` (at most `self.cap`) into `self.banks[bank_idx]` channels
+    /// `0..experts.len()` for the requested stack indices (`0` = gate, `1` = up, `2` = down) on
+    /// `copy_stream` and records `self.ready[bank_idx]`.
+    ///
+    /// Waits on GPU for `self.consumed[bank_idx]` (WAR) if `bank_live[bank_idx]` is set, and only
+    /// host-waits an individual pinned ring slot when wrapping onto an in-flight slot. Returns
+    /// `(bytes_enqueued, harvested_timing_samples)`.
     #[allow(clippy::too_many_arguments)]
-    fn stage_stacks(
+    fn stage_into(
         &mut self,
         ctx: &CudaContext,
-        stream: &DeviceStream,
+        copy_stream: &DeviceStream,
+        bank_idx: usize,
         layer: &LayerEntry,
         experts: &[u16],
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
-    ) -> Result<(u64, u64), EngError> {
+    ) -> Result<(u64, Vec<(u64, u64)>), EngError> {
         if experts.is_empty() || stacks.is_empty() {
-            return Ok((0, 0));
+            return Err(EngError::BadRequest(
+                "expert_store: stage_into requires non-empty experts and stacks".into(),
+            ));
+        }
+        if bank_idx >= self.banks.len() {
+            return Err(EngError::BadRequest(format!(
+                "expert_store: invalid cold stage bank index {bank_idx}"
+            )));
         }
         if experts.len() > self.cap {
             return Err(EngError::BadRequest(format!(
@@ -183,97 +276,94 @@ impl ColdStageBank {
                 self.cap
             )));
         }
-        let mut total_bytes = 0u64;
-        let mut ring_at = 0usize;
-        let mut started_timing = false;
-        let mut scratch_read: Vec<u8> = Vec::new();
-        for &which in stacks {
-            let slice_bytes = layer.slice_bytes[which];
-            let dst_buf = match which {
-                0 => self.bank.gate().buffer(),
-                1 => self.bank.up().buffer(),
-                2 => self.bank.down().buffer(),
-                _ => {
-                    return Err(EngError::BadRequest(format!(
-                        "expert_store: invalid stack index {which}"
-                    )));
-                }
-            };
-            for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
-                let first_channel = batch_idx * RING_BATCH;
-                let slot_idx = ring_at % self.ring.len();
-                ring_at += 1;
-                let slot = &mut self.ring[slot_idx];
-                if slot.pending {
-                    slot.buf.wait(&slot.event)?;
-                    slot.pending = false;
-                }
-                for (step, &expert) in batch.iter().enumerate() {
-                    let e = usize::from(expert);
-                    let offset = (e as u64).checked_mul(slice_bytes as u64).ok_or_else(|| {
-                        EngError::BadRequest("expert_store: slice offset overflows".into())
-                    })?;
-                    if let Some(mapped) = region
-                        && let Some(abs_base) = layer.file_abs_offsets[which]
-                    {
-                        let start = usize::try_from(abs_base.saturating_add(offset))
-                            .map_err(|_| EngError::Checkpoint("expert_store: offset overflows usize".into()))?;
-                        let end = start.checked_add(slice_bytes).ok_or_else(|| {
-                            EngError::Checkpoint("expert_store: range overflows usize".into())
-                        })?;
-                        let slice = mapped.bytes().get(start..end).ok_or_else(|| {
-                            EngError::Checkpoint(format!(
-                                "expert_store: mapped range {start}..{end} out of bounds"
-                            ))
-                        })?;
-                        slot.buf.write(step * slice_bytes, slice)?;
-                    } else {
-                        if scratch_read.len() != slice_bytes {
-                            scratch_read.resize(slice_bytes, 0);
-                        }
-                        gguf.read_range(&layer.names[which], offset, &mut scratch_read)?;
-                        slot.buf.write(step * slice_bytes, &scratch_read)?;
+        let harvested = self.harvest_completed_timings()?;
+        let res = (|| -> Result<u64, EngError> {
+            // GPU-only WAR fence: ensure compute stream finished reading `banks[bank_idx]`.
+            if self.bank_live[bank_idx] {
+                copy_stream.wait(&self.consumed[bank_idx])?;
+            }
+            let record_calib = !self.calib[bank_idx].active;
+            let mut total_bytes = 0u64;
+            let mut started_timing = false;
+            let mut scratch_read: Vec<u8> = Vec::new();
+            for &which in stacks {
+                let slice_bytes = layer.slice_bytes[which];
+                let dst_buf = match which {
+                    0 => self.banks[bank_idx].gate().buffer(),
+                    1 => self.banks[bank_idx].up().buffer(),
+                    2 => self.banks[bank_idx].down().buffer(),
+                    _ => {
+                        return Err(EngError::BadRequest(format!(
+                            "expert_store: invalid stack index {which}"
+                        )));
                     }
+                };
+                for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
+                    let first_channel = batch_idx * RING_BATCH;
+                    let slot_idx = self.ring_cursor % self.ring.len();
+                    self.ring_cursor = self.ring_cursor.wrapping_add(1);
+                    let slot = &mut self.ring[slot_idx];
+                    if slot.pending {
+                        slot.buf.wait(&slot.event)?;
+                        slot.pending = false;
+                    }
+                    for (step, &expert) in batch.iter().enumerate() {
+                        let e = usize::from(expert);
+                        let offset =
+                            (e as u64).checked_mul(slice_bytes as u64).ok_or_else(|| {
+                                EngError::BadRequest("expert_store: slice offset overflows".into())
+                            })?;
+                        if let Some(mapped) = region
+                            && let Some(abs_base) = layer.file_abs_offsets[which]
+                        {
+                            let start = usize::try_from(abs_base.saturating_add(offset)).map_err(
+                                |_| EngError::Checkpoint("expert_store: offset overflows usize".into()),
+                            )?;
+                            let end = start.checked_add(slice_bytes).ok_or_else(|| {
+                                EngError::Checkpoint("expert_store: range overflows usize".into())
+                            })?;
+                            let slice = mapped.bytes().get(start..end).ok_or_else(|| {
+                                EngError::Checkpoint(format!(
+                                    "expert_store: mapped range {start}..{end} out of bounds"
+                                ))
+                            })?;
+                            slot.buf.write(step * slice_bytes, slice)?;
+                        } else {
+                            if scratch_read.len() != slice_bytes {
+                                scratch_read.resize(slice_bytes, 0);
+                            }
+                            gguf.read_range(&layer.names[which], offset, &mut scratch_read)?;
+                            slot.buf.write(step * slice_bytes, &scratch_read)?;
+                        }
+                    }
+                    let batch_bytes = batch.len() * slice_bytes;
+                    let dst = dst_buf.range(first_channel * slice_bytes, batch_bytes)?;
+                    if record_calib && !started_timing {
+                        copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
+                        started_timing = true;
+                    }
+                    ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+                    slot.pending = true;
+                    copy_stream.record(&slot.event)?;
+                    total_bytes = total_bytes.saturating_add(batch_bytes as u64);
                 }
-                let batch_bytes = batch.len() * slice_bytes;
-                let dst = dst_buf.range(first_channel * slice_bytes, batch_bytes)?;
-                if !started_timing {
-                    stream.record_timing(&self.t_start)?;
-                    started_timing = true;
-                }
-                let queued = ctx.copy_from_pinned(stream, &mut slot.buf, 0, dst);
-                if let Err(err) = queued {
-                    let _ = slot.buf.synchronize(stream);
-                    return Err(err);
-                }
-                if let Err(err) = stream.record_timing(&self.t_end) {
-                    let _ = slot.buf.synchronize(stream);
-                    return Err(err);
-                }
-                if let Err(err) = stream.record(&slot.event) {
-                    let _ = slot.buf.synchronize(stream);
-                    return Err(err);
-                }
-                slot.pending = true;
-                total_bytes = total_bytes.saturating_add(batch_bytes as u64);
+            }
+            if started_timing {
+                copy_stream.record_timing(&self.calib[bank_idx].t_end)?;
+                copy_stream.record(&self.calib[bank_idx].done)?;
+                self.calib[bank_idx].bytes = total_bytes;
+                self.calib[bank_idx].active = true;
+            }
+            copy_stream.record(&self.ready[bank_idx])?;
+            Ok(total_bytes)
+        })();
+        match res {
+            Ok(total_bytes) => Ok((total_bytes, harvested)),
+            Err(err) => {
+                let _ = self.drain(copy_stream);
+                Err(err)
             }
         }
-        // Drain every pending ring slot so every `PinnedBuf` clears its in-flight state and
-        // `t_start..t_end` (recorded strictly before the final `slot.event`) are both complete
-        // before querying elapsed GPU H2D time.
-        for slot in &mut self.ring {
-            if slot.pending {
-                slot.buf.wait(&slot.event)?;
-                slot.pending = false;
-            }
-        }
-        let elapsed_us = if started_timing {
-            let ms = self.t_start.elapsed_ms_since(&self.t_end)?;
-            ((f64::from(ms.max(0.0)) * 1000.0).round() as u64).max(1)
-        } else {
-            1
-        };
-        Ok((total_bytes, elapsed_us))
     }
 }
 
@@ -389,12 +479,16 @@ impl EvictScratch {
 
 /// Shared physical expert store supporting demand-driven, cost-bounded eviction and restoration.
 ///
-/// Field drop order is safety-critical: `mailbox_server` stops and joins before `mailbox` drops so
-/// the host mapping is never freed while a worker thread polls it.
+/// Field drop order is safety-critical:
+/// - `mailbox_server` stops and joins before `mailbox` drops so the host mapping is never freed
+///   while a worker thread polls it.
+/// - `cold_stages` drops before `copy_stream` (and `Drop` drains `copy_stream` first) to harvest
+///   pending timings and clear `PinnedBuf::pending` before teardown.
 pub(crate) struct CompactedExpertStore {
     mailbox_server: Option<LayerServer>,
     mailbox: Option<Mailbox>,
     cold_stages: RefCell<Vec<ColdStageBank>>,
+    copy_stream: RefCell<Option<DeviceStream>>,
     cold_cap: usize,
     layers: Vec<LayerEntry>,
     dims: moe::Dims,
@@ -410,6 +504,12 @@ pub(crate) struct CompactedExpertStore {
     /// Temporary pinned and host scratch for restore/fallback uploads (avoids repeated allocations).
     transfer_pinned: RefCell<Option<PinnedBuf>>,
     transfer_host_buf: RefCell<Vec<u8>>,
+}
+
+impl Drop for CompactedExpertStore {
+    fn drop(&mut self) {
+        self.drain_cold_stages();
+    }
 }
 
 fn upload_full_stack(
@@ -609,15 +709,16 @@ impl CompactedExpertStore {
         );
         let controller = MoeEvictController::with_layer_bytes(geom, cfg, layer_expert_bytes)?;
 
-        // Size cold staging cap so the sum of all distinct-quant staging banks stays inside
-        // `staging_reserve_bytes` while staying >= top_k.
+        // Size cold staging cap so the sum of all distinct-quant double-buffered staging bank
+        // pairs stays inside `staging_reserve_bytes` while staying >= top_k.
         let mut distinct_quants: Vec<[GgufType; 3]> = Vec::new();
         for layer in &layers {
             if !distinct_quants.contains(&layer.geometry.quant) {
                 distinct_quants.push(layer.geometry.quant);
             }
         }
-        let per_bank_budget = cfg.staging_reserve_bytes / distinct_quants.len().max(1) as u64;
+        let per_bank_budget =
+            cfg.staging_reserve_bytes / (distinct_quants.len().max(1) as u64 * 2);
         let budget_slots = per_bank_budget
             .checked_div(widest_expert_bytes)
             .map_or(dims.used, |n| n as usize);
@@ -646,6 +747,7 @@ impl CompactedExpertStore {
             mailbox_server: None,
             mailbox: None,
             cold_stages: RefCell::new(Vec::new()),
+            copy_stream: RefCell::new(None),
             cold_cap,
             layers,
             dims,
@@ -690,10 +792,51 @@ impl CompactedExpertStore {
         self.cold_stages
             .borrow()
             .iter()
-            .map(|s| {
-                (s.bank.gate().bytes() + s.bank.up().bytes() + s.bank.down().bytes()) as u64
-            })
+            .map(ColdStageBank::vram_bytes)
             .sum()
+    }
+
+    fn harvest_stage_timings(&self) {
+        let Ok(mut stages) = self.cold_stages.try_borrow_mut() else {
+            return;
+        };
+        let mut samples = Vec::new();
+        for stage in stages.iter_mut() {
+            if let Ok(done) = stage.harvest_completed_timings() {
+                samples.extend(done);
+            }
+        }
+        if !samples.is_empty()
+            && let Ok(mut ctrl) = self.controller.try_borrow_mut()
+        {
+            for (bytes, elapsed_us) in samples {
+                ctrl.record_pcie_timing_sample(bytes, elapsed_us);
+            }
+        }
+    }
+
+    fn drain_cold_stages(&self) {
+        let Ok(copy_guard) = self.copy_stream.try_borrow() else {
+            return;
+        };
+        let Some(copy_stream) = copy_guard.as_ref() else {
+            return;
+        };
+        let Ok(mut stages) = self.cold_stages.try_borrow_mut() else {
+            return;
+        };
+        let mut samples = Vec::new();
+        for stage in stages.iter_mut() {
+            samples.extend(stage.drain(copy_stream));
+            stage.bank_live = [false, false];
+        }
+        if !samples.is_empty()
+            && let Ok(mut ctrl) = self.controller.try_borrow_mut()
+        {
+            for (bytes, elapsed_us) in samples {
+                ctrl.record_pcie_timing_sample(bytes, elapsed_us);
+            }
+        }
     }
 
     pub(crate) fn kv_bytes_per_cell(&self) -> u64 {
@@ -867,6 +1010,7 @@ impl CompactedExpertStore {
     /// Disarms the mailbox server and validates the device tiered word after `stream` has
     /// synchronized (e.g. after `tail.picked`, logits readback, or before prefill/migration).
     pub(crate) fn finish_decode_after_sync(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        self.harvest_stage_timings();
         if !self.mailbox_armed.replace(false) {
             return Ok(());
         }
@@ -930,6 +1074,12 @@ impl CompactedExpertStore {
         ctx: &CudaContext,
         target_quants: &[[GgufType; 3]],
     ) -> Result<(), EngError> {
+        {
+            let mut copy_stream = self.copy_stream.borrow_mut();
+            if copy_stream.is_none() {
+                *copy_stream = Some(ctx.stream()?);
+            }
+        }
         {
             let mut stages = self.cold_stages.borrow_mut();
             let mut new_banks = Vec::new();
@@ -1151,6 +1301,7 @@ impl CompactedExpertStore {
             && !plan.to_restore.is_empty()
             && plan.restore_bytes >= before.gross_evicted_bytes;
         if full_restore_plan {
+            self.drain_cold_stages();
             self.cold_stages.borrow_mut().clear();
         } else if !plan.to_evict.is_empty() {
             let quants: Vec<[GgufType; 3]> = by_layer
@@ -1220,7 +1371,8 @@ impl CompactedExpertStore {
 
         self.compacted_layers = self.layers.iter().filter(|l| l.is_compacted()).count();
         if self.compacted_layers == 0 {
-            // All layers back to Full: physically release cold staging banks too.
+            // All layers back to Full: drain and physically release cold staging banks too.
+            self.drain_cold_stages();
             self.cold_stages.borrow_mut().clear();
         } else if self.cold_stages.borrow().is_empty() {
             // A full-restore plan partially failed and left some layers compacted: re-allocate
@@ -1310,6 +1462,7 @@ impl CompactedExpertStore {
     ) -> Result<(), EngError> {
         stream.synchronize()?;
         self.finish_decode_after_sync(stream)?;
+        self.drain_cold_stages();
         self.cold_stages.borrow_mut().clear();
         let mut rolled_back = Vec::new();
         let mut first_err: Option<EngError> = None;
@@ -1958,10 +2111,17 @@ impl CompactedExpertStore {
             )?;
         }
 
-        // 2. Stage cold experts in batches of `self.cold_cap`, run exact GPU matvec on ONLY the
-        //    missed picks of tokens that hit this batch, and write each missed expert's down
-        //    projection directly into its original `(t, k)` slot of `sc.down`.
+        // 2. Asynchronously stage cold experts in double-buffered batches of `stage.cap` on
+        //    `copy_stream` (overlapping batch 0 with resident bank compute and batch k+1 with
+        //    batch k compute), run exact GPU matvec on ONLY the missed picks of tokens that hit
+        //    each batch, and write each missed expert's down projection directly into its original
+        //    `(t, k)` slot of `sc.down`.
         let (hidden, inner, used) = (d.hidden, d.inner, d.used);
+        let copy_guard = self.copy_stream.borrow();
+        let copy_stream = copy_guard.as_ref().ok_or_else(|| EngError::Backend {
+            operation: "moe_evict",
+            message: "expert_store: missing async copy stream for cold staging".into(),
+        })?;
         let mut stages = self.cold_stages.borrow_mut();
         let stage = stages
             .iter_mut()
@@ -1974,161 +2134,203 @@ impl CompactedExpertStore {
             })?;
         let x_stride = q8(hidden, 1);
         let stage_cap = stage.cap;
-        for (batch_idx, batch) in cold_unique.chunks(stage_cap).enumerate() {
-            let b0 = batch_idx * stage_cap;
-            let b1 = b0 + batch.len();
-            let (bytes, us) = stage.stage_stacks(
+        let batches: Vec<&[u16]> = cold_unique.chunks(stage_cap).collect();
+        let record_reload = |bytes: u64, harvested: Vec<(u64, u64)>| {
+            let mut ctrl = self.controller.borrow_mut();
+            ctrl.record_physical_reload(bytes, 0);
+            for (hb, hus) in harvested {
+                ctrl.record_pcie_timing_sample(hb, hus);
+            }
+        };
+
+        let staged_res = (|| -> Result<(), EngError> {
+            let (bytes, harvested) = stage.stage_into(
                 io.ctx,
-                io.stream,
+                copy_stream,
+                0,
                 layer,
-                batch,
+                batches[0],
                 &[0, 1, 2],
                 &self.gguf,
                 self.region.as_ref(),
             )?;
-            self.controller
-                .borrow_mut()
-                .record_physical_reload(bytes, us);
+            record_reload(bytes, harvested);
 
-            let (c_gate, c_up, c_down) = (stage.bank.gate(), stage.bank.up(), stage.bank.down());
-            let fused = !io.exact
-                && matches!(join, ffn::Join::Swiglu)
-                && n * used <= 64
-                && inner >= 32
-                && inner.is_multiple_of(32)
-                && fused_swiglu_serves_weights(c_gate, c_up);
-            for t in 0..n {
-                let mut t_ids = Vec::with_capacity(used);
-                let mut t_orig_k = Vec::with_capacity(used);
-                for k in 0..used {
-                    let c = cold_idx_of_pick[t * used + k];
-                    if c >= 0 && (c as usize) >= b0 && (c as usize) < b1 {
-                        t_ids.push((c as usize - b0) as i32);
-                        t_orig_k.push(k);
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                let cur = batch_idx & 1;
+                let next = cur ^ 1;
+                let b0 = batch_idx * stage_cap;
+                let b1 = b0 + batch.len();
+                io.stream.wait(&stage.ready[cur])?;
+
+                let (c_gate, c_up, c_down) = (
+                    stage.banks[cur].gate(),
+                    stage.banks[cur].up(),
+                    stage.banks[cur].down(),
+                );
+                let fused = !io.exact
+                    && matches!(join, ffn::Join::Swiglu)
+                    && n * used <= 64
+                    && inner >= 32
+                    && inner.is_multiple_of(32)
+                    && fused_swiglu_serves_weights(c_gate, c_up);
+                for t in 0..n {
+                    let mut t_ids = Vec::with_capacity(used);
+                    let mut t_orig_k = Vec::with_capacity(used);
+                    for k in 0..used {
+                        let c = cold_idx_of_pick[t * used + k];
+                        if c >= 0 && (c as usize) >= b0 && (c as usize) < b1 {
+                            t_ids.push((c as usize - b0) as i32);
+                            t_orig_k.push(k);
+                        }
                     }
-                }
-                if t_ids.is_empty() {
-                    continue;
-                }
-                let c_used = t_ids.len();
-                self.scratch
-                    .cold_ids
-                    .write_at_enqueue(io.stream, 0, &encode_i32s(&t_ids))?;
-                let c_ids_range = self.scratch.cold_ids.range(0, c_used * 4)?;
-                let c_act_bytes = c_used * inner * 4;
-                if fused {
-                    CudaDev::matvec_expert_swiglu(
-                        io,
-                        c_gate,
-                        c_up,
-                        x.q8.range(t * x_stride, x_stride)?,
-                        c_ids_range,
-                        self.scratch.cold_act.range(0, c_act_bytes)?,
-                        ExpertStep {
-                            x_per_slot: false,
-                            y_slot_stride: inner,
-                            rows: inner,
-                            k: hidden,
-                            n_expert: stage_cap,
-                            n_used: c_used,
-                        },
-                    )?;
-                    CudaDev::quantize_rows(
-                        io,
-                        self.scratch.cold_act.range(0, c_act_bytes)?,
-                        self.scratch.cold_act_q8.range(0, q8(inner, c_used))?,
-                        inner,
-                        c_used,
-                    )?;
-                } else {
-                    let stride = 2 * inner;
-                    let gu_span = ((c_used - 1) * stride + inner) * 4;
-                    let row = if io.exact {
-                        ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
-                    } else {
-                        ExpertInput::Q8(x.q8.range(t * x_stride, x_stride)?)
-                    };
-                    for (w, offset) in [(c_gate, 0), (c_up, inner * 4)] {
-                        CudaDev::matvec_expert(
+                    if t_ids.is_empty() {
+                        continue;
+                    }
+                    let c_used = t_ids.len();
+                    self.scratch
+                        .cold_ids
+                        .write_at_enqueue(io.stream, 0, &encode_i32s(&t_ids))?;
+                    let c_ids_range = self.scratch.cold_ids.range(0, c_used * 4)?;
+                    let c_act_bytes = c_used * inner * 4;
+                    if fused {
+                        CudaDev::matvec_expert_swiglu(
                             io,
-                            w,
-                            row,
+                            c_gate,
+                            c_up,
+                            x.q8.range(t * x_stride, x_stride)?,
                             c_ids_range,
-                            sc.gate_up.range(offset, gu_span)?,
+                            self.scratch.cold_act.range(0, c_act_bytes)?,
                             ExpertStep {
                                 x_per_slot: false,
-                                y_slot_stride: stride,
+                                y_slot_stride: inner,
                                 rows: inner,
                                 k: hidden,
                                 n_expert: stage_cap,
                                 n_used: c_used,
                             },
                         )?;
-                    }
-                    let gu = sc.gate_up.range(0, c_used * stride * 4)?;
-                    let join_sc = ffn::Scratch {
-                        gate: Out {
-                            dst: gu,
-                            ld: stride,
-                            col_off: 0,
-                        },
-                        up: Out {
-                            dst: gu,
-                            ld: stride,
-                            col_off: inner,
-                        },
-                        act: Rows::both(&self.scratch.cold_act_q8, &self.scratch.cold_act),
-                    };
-                    ffn::joined(io, join, (c_used, inner), join_sc, !io.exact)?;
-                }
-                let down_in = if io.exact {
-                    ExpertInput::F32(self.scratch.cold_act.range(0, c_act_bytes)?)
-                } else {
-                    ExpertInput::Q8(self.scratch.cold_act_q8.range(0, q8(inner, c_used))?)
-                };
-                if c_used == 1 {
-                    let dst_off = (t * used + t_orig_k[0]) * hidden * 4;
-                    CudaDev::matvec_expert(
-                        io,
-                        c_down,
-                        down_in,
-                        c_ids_range,
-                        sc.down.range(dst_off, hidden * 4)?,
-                        ExpertStep {
-                            x_per_slot: true,
-                            y_slot_stride: hidden,
-                            rows: hidden,
-                            k: inner,
-                            n_expert: stage_cap,
-                            n_used: 1,
-                        },
-                    )?;
-                } else {
-                    CudaDev::matvec_expert(
-                        io,
-                        c_down,
-                        down_in,
-                        c_ids_range,
-                        self.scratch.cold_down.range(0, c_used * hidden * 4)?,
-                        ExpertStep {
-                            x_per_slot: true,
-                            y_slot_stride: hidden,
-                            rows: hidden,
-                            k: inner,
-                            n_expert: stage_cap,
-                            n_used: c_used,
-                        },
-                    )?;
-                    for (j, &orig_k) in t_orig_k.iter().enumerate() {
-                        let dst_off = (t * used + orig_k) * hidden * 4;
-                        io.ctx.copy_device(
-                            io.stream,
-                            self.scratch.cold_down.range(j * hidden * 4, hidden * 4)?,
-                            sc.down.range(dst_off, hidden * 4)?,
+                        CudaDev::quantize_rows(
+                            io,
+                            self.scratch.cold_act.range(0, c_act_bytes)?,
+                            self.scratch.cold_act_q8.range(0, q8(inner, c_used))?,
+                            inner,
+                            c_used,
                         )?;
+                    } else {
+                        let stride = 2 * inner;
+                        let gu_span = ((c_used - 1) * stride + inner) * 4;
+                        let row = if io.exact {
+                            ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
+                        } else {
+                            ExpertInput::Q8(x.q8.range(t * x_stride, x_stride)?)
+                        };
+                        for (w, offset) in [(c_gate, 0), (c_up, inner * 4)] {
+                            CudaDev::matvec_expert(
+                                io,
+                                w,
+                                row,
+                                c_ids_range,
+                                sc.gate_up.range(offset, gu_span)?,
+                                ExpertStep {
+                                    x_per_slot: false,
+                                    y_slot_stride: stride,
+                                    rows: inner,
+                                    k: hidden,
+                                    n_expert: stage_cap,
+                                    n_used: c_used,
+                                },
+                            )?;
+                        }
+                        let gu = sc.gate_up.range(0, c_used * stride * 4)?;
+                        let join_sc = ffn::Scratch {
+                            gate: Out {
+                                dst: gu,
+                                ld: stride,
+                                col_off: 0,
+                            },
+                            up: Out {
+                                dst: gu,
+                                ld: stride,
+                                col_off: inner,
+                            },
+                            act: Rows::both(&self.scratch.cold_act_q8, &self.scratch.cold_act),
+                        };
+                        ffn::joined(io, join, (c_used, inner), join_sc, !io.exact)?;
                     }
+                    let down_in = if io.exact {
+                        ExpertInput::F32(self.scratch.cold_act.range(0, c_act_bytes)?)
+                    } else {
+                        ExpertInput::Q8(self.scratch.cold_act_q8.range(0, q8(inner, c_used))?)
+                    };
+                    if c_used == 1 {
+                        let dst_off = (t * used + t_orig_k[0]) * hidden * 4;
+                        CudaDev::matvec_expert(
+                            io,
+                            c_down,
+                            down_in,
+                            c_ids_range,
+                            sc.down.range(dst_off, hidden * 4)?,
+                            ExpertStep {
+                                x_per_slot: true,
+                                y_slot_stride: hidden,
+                                rows: hidden,
+                                k: inner,
+                                n_expert: stage_cap,
+                                n_used: 1,
+                            },
+                        )?;
+                    } else {
+                        CudaDev::matvec_expert(
+                            io,
+                            c_down,
+                            down_in,
+                            c_ids_range,
+                            self.scratch.cold_down.range(0, c_used * hidden * 4)?,
+                            ExpertStep {
+                                x_per_slot: true,
+                                y_slot_stride: hidden,
+                                rows: hidden,
+                                k: inner,
+                                n_expert: stage_cap,
+                                n_used: c_used,
+                            },
+                        )?;
+                        for (j, &orig_k) in t_orig_k.iter().enumerate() {
+                            let dst_off = (t * used + orig_k) * hidden * 4;
+                            io.ctx.copy_device(
+                                io.stream,
+                                self.scratch.cold_down.range(j * hidden * 4, hidden * 4)?,
+                                sc.down.range(dst_off, hidden * 4)?,
+                            )?;
+                        }
+                    }
+                }
+                io.stream.record(&stage.consumed[cur])?;
+                stage.bank_live[cur] = true;
+
+                if batch_idx + 1 < batches.len() {
+                    let (bytes, harvested) = stage.stage_into(
+                        io.ctx,
+                        copy_stream,
+                        next,
+                        layer,
+                        batches[batch_idx + 1],
+                        &[0, 1, 2],
+                        &self.gguf,
+                        self.region.as_ref(),
+                    )?;
+                    record_reload(bytes, harvested);
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = staged_res {
+            let _ = stage.drain(copy_stream);
+            if io.stream.synchronize().is_ok() {
+                stage.bank_live = [false, false];
+            }
+            return Err(err);
         }
 
         // 3. Single `moe_combine` over `sc.down` with unmodified `sc.weights` and `shared` in
@@ -2272,6 +2474,11 @@ impl CompactedExpertStore {
         routed_gemm(io.ctx, io.stream, bank.gate(), &bank_ids, &x_routed, stride, gu_dst)?;
         routed_gemm(io.ctx, io.stream, bank.up(), &bank_ids, &x_routed, stride, up_dst)?;
 
+        let copy_guard = self.copy_stream.borrow();
+        let copy_stream = copy_guard.as_ref().ok_or_else(|| EngError::Backend {
+            operation: "moe_evict",
+            message: "expert_store: missing async copy stream for cold staging".into(),
+        })?;
         let mut stages = self.cold_stages.borrow_mut();
         let stage = stages
             .iter_mut()
@@ -2281,34 +2488,30 @@ impl CompactedExpertStore {
                 message: "expert_store: missing cold stage bank for layer quant".into(),
             })?;
         let stage_cap = stage.cap;
-        let single_batch = cold_unique.len() <= stage_cap;
-
-        // Cold gate + up (if single_batch, stage [gate, up, down] once; else stage [gate, up]
-        // now and [down] after SwiGLU so every cold slice crosses PCIe at most once!).
-        for (batch_idx, batch) in cold_unique.chunks(stage_cap).enumerate() {
+        let batches: Vec<&[u16]> = cold_unique.chunks(stage_cap).collect();
+        // When all cold batches fit across the 2 double-buffered banks (`<= 2 * stage_cap`),
+        // stage `[gate, up, down]` once in Phase 1 so `down` stays VRAM-resident for Phase 2
+        // with zero Phase-2 H2D transfers. For `>= 3` batches, ping-pong `[gate, up]` in Phase 1
+        // and `[down]` in Phase 2 so every cold slice still crosses PCIe at most once.
+        let all_in_two_banks = batches.len() <= 2;
+        let phase1_stacks: &[usize] = if all_in_two_banks { &[0, 1, 2] } else { &[0, 1] };
+        let record_reload = |bytes: u64, harvested: Vec<(u64, u64)>| {
+            let mut ctrl = self.controller.borrow_mut();
+            ctrl.record_physical_reload(bytes, 0);
+            for (hb, hus) in harvested {
+                ctrl.record_pcie_timing_sample(hb, hus);
+            }
+        };
+        let make_cold_ids = |batch_idx: usize, batch_len: usize| -> Result<GemmQIds<'_>, EngError> {
             let b0 = batch_idx * stage_cap;
-            let wrap_n = batch.len().max(used).min(stage_cap);
-            let stacks_now: &[usize] = if single_batch { &[0, 1, 2] } else { &[0, 1] };
-            let (bytes, us) = stage.stage_stacks(
-                io.ctx,
-                io.stream,
-                layer,
-                batch,
-                stacks_now,
-                &self.gguf,
-                self.region.as_ref(),
-            )?;
-            self.controller
-                .borrow_mut()
-                .record_physical_reload(bytes, us);
-
+            let wrap_n = batch_len.max(used).min(stage_cap);
             let bounds_lo = bank_slots + b0;
             let bounds_hi = bounds_lo + wrap_n;
             let span = (
                 expert_bounds[bounds_lo] as usize,
                 expert_bounds[bounds_hi] as usize,
             );
-            let cold_ids = GemmQIds::wrap(
+            GemmQIds::wrap(
                 GemmQIdsShape {
                     n_experts: wrap_n,
                     m: n,
@@ -2327,111 +2530,183 @@ impl CompactedExpertStore {
                         .bounds
                         .range(bounds_lo * 4, (wrap_n + 1) * 4)?,
                 },
-            )?;
-            routed_gemm(io.ctx, io.stream, stage.bank.gate(), &cold_ids, &x_routed, stride, gu_dst)?;
-            routed_gemm(io.ctx, io.stream, stage.bank.up(), &cold_ids, &x_routed, stride, up_dst)?;
-        }
-
-        // Activation join ONCE across all `total_cols` slots.
-        if matches!(join, ffn::Join::Swiglu) {
-            io.ctx.swiglu_rows(
-                io.stream,
-                SwigluRowsCall {
-                    shape: SwigluRowsShape {
-                        rows: total_cols,
-                        n_ff: inner,
-                        up_off: inner,
-                        ld_in: stride,
-                        ld_out: inner,
-                    },
-                    gu: gu_dst,
-                    act: sc.act.range(0, total_cols * inner * 4)?,
-                },
-            )?;
-        } else {
-            let join_sc = ffn::Scratch {
-                gate: Out {
-                    dst: gu_dst,
-                    ld: stride,
-                    col_off: 0,
-                },
-                up: Out {
-                    dst: gu_dst,
-                    ld: stride,
-                    col_off: inner,
-                },
-                act: Rows::both(&sc.act_q8, &sc.act),
-            };
-            ffn::joined(io, join, (total_cols, inner), join_sc, false)?;
-        }
-
-        // Down projection: bank + cold batches!
-        let q8_act_bytes = product_q8_bytes(inner, total_cols)?;
-        let act_routed = RoutedX {
-            q8: sc.act_product_q8.range(0, q8_act_bytes)?,
-            rows: sc.act.range(0, total_cols * inner * 4)?,
-            row_stride: inner,
-            per_slot: true,
-            quant: RoutedQuant {
-                ids: &combined,
-                cursor: Q8Cursor::default(),
-            },
+            )
         };
-        let down_dst = sc.down.range(0, total_cols * hidden * 4)?;
-        routed_gemm(io.ctx, io.stream, bank.down(), &bank_ids, &act_routed, hidden, down_dst)?;
 
-        for (batch_idx, batch) in cold_unique.chunks(stage_cap).enumerate() {
-            if !single_batch {
-                let (bytes, us) = stage.stage_stacks(
+        let down_dst = sc.down.range(0, total_cols * hidden * 4)?;
+        let grouped_res = (|| -> Result<(), EngError> {
+            // Overlap batch 0 H2D on `copy_stream` with `run_shared_cuda` tail + `bank.gate/up`.
+            let (bytes, harvested) = stage.stage_into(
+                io.ctx,
+                copy_stream,
+                0,
+                layer,
+                batches[0],
+                phase1_stacks,
+                &self.gguf,
+                self.region.as_ref(),
+            )?;
+            record_reload(bytes, harvested);
+
+            // Phase 1: cold gate + up (double-buffered ping-pong across `banks[0..2]`).
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                let cur = batch_idx & 1;
+                let next = cur ^ 1;
+                let cold_ids = make_cold_ids(batch_idx, batch.len())?;
+                io.stream.wait(&stage.ready[cur])?;
+                routed_gemm(
                     io.ctx,
                     io.stream,
+                    stage.banks[cur].gate(),
+                    &cold_ids,
+                    &x_routed,
+                    stride,
+                    gu_dst,
+                )?;
+                routed_gemm(
+                    io.ctx,
+                    io.stream,
+                    stage.banks[cur].up(),
+                    &cold_ids,
+                    &x_routed,
+                    stride,
+                    up_dst,
+                )?;
+                if !all_in_two_banks {
+                    io.stream.record(&stage.consumed[cur])?;
+                    stage.bank_live[cur] = true;
+                }
+                if batch_idx + 1 < batches.len() {
+                    let (bytes, harvested) = stage.stage_into(
+                        io.ctx,
+                        copy_stream,
+                        next,
+                        layer,
+                        batches[batch_idx + 1],
+                        phase1_stacks,
+                        &self.gguf,
+                        self.region.as_ref(),
+                    )?;
+                    record_reload(bytes, harvested);
+                }
+            }
+
+            // Activation join ONCE across all `total_cols` slots.
+            if matches!(join, ffn::Join::Swiglu) {
+                io.ctx.swiglu_rows(
+                    io.stream,
+                    SwigluRowsCall {
+                        shape: SwigluRowsShape {
+                            rows: total_cols,
+                            n_ff: inner,
+                            up_off: inner,
+                            ld_in: stride,
+                            ld_out: inner,
+                        },
+                        gu: gu_dst,
+                        act: sc.act.range(0, total_cols * inner * 4)?,
+                    },
+                )?;
+            } else {
+                let join_sc = ffn::Scratch {
+                    gate: Out {
+                        dst: gu_dst,
+                        ld: stride,
+                        col_off: 0,
+                    },
+                    up: Out {
+                        dst: gu_dst,
+                        ld: stride,
+                        col_off: inner,
+                    },
+                    act: Rows::both(&sc.act_q8, &sc.act),
+                };
+                ffn::joined(io, join, (total_cols, inner), join_sc, false)?;
+            }
+
+            // Down projection: bank + cold batches!
+            let q8_act_bytes = product_q8_bytes(inner, total_cols)?;
+            let act_routed = RoutedX {
+                q8: sc.act_product_q8.range(0, q8_act_bytes)?,
+                rows: sc.act.range(0, total_cols * inner * 4)?,
+                row_stride: inner,
+                per_slot: true,
+                quant: RoutedQuant {
+                    ids: &combined,
+                    cursor: Q8Cursor::default(),
+                },
+            };
+            routed_gemm(io.ctx, io.stream, bank.down(), &bank_ids, &act_routed, hidden, down_dst)?;
+
+            if all_in_two_banks {
+                // `banks[0..batches.len()].down` were already staged and awaited in Phase 1.
+                for (batch_idx, batch) in batches.iter().enumerate() {
+                    let cold_ids = make_cold_ids(batch_idx, batch.len())?;
+                    routed_gemm(
+                        io.ctx,
+                        io.stream,
+                        stage.banks[batch_idx].down(),
+                        &cold_ids,
+                        &act_routed,
+                        hidden,
+                        down_dst,
+                    )?;
+                    io.stream.record(&stage.consumed[batch_idx])?;
+                    stage.bank_live[batch_idx] = true;
+                }
+            } else {
+                // Overlap batch 0 down H2D on `copy_stream` with `swiglu_rows` + `bank.down`.
+                let (bytes, harvested) = stage.stage_into(
+                    io.ctx,
+                    copy_stream,
+                    0,
                     layer,
-                    batch,
+                    batches[0],
                     &[2],
                     &self.gguf,
                     self.region.as_ref(),
                 )?;
-                self.controller
-                    .borrow_mut()
-                    .record_physical_reload(bytes, us);
+                record_reload(bytes, harvested);
+
+                for (batch_idx, batch) in batches.iter().enumerate() {
+                    let cur = batch_idx & 1;
+                    let next = cur ^ 1;
+                    let cold_ids = make_cold_ids(batch_idx, batch.len())?;
+                    io.stream.wait(&stage.ready[cur])?;
+                    routed_gemm(
+                        io.ctx,
+                        io.stream,
+                        stage.banks[cur].down(),
+                        &cold_ids,
+                        &act_routed,
+                        hidden,
+                        down_dst,
+                    )?;
+                    io.stream.record(&stage.consumed[cur])?;
+                    stage.bank_live[cur] = true;
+                    if batch_idx + 1 < batches.len() {
+                        let (bytes, harvested) = stage.stage_into(
+                            io.ctx,
+                            copy_stream,
+                            next,
+                            layer,
+                            batches[batch_idx + 1],
+                            &[2],
+                            &self.gguf,
+                            self.region.as_ref(),
+                        )?;
+                        record_reload(bytes, harvested);
+                    }
+                }
             }
-            let b0 = batch_idx * stage_cap;
-            let wrap_n = batch.len().max(used).min(stage_cap);
-            let bounds_lo = bank_slots + b0;
-            let bounds_hi = bounds_lo + wrap_n;
-            let span = (
-                expert_bounds[bounds_lo] as usize,
-                expert_bounds[bounds_hi] as usize,
-            );
-            let cold_ids = GemmQIds::wrap(
-                GemmQIdsShape {
-                    n_experts: wrap_n,
-                    m: n,
-                    top_k: used,
-                },
-                HostIds {
-                    ids_dst: &ids_dst,
-                    expert_bounds: &expert_bounds[bounds_lo..=bounds_hi],
-                },
-                span,
-                GemmQIdsOut {
-                    ids_src1: sc.ids_src1.range(0, dst_bytes)?,
-                    ids_dst: sc.ids_dst.range(0, dst_bytes)?,
-                    expert_bounds: self
-                        .scratch
-                        .bounds
-                        .range(bounds_lo * 4, (wrap_n + 1) * 4)?,
-                },
-            )?;
-            routed_gemm(
-                io.ctx,
-                io.stream,
-                stage.bank.down(),
-                &cold_ids,
-                &act_routed,
-                hidden,
-                down_dst,
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = grouped_res {
+            let _ = stage.drain(copy_stream);
+            if io.stream.synchronize().is_ok() {
+                stage.bank_live = [false, false];
+            }
+            return Err(err);
         }
 
         // Single combine with unmodified router weights -> bit-exact with full resident!
@@ -3585,9 +3860,9 @@ mod tests {
         ));
 
         // Match Qwen3.6-35B-A3B exact MoE geometry (`hidden=2048, inter=512, top_k=8`, Q4_K).
-        // Use small realistic f16 scales (d=0.015625, dmin=0.0078125) and positive-biased varied
-        // activations so SwiGLU stays active (non-zero RMS) across every expert and channel.
-        let (layers, n_experts, hidden, inter, top_k) = (1usize, 32usize, 2048usize, 512usize, 8usize);
+        // Use `n_experts=48` with `max_evict_pct=50` so 24 cold experts [24..48) can be evicted
+        // (3 batches of `stage_cap=8`) while [0..24) stay resident.
+        let (layers, n_experts, hidden, inter, top_k) = (1usize, 48usize, 2048usize, 512usize, 8usize);
         let mut seed = 0x5BE2_9001u64;
         let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
             let mut buf = random_q4k_weight(rows, k, seed);
@@ -3621,15 +3896,17 @@ mod tests {
             ),
         ];
 
-        // Engineer router logits across 4 orthogonal one-hot columns (0..4) so we can exercise
+        // Engineer router logits across 5 orthogonal one-hot columns (0..5) so we can exercise
         // every compacted routing regime deterministically on the exact same GGUF & store:
         // - col 0 (mixed): interleaved hot/cold [0, 24, 1, 25, 2, 26, 3, 27] (4 hot, 4 cold)
         // - col 1 (c_used=1): single cold miss  [0, 1, 2, 3, 4, 5, 6, 24]    (7 hot, 1 cold)
-        // - col 2 (all_cold_a): all cold A      [16, 17, 18, 19, 20, 21, 22, 23] (0 hot, 8 cold)
-        // - col 3 (all_cold_b): all cold B      [24, 25, 26, 27, 28, 29, 30, 31] (0 hot, 8 cold)
-        // Combining cols 2 & 3 across tokens in a batch hits 16 unique cold experts > stage_cap(8).
+        // - col 2 (all_cold_a): all cold A      [24..32) (0 hot, 8 cold)
+        // - col 3 (all_cold_b): all cold B      [32..40) (0 hot, 8 cold)
+        // - col 4 (all_cold_c): all cold C      [40..48) (0 hot, 8 cold)
+        // Combining cols 2 & 3 hits 16 unique cold experts (2 batches, dual-bank fast path);
+        // combining cols 2, 3 & 4 hits 24 unique cold experts (3 batches, full ping-pong path).
         let mut router_f32 = vec![0.0f32; n_experts * hidden];
-        let patterns: [(usize, [(usize, f32); 8]); 4] = [
+        let patterns: [(usize, [(usize, f32); 8]); 5] = [
             (
                 0,
                 [
@@ -3659,19 +3936,6 @@ mod tests {
             (
                 2,
                 [
-                    (16, 4.0),
-                    (17, 3.8),
-                    (18, 3.6),
-                    (19, 3.4),
-                    (20, 3.2),
-                    (21, 3.0),
-                    (22, 2.8),
-                    (23, 2.6),
-                ],
-            ),
-            (
-                3,
-                [
                     (24, 4.0),
                     (25, 3.8),
                     (26, 3.6),
@@ -3680,6 +3944,32 @@ mod tests {
                     (29, 3.0),
                     (30, 2.8),
                     (31, 2.6),
+                ],
+            ),
+            (
+                3,
+                [
+                    (32, 4.0),
+                    (33, 3.8),
+                    (34, 3.6),
+                    (35, 3.4),
+                    (36, 3.2),
+                    (37, 3.0),
+                    (38, 2.8),
+                    (39, 2.6),
+                ],
+            ),
+            (
+                4,
+                [
+                    (40, 4.0),
+                    (41, 3.8),
+                    (42, 3.6),
+                    (43, 3.4),
+                    (44, 3.2),
+                    (45, 3.0),
+                    (46, 2.8),
+                    (47, 2.6),
                 ],
             ),
         ];
@@ -3696,7 +3986,7 @@ mod tests {
         ));
         // Non-zero gated shared-expert vector matching Qwen3.6 (`Router::Softmax { shared_gate }`).
         let mut shared_gate_f32 = vec![0.0f32; hidden];
-        shared_gate_f32[0..4].fill(0.75);
+        shared_gate_f32[0..5].fill(0.75);
         entries.push((
             "blk.0.ffn_gate_inp_shexp.weight".into(),
             vec![hidden as u64],
@@ -3870,7 +4160,7 @@ mod tests {
             let mut x_host = vec![0.0f32; n * hidden];
             for (r, &col) in row_cols.iter().enumerate() {
                 x_host[r * hidden + col] = 1.0; // drives router & shared_gate cleanly
-                for j in 4..hidden {
+                for j in 5..hidden {
                     // Signed varied activations with slight positive mean so Q4_K (q*d - dmin)
                     // produces realistic mixed-sign gate/up pre-activations with active SwiGLU.
                     let v = ((r * 37 + j * 131 + (j / 32) * 19) % 200) as f32 / 100.0 - 0.75;
@@ -3960,10 +4250,13 @@ mod tests {
         let all_cold_1 = [2usize];
         let all_cold_4 = [2usize; 4];
         let all_cold_12 = [2usize; 12];
-        // Multi-batch schedules: rows hit cold [16..24) + [24..32) + mixed + single-miss
-        // -> 16 unique cold experts > stage_cap(8) -> 2 staging batches!
+        // Multi-batch schedules:
+        // - 2-batch (`16` unique cold experts == 2 * stage_cap(8)): dual-bank `[0,1,2]` fast path.
+        // - 3-batch (`24` unique cold experts == 3 * stage_cap(8)): full ping-pong Phase 1 `[0,1]` + Phase 2 `[2]`.
         let multibatch_4 = [2usize, 3, 0, 1];
         let multibatch_12 = [2usize, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1];
+        let multibatch3_4 = [4usize, 2, 3, 0];
+        let multibatch3_12 = [4usize, 2, 3, 0, 4, 2, 3, 1, 4, 2, 3, 0];
 
         // Capture Full-resident references AND capture per-expert GPU `sc.down` + router
         // `ids/weights` + gated `shared` at n=1!
@@ -4004,8 +4297,10 @@ mod tests {
         let ref_all_cold_12 = run_case(&store, &all_cold_12, false);
         let ref_multibatch_4 = run_case(&store, &multibatch_4, false);
         let ref_multibatch_12 = run_case(&store, &multibatch_12, false);
+        let ref_multibatch3_4 = run_case(&store, &multibatch3_4, false);
+        let ref_multibatch3_12 = run_case(&store, &multibatch3_12, false);
 
-        // Evict cold experts [16..32) (keeping [0..16) resident).
+        // Evict cold experts [24..48) (24 cold experts, keeping [0..24) resident).
         let geom = MoeHeatGeometry::with_default_granule(
             layers,
             n_experts,
@@ -4023,17 +4318,27 @@ mod tests {
         )
         .expect("heat");
         let mut dec = vec![0u32; n_experts];
-        dec[..16].fill(100);
-        heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        dec[..24].fill(100);
+        heat.ingest_epoch_deltas(&dec, &vec![0u32; n_experts]);
         let plan = store.plan(
             &heat,
             MemoryPressureDemand {
-                deficit_bytes: 32 << 20,
+                deficit_bytes: 64 << 20,
                 ..Default::default()
             },
         );
         let (mig, err) = store.apply_plan(&ctx, &stream, &heat, &plan).expect("evict");
-        assert!(err.is_none() && mig.evicted_delta >= 8);
+        assert!(
+            err.is_none() && mig.evicted_delta == 24,
+            "expected 24 evicted experts for 3-batch test, got {} (err={err:?})",
+            mig.evicted_delta
+        );
+        let expected_stage_vram = 2u64 * (store.cold_cap as u64) * store.layers[0].expert_bytes();
+        assert_eq!(
+            store.staging_vram_bytes(),
+            expected_stage_vram,
+            "double-buffered staging_vram_bytes must equal 2 * cold_cap * expert_bytes"
+        );
 
         // With `use_mailbox = false` (default), Mailbox is NOT armed (`disables_graph() == true`).
         assert!(store.mailbox.is_none());
@@ -4071,6 +4376,7 @@ mod tests {
             .map(|k| ref_down_n1[k * hidden..(k + 1) * hidden].to_vec())
             .collect();
         let mut downs_factor1 = downs_gpu.clone();
+        let mut downs_factor1_rounded = downs_gpu.clone();
 
         let stats = |name: &str, a: &[f32], b: &[f32]| {
             let mut max_abs = 0.0f32;
@@ -4103,78 +4409,107 @@ mod tests {
             );
         };
 
+        let rounded_policy = crate::kernels::expert_cpu_q8g::Q8QuantPolicy::RoundedFp16Scale;
         eprintln!("ISO_PARITY | router picks={ref_ids:?} weights={ref_weights:?}");
         for k in 0..top_k {
             let eid = ref_ids[k] as usize;
-            if eid >= 16 {
+            if eid >= 24 {
+                let slices = ExpertSlices {
+                    gate: &g[eid * gate_stride..(eid + 1) * gate_stride],
+                    up: &u[eid * up_stride..(eid + 1) * up_stride],
+                    down: &d[eid * down_stride..(eid + 1) * down_stride],
+                };
                 let mut cpu_out = vec![0.0f32; hidden];
                 expert_forward_q8g_with_activation(
                     DotBackend::detect(),
                     shape,
-                    &ExpertSlices {
-                        gate: &g[eid * gate_stride..(eid + 1) * gate_stride],
-                        up: &u[eid * up_stride..(eid + 1) * up_stride],
-                        down: &d[eid * down_stride..(eid + 1) * down_stride],
-                    },
+                    &slices,
                     &x1,
                     ExpertActivation::Swiglu,
                     &mut q8g_scratch,
                     &mut cpu_out,
                 )
-                .expect("q8g");
+                .expect("q8g legacy");
                 stats(
-                    &format!("PER_EXPERT_Q8G_vs_GPU (pick={k}, eid={eid})"),
+                    &format!("PER_EXPERT_Q8G_LEGACY_vs_GPU (pick={k},e={eid})"),
                     &downs_gpu[k],
                     &cpu_out,
                 );
                 downs_factor1[k] = cpu_out;
+
+                let mut cpu_rounded = vec![0.0f32; hidden];
+                crate::kernels::expert_cpu_q8g::expert_forward_q8g_with_activation_and_policy(
+                    DotBackend::detect(),
+                    shape,
+                    &slices,
+                    &x1,
+                    ExpertActivation::Swiglu,
+                    rounded_policy,
+                    &mut q8g_scratch,
+                    &mut cpu_rounded,
+                )
+                .expect("q8g rounded");
+                stats(
+                    &format!("PER_EXPERT_Q8G_ROUNDED_FP16_vs_GPU (p={k},e={eid})"),
+                    &downs_gpu[k],
+                    &cpu_rounded,
+                );
+                downs_factor1_rounded[k] = cpu_rounded;
             }
         }
 
-        // Emulate Factor 2 ALONE on host using EXACT GPU downs (old split order: (hits + shared) + misses).
-        let host_exact_gpu = exact_combine(&downs_gpu);
-        let host_factor1_only = exact_combine(&downs_factor1);
-        let mut host_factor2_only = vec![0.0f32; hidden];
-        for col in 0..hidden {
-            let mut hit_sum = 0.0f32;
-            let mut first_hit = true;
-            for k in 0..top_k {
-                let prod = if (ref_ids[k] as usize) < 16 {
-                    ref_weights[k] * downs_gpu[k][col]
-                } else {
-                    0.0f32
-                };
-                if first_hit {
-                    hit_sum = prod;
-                    first_hit = false;
-                } else {
-                    hit_sum += prod;
-                }
-            }
-            let mut acc = hit_sum + ref_shared_gate_n1 * ref_shared_n1[col];
-            let mut miss_sum = 0.0f32;
-            let mut first_miss = true;
-            for k in 0..top_k {
-                if (ref_ids[k] as usize) >= 16 {
-                    let prod = ref_weights[k] * downs_gpu[k][col];
-                    if first_miss {
-                        miss_sum = prod;
-                        first_miss = false;
+        // Emulate Factor 2 ALONE on host using EXACT GPU downs, AND rounded Q8g + split combine.
+        let split_combine = |downs: &[Vec<f32>]| -> Vec<f32> {
+            let mut out = vec![0.0f32; hidden];
+            for col in 0..hidden {
+                let mut hit_sum = 0.0f32;
+                let mut first_hit = true;
+                for k in 0..top_k {
+                    let prod = if (ref_ids[k] as usize) < 24 {
+                        ref_weights[k] * downs[k][col]
                     } else {
-                        miss_sum += prod;
+                        0.0f32
+                    };
+                    if first_hit {
+                        hit_sum = prod;
+                        first_hit = false;
+                    } else {
+                        hit_sum += prod;
                     }
                 }
+                let mut acc = hit_sum + ref_shared_gate_n1 * ref_shared_n1[col];
+                let mut miss_sum = 0.0f32;
+                let mut first_miss = true;
+                for k in 0..top_k {
+                    if (ref_ids[k] as usize) >= 24 {
+                        let prod = ref_weights[k] * downs[k][col];
+                        if first_miss {
+                            miss_sum = prod;
+                            first_miss = false;
+                        } else {
+                            miss_sum += prod;
+                        }
+                    }
+                }
+                acc += miss_sum;
+                out[col] = acc;
             }
-            acc += miss_sum;
-            host_factor2_only[col] = acc;
-        }
+            out
+        };
+        let host_exact_gpu = exact_combine(&downs_gpu);
+        let host_factor1_only = exact_combine(&downs_factor1);
+        let host_factor1_rounded = exact_combine(&downs_factor1_rounded);
+        let host_factor2_only = split_combine(&downs_gpu);
+        let host_rounded_plus_split = split_combine(&downs_factor1_rounded);
 
         stats("0_CONTROL_host_exact_combine_vs_GPU_Full_n1", &ref_n1, &host_exact_gpu);
         stats("1_GROUPED_n12_vs_Full_n12", &ref_n12, &cmp_n12_grouped);
         stats("2a_DEFAULT_GPU_staged_n1_vs_Full", &ref_n1, &cmp_n1_staged);
         stats("2b_DEFAULT_GPU_staged_n4_vs_Full", &ref_n4, &cmp_n4_staged);
         stats("2c_HOST_OLD_SPLIT_vs_Full_n1", &ref_n1, &host_factor2_only);
-        stats("3_FACTOR1_ONLY_CPU_Q8g_exact_combine_n1", &ref_n1, &host_factor1_only);
+        stats("3a_FACTOR1_Q8G_LEGACY_exact_combine_n1", &ref_n1, &host_factor1_only);
+        stats("3b_FACTOR1_Q8G_ROUNDED_exact_combine_n1", &ref_n1, &host_factor1_rounded);
+        stats("3c_COMBINED_Q8G_ROUNDED_PLUS_SPLIT_n1", &ref_n1, &host_rounded_plus_split);
         stats("4_DEFAULT_n1_allow_mailbox_flag_true", &ref_n1, &cmp_n1_mailbox);
 
         // Scenario A: mixed interleaved hot/cold -> 0-ULP bit-exact across n=1, n=4, n=12.
@@ -4206,24 +4541,109 @@ mod tests {
         assert_bit_exact("all_cold n=4", &ref_all_cold_4, &cmp_all_cold_4);
         assert_bit_exact("all_cold n=12", &ref_all_cold_12, &cmp_all_cold_12);
 
-        // Scenario D: multi-batch cold staging (`cold_unique.len() == 16 > stage_cap == 8`).
+        // Scenario D: 2-batch dual-bank fast path (`cold_unique.len() == 16 == 2 * stage_cap(8)`).
         let reloads_before = store.report().physical_reloads_total;
         let cmp_multibatch_4 = run_case(&store, &multibatch_4, false);
         let reloads_after_4 = store.report().physical_reloads_total;
-        assert!(
-            reloads_after_4 >= reloads_before + 2,
-            "multi-batch n=4 must stage at least 2 batches (before={reloads_before}, after={reloads_after_4})"
+        assert_eq!(
+            reloads_after_4,
+            reloads_before + 2,
+            "2-batch n=4 must stage exactly 2 batches"
         );
         let cmp_multibatch_12 = run_case(&store, &multibatch_12, false);
         let reloads_after_12 = store.report().physical_reloads_total;
-        assert!(
-            reloads_after_12 >= reloads_after_4 + 2,
-            "multi-batch n=12 must stage at least 2 batches (before={reloads_after_4}, after={reloads_after_12})"
+        assert_eq!(
+            reloads_after_12,
+            reloads_after_4 + 2,
+            "2-batch n=12 dual-bank fast path must stage exactly 2 batches (0 Phase-2 reloads)"
         );
-        stats("7a_MULTIBATCH_16_cold_n4", &ref_multibatch_4, &cmp_multibatch_4);
-        stats("7b_MULTIBATCH_16_cold_n12", &ref_multibatch_12, &cmp_multibatch_12);
-        assert_bit_exact("multibatch 16 cold n=4", &ref_multibatch_4, &cmp_multibatch_4);
-        assert_bit_exact("multibatch 16 cold n=12", &ref_multibatch_12, &cmp_multibatch_12);
+        stats("7a_MULTIBATCH_2x_16_cold_n4", &ref_multibatch_4, &cmp_multibatch_4);
+        stats("7b_MULTIBATCH_2x_16_cold_n12", &ref_multibatch_12, &cmp_multibatch_12);
+        assert_bit_exact("multibatch 2x 16 cold n=4", &ref_multibatch_4, &cmp_multibatch_4);
+        assert_bit_exact("multibatch 2x 16 cold n=12", &ref_multibatch_12, &cmp_multibatch_12);
+
+        // Scenario D2: 3-batch full ping-pong (`cold_unique.len() == 24 > 2 * stage_cap(8)`).
+        let cmp_multibatch3_4 = run_case(&store, &multibatch3_4, false);
+        let reloads_after_3x_4 = store.report().physical_reloads_total;
+        assert_eq!(
+            reloads_after_3x_4,
+            reloads_after_12 + 3,
+            "3-batch n=4 must stage exactly 3 batches"
+        );
+        let cmp_multibatch3_12 = run_case(&store, &multibatch3_12, false);
+        let reloads_after_3x_12 = store.report().physical_reloads_total;
+        assert_eq!(
+            reloads_after_3x_12,
+            reloads_after_3x_4 + 6,
+            "3-batch n=12 ping-pong must stage 3 Phase-1 + 3 Phase-2 batches"
+        );
+        stats("7c_MULTIBATCH_3x_24_cold_n4", &ref_multibatch3_4, &cmp_multibatch3_4);
+        stats("7d_MULTIBATCH_3x_24_cold_n12", &ref_multibatch3_12, &cmp_multibatch3_12);
+        assert_bit_exact("multibatch 3x 24 cold n=4", &ref_multibatch3_4, &cmp_multibatch3_4);
+        assert_bit_exact("multibatch 3x 24 cold n=12", &ref_multibatch3_12, &cmp_multibatch3_12);
+
+        // Scenario D3: Back-to-back unsynchronized async forward calls transitioning
+        // 1-batch -> 2-batch -> 3-batch with zero intervening `stream.synchronize()` to lock down
+        // cross-layer `bank_live` WAR fencing on `copy_stream`.
+        let enqueue_nosync = |row_cols: &[usize]| -> (DeviceBuffer, DeviceBuffer, DeviceBuffer) {
+            let n = row_cols.len();
+            let x_host = make_x_host(row_cols);
+            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(
+                &io,
+                x_f32.range(0, n * hidden * 4).unwrap(),
+                &x_q8,
+                hidden,
+                n,
+            )
+            .expect("quantize x");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            let shared_sc = ffn::Scratch {
+                gate: Out {
+                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                    ld: 2 * inter,
+                    col_off: 0,
+                },
+                up: Out {
+                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                    ld: 2 * inter,
+                    col_off: inter,
+                },
+                act: Rows::both(&shared_act_q8, &shared_act),
+            };
+            store
+                .forward_routed(
+                    &io,
+                    0,
+                    &moe_names,
+                    (dims, ffn::Join::Swiglu),
+                    &sc,
+                    Some(shared_sc),
+                    Rows::both(&x_q8, &x_f32),
+                    n,
+                    &out_buf,
+                    false,
+                )
+                .expect("forward_routed nosync");
+            (x_f32, x_q8, out_buf)
+        };
+        let (_x1_f, _x1_q, out_1b) = enqueue_nosync(&mixed_12);
+        let (_x2_f, _x2_q, out_2b) = enqueue_nosync(&multibatch_12);
+        let (_x3_f, _x3_q, out_3b) = enqueue_nosync(&multibatch3_12);
+        stream.synchronize().expect("sync back-to-back");
+        assert_bit_exact("nosync back-to-back 1-batch n=12", &ref_n12, &read_f32s(&out_1b, 12 * hidden));
+        assert_bit_exact("nosync back-to-back 2-batch n=12", &ref_multibatch_12, &read_f32s(&out_2b, 12 * hidden));
+        assert_bit_exact("nosync back-to-back 3-batch n=12", &ref_multibatch3_12, &read_f32s(&out_3b, 12 * hidden));
+
+        // Verify deferred async TimingEvent calibration harvested positive H2D time.
+        store
+            .finish_decode_after_sync(&stream)
+            .expect("harvest async stage timings");
+        assert!(
+            store.report().physical_reload_us_total > 0,
+            "async CalibTiming must harvest positive PCIe reload microseconds"
+        );
 
         // Scenario E: compaction -> full restoration -> 0-ULP exact continuation + graph re-enabled.
         let restore_plan = store.plan(
@@ -4238,6 +4658,7 @@ mod tests {
             .expect("restore");
         assert!(r_err.is_none() && r_mig.layers_changed > 0);
         assert!(!store.any_compacted(), "store must be uncompacted after restore");
+        assert_eq!(store.staging_vram_bytes(), 0, "staging VRAM must be 0 after full restore");
         assert!(
             !store.disables_graph(),
             "CUDA Graph must re-enable after full restoration"

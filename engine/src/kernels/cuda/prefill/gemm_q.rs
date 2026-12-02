@@ -1218,7 +1218,11 @@ fn write_ints(
     for &v in ints {
         bytes.extend_from_slice(&v.to_ne_bytes());
     }
-    range.buffer().write_at(stream, range.offset(), &bytes)
+    // `bytes` is a pageable host `Vec<u8>`: `cudaMemcpyAsync` consumes pageable sources
+    // before returning without needing a blocking `cudaStreamSynchronize`.
+    range
+        .buffer()
+        .write_at_enqueue(stream, range.offset(), &bytes)
 }
 
 impl<'b> GemmQIds<'b> {

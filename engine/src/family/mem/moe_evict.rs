@@ -586,6 +586,12 @@ impl MoeEvictController {
     pub(crate) fn record_physical_reload(&mut self, bytes: u64, elapsed_us: u64) {
         self.physical_reloads_total = self.physical_reloads_total.saturating_add(1);
         self.physical_reload_bytes_total = self.physical_reload_bytes_total.saturating_add(bytes);
+        self.record_pcie_timing_sample(bytes, elapsed_us);
+    }
+
+    /// Feeds a deferred GPU-timed PCIe transfer sample harvested asynchronously after an earlier
+    /// `record_physical_reload(bytes, 0)` enqueue, without double-counting reload count or bytes.
+    pub(crate) fn record_pcie_timing_sample(&mut self, bytes: u64, elapsed_us: u64) {
         self.physical_reload_us_total = self.physical_reload_us_total.saturating_add(elapsed_us);
         if bytes == 0 || elapsed_us == 0 {
             return;
@@ -1978,5 +1984,30 @@ mod tests {
         );
         ctrl3.commit_plan(&p_all);
         assert_eq!(ctrl3.potential_reclaimable_bytes(), 64 << 20);
+    }
+
+    #[test]
+    fn deferred_pcie_timing_sample_calibrates_ewma_without_double_counting() {
+        let geom = MoeHeatGeometry::with_default_granule(4, 32, 4, 2 << 20, 10_880);
+        let mut ctrl = MoeEvictController::new(geom, MoeEvictConfig::default()).expect("ctrl");
+        let gb_before = ctrl.report().observed_pcie_gb_s;
+        // Enqueue 16 MB async reload with deferred timing (0 us initially).
+        ctrl.record_physical_reload(16_000_000, 0);
+        let mid = ctrl.report();
+        assert_eq!(mid.physical_reloads_total, 1);
+        assert_eq!(mid.physical_reload_bytes_total, 16_000_000);
+        assert_eq!(mid.physical_reload_us_total, 0);
+        assert_eq!(mid.observed_pcie_gb_s, gb_before);
+        // Deferred harvest of 800 us -> 20 GB/s sample without double-counting reloads or bytes.
+        ctrl.record_pcie_timing_sample(16_000_000, 800);
+        let after = ctrl.report();
+        assert_eq!(after.physical_reloads_total, 1);
+        assert_eq!(after.physical_reload_bytes_total, 16_000_000);
+        assert_eq!(after.physical_reload_us_total, 800);
+        assert!(
+            after.observed_pcie_gb_s > gb_before,
+            "20 GB/s sample must nudge EWMA above default {gb_before} GB/s (got {})",
+            after.observed_pcie_gb_s
+        );
     }
 }
