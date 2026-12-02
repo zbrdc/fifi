@@ -1,12 +1,12 @@
 # Shared Execution Integration Ledger
 
 - **Original baseline commit**: `5d611b2b7` (`refactor(residency): the residency manager reads cgroup boundedness through HostFacts`)
-- **Reconciled mainline base**: `b0a52aa09` (`feat(session_park): generalize SessionParkStore for mixed Global/LocalWindow visits and ConvOnly state`, including `5c27e7a97`..`551dba6a2` and `45a49a33f`..`b0a52aa09`)
-- **Reconciled Wave 1 integration branch**: `task/program1-reconciled` (`f867d3d29`, `245e6b7cb`, `d2bfcb5af`, `22e5d6686`, plus post-audit & `b0a52aa09` reconciliation commit)
+- **Reconciled mainline base**: `245e3c61b7` (`c3c7926e0` + `bae6711d0` Inkling-2/q8_1 decode & `kv_disk` F3d cost-model shadow telemetry through `245e3c61b7`)
+- **Reconciled Wave 1 integration branch**: `task/program1-reconciled` (API/grammar, shared execution docs, tenant isolation & `.slab` sweep, audit closure, FlashNext `source_plan` fix, and `FIFI_*` switch audit)
 - **Companion design document**: [Shared execution architecture blueprint](../explanation/shared-execution-architecture-blueprint.md)
-- **Related status & reference docs**: [Current status](../explanation/status.md), [Prefix reuse](../explanation/prefix-reuse.md), [Memory planning](../explanation/memory.md), [HTTP API](../reference/http-api.md)
+- **Related status & reference docs**: [Current status](../explanation/status.md), [Prefix reuse](../explanation/prefix-reuse.md), [Memory planning](../explanation/memory.md), [HTTP API](../reference/http-api.md), [Optimization switches and promotion audit](optimization-switches-audit.md)
 
-This reference tracks the eleven convergence tracks across Waves 1–5, mainline landings up to `b0a52aa09`, the reconciled Wave 1 integration stack & deep audit fixes, RTX 3090 concurrency measurements, and `arch_ratchet.py` / `qual_inventory.py` accounting.
+This reference tracks the eleven convergence tracks across Waves 1–5, mainline landings up to `245e3c61b7`, the reconciled Wave 1 integration stack & deep audit fixes, RTX 3090 concurrency measurements, and `arch_ratchet.py` / `qual_inventory.py` accounting.
 
 Status vocabulary per `AGENTS.md`: **merged** | **implemented** | **production-wired** | **enabled-by-default** | **measured** | **qualified** | **staged** (`dead_code` / test-only).
 
@@ -127,9 +127,10 @@ All Bolt E4B runs executed cleanly via `$HOME/bin/fifi-gpu-run --vram-gib 14` wi
 
 ---
 
-## 4. Architecture Ratchet & Inventory Accounting (`task/program1-reconciled` on `13c320b43`)
+## 4. Architecture Ratchet & Inventory Accounting (`task/program1-reconciled` on `245e3c61b7`)
 
-After rebasing onto `13c320b43` (`b09637841` retired `CardHost` onto `PooledStepHost<CardDevice>`, `e4b1d75e4` reconciled mainline budgets, and `bba7d73f4` updated `qual_facts.json`):
+After rebasing onto `245e3c61b7` (`b09637841` retired `CardHost` onto `PooledStepHost<CardDevice>`, `4b6158601` promoted Inkling 2 Mini 256K Metal on M4 Max, `96388926d` added async cold-expert replacement, `25368b80c` added elastic workspace reclaim and default-on partial resident attention, `c3c7926e0` promoted CPU greedy blocks & Q8g F16C, `bae6711d0` enabled automatic Inkling-2 batched streaming + q8_1 decode precision, and `245e3c61b7` added F3d NVMe cost modeling & Honeycomb shadow telemetry):
 - Zero `executor_ops_impl` ratchet violations remain (`CardHost` retired upstream; remaining family executors implement `ExecutorOps::set_tenant_scope`).
-- Four child-tree budgets reflect explicit one-line `set_tenant_scope` additions in `scripts/arch_budget.json`: `qwen36` (`37,371`), `flash_next` (`29,010`), `flint` (`7,303`), `gemma4` (`6,132`); all 8 other child trees sit at exact `13c320b43` baseline budgets.
+- Child-tree budgets in `scripts/arch_budget.json` reflect reconciled `245e3c61b7` baselines plus Wave 1 additions: `qwen36` (`37,436`), `flash_next` (`29,078`), `flint` (`7,633`), `gemma4` (`6,708`), `inkling2` (`30,584`), `raon1` (`3,605`), and `qwen_cuda` (`3,067`); all 5 other child trees sit at mainline baselines.
+- `flash_next::cuda::moe_block::source_plan` (`engine/src/family/qwen/flash_next/cuda/moe_block.rs:400`) passes `top_k = 1` to `plan_pairs` for filtered single-source subsets (`source_plan_maps_sorted_positions_to_chunk_pairs` inherited failure resolved with 0 net code lines).
 - `scripts/qual_facts.json` regenerated on tip via `python3 scripts/qual_inventory.py generate`.
