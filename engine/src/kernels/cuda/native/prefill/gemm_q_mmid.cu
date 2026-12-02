@@ -143,6 +143,10 @@ gemm_q_build_ids_kernel(
         count += __popc(mask);
     }
 
+    // All 32 lanes converge here; order intra-warp SMEM writes to s_slots before cross-lane reads
+    // below (on sm_70+ independent thread scheduling, __shfl*_sync does not fence shared memory).
+    __syncwarp(0xFFFFFFFFu);
+
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         prev_count += __shfl_down_sync(0xFFFFFFFFu, prev_count, off);

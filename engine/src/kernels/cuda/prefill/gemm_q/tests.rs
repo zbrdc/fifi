@@ -1404,6 +1404,195 @@ fn gemm_q_build_ids_handles_skewed_and_faulted_router_rows() {
     }
 }
 
+fn open_volta_plus(test_name: &str) -> Option<(CudaContext, DeviceStream)> {
+    if !testkit::device_present(test_name) {
+        return None;
+    }
+    let ctx = CudaContext::new().expect("cuda context");
+    let attrs = ctx.device_attributes().expect("device attributes");
+    if attrs.compute_capability < (7, 0) {
+        println!(
+            "SKIPPED {test_name}: cc {}.{} < 7.0 (Volta+ required)",
+            attrs.compute_capability.0, attrs.compute_capability.1
+        );
+        return None;
+    }
+    let stream = ctx.stream().expect("stream");
+    Some((ctx, stream))
+}
+
+fn make_random_distinct_router_ids(shape: GemmQIdsShape, seed: u64) -> Vec<i32> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::with_capacity(shape.total_cols());
+    let mut pool: Vec<i32> = (0..shape.n_experts as i32).collect();
+    for _ in 0..shape.m {
+        for s in 0..shape.top_k {
+            let pick = s + (rng.next_u64() as usize % (shape.n_experts - s));
+            pool.swap(s, pick);
+            out.push(pool[s]);
+        }
+    }
+    out
+}
+
+#[test]
+fn gemm_q_build_ids_matches_cpu_across_distributions_and_repeats() {
+    let Some((ctx, stream)) =
+        open_volta_plus("gemm_q_build_ids_matches_cpu_across_distributions_and_repeats")
+    else {
+        return;
+    };
+
+    // Cover sparse, dense (all experts hit every token), warp-boundary token counts (1, 31, 32,
+    // 33, 64, 257, 512), skewed, and randomized distributions across repeated launches.
+    let mut cases: Vec<(&str, GemmQIdsShape, Vec<i32>, usize)> = Vec::new();
+    for (name, m) in [
+        ("boundary_m1", 1),
+        ("boundary_m31", 31),
+        ("boundary_m32", 32),
+        ("boundary_m33", 33),
+        ("boundary_m64", 64),
+    ] {
+        let shape = GemmQIdsShape {
+            n_experts: 16,
+            m,
+            top_k: 4,
+        };
+        cases.push((
+            name,
+            shape,
+            make_random_distinct_router_ids(shape, 0xB1D0_0001 + m as u64),
+            4,
+        ));
+    }
+    // Sparse: 256 experts, 65 tokens, top_k=2 -> most experts get 0 or 1 hit.
+    {
+        let shape = GemmQIdsShape {
+            n_experts: 256,
+            m: 65,
+            top_k: 2,
+        };
+        cases.push((
+            "sparse_256e",
+            shape,
+            make_random_distinct_router_ids(shape, 0xB1D0_1001),
+            4,
+        ));
+    }
+    // Dense: top_k == n_experts across 257 tokens -> exercises max SMEM fill (count == m) across
+    // 9 warp-stride iterations (cross-lane SMEM RAW is exercised by the sparse/skewed/random cases).
+    {
+        let shape = GemmQIdsShape {
+            n_experts: 8,
+            m: 257,
+            top_k: 8,
+        };
+        let mut raw = Vec::with_capacity(shape.total_cols());
+        for t in 0..shape.m {
+            for s in 0..shape.top_k {
+                raw.push(((t + s) % shape.n_experts) as i32);
+            }
+        }
+        cases.push(("dense_all_hit_257", shape, raw, 8));
+    }
+    // Skewed Qwen3.6-like shape (256 experts, top_k=8, m=129) with hot/empty experts.
+    {
+        let shape = GemmQIdsShape {
+            n_experts: 256,
+            m: 129,
+            top_k: 8,
+        };
+        cases.push((
+            "skewed_256e_129m",
+            shape,
+            make_skewed_router_ids(shape, 0xB1D0_2001),
+            6,
+        ));
+    }
+    // Larger Inkling/Qwen-scale randomized routing (128 experts, m=512, top_k=8).
+    {
+        let shape = GemmQIdsShape {
+            n_experts: 128,
+            m: 512,
+            top_k: 8,
+        };
+        cases.push((
+            "random_128e_512m",
+            shape,
+            make_random_distinct_router_ids(shape, 0xB1D0_3001),
+            4,
+        ));
+    }
+
+    for (name, shape, raw_ids, repeats) in cases {
+        let (want_g, want_src1, want_dst, want_bounds, want_bits) =
+            host_guard_and_sort(shape, &raw_ids);
+        assert_eq!(want_bits, 0, "{name}: expected valid routing rows");
+
+        let tc = shape.total_cols();
+        let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&raw_ids));
+        let ids_g_buf = testkit::upload_filled(&ctx, 0xA5, (tc + CANARY) * 4);
+        let ids_src1_buf = testkit::upload_filled(&ctx, 0xA5, (tc + CANARY) * 4);
+        let ids_dst_buf = testkit::upload_filled(&ctx, 0xA5, (tc + CANARY) * 4);
+        let bounds_buf = testkit::upload_filled(&ctx, 0xA5, (shape.n_experts + 1 + CANARY) * 4);
+        let status_buf = testkit::upload_bytes(&ctx, &le_i32(&[0]));
+
+        for rep in 0..repeats {
+            ctx.gemm_q_build_ids(
+                &stream,
+                GemmQBuildIdsCall {
+                    shape,
+                    ids: ids_buf.range(0, tc * 4).expect("ids"),
+                    ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                    ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                    ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                    expert_bounds: bounds_buf
+                        .range(0, (shape.n_experts + 1) * 4)
+                        .expect("bounds"),
+                    status: Some(status_buf.range(0, 4).expect("status")),
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name} repeat {rep} launch failed: {e:?}"));
+            stream.synchronize().expect("sync");
+
+            let got_g = read_i32s(&ctx, &ids_g_buf, tc);
+            let got_src1 = read_i32s(&ctx, &ids_src1_buf, tc);
+            let got_dst = read_i32s(&ctx, &ids_dst_buf, tc);
+            let got_bounds = read_i32s(&ctx, &bounds_buf, shape.n_experts + 1);
+            let got_status = read_i32s(&ctx, &status_buf, 1)[0];
+            assert_eq!(got_status, 0, "{name} repeat {rep}: unexpected status");
+            assert_eq!(got_g, want_g, "{name} repeat {rep}: ids_g mismatch");
+            assert_eq!(got_dst, want_dst, "{name} repeat {rep}: ids_dst mismatch");
+            assert_eq!(
+                got_src1, want_src1,
+                "{name} repeat {rep}: ids_src1 mismatch"
+            );
+            assert_eq!(
+                got_bounds, want_bounds,
+                "{name} repeat {rep}: expert_bounds mismatch"
+            );
+            for (pos, &slot) in got_dst.iter().enumerate() {
+                assert_eq!(
+                    got_src1[slot as usize], pos as i32,
+                    "{name} repeat {rep}: inverse map broken at pos={pos}, slot={slot}"
+                );
+            }
+        }
+        for (buf_name, buf, len) in [
+            ("ids_g", &ids_g_buf, tc * 4),
+            ("ids_src1", &ids_src1_buf, tc * 4),
+            ("ids_dst", &ids_dst_buf, tc * 4),
+            ("bounds", &bounds_buf, (shape.n_experts + 1) * 4),
+        ] {
+            let tail = testkit::read_bytes(&ctx, buf, len + CANARY * 4).split_off(len);
+            assert!(
+                tail.iter().all(|&b| b == 0xA5),
+                "{name} {buf_name} canary corrupted"
+            );
+        }
+    }
+}
+
 #[test]
 fn gemm_q_mmid_all_five_types_match_fp64_reference_and_canaries() {
     let Some((ctx, stream, _fixup, _fixup_bytes, _nsm)) =
