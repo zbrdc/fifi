@@ -1,0 +1,1161 @@
+//! Shared transactional residency-transition mechanics across model families.
+//!
+//! Coordinates physical KV resizing, elastic prefill-workspace reclamation, and Arm J
+//! whole-layer ↔ adaptive-cache rebalancing while preserving existing ownership boundaries:
+//! - [`PhaseResidencyController`] and [`ProgressiveKvPolicy`] own all policy decisions.
+//! - [`ResourceCostEstimator`] and [`MemoryHeadroomInput`] (`ResourceLedger`) own cost prediction
+//!   and physical admission checks.
+//! - Family/step backends implement [`ResidencyTransitionTarget`] to perform narrow, atomic device
+//!   operations without duplicating transition orchestration or rollback logic.
+//!
+//! Every transition enforces five transactional invariants:
+//! 1. Reserve sufficient physical capacity before modifying live state.
+//! 2. Synchronize outstanding device readers before releasing workspace, clearing cache, resizing
+//!    KV rings, or mutating expert residency.
+//! 3. Preserve numerical precision independently of residency (enforced by shared kernels).
+//! 4. Publish new controller mode and promoted-layer sets only after all mutations succeed.
+//! 5. Recover safely from allocation failure, transfer interruption, or cancellation by rolling
+//!    back partial promotions and restoring disposable caches without leaking VRAM.
+
+use std::time::Instant;
+
+use crate::EngError;
+use crate::family::mem::phase_residency::{PhaseResidencyController, ResidencyMode, WorkloadTurn};
+use crate::family::mem::resource_cost::{
+    CalibrationConfidence, MemoryHeadroomInput, OperationCostEstimate, PcieLinkState,
+    ResourceCostEstimator,
+};
+
+/// Planned progressive KV growth parameters returned by a backend before any mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvGrowthPlan {
+    pub(crate) target_context: usize,
+    pub(crate) delta_bytes: u64,
+    pub(crate) one_visit_bytes: u64,
+}
+
+/// Completed physical KV resize (growth or contraction) reported by a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvResizeOutcome {
+    pub(crate) old_context: usize,
+    pub(crate) new_context: usize,
+    pub(crate) old_bytes: u64,
+    pub(crate) new_bytes: u64,
+    pub(crate) global_visits: usize,
+    pub(crate) min_free_bytes: u64,
+}
+
+/// Completed whole-layer promotion reported by a backend for `PrefillWholeLayer`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WholeLayerPromotionOutcome {
+    pub(crate) promoted_layers: Vec<u32>,
+    pub(crate) bytes_migrated: u64,
+    pub(crate) min_free_bytes: u64,
+    pub(crate) pinned_dma: bool,
+}
+
+/// Shared runtime state accompanying a [`PhaseResidencyController`].
+///
+/// Tracks only the live promoted layer set and wall-clock reference timestamp; all policy and
+/// EWMA state remains inside [`PhaseResidencyController`].
+pub(crate) struct PhaseTransitionRuntime {
+    pub(crate) controller: PhaseResidencyController,
+    pub(crate) promoted_layers: Vec<u32>,
+    pub(crate) started_at: Instant,
+}
+
+impl PhaseTransitionRuntime {
+    pub(crate) fn new(controller: PhaseResidencyController) -> Self {
+        Self {
+            controller,
+            promoted_layers: Vec::new(),
+            started_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn current_mode(&self) -> ResidencyMode {
+        self.controller.current_mode()
+    }
+
+    pub(crate) fn elapsed_secs(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    pub(crate) fn remove_evicted_layers(&mut self, evicted: &[u32]) {
+        if !evicted.is_empty() {
+            self.promoted_layers.retain(|l| !evicted.contains(l));
+        }
+    }
+
+    pub(crate) fn observe_throughput(&mut self, is_prefill: bool, tokens: usize, elapsed_ms: f64) {
+        if tokens == 0 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return;
+        }
+        let tok_s = (tokens as f64) / (elapsed_ms / 1_000.0);
+        let mode = self.controller.current_mode();
+        if is_prefill {
+            self.controller.observe_throughput(mode, Some(tok_s), None);
+        } else {
+            self.controller.observe_throughput(mode, None, Some(tok_s));
+        }
+    }
+}
+
+/// Structured receipt emitted after a transactional progressive KV growth.
+#[derive(Clone, Debug)]
+pub(crate) struct KvGrowthReceipt {
+    pub(crate) resize: KvResizeOutcome,
+    pub(crate) populated_tokens: usize,
+    pub(crate) cleared_cache_bytes: u64,
+    pub(crate) cleared_cache_slots: usize,
+    pub(crate) released_workspace_bytes: u64,
+    pub(crate) new_cache_bytes: u64,
+    pub(crate) new_cache_slots: usize,
+    pub(crate) evicted_whole_layers: Vec<u32>,
+    pub(crate) ledger_steady_fits: Option<bool>,
+    pub(crate) ledger_peak_fits: Option<bool>,
+    pub(crate) free_after_bytes: u64,
+    pub(crate) elapsed_ms: f64,
+}
+
+/// Structured receipt emitted after a transactional `DecodeAdaptiveCache -> PrefillWholeLayer` promotion.
+#[derive(Clone, Debug)]
+pub(crate) struct PrefillPromotionReceipt {
+    pub(crate) fresh_prefill_tokens: usize,
+    pub(crate) expected_savings_ms: f64,
+    pub(crate) promoted_layers: Vec<u32>,
+    pub(crate) total_whole_layers: usize,
+    pub(crate) bytes_migrated: u64,
+    pub(crate) pinned_dma: bool,
+    pub(crate) released_workspace_bytes: u64,
+    pub(crate) cleared_cache_bytes: u64,
+    pub(crate) cleared_cache_slots: usize,
+    pub(crate) new_cache_bytes: u64,
+    pub(crate) new_cache_slots: usize,
+    pub(crate) min_free_bytes: u64,
+    pub(crate) free_after_bytes: u64,
+    pub(crate) elapsed_ms: f64,
+    pub(crate) est_latency_ms: f64,
+    pub(crate) est_conservative_ms: f64,
+    pub(crate) est_energy_j: f64,
+    pub(crate) est_confidence: f64,
+    pub(crate) ledger_steady_fits: bool,
+    pub(crate) ledger_peak_fits: bool,
+    pub(crate) pcie_link: Option<PcieLinkState>,
+    pub(crate) pcie_link_changed: bool,
+}
+
+/// Combined result of a coordinated prefill residency preparation pass.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PrefillTransitionOutcome {
+    pub(crate) kv_growth: Option<KvGrowthReceipt>,
+    pub(crate) promotion: Option<PrefillPromotionReceipt>,
+}
+
+impl PrefillTransitionOutcome {
+    pub(crate) fn any_changed(&self) -> bool {
+        self.kv_growth.is_some() || self.promotion.is_some()
+    }
+}
+
+/// Structured receipt emitted after a transactional `PrefillWholeLayer -> DecodeAdaptiveCache` demotion.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodeDemotionReceipt {
+    pub(crate) expected_decode_tokens: usize,
+    pub(crate) expected_savings_ms: f64,
+    pub(crate) evicted_layers: Vec<u32>,
+    pub(crate) total_whole_layers: usize,
+    pub(crate) freed_whole_bytes: u64,
+    pub(crate) released_workspace_bytes: u64,
+    pub(crate) new_cache_bytes: u64,
+    pub(crate) new_cache_slots: usize,
+    pub(crate) preseeded_experts: usize,
+    pub(crate) preseeded_bytes: u64,
+    pub(crate) preseed_ms: f64,
+    pub(crate) free_after_bytes: u64,
+    pub(crate) elapsed_ms: f64,
+    pub(crate) est_latency_ms: f64,
+    pub(crate) est_energy_j: f64,
+    pub(crate) ledger_steady_fits: bool,
+    pub(crate) ledger_peak_fits: bool,
+}
+
+/// Structured receipt emitted after a transactional reset / progressive KV contraction.
+#[derive(Clone, Debug)]
+pub(crate) struct ResetContractionReceipt {
+    pub(crate) resize: KvResizeOutcome,
+    pub(crate) released_workspace_bytes: u64,
+    pub(crate) new_cache_bytes: u64,
+    pub(crate) new_cache_slots: usize,
+    pub(crate) free_after_bytes: u64,
+    pub(crate) elapsed_ms: f64,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+impl KvGrowthReceipt {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "from_tokens": self.resize.old_context,
+            "to_tokens": self.resize.new_context,
+            "populated_tokens": self.populated_tokens,
+            "old_kv_bytes": self.resize.old_bytes,
+            "new_kv_bytes": self.resize.new_bytes,
+            "delta_kv_bytes": self.resize.new_bytes.saturating_sub(self.resize.old_bytes),
+            "global_visits": self.resize.global_visits,
+            "cleared_cache_bytes": self.cleared_cache_bytes,
+            "cleared_cache_slots": self.cleared_cache_slots,
+            "released_workspace_bytes": self.released_workspace_bytes,
+            "new_cache_bytes": self.new_cache_bytes,
+            "new_cache_slots": self.new_cache_slots,
+            "evicted_whole_layers": self.evicted_whole_layers,
+            "ledger_steady_fits": self.ledger_steady_fits,
+            "ledger_peak_fits": self.ledger_peak_fits,
+            "min_free_bytes": self.resize.min_free_bytes,
+            "free_after_bytes": self.free_after_bytes,
+            "elapsed_ms": round1(self.elapsed_ms),
+        })
+    }
+}
+
+impl PrefillPromotionReceipt {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "from": "DecodeAdaptiveCache",
+            "to": "PrefillWholeLayer",
+            "fresh_prefill_tokens": self.fresh_prefill_tokens,
+            "expected_savings_ms": round1(self.expected_savings_ms),
+            "promoted_layers": self.promoted_layers,
+            "total_whole_layers": self.total_whole_layers,
+            "bytes_migrated": self.bytes_migrated,
+            "pinned_dma": self.pinned_dma,
+            "released_workspace_bytes": self.released_workspace_bytes,
+            "cleared_cache_bytes": self.cleared_cache_bytes,
+            "cleared_cache_slots": self.cleared_cache_slots,
+            "new_cache_bytes": self.new_cache_bytes,
+            "new_cache_slots": self.new_cache_slots,
+            "min_free_bytes": self.min_free_bytes,
+            "free_after_bytes": self.free_after_bytes,
+            "elapsed_ms": round1(self.elapsed_ms),
+            "est_latency_ms": round1(self.est_latency_ms),
+            "est_conservative_ms": round1(self.est_conservative_ms),
+            "est_energy_j": round2(self.est_energy_j),
+            "est_confidence": round2(self.est_confidence),
+            "ledger_steady_fits": self.ledger_steady_fits,
+            "ledger_peak_fits": self.ledger_peak_fits,
+            "pcie_link_gen": self.pcie_link.map(|l| l.generation),
+            "pcie_link_width": self.pcie_link.map(|l| l.width),
+            "pcie_link_changed": self.pcie_link_changed,
+        })
+    }
+}
+
+impl DecodeDemotionReceipt {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "from": "PrefillWholeLayer",
+            "to": "DecodeAdaptiveCache",
+            "expected_decode_tokens": self.expected_decode_tokens,
+            "expected_savings_ms": round1(self.expected_savings_ms),
+            "evicted_layers": self.evicted_layers,
+            "total_whole_layers": self.total_whole_layers,
+            "freed_whole_bytes": self.freed_whole_bytes,
+            "released_workspace_bytes": self.released_workspace_bytes,
+            "new_cache_bytes": self.new_cache_bytes,
+            "new_cache_slots": self.new_cache_slots,
+            "preseeded_experts": self.preseeded_experts,
+            "preseeded_bytes": self.preseeded_bytes,
+            "preseed_ms": round1(self.preseed_ms),
+            "free_after_bytes": self.free_after_bytes,
+            "elapsed_ms": round1(self.elapsed_ms),
+            "est_latency_ms": round1(self.est_latency_ms),
+            "est_energy_j": round2(self.est_energy_j),
+            "ledger_steady_fits": self.ledger_steady_fits,
+            "ledger_peak_fits": self.ledger_peak_fits,
+        })
+    }
+}
+
+impl ResetContractionReceipt {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "from_tokens": self.resize.old_context,
+            "to_tokens": self.resize.new_context,
+            "freed_kv_bytes": self.resize.old_bytes.saturating_sub(self.resize.new_bytes),
+            "new_kv_bytes": self.resize.new_bytes,
+            "released_workspace_bytes": self.released_workspace_bytes,
+            "new_cache_bytes": self.new_cache_bytes,
+            "new_cache_slots": self.new_cache_slots,
+            "free_after_bytes": self.free_after_bytes,
+            "elapsed_ms": round1(self.elapsed_ms),
+        })
+    }
+}
+
+/// Narrow backend operations required by the shared transactional transition drivers.
+pub(crate) trait ResidencyTransitionTarget {
+    fn free_device_bytes(&self) -> Result<u64, EngError>;
+    fn device_headroom_bytes(&self) -> Result<u64, EngError>;
+    fn memory_headroom_input(
+        &self,
+        reclaimable_bytes: u64,
+        transient_peak_bytes: u64,
+    ) -> Result<MemoryHeadroomInput, EngError>;
+    fn resident_expert_bytes(&self) -> u64;
+    fn estimated_cache_bytes(&self) -> u64;
+    fn total_whole_layers(&self) -> usize;
+
+    /// Waits for all outstanding device readers before releasing workspace, clearing caches,
+    /// resizing KV rings, or evicting/promoting expert layers.
+    fn synchronize_readers(&mut self, operation: &'static str) -> Result<(), EngError>;
+    /// Captures live adaptive-cache warmth before clearing disposable cache slots.
+    fn snapshot_warmth(&mut self);
+    /// Releases retained transient prefill workspace buffers and returns reclaimed bytes.
+    fn release_transient_workspace(&mut self) -> u64;
+    /// Clears disposable adaptive expert cache slots and returns `(freed_bytes, freed_slots)`.
+    fn clear_disposable_cache(&mut self) -> (u64, usize);
+    /// Rebuilds disposable adaptive expert cache slots from remaining headroom.
+    fn refill_disposable_cache(&mut self) -> Result<(u64, usize), EngError>;
+
+    /// Plans progressive KV growth for `needed_tokens` without modifying device state.
+    fn plan_kv_growth(&self, needed_tokens: usize) -> Result<Option<KvGrowthPlan>, EngError>;
+    /// Evicts lowest-priority whole layers until `free_device_bytes() >= required_free`
+    /// (retaining at least one core layer). Returns evicted layer IDs.
+    fn evict_whole_layers_for_headroom(&mut self, required_free: u64)
+    -> Result<Vec<u32>, EngError>;
+    /// Physically resizes KV rings preserving `[0..populated_tokens]`.
+    fn resize_physical_kv(
+        &mut self,
+        target_context: usize,
+        populated_tokens: usize,
+        swap_floor_bytes: u64,
+    ) -> Result<KvResizeOutcome, EngError>;
+    /// Contracts physical KV rings back to the initial rung on an empty reset, if configured.
+    fn contract_physical_kv_to_initial(&mut self) -> Result<Option<KvResizeOutcome>, EngError>;
+
+    /// Promotes cold whole layers into remaining headroom for `PrefillWholeLayer`.
+    /// On error or cancellation, returns `(partially_promoted_layers, err)` so the shared driver
+    /// can roll back every partially promoted layer and restore the disposable cache cleanly.
+    fn promote_whole_layers(
+        &mut self,
+        headroom_bytes: u64,
+    ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)>;
+    /// Evicts the specified whole layers (zero host writeback) and returns freed bytes.
+    fn evict_whole_layers(&mut self, layers: &[u32]) -> u64;
+    /// Optional hot-expert pre-seeding on `I -> H` when `effective_preseed_fraction > 0`.
+    /// Returns `(preseeded_experts, preseeded_bytes, preseed_ms)`.
+    fn preseed_decode_cache(
+        &mut self,
+        _fraction: f64,
+        _new_cache_bytes: u64,
+    ) -> Result<(usize, u64, f64), EngError> {
+        Ok((0, 0, 0.0))
+    }
+}
+
+/// Transactionally grows progressive physical KV rings to cover `needed_tokens`.
+///
+/// Synchronizes device readers, snapshots cache warmth, releases transient workspace, clears
+/// disposable cache, evicts lowest-priority whole layers only if required for headroom, and
+/// restores the disposable cache cleanly if the resize fails.
+pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
+    runtime: Option<&mut PhaseTransitionRuntime>,
+    target: &mut T,
+    populated_tokens: usize,
+    needed_tokens: usize,
+    refill_after: bool,
+) -> Result<Option<KvGrowthReceipt>, EngError> {
+    let Some(plan) = target.plan_kv_growth(needed_tokens)? else {
+        return Ok(None);
+    };
+    let t0 = Instant::now();
+    let headroom = target.device_headroom_bytes()?;
+    let swap_floor = headroom.saturating_sub(plan.one_visit_bytes).max(128 << 20);
+    target.synchronize_readers("residency_kv_growth_sync")?;
+    target.snapshot_warmth();
+    let released_workspace_bytes = target.release_transient_workspace();
+    let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
+
+    let kv_adm = target
+        .memory_headroom_input(
+            target.resident_expert_bytes(),
+            plan.one_visit_bytes.saturating_add(headroom),
+        )
+        .ok()
+        .map(|h| {
+            let est = OperationCostEstimate {
+                expected_latency_ms: 0.0,
+                conservative_latency_ms: 0.0,
+                expected_energy_j: 0.0,
+                physical_memory_bytes: plan.delta_bytes,
+                temporary_peak_memory_bytes: plan.delta_bytes.saturating_add(plan.one_visit_bytes),
+                transfer_bytes: 0,
+                expected_future_savings_ms: 0.0,
+                confidence: CalibrationConfidence::default(),
+                measurement_age_secs: 0.0,
+            };
+            ResourceCostEstimator::check_memory_admission(&est, h)
+        });
+
+    let required_free = plan.delta_bytes.saturating_add(headroom);
+    let evicted_whole_layers = if target.free_device_bytes()? < required_free {
+        target.evict_whole_layers_for_headroom(required_free)?
+    } else {
+        Vec::new()
+    };
+    if let Some(rt) = runtime {
+        rt.remove_evicted_layers(&evicted_whole_layers);
+    }
+
+    let resize = match target.resize_physical_kv(plan.target_context, populated_tokens, swap_floor)
+    {
+        Ok(r) => r,
+        Err(err) => {
+            // Roll back disposable cache so serving can proceed cleanly at the previous rung.
+            let _ = target.refill_disposable_cache();
+            return Err(err);
+        }
+    };
+    let (new_cache_bytes, new_cache_slots) = if refill_after {
+        target.refill_disposable_cache()?
+    } else {
+        (0, 0)
+    };
+    let free_after_bytes = target.free_device_bytes().unwrap_or(0);
+    Ok(Some(KvGrowthReceipt {
+        resize,
+        populated_tokens,
+        cleared_cache_bytes,
+        cleared_cache_slots,
+        released_workspace_bytes,
+        new_cache_bytes,
+        new_cache_slots,
+        evicted_whole_layers,
+        ledger_steady_fits: kv_adm.map(|a| a.steady_state_fits),
+        ledger_peak_fits: kv_adm.map(|a| a.temporary_peak_fits),
+        free_after_bytes,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    }))
+}
+
+/// Coordinates progressive KV growth and Arm J `DecodeAdaptiveCache -> PrefillWholeLayer`
+/// promotion in one transactional pass, avoiding redundant cache refill/clear cycles.
+///
+/// If promotion fails or is interrupted mid-transfer, every partially promoted layer from this
+/// transaction is evicted, the disposable cache is rebuilt, and controller mode remains unchanged.
+pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
+    mut runtime: Option<&mut PhaseTransitionRuntime>,
+    target: &mut T,
+    populated_tokens: usize,
+    needed_tokens: usize,
+    total_fresh_prefill_tokens: usize,
+    pcie_link: Option<PcieLinkState>,
+) -> Result<PrefillTransitionOutcome, EngError> {
+    let free_now = target.free_device_bytes()?;
+    let turn = WorkloadTurn {
+        fresh_prefill_tokens: total_fresh_prefill_tokens,
+        decode_tokens: 0,
+        cold_storage: false,
+    };
+    let mut pcie_link_changed = false;
+    let eval = if let Some(rt) = runtime.as_deref_mut() {
+        if let Some(link) = pcie_link {
+            pcie_link_changed = rt.controller.observe_pcie_link(link);
+        }
+        if rt.current_mode() == ResidencyMode::DecodeAdaptiveCache {
+            let now_secs = rt.elapsed_secs();
+            let headroom = target
+                .memory_headroom_input(target.estimated_cache_bytes(), 0)
+                .ok();
+            headroom.map(|h| {
+                rt.controller
+                    .evaluate_with_cost_estimator(turn, h, now_secs)
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let want_promote = eval.as_ref().is_some_and(|(d, _, _)| d.switched);
+
+    let kv_growth = execute_kv_growth(
+        runtime.as_deref_mut(),
+        target,
+        populated_tokens,
+        needed_tokens,
+        !want_promote,
+    )?;
+    if !want_promote {
+        return Ok(PrefillTransitionOutcome {
+            kv_growth,
+            promotion: None,
+        });
+    }
+    let Some(rt) = runtime else {
+        return Ok(PrefillTransitionOutcome {
+            kv_growth,
+            promotion: None,
+        });
+    };
+
+    let t0 = Instant::now();
+    let headroom = target.device_headroom_bytes()?;
+    target.synchronize_readers("residency_prefill_promote_sync")?;
+    target.snapshot_warmth();
+    let released_workspace_bytes = target.release_transient_workspace();
+    let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
+
+    let outcome = match target.promote_whole_layers(headroom) {
+        Ok(o) => o,
+        Err((partial_promoted, err)) => {
+            // Transactional rollback: synchronize, drop any partially promoted layers, and
+            // rebuild the disposable cache while leaving controller mode untouched.
+            let _ = target.synchronize_readers("residency_prefill_rollback_sync");
+            if !partial_promoted.is_empty() {
+                let _ = target.evict_whole_layers(&partial_promoted);
+            }
+            let _ = target.refill_disposable_cache();
+            return Err(err);
+        }
+    };
+
+    let (new_cache_bytes, new_cache_slots) = target.refill_disposable_cache()?;
+    if outcome.promoted_layers.is_empty() {
+        return Ok(PrefillTransitionOutcome {
+            kv_growth,
+            promotion: None,
+        });
+    }
+
+    // Publish mode and promoted layers only after all transfers and cache refill succeed.
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let now_secs = rt.elapsed_secs();
+    let decision = rt.controller.step_turn(turn, free_now);
+    if outcome.bytes_migrated > 0 {
+        rt.controller.observe_migration_bandwidth_at(
+            outcome.bytes_migrated,
+            elapsed_ms,
+            false,
+            now_secs,
+        );
+    }
+    rt.promoted_layers
+        .extend_from_slice(&outcome.promoted_layers);
+    let free_after_bytes = target.free_device_bytes().unwrap_or(0);
+    let (est_latency_ms, est_conservative_ms, est_energy_j, est_confidence, steady_fits, peak_fits) =
+        eval.map(|(_, e, a)| {
+            (
+                e.expected_latency_ms,
+                e.conservative_latency_ms,
+                e.expected_energy_j,
+                e.confidence.score,
+                a.steady_state_fits,
+                a.temporary_peak_fits,
+            )
+        })
+        .unwrap_or((0.0, 0.0, 0.0, 0.0, true, true));
+
+    Ok(PrefillTransitionOutcome {
+        kv_growth,
+        promotion: Some(PrefillPromotionReceipt {
+            fresh_prefill_tokens: total_fresh_prefill_tokens,
+            expected_savings_ms: decision.expected_savings_ms,
+            promoted_layers: outcome.promoted_layers,
+            total_whole_layers: target.total_whole_layers(),
+            bytes_migrated: outcome.bytes_migrated,
+            pinned_dma: outcome.pinned_dma,
+            released_workspace_bytes,
+            cleared_cache_bytes,
+            cleared_cache_slots,
+            new_cache_bytes,
+            new_cache_slots,
+            min_free_bytes: outcome.min_free_bytes,
+            free_after_bytes,
+            elapsed_ms,
+            est_latency_ms,
+            est_conservative_ms,
+            est_energy_j,
+            est_confidence,
+            ledger_steady_fits: steady_fits,
+            ledger_peak_fits: peak_fits,
+            pcie_link,
+            pcie_link_changed,
+        }),
+    })
+}
+
+/// Transactionally demotes `PrefillWholeLayer -> DecodeAdaptiveCache`, reclaiming transient
+/// workspace, rebuilding the disposable adaptive cache, and optionally pre-seeding hot experts.
+pub(crate) fn execute_decode_transition<T: ResidencyTransitionTarget>(
+    runtime: &mut PhaseTransitionRuntime,
+    target: &mut T,
+    expected_decode_tokens: usize,
+) -> Result<Option<DecodeDemotionReceipt>, EngError> {
+    if runtime.current_mode() != ResidencyMode::PrefillWholeLayer {
+        return Ok(None);
+    }
+    let free_now = target.free_device_bytes()?;
+    let turn = WorkloadTurn {
+        fresh_prefill_tokens: 0,
+        decode_tokens: expected_decode_tokens.max(1),
+        cold_storage: false,
+    };
+    let now_secs = runtime.elapsed_secs();
+    let headroom = target.memory_headroom_input(target.resident_expert_bytes(), 0)?;
+    let (eval_dec, est, adm) = runtime
+        .controller
+        .evaluate_with_cost_estimator(turn, headroom, now_secs);
+    if !eval_dec.switched {
+        return Ok(None);
+    }
+
+    let t0 = Instant::now();
+    target.synchronize_readers("residency_decode_demote_sync")?;
+    let evicted_layers = std::mem::take(&mut runtime.promoted_layers);
+    let freed_whole_bytes = target.evict_whole_layers(&evicted_layers);
+    let released_workspace_bytes = target.release_transient_workspace();
+    let (new_cache_bytes, new_cache_slots) = match target.refill_disposable_cache() {
+        Ok(pair) => pair,
+        Err(err) => {
+            // Whole layers are already evicted on device; keep controller mode synchronized with
+            // physical state before returning the error.
+            runtime
+                .controller
+                .force_mode(ResidencyMode::DecodeAdaptiveCache);
+            return Err(err);
+        }
+    };
+
+    let preseed_frac = runtime.controller.effective_preseed_fraction(
+        new_cache_bytes,
+        expected_decode_tokens,
+        runtime.elapsed_secs(),
+    );
+    // Optional pre-seeding is best-effort optimization: if an async preseed transfer fails,
+    // keep the cleanly rebuilt cache intact rather than corrupting live decode state.
+    let (preseeded_experts, preseeded_bytes, preseed_ms) = if preseed_frac > 0.0 {
+        target
+            .preseed_decode_cache(preseed_frac, new_cache_bytes)
+            .unwrap_or((0, 0, 0.0))
+    } else {
+        (0, 0, 0.0)
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let now_secs = runtime.elapsed_secs();
+    if preseeded_bytes > 0 && preseed_ms > 0.0 {
+        runtime.controller.observe_migration_bandwidth_at(
+            preseeded_bytes,
+            preseed_ms,
+            false,
+            now_secs,
+        );
+    }
+    let decision = runtime.controller.step_turn(turn, free_now);
+    let free_after_bytes = target.free_device_bytes().unwrap_or(0);
+    Ok(Some(DecodeDemotionReceipt {
+        expected_decode_tokens,
+        expected_savings_ms: decision.expected_savings_ms,
+        evicted_layers,
+        total_whole_layers: target.total_whole_layers(),
+        freed_whole_bytes,
+        released_workspace_bytes,
+        new_cache_bytes,
+        new_cache_slots,
+        preseeded_experts,
+        preseeded_bytes,
+        preseed_ms,
+        free_after_bytes,
+        elapsed_ms,
+        est_latency_ms: est.expected_latency_ms,
+        est_energy_j: est.expected_energy_j,
+        ledger_steady_fits: adm.steady_state_fits,
+        ledger_peak_fits: adm.temporary_peak_fits,
+    }))
+}
+
+/// Returns Arm J cleanly to `DecodeAdaptiveCache` on session reset/cancellation before
+/// progressive KV contraction so promoted layers never leak across requests.
+pub(crate) fn execute_reset_phase<T: ResidencyTransitionTarget>(
+    runtime: &mut PhaseTransitionRuntime,
+    target: &mut T,
+) -> Result<bool, EngError> {
+    if runtime.promoted_layers.is_empty()
+        && runtime.current_mode() == ResidencyMode::DecodeAdaptiveCache
+    {
+        return Ok(false);
+    }
+    runtime
+        .controller
+        .force_mode(ResidencyMode::DecodeAdaptiveCache);
+    let evicted = std::mem::take(&mut runtime.promoted_layers);
+    if !evicted.is_empty() {
+        let _ = target.synchronize_readers("residency_reset_sync");
+        let _ = target.evict_whole_layers(&evicted);
+        let _ = target.release_transient_workspace();
+    }
+    Ok(true)
+}
+
+/// Contracts progressive physical KV rings back to the initial rung on an empty reset and
+/// immediately returns reclaimed memory to disposable adaptive expert cache slots.
+pub(crate) fn execute_reset_contraction<T: ResidencyTransitionTarget>(
+    target: &mut T,
+) -> Result<Option<ResetContractionReceipt>, EngError> {
+    let t0 = Instant::now();
+    let Some(resize) = target.contract_physical_kv_to_initial()? else {
+        return Ok(None);
+    };
+    let released_workspace_bytes = target.release_transient_workspace();
+    let (new_cache_bytes, new_cache_slots) = target.refill_disposable_cache()?;
+    let free_after_bytes = target.free_device_bytes().unwrap_or(0);
+    Ok(Some(ResetContractionReceipt {
+        resize,
+        released_workspace_bytes,
+        new_cache_bytes,
+        new_cache_slots,
+        free_after_bytes,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::mem::phase_residency::{
+        PhaseResidencyConfig, PhaseThroughput, ResidencyGeometry, TransitionCostModel,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    struct FakeTarget {
+        total_bytes: u64,
+        free_bytes: u64,
+        headroom_bytes: u64,
+        workspace_bytes: u64,
+        cache_bytes: u64,
+        cache_slots: usize,
+        kv_context: usize,
+        initial_kv_context: usize,
+        kv_bytes: u64,
+        whole_layers: Vec<u32>,
+        layer_bytes: u64,
+        sync_calls: Vec<&'static str>,
+        warmth_snapshots: usize,
+        refill_calls: usize,
+        fail_kv_resize: bool,
+        fail_promote_after: Option<usize>,
+        fail_preseed: bool,
+        preseed_calls: usize,
+    }
+
+    impl FakeTarget {
+        fn new() -> Self {
+            let total_bytes = 6 * GIB;
+            let kv_bytes = 359 * MIB;
+            let layer_bytes = 256 * MIB;
+            let whole_layers = vec![6, 7, 8];
+            let cache_bytes = 2560 * MIB;
+            let workspace_bytes = 154 * MIB;
+            let used = kv_bytes
+                + (whole_layers.len() as u64) * layer_bytes
+                + cache_bytes
+                + workspace_bytes;
+            Self {
+                total_bytes,
+                free_bytes: total_bytes - used,
+                headroom_bytes: 512 * MIB,
+                workspace_bytes,
+                cache_bytes,
+                cache_slots: 1200,
+                kv_context: 16_384,
+                initial_kv_context: 16_384,
+                kv_bytes,
+                whole_layers,
+                layer_bytes,
+                sync_calls: Vec::new(),
+                warmth_snapshots: 0,
+                refill_calls: 0,
+                fail_kv_resize: false,
+                fail_promote_after: None,
+                fail_preseed: false,
+                preseed_calls: 0,
+            }
+        }
+    }
+
+    impl ResidencyTransitionTarget for FakeTarget {
+        fn free_device_bytes(&self) -> Result<u64, EngError> {
+            Ok(self.free_bytes)
+        }
+
+        fn device_headroom_bytes(&self) -> Result<u64, EngError> {
+            Ok(self.headroom_bytes)
+        }
+
+        fn memory_headroom_input(
+            &self,
+            reclaimable_bytes: u64,
+            transient_peak_bytes: u64,
+        ) -> Result<MemoryHeadroomInput, EngError> {
+            Ok(MemoryHeadroomInput {
+                capacity_bytes: self.total_bytes,
+                committed_physical_bytes: self.total_bytes.saturating_sub(self.free_bytes),
+                reclaimable_bytes,
+                transient_peak_bytes,
+                active_sessions: 1,
+            })
+        }
+
+        fn resident_expert_bytes(&self) -> u64 {
+            (self.whole_layers.len() as u64) * self.layer_bytes
+        }
+
+        fn estimated_cache_bytes(&self) -> u64 {
+            self.cache_bytes
+        }
+
+        fn total_whole_layers(&self) -> usize {
+            self.whole_layers.len()
+        }
+
+        fn synchronize_readers(&mut self, operation: &'static str) -> Result<(), EngError> {
+            self.sync_calls.push(operation);
+            Ok(())
+        }
+
+        fn snapshot_warmth(&mut self) {
+            self.warmth_snapshots += 1;
+        }
+
+        fn release_transient_workspace(&mut self) -> u64 {
+            let ws = std::mem::take(&mut self.workspace_bytes);
+            self.free_bytes += ws;
+            ws
+        }
+
+        fn clear_disposable_cache(&mut self) -> (u64, usize) {
+            let b = std::mem::take(&mut self.cache_bytes);
+            let s = std::mem::take(&mut self.cache_slots);
+            self.free_bytes += b;
+            (b, s)
+        }
+
+        fn refill_disposable_cache(&mut self) -> Result<(u64, usize), EngError> {
+            self.refill_calls += 1;
+            let avail = self.free_bytes.saturating_sub(self.headroom_bytes);
+            let slots = (avail / (2 * MIB)) as usize;
+            let bytes = (slots as u64) * (2 * MIB);
+            self.free_bytes -= bytes;
+            self.cache_bytes += bytes;
+            self.cache_slots += slots;
+            Ok((self.cache_bytes, self.cache_slots))
+        }
+
+        fn plan_kv_growth(&self, needed_tokens: usize) -> Result<Option<KvGrowthPlan>, EngError> {
+            if needed_tokens <= self.kv_context {
+                return Ok(None);
+            }
+            let target_context = (self.kv_context * 2).max(needed_tokens.next_power_of_two());
+            let delta_bytes = ((target_context - self.kv_context) / 16_384) as u64 * (272 * MIB);
+            Ok(Some(KvGrowthPlan {
+                target_context,
+                delta_bytes,
+                one_visit_bytes: 34 * MIB,
+            }))
+        }
+
+        fn evict_whole_layers_for_headroom(
+            &mut self,
+            required_free: u64,
+        ) -> Result<Vec<u32>, EngError> {
+            let mut evicted = Vec::new();
+            while self.whole_layers.len() > 1 && self.free_bytes < required_free {
+                if let Some(l) = self.whole_layers.pop() {
+                    self.free_bytes += self.layer_bytes;
+                    evicted.push(l);
+                }
+            }
+            Ok(evicted)
+        }
+
+        fn resize_physical_kv(
+            &mut self,
+            target_context: usize,
+            _populated_tokens: usize,
+            _swap_floor_bytes: u64,
+        ) -> Result<KvResizeOutcome, EngError> {
+            if self.fail_kv_resize {
+                return Err(EngError::Backend {
+                    operation: "fake_kv_resize",
+                    message: "simulated OOM".into(),
+                });
+            }
+            let old_context = self.kv_context;
+            let old_bytes = self.kv_bytes;
+            let delta = ((target_context - old_context) / 16_384) as u64 * (272 * MIB);
+            self.kv_context = target_context;
+            self.kv_bytes += delta;
+            self.free_bytes = self.free_bytes.saturating_sub(delta);
+            Ok(KvResizeOutcome {
+                old_context,
+                new_context: target_context,
+                old_bytes,
+                new_bytes: self.kv_bytes,
+                global_visits: 8,
+                min_free_bytes: self.free_bytes,
+            })
+        }
+
+        fn contract_physical_kv_to_initial(&mut self) -> Result<Option<KvResizeOutcome>, EngError> {
+            if self.kv_context <= self.initial_kv_context {
+                return Ok(None);
+            }
+            let old_context = self.kv_context;
+            let old_bytes = self.kv_bytes;
+            let delta = ((old_context - self.initial_kv_context) / 16_384) as u64 * (272 * MIB);
+            self.kv_context = self.initial_kv_context;
+            self.kv_bytes -= delta;
+            self.free_bytes += delta;
+            Ok(Some(KvResizeOutcome {
+                old_context,
+                new_context: self.kv_context,
+                old_bytes,
+                new_bytes: self.kv_bytes,
+                global_visits: 8,
+                min_free_bytes: self.free_bytes,
+            }))
+        }
+
+        fn promote_whole_layers(
+            &mut self,
+            headroom_bytes: u64,
+        ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)> {
+            let mut promoted = Vec::new();
+            let mut bytes = 0u64;
+            for l in 9u32..17u32 {
+                if let Some(limit) = self.fail_promote_after
+                    && promoted.len() >= limit
+                {
+                    return Err((
+                        promoted,
+                        EngError::Backend {
+                            operation: "fake_promote",
+                            message: "simulated DMA cancellation".into(),
+                        },
+                    ));
+                }
+                if self.free_bytes < self.layer_bytes + headroom_bytes {
+                    break;
+                }
+                self.free_bytes -= self.layer_bytes;
+                self.whole_layers.push(l);
+                promoted.push(l);
+                bytes += self.layer_bytes;
+            }
+            Ok(WholeLayerPromotionOutcome {
+                promoted_layers: promoted,
+                bytes_migrated: bytes,
+                min_free_bytes: self.free_bytes,
+                pinned_dma: true,
+            })
+        }
+
+        fn evict_whole_layers(&mut self, layers: &[u32]) -> u64 {
+            let mut freed = 0u64;
+            for l in layers {
+                if let Some(idx) = self.whole_layers.iter().position(|x| x == l) {
+                    self.whole_layers.remove(idx);
+                    self.free_bytes += self.layer_bytes;
+                    freed += self.layer_bytes;
+                }
+            }
+            freed
+        }
+
+        fn preseed_decode_cache(
+            &mut self,
+            _fraction: f64,
+            _new_cache_bytes: u64,
+        ) -> Result<(usize, u64, f64), EngError> {
+            self.preseed_calls += 1;
+            if self.fail_preseed {
+                return Err(EngError::Backend {
+                    operation: "fake_preseed",
+                    message: "simulated preseed abort".into(),
+                });
+            }
+            Ok((32, 64 * MIB, 12.0))
+        }
+    }
+
+    fn make_runtime(preseed_override: Option<f64>) -> PhaseTransitionRuntime {
+        let geom = ResidencyGeometry::uniform(24, 128, 256 * MIB, 3 * GIB).unwrap();
+        let cfg = PhaseResidencyConfig {
+            enabled: true,
+            env_override: Some(true),
+            min_net_gain_ms: 500.0,
+            preseed_fraction: preseed_override.unwrap_or(0.0),
+            preseed_override,
+            ..Default::default()
+        };
+        let cost = TransitionCostModel {
+            warm_pcie_gb_s: 2.0,
+            ..Default::default()
+        };
+        let ctrl = PhaseResidencyController::new(
+            geom,
+            cfg,
+            cost,
+            PhaseThroughput {
+                prefill_tok_s: 13.0,
+                decode_tok_s: 8.5,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 27.0,
+                decode_tok_s: 4.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        );
+        PhaseTransitionRuntime::new(ctrl)
+    }
+
+    #[test]
+    fn coordinated_kv_growth_and_promotion_avoids_redundant_refill() {
+        let mut target = FakeTarget::new();
+        let mut rt = make_runtime(None);
+
+        let out = execute_prefill_transition(
+            Some(&mut rt),
+            &mut target,
+            0,
+            20_000,
+            20_000,
+            Some(PcieLinkState {
+                generation: 1,
+                width: 8,
+            }),
+        )
+        .unwrap();
+
+        let kv = out.kv_growth.expect("KV grew from 16K to 32K");
+        assert_eq!(kv.resize.old_context, 16_384);
+        assert_eq!(kv.resize.new_context, 32_768);
+        assert_eq!(kv.new_cache_slots, 0, "no redundant refill before promote");
+
+        let promo = out.promotion.expect("Arm J promoted to Mode I");
+        assert!(!promo.promoted_layers.is_empty());
+        assert_eq!(rt.current_mode(), ResidencyMode::PrefillWholeLayer);
+        assert_eq!(rt.promoted_layers, promo.promoted_layers);
+        assert_eq!(target.refill_calls, 1, "cache rebuilt once after promotion");
+        assert!(target.sync_calls.contains(&"residency_kv_growth_sync"));
+        assert!(
+            target
+                .sync_calls
+                .contains(&"residency_prefill_promote_sync")
+        );
+    }
+
+    #[test]
+    fn mid_promotion_failure_rolls_back_partial_layers_and_restores_cache() {
+        let mut target = FakeTarget::new();
+        let initial_layers = target.whole_layers.clone();
+        let initial_free = target.free_bytes + target.workspace_bytes + target.cache_bytes;
+        target.fail_promote_after = Some(2);
+        let mut rt = make_runtime(None);
+
+        let err = execute_prefill_transition(Some(&mut rt), &mut target, 0, 8_000, 8_000, None)
+            .expect_err("simulated failure must propagate");
+        assert!(format!("{err:?}").contains("simulated DMA cancellation"));
+        assert_eq!(
+            rt.current_mode(),
+            ResidencyMode::DecodeAdaptiveCache,
+            "mode must not be published on rollback"
+        );
+        assert!(rt.promoted_layers.is_empty(), "zero leaked promoted layers");
+        assert_eq!(target.whole_layers, initial_layers);
+        assert!(target.cache_slots > 0, "disposable cache restored");
+        assert_eq!(
+            target.free_bytes + target.cache_bytes,
+            initial_free,
+            "zero VRAM drift across rollback"
+        );
+    }
+
+    #[test]
+    fn kv_growth_failure_restores_cache_without_mutating_mode() {
+        let mut target = FakeTarget::new();
+        target.fail_kv_resize = true;
+        let mut rt = make_runtime(None);
+
+        let err = execute_prefill_transition(Some(&mut rt), &mut target, 0, 20_000, 20_000, None)
+            .expect_err("KV OOM must propagate");
+        assert!(format!("{err:?}").contains("simulated OOM"));
+        assert_eq!(rt.current_mode(), ResidencyMode::DecodeAdaptiveCache);
+        assert_eq!(target.kv_context, 16_384);
+        assert!(
+            target.cache_slots > 0,
+            "disposable cache restored on KV failure"
+        );
+    }
+
+    #[test]
+    fn decode_demotion_reclaims_workspace_and_handles_preseed_failure_safely() {
+        let mut target = FakeTarget::new();
+        let mut rt = make_runtime(Some(0.5));
+        let _ =
+            execute_prefill_transition(Some(&mut rt), &mut target, 0, 8_000, 8_000, None).unwrap();
+        assert_eq!(rt.current_mode(), ResidencyMode::PrefillWholeLayer);
+
+        // Simulate retained prefill workspace + preseed transfer abort.
+        target.workspace_bytes = 154 * MIB;
+        target.free_bytes -= 154 * MIB;
+        target.fail_preseed = true;
+
+        let dec = execute_decode_transition(&mut rt, &mut target, 128)
+            .unwrap()
+            .expect("switched back to decode");
+        assert_eq!(rt.current_mode(), ResidencyMode::DecodeAdaptiveCache);
+        assert!(rt.promoted_layers.is_empty());
+        assert_eq!(dec.released_workspace_bytes, 154 * MIB);
+        assert_eq!(target.preseed_calls, 1);
+        assert_eq!(dec.preseeded_experts, 0, "failed preseed stays non-fatal");
+        assert!(dec.new_cache_slots > 1000);
+    }
+
+    #[test]
+    fn reset_phase_and_contraction_restore_exact_zero_drift_budget() {
+        let mut target = FakeTarget::new();
+        let baseline_total_reclaimable =
+            target.free_bytes + target.workspace_bytes + target.cache_bytes;
+        let mut rt = make_runtime(None);
+
+        let _ = execute_prefill_transition(Some(&mut rt), &mut target, 0, 20_000, 20_000, None)
+            .unwrap();
+        assert_eq!(target.kv_context, 32_768);
+        assert_eq!(rt.current_mode(), ResidencyMode::PrefillWholeLayer);
+
+        assert!(execute_reset_phase(&mut rt, &mut target).unwrap());
+        assert_eq!(rt.current_mode(), ResidencyMode::DecodeAdaptiveCache);
+        assert!(rt.promoted_layers.is_empty());
+
+        let receipt = execute_reset_contraction(&mut target)
+            .unwrap()
+            .expect("contracted 32K -> 16K");
+        assert_eq!(receipt.resize.old_context, 32_768);
+        assert_eq!(receipt.resize.new_context, 16_384);
+        assert_eq!(
+            target.free_bytes + target.cache_bytes,
+            baseline_total_reclaimable,
+            "zero bytes drifted across grow + promote + reset + contract"
+        );
+    }
+}
