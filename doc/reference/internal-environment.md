@@ -2,6 +2,8 @@
 
 These variables control diagnostics, tracing, un-qualified kernel experiments, and test harnesses.
 For supported user-facing variables, see [Environment variables](environment.md).
+The lifecycle status of every switch, and the promotion path of every default-off
+optimization, is in [optimization-switch-lifecycle.md](optimization-switch-lifecycle.md).
 
 ## Build and CUDA diagnostics
 
