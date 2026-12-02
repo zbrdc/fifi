@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::serve::{CardStep, load_model, model_of};
-use super::step::{LoopStep, PREFILL_ROWS};
+use super::step::LoopStep;
 use crate::EngError;
 use crate::family::executor::{GenerationState, SerialDecode};
 use crate::family::project::Projector;
@@ -77,12 +77,13 @@ impl Rows {
     }
 }
 
-/// `prompt` from position 0 in pieces of [`PREFILL_ROWS`] rows, then `forced` as decode steps:
+/// `prompt` from position 0 in pieces of the step's own piece rows, then `forced` as decode steps:
 /// the logits row after every piece and after every step.
 fn walk(card: &mut LoopStep<'_>, rows: &mut Rows, prompt: &[u32], forced: &[u32]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
-    for piece in prompt.chunks(PREFILL_ROWS) {
+    let piece_rows = card.prefill_rows();
+    for piece in prompt.chunks(piece_rows) {
         card.prefill(&rows.of(piece), pos).unwrap();
         pos += piece.len();
         out.push(logits_bytes(card));
@@ -381,7 +382,12 @@ impl Served {
         let ran = Arc::new(Mutex::new(Ran::default()));
         let thread_ran = Arc::clone(&ran);
         let bundle = bundle_from_lone_gguf(&path).unwrap();
-        let engine = spawn_engine(PREFILL_ROWS, move |_| {
+        let piece = {
+            let file = open_file(&path);
+            let (model, _) = model_of(&file).unwrap();
+            LoopStep::test_prefill_rows(model.shape.hidden)
+        };
+        let engine = spawn_engine(piece, move |_| {
             let file = open_file(&path);
             let (model, routing) = model_of(&file)?;
             let ctx = Rc::new(CudaContext::new()?);
@@ -393,7 +399,7 @@ impl Served {
                 ran: thread_ran,
             };
             let executor = SerialDecode::new(tap, Vec::new(), sampler_vocab, cache).with_reuse(
-                PREFILL_ROWS,
+                piece,
                 None,
                 crate::family::step::keep::admit,
             );

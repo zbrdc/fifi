@@ -340,7 +340,7 @@ impl<'a> LoopStep<'a> {
             1,
             true,
             &mut none_store,
-            prefill::PREFILL_ROWS,
+            Self::test_prefill_rows(model.shape.hidden),
         )
     }
 
@@ -434,6 +434,27 @@ impl<'a> LoopStep<'a> {
         self.rows.piece_rows
     }
 
+    /// The piece rows a test opens its step with: `Q36_CUDA_CHUNK_ROWS` as the served start
+    /// reads it (the shared parser and capacity rule; absent is the default piece), so the
+    /// routed-expert rows harness and the reuse tests run at another piece under the served
+    /// flag. Tests that feed pieces of the default size are written for that piece: run them
+    /// without the flag.
+    #[cfg(test)]
+    pub(crate) fn test_prefill_rows(hidden: usize) -> usize {
+        const FLAG: &str = "Q36_CUDA_CHUNK_ROWS";
+        let value = std::env::var_os(FLAG);
+        let rows = crate::family::step::prefill_geometry::rows_flag(FLAG, value.as_deref())
+            .unwrap_or_else(|err| panic!("{FLAG}: {err:?}")) as usize;
+        let geometry = crate::family::step::prefill_geometry::PrefillGeometry {
+            piece_rows: rows,
+            flag: FLAG,
+        };
+        geometry
+            .check_capacity(hidden)
+            .unwrap_or_else(|err| panic!("{FLAG}: {err:?}"));
+        rows
+    }
+
     /// The executor of any model of the lineage over a completed device load.
     #[cfg(test)]
     pub(crate) fn open_model(
@@ -455,7 +476,7 @@ impl<'a> LoopStep<'a> {
             &mut none_store,
             false,
             cache_rows,
-            prefill::PREFILL_ROWS,
+            Self::test_prefill_rows(model.shape.hidden),
         )
     }
 
@@ -487,7 +508,7 @@ impl<'a> LoopStep<'a> {
             &mut none_store,
             false,
             cache_rows,
-            prefill::PREFILL_ROWS,
+            Self::test_prefill_rows(model.shape.hidden),
         )
     }
 
@@ -513,7 +534,7 @@ impl<'a> LoopStep<'a> {
             &mut none_store,
             false,
             cache_rows,
-            prefill::PREFILL_ROWS,
+            Self::test_prefill_rows(model.shape.hidden),
         )
     }
 
