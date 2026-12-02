@@ -30,6 +30,8 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/relative_attention.metal");
 const FINISH_KERNEL: &str = "relative_attention_finish";
+const FINISH_BATCH_KERNEL: &str = "relative_attention_finish_batch";
+const MAX_BATCH_SPLITS: usize = 16;
 
 /// The commit and the partials entry points of a ring format; the F32 ones carry no suffix.
 fn kernels(format: RelativeKvFormat) -> (&'static str, &'static str) {
@@ -42,6 +44,36 @@ fn kernels(format: RelativeKvFormat) -> (&'static str, &'static str) {
         RelativeKvFormat::Int8 => (
             "relative_attention_commit_int8",
             "relative_attention_partials_int8",
+        ),
+    }
+}
+
+/// The batched commit and Q-tiled prefill entry points of a ring format (`bq = 8` or `16`).
+fn batch_kernels(format: RelativeKvFormat, bq16: bool) -> (&'static str, &'static str) {
+    match (format, bq16) {
+        (RelativeKvFormat::F32, false) => (
+            "relative_attention_commit_batch",
+            "relative_attention_prefill_q8",
+        ),
+        (RelativeKvFormat::F32, true) => (
+            "relative_attention_commit_batch",
+            "relative_attention_prefill_q16",
+        ),
+        (RelativeKvFormat::F16, false) => (
+            "relative_attention_commit_batch_f16",
+            "relative_attention_prefill_q8_f16",
+        ),
+        (RelativeKvFormat::F16, true) => (
+            "relative_attention_commit_batch_f16",
+            "relative_attention_prefill_q16_f16",
+        ),
+        (RelativeKvFormat::Int8, false) => (
+            "relative_attention_commit_batch_int8",
+            "relative_attention_prefill_q8_int8",
+        ),
+        (RelativeKvFormat::Int8, true) => (
+            "relative_attention_commit_batch_int8",
+            "relative_attention_prefill_q16_int8",
         ),
     }
 }
@@ -167,6 +199,35 @@ pub(crate) struct RelativeAttentionCall<'b> {
     pub(crate) pos: DeviceRange<'b>,
 }
 
+/// Batched multi-query causal relative-attention prefill over `n_tokens` consecutive positions
+/// starting at `first_pos` (`1 <= n_tokens <= shape.capacity`, contiguous per-plane buffers).
+#[derive(Clone, Copy)]
+pub(crate) struct RelativeAttentionBatchCall<'b> {
+    pub(crate) shape: RelativeAttentionShape,
+    pub(crate) n_tokens: usize,
+    pub(crate) first_pos: i32,
+    /// F32 `[n_tokens][query_heads][HEAD_DIM]`.
+    pub(crate) out: DeviceRange<'b>,
+    /// `[capacity][kv_heads]` rows in `shape.format`.
+    pub(crate) k_cache: DeviceRange<'b>,
+    pub(crate) v_cache: DeviceRange<'b>,
+    /// One `i32` status word.
+    pub(crate) status: DeviceRange<'b>,
+    /// F32 `[n_tokens][query_heads][HEAD_DIM]`.
+    pub(crate) q: DeviceRange<'b>,
+    /// F32 `[n_tokens][kv_heads][HEAD_DIM]`.
+    pub(crate) k: DeviceRange<'b>,
+    pub(crate) v: DeviceRange<'b>,
+    /// F32 `[n_tokens][query_heads][relative_dims]`.
+    pub(crate) relative: DeviceRange<'b>,
+    /// F32 `[relative_dims][relative_extent]`.
+    pub(crate) table: DeviceRange<'b>,
+    /// F32 `[n_tokens][query_heads]`.
+    pub(crate) sinks: DeviceRange<'b>,
+    /// F32 `[n_tokens][query_heads][HEAD_DIM]`.
+    pub(crate) gates: DeviceRange<'b>,
+}
+
 /// The shader's parameters, bound after the ranges and the partials.
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -254,6 +315,177 @@ impl Frame {
         call: RelativeAttentionCall<'_>,
     ) -> Result<(), EngError> {
         self.relative_attention_masked(call, [true; 3])
+    }
+
+    /// Encodes Q-tiled multi-query causal relative attention for `call.n_tokens` consecutive
+    /// positions starting at `call.first_pos` in 2 dispatches (`n_splits == 1`) or 3 dispatches
+    /// (`n_splits > 1`), reusing the context's existing `partials` buffer with zero extra VRAM.
+    pub(crate) fn relative_attention_batch(
+        &mut self,
+        call: RelativeAttentionBatchCall<'_>,
+    ) -> Result<(), EngError> {
+        let shape = call.shape;
+        let m = call.n_tokens;
+        if m == 0 || m > shape.capacity {
+            return Err(EngError::BadRequest(format!(
+                "relative attention batch: invalid n_tokens={m} for capacity={}",
+                shape.capacity
+            )));
+        }
+        let unit = shape.region_bytes().ok_or_else(invalid_geometry)?;
+        let q_bytes = unit[0].checked_mul(m).ok_or_else(invalid_geometry)?;
+        let cache_bytes = unit[1];
+        let kv_bytes = unit[5].checked_mul(m).ok_or_else(invalid_geometry)?;
+        let rel_bytes = unit[7].checked_mul(m).ok_or_else(invalid_geometry)?;
+        let table_bytes = unit[8];
+        let sinks_bytes = unit[9].checked_mul(m).ok_or_else(invalid_geometry)?;
+        let max_splits_mem = (MAX_HEADS * MAX_SPLITS) / (m * shape.query_heads);
+        if max_splits_mem == 0 {
+            return Err(EngError::BadRequest(format!(
+                "relative attention batch: m={m} * query_heads={} exceeds partials buffer",
+                shape.query_heads
+            )));
+        }
+
+        let shared = self.shared();
+        let spans: [(&str, DeviceRange<'_>, usize); 11] = [
+            ("output", call.out, q_bytes),
+            ("key cache", call.k_cache, cache_bytes),
+            ("value cache", call.v_cache, cache_bytes),
+            ("status", call.status, 4),
+            ("query", call.q, q_bytes),
+            ("key", call.k, kv_bytes),
+            ("value", call.v, kv_bytes),
+            ("relative coefficients", call.relative, rel_bytes),
+            ("bias table", call.table, table_bytes),
+            ("sinks", call.sinks, sinks_bytes),
+            ("gates", call.gates, q_bytes),
+        ];
+        for (i, (what, range, need)) in spans.iter().enumerate() {
+            let label = format!("relative attention batch {what}");
+            require_range(shared, &label, range, *need, RANGE_ALIGN)?;
+            if i >= WRITTEN {
+                continue;
+            }
+            for (other, range_b, _) in &spans[i + 1..] {
+                if overlaps(range, range_b) {
+                    return Err(EngError::BadRequest(format!(
+                        "the {label} overlaps the relative attention batch {other}"
+                    )));
+                }
+            }
+        }
+
+        let group = shape.query_heads / shape.kv_heads;
+        let n_slices = group.div_ceil(SLICE_HEADS);
+        let bq16 = m > 8;
+        let bq = if bq16 { 16usize } else { 8usize };
+        let n_q_tiles = m.div_ceil(bq);
+        let tg_threads = if bq16 { 6 * LANES } else { 3 * LANES };
+        let max_kv = if call.first_pos < 0 {
+            0usize
+        } else {
+            (call.first_pos as usize + m).min(shape.capacity)
+        };
+        let n_splits = if max_kv <= 256 {
+            1usize
+        } else {
+            (max_kv / 256).clamp(1, MAX_BATCH_SPLITS).min(max_splits_mem)
+        };
+
+        let wraps = call.first_pos >= 0 && (call.first_pos as usize + m) > shape.capacity;
+        let mut params = [0u8; 36];
+        let words = [
+            shape.query_heads as u32,
+            shape.kv_heads as u32,
+            shape.relative_dims as u32,
+            shape.relative_extent as u32,
+            shape.capacity as u32,
+            n_splits as u32,
+            m as u32,
+            call.first_pos as u32,
+            u32::from(wraps),
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            params[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let (commit_name, prefill_name) = batch_kernels(shape.format, bq16);
+        let k_commit = shared.kernel(commit_name, SOURCE)?;
+        let k_prefill = shared.kernel(prefill_name, SOURCE)?;
+        let k_finish = if n_splits > 1 {
+            Some(shared.kernel(FINISH_BATCH_KERNEL, SOURCE)?)
+        } else {
+            None
+        };
+        let partials = Binding {
+            pointer: shared.partials_pointer()?,
+            offset: 0,
+        };
+        let commit_bindings = [
+            call.k_cache.binding(),
+            call.v_cache.binding(),
+            call.status.binding(),
+            call.k.binding(),
+            call.v.binding(),
+        ];
+        let prefill_bindings = [
+            call.out.binding(),
+            call.k_cache.binding(),
+            call.v_cache.binding(),
+            call.status.binding(),
+            call.q.binding(),
+            call.relative.binding(),
+            call.table.binding(),
+            call.sinks.binding(),
+            call.gates.binding(),
+            partials,
+            call.k.binding(),
+            call.v.binding(),
+        ];
+
+        if !wraps {
+            self.encode(
+                &k_commit,
+                &commit_bindings,
+                &params,
+                [shape.kv_heads * COMMIT_THREADS, m, 1],
+                [COMMIT_THREADS, 1, 1],
+                1,
+            )?;
+        }
+        self.encode(
+            &k_prefill,
+            &prefill_bindings,
+            &params,
+            [shape.kv_heads * n_slices * tg_threads, n_q_tiles, n_splits],
+            [tg_threads, 1, 1],
+            1,
+        )?;
+        if let Some(k_finish) = k_finish {
+            self.encode(
+                &k_finish,
+                &prefill_bindings,
+                &params,
+                [shape.query_heads * HEAD_DIM, m, 1],
+                [HEAD_DIM, 1, 1],
+                1,
+            )?;
+        }
+        if wraps {
+            // Defer ring commit until after prefill when the batch wraps around `capacity`,
+            // so earlier queries in the batch still read the pre-overwrite ring slots while
+            // new positions `>= first_pos` are read directly from `call.k`/`call.v`.
+            self.encode(
+                &k_commit,
+                &commit_bindings,
+                &params,
+                [shape.kv_heads * COMMIT_THREADS, m, 1],
+                [COMMIT_THREADS, 1, 1],
+                1,
+            )?;
+        }
+        Ok(())
     }
 
     /// The step's dispatches the mask names, in the step's order. A timing test leaves one

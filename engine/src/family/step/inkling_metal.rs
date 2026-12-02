@@ -16,7 +16,8 @@ use crate::kernels::metal::{
     DenseDtype, DenseGemvCall, DenseGemvShape, DeviceBuffer, FP_QUANT_MAX_MOE_EXPERTS,
     FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR, FpQuantMatvecCall, FpQuantMode,
     FpQuantMoeCall, FpQuantMoeGroup, FpQuantMoeGroupedCall, FpQuantMoeSlot, FpQuantMoeTokenSlot,
-    GEMM_MAX_M, MetalContext, RelativeAttentionCall, RelativeAttentionShape,
+    GEMM_MAX_M, MetalContext, RelativeAttentionBatchCall, RelativeAttentionCall,
+    RelativeAttentionShape,
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
@@ -44,6 +45,14 @@ pub(crate) fn fused_moe_enabled() -> bool {
 pub(crate) fn grouped_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_GROUPED_MOE").as_deref() != Ok("0"))
+}
+
+/// Q-tiled multi-query relative attention prefill (`FIFI_METAL_INKLING_TILED_REL_ATTN=0` opts out
+/// to token-by-token `relative_attention`).
+pub(crate) fn tiled_rel_attn_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_TILED_REL_ATTN").as_deref() != Ok("0"))
 }
 
 /// Empirical expert-reuse counters for profiling grouped MoE prefill traffic.
@@ -1430,31 +1439,76 @@ impl MetalSafetensorsProjection {
         self.ensure_bf16_copy(file_bytes, wo_abs, wo_bytes)?;
         self.ensure_rel_table(table_name, table_f32)?;
 
+        let use_tiled = m >= 2 && m <= shape.capacity && tiled_rel_attn_enabled();
         let row_floats = q_ch + kv_ch + kv_ch + rel_len + sinks_len + q_ch;
         self.ensure_scratch(m * row_floats, m * hidden)?;
         self.ensure_aux(m * q_ch, 1)?;
-        self.ensure_pos_buf(m)?;
+        if !use_tiled {
+            self.ensure_pos_buf(m)?;
+        }
 
+        let first_pos_i32 = i32::try_from(first_pos)
+            .map_err(|_| EngError::BadRequest("position overflows i32".to_owned()))?;
         {
             let mut in_bytes = self.scratch_bytes.borrow_mut();
             in_bytes.clear();
             in_bytes.reserve(m * row_floats * 4);
-            for r in rows {
-                debug_assert_eq!(r.q.len(), q_ch);
-                debug_assert_eq!(r.k.len(), kv_ch);
-                debug_assert_eq!(r.v.len(), kv_ch);
-                debug_assert_eq!(r.relative.len(), rel_len);
-                debug_assert_eq!(r.sinks.len(), sinks_len);
-                debug_assert_eq!(r.gates.len(), q_ch);
-                for slice in [r.q, r.k, r.v, r.relative, r.sinks, r.gates] {
-                    for &v in slice {
+            if use_tiled {
+                // Pack 6 contiguous per-plane buffers: Q, K, V, relative, sinks, gates.
+                for r in rows {
+                    debug_assert_eq!(r.q.len(), q_ch);
+                    for &v in r.q {
                         in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for r in rows {
+                    debug_assert_eq!(r.k.len(), kv_ch);
+                    for &v in r.k {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for r in rows {
+                    debug_assert_eq!(r.v.len(), kv_ch);
+                    for &v in r.v {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for r in rows {
+                    debug_assert_eq!(r.relative.len(), rel_len);
+                    for &v in r.relative {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for r in rows {
+                    debug_assert_eq!(r.sinks.len(), sinks_len);
+                    for &v in r.sinks {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for r in rows {
+                    debug_assert_eq!(r.gates.len(), q_ch);
+                    for &v in r.gates {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            } else {
+                for r in rows {
+                    debug_assert_eq!(r.q.len(), q_ch);
+                    debug_assert_eq!(r.k.len(), kv_ch);
+                    debug_assert_eq!(r.v.len(), kv_ch);
+                    debug_assert_eq!(r.relative.len(), rel_len);
+                    debug_assert_eq!(r.sinks.len(), sinks_len);
+                    debug_assert_eq!(r.gates.len(), q_ch);
+                    for slice in [r.q, r.k, r.v, r.relative, r.sinks, r.gates] {
+                        for &v in slice {
+                            in_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
             }
             self.x_buf.borrow().write(0, &in_bytes)?;
         }
-        {
+        if !use_tiled {
             let mut pos_bytes = Vec::with_capacity(m * 4);
             for t in 0..m {
                 let p = i32::try_from(first_pos + t)
@@ -1462,8 +1516,8 @@ impl MetalSafetensorsProjection {
                 pos_bytes.extend_from_slice(&p.to_le_bytes());
             }
             self.attn_pos_buf.borrow().write(0, &pos_bytes)?;
-            self.attn_status_buf.borrow().write(0, &0i32.to_le_bytes())?;
         }
+        self.attn_status_buf.borrow().write(0, &0i32.to_le_bytes())?;
 
         let rings = self.rel_rings.borrow();
         let ring = &rings[visit_slot];
@@ -1477,29 +1531,54 @@ impl MetalSafetensorsProjection {
         let copies = self.copies.borrow();
 
         let mut frame = self.ctx.frame();
-        for t in 0..m {
-            let base = t * row_floats;
-            let o_q = base;
-            let o_k = o_q + q_ch;
-            let o_v = o_k + kv_ch;
-            let o_rel = o_v + kv_ch;
-            let o_sinks = o_rel + rel_len;
-            let o_gates = o_sinks + sinks_len;
-            frame.relative_attention(RelativeAttentionCall {
+        if use_tiled {
+            let o_q = 0usize;
+            let o_k = o_q + m * q_ch;
+            let o_v = o_k + m * kv_ch;
+            let o_rel = o_v + m * kv_ch;
+            let o_sinks = o_rel + m * rel_len;
+            let o_gates = o_sinks + m * sinks_len;
+            frame.relative_attention_batch(RelativeAttentionBatchCall {
                 shape,
-                out: mid_buf.range(t * q_ch * 4, q_ch * 4)?,
+                n_tokens: m,
+                first_pos: first_pos_i32,
+                out: mid_buf.range(0, m * q_ch * 4)?,
                 k_cache: ring.k_cache.range(0, ring.k_cache.bytes())?,
                 v_cache: ring.v_cache.range(0, ring.v_cache.bytes())?,
                 status: status_buf.range(0, 4)?,
-                q: x_buf.range(o_q * 4, q_ch * 4)?,
-                k: x_buf.range(o_k * 4, kv_ch * 4)?,
-                v: x_buf.range(o_v * 4, kv_ch * 4)?,
-                relative: x_buf.range(o_rel * 4, rel_len * 4)?,
+                q: x_buf.range(o_q * 4, m * q_ch * 4)?,
+                k: x_buf.range(o_k * 4, m * kv_ch * 4)?,
+                v: x_buf.range(o_v * 4, m * kv_ch * 4)?,
+                relative: x_buf.range(o_rel * 4, m * rel_len * 4)?,
                 table: table_buf.range(0, table_buf.bytes())?,
-                sinks: x_buf.range(o_sinks * 4, sinks_len * 4)?,
-                gates: x_buf.range(o_gates * 4, q_ch * 4)?,
-                pos: pos_buf.range(t * 4, 4)?,
+                sinks: x_buf.range(o_sinks * 4, m * sinks_len * 4)?,
+                gates: x_buf.range(o_gates * 4, m * q_ch * 4)?,
             })?;
+        } else {
+            for t in 0..m {
+                let base = t * row_floats;
+                let o_q = base;
+                let o_k = o_q + q_ch;
+                let o_v = o_k + kv_ch;
+                let o_rel = o_v + kv_ch;
+                let o_sinks = o_rel + rel_len;
+                let o_gates = o_sinks + sinks_len;
+                frame.relative_attention(RelativeAttentionCall {
+                    shape,
+                    out: mid_buf.range(t * q_ch * 4, q_ch * 4)?,
+                    k_cache: ring.k_cache.range(0, ring.k_cache.bytes())?,
+                    v_cache: ring.v_cache.range(0, ring.v_cache.bytes())?,
+                    status: status_buf.range(0, 4)?,
+                    q: x_buf.range(o_q * 4, q_ch * 4)?,
+                    k: x_buf.range(o_k * 4, kv_ch * 4)?,
+                    v: x_buf.range(o_v * 4, kv_ch * 4)?,
+                    relative: x_buf.range(o_rel * 4, rel_len * 4)?,
+                    table: table_buf.range(0, table_buf.bytes())?,
+                    sinks: x_buf.range(o_sinks * 4, sinks_len * 4)?,
+                    gates: x_buf.range(o_gates * 4, q_ch * 4)?,
+                    pos: pos_buf.range(t * 4, 4)?,
+                })?;
+            }
         }
         let w_range = if wo_abs.is_multiple_of(4) && wo_abs + wo_bytes <= self.pages.bytes() {
             self.pages.range(wo_abs, wo_bytes)?

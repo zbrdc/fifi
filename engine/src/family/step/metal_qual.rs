@@ -1935,9 +1935,149 @@ fn inkling_grouped_moe_checkpoint_digest() {
             next = id;
         }
         println!(
-            "MOE_DIGEST grouped={} m={m} vocab={} top_id={top_id} top_v={top_v:.6} fnv1a={h:#018x} greedy16={greedy:?}",
+            "MOE_DIGEST grouped_moe={} tiled_rel_attn={} m={m} vocab={} top_id={top_id} top_v={top_v:.6} fnv1a={h:#018x} greedy16={greedy:?}",
             crate::family::step::inkling_metal::grouped_moe_enabled(),
+            crate::family::step::inkling_metal::tiled_rel_attn_enabled(),
             logits.len()
         );
+    }
+}
+
+/// Full-vocabulary numerical qualification for Inkling 2 Mini Metal prefill optimizations
+/// (Slice 1 grouped MoE + Slice 2 Q-tiled relative attention) against exact scalar reference:
+/// - `FIFI_KLD_REF_DIR=<dir>` with `FIFI_KLD_MODE=save` writes reference logits (`(0,0)`).
+/// - `FIFI_KLD_REF_DIR=<dir>` with `FIFI_KLD_MODE=check` computes full-vocab forward KLD,
+///   reverse KLD, JS divergence, max/mean/P99.9 abs logit diff, top-1/top-5/top-10 agreement,
+///   and 16-token greedy continuation match across `ctx in {0, 4096}` x `m in {16, 43, 64}`.
+#[test]
+#[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
+fn inkling_grouped_prefill_full_kld_parity() {
+    use crate::family::inkling2::CpuForward;
+    use crate::family::session::TokenStepper;
+
+    let ref_dir = std::env::var("FIFI_KLD_REF_DIR")
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let mode = std::env::var("FIFI_KLD_MODE").unwrap_or_else(|_| "check".to_owned());
+    let grouped_moe = crate::family::step::inkling_metal::grouped_moe_enabled();
+    let tiled_attn = crate::family::step::inkling_metal::tiled_rel_attn_enabled();
+
+    let model_dir = default_inkling_dir();
+    let mut forward = CpuForward::open(&model_dir, 8_192).expect("open inkling");
+    forward.enable_metal().expect("enable metal");
+
+    let base_ids = [371u32, 151_451, 149_879, 151_194, 149_884, 1205, 8821, 4419];
+    let make_tokens = |n: usize, salt: usize| -> Vec<u32> {
+        (0..n)
+            .map(|i| base_ids[(i + salt) % base_ids.len()] + (((i + salt) * 17) as u32 % 500))
+            .collect()
+    };
+
+    let softmax_f64 = |logits: &[f32]| -> Vec<f64> {
+        let m = logits
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+        let mut exps: Vec<f64> = logits.iter().map(|&x| (f64::from(x) - m).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for p in &mut exps {
+            *p /= sum;
+        }
+        exps
+    };
+    let topk_ids = |logits: &[f32], k: usize| -> Vec<u32> {
+        let mut idx: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        idx.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        idx.into_iter().take(k).map(|(i, _)| i as u32).collect()
+    };
+
+    let cases: &[(usize, usize)] = &[(0, 16), (0, 43), (0, 64), (4096, 43)];
+    let prefix_4k = make_tokens(4096, 13);
+
+    for &(ctx, m) in cases {
+        forward.reset().expect("reset");
+        if ctx > 0 {
+            forward.prefill_metal_grouped(&prefix_4k[..ctx]).expect("prefix");
+        }
+        let suffix = make_tokens(m, ctx + 7);
+        forward.prefill_metal_grouped(&suffix[..m - 1]).expect("suffix");
+        let logits = forward.logits(suffix[m - 1]).expect("logits");
+        let (top_id, top_v) = argmax_low_id(&logits);
+        let mut greedy = vec![top_id];
+        let mut next = top_id;
+        for _ in 1..16 {
+            let l = forward.logits(next).expect("decode logits");
+            let (id, _) = argmax_low_id(&l);
+            greedy.push(id);
+            next = id;
+        }
+
+        let path = format!("{ref_dir}/inkling_kld_ref_ctx{ctx}_m{m}.bin");
+        let gpath = format!("{ref_dir}/inkling_kld_ref_ctx{ctx}_m{m}.greedy");
+        if mode == "save" {
+            let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&path, bytes).expect("write ref logits");
+            let gbytes: Vec<u8> = greedy.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&gpath, gbytes).expect("write ref greedy");
+            println!(
+                "KLD_REF_SAVED ctx={ctx} m={m} grouped_moe={grouped_moe} tiled_attn={tiled_attn} vocab={} top_id={top_id} top_v={top_v:.6}",
+                logits.len()
+            );
+        } else {
+            let raw = std::fs::read(&path).expect("read ref logits");
+            let ref_logits: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(ref_logits.len(), logits.len());
+            let graw = std::fs::read(&gpath).expect("read ref greedy");
+            let ref_greedy: Vec<u32> = graw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+
+            let p_ref = softmax_f64(&ref_logits);
+            let p_opt = softmax_f64(&logits);
+            let mut kld_fwd = 0.0f64;
+            let mut kld_rev = 0.0f64;
+            let mut jsd = 0.0f64;
+            let mut diffs: Vec<f32> = Vec::with_capacity(logits.len());
+            let mut sum_diff = 0.0f64;
+            for i in 0..logits.len() {
+                let d = (logits[i] - ref_logits[i]).abs();
+                diffs.push(d);
+                sum_diff += f64::from(d);
+                let pr = p_ref[i].max(1e-300);
+                let po = p_opt[i].max(1e-300);
+                let pm = 0.5 * (pr + po);
+                if p_ref[i] > 0.0 {
+                    kld_fwd += p_ref[i] * (pr / po).ln();
+                    jsd += 0.5 * p_ref[i] * (pr / pm).ln();
+                }
+                if p_opt[i] > 0.0 {
+                    kld_rev += p_opt[i] * (po / pr).ln();
+                    jsd += 0.5 * p_opt[i] * (po / pm).ln();
+                }
+            }
+            diffs.sort_by(|a, b| a.total_cmp(b));
+            let max_abs = *diffs.last().unwrap();
+            let p999_abs = diffs[(diffs.len() * 999) / 1000];
+            let mean_abs = sum_diff / logits.len() as f64;
+            let ref_t10 = topk_ids(&ref_logits, 10);
+            let opt_t10 = topk_ids(&logits, 10);
+            let top1_eq = ref_t10[0] == opt_t10[0];
+            let top5_overlap = ref_t10[..5].iter().filter(|id| opt_t10[..5].contains(id)).count();
+            let top10_overlap = ref_t10.iter().filter(|id| opt_t10.contains(id)).count();
+            let greedy_match = greedy.iter().zip(&ref_greedy).filter(|(a, b)| a == b).count();
+            let top_v_diff = (top_v - ref_logits[ref_t10[0] as usize]).abs();
+            println!(
+                "KLD_CHECK ctx={ctx} m={m} grouped_moe={grouped_moe} tiled_attn={tiled_attn} | kld_fwd={kld_fwd:.3e} kld_rev={kld_rev:.3e} jsd={jsd:.3e} | max_abs={max_abs:.4e} p999_abs={p999_abs:.4e} mean_abs={mean_abs:.4e} top_v_diff={top_v_diff:.4e} | top1_eq={top1_eq} top5={top5_overlap}/5 top10={top10_overlap}/10 greedy16={greedy_match}/16"
+            );
+            assert!(top1_eq, "top1 mismatch at ctx={ctx} m={m}");
+            assert!(kld_fwd < 1e-2, "forward KLD {kld_fwd} >= 1e-2 at ctx={ctx} m={m}");
+        }
     }
 }

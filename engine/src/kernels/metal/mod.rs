@@ -78,7 +78,8 @@ pub(crate) use resident::moe_combine::{
     CombineCall, CombineOut, CombineShape, SharedTerm, combine_down_bytes, combine_row_bytes,
 };
 pub(crate) use resident::relative_attention::{
-    HEAD_DIM as RELATIVE_HEAD_DIM, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
+    HEAD_DIM as RELATIVE_HEAD_DIM, RelativeAttentionBatchCall, RelativeAttentionCall,
+    RelativeAttentionShape, RelativeKvFormat,
 };
 pub(crate) use resident::relative_prep::{
     LogScale as RelativeLogScale, PREP_TAPS as RELATIVE_PREP_TAPS, PrepCall as RelativePrepCall,

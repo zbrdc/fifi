@@ -13,8 +13,8 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    HEAD_DIM, RANGES, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
-    STATUS_INVALID_STEP_STATE,
+    HEAD_DIM, RANGES, RelativeAttentionBatchCall, RelativeAttentionCall, RelativeAttentionShape,
+    RelativeKvFormat, STATUS_INVALID_STEP_STATE,
 };
 use crate::EngError;
 use crate::kernels::metal::context::PARTIALS_BYTES;
@@ -1069,6 +1069,151 @@ fn the_ring_formats_are_timed() {
             let since = Instant::now();
             let b = buffers_with_rings(&rig, &c, 0, Some((&rings.0, &rings.1)));
             time_buffers(&rig, &b, s, position, since);
+        }
+    }
+}
+
+/// Verifies Q-tiled batched relative attention (`BQ = 8` and `BQ = 16`, `n_splits == 1` fused
+/// epilogue and `n_splits > 1` split-K + `finish_batch`, sliding-window wraparound, and the
+/// `relative_extent` bias-free / biased boundary) against sequential single-step
+/// `relative_attention` across F32, F16, and Int8 KV rings.
+#[test]
+fn relative_attention_batch_matches_sequential_across_formats_and_splits() {
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x51_CE_00_02);
+    // Cover BQ=8 + n_splits=1 (m=5, pos=12, cap=64) and BQ=16 + n_splits>1 + bias boundary +
+    // ring wraparound (m=19, pos=520, cap=512, extent=96, GQA=3).
+    let configs = [
+        (6usize, 2usize, 8usize, 32usize, 64usize, 12i32, 5usize),
+        (6usize, 2usize, 16usize, 96usize, 512usize, 520i32, 19usize),
+    ];
+    for (qh, kvh, rdims, rext, cap, first_pos, m) in configs {
+        for format in [
+            RelativeKvFormat::F32,
+            RelativeKvFormat::F16,
+            RelativeKvFormat::Int8,
+        ] {
+            let s = RelativeAttentionShape {
+                format,
+                ..shape(qh, kvh, rdims, rext, cap)
+            };
+            let q_len = qh * HEAD_DIM;
+            let kv_len = kvh * HEAD_DIM;
+            let rel_len = qh * rdims;
+            let init_k = draw(&mut rng, cap * kv_len, 0.5);
+            let init_v = draw(&mut rng, cap * kv_len, 0.5);
+            let init_k_bytes = ring_bytes(format, &init_k);
+            let init_v_bytes = ring_bytes(format, &init_v);
+            let table = draw(&mut rng, rdims * rext, 0.25);
+
+            let q_all = draw(&mut rng, m * q_len, 0.6);
+            let k_all = draw(&mut rng, m * kv_len, 0.6);
+            let v_all = draw(&mut rng, m * kv_len, 0.6);
+            let rel_all = draw(&mut rng, m * rel_len, 0.4);
+            let sinks_all = draw(&mut rng, m * qh, 0.5);
+            let gates_all = draw(&mut rng, m * q_len, 0.8);
+
+            // 1. Sequential reference via existing single-token `relative_attention`.
+            let ref_k_ring = rig.ctx.upload(&init_k_bytes).unwrap();
+            let ref_v_ring = rig.ctx.upload(&init_v_bytes).unwrap();
+            let ref_out = rig.ctx.allocate(m * q_len * 4).unwrap();
+            let ref_status = rig.ctx.upload(&0i32.to_le_bytes()).unwrap();
+            let table_buf = rig.ctx.upload(&f32_bytes(&table)).unwrap();
+            let q_buf = rig.ctx.upload(&f32_bytes(&q_all)).unwrap();
+            let k_buf = rig.ctx.upload(&f32_bytes(&k_all)).unwrap();
+            let v_buf = rig.ctx.upload(&f32_bytes(&v_all)).unwrap();
+            let rel_buf = rig.ctx.upload(&f32_bytes(&rel_all)).unwrap();
+            let sinks_buf = rig.ctx.upload(&f32_bytes(&sinks_all)).unwrap();
+            let gates_buf = rig.ctx.upload(&f32_bytes(&gates_all)).unwrap();
+            let pos_bytes: Vec<u8> = (0..m)
+                .flat_map(|t| (first_pos + t as i32).to_le_bytes())
+                .collect();
+            let pos_buf = rig.ctx.upload(&pos_bytes).unwrap();
+
+            {
+                let mut frame = rig.ctx.frame();
+                for t in 0..m {
+                    frame
+                        .relative_attention(RelativeAttentionCall {
+                            shape: s,
+                            out: ref_out.range(t * q_len * 4, q_len * 4).unwrap(),
+                            k_cache: ref_k_ring.range(0, ref_k_ring.bytes()).unwrap(),
+                            v_cache: ref_v_ring.range(0, ref_v_ring.bytes()).unwrap(),
+                            status: ref_status.range(0, 4).unwrap(),
+                            q: q_buf.range(t * q_len * 4, q_len * 4).unwrap(),
+                            k: k_buf.range(t * kv_len * 4, kv_len * 4).unwrap(),
+                            v: v_buf.range(t * kv_len * 4, kv_len * 4).unwrap(),
+                            relative: rel_buf.range(t * rel_len * 4, rel_len * 4).unwrap(),
+                            table: table_buf.range(0, table_buf.bytes()).unwrap(),
+                            sinks: sinks_buf.range(t * qh * 4, qh * 4).unwrap(),
+                            gates: gates_buf.range(t * q_len * 4, q_len * 4).unwrap(),
+                            pos: pos_buf.range(t * 4, 4).unwrap(),
+                        })
+                        .unwrap();
+                }
+                frame.drain().unwrap();
+            }
+            let ref_st = i32::from_le_bytes(ref_status.read(0, 4).unwrap().try_into().unwrap());
+            assert_eq!(ref_st, 0, "ref status nonzero");
+            let want = floats(&ref_out.read(0, m * q_len * 4).unwrap());
+
+            // 2. Q-tiled batched `relative_attention_batch`.
+            let bat_k_ring = rig.ctx.upload(&init_k_bytes).unwrap();
+            let bat_v_ring = rig.ctx.upload(&init_v_bytes).unwrap();
+            let bat_out = rig.ctx.allocate(m * q_len * 4).unwrap();
+            let bat_status = rig.ctx.upload(&0i32.to_le_bytes()).unwrap();
+            {
+                let mut frame = rig.ctx.frame();
+                frame
+                    .relative_attention_batch(RelativeAttentionBatchCall {
+                        shape: s,
+                        n_tokens: m,
+                        first_pos,
+                        out: bat_out.range(0, m * q_len * 4).unwrap(),
+                        k_cache: bat_k_ring.range(0, bat_k_ring.bytes()).unwrap(),
+                        v_cache: bat_v_ring.range(0, bat_v_ring.bytes()).unwrap(),
+                        status: bat_status.range(0, 4).unwrap(),
+                        q: q_buf.range(0, m * q_len * 4).unwrap(),
+                        k: k_buf.range(0, m * kv_len * 4).unwrap(),
+                        v: v_buf.range(0, m * kv_len * 4).unwrap(),
+                        relative: rel_buf.range(0, m * rel_len * 4).unwrap(),
+                        table: table_buf.range(0, table_buf.bytes()).unwrap(),
+                        sinks: sinks_buf.range(0, m * qh * 4).unwrap(),
+                        gates: gates_buf.range(0, m * q_len * 4).unwrap(),
+                    })
+                    .unwrap();
+                frame.drain().unwrap();
+            }
+            let bat_st = i32::from_le_bytes(bat_status.read(0, 4).unwrap().try_into().unwrap());
+            assert_eq!(bat_st, 0, "batch status nonzero for {format:?} m={m}");
+
+            // KV ring writes must be bit-for-bit identical to sequential commit.
+            assert_ring_eq(
+                format,
+                &bat_k_ring.read(0, bat_k_ring.bytes()).unwrap(),
+                &ref_k_ring.read(0, ref_k_ring.bytes()).unwrap(),
+                "batch key ring",
+            );
+            assert_ring_eq(
+                format,
+                &bat_v_ring.read(0, bat_v_ring.bytes()).unwrap(),
+                &ref_v_ring.read(0, ref_v_ring.bytes()).unwrap(),
+                "batch value ring",
+            );
+
+            let got = floats(&bat_out.read(0, m * q_len * 4).unwrap());
+            let mut max_abs = 0.0f32;
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let d = (g - w).abs();
+                max_abs = max_abs.max(d);
+                assert!(
+                    d <= 2.5e-3 + 2e-3 * w.abs(),
+                    "batch rel_attn {format:?} m={m} pos={first_pos} idx={i}: got={g} vs want={w} (diff={d})"
+                );
+            }
+            println!(
+                "batch rel_attn {format:?} m={m} first_pos={first_pos} cap={cap} max_abs_diff={max_abs:.3e}"
+            );
         }
     }
 }
