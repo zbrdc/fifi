@@ -1,119 +1,136 @@
 # Shared Execution Integration Ledger
 
-- **Baseline commit**: `5d611b2b7` (`refactor(residency): the residency manager reads cgroup boundedness through HostFacts`)
+- **Original baseline commit**: `5d611b2b7` (`refactor(residency): the residency manager reads cgroup boundedness through HostFacts`)
+- **Reconciled mainline base**: `5c27e7a97` (`feat(cuda,kv): add Honeycomb block-table KV8 kernels and shared GpuKvBlockPool`)
+- **Reconciled Wave 1 integration branch**: `task/program1-reconciled` (`80d647582`, `9e5ccf4dc`, `596abdc66`, plus this ledger update)
 - **Companion design document**: [Shared execution architecture blueprint](../explanation/shared-execution-architecture-blueprint.md)
 - **Related status & reference docs**: [Current status](../explanation/status.md), [Prefix reuse](../explanation/prefix-reuse.md), [Memory planning](../explanation/memory.md), [HTTP API](../reference/http-api.md)
 
-This reference tracks the cross-program dependency graph (Programs 1–5, Lanes A–K), the initial live Integration Ledger anchored at `5d611b2b7`, and the pre-existing `arch_ratchet.py` / `capability-matrix.md` drift observed at baseline.
+This reference tracks the canonical eleven execution lanes (`A`–`K`) across Waves 1–5, mainline landings since `5d611b2b7`, the reconciled Wave 1 integration stack, RTX 3090 concurrency measurements, and observed `arch_ratchet.py` / `qual_inventory.py` baseline drift.
 
-Status vocabulary per `AGENTS.md`: **merged** | **implemented** | **production-wired** | **enabled-by-default** | **measured** | **qualified** | **staged** (`dead_code` / test-only). Each column reports status strictly from verified files and git metadata at `5d611b2b7`; unmerged changes inside other active scratch worktrees are recorded by branch/commit metadata without assuming uninspected working-tree diffs.
+Status vocabulary per `AGENTS.md`: **merged** | **implemented** | **production-wired** | **enabled-by-default** | **measured** | **qualified** | **staged** (`dead_code` / test-only).
 
 ---
 
-## 1. Programs 1–5 (Lanes A–K) Dependency Graph
+## 1. Canonical Lanes A–K & Program Dependency Graph
 
-The Shared Execution and Production Integration Program organizes active `5d611b2b7` worktrees and staged subsystems into five programs spanning eleven execution lanes (`A`–`K`):
+The blueprint organizes components into five architecture programs (`Programs 1–5`), which map cleanly onto the eleven canonical execution lanes (`Lanes A–K`) across Waves 1–5:
 
-- **Program 1 — Core Convergence & Pooled Runtime**:
-  - **Lane A** (`task/arch-shared-exec-blueprint`): Source-grounded architecture blueprint, Option B convergence decision, contracts, and integration ledger.
-  - **Lane H** *(unbranched core track)*: Consolidate `PooledStepHost` + `CardHost` -> single shared `PooledSessions` / `batch_worker` host; wire `AdmissionPolicy`, `AdmissionCounters`, `StepMixPolicy`, and `CheckpointPlan` into `batch_worker` and `PooledSessions`; retire `StepSessionPool` / `StepBatchCoordinator`.
-- **Program 2 — Memory Virtualization, Arbitrage & Sparse Execution**:
-  - **Lane I** *(unbranched memory track)*: Replace `CellPool` + `State::grow_cuda` contiguous reallocation with `PagedBlockPool` + `StateSlotPool` virtual block tables; drive `CompactedExpertStore` via `VramBoundaryArbitrator` + `ElasticArena` + `BlockExpertMask`; extend `StepDormantExecutor` / `SparseExec` beyond `DormantMode::Exact` for pooled sessions.
-- **Program 3 — Durability, Cache Identity & Family Step Convergence**:
-  - **Lane B** (`task/wave1-tenant-cache-durability`): Multi-tenant prefix cache scoping, `SessionParkStore` R4/R5 semantic anchor hardening, and heterogeneous attention/sliding-window support (`session_park.rs:3693`).
-  - **Lane D** (`task/inkling-decoupled-attn`): Decouple Inkling-2 attention / walk toward shared `family::step` (`inkling2` code-line reduction).
-  - **Lane E** (`task/gemma4-slice5`): Converge Gemma 4 / Bolt (E4B & 31B) shared `Walk` + `StepStateLayout` + `PooledSessions` / R4 parking.
-  - **Lane G** (`task/kv-s4-integrate`, `task/kv-s4-v1-migrate`, `task/prefill-det-f1`, `nvme-determinism-first`): Canonical `step-state-v2` disk snapshots across MLX families, lossless v1->v2 migration, and `disk_numeric_path` determinism (`prefill_rows`, NVMe ordering).
-- **Program 4 — Grammar, Speculative Verification & Concurrency Qualification**:
-  - **Lane C** (`task/wave1-api-sampler-grammar`): Wire `LazyGrammarController` + JSON-schema/tool matchers into HTTP validation (`server/validate.rs`, `server/responses.rs`), enable `apply_logit_bitmask` on CUDA `DeviceStepper`/`LoopStep`, and add serializable grammar snapshots for preemption/rollback.
-  - **Lane F** (`task/concurrency-prof-q36-bolt`): Measure and qualify concurrent `PooledSessions` + `WindowWalk` + `SessionParkStore` under real Qwen3.6 & Bolt workloads.
-  - **Lane J** *(unbranched speculative track)*: Converge `StepVerifyCoordinator` + `InFlightPipeline` + `VerifyCostModel::choose_rows` + `UnifiedDrafter` to run batched multi-lane speculation inside `PooledSessions` with grammar rollback and `DeltaCheckpoints`.
-- **Program 5 — Multi-GPU Pooled Execution & Platform Capabilities**:
-  - **Lane K** *(unbranched multi-GPU & platform track)*: Converge `CardStack`/`PeerRing` + `TpPlacementBackend` + `PeerKvTier` + `PeerGpuCoPlacementPlan` onto pooled multi-GPU sessions; implement vision (`mmproj`), `/v1/embeddings` & `/v1/rerank`, runtime LoRA, and stateful `/v1/responses` (`ResponseStore`).
+| Canonical Lane | Wave | Blueprint Program | Scope & Target Convergence | Primary Branches / Worktrees / Sources |
+|---|---|---|---|---|
+| **Lane A** | Wave 1 (done host) / Wave 2 (CUDA sampling) | API & Sampling | Deterministic splitmix `seed` across HTTP routes, `presence_penalty`/`frequency_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, `n > 1`, `stream_options.include_usage`; common sampling contract across grammar, speculation, batching, and CUDA device sampling. | `task/wave1-api-sampler-grammar` (`e085b6aeb`), reconciled onto `5c27e7a97` as `80d647582` |
+| **Lane B** | Wave 1 (tenant isolation & `.slab` sweep done) / Wave 2 (SWA & multi-geometry parking) | Program 3 (Durability & Cache Identity) | Per-tenant `TenantId` & trusted namespace isolation across `WarmTurnCache`, `PrefixStore`, `KvDisk` (`LoadIdentity` + legacy v1->v2 migration + `PageChunk` reuse + startup orphan `.slab` `flock` sweep), `SessionParkStore`, and `sched::coalesce`; next: heterogeneous SWA + asymmetric-head support (`session_park.rs:3693`). | `task/wave1-tenant-cache-durability` (`2e476bd43`), reconciled onto `5c27e7a97` as `596abdc66` |
+| **Lane C** | Blueprint (done) / Wave 2 (runtime convergence) | Program 1 (Core Convergence) | Architecture blueprint (`9e5ccf4dc` / `64ab9bc61`); converge `PooledStepHost` + `CardHost` -> single shared `PooledSessions`/`batch_worker` host; wire `AdmissionPolicy`, `AdmissionCounters`, `StepMixPolicy`, and `CheckpointPlan`; unify `inkling2`/`gemma4`/MLX convergence tracks. | `task/arch-shared-exec-blueprint` (`64ab9bc61` -> `9e5ccf4dc`), `task/inkling-decoupled-attn`, `task/gemma4-slice5`, `task/kv-s4-*`, `task/prefill-det-f1` |
+| **Lane D** | Wave 2 *(block-table kernels landed on `main` at `5c27e7a97`)* | Program 2 (Memory Virtualization) | Retire `StepSessionPool`/`StepBatchCoordinator` (Option B); replace contiguous `CellPool` (`grow_cuda`) inside `PooledSessions` with `PagedBlockPool` + `GpuKvBlockPool` (`kv8_block_table.cu`) + `StateSlotPool`. | `5c27e7a97` (`kernels/cuda/resident/kv8_block_table.rs`, `gpu_kv_pool.rs`), `sched/paged_pool.rs`, `family/step_sessions.rs` |
+| **Lane E** | Wave 1 (host wiring & tests done) / Wave 2 (device mask & preemption) | Program 4 (Grammar Constraints) | Host `LazyGrammarController` + JSON/JSON-Schema/`tool_choice` (`required`/named) matchers wired across Chat, Responses, and Anthropic (`80d647582`); next: CUDA `apply_logit_bitmask` (`tail.rs:479`) and serializable `GrammarSnapshot` for preemption/rollback. | `80d647582` (`tokenizer/lazy_grammar.rs`, `server/validate.rs`, `server/responses.rs`, `server/anthropic.rs`) |
+| **Lane F** | Wave 1 (Bolt profiling done) / Wave 3 (pipelining & Q36 profiling) | Program 4 (Throughput Scaling) | Concurrency profiling across Bolt E4B & Qwen3.6 (`PROFILE_REPORT.md`); `InFlightPipeline` + `StepMixPolicy` mixed prefill/decode interleaving + decode graph retention + batched multi-row RoPE + `GROUPED_FROM` threshold fix. | `task/concurrency-prof-q36-bolt` (`5d611b2b7`), `sched/batch_worker.rs`, `family/step/moe.rs` |
+| **Lane G** | Wave 3 | Program 4 (Speculative Decoding) | Converge `Speculator` -> `StepVerifyCoordinator` (`verify.rs:739`), wire `UnifiedDrafter` (`speculate/factory.rs:57`), enable `VerifyCostModel::choose_rows` mixed decode+verify windows inside `PooledSessions`, and support `DeltaCheckpoints` + `Sampler::rollback_grammar`. | `[unbranched staged]`: `step/verify.rs`, `step/cert_head.rs`, `speculate/{factory,planner,floodgates,mtp_gguf}.rs` |
+| **Lane H** | Wave 4 | Program 5 (Multi-GPU) | Converge `CardSession`/`CardStack`/`PeerRing` (`qwen36/cuda/card_session.rs`) onto pooled `DistributedStepGroup` (`max_seqs > 1`), replace replicated KV with KV-head sharding where `n_kv_heads >= cards`, and integrate `PeerKvTier` + `PeerGpuCoPlacementPlan`. | `[unbranched]`: `kernels/cuda/peer_ring.rs`, `family/mem/tp_placement.rs`, `family/step/peer_tier.rs` |
+| **Lane I** | Wave 4 *(cold staging parity landed at `5f3a4a639`)* | Program 2 (MoE Arbitrage) | Drive `CompactedExpertStore` (`5f3a4a639` unified cold staging) via `VramBoundaryArbitrator` + `ElasticArena` + `BlockExpertMask` marginal `ms/s/byte` arbitrage and per-layer `layer_expert_gen` indirection, retiring fixed `15s`/`60%` heuristics. | `5f3a4a639`, `family/mem/{elastic_arena,kv_expert_arbitrage}.rs`, `family/step/expert_store.rs` |
+| **Lane J** | Wave 5 | Program 5 (Multimodal) | Sidecar `mmproj` / inline `vision_tower` loading, mixed text + `MediaEmbed` prompt streams across Chat/Anthropic/Responses (removing `IMAGE_NOTE` elision), dense embed rows in `StepIo`, bidirectional vision attention masks, and multimodal `ChunkId`s. | `[unstarted]`: currently explicitly rejected/elided in `server/{messages,responses,anthropic}.rs` |
+| **Lane K** | Wave 5 | Program 5 (Platform Services) | `POST /v1/embeddings` and `POST /v1/rerank` prefill-only trunk execution, `family::mem::lora` multi-adapter Punica/SGMV kernels, and tenant-scoped durable `ResponseStore` (`store: true`, `previous_response_id`) with `SessionParkStore` resume + cold replay. | `[unstarted]`: `server/router.rs` (`404`), `server/responses.rs` (`store: true` rejected `400`), `speculate/floodgates.rs` (CPU LoRA only) |
 
 ```mermaid
 flowchart LR
-    LA["Lane A: Architecture Blueprint & Ledger\n(Program 1, task/arch-shared-exec-blueprint)"]
-    LH["Lane H: PooledSessions + batch_worker\nConvergence & CardHost Merge (Program 1)"]
-    LB["Lane B: Tenant Cache Identity & SWA Park\n(Program 3, task/wave1-tenant-cache-durability)"]
-    LC["Lane C: HTTP Grammar + Bitmask & Snapshots\n(Program 4, task/wave1-api-sampler-grammar)"]
-    LD["Lane D: Inkling Decoupled Attention\n(Program 3, task/inkling-decoupled-attn)"]
-    LE["Lane E: Gemma 4 / Bolt Shared Walk\n(Program 3, task/gemma4-slice5)"]
-    LF["Lane F: Concurrency Profiling Q36 & Bolt\n(Program 4, task/concurrency-prof-q36-bolt)"]
-    LG["Lane G: KV step-state-v2 & Determinism\n(Program 3, kv-s4 / prefill-det-f1)"]
-    LI["Lane I: PagedBlockPool + StateSlotPool\n+ VramBoundaryArbitrator (Program 2)"]
-    LJ["Lane J: Pooled StepVerifyCoordinator +\nUnifiedDrafter (Program 4)"]
-    LK["Lane K: Multi-GPU Pooled + Vision /\nEmbeddings / LoRA / Responses (Program 5)"]
-
-    LA --> LH
-    LA --> LI
-    LA --> LB
-    LA --> LC
-    LB --> LH
-    LB --> LI
-    LC --> LJ
-    LG --> LB
-    LH --> LF
-    LH --> LI
-    LI --> LJ
-    LH --> LJ
-    LD --> LE
-    LE --> LF
-    LI --> LK
-    LJ --> LK
+    LA["Lane A: API & Sampling (Wave 1/2)"] --> LE["Lane E: Grammar & Bitmask (Wave 1/2)"]
+    LA --> LC["Lane C: Shared Exec & Blueprint (Wave 2)"]
+    LB["Lane B: Tenant Cache Identity & SWA Park (Wave 1/2)"] --> LC
+    LB --> LD["Lane D: PagedBlockPool + StateSlotPool + Retire StepSessionPool (Wave 2)"]
+    LC --> LD
+    LD --> LF["Lane F: Async Pipelining, Mix & Concurrency Scaling (Wave 1/3)"]
+    LE --> LG["Lane G: StepVerifyCoordinator + UnifiedDrafter (Wave 3)"]
+    LD --> LG
+    LF --> LG
+    LD --> LI["Lane I: CompactedExpertStore + VramBoundaryArbitrator (Wave 4)"]
+    LB --> LH["Lane H: Pooled Multi-GPU + PeerKvTier (Wave 4)"]
+    LD --> LH
+    LI --> LH
+    LC --> LJ["Lane J: Vision / Multimodal (Wave 5)"]
+    LD --> LJ
+    LC --> LK["Lane K: Embeddings / Rerank / LoRA / Responses (Wave 5)"]
     LB --> LK
-    LC --> LK
+    LE --> LK
 ```
 
-> **Note on auxiliary repository tooling branch**: `task/pi-lens-switch` (`c42a26a8b`) toggles `pi-lens` formatting/clippy repository tooling and sits outside runtime execution critical paths.
+---
+
+## 2. Mainline Progression (`5d611b2b7 -> 5c27e7a97`) & Reconciled Wave 1 Stack
+
+### 2.1 Mainline Advancements Observed (`5d611b2b7 -> 5c27e7a97`)
+
+- `5a811040c` / `8bee200dd` / `d62580a00`: Unified `StepStateLayout` across Qwen3.6, Flash-Next, and Flint MLX (`prefill_rows` determinism), and promoted canonical `step-state-v2` disk snapshots for Qwen3.6 and Flint MLX.
+- `b0374bbd1` / `0983cdd97` / `b78f89792`: Scaled expert-tier VRAM headroom by device capacity, wired Inkling-2 runtime per-expert compaction pressure loop, and tightened `q8g` grid alignment / `prefill_rows` contracts.
+- `19834f3b1`: Added automatic lossless v1-to-v2 disk migration (`legacy_namespace` / `open_with_legacy`) for Qwen3.6 MLX.
+- `1be70381b` + `0def8d1d5`: Added incremental `PageChunk` persistence (`reusable_page_chunks`, `prepare_held`), sparse GPU readback, parallel restore, and fixed `WriteSpec.reused_objects`.
+- `6a6719d1b` + Metal commits (`7d4d0157e..89b5424ba`): Added opt-in decoupled CUDA relative attention admission for Inkling-2 plus Q-tiled Metal relative attention & hybrid FP4/FP8 grouped MoE prefill kernels (default-off pending qualification).
+- `5f3a4a639`: Unified GPU cold staging and single combine for 0-ULP compacted MoE parity (`expert_store.rs`, `moe_evict.rs`, `moe.rs`).
+- `bb4fc8d32`: Restored Linux `native-cuda` clippy hygiene after `PageChunk` and decoupled attention landings.
+- `c7f3da0c2`: Added opt-in in-flight cold-prefix coalescing (`sched/coalesce.rs`, `FIFI_HONEYCOMB_COALESCE=1`, default-off).
+- `5c27e7a97`: Added Honeycomb block-table KV8 CUDA kernels (`kv8_block_table.cu`) and shared `GpuKvBlockPool` (`kernels/cuda/resident/gpu_kv_pool.rs`).
+
+### 2.2 Reconciled Wave 1 Commits (`task/program1-reconciled` on `5c27e7a97`)
+
+1. **`80d647582`** *(originally `e085b6aeb` on `5d611b2b7`)* — **Lanes A + E (API, Sampling & Host Grammar)**:
+   - Deterministic request `seed` (`SplitMix64`) across Chat, Completions, Anthropic, and Responses, reproducible across batch membership, reordering, cancellation, and prefix restoration, plus `n > 1` independent sibling choices via `choice_seed`.
+   - `presence_penalty`, `frequency_penalty`, sparse `logit_bias` (strict vocab bounds validation), `logprobs`/`top_logprobs`, `stream_options.include_usage` (OpenAI Chat & Completions), and `/v1/system` reporting `"grammar_constrained": true`.
+   - Host `LazyGrammarController` + `JsonSchemaMatcher` + `ToolCallConstraintMatcher` wired into `server/validate.rs`, `server/responses.rs`, and `server/anthropic.rs` (`response_format` `json_object`/`json_schema`, `tool_choice` `required` / named function / Anthropic `any` & `tool`).
+2. **`9e5ccf4dc`** *(originally `64ab9bc61` on `5d611b2b7`)* — **Blueprint & Ledger (`doc/`)**:
+   - Source-grounded component blueprint, Option B (`PooledSessions` + `batch_worker` incremental convergence & retirement of outer `StepSessionPool`), resolution of the 6 architectural tensions, and forward research on Speculation, Multi-GPU, Vision, Embeddings/Reranking, LoRA, and Stateful Responses.
+3. **`596abdc66`** *(originally `2e476bd43` on `5d611b2b7`, reconciled over `19834f3b1`, `1be70381b`, `c7f3da0c2`, and `5c27e7a97`)* — **Lane B (Tenant Isolation & Crash-Safe `.slab` Sweep)**:
+   - Explicit `TenantId` + trusted namespace configuration (`server/auth.rs`, `server/config.rs`, `server/state.rs`) threading `tenant_scope` through `WarmTurnCache`, `PrefixStore`, `KvDisk` (`LoadIdentity` + tenant-scoped `legacy_namespace` migration + `reusable_page_chunks_in_scope`), `SessionParkStore` (`CausalNamespaceSpec`), and `sched::batch_worker`.
+   - Reconciled `sched/coalesce.rs` (`c7f3da0c2`) to carry `LeaderView::tenant_scope` and prevent cross-tenant leader election or `prefix_catalog` leakage under `FIFI_HONEYCOMB_COALESCE=1`.
+   - Fixed `kv_disk::tier::would_throttle_spill` counter accounting when `prepare_held` (`1be70381b`) throttles a redundant spill prior to `enqueue`.
+   - Advisory `flock`-guarded startup sweep of orphaned `.slab` files in `SessionParkStore`.
 
 ---
 
-## 2. Initial Live Integration Ledger (`5d611b2b7`)
+## 3. Live Integration Ledger (`5c27e7a97` + `task/program1-reconciled`)
 
-### 2.1 Active Lanes & Worktrees Observed in Repository Metadata
+| Lane / Track | Branch / Commit | Shared Interfaces Touched | Dependencies | Implementation Status | Production Wiring | Hardware Measurements | Qualification Results | Default Activation | Remaining Technical Gaps |
+|---|---|---|---|---|---|---|---|---|---|
+| **Lane A** *(API & Sampling)* | `task/program1-reconciled` (`80d647582`, orig `e085b6aeb`) | `Sampler`, `server/{validate,chat,completions,anthropic,responses,wire,sse,contract}.rs`, `sched/job.rs` | None | **Implemented** & reconciled onto `5c27e7a97`; OpenAPI fixture & schema validator synced | Production-wired across `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses` (host sampler) | CPU reference & end-to-end HTTP router suites verified; no hardware multi-seed throughput sweep yet | Reproducibility across batching, reorder, cancel, and prefix restore verified in `session.rs` & `chat.rs` tests | Enabled for all HTTP requests (`seed` honored; grammar triggers only when `response_format`/`tool_choice` requested) | GPU-resident device sampling coverage for penalties/bias/logprobs across batched CUDA/Metal paths |
+| **Lane B** *(Tenant Cache & Durability)* | `task/program1-reconciled` (`596abdc66`, orig `2e476bd43`) | `server/{auth,config,state,chat,completions,anthropic,responses}.rs`, `WarmTurnCache`, `PrefixStore`, `KvDisk`, `SessionParkStore`, `sched/{batch_worker,coalesce}.rs`, `flint/mlx_kv_tier.rs`, `qwen36/resident/executor/kv_tier.rs` | Lane A (`80d647582` HTTP route signatures) | **Implemented** & reconciled over `5c27e7a97` (`legacy_namespace`, `PageChunk`, `coalesce` tenant guard) | Wired into HTTP middleware, `ExecutorOps`, `HostStoreDisk`, `SessionParkStore`, and `sched::batch_worker` | NVMe restore on single-tenant Q36 (`status.md`); multi-tenant unit & HTTP isolation verified | Cross-tenant isolation + shared namespace reuse verified in `session.rs`, `kv_disk`, `session_park.rs`, `chat.rs`, `anthropic.rs`, `coalesce.rs`; `.slab` `flock` sweep tested | Tenant scope defaults to unscoped single-tenant when `tenant_keys` unconfigured; `SessionParkStore` default-ON (`Auto`) on Q36 Ampere+ only | `SessionParkStore::from_step_state_config` still refuses `sliding.is_some()` and non-uniform attention heads (`session_park.rs:3693-3708`) — Wave 2 |
+| **Lane C** *(Shared Execution & Blueprint)* | `9e5ccf4dc` (`64ab9bc61`); sibling mainline `task/inkling-decoupled-attn`, `task/gemma4-slice5`, `task/prefill-det-f1` | `doc/explanation/shared-execution-architecture-blueprint.md`, `PooledSessions`, `PooledStepHost`, `CardHost`, `batch_worker`, `LoopStep`, `MetalStepRunner`, `c7f3da0c2` (`coalesce.rs`) | Lanes A, B | **Blueprint complete** (`9e5ccf4dc`); `PooledSessions` + `LoopStep` + `batch_worker` live on `main` (`c7f3da0c2` coalescing added) | `PooledSessions` live for Q36 & SenseNova CUDA; `Raon1` opt-in (`FIFI_RAON_POOLED_SESSIONS=1`); `MetalStepRunner` default-ON M4 Max | Q36 LoopStep (`status.md`), Metal M4 Max Inkling/Q36 (`status.md`) | Single-card Q36 Q8 & Raon-1 R4/R5 qualified; `StepMixPolicy`/`AdmissionPolicy` staged (`step_sessions.rs`) | `LoopStep` + `PooledSessions` default-ON for eligible Q36 `max_seqs > 1`; `FIFI_HONEYCOMB_COALESCE` default-off | Consolidating `CardHost` (`qwen/cuda/serve.rs:487`) into `PooledStepHost`; wiring `AdmissionPolicy`/`StepMixPolicy` into `batch_worker` |
+| **Lane D** *(State Virtualization & Paging)* | **`5c27e7a97` (`main`)** + staged `step_sessions.rs` / `paged_pool.rs` | `kernels/cuda/resident/{gpu_kv_pool,kv8_block_table}.rs`, `kv8_block_table.cu`, `PagedBlockPool`, `StateSlotPool`, `CellPool`, `CheckpointPlan`, `StepStateLayout` | Lanes B, C | **Kernels + pool landed on `main` (`5c27e7a97`)**; `StepSessionPool` / `StateSlotPool` staged | `CellPool` & `StepStateLayout` live in `PooledSessions`; `GpuKvBlockPool` + `kv8_block_table.cu` newly landed on `main` (not yet replacing `CellPool` inside `PooledSessions`) | Kernels benchmarked in `5c27e7a97` unit/device tests | `kv8_block_table/tests.rs` + `paged_pool.rs` tests on `main`; end-to-end `PooledSessions` cutover pending | `CellPool` default-ON; `GpuKvBlockPool` awaiting Wave 2 `PooledSessions`/`LoopStep` wiring | Replacing `CellPool` (`grow_cuda`) inside `PartHost` with `GpuKvBlockPool`/`PagedBlockPool` + `StateSlotPool`; deleting `StepSessionPool` per Option B |
+| **Lane E** *(Grammar & Bitmask)* | `80d647582` (`e085b6aeb`) + staged `tail.rs:479` | `LazyGrammarController`, `JsonSchemaMatcher`, `ToolCallConstraintMatcher`, `apply_logit_bitmask` (`dead_code`), `server/{validate,responses,anthropic}.rs` | Lane A | **Host implemented** (`80d647582`); CUDA `apply_logit_bitmask` **staged** | HTTP schema/tool constraints wired end-to-end via host masking in `Sampler` (`is_grammar_mask_active` disables device shortlist) | Host unit + HTTP integration tests passed (`lazy_grammar` 13, `chat.rs`, `anthropic.rs`) | Host matcher & checkpoint/rollback qualified in unit suites | HTTP schema/tool constraints active on request; device bitmask (`tail.rs:479`) disabled/staged | Wiring `apply_logit_bitmask` into CUDA `DeviceStepper`/`LoopStep` to drop full-vocab D2H stalls; serializable `GrammarSnapshot` for preemption |
+| **Lane F** *(Async, Pipelining & Profiling)* | `task/concurrency-prof-q36-bolt` (`$FIFI_SCRATCH/5d611b2b7/concurrency-prof/PROFILE_REPORT.md`) | `gemma4/{config,serve,resident/bolt*}.rs`, `qwen36/settings.rs`, `qwen/cuda/step/sessions.rs`, `family/step/moe.rs`, `batch_worker.rs` | Lanes C, D | **Measured on Bolt E4B** (`bolt_b1`, `bolt_b2_nsys`); **Source audited on Q36** (`GROUPED_FROM = 9` in `moe.rs:30`) | Production-wired on `max_seqs <= 8` (`gemma4/config.rs:68`, `qwen36/settings.rs:1441`) | **RTX 3090 Bolt E4B** (`PROFILE_REPORT.md`): see Section 3.1 below. **Q36 GPU run** (`task-284`, `prof-q36-q1`) **blocked/queued** behind active `cap-I` `21 GiB` lease (`used 22020/24576 MiB`) | Both `max_seqs=16` CPU rejection gates verified (`exit 1`); Bolt `b1`/`b2` completed with 0 foreign GPU apps | `max_seqs > 1` batched window default-ON (`8` max); Bolt disables decode graph whenever `max_seqs > 1` | Lower `GROUPED_FROM = 9` or raise cap; preserve decode CUDA graphs when active rows `== 1`; overlap/pipelined prefill-decode; pinned row-table H2D & batched RoPE |
+| **Lane G** *(Speculative Convergence)* | `[unbranched]` | `StepVerifyCoordinator`, `StepWindowModel`, `InFlightPipeline`, `CertifiedHeadScreen`, `VerifyCostModel`, `UnifiedDrafter` | Lanes D, E, F | **Mixed**: `DFlash2`, `DSpark`, `RepeatDrafter` implemented; coordinators (`StepVerifyCoordinator`, `InFlightPipeline`, `UnifiedDrafter`, `Floodgates`, `GgufMtpHead`) **staged** | Opt-in single-session only (`FIFI_SENSENOVA_DFLASH2_GGUF` forces `pools_sessions = false`, `qwen/cuda/serve.rs:278`) | Single-stream opt-in device tests (`step_device_tests.rs`) | Single-session `DFlash2` / `DSpark` / `RepeatDrafter` tests exist; multi-lane `choose_rows` & `InFlightPipeline` unqualified | **Default-off** | Per-session draft KV contexts inside `PooledSessions`; wire `VerifyCostModel::choose_rows` + `StepVerifyCoordinator`; GPU `FloodgatesLora`/`GgufMtpHead` |
+| **Lane H** *(Multi-GPU Convergence)* | `[unbranched]` | `PeerRing`, `CardStack`, `CardSession`, `ShardTable`, `TpPlacementBackend`, `PeerKvTier`, `DistributedStepGroup` (planned) | Lanes B, D, I | **Split**: eager `CardSession` TP (`max_seqs = 1`) + standalone `PeerKvTier` implemented | `cuda_devices` opt-in single-seq eager on Q36; `PeerKvTier` tested in `DormantRecallStage` | PCIe P2P exchange & peer tier unit/device benchmarks exist on `main` | Multi-GPU eager Q36 tests & `PeerKvTier` loopback tests | Opt-in (`cuda_devices`), **default-off** | Pooled multi-GPU sessions (`max_seqs > 1`), KV-head sharding (dropping C-way KV duplication), heterogeneous `can_access` host-bounce & EP |
+| **Lane I** *(KV / MoE Arbitrage)* | **`5f3a4a639` (`main`)** + staged `elastic_arena.rs` / `kv_expert_arbitrage.rs` | `CompactedExpertStore`, `StepMoeHeat`, `ElasticArena`, `VramBoundaryArbitrator`, `BlockExpertMask` | Lanes D, H | `CompactedExpertStore` (unified GPU cold staging at `5f3a4a639`) implemented; `ElasticArena` + `VramBoundaryArbitrator` + `BlockExpertMask` **staged** | `FIFI_MOE_EVICT=1` opt-in on Q36 & Raon-1; `PooledSessions` still uses fixed `15s` / `60%` heuristics | `FIFI_MOE_EVICT` & `5f3a4a639` 0-ULP parity measured | Parity tests on `main`; marginal arbitrage heuristics test-only | **Default-off** (`FIFI_MOE_EVICT`) | Wire `VramBoundaryArbitrator` + `ElasticArena` + `BlockExpertMask` into `PooledSessions` + `CompactedExpertStore` with per-layer `layer_expert_gen` |
+| **Lane J** *(Multimodal Vision)* | `[unstarted]` | `PromptMessage`, `StepIo`, `LoopStep`, `gemma4`/`qwen36`/`nemotron35` model loaders | Lanes C, D | **Unimplemented** (images explicitly rejected/elided) | Rejects non-text parts in Chat/Responses; elides Anthropic `"image"` with literal `[image omitted...]` | N/A | N/A | **Off / Refused** | Paired `mmproj` / `vision_tower` loading, ViT preprocessor, mixed dense embed trunk input, bidirectional vision prefix masks & multimodal `ChunkId`s |
+| **Lane K** *(Embeddings, Rerank, LoRA, Stateful Responses)* | `[unstarted]` | `server/{router,responses}.rs`, `family::mem::lora` (planned), `ResponseStore` (planned) | Lanes B, C, D, E | **Unimplemented** (`FloodgatesLora` CPU `f32` staged in `speculate/floodgates.rs` only) | `/v1/embeddings` & `/v1/rerank` return 404; `responses.rs` rejects `store: true` / `previous_response_id` with 400 | N/A | N/A | **Off / Refused** | Prefill-only trunk job path (`max_output = 0`), pooled multi-adapter SGMV/Punica hooks + adapter cache key, durable tenant-isolated `ResponseStore` |
 
-| Lane / Track | Branch / Worktree | Commit | Shared Interfaces Affected | Dependencies | Implementation Status | Production Wiring | Hardware Measurements | Qualification Results | Default Activation | Remaining Technical Uncertainties |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **P1 / Lane A** | `task/arch-shared-exec-blueprint`<br>`.../5d611b2b7/arch-shared-exec-blueprint/wt` | `5d611b2b7` (+ doc commit on branch) | `doc/explanation/shared-execution-architecture-blueprint.md`, `doc/reference/shared-execution-ledger.md` | None (baseline audit) | **Implemented** (documentation deliverables + `check_doc_links.py` & `qual_inventory.py` checks) | Docs only (`doc/`); runtime untouched | N/A | `check_doc_links.py` clean; `qual_inventory.py` baseline ratchet drift documented below | N/A | Resolving `CardHost` vs `PooledStepHost` ownership & `arch_ratchet.py` budgets in code slices |
-| **P1 / Lane H** *(core convergence)* | *[unbranched; staged components on `main`]* | `5d611b2b7` | `PooledSessions`, `PartHost`, `PooledStepHost`, `CardHost`, `batch_worker`, `AdmissionPolicy`, `StepMixPolicy`, `CheckpointPlan`, `StepSessionPool` | Lane A, Lane B | **Mixed**: `PooledSessions`/`batch_worker`/`LoopStep`/`CheckpointPlan` implemented; `StepSessionPool`/`StepBatchCoordinator`/`AdmissionPolicy`/`StepMixPolicy` **staged** (`dead_code`/tests) | `PooledSessions` + `batch_worker` wired for Qwen3.6 & SenseNova CUDA; `Raon1` opt-in (`FIFI_RAON_POOLED_SESSIONS=1`) | Baseline Qwen3.6 RTX 3090 LoopStep measured (29 Nov `status.md`) | Single-card Qwen3.6 Q8 & Raon-1 R4/R5 qualified (`status.md`, `851160e79`); `StepSessionPool`/`StepMixPolicy` unmeasured in live worker | **Enabled-by-default**: `LoopStep` + `PooledSessions` when `max_seqs > 1` on eligible Qwen3.6 CUDA; `MetalStepRunner` default-ON on M4 Max (`>= 28 GiB`, `metal_serve.rs:5-9`) | Exact `StepMixPolicy` row tuning under mixed long-prefill + multi-decode traffic; eliminating `executor_ops_impl` ratchet violations |
-| **P2 / Lane I** *(memory & MoE arbitrage)* | *[unbranched; staged modules on `main`]* | `5d611b2b7` | `PagedBlockPool`, `StateSlotPool`, `CellPool`, `ElasticArena`, `BlockExpertMask`, `VramBoundaryArbitrator`, `CompactedExpertStore`, `SparseExec`, `StepDormantExecutor` | Lane A, Lane H, Lane B | **Mixed**: `CompactedExpertStore`/`StepDormantExecutor`/`SparseExec` implemented; `PagedBlockPool`, `StateSlotPool`, `ElasticArena`, `kv_expert_arbitrage`, `CellPool::grow_total`/`shrink_total` **staged** (`dead_code`/tests) | `CompactedExpertStore` wired opt-in (`FIFI_MOE_EVICT=1`) in Qwen CUDA & Raon-1 CUDA; `SparseExec` wired opt-in (`INFERENCE_QWEN36_SPARSE_ATTN=1`); `PooledSessions` uses `CellPool` | `FIFI_MOE_EVICT` & Inkling-2 Phase B overlap measured (`status.md`, `docs/plans/hetero-exec-phase-a-audit.md`) | `SparseExec` qualified opt-in on single-session; pooled `LoopStep` refuses `DormantMode::Sparse` (`sessions.rs:407`) | **Default-off** for `CompactedExpertStore` (`FIFI_MOE_EVICT`), `SparseExec`, and staged arbitrage modules (`ElasticArena`, `PagedBlockPool`) | Indirect `block_table` performance in `attn_prep`/`attn_decode_q8` vs contiguous KV; `CompactedExpertStore` graph recapture vs mailbox latency under multi-row batches |
-| **P3 / Lane B** | `task/wave1-tenant-cache-durability`<br>`.../5d611b2b7/wave1-tenant-cache-durability/wt` | `5d611b2b7` | `SessionParkStore`, `PrefixStore`, `HostStoreDisk`, `StepStateLayout`, `server/engines.rs` / tenant identity | Lane A, Lane G | **Baseline on `5d611b2b7`**: `SessionParkStore` R4/R5 + SHA-256 NVMe spill & `PrefixIdentity` implemented | Wired in `LoopStep`/`QwenResidentStep`/`PooledStepHost` | 29 Nov NVMe restore measured on Qwen3.6 (33K/67K/128K, `status.md`) | R4/R5 anchors + corruption fallback qualified (`851160e79`, Qwen3.6 & Raon-1) | **Default-ON (`Auto`)** on Ampere+ discrete Qwen3.6 (`session_park.rs:582`); **default-off** on SM72/Xavier & `from_step_state_env` (`:3662`) | Removing `sliding.is_some()` and uniform-head refusal in `SessionParkStore::from_step_state_config` (`:3693-3708`); tenant isolation keys |
-| **P3 / Lane D** | `task/inkling-decoupled-attn`<br>`.../5d611b2b7/inkling-decoupled-attn/wt` | `5d611b2b7` | `family/inkling2/*`, `family::step::{walk,attend,layout}` | Lane A | **Baseline on `5d611b2b7`**: Inkling-2 uses own CUDA/CPU walk (4,731 CUDA / 4,630 CPU lines in `capability-matrix.md`); M4 Max Inkling-2-Mini native Metal promoted (`471fc2d28`) | Production-wired single-session CUDA/CPU/Metal | 20 Nov Inkling/M4 Max & 29 Nov Metal prefix-reuse measured (`status.md`) | Inkling-2 CUDA & Inkling-2-Mini Metal `<=32K` qualified (`989b90960`, `24c16d91a`) | Inkling-2-Mini native Metal default-ON M4 Max `<=32K`; CUDA/CPU Inkling-2 default single-session | Decoupling Inkling loop attention sites (`Site::Depth` + sliding/full convs) into shared `family::step` without `arch_ratchet.py` +5,452 overrun |
-| **P3 / Lane E** | `task/gemma4-slice5`<br>`.../5d611b2b7/gemma4-slice5/wt` | `5d611b2b7` | `family/gemma/gemma4/*`, `family::step::{layout,walk}` | Lane A, Lane D | **Baseline on `5d611b2b7`**: Bolt E4B (own 2,937 lines) + Gemma 4 31B step (`e2e4c5cb9`) landed on `main` | Bolt E4B production-wired (`serve.rs:275`); Gemma 4 31B step on shared `Walk` (`e2e4c5cb9`) | 29 Nov Bolt E4B RTX 3090 measured (`status.md`) | Bolt E4B qualified (`status.md`); Gemma 4 31B synthetic device gate (`e2e4c5cb9`) | Bolt E4B default-ON single/pooled serve | Multi-head asymmetric KV (`num_global_key_value_heads = 1` / `kv_shared_layers` / `head_dim 256+512`) inside `PooledSessions` + `SessionParkStore` |
-| **P3 / Lane G** | `task/kv-s4-integrate` (`.../kv-s4-integrate/wt`)<br>`task/kv-s4-v1-migrate` (`.../kv-s4-v1-migrate/wt`)<br>`task/prefill-det-f1` (`.../prefill-det-f1/wt`)<br>`.../989b90960/nvme-determinism-first/wt` | `440ca30ad`<br>`f54f34ffb`<br>`d62580a00`<br>`5d611b2b7` | `family/kv_disk`, `step/state_disk.rs`, `StepStateLayout`, `qwen36/resident`, `flint`, `inkling2` (`disk_numeric_path`) | None (`main` children/siblings) | Off-`main` branches (`440ca30ad` MLX `step-state-v2`, `f54f34ffb` v1->v2 migration, `d62580a00` `prefill_rows` in `disk_numeric_path`) | Not yet fast-forwarded to `main` (`5d611b2b7`) | Unmeasured on `main` | Pending review/rebase onto `5d611b2b7` | **Not on `main`** | Reconciling MLX `step-state-v2` migration parity and prefill determinism hashes across SM72/SM86/Apple Silicon |
-| **P4 / Lane C** | `task/wave1-api-sampler-grammar`<br>`.../5d611b2b7/wave1-api-sampler-grammar/wt` | `5d611b2b7` | `Sampler`, `LazyGrammarController`, `apply_logit_bitmask`, `server/validate.rs`, `server/responses.rs`, `server/router.rs`, `sched/admission.rs` | Lane A | **Baseline on `5d611b2b7`**: `LazyGrammarController` + `Sampler` grammar checkpoints & `apply_logit_bitmask` **implemented/unit-tested**; HTTP endpoints reject `json_object`/`json_schema`/required tool (`server/validate.rs:148`) | **Unwired at HTTP edge** (`/v1/system` reports `"grammar_constrained": false`); `apply_logit_bitmask` is `dead_code` (`tail.rs:475`) | Host & CUDA `logit_mask` unit tests only | Device stepper grammar fallback verified in unit tests (`stepper.rs:823`) | **Disabled / HTTP 400** at `5d611b2b7` | Concrete JSON-schema/tool-call `ConstraintMatcher` engine + `GrammarSnapshot` serialization for `SessionParkStore` preemption |
-| **P4 / Lane F** | `task/concurrency-prof-q36-bolt`<br>`.../5d611b2b7/concurrency-prof/wt` | `5d611b2b7` | `PooledSessions`, `WindowWalk`, `batch_worker`, `gemma4/serve.rs`, `SessionParkStore` | Lane H, Lane E | **Baseline on `5d611b2b7`**: Qwen3.6 `WindowWalk` (2..=16 rows) and Bolt concurrent pools implemented on `main` | Production-wired when `max_seqs > 1` (`step_batched_window` default-ON) | 29 Nov multi-sequence concurrency numbers incomplete for Q36+Bolt combined campaign (`status.md` single-stream focused) | Existing unit/device concurrency tests (`card_session_isolation_tests.rs`, `batch_worker_tests.rs`) | **Enabled-by-default** for Qwen3.6 `max_seqs > 1` (`FIFI_STEP_BATCHED_WINDOW` default on) | Profiling mixed prefill/decode tail-latency (TTFT/TPOT) and `StepMixPolicy` saturation points on 24 GB SM86 |
-| **P4 / Lane J** *(speculative convergence)* | *[unbranched; staged modules on `main`]* | `5d611b2b7` | `StepVerifyCoordinator`, `StepWindowModel`, `InFlightPipeline`, `CertifiedHeadScreen`, `VerifyCostModel`, `UnifiedDrafter`, `VerifySpecState`, `SpeculativeDecode` | Lane H, Lane I, Lane C | **Mixed**: `DFlash2` on `LoopStep` (`spec_host.rs`), `DSpark` on Inkling-2, `RepeatDrafter` on MLX implemented; `StepVerifyCoordinator`, `InFlightPipeline`, `CertifiedHeadScreen`, `UnifiedDrafter`, `VerifyCostModel::choose_rows`, `FloodgatesDrafter`, `GgufMtpHead` **staged** (`dead_code`/tests) | `DFlash2` opt-in (`FIFI_SENSENOVA_DFLASH2_GGUF`, disables `PooledSessions` at `qwen/cuda/serve.rs:278`); `DSpark` opt-in (`FIFI_INKLING_DSPARK_GGUF`); MLX `RepeatDrafter` opt-in | Single-stream `DFlash2`/`DSpark`/`RepeatDrafter` tested (`step_device_tests.rs`) | Single-session `DFlash2` & `DSpark` prefix/tap/rollback tests exist; multi-lane `choose_rows` & `InFlightPipeline` unqualified on hardware | **Default-off** (all neural drafters opt-in; MLX N-gram off unless configured) | Multi-session batching for condition-tapped drafters (`DFlash2` KV ring per seq), GPU `FloodgatesLora` & `GgufMtpHead` kernels, grammar rollback inside `PooledSessions` |
-| **P5 / Lane K** *(multi-GPU & platform)* | *[unbranched; partial multi-GPU on `main`, platform unstarted]* | `5d611b2b7` | `PeerRing`, `CardStack`, `CardSession`, `ShardTable`, `TpPlacementBackend`, `PeerKvTier`, `server/{messages,anthropic,responses,router,config}.rs`, `family::mem::lora` (new) | Lanes B, C, I, J | **Split**: `CardSession`/`PeerRing`/`ShardTable`/`TpPlacementBackend` implemented (`max_seqs=1` Qwen3.6 CUDA); `PeerKvTier` implemented & unit-tested; **Vision**, **Embeddings/Rerank**, **Runtime LoRA** (outside CPU `FloodgatesLora`), **Stateful Responses** unimplemented (`400`/`404`/`[image omitted]`) | Multi-GPU `cuda_devices` wired opt-in (`Q36Options`, eager single-seq only); `PeerKvTier` wired in `DormantRecallStage` (`FIFI_KV_DORMANT_PEER_DEVICE`); platform features explicitly refused | PCIe P2P (`docs/development/qwen36-p2p-*.md`) & `PeerKvTier` device tests exist (`status.md` single-GPU only for 29 Nov) | Multi-GPU eager Q36 device tests (`card_*_device_tests.rs`); `PeerKvTier` loopback/peer tests (`peer_tier.rs:1568`) | Multi-GPU **opt-in** (`cuda_devices`); `PeerKvTier` **default-off**; Multimodal/Embeddings/LoRA/Stateful Responses **off/refused** | Heterogeneous topology (`can_access` false fallback), KV-head sharded vs replicated paging, bidirectional image attention masks in `LoopStep`, batched multi-adapter CUDA kernels, durable `ResponseStore` |
+### 3.1 Observed RTX 3090 Concurrency Telemetry Summary (`PROFILE_REPORT.md`)
+
+All Bolt E4B runs executed cleanly via `$HOME/bin/fifi-gpu-run --vram-gib 14` with `0` foreign compute apps present (`binary`: `5d611b2b7` release `enginesrv`):
+
+- **Short context (`1536` prompt, `max_tokens=128`, `prefix_reuse=false`)**:
+  - `ms1_graph0` (`max_seqs=1`, eager): wall `2.303 s`, agg gen `55.58 tok/s`, req decode `93.85 tok/s`, TTFT P50 `548.4 ms`, ITL P50/max `10.63 / 412.54 ms`, NVML `840.66 J` (`0.1523 gen tok/J`).
+  - `ms1_graph1` (`max_seqs=1`, CUDA Graph): wall `1.805 s`, agg gen `70.91 tok/s`, req decode `102.15 tok/s`, TTFT P50 `554.1 ms`, ITL P50/max `9.82 / 17.45 ms`, NVML `614.45 J` (`0.2083 gen tok/J`).
+  - `ms8` (`max_seqs=8`, decode graph forced OFF): `c=1 -> 2 -> 4 -> 8 -> 16`: agg gen `68.74 -> 60.49* -> 83.47* -> 121.03* -> 113.57* tok/s` (`*` reflects natural early EOS on some raw completions; active decode sum `c*mean_dec` scales `95.66 -> 159.9 -> 238.8 -> 306.2 tok/s` at `c=1,2,4,8`), TTFT P50 scales linearly `534.5 -> 1103.9 -> 2152.7 -> 4267.5 -> 5308.8 ms` (`13707.6 ms` max at `c=16`), ITL P50 rises `10.22 -> 12.51 -> 16.23 -> 25.04 -> 26.08 ms` (`442.07 ms` max ITL stall when slot `1ad` prefills `1536` tokens mid-decode at `c=16`).
+- **Long context (`16384` prompt, `max_tokens=128`, `max_seqs=8`)**:
+  - `c=1 -> 8`: agg gen `15.64 -> 14.79* tok/s` (req decode `62.10 -> 13.40 tok/s`, peak mem ctrl util `84%`), TTFT P50 `6138.2 -> 50847.8 ms`, ITL P50 `16.02 -> 79.82 ms`, Peak VRAM `6838 -> 8321 MiB`.
+- **`nsys` (`1024`p / `64`g, `bolt_b2_nsys`)**:
+  - `ms1_graph1_c1` eliminates `84,798` host `cudaLaunchKernel` calls (`1,325/step -> 1` `cudaGraphLaunch`). Because `max_seqs > 1` forces `use_decode_graph(false)` (`gemma4/serve.rs:816`), `ms8_c8` dispatches `297,339` eager kernels (`1,126.52 ms` API time), rebuilds pageable KV tables (`1,064.67 ms` `cudaMemcpyAsync`), launches `rope_gemma_kernel` per-row (`20,334` launches / `190.41 ms` vs `3,072` / `26.94 ms` at `c=1`), and runs 2 vocab LM-head passes when `m > 4` (`HEAD_COLUMNS = 4`).
+- **Qwen3.6 (`qwen3_6_35b_a3b`)**:
+  - Config gate verified (`max_seqs: 8` exit 0; `max_seqs: 16` exit 1). Source audit (`family/step/moe.rs:30`) identifies `GROUPED_FROM = 9`, which prevents grouped MoE GEMM dispatch across ALL admitted batches (`n <= 8`). GPU run (`prof-q36-q1`, `--vram-gib 22`) remains queued/blocked behind active shared GPU leases (`cap-I` `21 GiB`).
 
 ---
 
-## 3. Pre-Existing Architecture Ratchet & Capability Matrix Drift (`5d611b2b7`)
+## 4. Pre-Existing Architecture Ratchet & Inventory Drift (`596abdc66` on `5c27e7a97`)
 
-Running `python3 scripts/qual_inventory.py validate` and `python3 scripts/arch_ratchet.py report` cleanly at commit `5d611b2b7` reveals three pre-existing architecture checks failing **prior to** any changes from this program:
+Running `python3 scripts/arch_ratchet.py report` and `python3 scripts/qual_inventory.py validate` on `596abdc66` (`task/program1-reconciled` rebased over `5c27e7a97`) observes:
 
-1. **Stale capability matrix line counts** (`docs/development/reference/capability-matrix.md:3`):
-   - `qual_inventory.py validate` reports:
-     `validate: architecture note: docs/development/reference/capability-matrix.md: 3 line counts moved more than 10 percent; refresh with python3 scripts/arch_ratchet.py matrix`
-2. **Five child-tree code-line budget overruns** (`scripts/arch_budget.json`):
-
-| Child Tree | Budget (`scripts/arch_budget.json`) | Actual (`5d611b2b7`) | Delta | Primary Driver |
-|---|---:|---:|---:|---|
-| `qwen36` | 36,516 | 36,595 | +79 | Accumulated Qwen3.6 CUDA/resident additions |
-| `raon1` | 2,434 | 3,753 | +1,319 | `CompactedExpertStore` + `PooledDeviceStep` adapter (`raon1/cuda.rs`, `raon1/serve.rs`) |
-| `inkling2_mini` | 5,908 | 5,957 | +49 | Native Metal integration / prefix-reuse wiring |
-| `inkling2` | 22,949 | 28,401 | +5,452 | CUDA projection fallback, `DSpark` / CPU / MoE eviction code |
-| `qwen_cuda` | 1,178 | 3,523 | +2,345 | `LoopStep` (`qwen/cuda/step.rs`), pooled sessions (`qwen/cuda/step/sessions.rs`), `CardHost` (`qwen/cuda/serve.rs`) |
-
-3. **Two `executor_ops_impl` forbidden-pattern violations**:
-   - `engine/src/family/qwen/cuda/serve.rs`: `1` actual (`struct CardHost` implementing `ExecutorOps` at `:613`) vs `0` allowed.
-   - `engine/src/family/step/pooled_host.rs`: `1` actual (`struct PooledStepHost<D>` implementing `ExecutorOps` at `:302`) vs `0` allowed.
-
-### Recommended Clean Remediation Sequence
-
-1. **Do not mask `executor_ops_impl` via budget bumps**: Complete Program 1 / Lane H by converging `CardHost` (`qwen/cuda/serve.rs:487`) into `PooledStepHost` (making `LoopStep` implement `PooledDeviceStep`), and lifting `ExecutorOps for PooledSessions<E>` (`pooled_sessions.rs:2206`) directly into the shared executor layer so neither `qwen/cuda/serve.rs` nor `step/pooled_host.rs` requires its own `ExecutorOps` impl.
-2. **Pay down child-tree line counts during Convergence Lanes**:
-   - Move `qwen/cuda/step/*` generic mechanics (non-Qwen-specific `LoopStep` scheduling/part management) directly under `family/step/` to bring `qwen_cuda` back below `1,178`.
-   - Complete Lane D (`task/inkling-decoupled-attn`) and Raon-1 cleanup to drive `inkling2` and `raon1` below their budgets.
-   - Run `python3 scripts/arch_ratchet.py matrix` (and update `scripts/arch_budget.json` only with explicit justified reasons where shared capability truly moved) before fast-forwarding convergence slices.
+1. **Seven child-tree line budget overruns (`scripts/arch_budget.json`)**:
+   - `qwen36`: `37,353` (budget `36,516`)
+   - `flash_next`: `29,007` (budget `28,629`)
+   - `flint`: `7,308` (budget `6,771`)
+   - `raon1`: `3,753` (budget `2,434`)
+   - `inkling2_mini`: `5,957` (budget `5,908`)
+   - `inkling2`: `28,814` (budget `22,949`)
+   - `qwen_cuda`: `3,520` (budget `1,178`)
+   - *(Note: `gemma4` remains at exact budget `6,124 / 6,124`; Wave 1 added 0 `executor_ops_impl` violations.)*
+2. **Pre-existing `executor_ops_impl` ratchet violations (`1` each on `5c27e7a97` baseline)**:
+   - `engine/src/family/qwen/cuda/serve.rs`: `1` (`CardHost`, allowed `0`)
+   - `engine/src/family/step/pooled_host.rs`: `1` (`PooledStepHost`, allowed `0`)
+   *(Plus `qual_facts.json` upstream drift: `test_fns 8877 vs 8839` and missing `FIFI_HONEYCOMB_COALESCE` / `FIFI_HONEYCOMB_COALESCE_MIN_TOKENS` env gates; refresh via `python3 scripts/qual_inventory.py generate` and `python3 scripts/arch_ratchet.py matrix` once Wave 2 convergence cuts down over-budget child trees.)*
