@@ -43,8 +43,13 @@ pub(crate) const DEFAULT_VERIFY_BYTES_PER_SEC: f64 = 2.5e9;
 pub(crate) const DEFAULT_H2D_BYTES_PER_SEC: f64 = 12.0e9;
 /// Default device-to-host transfer bandwidth (10 GB/s).
 pub(crate) const DEFAULT_D2H_BYTES_PER_SEC: f64 = 10.0e9;
-/// Default fixed manifest/open/setup overhead (ms) per disk restoration.
-const BASE_DISK_OPEN_OVERHEAD_MS: f64 = 12.0;
+/// Default fixed manifest/open/setup overhead (ms) per disk restoration (`>= 16 MiB`).
+const BASE_DISK_OPEN_OVERHEAD_MS: f64 = 10.0;
+/// Lower fixed manifest/open overhead (ms) for small single-object restores (`< 16 MiB`).
+const SMALL_DISK_OPEN_OVERHEAD_MS: f64 = 3.0;
+/// Sustained read ceiling (450 MB/s) toward which optimistic pre-GC read buckets are damped when
+/// `gc_write_degraded()` indicates active NAND write-GC on a nearly-full SSD.
+const GC_SUSTAINED_READ_CEILING_BPS: f64 = 450_000_000.0;
 /// Default fixed H2D launch/synchronization overhead (ms).
 const BASE_H2D_OVERHEAD_MS: f64 = 1.5;
 /// Reference profile staleness horizon (seconds) for measurement-age confidence decay.
@@ -628,7 +633,27 @@ pub(crate) fn estimate_restore_cost(
         };
     }
 
-    let raw_read_bps = access_adjusted_rate(profile.seq_read_bps, profile.rand_read_bps, access);
+    let gc_ln_ratio = if profile.gc_write_degraded() {
+        (HEALTHY_DEFAULT_PROBE_FLOOR_BPS / profile.probe_write_bps.max(WRITE_RATE_FLOOR))
+            .clamp(1.0, 10.0)
+            .ln()
+    } else {
+        0.0
+    };
+    let gc_damp_rate = |rate_bps: f64| -> f64 {
+        if gc_ln_ratio > 0.0 && rate_bps > GC_SUSTAINED_READ_CEILING_BPS {
+            GC_SUSTAINED_READ_CEILING_BPS
+                + (rate_bps - GC_SUSTAINED_READ_CEILING_BPS) / (1.0 + 2.0 * gc_ln_ratio)
+        } else {
+            rate_bps
+        }
+    };
+
+    let raw_read_bps = gc_damp_rate(access_adjusted_rate(
+        profile.seq_read_bps,
+        profile.rand_read_bps,
+        access,
+    ));
 
     // Account for concurrent restores, incremental background spills, and MoE expert streaming
     // sharing the same physical SSD.
@@ -674,9 +699,14 @@ pub(crate) fn estimate_restore_cost(
     } else {
         0.0
     };
-    let queue_wait_ms = BASE_DISK_OPEN_OVERHEAD_MS
-        + (load.active_restores as f64) * (BASE_DISK_OPEN_OVERHEAD_MS * 0.75)
-        + (load.active_spills as f64) * (BASE_DISK_OPEN_OVERHEAD_MS * 0.5)
+    let base_open_ms = if bytes < (16 << 20) {
+        SMALL_DISK_OPEN_OVERHEAD_MS
+    } else {
+        BASE_DISK_OPEN_OVERHEAD_MS
+    };
+    let queue_wait_ms = base_open_ms
+        + (load.active_restores as f64) * (base_open_ms * 0.75)
+        + (load.active_spills as f64) * (base_open_ms * 0.5)
         + contention_open_ms;
 
     let overlap_coeff = profile
@@ -747,10 +777,7 @@ pub(crate) fn estimate_restore_cost(
         // Physical calibration on a 95%-full client NVMe SSD showed bimodal 3x-4.7x
         // read stalls when durable write probes fall far below healthy (31-35 MiB/s vs 100 MiB/s).
         // Scale conservative headroom smoothly with ln(healthy_floor / probe_write_bps).
-        let ratio = (HEALTHY_DEFAULT_PROBE_FLOOR_BPS
-            / profile.probe_write_bps.max(WRITE_RATE_FLOOR))
-        .clamp(1.0, 10.0);
-        0.50 + 0.95 * ratio.ln()
+        0.75 + 1.15 * gc_ln_ratio
     } else {
         0.0
     };
@@ -773,7 +800,7 @@ pub(crate) fn estimate_restore_cost(
         RecoveryTrend::Stable | RecoveryTrend::Improving => 0.0,
     };
     let age_boost = 0.25 * age_frac;
-    let scale_boost = (0.08 * scale_penalty_octaves).min(0.60);
+    let scale_boost = (0.12 * scale_penalty_octaves).min(0.65);
     let conservative_factor = 1.0
         + 1.4 * rel_dev
         + small_sample_boost
@@ -793,7 +820,7 @@ pub(crate) fn estimate_restore_cost(
         .or(profile.seq_read_p99_bps)
         .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR);
     let tail_conservative_ms = if let Some(p95_raw) = tail_rate {
-        let p95_adj = access_adjusted_rate(p95_raw, profile.rand_read_bps, access);
+        let p95_adj = gc_damp_rate(access_adjusted_rate(p95_raw, profile.rand_read_bps, access));
         let p95_expert_ratio = (expert_load / p95_adj.max(MIN_EFFECTIVE_READ_BPS)).min(2.5);
         let p95_eff =
             (p95_adj / (ssd_concurrency + 0.85 * p95_expert_ratio)).max(MIN_EFFECTIVE_READ_BPS);
@@ -2204,7 +2231,12 @@ mod tests {
             (t0.elapsed().as_secs_f64() * 1_000.0, total)
         }
 
-        fn run_drive_campaign(name: &str, root: &Path, include_8gib: bool) -> serde_json::Value {
+        fn run_drive_campaign(
+            name: &str,
+            root: &Path,
+            include_8gib: bool,
+            validation_mode: bool,
+        ) -> serde_json::Value {
             let _guard = CleanupDir(root.to_path_buf());
             let _ = std::fs::remove_dir_all(root);
             std::fs::create_dir_all(root).expect("create drive scratch");
@@ -2251,9 +2283,15 @@ mod tests {
                     actual_ms,
                     Some(RestoreAction::Restore),
                 );
+                let size_range = match PayloadSizeBucket::of_bytes(bytes) {
+                    PayloadSizeBucket::Small => "Small",
+                    PayloadSizeBucket::Medium => "Medium",
+                    PayloadSizeBucket::Large => "Large",
+                };
                 records.push(serde_json::json!({
                     "drive": name,
                     "scenario": scenario,
+                    "size_range": size_range,
                     "bytes": bytes,
                     "mib": bytes as f64 / (MIB as f64),
                     "expected_ms": (est.expected_ms * 100.0).round() / 100.0,
@@ -2266,14 +2304,27 @@ mod tests {
                     "confidence": (est.confidence * 1000.0).round() / 1000.0,
                     "gc_write_degraded": profile.gc_write_degraded(),
                     "decision_wrong": dw,
+                    "decision_false_restore": dfr,
+                    "decision_false_recompute": dfrec,
                     "decision_total": dt,
                     "extra": extra,
                 }));
             };
 
-            // 1. Healthy idle payload size sweep (4 MiB .. 4 GiB, plus optional 8 GiB).
-            let mut sizes = vec![4 * MIB, 64 * MIB, 256 * MIB, GIB, 2 * GIB, 4 * GIB];
-            if include_8gib {
+            // 1. Healthy idle payload size sweep (standard vs independent held-out validation).
+            let mut sizes = if validation_mode {
+                vec![
+                    8 * MIB,
+                    32 * MIB,
+                    128 * MIB,
+                    512 * MIB,
+                    1_536 * MIB,
+                    3 * GIB,
+                ]
+            } else {
+                vec![4 * MIB, 64 * MIB, 256 * MIB, GIB, 2 * GIB, 4 * GIB]
+            };
+            if include_8gib && !validation_mode {
                 sizes.push(8 * GIB);
             }
             for (idx, &sz) in sizes.iter().enumerate() {
@@ -2357,9 +2408,18 @@ mod tests {
                 }
             }
 
-            // 3. Concurrent readers (1, 2, 4) on 256 MiB verified reads.
-            let conc_sz = 256 * MIB;
-            for &readers in &[1usize, 2, 4] {
+            // 3. Concurrent readers (1, 2, 4; reversed + 192 MiB in independent validation mode).
+            let conc_sz = if validation_mode {
+                192 * MIB
+            } else {
+                256 * MIB
+            };
+            let reader_counts: &[usize] = if validation_mode {
+                &[4, 2, 1]
+            } else {
+                &[1, 2, 4]
+            };
+            for &readers in reader_counts {
                 let mut dirs = Vec::new();
                 for r in 0..readers {
                     let d = root.join(format!("conc_{readers}_{r}"));
@@ -2654,6 +2714,72 @@ mod tests {
             let b_r2 = h2.join().unwrap();
             let arm_b_total_ms = t_arm_b.elapsed().as_secs_f64() * 1_000.0;
 
+            fn summarize_subset(subset: &[&serde_json::Value]) -> serde_json::Value {
+                let n = subset.len();
+                if n == 0 {
+                    return serde_json::json!({ "observations": 0 });
+                }
+                let nf = n as f64;
+                let mean_bias = subset
+                    .iter()
+                    .map(|r| r["bias_ratio"].as_f64().unwrap())
+                    .sum::<f64>()
+                    / nf;
+                let mape = subset
+                    .iter()
+                    .map(|r| r["ape"].as_f64().unwrap())
+                    .sum::<f64>()
+                    / nf;
+                let mean_conf = subset
+                    .iter()
+                    .map(|r| r["confidence"].as_f64().unwrap())
+                    .sum::<f64>()
+                    / nf;
+                let cov_cnt = subset
+                    .iter()
+                    .filter(|r| r["covered"].as_bool().unwrap_or(false))
+                    .count();
+                let dt: u64 = subset
+                    .iter()
+                    .map(|r| r["decision_total"].as_u64().unwrap_or(0))
+                    .sum();
+                let dw: u64 = subset
+                    .iter()
+                    .map(|r| r["decision_wrong"].as_u64().unwrap_or(0))
+                    .sum();
+                let dfr: u64 = subset
+                    .iter()
+                    .map(|r| r["decision_false_restore"].as_u64().unwrap_or(0))
+                    .sum();
+                let dfrec: u64 = subset
+                    .iter()
+                    .map(|r| r["decision_false_recompute"].as_u64().unwrap_or(0))
+                    .sum();
+                serde_json::json!({
+                    "observations": n,
+                    "mean_bias_ratio": (mean_bias * 1000.0).round() / 1000.0,
+                    "mape": (mape * 1000.0).round() / 1000.0,
+                    "mean_confidence": (mean_conf * 1000.0).round() / 1000.0,
+                    "conservative_coverage": (cov_cnt as f64 / nf * 1000.0).round() / 1000.0,
+                    "covered_count": cov_cnt,
+                    "decision_total": dt,
+                    "decision_wrong": dw,
+                    "decision_wrong_rate": (dw as f64 / dt.max(1) as f64 * 1000.0).round() / 1000.0,
+                    "decision_false_restore": dfr,
+                    "decision_false_recompute": dfrec,
+                })
+            }
+
+            let gc_subset: Vec<&serde_json::Value> = records
+                .iter()
+                .filter(|r| r["gc_write_degraded"].as_bool().unwrap_or(false))
+                .collect();
+            let by_size_range = serde_json::json!({
+                "Small": summarize_subset(&records.iter().filter(|r| r["size_range"] == "Small").collect::<Vec<_>>()),
+                "Medium": summarize_subset(&records.iter().filter(|r| r["size_range"] == "Medium").collect::<Vec<_>>()),
+                "Large": summarize_subset(&records.iter().filter(|r| r["size_range"] == "Large").collect::<Vec<_>>()),
+            });
+
             let n_rec = records.len().max(1) as f64;
             let mean_bias: f64 = records
                 .iter()
@@ -2673,6 +2799,7 @@ mod tests {
 
             serde_json::json!({
                 "drive": name,
+                "validation_mode": validation_mode,
                 "startup_probe_mib_s": (startup_probe_mib_s * 100.0).round() / 100.0,
                 "post_burst_probe_mib_s": (gc_prof.probe_write_bps / (MIB as f64) * 100.0).round() / 100.0,
                 "post_burst_gc_write_degraded": gc_prof.gc_write_degraded(),
@@ -2690,6 +2817,8 @@ mod tests {
                     "shadow_audit_coverage": (audit.conservative_coverage() * 1000.0).round() / 1000.0,
                     "shadow_audit_mape": (audit.mape() * 1000.0).round() / 1000.0,
                 },
+                "gc_only_summary": summarize_subset(&gc_subset),
+                "by_size_range": by_size_range,
                 "gc_arms": {
                     "arm_a_recommended_concurrency": arm_a_cap,
                     "arm_b_recommended_concurrency": arm_b_cap,
@@ -2713,10 +2842,22 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("f3d2-cal-kingston"));
         let include_8gib_samsung = std::env::var("F3D2_SAMSUNG_8GIB").ok().as_deref() == Some("1");
-        let sam = run_drive_campaign("samsung_990_pro", &samsung_dir, include_8gib_samsung);
-        let king = run_drive_campaign("kingston_om8pcp31024f", &kingston_dir, false);
+        let validation_mode = std::env::var("F3D2_VALIDATION_MODE").ok().as_deref() == Some("1");
+        let sam = run_drive_campaign(
+            "samsung_990_pro",
+            &samsung_dir,
+            include_8gib_samsung,
+            validation_mode,
+        );
+        let king = run_drive_campaign(
+            "kingston_om8pcp31024f",
+            &kingston_dir,
+            false,
+            validation_mode,
+        );
         let report = serde_json::json!({
-            "campaign": "f3d2_physical_calibration",
+            "campaign": if validation_mode { "f3d2_independent_validation" } else { "f3d2_physical_calibration" },
+            "validation_mode": validation_mode,
             "drives": [sam, king],
         });
         let pretty = serde_json::to_string_pretty(&report).expect("serialize report");
