@@ -266,6 +266,35 @@ impl GgufTextWeights {
         self.cuda.as_ref()?.prefill_bank_report()
     }
 
+    fn expert_part_slices(&self, layer: u32, expert: u32) -> Result<[&[u8]; 2], EngError> {
+        let prefix = format!("model.llm.layers.{layer}.mlp.experts");
+        let (gate_t, gate_raw) = self.tensor(&format!("{prefix}.w13_weight"))?;
+        let (down_t, down_raw) = self.tensor(&format!("{prefix}.w2_weight"))?;
+        let e = expert as usize;
+        if gate_t.planes == 0 || down_t.planes == 0 || e >= gate_t.planes || e >= down_t.planes {
+            return Err(bad("GGUF compacted swap requested an out-of-range expert"));
+        }
+        if gate_raw.len() % gate_t.planes != 0 || down_raw.len() % down_t.planes != 0 {
+            return Err(bad("GGUF expert stack bytes not divisible by expert count"));
+        }
+        let s0 = gate_raw.len() / gate_t.planes;
+        let s1 = down_raw.len() / down_t.planes;
+        Ok([&gate_raw[e * s0..][..s0], &down_raw[e * s1..][..s1]])
+    }
+
+    fn maybe_rebalance_compacted(&self, is_prefill: bool) -> Result<(), EngError> {
+        let Some(cuda) = self.cuda.as_ref() else {
+            return Ok(());
+        };
+        let Some(plan) = cuda.plan_compacted_rebalance(is_prefill) else {
+            return Ok(());
+        };
+        let _ = cuda.apply_compacted_rebalance(plan, |layer, expert| {
+            self.expert_part_slices(layer, expert)
+        })?;
+        Ok(())
+    }
+
     pub(in crate::family::inkling2) fn on_moe_heat_step_end(
         &self,
         stream: &crate::kernels::cuda::DeviceStream,
@@ -274,6 +303,7 @@ impl GgufTextWeights {
         if let Some(cuda) = self.cuda.as_ref() {
             cuda.on_moe_heat_step_end(stream, is_prefill)?;
         }
+        self.maybe_rebalance_compacted(is_prefill)?;
         Ok(())
     }
 
@@ -284,6 +314,7 @@ impl GgufTextWeights {
         if let Some(cuda) = self.cuda.as_ref() {
             cuda.on_host_moe_heat_step_end(is_prefill)?;
         }
+        self.maybe_rebalance_compacted(is_prefill)?;
         Ok(())
     }
 

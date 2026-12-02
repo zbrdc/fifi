@@ -652,6 +652,10 @@ pub(crate) struct MoeEvictController {
     layer_evicted_count: Vec<usize>,
     /// Epoch index of the last residency transition for each expert (`None` if never migrated).
     last_transition_epoch: Vec<Option<u64>>,
+    /// Highest heat epoch already evaluated for rebalancing or mutated by a residency plan.
+    last_rebalance_epoch: u64,
+    /// Epoch of the most recent committed in-place swap batch (enforces `swap_min_epoch_interval`).
+    last_swap_epoch: Option<u64>,
     /// Current EWMA-calibrated PCIe bandwidth (`GB/s` == `1_000 B/us`).
     observed_pcie_gb_s: f64,
     gross_evicted_bytes: u64,
@@ -740,6 +744,8 @@ impl MoeEvictController {
             evicted: vec![false; total],
             layer_evicted_count: vec![0; geom.layers],
             last_transition_epoch: vec![None; total],
+            last_rebalance_epoch: 0,
+            last_swap_epoch: None,
             observed_pcie_gb_s: cfg.nominal_pcie_gb_s,
             gross_evicted_bytes: 0,
             projected_decode_reload_us_per_tok: 0.0,
@@ -1545,6 +1551,7 @@ impl MoeEvictController {
         prefill_chunk_tokens: usize,
     ) {
         let e = self.geom.experts_per_layer;
+        let mut mutated = false;
         for m in &plan.to_evict {
             if m.layer >= self.geom.layers || m.expert >= e {
                 continue;
@@ -1558,6 +1565,7 @@ impl MoeEvictController {
                     .gross_evicted_bytes
                     .saturating_add(self.layer_expert_bytes[m.layer]);
                 self.evictions_committed_total = self.evictions_committed_total.saturating_add(1);
+                mutated = true;
             }
         }
         for m in &plan.to_restore {
@@ -1575,7 +1583,12 @@ impl MoeEvictController {
                     .saturating_sub(self.layer_expert_bytes[m.layer]);
                 self.restorations_committed_total =
                     self.restorations_committed_total.saturating_add(1);
+                mutated = true;
             }
+        }
+        if mutated {
+            let sync_epoch = heat.map_or(plan.epoch, |h| h.epochs_ingested().max(plan.epoch));
+            self.last_rebalance_epoch = self.last_rebalance_epoch.max(sync_epoch);
         }
         if self.gross_evicted_bytes == 0 {
             self.projected_decode_reload_us_per_tok = 0.0;
@@ -2070,6 +2083,44 @@ impl MoeEvictController {
         }
     }
 
+    /// Shared engine-wide cadence and epoch-gated entry point for zero-net-VRAM in-place expert
+    /// replacement. Consumed by `CompactedExpertStore` (Qwen3.6, Raon-1, and recipe-based MoE
+    /// families), Inkling-2 `GgufCuda`, and future backends so every MoE family inherits
+    /// identical monotonic epoch gating, cadence batching (`swap_min_epoch_interval`), dwell,
+    /// hysteresis, shadow auditing, and `ResourceCostEstimator` overlap/disruption gating.
+    pub(crate) fn plan_rebalance_if_due(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+    ) -> Option<RebalancePlan> {
+        if !self.cfg.enabled
+            || self.cfg.policy == MoeEvictPolicy::Static
+            || self.gross_evicted_bytes == 0
+        {
+            return None;
+        }
+        let epoch = heat.epochs_ingested();
+        if epoch == 0 || epoch <= self.last_rebalance_epoch {
+            return None;
+        }
+        if let Some(prev) = self.last_swap_epoch
+            && epoch.saturating_sub(prev) < self.cfg.swap_min_epoch_interval.max(1)
+        {
+            self.last_rebalance_epoch = epoch;
+            return None;
+        }
+        self.last_rebalance_epoch = epoch;
+        let plan = self.plan_rebalance_with_context(
+            heat,
+            is_prefill,
+            active_sessions,
+            async_cold_staging_active,
+        );
+        (!plan.is_noop()).then_some(plan)
+    }
+
     /// Commits a subset or full set of zero-net-VRAM swaps after in-place GPU slot writes succeed.
     pub(crate) fn commit_rebalance(
         &mut self,
@@ -2100,6 +2151,13 @@ impl MoeEvictController {
                     .saturating_add(self.layer_expert_bytes[swap.layer]);
                 committed += 1;
             }
+        }
+        if committed > 0 {
+            self.last_swap_epoch = Some(
+                self.last_swap_epoch
+                    .map_or(plan.epoch, |prev| prev.max(plan.epoch)),
+            );
+            self.last_rebalance_epoch = self.last_rebalance_epoch.max(plan.epoch);
         }
         if committed > 0 && self.gross_evicted_bytes > 0 {
             let heat_geom = heat.geometry();
@@ -3365,5 +3423,101 @@ mod tests {
             "95% overlap + high disruption should suppress marginal swaps, got {:?}",
             heavy_ov_plan.swaps
         );
+    }
+
+    #[test]
+    fn shared_plan_rebalance_if_due_enforces_epoch_and_cadence_across_families() {
+        // Test across both standard (1-visit) and looped (3-visit, Inkling-like) geometries.
+        for visits in [1usize, 3usize] {
+            let expert_bytes = 2 * 1024 * 1024;
+            let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, expert_bytes, 10_880)
+                .with_routed_visits_per_token(2 * visits);
+            let mut hcfg = heat_cfg();
+            hcfg.epoch_steps = 4;
+            let mut heat = MoeHeatEpochTracker::new(geom, hcfg).expect("heat");
+
+            let mut cfg = enabled_cfg();
+            cfg.policy = MoeEvictPolicy::PhaseAware;
+            cfg.min_swap_dwell_epochs = 1;
+            cfg.swap_min_epoch_interval = 4;
+            cfg.max_swaps_per_layer_per_epoch = 2;
+            cfg.staging_reserve_bytes = 0;
+
+            let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+            let empty = vec![0u32; 32];
+
+            // Epoch 0 -> never due.
+            assert!(ctrl.plan_rebalance_if_due(&heat, false, 1, false).is_none());
+
+            // Seed epoch 1 with experts [0..4) hot in layer 0, then evict [12..16) in layer 0.
+            let mut ep1 = vec![0u32; 32];
+            ep1[0] = 4;
+            ep1[1] = 4;
+            heat.ingest_epoch_deltas(&ep1, &empty);
+            assert_eq!(heat.epochs_ingested(), 1);
+            let evict_plan = EvictPlan {
+                reason: EvictPlanReason::PressureEvict,
+                epoch: 1,
+                gross_evict_bytes: 4 * expert_bytes,
+                restore_bytes: 0,
+                to_evict: (12..16)
+                    .map(|e| ExpertMigration {
+                        layer: 0,
+                        expert: e,
+                        bytes: expert_bytes,
+                        marginal_decode_us_per_tok_x1000: 0,
+                    })
+                    .collect(),
+                to_restore: Vec::new(),
+                resulting_net_reclaimed_bytes: 4 * expert_bytes,
+                projected_decode_reload_us_per_tok: 0.0,
+                projected_prefill_bytes_per_k_tok: 0,
+            };
+            ctrl.commit_plan_with_heat(&evict_plan, &heat, 512);
+            // Same epoch as commit_plan -> gated off immediately.
+            assert!(ctrl.plan_rebalance_if_due(&heat, false, 1, false).is_none());
+
+            // Shift working set to evicted experts [12, 13] at epoch 2.
+            let mut ep_shift_a = vec![0u32; 32];
+            ep_shift_a[12] = 4;
+            ep_shift_a[13] = 4;
+            heat.ingest_epoch_deltas(&ep_shift_a, &empty);
+            assert_eq!(heat.epochs_ingested(), 2);
+
+            // First call at epoch 2 produces a swap plan; second call at same epoch returns None.
+            let plan_e2 = ctrl
+                .plan_rebalance_if_due(&heat, false, 1, false)
+                .expect("epoch 2 due");
+            assert!(!plan_e2.swaps.is_empty());
+            assert!(ctrl.plan_rebalance_if_due(&heat, false, 1, false).is_none());
+
+            // Without committing plan_e2, cooldown must NOT fire: epoch 3 is still eligible.
+            heat.ingest_epoch_deltas(&ep_shift_a, &empty);
+            assert_eq!(heat.epochs_ingested(), 3);
+            let plan_e3 = ctrl
+                .plan_rebalance_if_due(&heat, false, 1, false)
+                .expect("uncommitted epoch 2 must not trigger cooldown");
+            ctrl.commit_rebalance(&plan_e3, &heat, 512);
+
+            // Now swap_min_epoch_interval = 4 cooldown is active from epoch 3:
+            // epochs 4, 5, 6 must return None; epoch 7 (7 - 3 == 4) is eligible again!
+            let mut ep_shift_b = vec![0u32; 32];
+            ep_shift_b[14] = 4;
+            ep_shift_b[15] = 4;
+            for expected_epoch in 4..=6 {
+                heat.ingest_epoch_deltas(&ep_shift_b, &empty);
+                assert_eq!(heat.epochs_ingested(), expected_epoch);
+                assert!(
+                    ctrl.plan_rebalance_if_due(&heat, false, 1, false).is_none(),
+                    "visits={visits}: epoch {expected_epoch} must respect 4-epoch cooldown"
+                );
+            }
+            heat.ingest_epoch_deltas(&ep_shift_b, &empty);
+            assert_eq!(heat.epochs_ingested(), 7);
+            let plan_e7 = ctrl
+                .plan_rebalance_if_due(&heat, false, 1, false)
+                .expect("epoch 7 exits 4-epoch cooldown");
+            assert!(!plan_e7.swaps.is_empty());
+        }
     }
 }

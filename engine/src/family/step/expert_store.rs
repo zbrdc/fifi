@@ -633,10 +633,6 @@ pub(crate) struct CompactedExpertStore {
     region: Option<Arc<dyn MappedRegion>>,
     mailbox_armed: Cell<bool>,
     last_mailbox_seq: Cell<u64>,
-    last_rebalance_epoch: Cell<u64>,
-    /// Epoch index of the most recent committed in-place swap batch (enforces
-    /// `swap_min_epoch_interval` batching cooldown between GPU swaps).
-    last_swap_epoch: Cell<u64>,
     /// Set if an in-place `slot_row_dev` update ever fails after mutating `ExpertBank`,
     /// forcing `disables_graph()` so CUDA-graphed Mailbox never routes against stale device slots.
     slot_row_sync_failed: Cell<bool>,
@@ -909,8 +905,6 @@ impl CompactedExpertStore {
             region,
             mailbox_armed: Cell::new(false),
             last_mailbox_seq: Cell::new(0),
-            last_rebalance_epoch: Cell::new(0),
-            last_swap_epoch: Cell::new(0),
             slot_row_sync_failed: Cell::new(false),
             adaptive_policy: cfg.policy != MoeEvictPolicy::Static,
             async_cold_staging: cfg.async_cold_staging,
@@ -1199,28 +1193,14 @@ impl CompactedExpertStore {
         if !self.any_compacted() {
             return Ok(0);
         }
-        let epoch = heat.epochs_ingested();
-        if epoch == 0 || epoch <= self.last_rebalance_epoch.get() {
+        let Some(plan) = self.controller.borrow_mut().plan_rebalance_if_due(
+            heat,
+            is_prefill,
+            1,
+            self.async_cold_staging,
+        ) else {
             return Ok(0);
-        }
-        let plan = {
-            let mut ctrl = self.controller.borrow_mut();
-            if ctrl.config().policy == MoeEvictPolicy::Static {
-                self.last_rebalance_epoch.set(epoch);
-                return Ok(0);
-            }
-            let interval = ctrl.config().swap_min_epoch_interval;
-            let last_swapped = self.last_swap_epoch.get();
-            if last_swapped > 0 && epoch.saturating_sub(last_swapped) < interval {
-                self.last_rebalance_epoch.set(epoch);
-                return Ok(0);
-            }
-            ctrl.plan_rebalance_with_context(heat, is_prefill, 1, self.async_cold_staging)
         };
-        self.last_rebalance_epoch.set(epoch);
-        if plan.is_noop() {
-            return Ok(0);
-        }
 
         // Phase 1: Filter valid swaps and pre-stage ALL 3 weight slices `[gate, up, down]` into
         // host memory BEFORE touching GPU streams so file/mmap reads never block GPU execution
@@ -1624,7 +1604,6 @@ impl CompactedExpertStore {
 
         let swapped = committed.len();
         if !committed.is_empty() {
-            self.last_swap_epoch.set(epoch);
             let committed_plan = RebalancePlan {
                 epoch: plan.epoch,
                 total_swap_bytes: committed.iter().map(|s| s.bytes).sum(),

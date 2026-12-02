@@ -20,7 +20,7 @@ use crate::{
         mapped_file::MappedFile,
         mem::moe_evict::{
             EvictPlan, EvictPlanReason, ExpertMigration, MoeEvictConfig, MoeEvictController,
-            MoeEvictReport,
+            MoeEvictPolicy, MoeEvictReport, RebalancePlan,
         },
         mem::moe_heat::{MoeHeatConfig, MoeHeatGeometry, MoeHeatReport},
         step::moe_heat_gpu::StepMoeHeat,
@@ -1069,6 +1069,11 @@ impl GgufCuda {
                 .or_default()
                 .push(mig.expert);
         }
+        let arm_j_promoted: BTreeSet<u32> = self
+            .phase_residency
+            .as_ref()
+            .map(|rt| rt.borrow().promoted_layers.iter().copied().collect())
+            .unwrap_or_default();
         let mut resident = self.resident.borrow_mut();
         let mut total_freed = 0u64;
         let mut compacted_layers = BTreeSet::new();
@@ -1076,6 +1081,15 @@ impl GgufCuda {
             let Some(layer) = layers.iter().find(|l| l.layer == lid) else {
                 continue;
             };
+            // Never commit phantom evictions against layers that are already wholly cold
+            // (unloaded at startup, evicted by progressive KV, or managed by Arm J), and never
+            // compact a layer currently promoted by Arm J (otherwise prepare_decode_residency or
+            // reset_phase_residency would evict the compacted layer out from under MoeEvictController).
+            if arm_j_promoted.contains(&lid)
+                || (!resident.is_compacted(lid) && resident.placement().has_cold(lid))
+            {
+                continue;
+            }
             let mut mask: Vec<bool> = (0..n_exp)
                 .map(|e| {
                     resident
@@ -1252,6 +1266,191 @@ impl GgufCuda {
             );
         }
         Ok((restored_count, total_restored))
+    }
+
+    /// Evaluates opt-in adaptive zero-net-VRAM in-place expert swaps (`FIFI_MOE_EVICT_POLICY`
+    /// != `static`) at epoch boundaries for compacted layers. O(1) no-op when static (default),
+    /// no layers are compacted, or cadence/epoch cooldown has not elapsed.
+    pub(in crate::family::inkling2) fn plan_compacted_rebalance(
+        &self,
+        is_prefill: bool,
+    ) -> Option<RebalancePlan> {
+        if !self.runtime_per_expert_evict || !self.packed_gguf {
+            return None;
+        }
+        let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
+        else {
+            return None;
+        };
+        let cfg = ctrl_cell.borrow().config();
+        if !cfg.enabled || cfg.policy == MoeEvictPolicy::Static {
+            return None;
+        }
+        if !self.resident.borrow().has_compacted_layers() {
+            return None;
+        }
+        let mut plan = heat.with_epoch_tracker(|tracker| {
+            ctrl_cell
+                .borrow_mut()
+                .plan_rebalance_if_due(tracker, is_prefill, 1, false)
+        })??;
+        let resident = self.resident.borrow();
+        let experts = self.experts_per_layer;
+        plan.swaps.retain(|swap| {
+            let Ok(layer) = u32::try_from(swap.layer) else {
+                return false;
+            };
+            let Ok(evict) = u32::try_from(swap.evict_expert) else {
+                return false;
+            };
+            let Ok(promote) = u32::try_from(swap.promote_expert) else {
+                return false;
+            };
+            resident.can_swap_compacted_slot(experts, layer, evict, promote)
+        });
+        plan.total_swap_bytes = plan
+            .swaps
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.bytes));
+        (!plan.swaps.is_empty()).then_some(plan)
+    }
+
+    /// Executes a non-empty [`RebalancePlan`] in place against compacted `Bank::Original` slots
+    /// with zero net VRAM delta, updating `ResidentExperts`, `MoeEvictController`, and PCIe
+    /// timing calibration (kept strictly disjoint from cold reload counters).
+    pub(in crate::family::inkling2) fn apply_compacted_rebalance<'a>(
+        &self,
+        plan: RebalancePlan,
+        mut fetch_expert_parts: impl FnMut(u32, u32) -> Result<[&'a [u8]; 2], EngError>,
+    ) -> Result<usize, EngError> {
+        if plan.swaps.is_empty() {
+            return Ok(0);
+        }
+        let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
+        else {
+            return Ok(0);
+        };
+        // Pre-resolve every promoted expert's mapped GGUF slices before syncing or writing VRAM
+        // so any binding error aborts cleanly with zero partial mutation.
+        let mut resolved = Vec::with_capacity(plan.swaps.len());
+        for swap in &plan.swaps {
+            let layer = u32::try_from(swap.layer)
+                .map_err(|_| bad("Inkling compacted swap layer overflows u32"))?;
+            let evict = u32::try_from(swap.evict_expert)
+                .map_err(|_| bad("Inkling compacted swap evict expert overflows u32"))?;
+            let promote = u32::try_from(swap.promote_expert)
+                .map_err(|_| bad("Inkling compacted swap promote expert overflows u32"))?;
+            let parts = fetch_expert_parts(layer, promote)?;
+            resolved.push((*swap, layer, evict, promote, parts));
+        }
+
+        // Fence all streams once per rebalance batch so no active kernel reads an evicted slot.
+        crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+            operation: "inkling2_moe_swap_sync",
+            message: format!("CUDA synchronize failed before compacted expert swap: {err:?}"),
+        })?;
+
+        let started = Instant::now();
+        let mut committed_swaps = Vec::with_capacity(resolved.len());
+        let mut uploaded_bytes = 0u64;
+        let mut swap_err: Option<EngError> = None;
+        let mut torn_evict: Option<(usize, usize, u64)> = None;
+        {
+            let mut resident = self.resident.borrow_mut();
+            for (swap, layer, evict, promote, parts) in resolved {
+                if !resident.can_swap_compacted_slot(self.experts_per_layer, layer, evict, promote)
+                {
+                    continue;
+                }
+                match resident.swap_compacted_slot(
+                    &self.context,
+                    self.experts_per_layer,
+                    layer,
+                    evict,
+                    promote,
+                    parts,
+                ) {
+                    Ok(bytes) => {
+                        uploaded_bytes = uploaded_bytes.saturating_add(bytes);
+                        committed_swaps.push(swap);
+                    }
+                    Err(err) => {
+                        // If `gate_buf` succeeded before `down_buf` failed, `swap_compacted_slot`
+                        // fail-closed unmapped `evict` in `ResidentExperts`. Mirror that eviction
+                        // into `MoeEvictController` so controller state never desyncs.
+                        if resident.placement().placement(ExpertId {
+                            layer,
+                            expert: evict,
+                        }) != Placement::Gpu
+                        {
+                            torn_evict = Some((swap.layer, swap.evict_expert, swap.bytes));
+                        }
+                        swap_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+        let committed_count = committed_swaps.len();
+        if committed_count > 0 || torn_evict.is_some() {
+            let committed_plan = RebalancePlan {
+                epoch: plan.epoch,
+                total_swap_bytes: committed_swaps
+                    .iter()
+                    .fold(0u64, |acc, s| acc.saturating_add(s.bytes)),
+                swaps: committed_swaps,
+            };
+            let _ = heat.with_epoch_tracker(|tracker| {
+                let mut ctrl = ctrl_cell.borrow_mut();
+                if committed_count > 0 {
+                    if swap_err.is_none() {
+                        ctrl.record_pcie_bandwidth_sample(uploaded_bytes, elapsed_us);
+                    }
+                    ctrl.commit_rebalance(&committed_plan, tracker, 512);
+                }
+                if let Some((t_layer, t_expert, t_bytes)) = torn_evict {
+                    let torn_plan = EvictPlan {
+                        reason: EvictPlanReason::PressureEvict,
+                        epoch: plan.epoch,
+                        gross_evict_bytes: t_bytes,
+                        restore_bytes: 0,
+                        to_evict: vec![ExpertMigration {
+                            layer: t_layer,
+                            expert: t_expert,
+                            bytes: t_bytes,
+                            marginal_decode_us_per_tok_x1000: 0,
+                        }],
+                        to_restore: Vec::new(),
+                        resulting_net_reclaimed_bytes: 0,
+                        projected_decode_reload_us_per_tok: 0.0,
+                        projected_prefill_bytes_per_k_tok: 0,
+                    };
+                    ctrl.commit_plan_with_heat(&torn_plan, tracker, 512);
+                }
+            });
+            if committed_count > 0 {
+                let (policy_str, total_swaps, pcie_gb_s) = {
+                    let ctrl = ctrl_cell.borrow();
+                    let rep = ctrl.report();
+                    (
+                        ctrl.config().policy.as_str(),
+                        rep.swaps_committed_total,
+                        rep.observed_pcie_gb_s,
+                    )
+                };
+                eprintln!(
+                    "inkling2 cuda: moe_evict swapped {committed_count} experts at epoch {} (policy={policy_str}, {:.1} MiB in {:.2} ms, total_swaps={total_swaps}, pcie {pcie_gb_s:.1} GB/s)",
+                    plan.epoch,
+                    uploaded_bytes as f64 / (1024.0 * 1024.0),
+                    elapsed_us as f64 / 1_000.0,
+                );
+            }
+        }
+        if let Some(err) = swap_err {
+            return Err(err);
+        }
+        Ok(committed_count)
     }
 
     pub(in crate::family::inkling2) fn resident_attention(
@@ -1502,7 +1701,12 @@ impl GgufCuda {
             let resident = self.resident.borrow();
             layers
                 .iter()
-                .filter(|l| resident.placement().has_cold(l.layer))
+                .filter(|l| {
+                    arm_j_promotable_layer(
+                        resident.is_compacted(l.layer),
+                        resident.placement().has_cold(l.layer),
+                    )
+                })
                 .collect()
         };
         candidates.sort_by_key(|l| {
@@ -1692,7 +1896,9 @@ impl GgufCuda {
         {
             let mut resident = self.resident.borrow_mut();
             for &l in &evicted {
-                freed_bytes = freed_bytes.saturating_add(resident.evict_whole_layer(l));
+                if !resident.is_compacted(l) {
+                    freed_bytes = freed_bytes.saturating_add(resident.evict_whole_layer(l));
+                }
             }
         }
         let released_ws_bytes = self.release_prefill_workspace();
@@ -1832,7 +2038,9 @@ impl GgufCuda {
             let _ = crate::kernels::cuda::device_synchronize();
             let mut resident = self.resident.borrow_mut();
             for l in evicted {
-                let _ = resident.evict_whole_layer(l);
+                if !resident.is_compacted(l) {
+                    let _ = resident.evict_whole_layer(l);
+                }
             }
             let _ = self.release_prefill_workspace();
         }
@@ -3485,6 +3693,25 @@ mod moe_evict_tests {
         assert!(batch_streamed_for_env(true, true, true, true));
         assert!(!batch_streamed_for_env(true, true, true, false));
     }
+
+    #[test]
+    fn arm_j_promotion_excludes_compacted_layers() {
+        use super::arm_j_promotable_layer;
+
+        // Whole cold layer is promotable by Arm J; full resident layer and per-expert compacted
+        // layer must NEVER be promoted by Arm J (prevents desync with MoeEvictController).
+        assert!(arm_j_promotable_layer(false, true));
+        assert!(!arm_j_promotable_layer(false, false));
+        assert!(!arm_j_promotable_layer(true, true));
+        assert!(!arm_j_promotable_layer(true, false));
+    }
+}
+
+/// Arm J promotes only whole cold layers, never per-expert compacted layers owned by
+/// `MoeEvictController` (preventing Arm J `prepare_decode_residency` from evicting a compacted
+/// layer out from under adaptive replacement).
+fn arm_j_promotable_layer(is_compacted: bool, has_cold: bool) -> bool {
+    !is_compacted && has_cold
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

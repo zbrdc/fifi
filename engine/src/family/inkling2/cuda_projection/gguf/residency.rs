@@ -486,6 +486,159 @@ impl ResidentExperts {
         }
     }
 
+    pub(super) fn is_compacted(&self, layer: u32) -> bool {
+        self.compacted_slots.contains_key(&layer)
+    }
+
+    pub(super) fn has_compacted_layers(&self) -> bool {
+        !self.compacted_slots.is_empty()
+    }
+
+    pub(super) fn can_swap_compacted_slot(
+        &self,
+        experts: u32,
+        layer: u32,
+        evict_expert: u32,
+        promote_expert: u32,
+    ) -> bool {
+        if evict_expert == promote_expert || evict_expert >= experts || promote_expert >= experts {
+            return false;
+        }
+        let Some(slot_map) = self.compacted_slots.get(&layer) else {
+            return false;
+        };
+        let Some([Some(Bank::Original(_)), Some(Bank::Original(_))]) = self.banks.get(&layer)
+        else {
+            return false;
+        };
+        if !self.part_meta.contains_key(&layer) {
+            return false;
+        }
+        let evict_id = ExpertId {
+            layer,
+            expert: evict_expert,
+        };
+        let promote_id = ExpertId {
+            layer,
+            expert: promote_expert,
+        };
+        self.placement.placement(evict_id) == Placement::Gpu
+            && self.placement.placement(promote_id) != Placement::Gpu
+            && slot_map
+                .get(evict_expert as usize)
+                .copied()
+                .flatten()
+                .is_some()
+            && slot_map
+                .get(promote_expert as usize)
+                .copied()
+                .flatten()
+                .is_none()
+    }
+
+    /// Zero-net-VRAM in-place replacement of a single compacted slot: overwrites `evict_expert`'s
+    /// physical slot in `[w13, w2]` with `promote_expert`'s raw GGUF slices and flips the slot map
+    /// and `Residency` placement. Caller must synchronize GPU streams before invoking so no active
+    /// kernel reads `evict_expert`'s slot.
+    pub(super) fn swap_compacted_slot(
+        &mut self,
+        ctx: &CudaContext,
+        experts: u32,
+        layer: u32,
+        evict_expert: u32,
+        promote_expert: u32,
+        parts: [&[u8]; 2],
+    ) -> Result<u64, EngError> {
+        let [gate_bytes, down_bytes] = parts;
+        if !self.can_swap_compacted_slot(experts, layer, evict_expert, promote_expert) {
+            return Err(bad(
+                "GGUF compacted in-place swap rejected: layer or expert state mismatch",
+            ));
+        }
+        let strides = self
+            .part_meta
+            .get(&layer)
+            .ok_or_else(|| bad("GGUF compacted layer missing part metadata"))?
+            .strides;
+        let [s0, s1] = strides;
+        if gate_bytes.len() != s0 || down_bytes.len() != s1 {
+            return Err(bad("GGUF compacted in-place swap payload length mismatch"));
+        }
+        let slot = self
+            .compacted_slots
+            .get(&layer)
+            .and_then(|m| m.get(evict_expert as usize).copied().flatten())
+            .ok_or_else(|| bad("GGUF compacted slot disappeared before swap"))?;
+
+        let (gate_off, down_off) = (
+            slot.checked_mul(s0)
+                .ok_or_else(|| bad("GGUF compacted swap gate offset overflow"))?,
+            slot.checked_mul(s1)
+                .ok_or_else(|| bad("GGUF compacted swap down offset overflow"))?,
+        );
+
+        let Some(
+            [
+                Some(Bank::Original(gate_buf)),
+                Some(Bank::Original(down_buf)),
+            ],
+        ) = self.banks.get(&layer)
+        else {
+            return Err(bad("GGUF compacted layer missing original packed banks"));
+        };
+        if gate_off.saturating_add(s0) > gate_buf.bytes()
+            || down_off.saturating_add(s1) > down_buf.bytes()
+        {
+            return Err(bad("GGUF compacted swap target exceeds bank bounds"));
+        }
+
+        ctx.upload_at(gate_buf, gate_off, gate_bytes)?;
+        if let Err(err) = ctx.upload_at(down_buf, down_off, down_bytes) {
+            // Fail closed: `gate_buf` already overwrote `evict_expert`'s slot, so unmap it
+            // rather than allowing a torn [promote_gate, evict_down] pair to execute.
+            if let Some(slot_map) = self.compacted_slots.get_mut(&layer)
+                && let Some(entry) = slot_map.get_mut(evict_expert as usize)
+            {
+                *entry = None;
+            }
+            let _ = self.placement.set_placement(
+                ExpertId {
+                    layer,
+                    expert: evict_expert,
+                },
+                experts,
+                Placement::Nvme,
+            );
+            return Err(err);
+        }
+
+        let slot_map = self
+            .compacted_slots
+            .get_mut(&layer)
+            .ok_or_else(|| bad("GGUF compacted slot map missing during commit"))?;
+        let swapped =
+            swap_compacted_slot_map(slot_map, evict_expert as usize, promote_expert as usize)
+                .ok_or_else(|| bad("GGUF compacted slot map swap failed"))?;
+        debug_assert_eq!(swapped, slot);
+        self.placement.set_placement(
+            ExpertId {
+                layer,
+                expert: evict_expert,
+            },
+            experts,
+            Placement::Nvme,
+        )?;
+        self.placement.set_placement(
+            ExpertId {
+                layer,
+                expert: promote_expert,
+            },
+            experts,
+            Placement::Gpu,
+        )?;
+        Ok((s0 + s1) as u64)
+    }
+
     /// Returns the `[gate_up, down]` device ranges of `id` when it is currently resident in an
     /// original packed bank (full or compacted), or `Ok(None)` when `id` is evicted (`Nvme`).
     pub(super) fn original_expert_pair(
@@ -639,6 +792,26 @@ fn build_compacted_slot_map(experts: usize, keep_ids: &[usize]) -> Vec<Option<us
     map
 }
 
+fn swap_compacted_slot_map(
+    slot_map: &mut [Option<usize>],
+    evict_expert: usize,
+    promote_expert: usize,
+) -> Option<usize> {
+    if evict_expert == promote_expert
+        || evict_expert >= slot_map.len()
+        || promote_expert >= slot_map.len()
+    {
+        return None;
+    }
+    if slot_map[promote_expert].is_some() {
+        return None;
+    }
+    let slot = slot_map[evict_expert]?;
+    slot_map[evict_expert] = None;
+    slot_map[promote_expert] = Some(slot);
+    Some(slot)
+}
+
 fn layer_bytes(layer: &ExpertLayer<'_>) -> u64 {
     layer.parts.iter().map(|part| part.bytes.len() as u64).sum()
 }
@@ -774,7 +947,7 @@ impl GpuExpertStore for Store<'_> {
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::build_compacted_slot_map;
+    use super::{build_compacted_slot_map, swap_compacted_slot_map};
 
     #[test]
     fn compacted_slot_map_tracks_kept_and_evicted_experts() {
@@ -788,5 +961,153 @@ mod compaction_tests {
             build_compacted_slot_map(4, &[0, 1, 2, 3]),
             vec![Some(0), Some(1), Some(2), Some(3)]
         );
+    }
+
+    #[test]
+    fn compacted_slot_map_in_place_swap_reuses_exact_slot_and_rejects_invalid_pairs() {
+        let mut map = build_compacted_slot_map(6, &[1, 3, 5]);
+        assert_eq!(swap_compacted_slot_map(&mut map, 3, 0), Some(1));
+        assert_eq!(map, vec![Some(1), Some(0), None, None, None, Some(2)]);
+        // Reject self-swap, non-resident evict, already-resident promote, and out-of-bounds.
+        assert_eq!(swap_compacted_slot_map(&mut map, 1, 1), None);
+        assert_eq!(swap_compacted_slot_map(&mut map, 3, 2), None);
+        assert_eq!(swap_compacted_slot_map(&mut map, 1, 5), None);
+        assert_eq!(swap_compacted_slot_map(&mut map, 1, 6), None);
+        assert_eq!(map, vec![Some(1), Some(0), None, None, None, Some(2)]);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn swap_compacted_slot_in_place_preserves_vram_and_payload_parity() {
+        use super::{Bank, PackedLayerMeta, ResidentExperts};
+        use crate::{
+            expert_tier::{ExpertId, Placement, Residency},
+            kernels::cuda::{CudaContext, device_present, record_device_test_passed},
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let test_name = "swap_compacted_slot_in_place_preserves_vram_and_payload_parity";
+        if !device_present(test_name) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("open CUDA context");
+        let layer = 0u32;
+        let experts = 4u32;
+        let s0 = 64usize;
+        let s1 = 48usize;
+
+        // Compacted bank holds 2 slots: initially expert 1 in slot 0 and expert 3 in slot 1.
+        let gate_buf = ctx.allocate(2 * s0).expect("alloc gate");
+        let down_buf = ctx.allocate(2 * s1).expect("alloc down");
+        let exp_payload = |e: u8, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| e.wrapping_mul(37).wrapping_add(i as u8))
+                .collect()
+        };
+        let e1_g = exp_payload(1, s0);
+        let e1_d = exp_payload(11, s1);
+        let e3_g = exp_payload(3, s0);
+        let e3_d = exp_payload(13, s1);
+        let e2_g = exp_payload(2, s0);
+        let e2_d = exp_payload(12, s1);
+
+        ctx.upload_at(&gate_buf, 0, &e1_g).unwrap();
+        ctx.upload_at(&down_buf, 0, &e1_d).unwrap();
+        ctx.upload_at(&gate_buf, s0, &e3_g).unwrap();
+        ctx.upload_at(&down_buf, s1, &e3_d).unwrap();
+
+        let mut placement = Residency::default();
+        placement.mark_expert(layer, 1, experts);
+        placement.mark_expert(layer, 3, experts);
+        let mut banks = BTreeMap::new();
+        banks.insert(
+            layer,
+            [
+                Some(Bank::Original(gate_buf)),
+                Some(Bank::Original(down_buf)),
+            ],
+        );
+        let mut compacted_slots = BTreeMap::new();
+        compacted_slots.insert(layer, build_compacted_slot_map(experts as usize, &[1, 3]));
+        let mut part_meta = BTreeMap::new();
+        part_meta.insert(
+            layer,
+            PackedLayerMeta {
+                strides: [s0, s1],
+                shapes: [[8, 8], [8, 6]],
+                scales: [vec![1.0, 1.1, 1.2, 1.3], vec![2.0, 2.1, 2.2, 2.3]],
+            },
+        );
+
+        let mut resident = ResidentExperts {
+            placement,
+            banks,
+            whole: BTreeSet::new(),
+            compacted_slots,
+            part_meta,
+        };
+        let bytes_before = resident.bytes();
+        assert!(resident.is_compacted(layer));
+        assert!(resident.has_compacted_layers());
+        assert!(resident.can_swap_compacted_slot(experts, layer, 3, 2));
+        assert!(!resident.can_swap_compacted_slot(experts, layer, 0, 2));
+        assert!(!resident.can_swap_compacted_slot(experts, layer, 3, 1));
+
+        // Swap out expert 3 (slot 1) and promote expert 2 in place.
+        let uploaded = resident
+            .swap_compacted_slot(&ctx, experts, layer, 3, 2, [&e2_g, &e2_d])
+            .expect("in-place swap should succeed");
+        assert_eq!(uploaded, (s0 + s1) as u64);
+        assert_eq!(resident.bytes(), bytes_before, "zero net VRAM delta");
+        assert_eq!(
+            resident
+                .placement()
+                .placement(ExpertId { layer, expert: 3 }),
+            Placement::Nvme
+        );
+        assert_eq!(
+            resident
+                .placement()
+                .placement(ExpertId { layer, expert: 2 }),
+            Placement::Gpu
+        );
+        assert!(
+            resident
+                .original_expert_matrices(ExpertId { layer, expert: 3 })
+                .unwrap()
+                .is_none()
+        );
+        let mats2 = resident
+            .original_expert_matrices(ExpertId { layer, expert: 2 })
+            .unwrap()
+            .expect("promoted expert 2 resident");
+        assert_eq!(mats2[0].scale, 1.2);
+        assert_eq!(mats2[1].scale, 2.2);
+        assert_eq!(mats2[0].data.offset(), s0);
+        assert_eq!(mats2[1].data.offset(), s1);
+
+        // Download full compacted banks and verify exact bytes for both untouched slot 0 (expert 1)
+        // and replaced slot 1 (expert 2).
+        let Some([Some(Bank::Original(g_buf)), Some(Bank::Original(d_buf))]) =
+            resident.banks.get(&layer)
+        else {
+            panic!("expected original compacted banks");
+        };
+        let mut g_host = vec![0u8; 2 * s0];
+        let mut d_host = vec![0u8; 2 * s1];
+        ctx.download(g_buf, &mut g_host).unwrap();
+        ctx.download(d_buf, &mut d_host).unwrap();
+        assert_eq!(&g_host[..s0], e1_g.as_slice());
+        assert_eq!(&d_host[..s1], e1_d.as_slice());
+        assert_eq!(&g_host[s0..], e2_g.as_slice());
+        assert_eq!(&d_host[s1..], e2_d.as_slice());
+
+        // Reject invalid swap after commit without corrupting resident state.
+        assert!(
+            resident
+                .swap_compacted_slot(&ctx, experts, layer, 3, 0, [&e2_g, &e2_d])
+                .is_err()
+        );
+        record_device_test_passed(test_name);
     }
 }
