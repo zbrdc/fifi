@@ -1413,6 +1413,7 @@ mod tests {
                     capture: Capture::Tip,
                     object_bytes: shape.object_bytes(),
                     object_roles: shape.roles.clone(),
+                    reused_objects: Vec::new(),
                 })
                 .unwrap();
             let slot = saved.hold();
