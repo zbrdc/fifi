@@ -334,7 +334,7 @@ pub(crate) fn start_with_sessions(
             let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
             let head_dim = model.shape.head_dim;
             let t_card = Instant::now();
-            let park = step.open_session_park()?;
+            let (park, shared_disk) = step.open_session_park(disk.as_ref().map(|p| &p.resolved))?;
             let session_reserve = step.pooled_session_reserve(funded)?;
             let card = CardDevice::new_with_reserve(step, &gguf, &model, session_reserve)?;
             let card_step_ms = t_card.elapsed().as_secs_f64() * 1e3;
@@ -342,7 +342,7 @@ pub(crate) fn start_with_sessions(
             let shape = card.snapshot_shape();
             let t_disk = Instant::now();
             let disk = disk.as_ref().and_then(|plan| {
-                open_card_disk(&card.step, prefix_limits, plan, &model.rope, &shape)
+                open_card_disk(&card.step, prefix_limits, plan, shared_disk.as_ref(), &model.rope, &shape)
             });
             let kv_disk_open_ms = t_disk.elapsed().as_secs_f64() * 1e3;
             let t_pool = Instant::now();
@@ -488,6 +488,7 @@ fn open_card_disk(
     step: &LoopStep<'static>,
     prefix_limits: StoreLimits,
     plan: &DiskPlan,
+    shared: Option<&(crate::family::kv_disk::Resolved, std::sync::Arc<crate::family::kv_disk::SharedDiskBudget>)>,
     rope: &RopePlan,
     shape: &SnapshotShape,
 ) -> Option<crate::family::kv_disk::HostStoreDisk> {
@@ -497,6 +498,7 @@ fn open_card_disk(
         step.dormant_recall(),
         shape,
         &plan.resolved,
+        shared,
         plan.origin,
         &step.numeric_path(),
         step.can_batch_window(),
@@ -505,11 +507,7 @@ fn open_card_disk(
             rope.freq_base,
             rope.factor,
             rope.original_context,
-            [
-                rope.sections[0] as u32,
-                rope.sections[1] as u32,
-                rope.sections[2] as u32,
-            ],
+            [rope.sections[0] as u32, rope.sections[1] as u32, rope.sections[2] as u32],
             None,
         ),
     )

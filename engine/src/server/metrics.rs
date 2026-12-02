@@ -1490,6 +1490,38 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
             ]
         },
     );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_quota_bytes",
+        "Total physical disk quota shared between standard KV disk persistence and Honeycomb NVMe spill.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.total_quota_bytes,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_kv_used_bytes",
+        "Current standard KV disk bytes accounted under the shared --kv-cache physical storage budget.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.kv_disk_used_bytes,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_honeycomb_used_bytes",
+        "Current Honeycomb NVMe spill bytes accounted under the shared --kv-cache physical storage budget.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.honeycomb_used_bytes,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_contention_total",
+        "Cumulative storage-pressure eviction events across tiers sharing the --kv-cache physical disk budget.",
+        "counter",
+        &active_rows,
+        |sp| sp.shared_disk.contention_events,
+    );
 }
 
 fn gpu_labels(id: &GpuIdentity) -> String {
@@ -2312,6 +2344,10 @@ mod tests {
             "fifi_gdn_anchors_bytes{engine=\"e1\",model=\"qwen36\"} 12288",
             "fifi_gdn_anchor_hits_total{engine=\"e1\",model=\"qwen36\",kind=\"turn_pre_think\"} 1",
             "fifi_honeycomb_arbitrage_shadow_total{engine=\"e1\",model=\"qwen36\",decision=\"park_kv\"} 1",
+            "fifi_honeycomb_shared_disk_quota_bytes{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_kv_used_bytes{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_honeycomb_used_bytes{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_contention_total{engine=\"e1\",model=\"qwen36\"} 0",
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }

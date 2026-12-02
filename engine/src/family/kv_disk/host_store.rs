@@ -407,6 +407,9 @@ pub(crate) struct HostStoreDisk {
     /// Ring count used by the most recent verified async read, so single-ring CPU-SHA256-bound
     /// reads (`~350-500 MB/s`) do not falsely cap multi-ring drive parallelism below 4 rings.
     last_async_read_rings: usize,
+    /// Shared physical storage budget coordinated with Honeycomb NVMe spill when both derive from
+    /// the same `--kv-cache` directory/quota.
+    shared_budget: Option<Arc<super::SharedDiskBudget>>,
 }
 
 fn default_hardware_class() -> HardwareClass {
@@ -515,6 +518,7 @@ impl HostStoreDisk {
                     opened_at: Instant::now(),
                     allow_concurrent_readers: true,
                     last_async_read_rings: 0,
+                    shared_budget: None,
                 };
                 disk.sync_cost_estimator();
                 let healthy = disk.is_healthy_for_default_enable();
@@ -894,11 +898,25 @@ impl HostStoreDisk {
         )
     }
 
+    /// Attaches a shared physical storage budget coordinated with Honeycomb NVMe spill and syncs
+    /// this tier's current live byte usage and eviction counter into it.
+    pub(crate) fn attach_shared_budget(&mut self, budget: Arc<super::SharedDiskBudget>) {
+        self.shared_budget = Some(budget);
+        self.sync_shared_budget();
+    }
+
+    pub(crate) fn sync_shared_budget(&self) {
+        if let Some(budget) = &self.shared_budget {
+            budget.set_kv_disk_state(self.tier.cache.used_bytes(), self.tier.cache.evicted());
+        }
+    }
+
     /// [`Self::pump`] with the bytes to copy this call given by the caller: a decode token takes
     /// a few MiB, a prefill piece or an idle poll many.
     pub(crate) fn pump_with<F: HostFamily>(&mut self, family: &F, budget: usize) {
         self.tier
             .pump(&|positions| family.layout(positions), budget);
+        self.sync_shared_budget();
     }
 
     /// Resolves already-persisted `PageChunk` dependencies for `key` and prepares a [`Held`] spill
@@ -1126,6 +1144,7 @@ impl HostStoreDisk {
             hurry_flag(),
             bound,
         );
+        self.sync_shared_budget();
     }
 
     /// Before a restore: when the disk holds a longer stored prefix of `prompt` than the host

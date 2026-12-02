@@ -709,9 +709,10 @@ impl LoopStep<'_> {
 
     pub(crate) fn open_session_park(
         &self,
-    ) -> Result<Option<crate::family::session_park::SessionParkStore>, EngError> {
-        crate::family::session_park::SessionParkStore::from_loop_step_env(
-            &self.ctx, &self.spec, self.q8_kv,
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+    ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
+        crate::family::session_park::SessionParkStore::from_loop_step_env_with_kv_cache(
+            &self.ctx, &self.spec, self.q8_kv, kv_cache,
         )
     }
 

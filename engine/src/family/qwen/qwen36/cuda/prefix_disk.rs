@@ -227,12 +227,12 @@ impl QwenResidentStep<'_> {
             .prefix_pins
             .as_ref()
             .map_or(1, |pool| pool.retained_entries());
-        self.disk = HostStoreDisk::open(
+        self.disk = crate::family::session_park::open_shared_host_store_disk(
             TIER_LABEL,
             resolved,
             origin,
             &self.load_identity(),
-            retained,
+            retained, self.park.as_mut(),
         );
         self.log_host_budget();
     }

@@ -14,9 +14,11 @@ use super::{
     layout::PositionEncoding,
     snapshot::{SnapshotShape, StateSnapshot},
     state::AsyncSnapshotImport,
-    state_disk::{StateFamily, open_gguf_host_store_disk},
+    state_disk::StateFamily,
     stepper::{DeviceStep, DeviceStepper},
 };
+#[cfg(test)]
+use super::state_disk::open_gguf_host_store_disk;
 use crate::{
     EngError,
     family::{
@@ -929,36 +931,50 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
         }
     };
     let slots = prefix_limits.roots + prefix_limits.entries;
-    let disk = if prefix_reuse {
-        open_gguf_host_store_disk(
-            D::OPERATION,
-            family_dir,
-            adapter,
-            kv_cache,
-            prefix_reuse,
-            gguf_path,
-            header,
-            text_identity,
-            &shape,
-            position_encoding,
-            numeric_path,
-            slots,
-        )?
+    let planned_kv = if prefix_reuse {
+        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, D::OPERATION)?
     } else {
         None
     };
     let default_park_mode = device.default_session_park_mode();
-    let park = match (device.step_state(), device.shortlist_io()) {
-        (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env_with_default(
+    let (park, shared_disk) = match (device.step_state(), device.shortlist_io()) {
+        (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env_with_kv_cache(
             io.ctx,
             state,
             header,
             text_identity,
             position_encoding,
             default_park_mode,
+            planned_kv.as_ref().map(|(r, _)| r),
         )?,
-        _ => None,
+        _ => (None, None),
     };
+    let mut disk = if let Some((ref resolved, origin)) = planned_kv {
+        let effective_resolved = shared_disk.as_ref().map_or(resolved, |(adj, _)| adj);
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(header, gguf_path, None).map_err(|error| {
+                EngError::Checkpoint(format!("{} prefix identity: {error}", D::OPERATION))
+            })?,
+        );
+        crate::family::step::state_disk::open_host_store_disk_resolved(
+            D::OPERATION,
+            adapter,
+            "cuda.single-card",
+            effective_resolved,
+            origin,
+            weights_hex,
+            text_identity,
+            &shape,
+            position_encoding,
+            numeric_path,
+            slots,
+        )
+    } else {
+        None
+    };
+    if let (Some(disk_tier), Some((_, budget))) = (disk.as_mut(), shared_disk) {
+        disk_tier.attach_shared_budget(budget);
+    }
     finish_pooled_step_host(
         device,
         eos,

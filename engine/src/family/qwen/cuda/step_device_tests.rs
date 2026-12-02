@@ -6488,6 +6488,7 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
             step.dormant_recall(),
             &step.snapshot_shape(),
             &resolved,
+            None,
             "persist-bench",
             &step.numeric_path(),
             step.can_batch_window(),

@@ -1172,6 +1172,38 @@ pub(crate) fn open_host_store_disk(
     let Some((resolved, origin)) = planned else {
         return Ok(None);
     };
+    Ok(open_host_store_disk_resolved(
+        label,
+        adapter,
+        backend_tag,
+        &resolved,
+        origin,
+        weights_hex,
+        text_identity,
+        shape,
+        position_encoding,
+        numeric_path,
+        slots,
+    ))
+}
+
+/// Opens a [`HostStoreDisk`] directly from an already-resolved [`crate::family::kv_disk::Resolved`]
+/// directory and quota (for callers that share a partitioned physical storage budget with
+/// Honeycomb NVMe spill).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_host_store_disk_resolved(
+    label: &'static str,
+    adapter: &'static str,
+    backend_tag: &'static str,
+    resolved: &crate::family::kv_disk::Resolved,
+    origin: &str,
+    weights_hex: String,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    shape: &SnapshotShape,
+    position_encoding: &PositionEncoding,
+    numeric_path: String,
+    slots: usize,
+) -> Option<HostStoreDisk> {
     let identity = PrefixIdentity::pinned(
         weights_hex,
         crate::weights::sha256_hex(&text_identity.tokenizer_json),
@@ -1179,13 +1211,7 @@ pub(crate) fn open_host_store_disk(
     );
     let contract = family_contract(adapter, backend_tag, shape, position_encoding, "chat");
     let load = load_identity(&identity, shape, contract, numeric_path);
-    Ok(HostStoreDisk::open(
-        label,
-        &resolved,
-        origin,
-        &load,
-        slots.max(1),
-    ))
+    HostStoreDisk::open(label, resolved, origin, &load, slots.max(1))
 }
 
 /// Plans and opens an opt-in [`HostStoreDisk`] for any GGUF-backed CUDA family using the shared

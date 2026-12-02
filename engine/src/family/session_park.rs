@@ -546,6 +546,159 @@ impl AnchorSlotMeta {
     }
 }
 
+/// Explicit operator override for `FIFI_HONEYCOMB_NVME_DIR`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NvmeDirOverride {
+    /// Unset or empty: eligible to auto-derive `<kv_cache_dir>/honeycomb-park` when `--kv-cache`
+    /// is enabled and Honeycomb is armed.
+    Unset,
+    /// Explicitly disabled (`off`, `none`, `0`, `false`): disables Honeycomb disk spill even when
+    /// `--kv-cache` is enabled.
+    Disabled,
+    /// Explicitly directed to a local directory path.
+    Explicit(PathBuf),
+}
+
+pub(crate) fn parse_nvme_dir_override(raw: Option<&str>) -> NvmeDirOverride {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return NvmeDirOverride::Unset;
+    };
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "off" | "none" | "0" | "false"
+    ) {
+        NvmeDirOverride::Disabled
+    } else {
+        NvmeDirOverride::Explicit(PathBuf::from(trimmed))
+    }
+}
+
+/// Returns `true` when `a` and `b` resolve to the same underlying filesystem device (checking the
+/// nearest existing ancestor when a subdirectory has not been created yet). Used so an explicit
+/// `FIFI_HONEYCOMB_NVME_DIR` placed on the same drive as `--kv-cache` still shares physical quota
+/// and contention accounting rather than double-claiming the same disk capacity.
+fn same_storage_device(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fn ancestor_dev(path: &Path) -> Option<u64> {
+            let mut cur = Some(path);
+            while let Some(p) = cur {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    return Some(meta.dev());
+                }
+                cur = p.parent();
+            }
+            None
+        }
+        matches!((ancestor_dev(a), ancestor_dev(b)), (Some(da), Some(db)) if da == db)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Subdirectory under a resolved `--kv-cache` directory where Honeycomb spills evicted blocks
+/// when `FIFI_HONEYCOMB_NVME_DIR` is unset.
+pub(crate) const HONEYCOMB_PARK_SUBDIR: &str = "honeycomb-park";
+
+impl SessionParkConfig {
+    /// Resolves Honeycomb NVMe spill directory and shared physical disk quota against an optional
+    /// resolved `--kv-cache` configuration (`kv_cache`) and `FIFI_HONEYCOMB_NVME_DIR` override:
+    ///
+    /// - Honeycomb disabled (`!self.any_armed()`): no Honeycomb disk initialization (`kv_cache` keeps 100% quota).
+    /// - `FIFI_HONEYCOMB_NVME_DIR=off|none|0|false`: disables Honeycomb disk spill (`kv_cache` keeps 100% quota).
+    /// - Explicit `FIFI_HONEYCOMB_NVME_DIR=<path>`: validates local storage via `storage_guard::require_local`,
+    ///   and when `--kv-cache` is also enabled on the same physical filesystem, coordinates capacity
+    ///   limits and contention accounting via a shared [`crate::family::kv_disk::SharedDiskBudget`].
+    /// - `--kv-cache` enabled & `FIFI_HONEYCOMB_NVME_DIR` unset: validates local storage via
+    ///   `storage_guard::require_local`, derives `<kv_cache.dir>/honeycomb-park`, and partitions
+    ///   `kv_cache.quota_bytes` into a non-overlapping [`crate::family::kv_disk::SharedDiskBudget`].
+    /// - `--kv-cache` disabled & `FIFI_HONEYCOMB_NVME_DIR` unset: no automatic disk spill.
+    pub(crate) fn apply_kv_cache_nvme_default(
+        &mut self,
+        nvme_dir_raw: Option<&str>,
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+        share_with_kv_disk: bool,
+    ) -> Result<
+        Option<(
+            crate::family::kv_disk::Resolved,
+            Arc<crate::family::kv_disk::SharedDiskBudget>,
+        )>,
+        EngError,
+    > {
+        self.apply_kv_cache_nvme_default_with_guard(
+            nvme_dir_raw,
+            kv_cache,
+            share_with_kv_disk,
+            |p| crate::storage_guard::require_local(p, "session park NVMe spill directory"),
+        )
+    }
+
+    pub(crate) fn apply_kv_cache_nvme_default_with_guard(
+        &mut self,
+        nvme_dir_raw: Option<&str>,
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+        share_with_kv_disk: bool,
+        check_local: impl Fn(&Path) -> Result<(), EngError>,
+    ) -> Result<
+        Option<(
+            crate::family::kv_disk::Resolved,
+            Arc<crate::family::kv_disk::SharedDiskBudget>,
+        )>,
+        EngError,
+    > {
+        if !self.any_armed() {
+            self.nvme_dir = None;
+            return Ok(None);
+        }
+        match parse_nvme_dir_override(nvme_dir_raw) {
+            NvmeDirOverride::Disabled => {
+                self.nvme_dir = None;
+                Ok(None)
+            }
+            NvmeDirOverride::Explicit(path) => {
+                check_local(&path)?;
+                self.nvme_dir = Some(path.clone());
+                if let Some(resolved) = kv_cache
+                    && same_storage_device(&resolved.dir, &path)
+                {
+                    let budget = crate::family::kv_disk::SharedDiskBudget::partition(
+                        resolved.quota_bytes,
+                        self.nvme_max_bytes,
+                        share_with_kv_disk,
+                    );
+                    self.nvme_max_bytes = Some(budget.honeycomb_quota_bytes());
+                    let mut adjusted = resolved.clone();
+                    adjusted.quota_bytes = budget.kv_disk_quota_bytes();
+                    return Ok(Some((adjusted, budget)));
+                }
+                Ok(None)
+            }
+            NvmeDirOverride::Unset => {
+                let Some(resolved) = kv_cache else {
+                    self.nvme_dir = None;
+                    return Ok(None);
+                };
+                check_local(&resolved.dir)?;
+                let budget = crate::family::kv_disk::SharedDiskBudget::partition(
+                    resolved.quota_bytes,
+                    self.nvme_max_bytes,
+                    share_with_kv_disk,
+                );
+                let derived_dir = resolved.dir.join(HONEYCOMB_PARK_SUBDIR);
+                self.nvme_dir = Some(derived_dir);
+                self.nvme_max_bytes = Some(budget.honeycomb_quota_bytes());
+                let mut adjusted = resolved.clone();
+                adjusted.quota_bytes = budget.kv_disk_quota_bytes();
+                Ok(Some((adjusted, budget)))
+            }
+        }
+    }
+}
+
 /// Configuration for idle-session parking and budgeted semantic GDN anchors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionParkConfig {
@@ -951,10 +1104,10 @@ impl SessionParkConfig {
                 ))
             })?,
         };
-        let nvme_dir = nvme_dir_raw
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let nvme_dir = match parse_nvme_dir_override(nvme_dir_raw) {
+            NvmeDirOverride::Unset | NvmeDirOverride::Disabled => None,
+            NvmeDirOverride::Explicit(path) => Some(path),
+        };
         let nvme_max_bytes = match nvme_max_mib_raw.map(str::trim).filter(|s| !s.is_empty()) {
             None => None,
             Some(raw) => {
@@ -1127,6 +1280,7 @@ pub(crate) struct SessionParkTelemetry {
     nvme_written_bytes: AtomicU64,
     nvme_evicted_entries: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
+    shared_disk_budget: OnceLock<Arc<crate::family::kv_disk::SharedDiskBudget>>,
     policy: Mutex<SessionParkPolicy>,
     save_hint: Mutex<SaveHint>,
     restore_skip_blocks: Mutex<Option<usize>>,
@@ -1463,6 +1617,24 @@ impl SessionParkTelemetry {
             arbitrage_shadow_park_kv: r(&self.arbitrage_shadow_park_kv),
             arbitrage_shadow_evict_expert: r(&self.arbitrage_shadow_evict_expert),
             arbitrage_shadow_tie: r(&self.arbitrage_shadow_tie),
+            shared_disk: self
+                .shared_disk_budget
+                .get()
+                .map(|b| b.snapshot())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn attach_shared_disk_budget(
+        &self,
+        budget: Arc<crate::family::kv_disk::SharedDiskBudget>,
+    ) {
+        let _ = self.shared_disk_budget.set(budget);
+    }
+
+    pub(crate) fn set_shared_disk_honeycomb_state(&self, used_bytes: u64, evictions: u64) {
+        if let Some(budget) = self.shared_disk_budget.get() {
+            budget.set_honeycomb_state(used_bytes, evictions);
         }
     }
 }
@@ -1512,6 +1684,7 @@ pub(crate) struct SessionParkSnapshot {
     pub(crate) arbitrage_shadow_park_kv: u64,
     pub(crate) arbitrage_shadow_evict_expert: u64,
     pub(crate) arbitrage_shadow_tie: u64,
+    pub(crate) shared_disk: crate::family::kv_disk::SharedDiskBudgetSnapshot,
 }
 
 impl SessionParkSnapshot {
@@ -1543,6 +1716,7 @@ impl SessionParkSnapshot {
             | self.arbitrage_shadow_park_kv
             | self.arbitrage_shadow_evict_expert
             | self.arbitrage_shadow_tie
+            | self.shared_disk.total_quota_bytes
             != 0
     }
 }
@@ -2740,6 +2914,28 @@ impl FreelistSpillStore {
         }
     }
 
+    /// Physical byte footprint currently allocated by this reusable freelist slab on disk
+    /// (`high_water_slots * slot_stride_bytes`), bounded by the shared Honeycomb disk quota.
+    pub(crate) fn physical_bytes(&self) -> u64 {
+        (self.high_water_slots as u64).saturating_mul(self.slot_stride_bytes as u64)
+    }
+
+    /// Tightens the slot cap to `max_bytes` (rounded down to whole block strides) when sharing
+    /// physical storage quota with `--kv-cache`.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn cap_max_bytes(&mut self, max_bytes: u64) -> Result<(), EngError> {
+        let stride_u64 = self.slot_stride_bytes as u64;
+        if max_bytes < stride_u64 {
+            return Err(EngError::MemoryPlan(format!(
+                "session_park: NVMe max_bytes ({max_bytes}) is below one block stride ({} B)",
+                self.slot_stride_bytes
+            )));
+        }
+        let capped = usize::try_from(max_bytes / stride_u64).unwrap_or(usize::MAX);
+        self.max_slots = Some(self.max_slots.map_or(capped, |cur| cur.min(capped)));
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_inject_write_failure(&mut self, fail: bool) {
         self.inject_write_failure = fail;
@@ -3755,11 +3951,18 @@ impl SessionParkStore {
         self.telemetry.set_tier_counts(peer, ram, nvme);
         self.telemetry
             .set_anchor_gauges(self.anchors.len() as u64, self.total_gdn_bytes());
-        let (we, wb, ev) = self.nvme.as_ref().map_or((0, 0, 0), |nv| {
-            (nv.written_entries, nv.written_bytes, nv.evicted_entries)
+        let (we, wb, ev, phys) = self.nvme.as_ref().map_or((0, 0, 0, 0), |nv| {
+            (
+                nv.written_entries,
+                nv.written_bytes,
+                nv.evicted_entries,
+                nv.physical_bytes(),
+            )
         });
         self.telemetry
             .set_storage_gauges(self.ram.used_bytes(), we, wb, ev);
+        self.telemetry
+            .set_shared_disk_honeycomb_state(phys, u64::from(ev));
         let meta = self
             .anchors
             .iter()
@@ -4692,6 +4895,10 @@ pub(crate) fn open_card_disk(
     dormant: bool,
     shape: &crate::family::step::state::SnapshotShape,
     resolved: &crate::family::kv_disk::Resolved,
+    shared: Option<&(
+        crate::family::kv_disk::Resolved,
+        Arc<crate::family::kv_disk::SharedDiskBudget>,
+    )>,
     origin: &'static str,
     step_numeric_path: &str,
     batched_window: bool,
@@ -4728,13 +4935,90 @@ pub(crate) fn open_card_disk(
         "chat",
     );
     let load = crate::family::step::state_disk::load_identity(identity, shape, contract, num);
-    crate::family::kv_disk::HostStoreDisk::open(
+    let mut disk = crate::family::kv_disk::HostStoreDisk::open(
         crate::family::step::state_disk::TIER_LABEL,
-        resolved,
+        shared.map_or(resolved, |(r, _)| r),
         origin,
         &load,
         (limits.roots + limits.entries).max(1),
-    )
+    )?;
+    if let Some((_, budget)) = shared {
+        disk.attach_shared_budget(Arc::clone(budget));
+    }
+    Some(disk)
+}
+
+/// Coordinates an already-constructed [`SessionParkStore`] (e.g. `QwenResidentStep`) with a
+/// `--kv-cache` [`crate::family::kv_disk::Resolved`] directory, opening `HostStoreDisk` with the
+/// partitioned quota and attaching a [`crate::family::kv_disk::SharedDiskBudget`] to both tiers.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn open_shared_host_store_disk(
+    label: &'static str,
+    resolved: &crate::family::kv_disk::Resolved,
+    origin: &str,
+    load: &crate::family::kv_disk::LoadIdentity,
+    retained: usize,
+    park: Option<&mut SessionParkStore>,
+) -> Option<crate::family::kv_disk::HostStoreDisk> {
+    let shared = park.and_then(|store| match store.attach_kv_cache_nvme_default(resolved) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("{label}: honeycomb NVMe auto-wiring skipped: {err:?}");
+            None
+        }
+    });
+    let mut disk = crate::family::kv_disk::HostStoreDisk::open(
+        label,
+        shared.as_ref().map_or(resolved, |(r, _)| r),
+        origin,
+        load,
+        retained,
+    )?;
+    if let Some((_, budget)) = shared {
+        disk.attach_shared_budget(budget);
+    }
+    Some(disk)
+}
+
+impl SessionParkStore {
+    /// Late-binds a resolved `--kv-cache` directory onto an already-constructed [`SessionParkStore`],
+    /// auto-deriving `<kv_cache.dir>/honeycomb-park` when `FIFI_HONEYCOMB_NVME_DIR` is unset and
+    /// coordinating a non-overlapping [`crate::family::kv_disk::SharedDiskBudget`] whenever both
+    /// tiers share the same physical filesystem.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn attach_kv_cache_nvme_default(
+        &mut self,
+        kv_cache: &crate::family::kv_disk::Resolved,
+    ) -> Result<
+        Option<(
+            crate::family::kv_disk::Resolved,
+            Arc<crate::family::kv_disk::SharedDiskBudget>,
+        )>,
+        EngError,
+    > {
+        if !self.config.any_armed() {
+            return Ok(None);
+        }
+        let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+        let shared = self
+            .config
+            .apply_kv_cache_nvme_default(nvme_raw.as_deref(), Some(kv_cache), true)?;
+        if let Some((_, ref budget)) = shared {
+            if let Some(nvme) = self.nvme.as_mut() {
+                nvme.cap_max_bytes(budget.honeycomb_quota_bytes())?;
+            } else if let Some(dir) = &self.config.nvme_dir {
+                self.nvme = Some(FreelistSpillStore::open(
+                    dir,
+                    self.full_block_bytes.max(1),
+                    self.config.nvme_max_bytes,
+                )?);
+            }
+            self.telemetry
+                .attach_shared_disk_budget(Arc::clone(budget));
+            self.sync_tier_gauges();
+        }
+        Ok(shared)
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -5056,12 +5340,22 @@ fn write_f16_single_span_sync(
 }
 
 #[cfg(feature = "native-cuda")]
+pub(crate) type OpenedSessionPark = (
+    Option<SessionParkStore>,
+    Option<(
+        crate::family::kv_disk::Resolved,
+        Arc<crate::family::kv_disk::SharedDiskBudget>,
+    )>,
+);
+
+#[cfg(feature = "native-cuda")]
 impl SessionParkStore {
-    pub(crate) fn from_loop_step_env(
+    pub(crate) fn from_loop_step_env_with_kv_cache(
         ctx: &CudaContext,
         spec: &StepPlanSpec,
         q8_kv: bool,
-    ) -> Result<Option<Self>, EngError> {
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+    ) -> Result<OpenedSessionPark, EngError> {
         let default_mode = auto_park_default_mode(
             auto_park_qualified_geometry(
                 spec.family,
@@ -5070,11 +5364,20 @@ impl SessionParkStore {
             ),
             ctx.is_ampere().unwrap_or(false),
         );
-        let cfg = SessionParkConfig::from_env_with_default(default_mode)?;
+        let mut cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
-            return Ok(None);
+            return Ok((None, None));
         }
-        Self::from_loop_step_config(ctx, spec, q8_kv, cfg).map(Some)
+        let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+        let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
+        let store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
+        if let Some((_, ref budget)) = shared {
+            store
+                .telemetry
+                .attach_shared_disk_budget(Arc::clone(budget));
+            store.sync_tier_gauges();
+        }
+        Ok((Some(store), shared))
     }
 
     pub(crate) fn from_loop_step_config(
@@ -5111,33 +5414,48 @@ impl SessionParkStore {
         text_identity: &TokenizerIdentity,
         position_encoding: &PositionEncoding,
     ) -> Result<Option<Self>, EngError> {
-        Self::from_step_state_env_with_default(
+        Self::from_step_state_env_with_kv_cache(
             ctx,
             state,
             header,
             text_identity,
             position_encoding,
             DEFAULT_ENV_PARK_MODE,
+            None,
         )
+        .map(|(store, _)| store)
     }
 
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] using `default_mode` when
-    /// `FIFI_HONEYCOMB_SESSION_PARK` is unset. Explicit `FIFI_HONEYCOMB_SESSION_PARK=off` and
-    /// `FIFI_SEMANTIC_GDN_ANCHORS=0` always override the default unconditionally.
-    pub(crate) fn from_step_state_env_with_default(
+    /// `FIFI_HONEYCOMB_SESSION_PARK` is unset and auto-deriving `<kv_cache.dir>/honeycomb-park`
+    /// with a shared physical disk budget when `--kv-cache` is enabled and `FIFI_HONEYCOMB_NVME_DIR`
+    /// is unset. Explicit `FIFI_HONEYCOMB_SESSION_PARK=off`, `FIFI_SEMANTIC_GDN_ANCHORS=0`, and
+    /// `FIFI_HONEYCOMB_NVME_DIR=off|none` always override unconditionally.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_step_state_env_with_kv_cache(
         ctx: &CudaContext,
         state: &State,
         header: &GgufHeader,
         text_identity: &TokenizerIdentity,
         position_encoding: &PositionEncoding,
         default_mode: SessionParkMode,
-    ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env_with_options(default_mode, true)?;
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+    ) -> Result<OpenedSessionPark, EngError> {
+        let mut cfg = SessionParkConfig::from_env_with_options(default_mode, true)?;
         if !cfg.any_armed() {
-            return Ok(None);
+            return Ok((None, None));
         }
-        Self::from_step_state_config(ctx, state, header, text_identity, position_encoding, cfg)
-            .map(Some)
+        let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+        let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
+        let store =
+            Self::from_step_state_config(ctx, state, header, text_identity, position_encoding, cfg)?;
+        if let Some((_, ref budget)) = shared {
+            store
+                .telemetry
+                .attach_shared_disk_budget(Arc::clone(budget));
+            store.sync_tier_gauges();
+        }
+        Ok((Some(store), shared))
     }
 
     /// Constructs a [`SessionParkStore`] validated against `state`'s uniform single-plane MLA or
@@ -11329,5 +11647,556 @@ mod tests {
         drop(live_1);
         drop(held_file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Permanent 6-condition effective-runtime regression gate for automatic Honeycomb NVMe
+    /// spill activation from `--kv-cache` and shared physical disk quota coordination.
+    #[test]
+    fn honeycomb_nvme_autowire_six_condition_effective_runtime_regression_gate() {
+        let root = std::env::temp_dir().join(format!(
+            "fifi-hc-autowire-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let kv_dir = root.join("kv-cache");
+        std::fs::create_dir_all(&kv_dir).unwrap();
+
+        let (ns, ident) = test_ns_and_ident();
+        let make_block_payload = |seed: u8, n: usize| -> Vec<u8> {
+            (0..n).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+        };
+        let make_store = |cfg: SessionParkConfig| {
+            SessionParkStore::new_host(cfg, ns, ident.clone(), 1, 1, 2, 8, false).unwrap()
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1 block payload = 1 attend slot * 2 planes (K,V) * 128 tokens * 2 heads * 8 dim * 2 B = 8192 B
+        let kv_resolved = crate::family::kv_disk::Resolved {
+            dir: kv_dir.clone(),
+            quota_bytes: 64 * 1024, // 64 KiB total -> 32 KiB KV disk + 32 KiB Honeycomb (4 blocks)
+            host_bytes: None,
+        };
+
+        // Condition 1: Clean env + qualified config (--kv-cache enabled, Honeycomb armed,
+        // FIFI_HONEYCOMB_NVME_DIR unset) -> derives <kv_cache>/honeycomb-park, opens real
+        // FreelistSpillStore, enforces partitioned quota, and actually spills & restores on NVMe.
+        {
+            let mut cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            cfg.park_budget_bytes = 10 * 1024; // holds 1 block (8192 B) in RAM -> 2nd block spills block 0 to NVMe
+            let (adjusted, budget) = cfg
+                .apply_kv_cache_nvme_default(None, Some(&kv_resolved), true)
+                .unwrap()
+                .expect("qualified clean env must auto-wire honeycomb-park + SharedDiskBudget");
+            assert_eq!(cfg.nvme_dir, Some(kv_dir.join(HONEYCOMB_PARK_SUBDIR)));
+            assert_eq!(adjusted.quota_bytes, 32 * 1024);
+            assert_eq!(cfg.nvme_max_bytes, Some(32 * 1024));
+            assert!(
+                adjusted.quota_bytes + budget.honeycomb_quota_bytes() <= kv_resolved.quota_bytes
+            );
+
+            let mut store = make_store(cfg);
+            store
+                .telemetry
+                .attach_shared_disk_budget(Arc::clone(&budget));
+            let key: Vec<u32> = (1..=257).collect(); // 2 full 128-tok blocks + 1 pending -> block 0 spills to NVMe
+            let block_bytes = store.full_block_bytes;
+            let payload0 = make_block_payload(7, block_bytes);
+            let payload1 = make_block_payload(19, block_bytes);
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &key,
+                        AnchorKind::PostDecode,
+                        &cancel,
+                        |b, _| {
+                            Ok(Some(if b == 0 {
+                                payload0.clone()
+                            } else {
+                                payload1.clone()
+                            }))
+                        },
+                        || Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![0x33; 64]]
+                            }
+                        ))),
+                    )
+                    .unwrap()
+            );
+            let cid0 = store.anchors()[0].block_chunks[0];
+            assert_eq!(store.block_tier(&cid0), Some(BlockTier::Nvme));
+            let has_slab = std::fs::read_dir(kv_dir.join(HONEYCOMB_PARK_SUBDIR))
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("fifi-session-park-")
+                });
+            assert!(
+                has_slab,
+                "effective runtime must initialize fifi-session-park-*.slab under derived honeycomb-park"
+            );
+            let prompt: Vec<u32> = (1..=280).collect();
+            let mut restored_blocks = Vec::new();
+            let restored = store
+                .restore_longest_prefix(&prompt, prompt.len() - 1, |_, blocks| {
+                    restored_blocks = blocks.to_vec();
+                    Ok(blocks
+                        .iter()
+                        .map(|(t, b, ns)| (*t, b.len() as u64, *ns))
+                        .collect())
+                })
+                .unwrap();
+            assert_eq!(restored, key.len());
+            assert_eq!(restored_blocks.len(), 2);
+            assert_eq!(restored_blocks[0].0, BlockTier::Nvme);
+            assert_eq!(restored_blocks[0].1, payload0);
+            assert_eq!(restored_blocks[1].1, payload1);
+            let snap = store.telemetry.snapshot();
+            assert_eq!(snap.restore_count_nvme, 1);
+            let sd = snap.shared_disk;
+            assert_eq!(sd.total_quota_bytes, 64 * 1024);
+            assert_eq!(sd.kv_disk_quota_bytes, 32 * 1024);
+            assert_eq!(sd.honeycomb_quota_bytes, 32 * 1024);
+            assert!(sd.honeycomb_used_bytes >= block_bytes as u64);
+        }
+
+        // Condition 2: Clean env + unqualified config (--kv-cache disabled OR Honeycomb disabled)
+        // -> safe fallback with no automatic disk spill and full quota preserved when Honeycomb off.
+        {
+            let mut no_kv_cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                no_kv_cfg
+                    .apply_kv_cache_nvme_default(None, None, true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(no_kv_cfg.nvme_dir, None);
+            let store_no_kv = make_store(no_kv_cfg);
+            assert!(store_no_kv.nvme.is_none());
+
+            let mut hc_off_cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Off, false),
+                Some("off"),
+                Some("0"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let kv_only_dir = root.join("kv-only");
+            std::fs::create_dir_all(&kv_only_dir).unwrap();
+            let kv_only = crate::family::kv_disk::Resolved {
+                dir: kv_only_dir.clone(),
+                quota_bytes: 64 * 1024,
+                host_bytes: None,
+            };
+            assert!(
+                hc_off_cfg
+                    .apply_kv_cache_nvme_default(None, Some(&kv_only), true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!kv_only_dir.join(HONEYCOMB_PARK_SUBDIR).exists());
+        }
+
+        // Condition 3: Explicit rollback (FIFI_HONEYCOMB_NVME_DIR=off|none|0|false) -> disables
+        // Honeycomb disk spill even with --kv-cache enabled, without creating literal ./off dir.
+        for disabled in ["off", "none", "0", "false", " OFF "] {
+            let mut cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(disabled),
+                None,
+                None,
+            )
+            .unwrap();
+            let rollback_kv = root.join(format!("kv-rollback-{}", disabled.trim()));
+            std::fs::create_dir_all(&rollback_kv).unwrap();
+            let res = crate::family::kv_disk::Resolved {
+                dir: rollback_kv.clone(),
+                quota_bytes: 64 * 1024,
+                host_bytes: None,
+            };
+            assert!(
+                cfg.apply_kv_cache_nvme_default(Some(disabled), Some(&res), true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(cfg.nvme_dir, None);
+            let store = make_store(cfg);
+            assert!(store.nvme.is_none());
+            assert!(!rollback_kv.join(HONEYCOMB_PARK_SUBDIR).exists());
+        }
+
+        // Condition 4: Explicit local path uses specified directory & coordinates shared quota when
+        // on the same filesystem; nonlocal storage path is rejected safely before touching disk.
+        {
+            let explicit_dir = root.join("explicit-nvme");
+            let mut cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(explicit_dir.to_str().unwrap()),
+                None,
+                None,
+            )
+            .unwrap();
+            let (adjusted, budget) = cfg
+                .apply_kv_cache_nvme_default(
+                    Some(explicit_dir.to_str().unwrap()),
+                    Some(&kv_resolved),
+                    true,
+                )
+                .unwrap()
+                .expect("same-filesystem explicit NVMe path must still coordinate SharedDiskBudget");
+            assert_eq!(cfg.nvme_dir, Some(explicit_dir.clone()));
+            assert!(
+                adjusted.quota_bytes + budget.honeycomb_quota_bytes() <= kv_resolved.quota_bytes
+            );
+
+            // Nonlocal storage rejection via storage guard: fails closed, no spill file created.
+            let mut nonlocal_cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let err = nonlocal_cfg
+                .apply_kv_cache_nvme_default_with_guard(None, Some(&kv_resolved), true, |p| {
+                    Err(EngError::BadRequest(format!(
+                        "refused nonlocal storage path {}",
+                        p.display()
+                    )))
+                })
+                .unwrap_err();
+            assert!(err.describe().contains("nonlocal"), "{err:?}");
+            assert_eq!(nonlocal_cfg.nvme_dir, None);
+
+            // Real storage_guard::require_local also rejects an unresolvable symlink loop.
+            #[cfg(unix)]
+            {
+                let loop_a = root.join("loop-a");
+                let loop_b = root.join("loop-b");
+                std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+                std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+                let mut loop_cfg = SessionParkConfig::from_raw_with_options(
+                    (SessionParkMode::Auto, true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    loop_cfg
+                        .apply_kv_cache_nvme_default(
+                            Some(loop_a.to_str().unwrap()),
+                            Some(&kv_resolved),
+                            true
+                        )
+                        .is_err()
+                );
+                assert_eq!(loop_cfg.nvme_dir, None);
+            }
+        }
+
+        // Condition 5: Malformed overrides fail closed cleanly.
+        assert!(
+            SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("not-a-number"),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("0"),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                Some("invalid-mode"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Condition 6: Combined qualified defaults (R5 Auto + --kv-cache + shared quota
+        // enforcement + contention telemetry across both tiers).
+        {
+            let combined_dir = root.join("combined-kv");
+            std::fs::create_dir_all(&combined_dir).unwrap();
+            let combined_res = crate::family::kv_disk::Resolved {
+                dir: combined_dir.clone(),
+                quota_bytes: 32 * 1024, // 16 KiB KV disk + 16 KiB Honeycomb (= 2 blocks of 8 KiB)
+                host_bytes: None,
+            };
+            let mut cfg = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            cfg.max_entries = 2; // caps live anchors so older spilled blocks unpin and trigger NVMe LRU eviction
+            cfg.park_budget_bytes = 10 * 1024; // holds 1 block in RAM so 4 unique blocks spill 3 onto the 2-block NVMe slice
+            let (adjusted, budget) = cfg
+                .apply_kv_cache_nvme_default(None, Some(&combined_res), true)
+                .unwrap()
+                .unwrap();
+            let mut store = make_store(cfg);
+            store
+                .telemetry
+                .attach_shared_disk_budget(Arc::clone(&budget));
+            let block_bytes = store.full_block_bytes;
+            // Write 4 distinct PostDecode anchors -> 1 in RAM + 3 spilled to 2-block NVMe slice -> forces eviction contention.
+            for idx in 0u32..4 {
+                let toks: Vec<u32> = ((idx * 1000)..(idx * 1000 + 129)).collect();
+                let payload = make_block_payload(idx as u8 + 10, block_bytes);
+                assert!(
+                    store
+                        .save_anchor_with_blocks(
+                            &toks,
+                            AnchorKind::PostDecode,
+                            &cancel,
+                            |_, _| Ok(Some(payload.clone())),
+                            || Ok(Some((
+                                Vec::new(),
+                                GdnSnapshot {
+                                    buffers: vec![vec![idx as u8; 64]]
+                                }
+                            ))),
+                        )
+                        .unwrap()
+                );
+            }
+            // Simulate concurrent standard KV disk usage & eviction on the same SharedDiskBudget.
+            budget.set_kv_disk_state(12 * 1024, 2);
+            let sd = store.telemetry.snapshot().shared_disk;
+            assert_eq!(sd.total_quota_bytes, 32 * 1024);
+            assert_eq!(sd.kv_disk_quota_bytes, adjusted.quota_bytes);
+            assert_eq!(sd.kv_disk_used_bytes, 12 * 1024);
+            assert!(sd.honeycomb_used_bytes <= sd.honeycomb_quota_bytes);
+            assert!(
+                sd.kv_disk_used_bytes + sd.honeycomb_used_bytes <= sd.total_quota_bytes,
+                "combined live usage must stay within shared physical quota: {sd:?}"
+            );
+            assert!(
+                sd.contention_events >= 3,
+                "expected combined contention from KV disk (2) + Honeycomb eviction (>=1): {sd:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Separate regression test verifying safe refusal when the shared NVMe slice is legitimately
+    /// full of pinned blocks (zero corruption of live anchors, physical usage strictly bounded)
+    /// and crash-recovery cleanup of orphaned `fifi-session-park-<dead-pid>-*.slab` files.
+    #[test]
+    fn honeycomb_nvme_pinned_quota_exhaustion_and_orphan_slab_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "fifi-hc-pinned-exhaustion-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let kv_dir = root.join("kv-cache");
+        let hc_dir = kv_dir.join(HONEYCOMB_PARK_SUBDIR);
+        std::fs::create_dir_all(&hc_dir).unwrap();
+
+        // Seed an unlocked orphan slab to verify startup crash recovery reclaims it cleanly.
+        #[cfg(unix)]
+        let orphan_slab = hc_dir.join("fifi-session-park-4194300-999.slab");
+        #[cfg(unix)]
+        {
+            std::fs::write(&orphan_slab, b"orphan").unwrap();
+        }
+
+        let (ns, ident) = test_ns_and_ident();
+        let kv_resolved = crate::family::kv_disk::Resolved {
+            dir: kv_dir.clone(),
+            quota_bytes: 32 * 1024, // 16 KiB KV disk + 16 KiB Honeycomb (= 2 blocks of 8,192 B)
+            host_bytes: None,
+        };
+        let mut cfg = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Auto, true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.max_entries = 8; // keep all saved anchors live so every spilled block remains pinned
+        cfg.park_budget_bytes = 10 * 1024; // 1 block in RAM + 2 blocks on NVMe = 3 total slots
+        let (_adjusted, budget) = cfg
+            .apply_kv_cache_nvme_default(None, Some(&kv_resolved), true)
+            .unwrap()
+            .unwrap();
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 8, false).unwrap();
+        store
+            .telemetry
+            .attach_shared_disk_budget(Arc::clone(&budget));
+
+        #[cfg(unix)]
+        {
+            assert!(
+                !orphan_slab.exists(),
+                "startup must reclaim unlocked orphaned slab files left by crashed processes"
+            );
+        }
+
+        let cancel = AtomicBool::new(false);
+        let block_bytes = store.full_block_bytes;
+        let payload_for = |idx: u32| -> Vec<u8> {
+            (0..block_bytes)
+                .map(|i| (idx as u8).wrapping_mul(17).wrapping_add((i % 251) as u8))
+                .collect()
+        };
+
+        // Anchors 0, 1, 2 fill 2 pinned NVMe blocks + 1 RAM block cleanly.
+        for idx in 0u32..3 {
+            let toks: Vec<u32> = ((idx * 1000)..(idx * 1000 + 129)).collect();
+            let payload = payload_for(idx);
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &toks,
+                        AnchorKind::Fork,
+                        &cancel,
+                        |_, _| Ok(Some(payload.clone())),
+                        || Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![idx as u8; 64]]
+                            }
+                        ))),
+                    )
+                    .unwrap()
+            );
+        }
+
+        // Anchor 3 tries to spill a 3rd pinned block into the 2-block NVMe slice -> safe refusal.
+        let toks3: Vec<u32> = (3000..3129).collect();
+        let payload3 = payload_for(3);
+        let err = store
+            .save_anchor_with_blocks(
+                &toks3,
+                AnchorKind::Fork,
+                &cancel,
+                |_, _| Ok(Some(payload3.clone())),
+                || Ok(Some((
+                    Vec::new(),
+                    GdnSnapshot {
+                        buffers: vec![vec![3u8; 64]]
+                    }
+                ))),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, EngError::MemoryPlan(_)),
+            "expected MemoryPlan refusal under genuine pinned quota exhaustion, got {err:?}"
+        );
+
+        let sd = store.telemetry.snapshot().shared_disk;
+        assert!(
+            sd.honeycomb_used_bytes <= sd.honeycomb_quota_bytes,
+            "physical Honeycomb usage must stay bounded on pinned exhaustion: {sd:?}"
+        );
+
+        // Every previously pinned anchor must still restore bit-for-bit intact after the refusal.
+        for idx in 0u32..3 {
+            let prompt: Vec<u32> = ((idx * 1000)..(idx * 1000 + 140)).collect();
+            let mut got = Vec::new();
+            let restored = store
+                .restore_longest_prefix(&prompt, prompt.len() - 1, |_, blocks| {
+                    got = blocks[0].1.clone();
+                    Ok(blocks
+                        .iter()
+                        .map(|(t, b, ns)| (*t, b.len() as u64, *ns))
+                        .collect())
+                })
+                .unwrap();
+            assert_eq!(restored, 129);
+            assert_eq!(got, payload_for(idx));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

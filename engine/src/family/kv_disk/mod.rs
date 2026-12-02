@@ -3806,6 +3806,109 @@ pub(crate) struct Resolved {
     pub(crate) host_bytes: Option<u64>,
 }
 
+/// Shared physical storage budget, live byte accounting, and contention telemetry across standard
+/// KV disk persistence ([`HostStoreDisk`]) and Honeycomb NVMe block spilling (`SessionParkStore`).
+///
+/// Guarantees `kv_disk_quota_bytes + honeycomb_quota_bytes <= total_quota_bytes` so neither tier
+/// independently assumes ownership of the same physical disk capacity.
+#[derive(Debug)]
+pub(crate) struct SharedDiskBudget {
+    total_quota_bytes: u64,
+    kv_disk_quota_bytes: u64,
+    honeycomb_quota_bytes: u64,
+    kv_disk_used_bytes: std::sync::atomic::AtomicU64,
+    honeycomb_used_bytes: std::sync::atomic::AtomicU64,
+    kv_disk_evictions: std::sync::atomic::AtomicU64,
+    honeycomb_evictions: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedDiskBudgetSnapshot {
+    pub(crate) total_quota_bytes: u64,
+    pub(crate) kv_disk_quota_bytes: u64,
+    pub(crate) honeycomb_quota_bytes: u64,
+    pub(crate) kv_disk_used_bytes: u64,
+    pub(crate) honeycomb_used_bytes: u64,
+    pub(crate) contention_events: u64,
+}
+
+impl SharedDiskBudget {
+    /// Partitions `total_quota_bytes` into non-overlapping sub-quotas for standard KV disk and
+    /// Honeycomb NVMe spill. When `share_with_kv_disk` is true and `honeycomb_override_bytes` is
+    /// `None`, splits capacity evenly (`50/50`); when an explicit Honeycomb cap is provided, it
+    /// is bounded by `total_quota_bytes` and subtracted from `kv_disk_quota_bytes`.
+    pub(crate) fn partition(
+        total_quota_bytes: u64,
+        honeycomb_override_bytes: Option<u64>,
+        share_with_kv_disk: bool,
+    ) -> Arc<Self> {
+        let (kv_disk_quota_bytes, honeycomb_quota_bytes) = if share_with_kv_disk {
+            let hc = match honeycomb_override_bytes {
+                Some(req) => req.min(total_quota_bytes),
+                None => total_quota_bytes / 2,
+            };
+            (total_quota_bytes.saturating_sub(hc), hc)
+        } else {
+            let hc = honeycomb_override_bytes
+                .unwrap_or(total_quota_bytes)
+                .min(total_quota_bytes);
+            (0, hc)
+        };
+        Arc::new(Self {
+            total_quota_bytes,
+            kv_disk_quota_bytes,
+            honeycomb_quota_bytes,
+            kv_disk_used_bytes: std::sync::atomic::AtomicU64::new(0),
+            honeycomb_used_bytes: std::sync::atomic::AtomicU64::new(0),
+            kv_disk_evictions: std::sync::atomic::AtomicU64::new(0),
+            honeycomb_evictions: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn kv_disk_quota_bytes(&self) -> u64 {
+        self.kv_disk_quota_bytes
+    }
+
+    pub(crate) fn honeycomb_quota_bytes(&self) -> u64 {
+        self.honeycomb_quota_bytes
+    }
+
+    pub(crate) fn set_kv_disk_state(&self, used_bytes: u64, evictions: u64) {
+        self.kv_disk_used_bytes
+            .store(used_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.kv_disk_evictions
+            .store(evictions, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_honeycomb_state(&self, used_bytes: u64, evictions: u64) {
+        self.honeycomb_used_bytes
+            .store(used_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.honeycomb_evictions
+            .store(evictions, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> SharedDiskBudgetSnapshot {
+        let kv_ev = self
+            .kv_disk_evictions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hc_ev = self
+            .honeycomb_evictions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        SharedDiskBudgetSnapshot {
+            total_quota_bytes: self.total_quota_bytes,
+            kv_disk_quota_bytes: self.kv_disk_quota_bytes,
+            honeycomb_quota_bytes: self.honeycomb_quota_bytes,
+            kv_disk_used_bytes: self
+                .kv_disk_used_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            honeycomb_used_bytes: self
+                .honeycomb_used_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            contention_events: kv_ev.saturating_add(hc_ev),
+        }
+    }
+}
+
 /// The default directory under the user's cache directory.
 pub(crate) fn default_dir(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match (
