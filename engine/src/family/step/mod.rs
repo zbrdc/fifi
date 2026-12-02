@@ -194,6 +194,16 @@ pub(crate) mod moe_heat_gpu;
 pub(crate) mod peer_tier;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod pooled_host;
+/// Prefill geometry flags: the strict value parsers and the fixed-geometry route check that
+/// the routes of a family share.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "host builds compile the parsers for their tests; the routes that admit a geometry are CUDA-gated"
+    )
+)]
+pub(crate) mod prefill_geometry;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

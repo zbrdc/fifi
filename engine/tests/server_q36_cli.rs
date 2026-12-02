@@ -46,6 +46,8 @@ fn run(value: &serde_json::Value, env: &[(&str, &str)]) -> Output {
         .env_remove("Q36_CUDA_CHUNK_ROWS")
         .env_remove("Q36_CUDA_KV8_STAGE_CONTEXT")
         .env_remove("Q36_CUDA_KV8_FIXED_ADMISSION")
+        .env_remove("Q36_CUDA_CPF_STAGE_128K")
+        .env_remove("FIFI_Q36_SHARED_STEP")
         .env(KEY_VARIABLE, KEY);
     for (name, value) in env {
         command.env(name, value);
@@ -584,56 +586,151 @@ fn kv8_admission_flags_are_validated_before_checkpoint_access() {
         "127.0.0.1:0",
         Some(serde_json::json!({ "kv_dtype": "q8", "capture": false })),
     );
+    // A misspelling is refused on either route. An explicit value the shared LoopStep route
+    // cannot honour is refused there before the tokenizer load and names the specialist route,
+    // which accepts every valid value up to its own tokenizer load.
+    for (name, unsupported) in [
+        ("Q36_CUDA_KV8_STAGE_CONTEXT", "0"),
+        ("Q36_CUDA_KV8_STAGE_CONTEXT", "1"),
+        ("Q36_CUDA_KV8_FIXED_ADMISSION", "0"),
+    ] {
+        let output = run(
+            &value,
+            &[(name, unsupported), ("FIFI_Q36_SHARED_STEP", "1")],
+        );
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains(&format!("{name}={unsupported}"))
+                && text.contains("FIFI_Q36_SHARED_STEP=0"),
+            "{text}"
+        );
+        assert!(!text.contains("tokenizer.json is missing"), "{text}");
+        let output = run(
+            &value,
+            &[(name, unsupported), ("FIFI_Q36_SHARED_STEP", "0")],
+        );
+        let text = stderr(&output);
+        assert!(text.contains("tokenizer.json is missing"), "{text}");
+    }
     for name in ["Q36_CUDA_KV8_STAGE_CONTEXT", "Q36_CUDA_KV8_FIXED_ADMISSION"] {
-        for (flag, rejects) in [
-            (None, false),
-            (Some("0"), false),
-            (Some("1"), false),
-            (Some("invalid"), true),
-            (Some(""), true),
-            (Some("2"), true),
-            (Some(" 1"), true),
-        ] {
-            let env: Vec<_> = flag.map(|value| (name, value)).into_iter().collect();
-            let output = run(&value, &env);
+        for invalid in ["invalid", "", "2", " 1"] {
+            let output = run(&value, &[(name, invalid), ("FIFI_Q36_SHARED_STEP", "1")]);
             let text = stderr(&output);
             assert_eq!(output.status.code(), Some(1), "{text}");
-            if rejects {
-                assert!(text.contains(&format!("{name} must be")), "{text}");
-                assert!(!text.contains("tokenizer.json is missing"), "{text}");
-            } else {
-                assert!(text.contains("tokenizer.json is missing"), "{text}");
-            }
+            assert!(text.contains(&format!("{name} must be")), "{text}");
+            assert!(!text.contains("tokenizer.json is missing"), "{text}");
         }
+        let output = run(&value, &[("FIFI_Q36_SHARED_STEP", "1")]);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("tokenizer.json is missing"), "{text}");
     }
+    // Fixed admission on is the shared route's only admission: accepted, and said.
+    let output = run(
+        &value,
+        &[
+            ("Q36_CUDA_KV8_FIXED_ADMISSION", "1"),
+            ("FIFI_Q36_SHARED_STEP", "1"),
+        ],
+    );
+    let text = stderr(&output);
+    assert!(text.contains("tokenizer.json is missing"), "{text}");
+    assert!(
+        text.contains(
+            "Q36_CUDA_KV8_FIXED_ADMISSION=1 is the shared LoopStep route's only admission"
+        ),
+        "{text}"
+    );
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[test]
 fn kv8_default_and_kill_switch_preserve_fp16_startup() {
-    for (kv, flag, rejects_rows) in [
-        ("q8", None, true),
-        ("q8", Some("0"), false),
-        ("f32", None, false),
-    ] {
+    let q8 = config(
+        "127.0.0.1:0",
+        Some(serde_json::json!({ "kv_dtype": "q8", "capture": false })),
+    );
+    // The shared LoopStep route reads the rows flag and refuses the rollback of chunking
+    // before the tokenizer load; the refusal reads no rows flag.
+    let output = run(
+        &q8,
+        &[
+            ("Q36_CUDA_CHUNK_ROWS", "invalid"),
+            ("FIFI_Q36_SHARED_STEP", "1"),
+        ],
+    );
+    let text = stderr(&output);
+    assert!(text.contains("Q36_CUDA_CHUNK_ROWS must be"), "{text}");
+    let output = run(
+        &q8,
+        &[
+            ("Q36_CUDA_CHUNK_ROWS", "invalid"),
+            ("Q36_CUDA_CHUNK_PREFILL", "0"),
+            ("FIFI_Q36_SHARED_STEP", "1"),
+        ],
+    );
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Q36_CUDA_CHUNK_PREFILL=0") && text.contains("FIFI_Q36_SHARED_STEP=0"),
+        "{text}"
+    );
+    assert!(!text.contains("Q36_CUDA_CHUNK_ROWS must be"), "{text}");
+    assert!(!text.contains("tokenizer.json is missing"), "{text}");
+    // The specialist keeps its rule: chunking off leaves the rows flag unread, at every storage.
+    for (kv, flag) in [("q8", Some("0")), ("f32", None)] {
         let value = config(
             "127.0.0.1:0",
             Some(serde_json::json!({
                 "kv_dtype": kv, "capture": false
             })),
         );
-        let mut env = vec![("Q36_CUDA_CHUNK_ROWS", "invalid")];
+        let mut env = vec![
+            ("Q36_CUDA_CHUNK_ROWS", "invalid"),
+            ("FIFI_Q36_SHARED_STEP", "0"),
+        ];
         if let Some(flag) = flag {
             env.push(("Q36_CUDA_CHUNK_PREFILL", flag));
         }
         let output = run(&value, &env);
         let text = stderr(&output);
         assert_eq!(output.status.code(), Some(1), "{text}");
-        if rejects_rows {
-            assert!(text.contains("Q36_CUDA_CHUNK_ROWS must be"), "{text}");
-        } else {
-            assert!(text.contains("tokenizer.json is missing"), "{text}");
-            assert!(!text.contains("Q36_CUDA_CHUNK_ROWS must be"), "{text}");
-        }
+        assert!(text.contains("tokenizer.json is missing"), "{text}");
+        assert!(!text.contains("Q36_CUDA_CHUNK_ROWS must be"), "{text}");
     }
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn shared_step_refuses_the_specialist_stage_flags_and_rows_before_checkpoint_access() {
+    let value = config(
+        "127.0.0.1:0",
+        Some(serde_json::json!({ "kv_dtype": "q8", "capture": false })),
+    );
+    for (name, flag) in [
+        ("Q36_CUDA_CPF_STAGE_128K", "1"),
+        ("Q36_CUDA_CPF_STAGE_128K", "0"),
+        ("Q36_CUDA_CHUNK_ROWS", "512"),
+    ] {
+        let output = run(&value, &[(name, flag), ("FIFI_Q36_SHARED_STEP", "1")]);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains(&format!("{name}={flag}")), "{text}");
+        assert!(text.contains("FIFI_Q36_SHARED_STEP=0"), "{text}");
+        assert!(!text.contains("tokenizer.json is missing"), "{text}");
+        let output = run(&value, &[(name, flag), ("FIFI_Q36_SHARED_STEP", "0")]);
+        let text = stderr(&output);
+        assert!(text.contains("tokenizer.json is missing"), "{text}");
+    }
+    // The shared route's own piece size, set explicitly, changes nothing.
+    let output = run(
+        &value,
+        &[
+            ("Q36_CUDA_CHUNK_ROWS", "1024"),
+            ("FIFI_Q36_SHARED_STEP", "1"),
+        ],
+    );
+    let text = stderr(&output);
+    assert!(text.contains("tokenizer.json is missing"), "{text}");
 }

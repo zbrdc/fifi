@@ -525,6 +525,22 @@ fn the_unpinned_admission_is_resolved_in_start_and_selects_in_open_only() {
 }
 
 #[test]
+fn shared_start_refuses_unhonoured_flags_before_the_tokenizer_loads() {
+    // The shared step cannot run on the CPU; the order of its start is pinned on its own text.
+    let body = pinned(fn_section("fn start_shared_step("));
+    let check = body
+        .find("check_start(settings)?;")
+        .expect("the shared start validates the flags");
+    let flags = body
+        .find("shared_step_flags(std::env::var_os)?")
+        .expect("the shared start applies its flag rules");
+    let load = body
+        .find("TokenizerBundle::load_for(")
+        .expect("the tokenizer load");
+    assert!(check < flags && flags < load, "{check} {flags} {load}");
+}
+
+#[test]
 fn code_only_strips_comments_and_literals_and_never_loops() {
     // Short inputs, microseconds: the test proves every helper ADVANCES (the 12:16 lesson —
     // a helper that returns at once on its first byte grows `out` without bound).

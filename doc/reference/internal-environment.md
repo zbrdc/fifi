@@ -72,9 +72,9 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `Q36_TIERED_KV_ON_DEMAND` | off | `1` funds a small initial K/V cell count on single-card session starts and grows on demand. |
-| `Q36_CUDA_KV8_STAGE_CONTEXT` | `1` | `0` limits the FP16 attention staging buffer to 65,536 rows. |
-| `Q36_CUDA_KV8_FIXED_ADMISSION` | `1` | `0` uses the older chunk-sizing ladder instead of shrinking the prefill stage step by step. |
-| `Q36_CUDA_CPF_STAGE_128K` | `1` | Above 131,072 tokens, stages a 131,072-row buffer (256 MiB) when it fits. `0` starts at 32,768 rows and halves down. |
+| `Q36_CUDA_KV8_STAGE_CONTEXT` | `1` | `0` limits the FP16 attention staging buffer to 65,536 rows. Specialist `QwenResidentStep` only: the shared `LoopStep` route has no context staging and refuses an explicit value at start (`FIFI_Q36_SHARED_STEP=0` selects the specialist). |
+| `Q36_CUDA_KV8_FIXED_ADMISSION` | `1` | `0` uses the older chunk-sizing ladder instead of shrinking the prefill stage step by step. `0` is specialist-only: the shared `LoopStep` route admits against one fixed reserve by construction, so it accepts `1` (one start line says so) and refuses `0`. |
+| `Q36_CUDA_CPF_STAGE_128K` | `1` | Above 131,072 tokens, stages a 131,072-row buffer (256 MiB) when it fits. `0` starts at 32,768 rows and halves down. Specialist `QwenResidentStep` only: the shared `LoopStep` route has no staged split and refuses an explicit value at start. |
 | `Q36_CUDA_STATE_ONLY_PREFIX` | on | Any value other than `1` turns off the GPU copy of the newest prefix and keeps pinned host copies. |
 | `Q36_CUDA_MIN_FREE_MIB` | admission default | Free-after-load floor (MiB) shared by qualification and server startup. |
 | `INFERENCE_CUDA_KV8_ATTN_V_PREFETCH` | `1` | Batched register-V KV8 decode attention kernel (head dim 256, bitwise equal to legacy); set `0` to restore the legacy kernel. |

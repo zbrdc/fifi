@@ -37,6 +37,9 @@ use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 use crate::family::engine_announce::{Announcement, announce_failure, await_announced};
 use crate::family::mem::card_short::{CardFigures, CardShort, CardVerdict, decide_for};
+use crate::family::step::prefill_geometry::{
+    FixedGeometry, PrefillFlagNames, PrefillRequest, bool_flag, rows_flag,
+};
 use crate::family::step::route::{self, Backends, Persistence as DiskPersistence};
 use crate::{
     EngError,
@@ -282,14 +285,7 @@ const BANK_OVERLAP_VAR: &str = "Q36_CUDA_BANK_OVERLAP";
 pub(super) const WIDE_STAGE_VAR: &str = "Q36_CUDA_CPF_STAGE_128K";
 
 fn device_first_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
-    match value {
-        None => Ok(false),
-        Some(value) if value == "0" => Ok(false),
-        Some(value) if value == "1" => Ok(true),
-        Some(_) => Err(EngError::BadRequest(format!(
-            "{DEVICE_FIRST_VAR} must be 0 or 1"
-        ))),
-    }
+    bool_flag(DEVICE_FIRST_VAR, false, value)
 }
 
 fn require_device_first_room(free: usize, reserve: u64) -> Result<(), EngError> {
@@ -309,21 +305,11 @@ fn require_device_first_room(free: usize, reserve: u64) -> Result<(), EngError> 
 }
 
 fn chunk_prefill_rows(value: Option<&std::ffi::OsStr>) -> Result<u32, EngError> {
-    match value {
-        None => Ok(1024),
-        Some(value) if value == "16" => Ok(16),
-        Some(value) if value == "128" => Ok(128),
-        Some(value) if value == "512" => Ok(512),
-        Some(value) if value == "1024" => Ok(1024),
-        Some(value) if value == "2048" => Ok(2048),
-        Some(_) => Err(EngError::BadRequest(format!(
-            "{CHUNK_ROWS_VAR} must be 16, 128, 512, 1024 or 2048"
-        ))),
-    }
+    rows_flag(CHUNK_ROWS_VAR, value)
 }
 
 fn chunk_prefill_wanted(kv: KvDtype, value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
-    prefill_flag(CHUNK_PREFILL_VAR, matches!(kv, KvDtype::Q8), value)
+    bool_flag(CHUNK_PREFILL_VAR, matches!(kv, KvDtype::Q8), value)
 }
 
 /// Whether `Q36_CUDA_CHUNK_PREFILL=0` was given. The flag's default depends on the KV storage, but an
@@ -340,14 +326,14 @@ fn arena_wanted(kv: KvMode, chunk_off: bool) -> bool {
 }
 
 fn context_staging_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
-    prefill_flag(CONTEXT_STAGING_VAR, true, value)
+    bool_flag(CONTEXT_STAGING_VAR, true, value)
 }
 
 /// The wide 131072-row staged-split candidate is DEFAULT ON (against the 32768-row stage:
 /// -7.4% TTFT at 128K, token-identical at 149731 and 127788 tokens, same binary, cold boots).
 /// `Q36_CUDA_CPF_STAGE_128K=0` rolls it back to the 32768-row default stage.
 fn wide_stage_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
-    prefill_flag(WIDE_STAGE_VAR, true, value)
+    bool_flag(WIDE_STAGE_VAR, true, value)
 }
 
 /// Whether `Q36_CUDA_BANK_OVERLAP=1` was given: a banked decode's miss refills move to a copy
@@ -355,7 +341,7 @@ fn wide_stage_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> 
 /// refill DMA under compute. Default off: the overlap is a measured, not assumed, win on the
 /// small-VRAM banks it targets.
 fn bank_overlap_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
-    prefill_flag(BANK_OVERLAP_VAR, false, value)
+    bool_flag(BANK_OVERLAP_VAR, false, value)
 }
 
 fn fixed_admission_wanted(
@@ -364,7 +350,7 @@ fn fixed_admission_wanted(
     context_staging: bool,
     value: Option<&std::ffi::OsStr>,
 ) -> Result<bool, EngError> {
-    Ok(prefill_flag(FIXED_ADMISSION_VAR, true, value)?
+    Ok(bool_flag(FIXED_ADMISSION_VAR, true, value)?
         && matches!(kv, KvDtype::Q8)
         && chunked
         && context_staging)
@@ -407,18 +393,6 @@ pub(super) fn prefill_headroom(fixed_admission: bool) -> usize {
     }
 }
 
-fn prefill_flag(
-    name: &str,
-    default: bool,
-    value: Option<&std::ffi::OsStr>,
-) -> Result<bool, EngError> {
-    match value {
-        None => Ok(default),
-        Some(value) if value == "0" => Ok(false),
-        Some(value) if value == "1" => Ok(true),
-        Some(_) => Err(EngError::BadRequest(format!("{name} must be 0 or 1"))),
-    }
-}
 /// Legacy admission headroom. The global free-after-load floor stays at 1 GiB even when
 /// fixed admission uses its measured margin; `work: 0` is explained by `load_options`.
 const HEADROOM: u64 = crate::family::mem::DEVICE.load_headroom;
@@ -1017,6 +991,49 @@ pub(crate) fn shared_step_selected(
     shared_step_selected_with_env(value, false, false, &disk_off(), settings)
 }
 
+/// The names of the five prefill options the specialist route takes.
+const PREFILL_FLAG_NAMES: PrefillFlagNames = PrefillFlagNames {
+    chunk_prefill: CHUNK_PREFILL_VAR,
+    chunk_rows: CHUNK_ROWS_VAR,
+    context_staging: CONTEXT_STAGING_VAR,
+    wide_stage: WIDE_STAGE_VAR,
+    fixed_admission: FIXED_ADMISSION_VAR,
+};
+
+/// What an explicit `Q36_CUDA_*` prefill flag of the specialist means on the shared `LoopStep`
+/// route, which takes none of the options: pieces of
+/// [`crate::family::qwen::cuda::step::PREFILL_ROWS`] rows, one fixed reserve, no KV8 context
+/// staging or staged split. The shared rule ([`FixedGeometry::admit`]) refuses what the route
+/// cannot honour here, before the tokenizer load, and returns whether
+/// `Q36_CUDA_KV8_FIXED_ADMISSION=1` was explicit, which the route honours by construction.
+/// `FIFI_Q36_SHARED_STEP=0` is the route that honours every value.
+fn shared_step_flags(
+    var_os: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+) -> Result<bool, EngError> {
+    let (chunk, rows, staging, wide, fixed) = (
+        var_os(CHUNK_PREFILL_VAR),
+        var_os(CHUNK_ROWS_VAR),
+        var_os(CONTEXT_STAGING_VAR),
+        var_os(WIDE_STAGE_VAR),
+        var_os(FIXED_ADMISSION_VAR),
+    );
+    FixedGeometry {
+        piece_rows: crate::family::qwen::cuda::step::PREFILL_ROWS as u32,
+    }
+    .admit(
+        &PrefillRequest {
+            chunk_prefill: chunk.as_deref(),
+            chunk_rows: rows.as_deref(),
+            context_staging: staging.as_deref(),
+            wide_stage: wide.as_deref(),
+            fixed_admission: fixed.as_deref(),
+        },
+        &PREFILL_FLAG_NAMES,
+        "q36 cuda shared LoopStep route",
+        "set FIFI_Q36_SHARED_STEP=0 for the specialist route that honours it",
+    )
+}
+
 /// Starts the shared `LoopStep` card executor (`family/qwen/cuda/serve.rs`) for a Qwen3.6 GGUF
 /// checkpoint (default on for eligible single-card configs; `FIFI_Q36_SHARED_STEP=0` opts out).
 pub(crate) fn start_shared_step(
@@ -1027,6 +1044,13 @@ pub(crate) fn start_shared_step(
     // The specialist `start` makes the same checks and report before its tokenizer load: a
     // misspelled admission flag is refused and an ignored MLX key named on either path.
     check_start(settings)?;
+    let fixed_admission_explicit = shared_step_flags(std::env::var_os)?;
+    if fixed_admission_explicit {
+        eprintln!(
+            "q36 cuda: {FIXED_ADMISSION_VAR}=1 is the shared LoopStep route's only admission: it keeps one fixed reserve ({} MiB runtime floor plus the embedding table)",
+            crate::family::mem::DEVICE.runtime_overhead_floor >> 20
+        );
+    }
     for key in &settings.ignored_mlx_keys {
         eprintln!("{}", ignored_mlx_line(key));
     }
