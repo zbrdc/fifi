@@ -376,6 +376,19 @@ pub(crate) struct Raon1Device {
     visit_to_routed: Vec<Option<usize>>,
     /// True while inside single-token decode so `moe_heat` separates decode from prefill heat.
     moe_heat_is_decode: Cell<bool>,
+    /// True when loaded for dynamic pooled multi-session serving (`initial_cells <= ceiling`).
+    pooled: bool,
+    /// True when hardware and actual post-weight VRAM admission qualify Raon-1 for scoped
+    /// automatic `Pooled + Auto + R5` defaults without reducing the single-session ceiling.
+    auto_park_qualified: bool,
+}
+
+/// Session-pooling load mode requested by the Raon-1 serving entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RaonLoadMode {
+    ForceSerial,
+    ForcePooled,
+    Auto,
 }
 
 /// One named stage of a traced feed.
@@ -387,28 +400,33 @@ impl Raon1Device {
     /// Opens the GGUF at `path` strictly and loads it onto the device. `context_limit` caps the
     /// positions the cache holds; `None` takes what the free device memory admits, up to the
     /// model's trained context. `announce` receives the planned context before the weights upload.
+    #[cfg(test)]
     pub(crate) fn load(
         path: &Path,
         context_limit: Option<usize>,
         announce: &mut dyn FnMut(usize),
     ) -> Result<Self, EngError> {
-        Self::load_inner(path, context_limit, false, announce)
+        Self::load_with_mode(path, context_limit, RaonLoadMode::ForceSerial, announce)
     }
 
     /// Like [`Self::load`], reserving the planned `ceiling` cell budget while allocating only
     /// `INITIAL_CELLS` on the initial idle part so pooled sessions lease VRAM dynamically.
+    #[cfg(test)]
     pub(crate) fn load_pooled(
         path: &Path,
         context_limit: Option<usize>,
         announce: &mut dyn FnMut(usize),
     ) -> Result<Self, EngError> {
-        Self::load_inner(path, context_limit, true, announce)
+        Self::load_with_mode(path, context_limit, RaonLoadMode::ForcePooled, announce)
     }
 
-    fn load_inner(
+    /// Loads Raon-1 once under `mode`, evaluating hardware and post-weight VRAM headroom before
+    /// sizing the initial KV state so `Auto` never reloads weights or shrinks single-session
+    /// context.
+    pub(crate) fn load_with_mode(
         path: &Path,
         context_limit: Option<usize>,
-        pooled: bool,
+        mode: RaonLoadMode,
         announce: &mut dyn FnMut(usize),
     ) -> Result<Self, EngError> {
         let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
@@ -607,6 +625,21 @@ impl Raon1Device {
         let t_tail = std::time::Instant::now();
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
         let ceiling = cells;
+        let auto_park_qualified = crate::family::session_park::eval_cuda_scoped_auto_pool(
+            &ctx,
+            "raon1",
+            ceiling,
+            state_bytes(spec)?,
+            KV_BYTES_PER_POSITION,
+            STEP_PARAMS_BYTES as u64,
+            DEVICE.raon_headroom,
+            mode == RaonLoadMode::Auto,
+        )?;
+        let pooled = match mode {
+            RaonLoadMode::ForceSerial => false,
+            RaonLoadMode::ForcePooled => true,
+            RaonLoadMode::Auto => auto_park_qualified,
+        };
         let initial_cells = if pooled {
             crate::family::cell_pool::INITIAL_CELLS.min(ceiling)
         } else {
@@ -768,7 +801,20 @@ impl Raon1Device {
             cold_boot_reserved_bytes,
             visit_to_routed,
             moe_heat_is_decode: Cell::new(false),
+            pooled,
+            auto_park_qualified,
         })
+    }
+
+    /// True when this device was loaded for pooled multi-session serving.
+    pub(crate) fn is_pooled(&self) -> bool {
+        self.pooled
+    }
+
+    /// True when hardware and post-weight VRAM admission qualify Raon-1 for scoped automatic
+    /// Honeycomb `Auto` + R5 semantic anchors when env vars are unset.
+    pub(crate) fn auto_park_qualified(&self) -> bool {
+        self.auto_park_qualified
     }
 
     /// Positions the active latent cache holds.

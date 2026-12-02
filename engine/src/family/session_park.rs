@@ -589,6 +589,163 @@ pub(crate) fn auto_park_default_mode(
     }
 }
 
+/// Minimum CUDA-allocatable total device VRAM required for scoped automatic pooled + Honeycomb
+/// `Auto` activation (`20 GiB`, matching qualified 24 GiB discrete Ampere+ cards and excluding
+/// constrained cards such as 6 GiB RTX 4050 until independently qualified).
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) const SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Session-pooling preference parsed from a family's pooled-sessions environment variable.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolPreference {
+    /// Explicit rollback to single-session serial serving (`0|false|off|no`).
+    ForceSerial,
+    /// Explicit opt-in to pooled multi-session serving (`1|true|on|yes`).
+    ForcePooled(usize),
+    /// Scoped automatic policy: enable pooled + Honeycomb `Auto` only when hardware qualification
+    /// and actual post-weight VRAM admission preserve the full single-session context ceiling.
+    Auto(usize),
+}
+
+/// Parses a three-way pooled-sessions env switch (`auto`/unset, `0|false|off|no`, `1|true|on|yes`)
+/// alongside an optional `1..=max_limit` session ceiling.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) fn parse_pool_preference(
+    flag_var: &str,
+    raw_flag: Option<&str>,
+    max_seqs_var: &str,
+    raw_max_seqs: Option<&str>,
+    default_max_seqs: usize,
+    max_limit: usize,
+) -> Result<PoolPreference, EngError> {
+    let max_seqs = match raw_max_seqs {
+        None => default_max_seqs,
+        Some(text) => {
+            let n = text.trim().parse::<usize>().map_err(|_| {
+                EngError::BadRequest(format!("{max_seqs_var}={text:?} is not a valid integer"))
+            })?;
+            if !(1..=max_limit).contains(&n) {
+                return Err(EngError::BadRequest(format!(
+                    "{max_seqs_var}={n} must be in 1..={max_limit}"
+                )));
+            }
+            n
+        }
+    };
+    let Some(raw) = raw_flag.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(PoolPreference::Auto(max_seqs));
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok(PoolPreference::Auto(max_seqs)),
+        "0" | "false" | "off" | "no" => Ok(PoolPreference::ForceSerial),
+        "1" | "true" | "on" | "yes" => Ok(PoolPreference::ForcePooled(max_seqs)),
+        _ => Err(EngError::BadRequest(format!(
+            "{flag_var}={raw:?} must be auto, 0|false|off|no, or 1|true|on|yes"
+        ))),
+    }
+}
+
+/// Inputs to the shared scoped automatic pooling + Honeycomb `Auto` admission check.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScopedAutoPoolInput {
+    pub(crate) is_ampere: bool,
+    pub(crate) is_integrated: bool,
+    pub(crate) total_vram_bytes: u64,
+    pub(crate) free_after_weights_bytes: u64,
+    pub(crate) ceiling_cells: usize,
+    pub(crate) recurrent_state_bytes: u64,
+    pub(crate) part_bytes_at_ceiling: u64,
+    pub(crate) initial_part_bytes: u64,
+    pub(crate) headroom_bytes: u64,
+}
+
+impl ScopedAutoPoolInput {
+    /// Post-weight free VRAM required so pooled serving preserves the full single-session ceiling
+    /// plus the idle placeholder part, at least two concurrent recurrent states, and headroom.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) const fn required_free_bytes(self) -> u64 {
+        self.part_bytes_at_ceiling
+            .saturating_add(self.initial_part_bytes)
+            .saturating_add(self.recurrent_state_bytes.saturating_mul(2))
+            .saturating_add(self.headroom_bytes)
+    }
+}
+
+/// Returns `true` iff hardware qualification and actual post-weight VRAM admission allow scoped
+/// automatic `Pooled + Auto` activation without reducing the single-session context ceiling.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) const fn scoped_auto_pooled_admitted(input: ScopedAutoPoolInput) -> bool {
+    let min_ceiling = crate::family::cell_pool::INITIAL_CELLS.saturating_mul(2);
+    input.is_ampere
+        && !input.is_integrated
+        && input.total_vram_bytes >= SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES
+        && input.ceiling_cells >= min_ceiling
+        && input.free_after_weights_bytes >= input.required_free_bytes()
+}
+
+/// Evaluates [`scoped_auto_pooled_admitted`] and logs the exact hardware + post-weight VRAM
+/// admission numbers for operator diagnostics.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn eval_and_log_scoped_auto_pool(family: &str, input: ScopedAutoPoolInput) -> bool {
+    let admitted = scoped_auto_pooled_admitted(input);
+    eprintln!(
+        "{family} cuda: scoped auto-pool {} (ampere={}, integrated={}, total={:.1} MiB, free_after_weights={:.1} MiB, required={:.1} MiB, ceiling={})",
+        if admitted {
+            "admitted (Pooled + Auto + R5)"
+        } else {
+            "fell back to serial/Off"
+        },
+        input.is_ampere,
+        input.is_integrated,
+        input.total_vram_bytes as f64 / (1024.0 * 1024.0),
+        input.free_after_weights_bytes as f64 / (1024.0 * 1024.0),
+        input.required_free_bytes() as f64 / (1024.0 * 1024.0),
+        input.ceiling_cells,
+    );
+    admitted
+}
+
+/// Evaluates [`scoped_auto_pooled_admitted`] directly from a loaded CUDA context's post-weight
+/// VRAM info and family per-position KV geometry.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_cuda_scoped_auto_pool(
+    ctx: &CudaContext,
+    family: &str,
+    ceiling_cells: usize,
+    recurrent_state_bytes: u64,
+    kv_bytes_per_position: u64,
+    step_params_bytes: u64,
+    headroom_bytes: u64,
+    log: bool,
+) -> Result<bool, EngError> {
+    let mem = ctx.memory_info()?;
+    let min_initial = crate::family::cell_pool::INITIAL_CELLS.min(ceiling_cells);
+    let part_at = |cells: usize| {
+        recurrent_state_bytes
+            .saturating_add((cells as u64).saturating_mul(kv_bytes_per_position))
+            .saturating_add(step_params_bytes)
+    };
+    let input = ScopedAutoPoolInput {
+        is_ampere: ctx.is_ampere().unwrap_or(false),
+        is_integrated: crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+        total_vram_bytes: u64::try_from(mem.total).unwrap_or(0),
+        free_after_weights_bytes: u64::try_from(mem.free).unwrap_or(0),
+        ceiling_cells,
+        recurrent_state_bytes,
+        part_bytes_at_ceiling: part_at(ceiling_cells),
+        initial_part_bytes: part_at(min_initial),
+        headroom_bytes,
+    };
+    Ok(if log {
+        eval_and_log_scoped_auto_pool(family, input)
+    } else {
+        scoped_auto_pooled_admitted(input)
+    })
+}
+
 impl SessionParkConfig {
     pub(crate) fn effective_mode(&self) -> SessionParkMode {
         self.park_mode.unwrap_or(if self.session_park {
@@ -4202,6 +4359,7 @@ impl SessionParkStore {
     /// session parking is opted into (`FIFI_HONEYCOMB_SESSION_PARK=auto|eager`), R5 semantic
     /// anchors arm together with R4 parking unless explicitly rolled back via
     /// `FIFI_SEMANTIC_GDN_ANCHORS=0`.
+    #[cfg(test)]
     pub(crate) fn from_step_state_env(
         ctx: &CudaContext,
         state: &State,
@@ -4209,7 +4367,28 @@ impl SessionParkStore {
         text_identity: &TokenizerIdentity,
         position_encoding: &PositionEncoding,
     ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env_with_options(DEFAULT_ENV_PARK_MODE, true)?;
+        Self::from_step_state_env_with_default(
+            ctx,
+            state,
+            header,
+            text_identity,
+            position_encoding,
+            DEFAULT_ENV_PARK_MODE,
+        )
+    }
+
+    /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] using `default_mode` when
+    /// `FIFI_HONEYCOMB_SESSION_PARK` is unset. Explicit `FIFI_HONEYCOMB_SESSION_PARK=off` and
+    /// `FIFI_SEMANTIC_GDN_ANCHORS=0` always override the default unconditionally.
+    pub(crate) fn from_step_state_env_with_default(
+        ctx: &CudaContext,
+        state: &State,
+        header: &GgufHeader,
+        text_identity: &TokenizerIdentity,
+        position_encoding: &PositionEncoding,
+        default_mode: SessionParkMode,
+    ) -> Result<Option<Self>, EngError> {
+        let cfg = SessionParkConfig::from_env_with_options(default_mode, true)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
@@ -9051,6 +9230,138 @@ mod tests {
             "1M-scale O(N) touch_batch took {elapsed_ms:.1} ms (expected well below 500 ms)"
         );
         let _ = std::fs::remove_dir_all(&dir_1m);
+    }
+
+    #[test]
+    fn scoped_auto_pool_and_default_r5_admission_and_rollback_contract() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let deltanet = 49 * MIB;
+        let part_256k = 2016 * MIB + deltanet;
+        let part_1k = 8 * MIB + deltanet;
+
+        // 1. Three-way pool preference parser: unset/auto -> Auto, 0/false/off/no -> ForceSerial,
+        // 1/true/on/yes -> ForcePooled, invalid values rejected.
+        assert_eq!(
+            parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", None, "FIFI_RAON_MAX_SEQS", None, 4, 16)
+                .unwrap(),
+            PoolPreference::Auto(4)
+        );
+        assert_eq!(
+            parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some("auto"), "FIFI_RAON_MAX_SEQS", Some("8"), 4, 16)
+                .unwrap(),
+            PoolPreference::Auto(8)
+        );
+        for off in ["0", "false", "FALSE", "off", "no"] {
+            assert_eq!(
+                parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some(off), "FIFI_RAON_MAX_SEQS", None, 4, 16)
+                    .unwrap(),
+                PoolPreference::ForceSerial
+            );
+        }
+        for on in ["1", "TRUE", "yes", "on"] {
+            assert_eq!(
+                parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some(on), "FIFI_RAON_MAX_SEQS", Some("6"), 4, 16)
+                    .unwrap(),
+                PoolPreference::ForcePooled(6)
+            );
+        }
+        assert!(parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", Some("maybe"), "FIFI_RAON_MAX_SEQS", None, 4, 16).is_err());
+        assert!(parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", None, "FIFI_RAON_MAX_SEQS", Some("0"), 4, 16).is_err());
+        assert!(parse_pool_preference("FIFI_RAON_POOLED_SESSIONS", None, "FIFI_RAON_MAX_SEQS", Some("17"), 4, 16).is_err());
+
+        // 2. Hardware + post-weight VRAM admission check (not SM80+ alone).
+        let rtx3090 = ScopedAutoPoolInput {
+            is_ampere: true,
+            is_integrated: false,
+            total_vram_bytes: 24 * GIB,
+            free_after_weights_bytes: 3400 * MIB,
+            ceiling_cells: 262_144,
+            recurrent_state_bytes: deltanet,
+            part_bytes_at_ceiling: part_256k,
+            initial_part_bytes: part_1k,
+            headroom_bytes: crate::family::mem::DEVICE.raon_headroom,
+        };
+        assert!(scoped_auto_pooled_admitted(rtx3090));
+
+        // Constrained 6 GiB RTX 4050 (Ada sm_89): rejected despite sm_80+.
+        let rtx4050 = ScopedAutoPoolInput {
+            total_vram_bytes: 6 * GIB,
+            ..rtx3090
+        };
+        assert!(rtx4050.total_vram_bytes < SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES);
+        assert!(!scoped_auto_pooled_admitted(rtx4050));
+
+        // Integrated / unified-memory (Xavier) and pre-Ampere rejected.
+        assert!(!scoped_auto_pooled_admitted(ScopedAutoPoolInput {
+            is_integrated: true,
+            ..rtx3090
+        }));
+        assert!(!scoped_auto_pooled_admitted(ScopedAutoPoolInput {
+            is_ampere: false,
+            ..rtx3090
+        }));
+
+        // Tight post-weight VRAM that would jeopardize single-session ceiling or 2-session headroom.
+        assert!(!scoped_auto_pooled_admitted(ScopedAutoPoolInput {
+            free_after_weights_bytes: rtx3090.required_free_bytes() - 1,
+            ..rtx3090
+        }));
+        assert!(!scoped_auto_pooled_admitted(ScopedAutoPoolInput {
+            ceiling_cells: 1024,
+            ..rtx3090
+        }));
+
+        // 3. When scoped default is Auto, both Auto parking & R5 semantic anchors arm together,
+        // while explicit FIFI_HONEYCOMB_SESSION_PARK=off and FIFI_SEMANTIC_GDN_ANCHORS=0 roll back.
+        let auto_r5 = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Auto, true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_r5.effective_mode(), SessionParkMode::Auto);
+        assert!(auto_r5.semantic_anchors);
+        assert!(auto_r5.accepts_anchor_kind(AnchorKind::TurnPreThink));
+        assert!(auto_r5.accepts_anchor_kind(AnchorKind::Fork));
+
+        let rollback_off = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Auto, true),
+            Some("off"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rollback_off.effective_mode(), SessionParkMode::Off);
+        assert!(!rollback_off.any_armed());
+
+        let rollback_r4 = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Auto, true),
+            None,
+            Some("0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rollback_r4.effective_mode(), SessionParkMode::Auto);
+        assert!(!rollback_r4.semantic_anchors);
+        assert!(rollback_r4.accepts_anchor_kind(AnchorKind::PostDecode));
+        assert!(!rollback_r4.accepts_anchor_kind(AnchorKind::TurnPreThink));
     }
 
     #[test]

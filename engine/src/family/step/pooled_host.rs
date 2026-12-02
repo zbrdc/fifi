@@ -78,6 +78,12 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn trained_ceiling_cells(&self) -> usize {
         self.ceiling_cells()
     }
+    /// Default Honeycomb session-parking mode when `FIFI_HONEYCOMB_SESSION_PARK` is unset.
+    /// Defaults to [`SessionParkMode::Off`] until a family's hardware + post-weight VRAM admission
+    /// qualifies it for scoped automatic activation.
+    fn default_session_park_mode(&self) -> crate::family::session_park::SessionParkMode {
+        crate::family::session_park::SessionParkMode::Off
+    }
     /// Drops any recorded single-token CUDA graphs owned by an inactive `part`.
     fn invalidate_part_graphs(_part: &mut Self::Part) {}
     /// Potential additional `(kv_cells, vram_bytes)` reclaimable by physical MoE eviction.
@@ -923,13 +929,15 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
     } else {
         None
     };
+    let default_park_mode = device.default_session_park_mode();
     let park = match (device.step_state(), device.shortlist_io()) {
-        (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env(
+        (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env_with_default(
             io.ctx,
             state,
             header,
             text_identity,
             position_encoding,
+            default_park_mode,
         )?,
         _ => None,
     };
@@ -2578,13 +2586,59 @@ mod tests {
         );
         engine.step_mut().clear_park_anchors_for_test();
         assert_eq!(engine.pool_free_cells(), ceiling);
-        let baseline_free_vram = engine
-            .step_ref()
-            .device_ref()
-            .free_device_bytes()
-            .expect("baseline free VRAM");
 
-        // Cycle 1: above-watermark (>= 85%) prefill + Root + TurnPreThink + decode + IdleTurnEnd.
+        fn query_pid_and_external_vram() -> (Option<u64>, String) {
+            let my_pid = std::process::id().to_string();
+            let Ok(out) = std::process::Command::new("nvidia-smi")
+                .args([
+                    "--query-compute-apps=pid,process_name,used_memory",
+                    "--format=csv,noheader",
+                ])
+                .output()
+            else {
+                return (None, "unavailable".to_owned());
+            };
+            let mut my_mib = None;
+            let mut entries = Vec::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                entries.push(trimmed.to_owned());
+                let mut cols = trimmed.split(',').map(str::trim);
+                if let (Some(pid), Some(_name), Some(mem)) = (cols.next(), cols.next(), cols.next())
+                    && pid == my_pid
+                    && let Some(num) = mem.split_whitespace().next()
+                {
+                    my_mib = num.parse::<u64>().ok();
+                }
+            }
+            (my_mib, entries.join(" | "))
+        }
+
+        let (base_free_vram, base_live, base_ws, base_ws_allocs, base_owners, base_pid_mib) = {
+            let io = engine.step_ref().device_ref().shortlist_io();
+            io.stream.synchronize().expect("baseline stream sync");
+            io.ctx.drain_alloc_cache().expect("baseline drain");
+            let free = io.ctx.memory_info().expect("baseline free VRAM").free as u64;
+            let live = io.ctx.live_bytes();
+            let ws = io.ctx.workspace_bytes();
+            let ws_allocs = io.ctx.workspace_allocations();
+            let owners = io.ctx.live_owners();
+            let (pid_mib, apps) = query_pid_and_external_vram();
+            eprintln!(
+                "raon1 r5 vram_gate stage=baseline ctx={ctx_tokens} free_mib={:.2} live_bytes={live} ws_bytes={ws} ws_allocs={ws_allocs} owners=(s={},e={},p={},g={}) pid_vram_mib={pid_mib:?} apps=[{apps}]",
+                free as f64 / (1024.0 * 1024.0),
+                owners.streams,
+                owners.events,
+                owners.pinned,
+                owners.graphs,
+            );
+            (free, live, ws, ws_allocs, owners, pid_mib)
+        };
+
+        // Cycle 0: above-watermark (>= 85%) prefill + Root + TurnPreThink + decode + IdleTurnEnd.
         // Auto must automatically reclaim VRAM on IdleTurnEnd (warm_idle_len() == 0,
         // pool_free_cells() == ceiling) while preserving durable Root + TurnPreThink on NVMe.
         engine
@@ -2608,11 +2662,11 @@ mod tests {
                 .unwrap()
         );
         let _ = decode_exact_steps(&mut engine, &mut s1, &bundle, 4);
-        let vram_live = engine
-            .step_ref()
-            .device_ref()
-            .free_device_bytes()
-            .expect("live free VRAM");
+        let vram_live = {
+            let io = engine.step_ref().device_ref().shortlist_io();
+            io.stream.synchronize().expect("live sync");
+            io.ctx.memory_info().expect("live free VRAM").free as u64
+        };
         let evict_t0 = Instant::now();
         engine
             .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel_false)
@@ -2625,11 +2679,11 @@ mod tests {
             "above-watermark IdleTurnEnd under Auto must physically evict instead of stashing warm"
         );
         assert_eq!(engine.pool_free_cells(), ceiling);
-        let vram_after_evict = engine
-            .step_ref()
-            .device_ref()
-            .free_device_bytes()
-            .expect("post-evict free VRAM");
+        let vram_after_evict = {
+            let io = engine.step_ref().device_ref().shortlist_io();
+            io.stream.synchronize().expect("post-evict sync");
+            io.ctx.memory_info().expect("post-evict free VRAM").free as u64
+        };
         let reclaimed_mib = vram_after_evict.saturating_sub(vram_live) as f64 / (1024.0 * 1024.0);
         assert!(
             reclaimed_mib >= 48.0,
@@ -2638,10 +2692,10 @@ mod tests {
         let snap_evict = tel.snapshot();
         assert!(snap_evict.parked_blocks_nvme > 0);
 
-        // Repeat 2 cold NVMe <think>-strip restore + above-watermark auto-evict cycles and verify
-        // exact greedy parity, CUDA Graph recapture, and zero VRAM drift across cycles.
+        // Repeat 3 cold NVMe <think>-strip restore + above-watermark auto-evict cycles and assert
+        // exact greedy parity, CUDA Graph recapture, and strict 0-byte engine allocation stability.
         let mut restore_ttfts_ms = Vec::new();
-        for cycle in 1..=2usize {
+        for cycle in 1..=3usize {
             let t0 = Instant::now();
             engine
                 .reset_for_request(&mut s1, prompt_t2_strip.len(), Some(decode_steps), true)
@@ -2680,25 +2734,92 @@ mod tests {
                 .unwrap();
             assert_eq!(engine.warm_idle_len(), 0);
             assert_eq!(engine.pool_free_cells(), ceiling);
+
+            let (c_free, c_live, c_ws, c_ws_allocs, c_owners, c_pid_mib, c_apps) = {
+                let io = engine.step_ref().device_ref().shortlist_io();
+                io.stream.synchronize().expect("cycle sync");
+                io.ctx.drain_alloc_cache().expect("cycle drain");
+                let free = io.ctx.memory_info().expect("cycle free VRAM").free as u64;
+                let live = io.ctx.live_bytes();
+                let ws = io.ctx.workspace_bytes();
+                let ws_allocs = io.ctx.workspace_allocations();
+                let owners = io.ctx.live_owners();
+                let (pid_mib, apps) = query_pid_and_external_vram();
+                (free, live, ws, ws_allocs, owners, pid_mib, apps)
+            };
+            let signed_delta_mib =
+                (c_free as i128 - base_free_vram as i128) as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "raon1 r5 vram_gate stage=cycle{cycle}_evicted ctx={ctx_tokens} free_mib={:.2} signed_free_delta_mib={signed_delta_mib:+.2} live_delta_b={:+} ws_bytes={c_ws} ws_allocs={c_ws_allocs} owners=(s={},e={},p={},g={}) pid_vram_mib={c_pid_mib:?} apps=[{c_apps}]",
+                c_free as f64 / (1024.0 * 1024.0),
+                c_live as i128 - base_live as i128,
+                c_owners.streams,
+                c_owners.events,
+                c_owners.pinned,
+                c_owners.graphs,
+            );
+            assert_eq!(
+                c_live, base_live,
+                "cycle {cycle}: engine LIVE_BYTES must return to exact 0 B drift"
+            );
+            assert_eq!(
+                c_owners.graphs, base_owners.graphs,
+                "cycle {cycle}: CUDA graph owner count must return to baseline"
+            );
+            assert_eq!(
+                c_owners.streams, base_owners.streams,
+                "cycle {cycle}: CUDA stream owner count must remain stable"
+            );
+            assert_eq!(
+                c_owners.events, base_owners.events,
+                "cycle {cycle}: CUDA event owner count must remain stable"
+            );
+            assert_eq!(
+                c_owners.pinned, base_owners.pinned,
+                "cycle {cycle}: pinned staging bytes must remain stable"
+            );
+            assert_eq!(
+                c_ws, base_ws,
+                "cycle {cycle}: CUDA context workspace_bytes must remain stable"
+            );
+            assert_eq!(
+                c_ws_allocs, base_ws_allocs,
+                "cycle {cycle}: CUDA context workspace_allocations must remain stable"
+            );
+            if let (Some(b_mib), Some(now_mib)) = (base_pid_mib, c_pid_mib) {
+                assert!(
+                    now_mib.abs_diff(b_mib) <= 2,
+                    "cycle {cycle}: per-process NVML VRAM drifted {b_mib} -> {now_mib} MiB (> 2 MiB resolution)"
+                );
+            }
         }
 
-        let final_free_vram = engine
-            .step_ref()
-            .device_ref()
-            .free_device_bytes()
-            .expect("final free VRAM");
-        let vram_drift_mib =
-            baseline_free_vram.abs_diff(final_free_vram) as f64 / (1024.0 * 1024.0);
+        let (final_free_vram, final_pid_mib, final_apps) = {
+            let io = engine.step_ref().device_ref().shortlist_io();
+            io.stream.synchronize().expect("final sync");
+            io.ctx.drain_alloc_cache().expect("final drain");
+            assert_eq!(io.ctx.live_bytes(), base_live, "final LIVE_BYTES drift != 0");
+            let free = io.ctx.memory_info().expect("final free VRAM").free as u64;
+            let (pid_mib, apps) = query_pid_and_external_vram();
+            (free, pid_mib, apps)
+        };
+        let signed_free_delta_mib =
+            (final_free_vram as i128 - base_free_vram as i128) as f64 / (1024.0 * 1024.0);
+        // Only a *decrease* in device-wide free VRAM can indicate unattributed loss; an increase
+        // (+MiB) happens when external desktop graphics contexts release VRAM during the run.
+        let device_vram_loss_mib =
+            base_free_vram.saturating_sub(final_free_vram) as f64 / (1024.0 * 1024.0);
         assert!(
-            vram_drift_mib <= 16.0,
-            "above-watermark cycle VRAM drift {vram_drift_mib:.2} MiB exceeds 16 MiB"
+            device_vram_loss_mib <= 16.0,
+            "above-watermark 3-cycle device-wide free VRAM loss {device_vram_loss_mib:.2} MiB exceeds 16 MiB (signed_delta={signed_free_delta_mib:+.2} MiB, pid_vram={base_pid_mib:?}->{final_pid_mib:?} MiB, apps=[{final_apps}])"
         );
 
         let snap_final = tel.snapshot();
         eprintln!(
-            "raon1 r5 above-watermark pressure PASS (ctx={ctx_tokens}, alloc={alloc_pct}%): reclaimed_mib={reclaimed_mib:.2} auto_evict_ms={auto_evict_ms:.1} cycle1_ttft_ms={:.1} cycle2_ttft_ms={:.1} nvme_parked={} nvme_restored={} vram_drift_mib={vram_drift_mib:.2}",
+            "raon1 r5 above-watermark pressure PASS (ctx={ctx_tokens}, alloc={alloc_pct}%): reclaimed_mib={reclaimed_mib:.2} auto_evict_ms={auto_evict_ms:.1} cycle1_ttft_ms={:.1} cycle2_ttft_ms={:.1} cycle3_ttft_ms={:.1} nvme_parked={} nvme_restored={} live_delta_b=0 graphs_delta=0 pid_vram_mib={base_pid_mib:?}->{final_pid_mib:?} signed_free_delta_mib={signed_free_delta_mib:+.2}",
             restore_ttfts_ms[0],
             restore_ttfts_ms[1],
+            restore_ttfts_ms[2],
             snap_final.parked_blocks_nvme,
             snap_final.restore_count_nvme,
         );

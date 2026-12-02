@@ -770,6 +770,51 @@ where
     })
 }
 
+/// One of two concrete [`ExecutorOps`] implementations built on the worker thread after
+/// post-weight admission (e.g. serial fallback vs pooled multi-session executor) without loading
+/// weights twice or adding a wrapper `ExecutorOps` implementation.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) enum BuiltExecutor<A: ExecutorOps, B: ExecutorOps> {
+    First(A, A::Session),
+    Second(B, B::Session),
+}
+
+/// Like [`spawn_engine_noted`], letting `make` choose between two concrete [`ExecutorOps`] types
+/// on the worker thread once device admission finishes.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn spawn_engine_noted_either<A, B, F>(
+    prefill_chunk: usize,
+    ready_note: ReadyNote,
+    make: F,
+) -> Result<Engine, EngError>
+where
+    A: ExecutorOps + 'static,
+    B: ExecutorOps + 'static,
+    F: FnOnce(&Stages<'_>) -> Result<BuiltExecutor<A, B>, EngError> + Send + 'static,
+{
+    if prefill_chunk == 0 {
+        return Err(EngError::BadRequest(
+            "prefill chunk must be at least 1".to_string(),
+        ));
+    }
+    let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new());
+    let worker_shared = Arc::clone(&shared);
+    let thread = std::thread::Builder::new()
+        .name("engine".to_string())
+        .spawn(move || {
+            run_either::<A, B, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk)
+        })
+        .map_err(|error| EngError::Backend {
+            operation: "engine_spawn",
+            message: error.to_string(),
+        })?;
+    Ok(Engine {
+        handle: EngineHandle { queue, shared },
+        thread,
+    })
+}
+
 fn engine_error(message: impl Into<String>) -> EngError {
     EngError::Backend {
         operation: "engine",
@@ -823,10 +868,61 @@ fn run<E, F>(
     E: ExecutorOps,
     F: FnOnce(&Stages<'_>) -> Result<(E, E::Session), EngError>,
 {
+    run_guarded(jobs, shared, |current| {
+        work::<E, F>(ready_note, make, jobs, shared, prefill_chunk, current);
+    });
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn run_either<A, B, F>(
+    ready_note: ReadyNote,
+    make: F,
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+    prefill_chunk: usize,
+) where
+    A: ExecutorOps,
+    B: ExecutorOps,
+    F: FnOnce(&Stages<'_>) -> Result<BuiltExecutor<A, B>, EngError>,
+{
+    run_guarded(jobs, shared, |current| {
+        let stages = Stages {
+            shared,
+            pending_effective: OnceLock::new(),
+        };
+        match make(&stages) {
+            Ok(BuiltExecutor::First(executor, session)) => work_loaded(
+                ready_note,
+                executor,
+                session,
+                stages,
+                jobs,
+                shared,
+                prefill_chunk,
+                current,
+            ),
+            Ok(BuiltExecutor::Second(executor, session)) => work_loaded(
+                ready_note,
+                executor,
+                session,
+                stages,
+                jobs,
+                shared,
+                prefill_chunk,
+                current,
+            ),
+            Err(error) => fail_load(ready_note, &error, jobs, shared),
+        }
+    });
+}
+
+fn run_guarded(
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+    body: impl FnOnce(&mut Option<mpsc::Sender<JobEvent>>),
+) {
     let mut current: Option<mpsc::Sender<JobEvent>> = None;
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        work::<E, F>(ready_note, make, jobs, shared, prefill_chunk, &mut current);
-    }));
+    let outcome = catch_unwind(AssertUnwindSafe(|| body(&mut current)));
     if let Err(payload) = outcome {
         let message = panic_message(payload.as_ref());
         let next = if shared.state() == EngineState::Loading {
@@ -860,6 +956,17 @@ fn run<E, F>(
     }
 }
 
+fn fail_load(ready_note: ReadyNote, error: &EngError, jobs: &Receiver<Message>, shared: &Shared) {
+    let cause = format!("engine load failed: {}", error.describe());
+    if let Some(note) = ready_note {
+        note(EngineNote::Failed(cause.clone()));
+    }
+    shared.record_failure(EngineFailure::from_error(error, "load", cause));
+    shared.set_state(EngineState::Error);
+    shared.clear_load_stage();
+    drain(jobs, reject);
+}
+
 fn work<E, F>(
     ready_note: ReadyNote,
     make: F,
@@ -875,20 +982,32 @@ fn work<E, F>(
         shared,
         pending_effective: OnceLock::new(),
     };
-    let (mut executor, mut session) = match make(&stages) {
-        Ok(pair) => pair,
-        Err(error) => {
-            let cause = format!("engine load failed: {}", error.describe());
-            if let Some(note) = ready_note {
-                note(EngineNote::Failed(cause.clone()));
-            }
-            shared.record_failure(EngineFailure::from_error(&error, "load", cause));
-            shared.set_state(EngineState::Error);
-            shared.clear_load_stage();
-            drain(jobs, reject);
-            return;
-        }
-    };
+    match make(&stages) {
+        Ok((executor, session)) => work_loaded(
+            ready_note,
+            executor,
+            session,
+            stages,
+            jobs,
+            shared,
+            prefill_chunk,
+            current,
+        ),
+        Err(error) => fail_load(ready_note, &error, jobs, shared),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn work_loaded<E: ExecutorOps>(
+    ready_note: ReadyNote,
+    mut executor: E,
+    mut session: E::Session,
+    stages: Stages<'_>,
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+    prefill_chunk: usize,
+    current: &mut Option<mpsc::Sender<JobEvent>>,
+) {
     let iteration_rows = prefill_chunk;
     let prefill_chunk = executor.prefill_piece().unwrap_or(prefill_chunk);
     if prefill_chunk == 0 {

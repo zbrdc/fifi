@@ -717,6 +717,67 @@ pub(crate) fn plan_dual_context(
     u32::try_from(chosen).unwrap_or(trained)
 }
 
+/// Like [`spawn_planned_engine`], letting `make` choose between two concrete [`ExecutorOps`]
+/// implementations after post-weight device admission without loading weights twice.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn spawn_planned_either<A, B, F>(
+    prefill_chunk: usize,
+    ready_note: ReadyNote,
+    what: &str,
+    make: F,
+) -> Result<(Engine, u32), EngError>
+where
+    A: ExecutorOps + 'static,
+    B: ExecutorOps + 'static,
+    F: FnOnce(
+            &Stages<'_>,
+            &mut dyn FnMut(u32),
+        ) -> Result<crate::sched::worker::BuiltExecutor<A, B>, EngError>
+        + Send
+        + 'static,
+{
+    let (announce, resolved) = sync_channel::<Announcement<u32>>(1);
+    let engine = crate::sched::worker::spawn_engine_noted_either(
+        prefill_chunk,
+        ready_note,
+        move |stages| {
+            let mut announced = false;
+            let mut send_context = |context: u32| {
+                if !announced {
+                    announced = true;
+                    let _ = announce.try_send(Ok(context));
+                }
+            };
+            let built = make(stages, &mut send_context);
+            if let Err(ref error) = built
+                && !announced
+            {
+                let _ = announce.try_send(Err(error.describe()));
+            }
+            built
+        },
+    )?;
+    let context = match resolved.recv() {
+        Ok(Ok(context)) => context,
+        Ok(Err(cause)) => {
+            let _ = engine.shutdown();
+            return Err(EngError::Checkpoint(format!(
+                "{what} start failed before the model was ready: {cause}"
+            )));
+        }
+        Err(_) => {
+            let report = engine.shutdown();
+            return Err(EngError::Checkpoint(format!(
+                "{what} start failed before the model was ready: {}",
+                report
+                    .failure
+                    .unwrap_or_else(|| "the engine thread ended without a cause".into())
+            )));
+        }
+    };
+    Ok((engine, context))
+}
+
 /// Spawns an engine worker whose `make` closure plans the served context on the worker thread,
 /// announces that `u32` context via the provided callback, and builds `(executor, session)`.
 /// On any startup error or worker panic before the context is announced, joins the worker cleanly
