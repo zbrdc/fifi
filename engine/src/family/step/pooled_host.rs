@@ -54,12 +54,21 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     /// One sequence's carried device state (KV/MLA planes, recurrent/conv state, step params,
     /// captured single-row graphs, and cursor fields).
     type Part;
+    /// Numerical path identity bound to every host prefix snapshot captured from this device.
+    type PrefixPath: Eq + Clone + Send + Sync + 'static;
     /// Short family label printed in pooled-session log lines.
     const LABEL: &'static str;
 
+    /// Returns the numerical path identity for prefix-store lookup and disk namespace binding.
+    fn prefix_path(&self) -> Self::PrefixPath;
     /// Whether this loaded device can host more than one session.
     fn check_sessions(&self) -> Result<(), EngError> {
         Ok(())
+    }
+    /// Session count funded by the startup planner beside other allocations (`None` leaves it to
+    /// the caller).
+    fn funded_sessions(&self) -> Option<usize> {
+        None
     }
     /// Allocated cells of the part currently resident in the device.
     fn context_cells(&self) -> usize;
@@ -163,6 +172,24 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     }
     /// Cancels an active copy-stream H2D restore on `part` and resets its state.
     fn abort_part_h2d_restore(&self, _part: &mut Self::Part, _imp: &mut AsyncSnapshotImport) {}
+    /// Whether this step can execute several inactive parts together in one batched trunk pass.
+    fn batched(&self) -> bool {
+        false
+    }
+    /// Steps two or more inactive parts together and draws each sequence's next token from its own
+    /// sampler.
+    fn step_parts_drawn(
+        &mut self,
+        _parts: &mut [&mut Self::Part],
+        _tokens: &[u32],
+        _samplers: &[&Sampler],
+        _sampler_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        Err(EngError::Backend {
+            operation: "pooled sessions",
+            message: "this host has no batched step".to_owned(),
+        })
+    }
 }
 
 /// Shared [`PartHost`] + [`ExecutorOps`] + [`DiskOwner`] adapter over any [`PooledDeviceStep`].
@@ -171,7 +198,7 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     eos: Arc<[u32]>,
     sampler_vocab: usize,
     prefill_piece: usize,
-    prefix: PrefixStore<StateSnapshot, ()>,
+    prefix: PrefixStore<StateSnapshot, D::PrefixPath>,
     prefix_lookup: PrefixReport,
     shape: SnapshotShape,
     disk: Option<HostStoreDisk>,
@@ -222,9 +249,9 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
 
 impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
     type Snapshot = StateSnapshot;
-    type Path = ();
+    type Path = D::PrefixPath;
     type Family<'a>
-        = StateFamily<'a, ()>
+        = StateFamily<'a, D::PrefixPath>
     where
         Self: 'a;
     type Restore = ();
@@ -237,7 +264,10 @@ impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
         self.disk.as_mut()
     }
 
-    fn disk_parts(&mut self, _restore: Option<()>) -> Option<DiskParts<'_, StateFamily<'_, ()>>> {
+    fn disk_parts(
+        &mut self,
+        _restore: Option<()>,
+    ) -> Option<DiskParts<'_, StateFamily<'_, D::PrefixPath>>> {
         let longest = self.stepper.device().ceiling_cells();
         let disk = self.disk.as_mut()?;
         Some(DiskParts {
@@ -247,7 +277,9 @@ impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
         })
     }
 
-    fn restore_path(&self) {}
+    fn restore_path(&self) -> D::PrefixPath {
+        self.stepper.device().prefix_path()
+    }
 }
 
 impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
@@ -359,9 +391,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
 
     fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {
         let mut entries = if self.has_prefix() {
+            let path = self.stepper.device().prefix_path();
             let mut out = self
                 .prefix
-                .catalog_for_path_with_bytes(&(), |snap| (None, snap.payload_bytes()));
+                .catalog_for_path_with_bytes(&path, |snap| (None, snap.payload_bytes()));
             if let Some(disk) = &self.disk {
                 let max_positions = self.stepper.device().ceiling_cells();
                 for (key, bytes) in disk.verified_catalog_entries(max_positions) {
@@ -403,6 +436,7 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
             "cannot save prefix from a failed pooled session",
         )?;
         let fed = self.stepper.fed();
+        let path = self.stepper.device().prefix_path();
         let bytes = self.stepper.device().snapshot_bytes(fed)?;
         let mut slot = std::mem::take(&mut self.prefix);
         let held_bytes: u64 = slot.snapshots().map(StateSnapshot::payload_bytes).sum();
@@ -414,7 +448,7 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
             size: &StateSnapshot::payload_bytes,
         };
         let mut logged_refusal = false;
-        let saved = st.save_prefix_budgeted(&mut slot, key, (), fed, kind, budget, || {
+        let saved = st.save_prefix_budgeted(&mut slot, key, path, fed, kind, budget, || {
             if let Err(err) = crate::family::step::keep::admit(bytes) {
                 logged_refusal = true;
                 eprintln!(
@@ -462,10 +496,13 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         }
         self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
         self.promote_from_disk((), prompt);
+        let path = self.stepper.device().prefix_path();
         let mut slot = std::mem::take(&mut self.prefix);
-        let covered = st.restore_prefix(&mut slot, prompt, (), |saved| {
+        let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
             let fed = saved.fed();
-            self.stepper.device_mut().import_snapshot(saved)?;
+            self.stepper
+                .device_mut()
+                .import_snapshot_with_tokens(saved, prompt.get(..fed))?;
             self.stepper.set_restored_pos(fed);
             Ok(())
         });
@@ -536,6 +573,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn check_sessions(&self) -> Result<(), EngError> {
         self.stepper.device().check_sessions()
+    }
+
+    fn funded_sessions(&self) -> Option<usize> {
+        self.stepper.device().funded_sessions()
     }
 
     fn context_cells(&self) -> usize {
@@ -647,8 +688,27 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device().vocab_rows()
     }
 
+    fn batched(&self) -> bool {
+        self.stepper.device().batched()
+    }
+
+    fn step_parts_drawn(
+        &mut self,
+        parts: &mut [&mut Self::Part],
+        tokens: &[u32],
+        samplers: &[&Sampler],
+    ) -> Result<Vec<u32>, EngError> {
+        let vocab = self.sampler_vocab;
+        self.stepper
+            .device_mut()
+            .step_parts_drawn(parts, tokens, samplers, vocab)
+    }
+
     fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
-        self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0)
+        let path = self.stepper.device().prefix_path();
+        self.prefix
+            .longest_candidate_len(prompt, &path)
+            .unwrap_or(0)
     }
 
     fn disk_match_len(&self, prompt: &[u32]) -> usize {
@@ -753,9 +813,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             return Ok(None);
         }
         self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
+        let path = self.stepper.device().prefix_path();
         let mut slot = std::mem::take(&mut self.prefix);
         let mut started: Option<AsyncSnapshotImport> = None;
-        let covered = st.restore_prefix(&mut slot, prompt, (), |saved| {
+        let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
             let imp = self.stepper.device().begin_part_h2d_restore(part, saved)?;
             started = Some(imp);
             Ok(())
@@ -882,7 +943,7 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_pooled_step_host<D: PooledDeviceStep>(
+pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
     device: D,
     eos: Vec<u32>,
     vocab: usize,

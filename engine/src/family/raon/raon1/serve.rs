@@ -206,7 +206,10 @@ mod device {
 
     impl PooledDeviceStep for Raon1Device {
         type Part = Raon1Part;
+        type PrefixPath = ();
         const LABEL: &'static str = "raon1";
+
+        fn prefix_path(&self) {}
 
         fn context_cells(&self) -> usize {
             self.cells()

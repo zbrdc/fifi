@@ -718,6 +718,18 @@ impl LoopStep<'_> {
         self.stream.synchronize()
     }
 
+    /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
+    /// recall splits state outside the resident planes.
+    pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
+        self.dormant.is_none().then_some((&self.state, &self.stream))
+    }
+
+    /// Resets the step residual cursor after a snapshot or anchor state restore.
+    pub(crate) fn clear_cursor(&self) {
+        self.rows.core.cur.set(0);
+    }
+
+    #[cfg(test)]
     pub(crate) fn park_save_anchor(
         &self,
         park: &mut crate::family::session_park::SessionParkStore,
@@ -731,6 +743,7 @@ impl LoopStep<'_> {
         park.save_loop_step_anchor(&self.ctx, &self.stream, &self.state, key, kind, cancel)
     }
 
+    #[cfg(test)]
     pub(crate) fn park_restore_anchor(
         &mut self,
         park: &mut crate::family::session_park::SessionParkStore,

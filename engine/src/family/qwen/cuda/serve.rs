@@ -24,30 +24,22 @@ use super::step::{
 };
 use crate::EngError;
 use crate::family::{
-    decode_step::run_report::prefix_lookup,
     engine_announce::{bounded_context, spawn_planned_engine},
-    executor::{EitherExecutor, ExecutorOps, GenerationState, SerialDecode},
-    kv_disk::{DiskOwner, DiskParts, HostStoreDisk, PUMP_EMIT_BYTES},
-    pooled_sessions::{PartHost, PooledSessions},
+    executor::{EitherExecutor, SerialDecode},
     project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
     qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
     qwen::sensenova::RopePlan,
     sampler::Sampler,
-    session::{
-        DecodeSession, Kept, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper,
-        shadow_block_lcp_enabled,
-    },
-    session_park::{AnchorKind, SessionParkStore, SessionParkTelemetry, SingleEngineGuard},
+    session::{DecodeSession, Kept, StoreLimits},
+    session_park::SingleEngineGuard,
+    step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::state::{SnapshotShape, StateSnapshot},
-    step::state_disk::{DiskPlan, StateFamily, TIER_LABEL},
+    step::state_disk::{DiskPlan, TIER_LABEL},
     step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
 };
 use crate::kernels::cuda::CudaContext;
-use crate::sched::{
-    job::{PrefixReport, PrefixTier},
-    worker::{Engine, ReadyNote},
-};
+use crate::sched::worker::{Engine, ReadyNote};
 use crate::weights::{GgufLimits, GgufWeights};
 
 /// The model of the lineage a file holds and the routing of its two-stream range: the
@@ -334,31 +326,28 @@ pub(crate) fn start_with_sessions(
             let t_card = Instant::now();
             let park = step.open_session_park()?;
             let session_reserve = step.pooled_session_reserve(funded)?;
-            let card = CardStep::new_with_reserve(step, &gguf, &model, session_reserve)?;
+            let card = CardDevice::new_with_reserve(step, &gguf, &model, session_reserve)?;
             let card_step_ms = t_card.elapsed().as_secs_f64() * 1e3;
-            let batched = card.device().step.can_batch_window();
-            let shape = card.device().step.snapshot_shape();
-            let mut host = CardHost {
-                stepper: card,
-                eos: Arc::from(eos),
-                sampler_vocab,
-                prefill_piece: PREFILL_ROWS,
-                prefix: PrefixStore::with_limits(prefix_limits).with_recent_longer_protection(),
-                prefix_lookup: PrefixReport::default(),
-                shape,
-                disk: None,
-                prefix_tier: PrefixTier::default(),
-                park,
-                active_h2d: None,
-            };
+            let batched = card.batched();
+            let shape = card.snapshot_shape();
             let t_disk = Instant::now();
-            if let Some(plan) = &disk {
-                host.open_disk(plan, &model.rope);
-            }
+            let disk = disk.as_ref().and_then(|plan| {
+                open_card_disk(&card.step, prefix_limits, plan, &model.rope, &shape)
+            });
             let kv_disk_open_ms = t_disk.elapsed().as_secs_f64() * 1e3;
             let t_pool = Instant::now();
-            let (pooled, session) =
-                PooledSessions::new(host, DecodeSession::default(), funded, allow_single)?;
+            let (pooled, session) = finish_pooled_step_host(
+                card,
+                eos,
+                sampler_vocab,
+                PREFILL_ROWS,
+                funded,
+                allow_single,
+                shape,
+                prefix_limits,
+                disk,
+                park,
+            )?;
             let pooled_init_ms = t_pool.elapsed().as_secs_f64() * 1e3;
             if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
                 let r = |v: f64| (v * 10.0).round() / 10.0;
@@ -483,19 +472,35 @@ pub(crate) fn start_with_sessions(
     })
 }
 
-/// Multi-session [`PartHost`] adapter around [`CardStep`].
-struct CardHost {
-    stepper: CardStep,
-    eos: Arc<[u32]>,
-    sampler_vocab: usize,
-    prefill_piece: usize,
-    prefix: PrefixStore<StateSnapshot, LoopPrefixPath>,
-    prefix_lookup: PrefixReport,
-    shape: SnapshotShape,
-    disk: Option<HostStoreDisk>,
-    prefix_tier: PrefixTier,
-    park: Option<SessionParkStore>,
-    active_h2d: Option<crate::family::step::state::AsyncSnapshotImport>,
+fn open_card_disk(
+    step: &LoopStep<'static>,
+    prefix_limits: StoreLimits,
+    plan: &DiskPlan,
+    rope: &RopePlan,
+    shape: &SnapshotShape,
+) -> Option<crate::family::kv_disk::HostStoreDisk> {
+    crate::family::session_park::open_card_disk(
+        prefix_limits,
+        &plan.identity,
+        step.dormant_recall(),
+        shape,
+        &plan.resolved,
+        plan.origin,
+        &step.numeric_path(),
+        step.can_batch_window(),
+        &crate::family::step::layout::PositionEncoding::rotary(
+            rope.dims,
+            rope.freq_base,
+            rope.factor,
+            rope.original_context,
+            [
+                rope.sections[0] as u32,
+                rope.sections[1] as u32,
+                rope.sections[2] as u32,
+            ],
+            None,
+        ),
+    )
 }
 
 macro_rules! fwd_field {
@@ -505,573 +510,6 @@ macro_rules! fwd_field {
     (ref $field:ident => $(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
         $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.$field.$name($($arg),*) })*
     };
-    (step_ref => $(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => $target:ident;)*) => {
-        $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.stepper.device().step.$target($($arg),*) })*
-    };
-    (step_mut => $(fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $ret:ty => $target:ident;)*) => {
-        $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { self.stepper.device_mut().step.$target($($arg),*) })*
-    };
-}
-
-impl CardHost {
-    fn open_disk(&mut self, plan: &DiskPlan, rope: &RopePlan) {
-        let step = &self.stepper.device().step;
-        self.disk = crate::family::session_park::open_card_disk(
-            self.prefix.limits(),
-            &plan.identity,
-            step.dormant_recall(),
-            &self.shape,
-            &plan.resolved,
-            plan.origin,
-            &step.numeric_path(),
-            step.can_batch_window(),
-            &crate::family::step::layout::PositionEncoding::rotary(
-                rope.dims,
-                rope.freq_base,
-                rope.factor,
-                rope.original_context,
-                [
-                    rope.sections[0] as u32,
-                    rope.sections[1] as u32,
-                    rope.sections[2] as u32,
-                ],
-                None,
-            ),
-        );
-        self.log_host_budget();
-    }
-
-    fn step(&self) -> &LoopStep<'static> {
-        &self.stepper.device().step
-    }
-
-    fn require_healthy(&self, operation: &'static str, detail: &str) -> Result<(), EngError> {
-        if self.stepper.is_failed() {
-            return Err(EngError::Backend {
-                operation,
-                message: detail.into(),
-            });
-        }
-        Ok(())
-    }
-}
-
-impl DiskOwner for CardHost {
-    type Snapshot = StateSnapshot;
-    type Path = LoopPrefixPath;
-    type Family<'a> = StateFamily<'a, LoopPrefixPath>;
-    type Restore = ();
-
-    fn disk_ref(&self) -> Option<&HostStoreDisk> {
-        self.disk.as_ref()
-    }
-    fn disk_mut(&mut self) -> Option<&mut HostStoreDisk> {
-        self.disk.as_mut()
-    }
-    fn disk_parts(
-        &mut self,
-        _restore: Option<()>,
-    ) -> Option<DiskParts<'_, StateFamily<'_, LoopPrefixPath>>> {
-        let longest = self.stepper.device().step.ceiling_cells();
-        let disk = self.disk.as_mut()?;
-        Some(DiskParts {
-            disk,
-            family: StateFamily::new(&self.shape, longest),
-            store: &mut self.prefix,
-        })
-    }
-    fn restore_path(&self) -> LoopPrefixPath {
-        self.stepper.device().step.prefix_path()
-    }
-}
-
-impl TokenStepper for CardHost {
-    const OPERATION: &'static str = <CardStep as TokenStepper>::OPERATION;
-    fwd_field!(stepper =>
-        fn feed(&mut self, token: u32) -> Result<(), EngError>;
-        fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError>;
-        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError>;
-        fn next_token(&mut self, token: u32, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32, EngError>;
-        fn reset(&mut self) -> Result<(), EngError>;
-        fn keep(&mut self) -> Result<Kept, EngError>;
-        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
-    );
-    fwd_field!(ref stepper =>
-        fn fed(&self) -> usize;
-        fn kept_bytes(&self) -> Option<u64>;
-        fn kept_generation(&self) -> u64;
-    );
-}
-
-impl CardHost {
-    fn has_prefix(&self) -> bool {
-        let l = self.prefix.limits();
-        l.entries > 0 || l.roots > 0
-    }
-}
-
-impl ExecutorOps for CardHost {
-    type Session = DecodeSession;
-
-    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
-        crate::family::session::check_prompt(
-            prompt_tokens,
-            self.stepper.device().step.ceiling_cells(),
-        )
-    }
-
-    fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
-        st.history()
-    }
-    fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
-        st.reset(self)
-    }
-    fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
-        st.prefill(self, toks, self.stepper.device().step.cache_rows())
-    }
-    fn prefill_piece(&self) -> Option<usize> {
-        Some(self.prefill_piece)
-    }
-
-    fn decode(
-        &mut self,
-        st: &mut DecodeSession,
-        generation: &mut GenerationState,
-    ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
-        let eos = Arc::clone(&self.eos);
-        let limits = Limits {
-            eos: &eos,
-            sampler_vocab: self.sampler_vocab,
-            context_limit: self.stepper.device().step.cache_rows(),
-        };
-        st.decode(self, generation, &limits)
-    }
-
-    fn boundary(&mut self, _st: &mut DecodeSession) {}
-
-    fn prefix_limits(&self) -> StoreLimits {
-        self.prefix.limits()
-    }
-
-    fn prefix_report(&self) -> Option<PrefixReport> {
-        self.has_prefix().then(|| PrefixReport {
-            entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())
-                .unwrap_or(u32::MAX),
-            bytes: self
-                .prefix
-                .snapshots()
-                .map(StateSnapshot::payload_bytes)
-                .sum(),
-            tier: self.prefix_tier,
-            ..self.prefix_lookup
-        })
-    }
-
-    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
-        let mut out = if self.has_prefix() {
-            let mut entries = self
-                .prefix
-                .catalog_for_path_with_bytes(&self.stepper.device().step.prefix_path(), |snap| {
-                    (None, snap.payload_bytes())
-                });
-            if let Some(disk) = &self.disk {
-                // Advertise only validated, namespace-matched disk entries that fit this load's
-                // session ceiling and are not already resident in host RAM. `restore_ms_hint`
-                // carries calibrated wall NVMe+landing time; `restore_bytes` lets SloTracker add
-                // calibrated solo or concurrent-paced H2D transfer time at admission time.
-                let max_positions = self.stepper.device().step.ceiling_cells();
-                for (key, bytes) in disk.verified_catalog_entries(max_positions) {
-                    if entries.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
-                        continue;
-                    }
-                    let nvme_ms = disk.estimate_read_ms(bytes);
-                    entries.push(crate::sched::slo::PrefixCatalogEntry {
-                        key,
-                        pinned: false,
-                        restore_ms_hint: Some(nvme_ms),
-                        restore_bytes: bytes,
-                    });
-                }
-            }
-            entries
-        } else {
-            Vec::new()
-        };
-        crate::family::session_park::merge_park_catalog(&mut out, self.park.as_ref());
-        out
-    }
-
-    fn save_prefix(
-        &mut self,
-        st: &DecodeSession,
-        key: &[u32],
-        kind: SaveKind,
-    ) -> Result<bool, EngError> {
-        if !self.has_prefix() {
-            return Ok(false);
-        }
-        self.require_healthy(
-            "qwen_cuda_prefix",
-            "cannot save prefix from a failed card session",
-        )?;
-        let fed = self.stepper.fed();
-        let path = self.step().prefix_path();
-        let bytes = self.step().snapshot_bytes(fed)?;
-        let mut slot = std::mem::take(&mut self.prefix);
-        let held_bytes: u64 = slot.snapshots().map(StateSnapshot::payload_bytes).sum();
-        let (live_budget, live_spare) =
-            crate::family::host_store::live_snapshot_budget("a kept step state", held_bytes);
-        let budget = crate::family::session::SnapshotBudget {
-            limit: live_budget,
-            incoming: bytes as u64,
-            size: &StateSnapshot::payload_bytes,
-        };
-        let mut logged_refusal = false;
-        let saved = st.save_prefix_budgeted(&mut slot, key, path, fed, kind, budget, || {
-            if let Err(err) = crate::family::step::keep::admit(bytes) {
-                logged_refusal = true;
-                eprintln!(
-                    "qwen cuda: prefix save skipped ({fed} positions, {bytes} B): {}",
-                    err.describe()
-                );
-                return Err(err);
-            }
-            self.step().export_snapshot(fed)
-        });
-        if matches!(saved, Ok(false))
-            && !logged_refusal
-            && let Some(spare) = live_spare
-        {
-            // The store refused before the guard ran. Above the whole budget the snapshot alone
-            // is too large; below it the entries the store may retire cannot make room.
-            let why = if (bytes as u64) > live_budget {
-                ""
-            } else {
-                "; the entries it may retire cannot make room"
-            };
-            eprintln!(
-                "qwen cuda: prefix save skipped ({fed} positions, {bytes} B): live budget {live_budget} B ({held_bytes} B held + {spare} B spare){why}"
-            );
-        }
-        self.prefix = slot;
-        if matches!(saved, Ok(true)) {
-            self.spill_after_save();
-        }
-        saved
-    }
-
-    fn restore_prefix(
-        &mut self,
-        st: &mut DecodeSession,
-        prompt: &[u32],
-    ) -> Result<usize, EngError> {
-        if !self.has_prefix() {
-            return Ok(0);
-        }
-        self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
-        self.promote_from_disk((), prompt);
-        let path = self.step().prefix_path();
-        let mut slot = std::mem::take(&mut self.prefix);
-        let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
-            let fed = saved.fed();
-            self.stepper
-                .device_mut()
-                .step
-                .import_snapshot(saved, prompt.get(..fed))?;
-            self.stepper.set_restored_pos(fed);
-            Ok(())
-        });
-        self.prefix = slot;
-        let covered = covered?;
-        self.prefix_lookup = prefix_lookup(&self.prefix, prompt, covered);
-        if self.disk.is_some() {
-            self.prefix_tier = self.restore_tier_of(covered, None);
-        }
-        Ok(covered)
-    }
-
-    /// Whether the disk tier has saves the engine thread should advance while it waits.
-    fn background_pending(&self) -> bool {
-        DiskOwner::disk_pending(self)
-    }
-
-    /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which the
-    /// pooled worker makes between ticks and while idle.
-    fn background_step(&mut self) {
-        self.pump_disk(PUMP_EMIT_BYTES);
-    }
-
-    /// A graceful stop: writes the tips that exist only in memory, within the tier's bound.
-    fn background_drain(&mut self) {
-        if let Some(disk) = self.disk.as_mut() {
-            disk.cancel_async_promote();
-        }
-        self.drain_disk();
-    }
-
-    fn has_disk_tier(&self) -> bool {
-        self.disk.is_some()
-    }
-
-    fn start_async_disk_promote(
-        &mut self,
-        prompt: &[u32],
-        _tip: Option<usize>,
-        cancel: Arc<AtomicBool>,
-    ) -> crate::family::executor::AsyncDiskPromoteStart {
-        use crate::family::kv_disk::AsyncDiskOwner;
-        if !self.has_prefix() {
-            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
-        }
-        self.start_async_disk_promote_owner((), prompt, cancel)
-    }
-
-    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
-        use crate::family::kv_disk::AsyncDiskOwner;
-        self.poll_async_disk_promotes_owner(())
-    }
-
-    fn cancel_async_disk_promote_id(&mut self, id: u64) {
-        use crate::family::kv_disk::AsyncDiskOwner;
-        self.cancel_async_disk_promote_owner(Some(id));
-    }
-
-    fn cancel_async_disk_promote(&mut self) {
-        use crate::family::kv_disk::AsyncDiskOwner;
-        self.cancel_async_disk_promote_owner(None);
-    }
-
-    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
-        self.stepper.device().step.dormant_production_report()
-    }
-
-    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
-        self.stepper.device().step.moe_heat_report()
-    }
-
-    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
-        self.stepper.device().step.moe_evict_report()
-    }
-}
-
-impl PartHost for CardHost {
-    type Part = LoopPart;
-    const LABEL: &'static str = "qwen cuda";
-    fwd_field!(step_ref =>
-        fn check_sessions(&self) -> Result<(), EngError> => check_sessions;
-        fn funded_sessions(&self) -> Option<usize> => funded_sessions;
-        fn context_cells(&self) -> usize => cache_rows;
-        fn ceiling_cells(&self) -> usize => ceiling_cells;
-        fn trained_ceiling_cells(&self) -> usize => trained_ceiling_cells;
-        fn part_bytes_at(&self, cells: usize) -> u64 => part_bytes_at;
-        fn free_device_bytes(&self) -> Option<u64> => free_device_bytes;
-        fn embedding_rows(&self) -> usize => vocab;
-        fn batched(&self) -> bool => can_batch_window;
-        fn moe_evict_reclaimable(&self) -> (usize, u64) => moe_evict_reclaimable;
-        fn has_evicted_experts(&self) -> bool => has_evicted_experts;
-        fn moe_evict_staging_bytes(&self) -> u64 => moe_evict_staging_bytes;
-        fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool => would_reclaim_for_demand;
-        fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool => would_restore_on_slack;
-    );
-    fwd_field!(step_mut =>
-        fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> => new_part;
-        fn sync_for_reclaim(&mut self) -> Result<(), EngError> => sync_for_reclaim;
-        fn reclaim_experts_for_demand(&mut self, deficit_bytes: u64, pool_free_cells: usize, prefill_active: bool) -> Result<((usize, u64), Option<EngError>), EngError> => reclaim_experts_for_demand;
-        fn restore_experts_on_slack(&mut self, slack_bytes: u64, prefill_active: bool) -> Result<((usize, u64), Option<EngError>), EngError> => restore_experts_on_slack;
-    );
-
-    fn invalidate_part_graphs(part: &mut Self::Part) {
-        part.invalidate_graphs();
-    }
-
-    fn swap_part(&mut self, part: &mut Self::Part) {
-        self.stepper
-            .swap_part_cursor(&mut part.fed, &mut part.failed);
-        self.stepper.device_mut().step.swap_part(part);
-    }
-
-    fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
-        self.stepper.device_mut().step.grow_part(part, cells)
-    }
-
-    fn part_cells(part: &Self::Part) -> usize {
-        part.cells()
-    }
-
-    fn part_fed(part: &Self::Part) -> usize {
-        part.fed()
-    }
-
-    fn eos_ids(&self) -> Arc<[u32]> {
-        Arc::clone(&self.eos)
-    }
-
-    fn sampler_vocab(&self) -> usize {
-        self.sampler_vocab
-    }
-
-    fn step_parts_drawn(
-        &mut self,
-        parts: &mut [&mut Self::Part],
-        tokens: &[u32],
-        samplers: &[&Sampler],
-    ) -> Result<Vec<u32>, EngError> {
-        let vocab = self.sampler_vocab;
-        let dev = self.stepper.device_mut();
-        let (embd, proj) = (&dev.embd, &mut dev.projector);
-        dev.step
-            .step_parts_drawn(parts, tokens, samplers, vocab, |toks| proj.rows(embd, toks))
-    }
-
-    fn session_parking_armed(&self) -> bool {
-        self.park
-            .as_ref()
-            .is_some_and(SessionParkStore::session_parking_armed)
-    }
-
-    fn semantic_anchors_armed(&self) -> bool {
-        self.park
-            .as_ref()
-            .is_some_and(SessionParkStore::semantic_anchors_armed)
-    }
-
-    fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
-        self.park
-            .as_ref()
-            .map_or(0, |p| p.longest_match_len(prompt, limit))
-    }
-
-    fn save_semantic_anchor(
-        &mut self,
-        _st: &DecodeSession,
-        key: &[u32],
-        kind: AnchorKind,
-        cancel: &AtomicBool,
-    ) -> Result<bool, EngError> {
-        self.require_healthy("qwen_cuda_park", "cannot save anchor on failed card")?;
-        match self.park.as_mut() {
-            Some(park) if self.stepper.fed() + 1 == key.len() => self
-                .stepper
-                .device()
-                .step
-                .park_save_anchor(park, key, kind, cancel),
-            _ => Ok(false),
-        }
-    }
-
-    fn restore_semantic_anchor(
-        &mut self,
-        st: &mut DecodeSession,
-        prompt: &[u32],
-        limit: usize,
-    ) -> Result<usize, EngError> {
-        let Some(park) = self.park.as_mut() else {
-            return Ok(0);
-        };
-        let n = self
-            .stepper
-            .device_mut()
-            .step
-            .park_restore_anchor(park, prompt, limit)
-            .inspect_err(|_| {
-                let _ = self.stepper.reset();
-            })?;
-        if n > 0 {
-            self.stepper.set_restored_pos(n - 1);
-            st.apply_restored_prefix(&prompt[..n]);
-        }
-        Ok(n)
-    }
-
-    fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
-        self.prefix
-            .longest_candidate_len(prompt, &self.stepper.device().step.prefix_path())
-            .unwrap_or(0)
-    }
-
-    fn disk_match_len(&self, prompt: &[u32]) -> usize {
-        self.disk
-            .as_ref()
-            .map_or(0, |d| d.longest_disk_candidate_len(prompt))
-    }
-
-    fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
-        self.park.as_ref().map(SessionParkStore::telemetry_arc)
-    }
-
-    fn begin_part_h2d_restore(
-        &mut self,
-        part: &mut LoopPart,
-        st: &mut DecodeSession,
-        prompt: &[u32],
-    ) -> Result<Option<usize>, EngError> {
-        if !crate::family::executor::async_disk_promote_enabled()
-            || !self.has_prefix()
-            || self.active_h2d.is_some()
-        {
-            return Ok(None);
-        }
-        if !self.stepper.device().step.ensure_async_h2d_ready()? {
-            return Ok(None);
-        }
-        self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
-        let path = self.step().prefix_path();
-        let mut slot = std::mem::take(&mut self.prefix);
-        let mut started: Option<crate::family::step::state::AsyncSnapshotImport> = None;
-        let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
-            let imp = self
-                .stepper
-                .device()
-                .step
-                .begin_part_h2d_restore(part, saved)?;
-            started = Some(imp);
-            Ok(())
-        });
-        self.prefix = slot;
-        let covered = covered?;
-        self.prefix_lookup = prefix_lookup(&self.prefix, prompt, covered);
-        if self.disk.is_some() {
-            self.prefix_tier = self.restore_tier_of(covered, None);
-        }
-        if covered > 0
-            && let Some(imp) = started
-        {
-            self.active_h2d = Some(imp);
-            Ok(Some(covered))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn step_part_h2d_restore(
-        &mut self,
-        part: &mut LoopPart,
-        max_chunks: usize,
-        blocking: bool,
-    ) -> Result<bool, EngError> {
-        let Some(mut imp) = self.active_h2d.take() else {
-            return Ok(true);
-        };
-        let done = self
-            .stepper
-            .device()
-            .step
-            .step_part_h2d_restore(part, &mut imp, max_chunks, blocking)?;
-        if !done {
-            self.active_h2d = Some(imp);
-        }
-        Ok(done)
-    }
-
-    fn abort_part_h2d_restore(&mut self, part: &mut LoopPart, st: &mut DecodeSession) {
-        if let Some(mut imp) = self.active_h2d.take() {
-            self.stepper
-                .device()
-                .step
-                .abort_part_h2d_restore(part, &mut imp);
-        }
-        *st = DecodeSession::default();
-    }
 }
 
 /// The model side of one session: the card step over the leaked load and the file's embedding
@@ -1082,20 +520,8 @@ pub(crate) struct CardDevice {
     projector: crate::family::project::gguf::GgufProjector,
 }
 
-/// The served stepper of the Qwen lineage: shared position/generation/failure tracking over
-/// [`CardDevice`].
-pub(crate) type CardStep = DeviceStepper<CardDevice>;
-
-impl CardStep {
-    pub(crate) fn new(
-        step: LoopStep<'static>,
-        file: &Arc<GgufWeights>,
-        model: &Model,
-    ) -> Result<Self, EngError> {
-        Self::new_with_reserve(step, file, model, 0)
-    }
-
-    pub(crate) fn new_with_reserve(
+impl CardDevice {
+    fn new_with_reserve(
         mut step: LoopStep<'static>,
         file: &Arc<GgufWeights>,
         model: &Model,
@@ -1113,7 +539,7 @@ impl CardStep {
         )? {
             step.set_embedding(table)?;
         }
-        Ok(DeviceStepper::over(CardDevice {
+        Ok(Self {
             step,
             embd: crate::family::project::gguf::GgufMatrix::new(
                 file.header(),
@@ -1122,7 +548,23 @@ impl CardStep {
                 hidden,
             )?,
             projector: crate::family::project::gguf::GgufProjector::new(Arc::clone(file)),
-        }))
+        })
+    }
+}
+
+/// The served stepper of the Qwen lineage: shared position/generation/failure tracking over
+/// [`CardDevice`].
+pub(crate) type CardStep = DeviceStepper<CardDevice>;
+
+impl CardStep {
+    pub(crate) fn new(
+        step: LoopStep<'static>,
+        file: &Arc<GgufWeights>,
+        model: &Model,
+    ) -> Result<Self, EngError> {
+        Ok(DeviceStepper::over(CardDevice::new_with_reserve(
+            step, file, model, 0,
+        )?))
     }
 
     /// The logits row the last step left on the device.
@@ -1159,6 +601,178 @@ impl CardStep {
     }
 }
 
+impl PooledDeviceStep for CardDevice {
+    type Part = LoopPart;
+    type PrefixPath = LoopPrefixPath;
+    const LABEL: &'static str = "qwen cuda";
+
+    fn prefix_path(&self) -> LoopPrefixPath {
+        self.step.prefix_path()
+    }
+
+    fn check_sessions(&self) -> Result<(), EngError> {
+        self.step.check_sessions()
+    }
+
+    fn funded_sessions(&self) -> Option<usize> {
+        self.step.funded_sessions()
+    }
+
+    fn context_cells(&self) -> usize {
+        self.step.cache_rows()
+    }
+
+    fn ceiling_cells(&self) -> usize {
+        self.step.ceiling_cells()
+    }
+
+    fn trained_ceiling_cells(&self) -> usize {
+        self.step.trained_ceiling_cells()
+    }
+
+    fn invalidate_part_graphs(part: &mut LoopPart) {
+        part.invalidate_graphs();
+    }
+
+    fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        self.step.moe_evict_reclaimable()
+    }
+
+    fn has_evicted_experts(&self) -> bool {
+        self.step.has_evicted_experts()
+    }
+
+    fn moe_evict_staging_bytes(&self) -> u64 {
+        self.step.moe_evict_staging_bytes()
+    }
+
+    fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
+        self.step
+            .would_reclaim_for_demand(deficit_bytes, prefill_active)
+    }
+
+    fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
+        self.step
+            .would_restore_on_slack(slack_bytes, prefill_active)
+    }
+
+    fn reclaim_experts_for_demand(
+        &mut self,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        self.step
+            .reclaim_experts_for_demand(deficit_bytes, pool_free_cells, prefill_active)
+    }
+
+    fn restore_experts_on_slack(
+        &mut self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        self.step
+            .restore_experts_on_slack(slack_bytes, prefill_active)
+    }
+
+    fn vocab_rows(&self) -> usize {
+        self.step.vocab()
+    }
+
+    fn new_part(&mut self, cells: usize) -> Result<LoopPart, EngError> {
+        self.step.new_part(cells)
+    }
+
+    fn swap_part(&mut self, part: &mut LoopPart) {
+        self.step.swap_part(part);
+    }
+
+    fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
+        self.step.grow_part(part, cells)
+    }
+
+    fn part_cells(part: &LoopPart) -> usize {
+        part.cells()
+    }
+
+    fn part_fed(part: &LoopPart) -> usize {
+        part.fed()
+    }
+
+    fn part_cursor_mut(part: &mut LoopPart) -> (&mut usize, &mut bool) {
+        (&mut part.fed, &mut part.failed)
+    }
+
+    fn part_bytes_at(&self, cells: usize) -> u64 {
+        self.step.part_bytes_at(cells)
+    }
+
+    fn free_device_bytes(&self) -> Option<u64> {
+        self.step.free_device_bytes()
+    }
+
+    fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+        self.step.sync_for_reclaim()
+    }
+
+    fn snapshot_shape(&self) -> SnapshotShape {
+        self.step.snapshot_shape()
+    }
+
+    fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+        self.step.snapshot_bytes(fed)
+    }
+
+    fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
+        self.step.ensure_async_h2d_ready()
+    }
+
+    fn begin_part_h2d_restore(
+        &self,
+        part: &LoopPart,
+        snap: &StateSnapshot,
+    ) -> Result<crate::family::step::state::AsyncSnapshotImport, EngError> {
+        self.step.begin_part_h2d_restore(part, snap)
+    }
+
+    fn step_part_h2d_restore(
+        &self,
+        part: &mut LoopPart,
+        imp: &mut crate::family::step::state::AsyncSnapshotImport,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        self.step
+            .step_part_h2d_restore(part, imp, max_chunks, blocking)
+    }
+
+    fn abort_part_h2d_restore(
+        &self,
+        part: &mut LoopPart,
+        imp: &mut crate::family::step::state::AsyncSnapshotImport,
+    ) {
+        self.step.abort_part_h2d_restore(part, imp);
+    }
+
+    fn batched(&self) -> bool {
+        self.step.can_batch_window()
+    }
+
+    fn step_parts_drawn(
+        &mut self,
+        parts: &mut [&mut LoopPart],
+        tokens: &[u32],
+        samplers: &[&Sampler],
+        sampler_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        let (embd, proj) = (&self.embd, &mut self.projector);
+        self.step
+            .step_parts_drawn(parts, tokens, samplers, sampler_vocab, |toks| {
+                proj.rows(embd, toks)
+            })
+    }
+}
+
 impl DeviceStep for CardDevice {
     const OPERATION: &'static str = "lineage_logits";
 
@@ -1181,6 +795,30 @@ impl DeviceStep for CardDevice {
 
     fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
         Some(self.step.shortlist_io())
+    }
+    fn step_state(
+        &self,
+    ) -> Option<(
+        &crate::family::step::state::State,
+        &crate::kernels::cuda::DeviceStream,
+    )> {
+        self.step.step_state_if_hot()
+    }
+    fn after_state_import(&mut self) {
+        self.step.clear_cursor();
+    }
+    fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
+        self.step.export_snapshot(rows).map(Some)
+    }
+    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        self.step.import_snapshot(snap, None)
+    }
+    fn import_snapshot_with_tokens(
+        &mut self,
+        snap: &StateSnapshot,
+        tokens: Option<&[u32]>,
+    ) -> Result<(), EngError> {
+        self.step.import_snapshot(snap, tokens)
     }
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         self.step.dormant_production_report()

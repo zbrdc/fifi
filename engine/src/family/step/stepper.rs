@@ -285,6 +285,16 @@ pub(crate) trait DeviceStep {
         self.after_state_import();
         Ok(())
     }
+
+    /// Variant of [`Self::import_snapshot`] that also passes the restored prefix `tokens` when
+    /// available (used by `LoopStep` dormant recall to preserve causal chunk identity).
+    fn import_snapshot_with_tokens(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+        _tokens: Option<&[u32]>,
+    ) -> Result<(), EngError> {
+        self.import_snapshot(snap)
+    }
 }
 
 /// Shared [`TokenStepper`] over any [`DeviceStep`].
