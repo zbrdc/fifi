@@ -1083,6 +1083,9 @@ pub(crate) struct SessionParkTelemetry {
     anchor_hits_turn_pre_think: AtomicU64,
     anchor_hits_post_decode: AtomicU64,
     anchor_hits_fork: AtomicU64,
+    arbitrage_shadow_park_kv: AtomicU64,
+    arbitrage_shadow_evict_expert: AtomicU64,
+    arbitrage_shadow_tie: AtomicU64,
     ram_used_bytes: AtomicU64,
     last_restore_hit: AtomicU64,
     last_restore_source: AtomicU64,
@@ -1360,6 +1363,15 @@ impl SessionParkTelemetry {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_arbitrage_shadow(&self, decision: ArbitrageShadowDecision) {
+        let counter = match decision {
+            ArbitrageShadowDecision::ParkKv => &self.arbitrage_shadow_park_kv,
+            ArbitrageShadowDecision::EvictExpert => &self.arbitrage_shadow_evict_expert,
+            ArbitrageShadowDecision::Tie => &self.arbitrage_shadow_tie,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> SessionParkSnapshot {
         let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let live_cells = self.cell_pool.get().map_or_else(
@@ -1401,8 +1413,20 @@ impl SessionParkTelemetry {
             anchor_hits_turn_pre_think: r(&self.anchor_hits_turn_pre_think),
             anchor_hits_post_decode: r(&self.anchor_hits_post_decode),
             anchor_hits_fork: r(&self.anchor_hits_fork),
+            arbitrage_shadow_park_kv: r(&self.arbitrage_shadow_park_kv),
+            arbitrage_shadow_evict_expert: r(&self.arbitrage_shadow_evict_expert),
+            arbitrage_shadow_tie: r(&self.arbitrage_shadow_tie),
         }
     }
+}
+
+/// Shadow-mode recommendation emitted by [`crate::family::mem::kv_expert_arbitrage::VramBoundaryArbitrator`]
+/// when both warm-idle KV reclamation and physical MoE expert eviction are available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArbitrageShadowDecision {
+    ParkKv,
+    EvictExpert,
+    Tie,
 }
 
 /// Point-in-time snapshot of [`SessionParkTelemetry`] for `/metrics`.
@@ -1438,6 +1462,9 @@ pub(crate) struct SessionParkSnapshot {
     pub(crate) anchor_hits_turn_pre_think: u64,
     pub(crate) anchor_hits_post_decode: u64,
     pub(crate) anchor_hits_fork: u64,
+    pub(crate) arbitrage_shadow_park_kv: u64,
+    pub(crate) arbitrage_shadow_evict_expert: u64,
+    pub(crate) arbitrage_shadow_tie: u64,
 }
 
 impl SessionParkSnapshot {
@@ -1466,6 +1493,9 @@ impl SessionParkSnapshot {
             | self.anchor_hits_turn_pre_think
             | self.anchor_hits_post_decode
             | self.anchor_hits_fork
+            | self.arbitrage_shadow_park_kv
+            | self.arbitrage_shadow_evict_expert
+            | self.arbitrage_shadow_tie
             != 0
     }
 }
@@ -3937,8 +3967,16 @@ impl SessionParkStore {
         secs * 1000.0
     }
 
-    /// Exposes `(key, is_root, restore_ms_hint)` for prefix-aware SLO routing integration.
-    pub(crate) fn catalog_hints(&self) -> Vec<(Arc<[u32]>, bool, f64)> {
+    /// Total payload bytes (GDN state + tail KV rows + full 128-token blocks) required to restore
+    /// `anchor` onto the device.
+    pub(crate) fn estimate_restore_bytes(&self, anchor: &SemanticGdnAnchor) -> u64 {
+        let block_bytes =
+            (anchor.block_chunks.len() as u64).saturating_mul(self.full_block_bytes as u64);
+        anchor.gdn_plus_tail_bytes().saturating_add(block_bytes)
+    }
+
+    /// Exposes `(key, is_root, restore_ms_hint, restore_bytes)` for prefix-aware SLO routing.
+    pub(crate) fn catalog_hints(&self) -> Vec<(Arc<[u32]>, bool, f64, u64)> {
         self.anchors
             .iter()
             .map(|a| {
@@ -3946,6 +3984,7 @@ impl SessionParkStore {
                     Arc::clone(&a.key),
                     a.kind == AnchorKind::Root,
                     self.estimate_restore_ms(a),
+                    self.estimate_restore_bytes(a),
                 )
             })
             .collect()
@@ -3957,12 +3996,12 @@ pub(crate) fn merge_park_catalog(
     park: Option<&SessionParkStore>,
 ) {
     if let Some(park) = park {
-        for (key, pinned, ms) in park.catalog_hints() {
+        for (key, pinned, ms, restore_bytes) in park.catalog_hints() {
             out.push(crate::sched::slo::PrefixCatalogEntry {
                 key,
                 pinned,
                 restore_ms_hint: Some(ms),
-                restore_bytes: 0,
+                restore_bytes,
             });
         }
     }
@@ -6614,7 +6653,13 @@ mod tests {
         assert_eq!(store.block_tier(&c0), Some(BlockTier::Nvme));
         assert_eq!(store.block_tier(&c1), Some(BlockTier::HostRam));
         assert!(store.estimate_restore_ms(&store.anchors()[1]) > 0.0);
-        assert_eq!(store.catalog_hints().len(), 2);
+        let hints = store.catalog_hints();
+        assert_eq!(hints.len(), 2);
+        let mut catalog = Vec::new();
+        merge_park_catalog(&mut catalog, Some(&store));
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog[0].restore_bytes, 64 + blk_bytes as u64);
+        assert_eq!(catalog[1].restore_bytes, 64 + (2 * blk_bytes) as u64);
 
         // Corrupt block 1's sibling on NVMe (c0) and verify TurnPreThink (which needs c0+c1)
         // cleanly drops and returns 0 without calling apply, and NVMe corruption is caught.

@@ -1475,6 +1475,21 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         &active_rows,
         |sp| sp.gdn_anchors_evicted_total,
     );
+    write_sp_labeled(
+        out,
+        "fifi_honeycomb_arbitrage_shadow_total",
+        "Shadow-mode KV-vs-expert arbitrage recommendations recorded before warm-idle pressure eviction.",
+        "counter",
+        "decision",
+        &active_rows,
+        |sp| {
+            [
+                ("park_kv", sp.arbitrage_shadow_park_kv),
+                ("evict_expert", sp.arbitrage_shadow_evict_expert),
+                ("tie", sp.arbitrage_shadow_tie),
+            ]
+        },
+    );
 }
 
 fn gpu_labels(id: &GpuIdentity) -> String {
@@ -2279,6 +2294,7 @@ mod tests {
         tel.set_allocated_cells(256);
         tel.set_allocated_cells(64);
         tel.record_anchor_hit(crate::family::session_park::AnchorKind::TurnPreThink);
+        tel.record_arbitrage_shadow(crate::family::session_park::ArbitrageShadowDecision::ParkKv);
         tel.set_anchor_gauges(3, 12_288);
         row.snapshot.session_park = Some(tel.snapshot());
 
@@ -2295,6 +2311,7 @@ mod tests {
             "fifi_gdn_anchors_live{engine=\"e1\",model=\"qwen36\"} 3",
             "fifi_gdn_anchors_bytes{engine=\"e1\",model=\"qwen36\"} 12288",
             "fifi_gdn_anchor_hits_total{engine=\"e1\",model=\"qwen36\",kind=\"turn_pre_think\"} 1",
+            "fifi_honeycomb_arbitrage_shadow_total{engine=\"e1\",model=\"qwen36\",decision=\"park_kv\"} 1",
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }

@@ -27,11 +27,12 @@ use crate::{
             fit_planes, fund_growth, min_session_cells, session_cells_or_queue,
         },
         executor::{BatchPolicy, ExecutorOps, GenerationState, SessionCapacityBounds},
+        mem::kv_expert_arbitrage::{KvBlockClass, VramBoundaryArbitrator},
         sampler::Sampler,
         session::{DecodeSession, Limits, SaveKind, StoreLimits, TokenStepper},
         session_park::{
-            AnchorKind, BLOCK_TOKENS, ParkReason, PressureGate, SaveHint, SessionParkMode,
-            SessionParkTelemetry,
+            AnchorKind, ArbitrageShadowDecision, BLOCK_TOKENS, ParkReason, PressureGate, SaveHint,
+            SessionParkMode, SessionParkTelemetry,
         },
         window::WindowRows,
     },
@@ -1277,6 +1278,52 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(())
     }
 
+    /// Evaluates [`VramBoundaryArbitrator`] in pure shadow mode when both warm-idle KV
+    /// reclamation and physical MoE expert eviction are available. Logs counters via
+    /// [`SessionParkTelemetry`] without altering live reclamation behavior.
+    fn record_arbitrage_shadow_for_warm_idle(&self, idx: usize) {
+        const SHADOW_COLD_EXPERT_MISS_RATE_HZ: f64 = 0.5;
+        let (_, expert_reclaim_bytes) = self.step.moe_evict_reclaimable();
+        if expert_reclaim_bytes == 0 {
+            return;
+        }
+        let Some(entry) = self.warm_idle.get(idx) else {
+            return;
+        };
+        let victim_bytes = self
+            .step
+            .part_bytes_at(entry.lease.cells())
+            .saturating_sub(self.step.part_bytes_at(0));
+        if victim_bytes == 0 {
+            return;
+        }
+        let arb = VramBoundaryArbitrator::default();
+        let kv_cost = arb.marginal_kv_cost_ms_per_s_per_byte(
+            KvBlockClass::IdlePaused,
+            victim_bytes,
+            0.0,
+            0.0,
+        );
+        let expert_cost = arb.marginal_expert_cost_ms_per_s_per_byte(
+            SHADOW_COLD_EXPERT_MISS_RATE_HZ,
+            expert_reclaim_bytes,
+            !self.step.has_evicted_experts(),
+        );
+        let decision = if !kv_cost.is_finite() || !expert_cost.is_finite() {
+            ArbitrageShadowDecision::Tie
+        } else {
+            let max_c = kv_cost.max(expert_cost).max(1e-18);
+            if (kv_cost - expert_cost).abs() <= 0.01 * max_c {
+                ArbitrageShadowDecision::Tie
+            } else if kv_cost < expert_cost {
+                ArbitrageShadowDecision::ParkKv
+            } else {
+                ArbitrageShadowDecision::EvictExpert
+            }
+        };
+        self.park_telemetry.record_arbitrage_shadow(decision);
+    }
+
     fn evict_one_warm_idle(&mut self, idx: usize, reason: ParkReason) -> Result<bool> {
         if idx >= self.warm_idle.len() {
             return Ok(false);
@@ -1511,6 +1558,7 @@ impl<E: PartHost> PooledSessions<E> {
                     if !free_cells_short && !free_vram_short && !gate_reclaim {
                         break;
                     }
+                    self.record_arbitrage_shadow_for_warm_idle(0);
                     self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
                 }
                 let _ = self.refresh_pressure_gate(0, 0);
@@ -6367,6 +6415,84 @@ mod tests {
             od_engine.step.context_cells() >= 3 * INITIAL_CELLS,
             "on-demand host must grow physical planes past INITIAL_CELLS; got {}",
             od_engine.step.context_cells()
+        );
+    }
+
+    #[test]
+    fn shadow_mode_kv_expert_arbitrage_observes_without_altering_eviction() {
+        let cancel = AtomicBool::new(false);
+        let run_scenario = |evict_max_cells: usize| {
+            let tel = Arc::new(SessionParkTelemetry::default());
+            tel.set_policy(crate::family::session_park::SessionParkPolicy {
+                mode: Some(SessionParkMode::Auto),
+                low_watermark_pct: 70,
+                high_watermark_pct: 85,
+                idle_timeout_ms: 60_000,
+            });
+            let mut host = Fake::new(false);
+            host.running.cells = INITIAL_CELLS;
+            host.ceiling_override = Some(3 * INITIAL_CELLS);
+            host.parking_armed = true;
+            host.anchoring_armed = true;
+            host.telemetry = Some(Arc::clone(&tel));
+            host.evict_max_cells = evict_max_cells;
+            host.evict_trained_ceiling = Some(4 * INITIAL_CELLS);
+            let (mut engine, mut s1) =
+                PooledSessions::new(host, DecodeSession::default(), 2, false).unwrap();
+            let mut s2 = engine.new_session().unwrap();
+            engine
+                .reset_for_request(&mut s1, 260 + 16, Some(4), true)
+                .unwrap();
+            let prompt: Vec<u32> = (0..260).map(|i| (i % 7) + 1).collect();
+            engine.prefill(&mut s1, &prompt).unwrap();
+            let mut g = generation(1);
+            let _ = engine.decode(&mut s1, &mut g).unwrap();
+            engine
+                .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+                .unwrap();
+            assert_eq!(engine.warm_idle_len(), 1);
+
+            // Request needing 3 * INITIAL_CELLS triggers warm-idle pressure eviction on prefill.
+            let p2: Vec<u32> = (0..(3 * INITIAL_CELLS - 16) as u32)
+                .map(|i| (i % 13) + 10)
+                .collect();
+            engine
+                .reset_for_request(&mut s2, p2.len(), Some(8), true)
+                .unwrap();
+            engine.prefill(&mut s2, &p2).unwrap();
+            (
+                engine.warm_idle_len(),
+                tel.snapshot(),
+                engine.step.evicted_cells,
+            )
+        };
+
+        let (warm_no_moe, snap_no_moe, evicted_no_moe) = run_scenario(0);
+        let (warm_with_moe, snap_with_moe, evicted_with_moe) = run_scenario(2 * INITIAL_CELLS);
+
+        // Identical live eviction outcome (shadow mode must not alter live decisions).
+        assert_eq!(warm_no_moe, 0);
+        assert_eq!(warm_with_moe, 0);
+        assert_eq!(evicted_no_moe, 0);
+        assert_eq!(evicted_with_moe, 0);
+        assert_eq!(
+            snap_no_moe.park_memory_pressure,
+            snap_with_moe.park_memory_pressure
+        );
+
+        // Shadow counters stay zero when MoE eviction is absent, and fire when available.
+        assert_eq!(
+            snap_no_moe.arbitrage_shadow_park_kv
+                + snap_no_moe.arbitrage_shadow_evict_expert
+                + snap_no_moe.arbitrage_shadow_tie,
+            0
+        );
+        assert!(
+            snap_with_moe.arbitrage_shadow_park_kv
+                + snap_with_moe.arbitrage_shadow_evict_expert
+                + snap_with_moe.arbitrage_shadow_tie
+                >= 1,
+            "expected shadow arbitrage observation when MoE reclaimable > 0: {snap_with_moe:?}"
         );
     }
 }
