@@ -40,19 +40,19 @@ pub(crate) fn fused_moe_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_FUSED_MOE").as_deref() != Ok("0"))
 }
 
-/// Expert-grouped multi-row MoE prefill (`FIFI_METAL_INKLING_GROUPED_MOE=0` opts out to
-/// token-major `fp_quant_moe`).
+/// Expert-grouped multi-row MoE prefill (default-off; `FIFI_METAL_INKLING_GROUPED_MOE=1`
+/// enables grouped MMA dispatch over token-major `fp_quant_moe`).
 pub(crate) fn grouped_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_GROUPED_MOE").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_GROUPED_MOE").as_deref() == Ok("1"))
 }
 
-/// Q-tiled multi-query relative attention prefill (`FIFI_METAL_INKLING_TILED_REL_ATTN=0` opts out
-/// to token-by-token `relative_attention`).
+/// Q-tiled multi-query relative attention prefill (default-off;
+/// `FIFI_METAL_INKLING_TILED_REL_ATTN=1` enables batched `relative_attention_batch`).
 pub(crate) fn tiled_rel_attn_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
-        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_TILED_REL_ATTN").as_deref() != Ok("0"))
+        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_TILED_REL_ATTN").as_deref() == Ok("1"))
 }
 
 /// Empirical expert-reuse counters for profiling grouped MoE prefill traffic.
@@ -2133,7 +2133,7 @@ impl MetalSafetensorsProjection {
 
             if m >= 2 && grouped_moe_enabled() {
                 // Expert-grouped multi-row MoE: group active (token, slot) assignments by
-                // expert_id into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (8) tokens with
+                // expert_id into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (32) tokens with
                 // contiguous `pair_base..pair_base+count` storage in `mid`/`y_slots`, while
                 // preserving exact per-token slot order in the reduction pass.
                 let mut by_expert: Vec<Vec<(usize, usize, f32)>> =
