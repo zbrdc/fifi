@@ -35,6 +35,8 @@ pub(crate) enum ChunkVerdict {
 pub(crate) mod arena_state;
 pub(crate) mod draw;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod hadamard;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,
     reason = "accessors that only the Flash-Next step and the tests reach until the shared resident step replaces both steppers"

@@ -98,6 +98,7 @@ pub(crate) mod gdn_conv;
 pub(crate) mod gdn_delta;
 pub(crate) mod gelu_ffn;
 pub(crate) mod gpu_kv_pool;
+pub(crate) mod hadamard_kv;
 pub(crate) mod head_tile;
 pub(crate) mod hyper;
 pub(crate) mod inkling_controller;

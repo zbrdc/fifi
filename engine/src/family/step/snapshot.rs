@@ -112,6 +112,7 @@ pub(crate) fn format_label(format: KvFormat) -> String {
         } => "int8-g32".to_owned(),
         KvFormat::Int8 { group, scale_bytes } => format!("int8-g{group}-s{scale_bytes}"),
         KvFormat::Int4 { group, scale_bytes } => format!("int4-g{group}-s{scale_bytes}"),
+        KvFormat::Int4Asym { group, param_bytes } => format!("int4-asym-g{group}-p{param_bytes}"),
         KvFormat::Affine8 { group, param_bytes } => format!("affine8-g{group}-p{param_bytes}"),
     }
 }

@@ -874,6 +874,14 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn set_kv_transform(
+        &mut self,
+        tx: crate::family::kv_format::KvTransform,
+    ) -> Result<(), EngError> {
+        self.state.set_kv_transform(tx)
+    }
+
     /// Admits the session's prefill arena: the two guards first (before the first token, at most
     /// once — `admit_guard`), then the pre-arena verdict — a session whose layout, KV mode, tier
     /// flag refuses the chunk path gets its refusal verdict back with NOTHING

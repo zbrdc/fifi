@@ -887,7 +887,10 @@ impl AttentionVisitLayout {
                     }
                 }
             }
-            KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. } => {
+            KvFormat::Int8 { .. }
+            | KvFormat::Int4 { .. }
+            | KvFormat::Int4Asym { .. }
+            | KvFormat::Affine8 { .. } => {
                 let heads_kv = usize::try_from(self.row_shape.heads_kv)
                     .map_err(|_| mem_overflow("kv heads"))?;
                 let code_per_head_row = plane

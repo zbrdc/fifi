@@ -13,6 +13,7 @@
 //! | `Bf16` | `heads*dim*2` | — |
 //! | `Int8 { group, scale_bytes }` | `heads*dim` | `heads*(dim/group)*scale_bytes` |
 //! | `Int4 { group, scale_bytes }` | `heads*(dim/2)` | `heads*(dim/group)*scale_bytes` |
+//! | `Int4Asym { group, param_bytes }` | `heads*(dim/2)` | `heads*(dim/group)*param_bytes*2` |
 //! | `Affine8 { group, param_bytes }` | `heads*dim` | `heads*(dim/group)*param_bytes*2` |
 //!
 //! The two Int8 shapes are byte-equal at `{ group: 32, scale_bytes: 1 }` vs
@@ -20,6 +21,106 @@
 //! AND a bias per group, so `param_bytes` counts one of the two.
 
 use crate::EngError;
+
+/// Opt-in basis transform and sub-byte quantization mode applied to cached K/V planes.
+///
+/// Defaults to [`Self::None`] everywhere until live hardware quality, memory safety,
+/// persistence, and serving performance gates pass. Part of `StateIdentity` so
+/// snapshots from incompatible transform bases fail closed on import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA qualification, Inkling, and persistence"
+)]
+pub(crate) enum KvTransform {
+    /// Identity basis (standard unrotated Fp16 / Int8G32 KV cache).
+    #[default]
+    None,
+    /// Post-RoPE / relative-attention randomized Sylvester Walsh-Hadamard (`D*H_d`) over Int8G32.
+    Int8DH256,
+    /// Unrotated symmetric Int4G32 (`[-7..7]`) ablation over Int8G32 carrier planes.
+    Int4SymPlain,
+    /// Randomized Walsh-Hadamard (`D*H_d`) + symmetric Int4G32 (`[-7..7]`).
+    Int4SymDH256,
+    /// Same as [`Self::Int4SymDH256`] with attention sinks (`pos < 4`) kept at Int8G32.
+    Int4SymDH256Sink4,
+    /// Walsh-Hadamard (`H_d`) + asymmetric Int4G32 (`[0..15]`, fp16 scale + min).
+    Int4AsymH256,
+}
+
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA qualification, Inkling, and persistence"
+)]
+impl KvTransform {
+    /// Strict parser for explicit opt-in qualification switches; unknown names fail closed.
+    pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" | "0" => Ok(Self::None),
+            "q8_dh256" | "int8_dh256" => Ok(Self::Int8DH256),
+            "q4_sym_plain" | "int4_sym_plain" => Ok(Self::Int4SymPlain),
+            "q4_sym_dh256" | "int4_sym_dh256" => Ok(Self::Int4SymDH256),
+            "q4_sym_dh256_sink4" | "int4_sym_dh256_sink4" => Ok(Self::Int4SymDH256Sink4),
+            "q4_asym_h256" | "int4_asym_h256" => Ok(Self::Int4AsymH256),
+            other => Err(EngError::BadRequest(format!(
+                "kv transform: unknown mode {other:?}; expected none, q8_dh256, q4_sym_plain, \
+                 q4_sym_dh256, q4_sym_dh256_sink4, or q4_asym_h256"
+            ))),
+        }
+    }
+
+    /// Stable persistence / state-identity tag.
+    pub(crate) const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Int8DH256 => "q8-dh256-v1",
+            Self::Int4SymPlain => "q4-sym-plain-v1",
+            Self::Int4SymDH256 => "q4-sym-dh256-v1",
+            Self::Int4SymDH256Sink4 => "q4-sym-dh256-sink4-v1",
+            Self::Int4AsymH256 => "q4-asym-h256-v1",
+        }
+    }
+
+    /// True when Q, K, V are rotated into the Walsh-Hadamard basis and O must be inverted before gating.
+    pub(crate) const fn uses_hadamard(self) -> bool {
+        !matches!(self, Self::None | Self::Int4SymPlain)
+    }
+
+    /// True when K and V use symmetric Int4 quantization over Int8G32 carrier planes.
+    pub(crate) const fn is_int4_sym(self) -> bool {
+        matches!(
+            self,
+            Self::Int4SymPlain | Self::Int4SymDH256 | Self::Int4SymDH256Sink4
+        )
+    }
+
+    /// True when K and V use asymmetric Int4 (`[0..15]`, fp16 scale + min) over Fp16 planes.
+    pub(crate) const fn is_int4_asym(self) -> bool {
+        matches!(self, Self::Int4AsymH256)
+    }
+
+    /// Number of leading sink positions preserved at full Int8G32 precision (`0` when disabled).
+    pub(crate) const fn sink_tokens(self) -> usize {
+        match self {
+            Self::Int4SymDH256Sink4 => 4,
+            _ => 0,
+        }
+    }
+
+    /// Deterministic SplitMix64 seed for layer `layer_ordinal`'s Rademacher diagonal `D_l`.
+    /// Returns `0` (`D = I`, plain `H_d`) for [`Self::Int4AsymH256`] and unrotated modes.
+    pub(crate) const fn layer_seed(self, layer_ordinal: usize) -> u64 {
+        match self {
+            Self::Int8DH256 | Self::Int4SymDH256 | Self::Int4SymDH256Sink4 => {
+                let mix = (layer_ordinal as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                (0x517c_c1b7_2722_0a95 ^ mix) | 1
+            }
+            Self::None | Self::Int4SymPlain | Self::Int4AsymH256 => 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KvFormat {
@@ -37,6 +138,12 @@ pub(crate) enum KvFormat {
         reason = "KV-format-agnostic layout variant exercised by dormant block tests and staged 4-bit kernels"
     )]
     Int4 { group: u32, scale_bytes: u32 },
+    /// 4-bit packed affine codes (2 elements per byte), scale AND min/bias of `param_bytes` per group.
+    #[allow(
+        dead_code,
+        reason = "staged asymmetric 4-bit KV format for qualification and memory accounting"
+    )]
+    Int4Asym { group: u32, param_bytes: u32 },
     /// 1-byte affine codes, a scale AND a bias of `param_bytes` each per group.
     Affine8 { group: u32, param_bytes: u32 },
 }
@@ -68,7 +175,7 @@ impl KvFormat {
             Self::F16 | Self::Bf16 => checked_mul2(elements, 2),
             Self::F32 => checked_mul2(elements, 4),
             Self::Int8 { .. } | Self::Affine8 { .. } => Ok(elements),
-            Self::Int4 { .. } => {
+            Self::Int4 { .. } | Self::Int4Asym { .. } => {
                 if !row.head_dim.is_multiple_of(2) {
                     return Err(EngError::BadRequest(format!(
                         "kv format: Int4 requires even head_dim, got {}",
@@ -90,7 +197,7 @@ impl KvFormat {
                 let groups = checked_mul2(row.heads_kv, row.head_dim / span)?;
                 checked_mul2(groups, u64::from(scale_bytes))
             }
-            Self::Affine8 { group, param_bytes } => {
+            Self::Affine8 { group, param_bytes } | Self::Int4Asym { group, param_bytes } => {
                 let span = group_span(group, row.head_dim)?;
                 let groups = checked_mul2(row.heads_kv, row.head_dim / span)?;
                 checked_mul2(checked_mul2(groups, 2)?, u64::from(param_bytes))
@@ -200,6 +307,56 @@ mod tests {
                 head_dim: 255,
             })
             .is_err()
+        );
+        // Qwen3.6 (10 full layers) & Inkling 2 (8 global visits, 8 kv heads, head_dim 128)
+        let int4_asym = KvFormat::Int4Asym {
+            group: 32,
+            param_bytes: 2,
+        };
+        assert_eq!(10 * int4.layer_position_bytes(row).unwrap(), 5_760);
+        assert_eq!(10 * int4_asym.layer_position_bytes(row).unwrap(), 6_400);
+        let inkling = KvRowShape {
+            heads_kv: 8,
+            head_dim: 128,
+        };
+        assert_eq!(8 * int4.layer_position_bytes(inkling).unwrap(), 9_216);
+        assert_eq!(8 * int4_asym.layer_position_bytes(inkling).unwrap(), 10_240);
+    }
+
+    #[test]
+    fn kv_transform_defaults_parsing_and_layer_seeds() {
+        assert_eq!(KvTransform::default(), KvTransform::None);
+        assert!(!KvTransform::None.uses_hadamard());
+        assert_eq!(KvTransform::parse("none").unwrap(), KvTransform::None);
+        assert_eq!(
+            KvTransform::parse("q8_dh256").unwrap(),
+            KvTransform::Int8DH256
+        );
+        assert_eq!(
+            KvTransform::parse("q4_sym_plain").unwrap(),
+            KvTransform::Int4SymPlain
+        );
+        assert_eq!(
+            KvTransform::parse("q4_sym_dh256").unwrap(),
+            KvTransform::Int4SymDH256
+        );
+        assert_eq!(
+            KvTransform::parse("q4_sym_dh256_sink4").unwrap(),
+            KvTransform::Int4SymDH256Sink4
+        );
+        assert_eq!(
+            KvTransform::parse("q4_asym_h256").unwrap(),
+            KvTransform::Int4AsymH256
+        );
+        assert!(KvTransform::parse("bogus").is_err());
+
+        assert_eq!(KvTransform::Int4SymDH256Sink4.sink_tokens(), 4);
+        assert_eq!(KvTransform::Int4SymDH256.sink_tokens(), 0);
+        assert_eq!(KvTransform::Int4AsymH256.layer_seed(0), 0);
+        assert_ne!(KvTransform::Int4SymDH256.layer_seed(0), 0);
+        assert_ne!(
+            KvTransform::Int4SymDH256.layer_seed(0),
+            KvTransform::Int4SymDH256.layer_seed(1)
         );
     }
 }

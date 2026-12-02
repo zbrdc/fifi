@@ -304,6 +304,21 @@ pub(crate) fn plane_subtensor_row_bytes(
             }
             Ok(vec![head_dim / 2 + (head_dim / group) * scale_bytes])
         }
+        KvFormat::Int4Asym { group, param_bytes } => {
+            let group = group as usize;
+            let param_bytes = param_bytes as usize;
+            if group == 0
+                || param_bytes == 0
+                || !head_dim.is_multiple_of(2)
+                || !head_dim.is_multiple_of(group)
+            {
+                return Err(EngError::BadRequest(
+                    "invalid Int4Asym plane geometry".into(),
+                ));
+            }
+            let param_row = (head_dim / group) * param_bytes;
+            Ok(vec![head_dim / 2, param_row, param_row])
+        }
     }
 }
 

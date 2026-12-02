@@ -2961,10 +2961,24 @@ fn profile_for(k_format: KvFormat, v_format: Option<KvFormat>) -> ParkProfile {
             KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32,
             Some(KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32),
         ) => ParkProfile::F16,
-        (KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. }, None)
+        (
+            KvFormat::Int8 { .. }
+            | KvFormat::Int4 { .. }
+            | KvFormat::Int4Asym { .. }
+            | KvFormat::Affine8 { .. },
+            None,
+        )
         | (
-            KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. },
-            Some(KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. }),
+            KvFormat::Int8 { .. }
+            | KvFormat::Int4 { .. }
+            | KvFormat::Int4Asym { .. }
+            | KvFormat::Affine8 { .. },
+            Some(
+                KvFormat::Int8 { .. }
+                | KvFormat::Int4 { .. }
+                | KvFormat::Int4Asym { .. }
+                | KvFormat::Affine8 { .. },
+            ),
         ) => ParkProfile::Q8,
         _ => ParkProfile::AsymmetricQ8KF16,
     }

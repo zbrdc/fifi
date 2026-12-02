@@ -330,6 +330,11 @@ pub(crate) fn encode_kv_format_tag(fmt: KvFormat) -> [u8; 9] {
             out[1..5].copy_from_slice(&group.to_le_bytes());
             out[5..9].copy_from_slice(&param_bytes.to_le_bytes());
         }
+        KvFormat::Int4Asym { group, param_bytes } => {
+            out[0] = 7;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+            out[5..9].copy_from_slice(&param_bytes.to_le_bytes());
+        }
     }
     out
 }

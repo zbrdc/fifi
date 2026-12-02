@@ -27,6 +27,7 @@ use super::{
     state_layout::{DeltaPool, Plane, StateLayout},
 };
 use crate::family::{
+    kv_format::KvTransform,
     mem::paging_plan::PagingPlan,
     state_words::Word,
     step_dims::{KvMode, StepDims, StepOptions},
@@ -93,6 +94,7 @@ impl StepField {
 pub(crate) struct StateIdentity {
     pub(crate) layout: &'static str,
     pub(crate) kv_mode: KvMode,
+    pub(crate) kv_transform: KvTransform,
     delta_layers: usize,
     attn_layers: usize,
     value_heads: usize,
@@ -129,6 +131,7 @@ impl StateIdentity {
         Self {
             layout: layout_tag,
             kv_mode,
+            kv_transform: KvTransform::None,
             delta_layers: dims.layers_of(AttentionKind::DeltaNet),
             attn_layers: dims.layers_of(AttentionKind::Full),
             value_heads: d.value_heads,
@@ -380,6 +383,37 @@ impl ResidentState {
 
     pub(crate) fn identity(&self) -> &StateIdentity {
         &self.identity
+    }
+
+    pub(crate) fn kv_transform(&self) -> KvTransform {
+        self.identity.kv_transform
+    }
+
+    /// Arms an opt-in KV basis/quantization transform on an empty resident state.
+    /// Fails closed if tokens are already committed or the transform disagrees with `kv_mode`.
+    #[allow(
+        dead_code,
+        reason = "armed by qualification harnesses and device tests before serving promotion"
+    )]
+    pub(crate) fn set_kv_transform(&mut self, tx: KvTransform) -> Result<(), EngError> {
+        if self.book.tokens() != 0 {
+            return Err(EngError::BadRequest(
+                "kv transform: cannot change transform after tokens are committed".to_owned(),
+            ));
+        }
+        let ok = match self.identity.kv_mode {
+            KvMode::Fp16 => matches!(tx, KvTransform::None | KvTransform::Int4AsymH256),
+            KvMode::Int8G32 => !tx.is_int4_asym(),
+        };
+        if !ok {
+            return Err(EngError::BadRequest(format!(
+                "kv transform: {:?} is incompatible with kv_mode {:?}",
+                tx, self.identity.kv_mode
+            )));
+        }
+        self.identity.kv_transform = tx;
+        self.resident_tip = None;
+        Ok(())
     }
 
     pub(crate) fn health(&self) -> Health {

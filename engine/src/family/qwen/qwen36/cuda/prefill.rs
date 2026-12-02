@@ -26,6 +26,7 @@ use super::{
     state::ResidentState,
     tiered_step::TieredRuntime,
 };
+use crate::family::decode_step::hadamard as kv_hadamard;
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
 use crate::family::decode_step::state_layout::Plane;
 use crate::family::exl3::launch::{Launch, MoeDims};
@@ -2057,11 +2058,27 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
             inv_freq: crate::family::yarn_policy::inv_freq_range(run.model.inv_freq)?,
         },
     )?;
+    let tx = run.state.kv_transform();
     if let Some(parts) = kv8 {
+        kv_hadamard::rotate_qkv_rows(
+            launch.ctx,
+            launch.stream,
+            tx,
+            ctx.ord,
+            run.rows.m(),
+            g.attn.heads_q,
+            g.attn.heads_kv,
+            g.attn.head_dim,
+            run.v(ChunkSlot::Q)?,
+            parts.k,
+            parts.v,
+        )?;
         let mut shape = kv8_shape(g, run.state.layout().kv.capacity);
         shape.rows = run.rows.m();
-        launch.ctx.kv8_chunk(
+        kv_hadamard::append_kv8_or_int4_chunk(
+            launch.ctx,
             launch.stream,
+            tx,
             shape,
             Kv8Data {
                 k: parts.k,
@@ -2100,6 +2117,22 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
                 run.rows.p0(),
             )?;
         }
+    } else {
+        kv_hadamard::apply_asym4_fp16_chunk(
+            launch.ctx,
+            launch.stream,
+            tx,
+            ctx.ord,
+            run.rows.m(),
+            run.rows.p0(),
+            g.attn.heads_q,
+            g.attn.heads_kv,
+            g.attn.head_dim,
+            run.state.layout().kv.capacity,
+            run.v(ChunkSlot::Q)?,
+            run.state.kv_plane(ctx.ord, Plane::K)?,
+            run.state.kv_plane(ctx.ord, Plane::V)?,
+        )?;
     }
     Ok(())
 }
@@ -2191,7 +2224,7 @@ fn attn_flash_kv8(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), 
                 split: AttnSplit::Q8,
                 scale: g.attn.scale,
                 q,
-                proj: Some(proj),
+                proj: (!run.state.kv_transform().uses_hadamard()).then_some(proj),
                 k_codes: run.state.kv_plane(ctx.ord, Plane::K)?,
                 k_scales: run.state.kv_plane(ctx.ord, Plane::KScales)?,
                 v_codes: run.state.kv_plane(ctx.ord, Plane::V)?,
@@ -2264,7 +2297,7 @@ fn attn_flash_kv8_direct(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resu
                 q_tile: CPF_ATTN_Q_TILE,
                 scale: g.attn.scale,
                 q,
-                proj: Some(proj),
+                proj: (!run.state.kv_transform().uses_hadamard()).then_some(proj),
                 sinks: None,
                 k_cache: views[0].payload,
                 v_cache: views[1].payload,
@@ -2285,27 +2318,45 @@ pub(super) fn attn_flash(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resu
                 // Large chunks retain their projections while the bounded query
                 // planner reuses the fixed partial buffer across subtiles.
                 if run.rows.m() > 2048 {
-                    return attn_flash_segmented(run, ctx, staging);
+                    attn_flash_segmented(run, ctx, staging)?;
+                } else {
+                    attn_flash_staged(run, ctx, staging)?;
                 }
-                return attn_flash_staged(run, ctx, staging);
+            } else if staging.segmented && kv8_use_segments(run.rows.m()) {
+                attn_flash_segmented(run, ctx, staging)?;
+            } else if kv8_direct_prefill_active(ctx.launch.ctx, run.model.geometry)? {
+                attn_flash_kv8_direct(run, ctx)?;
+            } else {
+                attn_flash_kv8(run, ctx)?;
             }
-            if staging.segmented && kv8_use_segments(run.rows.m()) {
-                return attn_flash_segmented(run, ctx, staging);
-            }
+        } else if kv8_direct_prefill_active(ctx.launch.ctx, run.model.geometry)? {
+            attn_flash_kv8_direct(run, ctx)?;
+        } else {
+            attn_flash_kv8(run, ctx)?;
         }
-        if kv8_direct_prefill_active(ctx.launch.ctx, run.model.geometry)? {
-            return attn_flash_kv8_direct(run, ctx);
-        }
-        return attn_flash_kv8(run, ctx);
+    } else {
+        attn_flash_fp16(
+            run,
+            ctx,
+            run.state.layout().kv.capacity,
+            [
+                run.state.kv_plane(ctx.ord, Plane::K)?,
+                run.state.kv_plane(ctx.ord, Plane::V)?,
+            ],
+        )?;
     }
-    attn_flash_fp16(
-        run,
-        ctx,
-        run.state.layout().kv.capacity,
-        [
-            run.state.kv_plane(ctx.ord, Plane::K)?,
-            run.state.kv_plane(ctx.ord, Plane::V)?,
-        ],
+    let a = &run.model.geometry.attn;
+    kv_hadamard::finish_attn_out(
+        ctx.launch.ctx,
+        ctx.launch.stream,
+        run.state.kv_transform(),
+        ctx.ord,
+        run.rows.m(),
+        a.heads_q,
+        a.head_dim,
+        a.ld,
+        run.v(ChunkSlot::AttnOut)?,
+        run.v(ChunkSlot::ProjA)?,
     )
 }
 
@@ -2371,7 +2422,7 @@ fn attn_flash_segmented(
             q_tile: CPF_ATTN_Q_TILE,
             scale: g.attn.scale,
             q,
-            proj: Some(proj),
+            proj: (!run.state.kv_transform().uses_hadamard()).then_some(proj),
             sinks: None,
             k_cache: staging.planes[0],
             v_cache: staging.planes[1],
@@ -2452,7 +2503,7 @@ pub(super) fn attn_flash_fp16(
             q_tile: CPF_ATTN_Q_TILE,
             scale: g.attn.scale,
             q: run.v(ChunkSlot::Q)?,
-            proj: Some(run.v(ChunkSlot::ProjA)?),
+            proj: (!run.state.kv_transform().uses_hadamard()).then_some(run.v(ChunkSlot::ProjA)?),
             sinks: None,
             k_cache,
             v_cache,

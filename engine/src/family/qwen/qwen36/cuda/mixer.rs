@@ -32,6 +32,7 @@ use super::{
     state::{ResidentState, StepField},
     step_plan::{Slot, StepPlan},
 };
+use crate::family::decode_step::hadamard as kv_hadamard;
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::Plane;
@@ -648,47 +649,79 @@ impl<'a> Mixers<'a> {
                 k_norm,
                 pos,
                 status,
-            } => ctx.attn_prep(
-                stream,
-                AttnPrepCall {
-                    shape: attn_prep_shape(g, run.state.layout().kv.capacity),
-                    rope: RopeParams {
-                        eps: g.eps,
-                        rope_base: g.attn.rope_base,
+            } => {
+                ctx.attn_prep(
+                    stream,
+                    AttnPrepCall {
+                        shape: attn_prep_shape(g, run.state.layout().kv.capacity),
+                        rope: RopeParams {
+                            eps: g.eps,
+                            rope_base: g.attn.rope_base,
+                        },
+                        admit_pos: run.io.admit_pos,
+                        proj: self.view(proj)?,
+                        norms: Some((run.weights.raw(q_norm)?, run.weights.raw(k_norm)?)),
+                        k_cache: run.state.kv_plane(run.ordinal, Plane::K)?,
+                        v_cache: run.state.kv_plane(run.ordinal, Plane::V)?,
+                        q: self.view(q)?,
+                        pos: run.state.step_field(pos)?,
+                        status: run.state.step_field(status)?,
+                        inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
                     },
-                    admit_pos: run.io.admit_pos,
-                    proj: self.view(proj)?,
-                    norms: Some((run.weights.raw(q_norm)?, run.weights.raw(k_norm)?)),
-                    k_cache: run.state.kv_plane(run.ordinal, Plane::K)?,
-                    v_cache: run.state.kv_plane(run.ordinal, Plane::V)?,
-                    q: self.view(q)?,
-                    pos: run.state.step_field(pos)?,
-                    status: run.state.step_field(status)?,
-                    inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
-                },
-            ),
+                )?;
+                kv_hadamard::apply_asym4_fp16_decode(
+                    ctx,
+                    stream,
+                    run.state.kv_transform(),
+                    run.ordinal,
+                    g.attn.heads_q,
+                    g.attn.heads_kv,
+                    g.attn.head_dim,
+                    run.state.layout().kv.capacity,
+                    self.view(q)?,
+                    run.state.kv_plane(run.ordinal, Plane::K)?,
+                    run.state.kv_plane(run.ordinal, Plane::V)?,
+                    run.state.step_field(pos)?,
+                    run.state.step_field(status)?,
+                )
+            }
             BlockOp::AttnDecode {
                 q,
                 proj,
                 part,
                 out,
                 kv_len,
-            } => ctx.attn_decode(
-                stream,
-                AttnDecodeCall {
-                    shape: attn_decode_shape(g, run.state.layout().kv.capacity),
-                    span: AttnSpan::FULL,
-                    split: AttnSplit::STAGE1,
-                    scale: g.attn.scale,
-                    q: self.view(q)?,
-                    proj: Some(self.view(proj)?),
-                    k_cache: run.state.kv_plane(run.ordinal, Plane::K)?,
-                    v_cache: run.state.kv_plane(run.ordinal, Plane::V)?,
-                    kv_len: run.state.step_field(kv_len)?,
-                    part: self.view(part)?,
-                    out: self.view(out)?,
-                },
-            ),
+            } => {
+                let tx = run.state.kv_transform();
+                ctx.attn_decode(
+                    stream,
+                    AttnDecodeCall {
+                        shape: attn_decode_shape(g, run.state.layout().kv.capacity),
+                        span: AttnSpan::FULL,
+                        split: AttnSplit::STAGE1,
+                        scale: g.attn.scale,
+                        q: self.view(q)?,
+                        proj: (!tx.uses_hadamard()).then_some(self.view(proj)?),
+                        k_cache: run.state.kv_plane(run.ordinal, Plane::K)?,
+                        v_cache: run.state.kv_plane(run.ordinal, Plane::V)?,
+                        kv_len: run.state.step_field(kv_len)?,
+                        part: self.view(part)?,
+                        out: self.view(out)?,
+                    },
+                )?;
+                kv_hadamard::finish_attn_out(
+                    ctx,
+                    stream,
+                    tx,
+                    run.ordinal,
+                    BLOCK_ROWS,
+                    g.attn.heads_q,
+                    g.attn.head_dim,
+                    g.attn.ld,
+                    self.view(out)?,
+                    self.view(proj)?,
+                )
+            }
             // The KV8 core of the Int8G32 mode: the rows entry writes the f32 k and v rows,
             // `kv8_append` quantizes them into the layer's code and scale planes, and the q8 decode
             // reads the planes back at the split the plan sized its partials with.
@@ -701,25 +734,40 @@ impl<'a> Mixers<'a> {
                 v_rows,
                 pos,
                 status,
-            } => ctx.attn_prep_rows(
-                stream,
-                AttnPrepRowsCall {
-                    shape: attn_prep_shape(g, run.state.layout().kv.capacity),
-                    rope: RopeParams {
-                        eps: g.eps,
-                        rope_base: g.attn.rope_base,
+            } => {
+                ctx.attn_prep_rows(
+                    stream,
+                    AttnPrepRowsCall {
+                        shape: attn_prep_shape(g, run.state.layout().kv.capacity),
+                        rope: RopeParams {
+                            eps: g.eps,
+                            rope_base: g.attn.rope_base,
+                        },
+                        admit_pos: run.io.admit_pos,
+                        proj: self.view(proj)?,
+                        norms: Some((run.weights.raw(q_norm)?, run.weights.raw(k_norm)?)),
+                        k_rows: self.view(k_rows)?,
+                        v_rows: self.view(v_rows)?,
+                        q: self.view(q)?,
+                        pos: run.state.step_field(pos)?,
+                        status: run.state.step_field(status)?,
+                        inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
                     },
-                    admit_pos: run.io.admit_pos,
-                    proj: self.view(proj)?,
-                    norms: Some((run.weights.raw(q_norm)?, run.weights.raw(k_norm)?)),
-                    k_rows: self.view(k_rows)?,
-                    v_rows: self.view(v_rows)?,
-                    q: self.view(q)?,
-                    pos: run.state.step_field(pos)?,
-                    status: run.state.step_field(status)?,
-                    inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
-                },
-            ),
+                )?;
+                kv_hadamard::rotate_qkv_rows(
+                    ctx,
+                    stream,
+                    run.state.kv_transform(),
+                    run.ordinal,
+                    BLOCK_ROWS,
+                    g.attn.heads_q,
+                    g.attn.heads_kv,
+                    g.attn.head_dim,
+                    self.view(q)?,
+                    self.view(k_rows)?,
+                    self.view(v_rows)?,
+                )
+            }
             BlockOp::Kv8Append {
                 k,
                 v,
@@ -757,8 +805,10 @@ impl<'a> Mixers<'a> {
                         view.buffer()
                             .range(view.offset() + at * F32, kv_width * F32)
                     };
-                    ctx.kv8_append(
+                    kv_hadamard::append_kv8_or_int4_decode(
+                        ctx,
                         stream,
+                        run.state.kv_transform(),
                         kv8_shape(g, run.state.layout().kv.capacity),
                         Kv8Data {
                             k: slice(k, k_at)?,
@@ -835,6 +885,7 @@ impl<'a> Mixers<'a> {
                     // The authoritative dense call, verbatim: the pre-launch bypass and the
                     // post-refusal fallback share it (R2).
                     let dense = || {
+                        let tx = run.state.kv_transform();
                         ctx.attn_decode_q8(
                             stream,
                             AttnDecodeQ8Call {
@@ -843,7 +894,7 @@ impl<'a> Mixers<'a> {
                                 split,
                                 scale: g.attn.scale,
                                 q: self.view(q)?,
-                                proj: Some(self.view(proj)?),
+                                proj: (!tx.uses_hadamard()).then_some(self.view(proj)?),
                                 k_codes: run.state.kv_plane(run.ordinal, k_codes)?,
                                 k_scales: run.state.kv_plane(run.ordinal, k_scales)?,
                                 v_codes: run.state.kv_plane(run.ordinal, v_codes)?,
@@ -852,6 +903,18 @@ impl<'a> Mixers<'a> {
                                 part: self.view(part)?,
                                 out: self.view(out)?,
                             },
+                        )?;
+                        kv_hadamard::finish_attn_out(
+                            ctx,
+                            stream,
+                            tx,
+                            run.ordinal,
+                            BLOCK_ROWS,
+                            g.attn.heads_q,
+                            g.attn.head_dim,
+                            g.attn.ld,
+                            self.view(out)?,
+                            self.view(proj)?,
                         )
                     };
                     // R2: the sparse chain replaces the dense call only when the resources

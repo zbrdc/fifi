@@ -92,6 +92,11 @@ fn kv_quality_leg() {
         "q8" => KvMode::Int8G32,
         other => panic!("KVQ_KV is f16|q8, not {other}"),
     };
+    let kv_transform = match std::env::var("KVQ_HADAMARD") {
+        Ok(raw) => crate::family::kv_format::KvTransform::parse(&raw).expect("KVQ_HADAMARD"),
+        Err(std::env::VarError::NotPresent) => crate::family::kv_format::KvTransform::None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("KVQ_HADAMARD is not valid UTF-8"),
+    };
     let run = Run::from_env().expect("run");
     let projector = CudaProjector::new().expect("projector");
     let model = open_qwen3_6_35b_a3b(
@@ -117,7 +122,10 @@ fn kv_quality_leg() {
         .device;
     let layout_kind = weights.layout().expect("layout kind");
     let free_after_load = projector.memory_info().expect("memory").free;
-    println!("kvq kv={:?} free after load {free_after_load}", kv);
+    println!(
+        "kvq kv={:?} hadamard={:?} free after load {free_after_load}",
+        kv, kv_transform
+    );
     let options = StepOptions {
         kv_mode: kv,
         context_tokens: run.context + CHUNK_ROWS as usize,
@@ -132,6 +140,10 @@ fn kv_quality_leg() {
         let mut step =
             QwenResidentStep::new(projector.context(), &res, &weights, &options, rules())
                 .expect("step");
+        if kv_transform != crate::family::kv_format::KvTransform::None {
+            step.set_kv_transform(kv_transform)
+                .expect("set_kv_transform");
+        }
         run_window(&mut step, kv, free_after_load, &run, window)
             .unwrap_or_else(|e| panic!("window {}: {e:?}", window.0));
     }
