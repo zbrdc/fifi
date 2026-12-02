@@ -28,10 +28,12 @@
 //! in the fixed tree order of `tree8` with two `hadd_ps` and one lane add, so the result
 //! is bitwise the scalar one.
 //!
-//! The opt-in `FIFI_CPU_Q8G_F16C=1` path converts the two weight scales together with F16C.
-//! It requires both AVX2 and F16C; the default AVX2 path and non-AVX2 scalar fallback remain.
-//! Both paths inline the same integer dot and fixed float reduction. Binary16 conversion is
-//! exact, including signed zero, subnormals and quieted NaN payloads (exhaustively tested).
+//! On x86_64 CPUs that report both AVX2 and F16C, the `FIFI_CPU_Q8G_F16C` path converts the
+//! two weight scales together with F16C by default (`rollback_default_on`; `0`/`false`/`off`/`no`
+//! or any unrecognized value rolls back to the software binary16 path, and non-F16C CPUs stay
+//! on software conversion). Both paths inline the same integer dot and fixed float reduction.
+//! Binary16 conversion is exact, including signed zero, subnormals and quieted NaN payloads
+//! (exhaustively tested across all 65,536 encodings).
 //!
 //! Residual obligations: at most 8 unsafe blocks (the original five, two feature-specific
 //! entries into the shared dot and the exhaustive F16C test), each with a SAFETY proof comment
@@ -166,15 +168,16 @@ mod imp {
         }
     }
 
-    fn f16c_enabled() -> bool {
+    /// `FIFI_CPU_Q8G_F16C` rolls hardware F16C binary16 scale conversion back through the
+    /// shared fail-safe switch (`env_switch::rollback_default_on`): absent uses hardware F16C
+    /// whenever the CPU reports F16C; explicit `0`/`false`/`off`/`no` (or any unrecognized
+    /// value, with a one-time warning) rolls back to software binary16 conversion. Both paths
+    /// are pinned bit-equal across all 65,536 binary16 patterns.
+    pub(crate) fn f16c_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| {
-            let enabled = std::env::var("FIFI_CPU_Q8G_F16C").as_deref() == Ok("1")
-                && std::is_x86_feature_detected!("f16c");
-            if enabled {
-                eprintln!("cpu-q8g: F16C scale conversion enabled");
-            }
-            enabled
+            std::is_x86_feature_detected!("f16c")
+                && crate::env_switch::rollback_default_on("FIFI_CPU_Q8G_F16C")
         })
     }
 
@@ -369,7 +372,6 @@ mod imp {
     }
 }
 
-/// Test-only re-export of the forced-path dot so the q8g sweep (a sibling
-/// module's tests) can force both paths.
+/// Test-only re-exports so sibling q8g tests can force paths and verify F16C switch state.
 #[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) use imp::q4k_q8g_row_dot_forced;
+pub(crate) use imp::{f16c_enabled, q4k_q8g_row_dot_forced};

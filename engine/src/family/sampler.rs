@@ -1340,9 +1340,14 @@ fn greedy_token(logits: &[f32], blocks: bool) -> Result<u32, EngError> {
     }
 }
 
+/// `FIFI_CPU_GREEDY_BLOCKS` rolls the 256-value blocked argmax scan back to scalar scan
+/// through the shared fail-safe switch (`env_switch::rollback_default_on`): absent uses
+/// [`checked_block_argmax`] for vocabularies >= 256 (bitwise-identical to `check_logits` +
+/// `argmax` on finite, tied, signed-zero, and non-finite rows); explicit `0`/`false`/`off`/`no`
+/// (or any unrecognized value, with a one-time warning) rolls back to the scalar scan.
 fn host_greedy_blocks_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FIFI_CPU_GREEDY_BLOCKS").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CPU_GREEDY_BLOCKS"))
 }
 
 /// Independent lanes let the compiler vectorize each block. Tracking the first block
@@ -2482,6 +2487,79 @@ mod tests {
         assert_eq!(
             super::checked_block_argmax(&[]).unwrap_err(),
             check_logits(&[]).unwrap_err()
+        );
+    }
+
+    #[test]
+    fn greedy_blocks_default_on_and_fail_safe_rollback() {
+        const CHILD_ENV: &str = "FIFI_GREEDY_BLOCKS_CHILD_OUT";
+        const CASE: &str =
+            "family::sampler::tests::greedy_blocks_default_on_and_fail_safe_rollback";
+
+        if let Some(out_path) = std::env::var_os(CHILD_ENV) {
+            let enabled = super::host_greedy_blocks_enabled();
+            let mut row = vec![-2.0_f32; 520];
+            row[10] = 7.0;
+            row[255] = 7.0;
+            row[300] = 7.0;
+            let picked = Sampler::greedy().sample(&row).unwrap();
+            let mut bad = vec![0.0_f32; 257];
+            bad[256] = f32::NAN;
+            let rejected = Sampler::greedy().sample(&bad).is_err();
+            std::fs::write(out_path, format!("{enabled}:{picked}:{rejected}")).unwrap();
+            return;
+        }
+
+        let run_child = |setting: Option<&str>| -> (String, String) {
+            let out_path = std::env::temp_dir().join(format!(
+                "fifi-greedy-blocks-{}-{}.txt",
+                std::process::id(),
+                setting.unwrap_or("unset")
+            ));
+            let _ = std::fs::remove_file(&out_path);
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", CASE, "--test-threads", "1", "--nocapture"])
+                .env(CHILD_ENV, &out_path)
+                .env_remove("FIFI_CPU_GREEDY_BLOCKS");
+            if let Some(v) = setting {
+                cmd.env("FIFI_CPU_GREEDY_BLOCKS", v);
+            }
+            let output = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(
+                output.status.success(),
+                "greedy-blocks child {setting:?} failed: {}\nstderr:\n{stderr}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let body = std::fs::read_to_string(&out_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&out_path);
+            (body.trim().to_owned(), stderr)
+        };
+
+        for setting in [None, Some("1"), Some("true"), Some("on")] {
+            let (body, stderr) = run_child(setting);
+            assert_eq!(body, "true:10:true", "setting {setting:?}");
+            assert!(
+                stderr.is_empty(),
+                "unexpected stderr for {setting:?}: {stderr:?}"
+            );
+        }
+        for setting in [Some("0"), Some("off"), Some("false"), Some("no")] {
+            let (body, stderr) = run_child(setting);
+            assert_eq!(body, "false:10:true", "rollback setting {setting:?}");
+            assert!(
+                stderr.is_empty(),
+                "unexpected stderr for {setting:?}: {stderr:?}"
+            );
+        }
+        let (body, stderr) = run_child(Some("bogus"));
+        assert_eq!(
+            body, "false:10:true",
+            "fail-safe rollback for invalid value"
+        );
+        assert!(
+            stderr.contains("FIFI_CPU_GREEDY_BLOCKS"),
+            "expected rollback warning on invalid value, got: {stderr:?}"
         );
     }
 

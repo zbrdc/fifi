@@ -828,6 +828,144 @@ fn narrow_default_matches_forced_wide_over_random_sweep() {
     }
 }
 
+/// Seeded random sweep comparing the default-on F16C scale conversion path against explicit
+/// `FIFI_CPU_Q8G_F16C=0` rollback and invalid-value fail-safe rollback across separate child
+/// processes (because the selector caches once per process). Both paths convert every binary16
+/// encoding identically and run the same integer dot and tree8 float reduction, so the digests
+/// must match bit for bit.
+#[test]
+fn f16c_default_matches_rollback_over_random_sweep() {
+    if DotBackend::detect() == DotBackend::scalar() {
+        return;
+    }
+    let digest_of = || {
+        let mut lcg = Lcg(0x9E37_79B9_7F4A_7C15);
+        let mut row = vec![0u8; Q4K_BLOCK_BYTES * 2];
+        let mut xq = Q8gRow::zeros(Q4K_BLOCK_VALUES * 2).unwrap();
+        let groups = (Q4K_BLOCK_VALUES * 2) / GROUP;
+        let mut hasher = [0u64; 2];
+        for _ in 0..400 {
+            for b in &mut row {
+                *b = (lcg.next() >> 24) as u8;
+            }
+            // Keep block scales finite so f32 bit digests are deterministic across NaN payloads.
+            for blk in 0..2 {
+                let off = blk * Q4K_BLOCK_BYTES;
+                row[off + 1] &= 0x7b;
+                row[off + 3] &= 0x7b;
+            }
+            for g in 0..groups {
+                xq.d[g] = ((lcg.next() % 2001) as f32 - 1000.0) / 1_000_000.0;
+                for q in &mut xq.q[g * GROUP..(g + 1) * GROUP] {
+                    *q = (lcg.next() >> 45) as i8;
+                }
+                xq.s[g] = xq.q[g * GROUP..(g + 1) * GROUP]
+                    .iter()
+                    .map(|&q| i32::from(q))
+                    .sum();
+            }
+            let dot = q4k_q8g_row_dot_dispatch_test(&row, &xq);
+            hasher[0] = hasher[0]
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(u64::from(dot.to_bits()));
+            hasher[1] ^= u64::from(dot.to_bits()).rotate_left(13);
+        }
+        format!("{hasher:016x?}")
+    };
+
+    if let Some(reply) = std::env::var_os("Q8G_F16C_SWEEP_REPLY") {
+        let digest = digest_of();
+        #[cfg(target_arch = "x86_64")]
+        let active = crate::kernels::expert_cpu_avx2::f16c_enabled();
+        #[cfg(not(target_arch = "x86_64"))]
+        let active = false;
+        std::fs::write(reply, format!("{active}:{digest}")).unwrap();
+        return;
+    }
+
+    let case = "kernels::expert_cpu_q8g::tests::f16c_default_matches_rollback_over_random_sweep";
+    let run_child = |value: Option<&str>| -> (bool, String, String) {
+        let reply = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::current_dir().unwrap())
+            .join(format!(
+                "q8g-f16c-sweep-{}-{}.txt",
+                std::process::id(),
+                value.unwrap_or("unset")
+            ));
+        let _ = std::fs::remove_file(&reply);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", case, "--test-threads", "1", "--nocapture"])
+            .env("Q8G_F16C_SWEEP_REPLY", &reply)
+            .env_remove("FIFI_CPU_Q8G_F16C");
+        if let Some(v) = value {
+            cmd.env("FIFI_CPU_Q8G_F16C", v);
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            output.status.success(),
+            "f16c child {value:?} failed: {}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let body = std::fs::read_to_string(&reply).unwrap_or_default();
+        let _ = std::fs::remove_file(&reply);
+        let (flag, digest) = body
+            .trim()
+            .split_once(':')
+            .expect("child reply must be <active>:<digest>");
+        (flag == "true", digest.to_owned(), stderr)
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let host_has_f16c = std::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    let host_has_f16c = false;
+
+    let (default_active, default_digest, default_stderr) = run_child(None);
+    assert_eq!(
+        default_active, host_has_f16c,
+        "unset FIFI_CPU_Q8G_F16C must match host F16C capability"
+    );
+    assert!(
+        default_stderr.is_empty(),
+        "default-on FIFI_CPU_Q8G_F16C must not emit stderr noise, got: {default_stderr:?}"
+    );
+    for (setting, expect_active) in [
+        (Some("1"), host_has_f16c),
+        (Some("true"), host_has_f16c),
+        (Some("0"), false),
+        (Some("off"), false),
+        (Some("bogus"), false),
+    ] {
+        let (active, digest, stderr) = run_child(setting);
+        assert_eq!(
+            active, expect_active,
+            "unexpected F16C active state for FIFI_CPU_Q8G_F16C={setting:?}"
+        );
+        assert_eq!(
+            digest, default_digest,
+            "FIFI_CPU_Q8G_F16C={setting:?} diverged from default digest"
+        );
+        if setting == Some("bogus") && host_has_f16c {
+            assert!(
+                stderr.contains("FIFI_CPU_Q8G_F16C"),
+                "expected fail-safe rollback warning for invalid value, got: {stderr:?}"
+            );
+        }
+    }
+}
+
+fn q4k_q8g_row_dot_dispatch_test(row: &[u8], xq: &Q8gRow) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::kernels::expert_cpu_avx2::q4k_q8g_row_dot(row, xq)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        q4k_q8g_row_dot_scalar(row, xq)
+    }
+}
+
 /// Both dot paths FORCED and compared bit for bit: a vacuous comparison
 /// (wide with wide, which happens if the kernel default never flips) cannot
 /// pass here. Random full-range rows and quantized activations through
@@ -1341,7 +1479,10 @@ fn rounded_fp16_policy_pins_ties_subnormals_underflow_saturation_and_overflow() 
     assert_eq!(fast_out.s, ref_out.s);
 
     // g0: zero group
-    assert_eq!((rounded.d[0].to_bits(), rounded.s[0]), (0.0f32.to_bits(), 0));
+    assert_eq!(
+        (rounded.d[0].to_bits(), rounded.s[0]),
+        (0.0f32.to_bits(), 0)
+    );
     assert!(rounded.q[..GROUP].iter().all(|&q| q == 0));
 
     // g1: exact ties-to-even (vs legacy ties-away)
@@ -1380,10 +1521,17 @@ fn rounded_fp16_policy_pins_ties_subnormals_underflow_saturation_and_overflow() 
 
     // g3: subnormal fp16 scale stays nonzero and clamps to +-127
     assert!(rounded.d[3] > 0.0 && rounded.d[3] < f32::from_bits(0x3880_0000));
-    assert!(rounded.q[3 * GROUP..4 * GROUP].iter().all(|&q| q.abs() == 127));
+    assert!(
+        rounded.q[3 * GROUP..4 * GROUP]
+            .iter()
+            .all(|&q| q.abs() == 127)
+    );
 
     // g4: underflow below smallest fp16 subnormal zeroes the group
-    assert_eq!((rounded.d[4].to_bits(), rounded.s[4]), (0.0f32.to_bits(), 0));
+    assert_eq!(
+        (rounded.d[4].to_bits(), rounded.s[4]),
+        (0.0f32.to_bits(), 0)
+    );
     assert!(rounded.q[4 * GROUP..5 * GROUP].iter().all(|&q| q == 0));
 
     // g5: extreme finite overflow stays finite and produces saturated +-127 codes

@@ -50,7 +50,11 @@ Read by `enginesrv serve` when `--model` is a name, and by the model page of the
 | --- | --- | --- |
 | `FIFI_MLX_AUTO_BUDGET` | off, on for Inkling | `1` sizes prefill from Metal's recommended working set at startup for one MLX model per server. `0` opts out for Inkling unless a ceiling is set. |
 | `FIFI_MLX_WORKING_SET_MIB` | unset | Positive integer ceiling for an MLX memory budget, in MiB. Caps the budget at the lowest of host budget, Metal working set, and this value. |
-| `FIFI_INKLING2_MINI_MLX` | off | Set to `1` for experimental [Inkling 2 Mini text serving](../how-to/inkling.md) on Apple Silicon. |
+| `FIFI_INKLING2_MINI_MLX` | on | Unset or `1` enables the Apple Silicon MLX fallback for [Inkling 2 Mini text serving](../how-to/inkling.md) when native Metal is not selected (`0` disables). |
+| `FIFI_Q36_METAL` | automatic | Native Metal serving for Qwen3.6-35B-A3B on Apple Silicon: automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 262,144` context); `0` rolls back to MLX, `1` opts in on other Apple Silicon SKUs or contexts. |
+| `FIFI_MELLUM_METAL` | automatic | Native Metal serving for Mellum 2.1 on Apple Silicon: automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 32,768` context); `0` rolls back to MLX, `1` opts in above 32K or on other SKUs. |
+| `FIFI_INKLING2_MINI_METAL` | automatic | Native Metal serving for Inkling 2 Mini safetensors on Apple Silicon: automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 262,144` F16 context); `0` rolls back to MLX, `1` opts in above 256K or on other SKUs. |
+| `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE` | automatic | Native Metal prefix reuse for Inkling 2 Mini: automatic default-on inside the qualified M4 Max `<= 262,144` envelope when `prefix_reuse` is enabled; `0` disables, `1` opts in outside the envelope. |
 | `FIFI_Q36_MLX_DISK_EXPERTS` | automatic | Where Qwen3.6 keeps routed experts (`1` forces disk streaming, `0` forces residency, unset chooses automatically from the budget). |
 | `Q36_CACHE_LIMIT` | none | Fallback for `cache_limit_bytes`, in bytes. |
 | `Q36_FUSED_PREFILL` | on | Fused kernels for prompt processing (`0`, `false`, `off`, or `no` turn them off). |

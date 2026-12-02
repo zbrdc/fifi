@@ -40,8 +40,8 @@ For supported user-facing variables, see [Environment variables](environment.md)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FIFI_CPU_GREEDY_BLOCKS` | off | `1` scans host logits in 256-value blocks for greedy sampling. Other values use scalar scan. |
-| `FIFI_CPU_Q8G_F16C` | off | `1` runs the AVX2 CPU expert inner dot product in half precision via F16C when supported. |
+| `FIFI_CPU_GREEDY_BLOCKS` | on | Default on (`rollback_default_on`): scans host logits >= 256 values in 256-value blocks for greedy sampling (bitwise-identical argmax, lowest-index ties, and non-finite rejection). Set `0`/`false`/`off`/`no` (or any unrecognized value) to roll back to scalar scan. Read once per process. |
+| `FIFI_CPU_Q8G_F16C` | on with AVX2 + F16C | Default on when the x86_64 CPU reports AVX2 and F16C (`rollback_default_on`): converts Q4_K binary16 block scales via hardware F16C (bit-identical across all 65,536 binary16 patterns). Set `0`/`false`/`off`/`no` (or any unrecognized value) to roll back to software scale conversion. Read once per process. |
 | `FIFI_CPU_Q8G_FAST_QUANT` | on with AVX2 | `1`/`true`/`on` keep integer magnitude reduction for Q8g CPU quantization. Other values fall back to reference. |
 | `FIFI_CPU_Q8G_NARROW_SUM` | on with AVX2 | `1`/`true`/`on` accumulate eight Q4_K x Q8g products in 16-bit lanes before widening. Other values use widened sums. |
 | `ENGINESRV_SHADOW_BLOCK_LCP` | off (switch) | Read-only observation for the request log: reports the longest common prefix the saved block checkpoint would match. |
@@ -158,8 +158,8 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_FLINT_MLX_ASYNC_CHAIN` | on | Evaluates Flint decode work in 4-layer chains. |
 | `FIFI_FLINT_MLX_COALESCE_RESIDUAL` | on | Merges residual updates of a decode step. |
 | `FIFI_FLINT_MLX_DECODE_ATTN` | on | Uses fused MLX attention kernel for one-token decoding. |
-| `FIFI_FLINT_MLX_EXPERT_PIPELINE` | off | Submits shared expert to Metal before CPU reads routed expert slices. |
-| `FIFI_FLINT_MLX_EXPERT_READ_RUNS` | off | `1` or `prefill` combines consecutive expert slices into one read. |
+| `FIFI_FLINT_MLX_EXPERT_PIPELINE` | automatic | Follows disk-backed staging (`staging.overlap \|\| staging.read_runs`) when unset; `1` forces submitting shared expert to Metal before CPU reads routed expert slices, any other value forces off. |
+| `FIFI_FLINT_MLX_EXPERT_READ_RUNS` | automatic | Follows disk-backed staging (`prefill` when `staging.read_runs` is active, else `off`) when unset; `1` or `prefill` combines consecutive expert slices into one read, `0` disables. |
 | `FIFI_FLINT_EXPERT_TIMING` | off | `1` prints `flint_expert_timing` JSON per disk-backed expert forward (qualification builds). |
 | `FIFI_FLINT_EXPERT_TRACE` | off | `1` prints `flint_expert_access` JSON per disk-backed expert stage (qualification builds). |
 | `FIFI_FLINT_MLX_RING_VIEW` | on | Reads full-attention KV cache as one ring view instead of concatenating each step. |
@@ -187,8 +187,8 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_INKLING2_MINI_GGUF_MLX` | on | `0` disables GGUF serving on Apple Silicon native MLX. |
 | `FIFI_INKLING_ATTN_CPU_WORKERS` | `4` | Attention projection CPU worker count on Apple Silicon. |
 | `FIFI_INKLING_PREFILL_ROWS` | `1` | Prompt prefill rows per step on Apple Silicon safetensors (`1` or `4`). |
-| `FIFI_INKLING_MMAP_DENSE` | `1` | `0` disables mmap for dense weights on Apple Silicon benchmarks. |
-| `FIFI_INKLING_FILE_CACHE_ONLY` | `1` | `0` disables file-cache-only staging on Apple Silicon benchmarks. |
+| `FIFI_INKLING_MMAP_DENSE` | off | `1` opts into mmap for dense weights on Apple Silicon benchmarks (kept opt-in to avoid uncontrolled OS page-cache contention). |
+| `FIFI_INKLING_FILE_CACHE_ONLY` | off | `1` opts into file-cache-only staging on Apple Silicon benchmarks (kept opt-in). |
 | `FIFI_INKLING_COMPONENT_TIMING` | off | `1` logs CPU, Metal, and logical dense I/O phase counters. |
 | `FIFI_INKLING_ROUTE_TRACE` | off | `1` logs ordered expert selections, plane sizes, and cache counters per visit. |
 | `FIFI_INKLING_GGUF_SEGMENTED_LRU` | on | `0` switches Apple Silicon GGUF Metal expert cache from segmented LRU to plain LRU. |
@@ -246,6 +246,35 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_INKLING_DSPARK_GROUPED_PREFILL` | off | `1` captures target features during grouped prompt prefill. |
 | `FIFI_INKLING_CUDA_GROUPED_VERIFY` | off | `1` checks multiple DSpark draft rows per visit on CUDA. |
 | `FIFI_INKLING_DSPARK_ADAPTIVE_DRAFT` | off | `1` adjusts DSpark draft width dynamically after rejections or accepts. |
+
+## Generalized resource virtualization and capability-scoped defaults
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FIFI_PROGRESSIVE_KV` | on (qualified Inkling 2 partial-fit); off (other families) | Tri-state progressive physical KV growth (`1`/`true`/`on` opts in, `0`/`false`/`off`/`no` disables). Auto-enabled on qualified Inkling 2 partial-fit loads; shared `LoopStep` families stay opt-in pending qualification. Sub-knobs: `FIFI_PROGRESSIVE_KV_INIT_TOKENS` (`16384`), `FIFI_PROGRESSIVE_KV_STEP_TOKENS` (`0`/doubling), `FIFI_PROGRESSIVE_KV_CONTRACT_ON_RESET` (`0`). |
+| `FIFI_MOE_EVICT` | on (qualified Inkling 2 partial-fit); off (Qwen3.6/Raon-1) | Dynamic MoE expert eviction for KV headroom. Conditional default-on on Inkling 2 partial-fit CUDA loads; opt-in on Qwen3.6 and Raon-1. Sub-knobs: `FIFI_MOE_EVICT_POLICY` (`static` default; `lru`, `decayed_lfu`, `phase_aware`, `cost_aware` opt-in), `FIFI_MOE_EVICT_ASYNC_STAGE` (default `1` on; `0` forces synchronous E2 fallback), `FIFI_MOE_EVICT_UNIFIED_COST` (`0` default; `1` enables `ResourceCostEstimator` overlap/disruption gating with `CostAware`), `FIFI_MOE_EVICT_SWAP_INTERVAL` (`4` epochs), `FIFI_MOE_EVICT_MAILBOX` (`0`), `FIFI_MOE_EVICT_MAX_PCT`, `FIFI_MOE_EVICT_MAX_LAYERS_PCT`, `FIFI_MOE_EVICT_DECODE_BUDGET_US`, `FIFI_MOE_EVICT_PREFILL_BUDGET_MIB_PER_K`, `FIFI_MOE_EVICT_SWAP_MIN_DWELL`, `FIFI_MOE_EVICT_SWAP_RATIO`, `FIFI_MOE_EVICT_MAX_SWAPS`, `FIFI_MOE_HEAT_TELEMETRY`. |
+| `FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED` | off | Diagnostic opt-in (`0` or `1`) for unranked cold-boot expert eviction to fit `token_embd.weight` for CUDA Graph replay on Raon-1. Kept permanently default-off: RTX 3090 measurement showed cold-boot miss penalties (`+6 ms/tok`) outweigh CUDA Graph savings (`~1 ms/tok`). |
+| `FIFI_PHASE_RESIDENCY` | off | Opt-in prefill/decode phase-aware residency arbitrage (`Arm J`, `0` or `1`). Sub-knobs: `FIFI_PHASE_RESIDENCY_MARGIN`, `FIFI_PHASE_RESIDENCY_MIN_GAIN_MS`, `FIFI_PHASE_RESIDENCY_DWELL`, `FIFI_PHASE_RESIDENCY_PRESEED_FRACTION`. |
+| `FIFI_HONEYCOMB_SESSION_PARK` | `auto` (qualified discrete Ampere+ Qwen3.6 / Raon-1); `off` (other hosts/families) | Honeycomb multi-tier session parking (`off`, `auto`, `eager`). Sub-knobs: `FIFI_HONEYCOMB_PARK_BUDGET_MIB`, `FIFI_HONEYCOMB_NVME_DIR`, `FIFI_HONEYCOMB_NVME_MAX_MIB`, `FIFI_HONEYCOMB_LOW_WM_PCT`, `FIFI_HONEYCOMB_HIGH_WM_PCT`, `FIFI_HONEYCOMB_IDLE_TIMEOUT_MS`. |
+| `FIFI_SEMANTIC_GDN_ANCHORS` | follows `FIFI_HONEYCOMB_SESSION_PARK` when implied | Enables R5 semantic DeltaNet anchors for session parking (`0` disables explicitly). Sub-knobs: `FIFI_GDN_ANCHOR_MAX_ENTRIES`, `FIFI_GDN_ANCHOR_BUDGET_MIB`, `FIFI_GDN_ANCHOR_MAX_PER_LINEAGE`. |
+| `FIFI_HONEYCOMB_COALESCE` | off | Opt-in concurrent prefill coalescing for identical prompt prefixes (`1` arms; `FIFI_HONEYCOMB_COALESCE_MIN_TOKENS` sets minimum prefix length). |
+| `FIFI_HONEYCOMB_GPU_COW` | off | Opt-in Honeycomb GPU copy-on-write physical KV8 block sharing on Bolt global attention layers (`0`/`off`, `1`/`on`). |
+| `FIFI_RAON_POOLED_SESSIONS` | automatic | Capability-scoped pooled multi-session serving on Raon-1 CUDA: auto-enables `Pooled + Auto + R5` on qualified `>= 20 GiB` discrete Ampere+ devices when post-weight VRAM preserves full single-session ceiling; falls back to serial/`Off` on smaller cards. `0`/`off` forces serial, `1`/`on` forces pooled. Companion knobs: `FIFI_RAON_MAX_SEQS`, `FIFI_RAON_MAX_CONTEXT`. |
+| `FIFI_KV_DISK_COST_GATE` | on | Default on (`rollback_default_on`): skips NVMe KV disk reads when predicted restore time exceeds cold-prefill cost. Set `0`/`false`/`off`/`no` to force reads. |
+| `FIFI_ASYNC_DISK_PROMOTE` | on | Default on (`rollback_default_on`): overlaps asynchronous NVMe prefix restore with serving. Set `0`/`false`/`off`/`no` for synchronous rollback. Companion: `FIFI_ASYNC_DISK_MAX_READERS` (auto-clamped to `1` below 250 MiB/s probe rate). |
+| `FIFI_STEP_PINNED_STAGE` | on | Default on: bounded double-buffered pinned host staging for shared `LoopStep` snapshot export/import (`0`/`false`/`off`/`no` for pageable A/B). |
+| `FIFI_MLX_CANONICAL_SNAPSHOT` | on (Apple Silicon MLX) | Default on: canonical `step-state-v2` MLX disk snapshots (`0`/`false`/`off`/`no` restores v1). |
+| `FIFI_MLX_INCREMENTAL_SNAPSHOT` | on (Apple Silicon MLX) | Default on: incremental `PageChunk` framed MLX disk snapshots (`0`/`false`/`off`/`no` restores whole-layer `Pages`). |
+| `FIFI_MLX_ADAPT_EXPERT_CACHE` | off | Opt-in (`1`) macOS Metal memory-pressure listener that shrinks disposable MLX host expert caches downward under OS pressure. |
+| `FIFI_COST_MODEL_SHADOW` | off | Diagnostic opt-in (`1`) shadow-mode telemetry comparing predicted vs observed NVMe/prefill/eviction costs (`F3d`). |
+| `FIFI_METAL_INKLING_KV_FORMAT` | `f16` | Global KV format for Inkling 2 Mini native Metal (`f16`, `int8`, `auto`). `f16` is default-on through 256K on M4 Max; `int8`/`auto` for 512K stays opt-in pending qualification. |
+| `FIFI_METAL_INKLING_BATCH`, `FIFI_METAL_INKLING_FUSED_MOE`, `FIFI_METAL_INKLING_GROUPED_MOE`, `FIFI_METAL_INKLING_TILED_REL_ATTN`, `FIFI_METAL_INKLING_RESIDENT_DECODE`, `FIFI_METAL_INKLING_RESIDENT_PREFILL`, `FIFI_METAL_FUSED_MOE_SWIGLU` | on | Qualified native Metal Inkling and shared-step kernel paths (`0`/non-enable rolls back individually). |
+| `FIFI_METAL_ANE` | off | Opt-in (`1`) measurement-gated Apple Neural Engine + Metal co-execution for MoE shared experts (`32..=64` prefill rows). |
+| `FIFI_CUDA_ATTN_PREFILL_Q8_FA2`, `FIFI_CUDA_GEMM_Q_SUB256`, `FIFI_CUDA_NVFP4_MMID_FAST` | on (`sm_86`); opt-in (`sm_80+` other) | Capability-scoped Ampere CUDA prefill kernels: automatic default-on on qualified `sm_86`, explicit `1` opts in on other `sm_80+` devices, `0` rolls back everywhere. |
+| `FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST` | on | Default on: L2 `evict_first` hint for single-N-tile `gemm_q` dense weight loads (`0` rolls back to normal L2 policy). |
+| `FIFI_WIDE_PREFILL` | on (device-gated) | Default on: wide CUDA prefill attention on eligible devices (`0`/`off` disables). |
+| `FIFI_CUDA_REL_TILE_V2` | off | Experimental (`1`) v2 tiled relative-attention prefill kernel on CUDA. |
+| `FIFI_BOLT_DECODE_GRAPH` | off | Opt-in (`1`/`on`; `0`/`off` disarms) single-token CUDA graph capture for Gemma 4 Bolt decode. |
 
 ## Test harnesses
 
