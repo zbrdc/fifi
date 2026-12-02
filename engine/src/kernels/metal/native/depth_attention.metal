@@ -277,20 +277,28 @@ kernel void depth_attention_copy(device const uint *src [[buffer(0)]],
   dst[i] = src[i];
 }
 
-// Fused cross-pass controller apply + RMS norm with gamma:
+// Fused cross-pass controller apply + RMS norm with gamma (multi-row via pos.y):
 //   v[i] = (x[i] - tanh(forget[i]) * x[i]) + tanh(gain[i]) * msg[i]
 //   out[i] = v[i] * rsqrt(mean(v^2) + eps) * gamma[i]
-kernel void depth_attention_control_norm(device const float *x [[buffer(0)]],
-                                         device const float *msg [[buffer(1)]],
-                                         device const float *gain [[buffer(2)]],
-                                         device const float *forget [[buffer(3)]],
+kernel void depth_attention_control_norm(device const float *x_base [[buffer(0)]],
+                                         device const float *msg_base [[buffer(1)]],
+                                         device const float *gain_base [[buffer(2)]],
+                                         device const float *forget_base [[buffer(3)]],
                                          device const float *gamma [[buffer(4)]],
-                                         device float *out [[buffer(5)]],
+                                         device float *out_base [[buffer(5)]],
                                          device float *health [[buffer(6)]],
                                          constant NormParams &p [[buffer(7)]],
+                                         uint2 pos [[thread_position_in_grid]],
                                          uint t [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[kGroups];
   threadgroup uint inv[kGroups];
+
+  const size_t row_off = size_t(pos.y) * size_t(p.width);
+  device const float *x = x_base + row_off;
+  device const float *msg = msg_base + row_off;
+  device const float *gain = gain_base + row_off;
+  device const float *forget = forget_base + row_off;
+  device float *out = out_base + row_off;
 
   int invalid = 0;
   float sum = 0.0f;
@@ -319,5 +327,33 @@ kernel void depth_attention_control_norm(device const float *x [[buffer(0)]],
     invalid |= !isfinite(gm) || !isfinite(value);
   }
 
+  report(health, inv, invalid, t);
+}
+
+// Multi-row RMS norm + 2-way concatenation for controller gate input:
+//   dst[pos.y * 2 * width + 0..width]       = rms_norm(src_a[pos.y * width])
+//   dst[pos.y * 2 * width + width..2*width] = rms_norm(src_b[pos.y * width])
+// Dispatched with grid = [kThreads, rows, 2].
+kernel void depth_attention_norm_cat(device const float *src_a [[buffer(0)]],
+                                     device const float *src_b [[buffer(1)]],
+                                     device float *dst_base [[buffer(2)]],
+                                     device float *health [[buffer(3)]],
+                                     constant NormParams &p [[buffer(4)]],
+                                     uint3 pos [[thread_position_in_grid]],
+                                     uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[kGroups];
+  threadgroup uint inv[kGroups];
+
+  device const float *src =
+      (pos.z == 0u ? src_a : src_b) + size_t(pos.y) * size_t(p.width);
+  device float *dst =
+      dst_base + (size_t(pos.y) * 2u + size_t(pos.z)) * size_t(p.width);
+  int invalid = 0;
+  const float scale = lane_rms_scale(src, p.width, p.eps, scratch, invalid, t);
+  for (uint i = t; i < p.width; i += kThreads) {
+    const float value = src[i] * scale;
+    dst[i] = value;
+    invalid |= !isfinite(value);
+  }
   report(health, inv, invalid, t);
 }

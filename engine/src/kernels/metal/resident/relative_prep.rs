@@ -42,6 +42,8 @@ mod tests;
 const SOURCE: &str = include_str!("../native/relative_prep.metal");
 const KERNEL: &str = "relative_prep";
 const DYNAMIC_KERNEL: &str = "relative_prep_dynamic";
+const BATCH_KERNEL: &str = "relative_prep_batch";
+const DYNAMIC_BATCH_KERNEL: &str = "relative_prep_dynamic_batch";
 /// The channels of a head.
 pub(crate) const PREP_WIDTH: usize = 128;
 /// The taps of the key and value convolutions.
@@ -270,6 +272,143 @@ impl Frame {
         let grid: Grid = [groups * THREADS, 1, 1];
         self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
     }
+
+    /// Encodes causal multi-row relative prep across `n_tokens` sequential tokens.
+    pub(crate) fn relative_prep_batch(
+        &mut self,
+        call: PrepCall<'_>,
+        n_tokens: usize,
+        pos_scales: DeviceRange<'_>,
+        dynamic_taps: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+    ) -> Result<(), EngError> {
+        if n_tokens == 0 || i32::try_from(n_tokens).is_err() {
+            return Err(EngError::BadRequest(format!(
+                "relative prep batch requires n_tokens >= 1, got {n_tokens}"
+            )));
+        }
+        let PrepShape { queries, kv, dims } = call.shape;
+        let PrepMath {
+            qk_limit,
+            rel_limit,
+            eps,
+            log,
+        } = call.math;
+        if !(1..=PREP_MAX_HEADS).contains(&queries)
+            || !(1..=PREP_MAX_HEADS).contains(&kv)
+            || !(1..=PREP_WIDTH).contains(&dims)
+            || call.history >= PREP_TAPS
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid relative prep batch shape ({queries}, {kv}, {dims}, history={})",
+                call.history
+            )));
+        }
+        if ![qk_limit, rel_limit, eps]
+            .into_iter()
+            .all(|v| v.is_finite() && v > 0.0)
+        {
+            return Err(EngError::BadRequest(
+                "relative prep batch takes finite positive limits and eps".to_owned(),
+            ));
+        }
+        let shared = self.shared();
+        let unit = call.shape.words();
+        // Per-token ranges are indices 0..8 (`q, relative, raw_k, raw_v, k, v, sinks, gates`).
+        // Shared ranges are indices 8..15 (`scales, taps, histories, status`).
+        let ranges = [
+            call.q,
+            call.relative,
+            call.raw_k,
+            call.raw_v,
+            call.k,
+            call.v,
+            call.sinks,
+            call.gates,
+            call.query_scale,
+            call.relative_scale,
+            call.key_taps,
+            call.value_taps,
+            call.key_history,
+            call.value_history,
+            call.status,
+        ];
+        for (idx, ((name, range), words)) in NAMES.into_iter().zip(&ranges).zip(unit).enumerate() {
+            let need_words = if idx < 8 {
+                words.checked_mul(n_tokens).ok_or_else(|| {
+                    EngError::BadRequest("relative prep batch size overflow".to_owned())
+                })?
+            } else {
+                words
+            };
+            require_range(shared, name, range, need_words * VALUE_BYTES, RANGE_ALIGN)?;
+        }
+        require_range(
+            shared,
+            "pos_scales",
+            &pos_scales,
+            n_tokens * VALUE_BYTES,
+            RANGE_ALIGN,
+        )?;
+        for (i, (a, range)) in NAMES.into_iter().zip(&ranges).enumerate() {
+            if let Some(b) = NAMES[..i]
+                .iter()
+                .zip(&ranges[..i])
+                .find(|(_, other)| overlaps(range, other))
+                .map(|(name, _)| *name)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "two ranges of the relative prep batch overlap: {b} and {a}"
+                )));
+            }
+            if overlaps(range, &pos_scales) {
+                return Err(EngError::BadRequest(format!(
+                    "relative prep batch pos_scales overlaps {a}"
+                )));
+            }
+        }
+        let mut bound: Vec<Binding> = ranges.into_iter().map(|r| r.binding()).collect();
+        let (kname, norm_val) = if let Some((dyn_k, dyn_v)) = dynamic_taps {
+            let dyn_bytes = n_tokens
+                .checked_mul(kv)
+                .and_then(|v| v.checked_mul(PREP_TAPS * VALUE_BYTES))
+                .ok_or_else(|| {
+                    EngError::BadRequest("relative prep dynamic batch overflow".to_owned())
+                })?;
+            require_range(shared, "dynamic key taps", &dyn_k, dyn_bytes, RANGE_ALIGN)?;
+            require_range(shared, "dynamic value taps", &dyn_v, dyn_bytes, RANGE_ALIGN)?;
+            bound.push(dyn_k.binding());
+            bound.push(dyn_v.binding());
+            (
+                DYNAMIC_BATCH_KERNEL,
+                ((2 * PREP_TAPS + 1) as f32).sqrt().recip(),
+            )
+        } else {
+            (BATCH_KERNEL, norm())
+        };
+        bound.push(pos_scales.binding());
+        let ints = [
+            queries as i32,
+            kv as i32,
+            dims as i32,
+            call.history as i32,
+            n_tokens as i32,
+            i32::from(log.is_some()),
+        ];
+        let floats = [qk_limit, rel_limit, eps, norm_val];
+        let mut bytes = [0u8; 40];
+        for (slot, i) in ints.into_iter().enumerate() {
+            bytes[slot * VALUE_BYTES..slot * VALUE_BYTES + VALUE_BYTES]
+                .copy_from_slice(&i.to_le_bytes());
+        }
+        for (slot, f) in floats.into_iter().enumerate() {
+            let at = (slot + ints.len()) * VALUE_BYTES;
+            bytes[at..at + VALUE_BYTES].copy_from_slice(&f.to_le_bytes());
+        }
+        let function = shared.kernel(kname, SOURCE)?;
+        let groups = 2 * (queries + kv);
+        let grid: Grid = [groups * THREADS, 1, 1];
+        self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
+    }
 }
 
 /// The rules of the CUDA adapter, in its order: the scale and its position, the shape, the
@@ -395,7 +534,7 @@ fn norm() -> f32 {
 /// The position scale, the CUDA `log_query_scale` rule on the host: exactly 1 below the floor,
 /// else `1 + alpha * ln((pos + 1) / floor)`, the division, the product and the add each one
 /// rounding, the logarithm in double and rounded once.
-fn position_scale(position: i32, scale: LogScale) -> f32 {
+pub(crate) fn position_scale(position: i32, scale: LogScale) -> f32 {
     if position < scale.floor as i32 {
         return 1.0;
     }

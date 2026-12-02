@@ -12,7 +12,10 @@
 //! changes nothing. The suite runs with `--test-threads=1`, because tests of it hold adapter
 //! leases.
 
-use super::{LogScale, PREP_MAX_HEADS, PREP_TAPS, PREP_WIDTH, PrepCall, PrepMath, PrepShape};
+use super::{
+    LogScale, PREP_MAX_HEADS, PREP_TAPS, PREP_WIDTH, PrepCall, PrepMath, PrepShape,
+    position_scale as log_pos_scale,
+};
 use crate::EngError;
 use crate::kernels::metal::testkit::{Padded, Rig, Rng, f32_bytes, floats};
 
@@ -877,5 +880,185 @@ fn relative_prep_dynamic_matches_cpu_reference() {
     }
     for (i, (&g, &w)) in got.v.iter().zip(&want_v).enumerate() {
         assert!((g - w).abs() < 1e-5, "dynamic v[{i}]: got={g} want={w}");
+    }
+}
+
+#[test]
+fn relative_prep_batch_matches_sequential_single_row_static_and_dynamic() {
+    let rig = Rig::new();
+    let shape = PrepShape {
+        queries: 4,
+        kv: 2,
+        dims: 16,
+    };
+    let n_tokens = 11usize;
+    let q_w = shape.queries * PREP_WIDTH;
+    let rel_w = shape.queries * shape.dims;
+    let kv_w = shape.kv * PREP_WIDTH;
+    let make = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 31 + seed * 19) % 89) as f32 - 44.0) * 0.025)
+            .collect()
+    };
+
+    for &(dynamic, first_pos) in &[(false, 0usize), (false, 2), (true, 0), (true, 10)] {
+        let log = dynamic.then_some(LogScale {
+            floor: 4,
+            alpha: 0.125,
+        });
+        let math = PrepMath {
+            qk_limit: 2.5,
+            rel_limit: 1.75,
+            eps: 1e-6,
+            log,
+        };
+        let q_init = make(n_tokens * q_w, 1 + first_pos);
+        let rel_init = make(n_tokens * rel_w, 2 + first_pos);
+        let raw_k_v = make(n_tokens * kv_w, 3 + first_pos);
+        let raw_v_v = make(n_tokens * kv_w, 4 + first_pos);
+        let sinks_v = make(n_tokens * shape.queries, 5);
+        let gates_v = make(n_tokens * q_w, 6);
+        let q_scale_v = make(q_w, 7);
+        let rel_scale_v = make(rel_w, 8);
+        let k_taps_v = make(kv_w * PREP_TAPS, 9);
+        let v_taps_v = make(kv_w * PREP_TAPS, 10);
+        let k_hist_init = make(kv_w * (PREP_TAPS - 1), 11);
+        let v_hist_init = make(kv_w * (PREP_TAPS - 1), 12);
+        let dyn_k_v = make(n_tokens * shape.kv * PREP_TAPS, 13);
+        let dyn_v_v = make(n_tokens * shape.kv * PREP_TAPS, 14);
+        let pos_scales_v: Vec<f32> = (0..n_tokens)
+            .map(|t| match log {
+                Some(ls) => log_pos_scale((first_pos + t) as i32, ls),
+                None => 1.0,
+            })
+            .collect();
+        let status_words = 1 + 2 * (shape.queries + shape.kv);
+
+        // Batch execution
+        let q_b = Padded::new(&rig.ctx, &f32_bytes(&q_init), 4);
+        let rel_b = Padded::new(&rig.ctx, &f32_bytes(&rel_init), 4);
+        let rk_b = Padded::new(&rig.ctx, &f32_bytes(&raw_k_v), 4);
+        let rv_b = Padded::new(&rig.ctx, &f32_bytes(&raw_v_v), 4);
+        let k_b = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; n_tokens * kv_w]), 4);
+        let v_b = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; n_tokens * kv_w]), 4);
+        let s_b = Padded::new(&rig.ctx, &f32_bytes(&sinks_v), 4);
+        let g_b = Padded::new(&rig.ctx, &f32_bytes(&gates_v), 4);
+        let qs_b = Padded::new(&rig.ctx, &f32_bytes(&q_scale_v), 4);
+        let rs_b = Padded::new(&rig.ctx, &f32_bytes(&rel_scale_v), 4);
+        let kt_b = Padded::new(&rig.ctx, &f32_bytes(&k_taps_v), 4);
+        let vt_b = Padded::new(&rig.ctx, &f32_bytes(&v_taps_v), 4);
+        let kh_b = Padded::new(&rig.ctx, &f32_bytes(&k_hist_init), 4);
+        let vh_b = Padded::new(&rig.ctx, &f32_bytes(&v_hist_init), 4);
+        let st_b = Padded::new(&rig.ctx, &vec![0u8; status_words * 4], 4);
+        let ps_b = Padded::new(&rig.ctx, &f32_bytes(&pos_scales_v), 4);
+        let dk_b = Padded::new(&rig.ctx, &f32_bytes(&dyn_k_v), 4);
+        let dv_b = Padded::new(&rig.ctx, &f32_bytes(&dyn_v_v), 4);
+
+        let mut frame = rig.ctx.frame();
+        frame
+            .relative_prep_batch(
+                PrepCall {
+                    q: q_b.all(),
+                    relative: rel_b.all(),
+                    raw_k: rk_b.all(),
+                    raw_v: rv_b.all(),
+                    k: k_b.all(),
+                    v: v_b.all(),
+                    sinks: s_b.all(),
+                    gates: g_b.all(),
+                    query_scale: qs_b.all(),
+                    relative_scale: rs_b.all(),
+                    key_taps: kt_b.all(),
+                    value_taps: vt_b.all(),
+                    key_history: kh_b.all(),
+                    value_history: vh_b.all(),
+                    status: st_b.all(),
+                    position: dynamic.then_some(first_pos as i32),
+                    shape,
+                    history: first_pos.min(PREP_TAPS - 1),
+                    math,
+                },
+                n_tokens,
+                ps_b.all(),
+                dynamic.then_some((dk_b.all(), dv_b.all())),
+            )
+            .expect("relative_prep_batch");
+        frame.drain().expect("drain batch");
+
+        // Sequential single-row execution
+        let q_s = Padded::new(&rig.ctx, &f32_bytes(&q_init), 4);
+        let rel_s = Padded::new(&rig.ctx, &f32_bytes(&rel_init), 4);
+        let k_s = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; n_tokens * kv_w]), 4);
+        let v_s = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; n_tokens * kv_w]), 4);
+        let kh_s = Padded::new(&rig.ctx, &f32_bytes(&k_hist_init), 4);
+        let vh_s = Padded::new(&rig.ctx, &f32_bytes(&v_hist_init), 4);
+        let st_s = Padded::new(&rig.ctx, &vec![0u8; status_words * 4], 4);
+        let dyn_unit = shape.kv * PREP_TAPS * 4;
+        for t in 0..n_tokens {
+            let mut f = rig.ctx.frame();
+            let call = PrepCall {
+                q: q_s.range(t * q_w * 4, q_w * 4),
+                relative: rel_s.range(t * rel_w * 4, rel_w * 4),
+                raw_k: rk_b.range(t * kv_w * 4, kv_w * 4),
+                raw_v: rv_b.range(t * kv_w * 4, kv_w * 4),
+                k: k_s.range(t * kv_w * 4, kv_w * 4),
+                v: v_s.range(t * kv_w * 4, kv_w * 4),
+                sinks: s_b.range(t * shape.queries * 4, shape.queries * 4),
+                gates: g_b.range(t * q_w * 4, q_w * 4),
+                query_scale: qs_b.all(),
+                relative_scale: rs_b.all(),
+                key_taps: kt_b.all(),
+                value_taps: vt_b.all(),
+                key_history: kh_s.all(),
+                value_history: vh_s.all(),
+                status: st_s.all(),
+                position: dynamic.then_some((first_pos + t) as i32),
+                shape,
+                history: (first_pos + t).min(PREP_TAPS - 1),
+                math,
+            };
+            if dynamic {
+                f.relative_prep_dynamic(
+                    call,
+                    dk_b.range(t * dyn_unit, dyn_unit),
+                    dv_b.range(t * dyn_unit, dyn_unit),
+                )
+                .expect("seq dynamic");
+            } else {
+                f.relative_prep(call).expect("seq static");
+            }
+            f.drain().expect("drain seq");
+        }
+
+        assert_eq!(
+            floats(&q_b.read("qb")),
+            floats(&q_s.read("qs")),
+            "q mismatch dyn={dynamic} pos={first_pos}"
+        );
+        assert_eq!(
+            floats(&rel_b.read("rb")),
+            floats(&rel_s.read("rs")),
+            "rel mismatch dyn={dynamic} pos={first_pos}"
+        );
+        assert_eq!(
+            floats(&k_b.read("kb")),
+            floats(&k_s.read("ks")),
+            "k mismatch dyn={dynamic} pos={first_pos}"
+        );
+        assert_eq!(
+            floats(&v_b.read("vb")),
+            floats(&v_s.read("vs")),
+            "v mismatch dyn={dynamic} pos={first_pos}"
+        );
+        assert_eq!(
+            floats(&kh_b.read("khb")),
+            floats(&kh_s.read("khs")),
+            "kh mismatch dyn={dynamic} pos={first_pos}"
+        );
+        assert_eq!(
+            floats(&vh_b.read("vhb")),
+            floats(&vh_s.read("vhs")),
+            "vh mismatch dyn={dynamic} pos={first_pos}"
+        );
     }
 }

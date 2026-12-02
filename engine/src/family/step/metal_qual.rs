@@ -1803,22 +1803,32 @@ fn inkling_short_suffix_profile() {
         .collect();
 
     // Warm all pipelines (grouped prefill + single-frame resident decode).
-    forward.prefill_metal_grouped(&seed_ids[..64]).expect("warm grouped");
-    forward.bench_resident_token(seed_ids[64]).expect("warm resident");
+    forward
+        .prefill_metal_grouped(&seed_ids[..64])
+        .expect("warm grouped");
+    forward
+        .bench_resident_token(seed_ids[64])
+        .expect("warm resident");
 
     if metal_profile_enabled() {
         // Sweep 2: exact per-kernel GPU hardware breakdown for key cells.
         for &retained in &[0usize, 30_720] {
             for &m in &[1usize, 16, 43, 64] {
-                forward.seed_metal_context_for_bench(retained).expect("seed");
+                forward
+                    .seed_metal_context_for_bench(retained)
+                    .expect("seed");
                 metal_profile_reset();
                 let t0 = Instant::now();
-                forward.prefill_metal_grouped(&seed_ids[..m]).expect("grouped");
+                forward
+                    .prefill_metal_grouped(&seed_ids[..m])
+                    .expect("grouped");
                 let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
                 println!("GPU_PROF_GROUPED ctx={retained} m={m} wall_ms={wall_ms:.2}");
                 metal_profile_dump(&format!("grouped_ctx{retained}_m{m}"), 1);
             }
-            forward.seed_metal_context_for_bench(retained).expect("seed");
+            forward
+                .seed_metal_context_for_bench(retained)
+                .expect("seed");
             metal_profile_reset();
             let t0 = Instant::now();
             forward.bench_resident_token(seed_ids[0]).expect("resident");
@@ -1831,41 +1841,78 @@ fn inkling_short_suffix_profile() {
 
     // Sweep 1: true uninstrumented wall time + 7-stage wall breakdown across all 9 suffix lengths x 4 contexts.
     use crate::family::step::inkling_metal::grouped_moe_stats;
+    use crate::family::step::inkling_metal_prefill::{
+        resident_prefill_enabled, resident_prefill_profile as rpp,
+    };
     let retained_ctxs = [0usize, 4_096, 16_384, 30_720];
     let suffix_lens = [1usize, 4, 16, 32, 43, 64, 128, 256, 512];
     let resident_lens = [1usize, 4, 16, 32, 43, 64];
 
     let (live_b, live_n) = forward.metal_stats();
     println!(
-        "=== SWEEP 1A: prefill_metal_grouped (grouped_moe={}, metal_live_mib={:.2}, buffers={live_n}) ===",
+        "=== SWEEP 1A: prefill_metal_grouped (grouped_moe={}, resident_prefill={}, metal_live_mib={:.2}, buffers={live_n}) ===",
         crate::family::step::inkling_metal::grouped_moe_enabled(),
+        resident_prefill_enabled(),
         live_b as f64 / (1024.0 * 1024.0),
     );
     for &retained in &retained_ctxs {
         for &m in &suffix_lens {
-            forward.seed_metal_context_for_bench(retained).expect("seed");
+            forward
+                .seed_metal_context_for_bench(retained)
+                .expect("seed");
             stp::reset();
+            rpp::reset();
             grouped_moe_stats::reset();
             let t0 = Instant::now();
-            forward.prefill_metal_grouped(&seed_ids[..m]).expect("grouped");
+            forward
+                .prefill_metal_grouped(&seed_ids[..m])
+                .expect("grouped");
             let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
             let s = stp::snapshot();
+            let rp = rpp::snapshot();
             let (asgn, uniq, grps, calls) = grouped_moe_stats::snapshot();
-            let reuse = if grps > 0 { asgn as f64 / grps as f64 } else { 1.0 };
-            let avg_uniq = if calls > 0 { uniq as f64 / calls as f64 } else { 0.0 };
-            let avg_grps = if calls > 0 { grps as f64 / calls as f64 } else { 0.0 };
+            let reuse = if grps > 0 {
+                asgn as f64 / grps as f64
+            } else {
+                1.0
+            };
+            let avg_uniq = if calls > 0 {
+                uniq as f64 / calls as f64
+            } else {
+                0.0
+            };
+            let avg_grps = if calls > 0 {
+                grps as f64 / calls as f64
+            } else {
+                0.0
+            };
             let tok_s = (m as f64) / (wall_ms / 1e3);
-            println!(
-                "GROUPED ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2} | ctrl={:6.1} proj={:6.1} attn_wo={:7.1} mlp_ctrl={:5.1} router={:5.1} experts={:7.1} finish={:5.1} | reuse={reuse:4.2}x uniq={avg_uniq:5.1} grp={avg_grps:5.1}",
-                wall_ms / m as f64,
-                s.attn_ctrl_us as f64 / 1e3,
-                s.attn_proj_us as f64 / 1e3,
-                s.rel_attn_wo_us as f64 / 1e3,
-                s.mlp_ctrl_us as f64 / 1e3,
-                s.router_us as f64 / 1e3,
-                s.experts_us as f64 / 1e3,
-                s.finish_us as f64 / 1e3,
-            );
+            if rp.chunks > 0 {
+                let idle_ms = rp.drain_wall_us.saturating_sub(rp.drain_gpu_us) as f64 / 1e3;
+                println!(
+                    "GROUPED ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2} | up={:5.1} enc={:5.1} gpu={:6.1} sync_idle={idle_ms:5.1} plan={:5.1} drains={:3} rd={:5.1}KiB wr={:6.1}KiB | reuse={reuse:4.2}x uniq={avg_uniq:5.1} grp={avg_grps:5.1}",
+                    wall_ms / m as f64,
+                    rp.embed_upload_us as f64 / 1e3,
+                    rp.encode_us as f64 / 1e3,
+                    rp.drain_gpu_us as f64 / 1e3,
+                    rp.host_route_plan_us as f64 / 1e3,
+                    rp.drains,
+                    rp.host_bytes_rd as f64 / 1024.0,
+                    rp.host_bytes_wr as f64 / 1024.0,
+                );
+            } else {
+                println!(
+                    "GROUPED ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2} | ctrl={:6.1} proj={:6.1} attn_wo={:7.1} mlp_ctrl={:5.1} router={:5.1} experts={:7.1} finish={:5.1} | reuse={reuse:4.2}x uniq={avg_uniq:5.1} grp={avg_grps:5.1}",
+                    wall_ms / m as f64,
+                    s.attn_ctrl_us as f64 / 1e3,
+                    s.attn_proj_us as f64 / 1e3,
+                    s.rel_attn_wo_us as f64 / 1e3,
+                    s.mlp_ctrl_us as f64 / 1e3,
+                    s.router_us as f64 / 1e3,
+                    s.experts_us as f64 / 1e3,
+                    s.finish_us as f64 / 1e3,
+                );
+            }
         }
     }
     let (live_b2, live_n2) = forward.metal_stats();
@@ -1881,7 +1928,9 @@ fn inkling_short_suffix_profile() {
     println!("=== SWEEP 1B: single-frame resident_token loop (1 MetalFrame/tok) ===");
     for &retained in &retained_ctxs {
         for &m in &resident_lens {
-            forward.seed_metal_context_for_bench(retained).expect("seed");
+            forward
+                .seed_metal_context_for_bench(retained)
+                .expect("seed");
             let t0 = Instant::now();
             for &tok in &seed_ids[..m] {
                 forward.bench_resident_token(tok).expect("resident");
@@ -1916,7 +1965,9 @@ fn inkling_grouped_moe_checkpoint_digest() {
         .collect();
     for &m in &[43usize, 64] {
         forward.reset().expect("reset");
-        forward.prefill_metal_grouped(&seed_ids[..m - 1]).expect("prefill");
+        forward
+            .prefill_metal_grouped(&seed_ids[..m - 1])
+            .expect("prefill");
         let logits = forward.logits(seed_ids[m - 1]).expect("logits");
         let (top_id, top_v) = argmax_low_id(&logits);
         let mut h = 0xcbf29ce484222325u64;
@@ -1997,10 +2048,14 @@ fn inkling_grouped_prefill_full_kld_parity() {
     for &(ctx, m) in cases {
         forward.reset().expect("reset");
         if ctx > 0 {
-            forward.prefill_metal_grouped(&prefix_4k[..ctx]).expect("prefix");
+            forward
+                .prefill_metal_grouped(&prefix_4k[..ctx])
+                .expect("prefix");
         }
         let suffix = make_tokens(m, ctx + 7);
-        forward.prefill_metal_grouped(&suffix[..m - 1]).expect("suffix");
+        forward
+            .prefill_metal_grouped(&suffix[..m - 1])
+            .expect("suffix");
         let logits = forward.logits(suffix[m - 1]).expect("logits");
         let (top_id, top_v) = argmax_low_id(&logits);
         let mut greedy = vec![top_id];
@@ -2070,15 +2125,25 @@ fn inkling_grouped_prefill_full_kld_parity() {
             let ref_t10 = topk_ids(&ref_logits, 10);
             let opt_t10 = topk_ids(&logits, 10);
             let top1_eq = ref_t10[0] == opt_t10[0];
-            let top5_overlap = ref_t10[..5].iter().filter(|id| opt_t10[..5].contains(id)).count();
+            let top5_overlap = ref_t10[..5]
+                .iter()
+                .filter(|id| opt_t10[..5].contains(id))
+                .count();
             let top10_overlap = ref_t10.iter().filter(|id| opt_t10.contains(id)).count();
-            let greedy_match = greedy.iter().zip(&ref_greedy).filter(|(a, b)| a == b).count();
+            let greedy_match = greedy
+                .iter()
+                .zip(&ref_greedy)
+                .filter(|(a, b)| a == b)
+                .count();
             let top_v_diff = (top_v - ref_logits[ref_t10[0] as usize]).abs();
             println!(
                 "KLD_CHECK ctx={ctx} m={m} grouped_moe={grouped_moe} tiled_attn={tiled_attn} dense_mma={dense_mma} | kld_fwd={kld_fwd:.3e} kld_rev={kld_rev:.3e} jsd={jsd:.3e} | max_abs={max_abs:.4e} p999_abs={p999_abs:.4e} mean_abs={mean_abs:.4e} top_v_diff={top_v_diff:.4e} | top1_eq={top1_eq} top5={top5_overlap}/5 top10={top10_overlap}/10 greedy16={greedy_match}/16"
             );
             assert!(top1_eq, "top1 mismatch at ctx={ctx} m={m}");
-            assert!(kld_fwd < 1e-2, "forward KLD {kld_fwd} >= 1e-2 at ctx={ctx} m={m}");
+            assert!(
+                kld_fwd < 1e-2,
+                "forward KLD {kld_fwd} >= 1e-2 at ctx={ctx} m={m}"
+            );
         }
     }
 }

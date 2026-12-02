@@ -30,6 +30,8 @@ mod tests;
 const SOURCE: &str = include_str!("../native/short_conv.metal");
 const KERNEL: &str = "short_conv";
 const STATE_KERNEL: &str = "short_conv_state";
+const BATCH_KERNEL: &str = "short_conv_batch";
+const BATCH_STATE_KERNEL: &str = "short_conv_state_batch";
 /// The most columns of one call, the CUDA adapter's maximum.
 pub(crate) const SHORT_CONV_MAX_WIDTH: usize = 8192;
 /// The most taps of one call, the CUDA adapter's maximum.
@@ -61,6 +63,21 @@ pub(crate) struct ShortConvCall<'b> {
     pub(crate) health: DeviceRange<'b>,
     pub(crate) width: usize,
     pub(crate) taps: usize,
+}
+
+/// Causal multi-row short convolution over `rows` sequential tokens in one dispatch.
+/// When `state` is present, row `r` adds into `state[r * state_stride * width + c]`.
+#[derive(Clone, Copy)]
+pub(crate) struct ShortConvBatchCall<'b> {
+    pub(crate) input: DeviceRange<'b>,
+    pub(crate) kernel: DeviceRange<'b>,
+    pub(crate) history: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) state: Option<(DeviceRange<'b>, usize)>,
+    pub(crate) health: DeviceRange<'b>,
+    pub(crate) width: usize,
+    pub(crate) taps: usize,
+    pub(crate) rows: usize,
 }
 
 /// A call after its checks: its bindings in the kernel's order, the shader and its parameters.
@@ -113,6 +130,120 @@ impl Frame {
         // One thread a channel, whole threadgroups.
         let threads = params.width as usize;
         let grid: Grid = [threads.div_ceil(THREADS) * THREADS, 1, 1];
+        self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+
+    /// Encodes a causal multi-row short convolution across `call.rows` sequential tokens.
+    pub(crate) fn short_conv_batch(
+        &mut self,
+        call: ShortConvBatchCall<'_>,
+    ) -> Result<(), EngError> {
+        let ShortConvBatchCall {
+            input,
+            kernel,
+            history,
+            out,
+            state,
+            health,
+            width,
+            taps,
+            rows,
+        } = call;
+        if !(1..=SHORT_CONV_MAX_WIDTH).contains(&width)
+            || !(2..=SHORT_CONV_MAX_TAPS).contains(&taps)
+            || rows == 0
+            || u32::try_from(rows).is_err()
+        {
+            return Err(EngError::BadRequest(format!(
+                "the short conv batch takes 1..={SHORT_CONV_MAX_WIDTH} width, 2..={SHORT_CONV_MAX_TAPS} taps, and rows >= 1, got width {width}, taps {taps}, rows {rows}"
+            )));
+        }
+        let shared = self.shared();
+        let row_bytes = width * VALUE_BYTES;
+        let mat_bytes = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::BadRequest("short conv batch matrix overflow".to_owned()))?;
+        require_range(shared, "input", &input, mat_bytes, RANGE_ALIGN)?;
+        require_range(shared, "taps", &kernel, taps * row_bytes, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "history",
+            &history,
+            (taps - 1) * row_bytes,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "output", &out, mat_bytes, RANGE_ALIGN)?;
+        require_range(shared, "health", &health, VALUE_BYTES, RANGE_ALIGN)?;
+        let state_stride = if let Some((st, stride)) = &state {
+            if *stride == 0 || u32::try_from(*stride).is_err() {
+                return Err(EngError::BadRequest(format!(
+                    "short conv batch state_stride must be >= 1, got {stride}"
+                )));
+            }
+            let st_rows = (rows - 1)
+                .checked_mul(*stride)
+                .and_then(|v| v.checked_add(1))
+                .and_then(|v| v.checked_mul(row_bytes))
+                .ok_or_else(|| {
+                    EngError::BadRequest("short conv batch state overflow".to_owned())
+                })?;
+            require_range(shared, "state", st, st_rows, RANGE_ALIGN)?;
+            *stride
+        } else {
+            1
+        };
+        if out.address() != input.address() && overlaps(&out, &input) {
+            return Err(EngError::BadRequest(
+                "the output range overlaps the input range without being it".to_owned(),
+            ));
+        }
+        let others = [&kernel, &history, &health];
+        if others
+            .iter()
+            .any(|other| overlaps(&out, other) || overlaps(&input, other))
+        {
+            return Err(EngError::BadRequest(
+                "the taps, history or health range overlaps the input or output range".to_owned(),
+            ));
+        }
+        if overlaps(&kernel, &history) || overlaps(&kernel, &health) || overlaps(&history, &health)
+        {
+            return Err(EngError::BadRequest(
+                "two of the taps, history and health ranges overlap".to_owned(),
+            ));
+        }
+        if let Some((st, _)) = &state
+            && [&input, &out, &kernel, &history, &health]
+                .iter()
+                .any(|other| overlaps(st, other))
+        {
+            return Err(EngError::BadRequest(
+                "the state range overlaps another range".to_owned(),
+            ));
+        }
+        let name = if state.is_some() {
+            BATCH_STATE_KERNEL
+        } else {
+            BATCH_KERNEL
+        };
+        let function = shared.kernel(name, SOURCE)?;
+        let bound: Vec<Binding> = [
+            input.binding(),
+            kernel.binding(),
+            history.binding(),
+            out.binding(),
+        ]
+        .into_iter()
+        .chain(state.map(|(s, _)| s.binding()))
+        .chain([health.binding()])
+        .collect();
+        let mut bytes = [0u8; 20];
+        bytes[0..4].copy_from_slice(&(width as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&(taps as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&(rows as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&(state_stride as u32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&norm(taps).to_le_bytes());
+        let grid: Grid = [width.div_ceil(THREADS) * THREADS, 1, 1];
         self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
     }
 }

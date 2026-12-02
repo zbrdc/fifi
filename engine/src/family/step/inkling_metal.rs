@@ -85,7 +85,11 @@ pub(crate) mod grouped_moe_stats {
         CALLS.store(0, Ordering::Relaxed);
     }
 
-    pub(super) fn record(assignments: usize, unique_experts: usize, tiled_groups: usize) {
+    pub(in crate::family::step) fn record(
+        assignments: usize,
+        unique_experts: usize,
+        tiled_groups: usize,
+    ) {
         ASSIGNMENTS.fetch_add(assignments as u64, Ordering::Relaxed);
         UNIQUE_EXPERTS.fetch_add(unique_experts as u64, Ordering::Relaxed);
         TILED_GROUPS.fetch_add(tiled_groups as u64, Ordering::Relaxed);
@@ -177,11 +181,11 @@ pub(crate) struct MetalSafetensorsProjection {
     /// Cached per-layer relative bias tables `[d_rel][rel_extent]` on Metal.
     pub(super) rel_tables: RefCell<HashMap<String, DeviceBuffer>>,
     /// Reusable host byte staging buffer for `write_x` / batch uploads.
-    scratch_bytes: RefCell<Vec<u8>>,
+    pub(super) scratch_bytes: RefCell<Vec<u8>>,
     /// Reusable backend-neutral expert-grouping scratch & plan (0 heap allocs per MoE layer).
-    moe_group_scratch: RefCell<ExpertGroupScratch>,
-    moe_group_plan: RefCell<ExpertGroupPlan>,
-    moe_active_scratch: RefCell<Vec<(u32, u32, u32)>>,
+    pub(super) moe_group_scratch: RefCell<ExpertGroupScratch>,
+    pub(super) moe_group_plan: RefCell<ExpertGroupPlan>,
+    pub(super) moe_active_scratch: RefCell<Vec<(u32, u32, u32)>>,
     x_buf: RefCell<DeviceBuffer>,
     y_buf: RefCell<DeviceBuffer>,
     mid_buf: RefCell<DeviceBuffer>,
@@ -191,6 +195,8 @@ pub(crate) struct MetalSafetensorsProjection {
     pub(super) attn_pos_buf: RefCell<DeviceBuffer>,
     pub(super) attn_status_buf: RefCell<DeviceBuffer>,
     pub(super) resident_decode: RefCell<Option<super::inkling_metal_decode::InklingResidentDecode>>,
+    pub(super) resident_prefill:
+        RefCell<Option<super::inkling_metal_prefill::InklingResidentPrefill>>,
     file_len: usize,
 }
 
@@ -236,6 +242,7 @@ impl MetalSafetensorsProjection {
             attn_pos_buf: RefCell::new(attn_pos_buf),
             attn_status_buf: RefCell::new(attn_status_buf),
             resident_decode: RefCell::new(None),
+            resident_prefill: RefCell::new(None),
             file_len: mapped_bytes.len(),
         })
     }
@@ -2472,7 +2479,7 @@ impl MetalSafetensorsProjection {
 /// single dispatch for arbitrary `m >= 2`) when enabled, or tiled `frame.dense_gemm` (`2..=16`
 /// rows per tile) and `frame.dense_gemv` for single-row tails.
 #[allow(clippy::too_many_arguments)]
-fn encode_bf16_tiled<'a>(
+pub(super) fn encode_bf16_tiled<'a>(
     frame: &mut crate::kernels::metal::Frame,
     w: crate::kernels::metal::DeviceRange<'a>,
     x_buf: &'a DeviceBuffer,

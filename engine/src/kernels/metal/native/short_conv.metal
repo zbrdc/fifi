@@ -91,3 +91,79 @@ kernel void short_conv_state(const device float *input [[buffer(0)]],
   invalid = invalid || !isfinite(sum);
   if (invalid) atomic_store_explicit(health, kNotFinite, memory_order_relaxed);
 }
+
+struct ShortConvBatchParams {
+  uint width;
+  uint taps;
+  uint rows;
+  uint state_stride;
+  float norm;
+};
+
+static inline void convolve_batch(const device float *input, const device float *weights,
+                                  device float *history, device float *out, device float *state,
+                                  bool add_state, device atomic_uint *health,
+                                  constant ShortConvBatchParams &p, uint c) {
+  if (c >= p.width) return;
+  const uint taps = p.taps;
+  const uint past = taps - 1u;
+  const device float *k = weights + size_t(c) * taps;
+  float kw[8];
+  float hist[7];
+  bool invalid = false;
+  for (uint i = 0u; i < taps; ++i) {
+    kw[i] = k[i];
+    invalid = invalid || !isfinite(kw[i]);
+  }
+  for (uint lag = 0u; lag < past; ++lag) {
+    hist[lag] = history[size_t(lag) * p.width + c];
+    invalid = invalid || !isfinite(hist[lag]);
+  }
+  for (uint r = 0u; r < p.rows; ++r) {
+    const size_t row_off = size_t(r) * size_t(p.width) + c;
+    const float x = input[row_off];
+    invalid = invalid || !isfinite(x);
+    float acc = 0.0f + kw[taps - 1u] * x;
+    for (uint lag = 1u; lag < taps; ++lag) {
+      acc = acc + kw[taps - 1u - lag] * hist[lag - 1u];
+    }
+    for (uint lag = past; lag > 1u; --lag) {
+      hist[lag - 1u] = hist[lag - 2u];
+    }
+    if (past > 0u) hist[0] = x;
+    const float value = (acc + x) * p.norm;
+    out[row_off] = value;
+    invalid = invalid || !isfinite(value);
+    if (add_state) {
+      const size_t st_off = size_t(r) * size_t(p.state_stride) * size_t(p.width) + c;
+      const float sum = state[st_off] + value;
+      state[st_off] = sum;
+      invalid = invalid || !isfinite(sum);
+    }
+  }
+  for (uint lag = 0u; lag < past; ++lag) {
+    history[size_t(lag) * p.width + c] = hist[lag];
+  }
+  if (invalid) atomic_store_explicit(health, kNotFinite, memory_order_relaxed);
+}
+
+kernel void short_conv_batch(const device float *input [[buffer(0)]],
+                             const device float *weights [[buffer(1)]],
+                             device float *history [[buffer(2)]],
+                             device float *out [[buffer(3)]],
+                             device atomic_uint *health [[buffer(4)]],
+                             constant ShortConvBatchParams &p [[buffer(5)]],
+                             uint c [[thread_position_in_grid]]) {
+  convolve_batch(input, weights, history, out, out, false, health, p, c);
+}
+
+kernel void short_conv_state_batch(const device float *input [[buffer(0)]],
+                                   const device float *weights [[buffer(1)]],
+                                   device float *history [[buffer(2)]],
+                                   device float *out [[buffer(3)]],
+                                   device float *state [[buffer(4)]],
+                                   device atomic_uint *health [[buffer(5)]],
+                                   constant ShortConvBatchParams &p [[buffer(6)]],
+                                   uint c [[thread_position_in_grid]]) {
+  convolve_batch(input, weights, history, out, state, true, health, p, c);
+}

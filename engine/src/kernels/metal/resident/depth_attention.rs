@@ -23,6 +23,7 @@ const MIX_KERNEL: &str = "depth_attention_mix";
 const SEAL_KERNEL: &str = "depth_attention_seal";
 const ADD_KERNEL: &str = "depth_attention_add";
 const NORM_KERNEL: &str = "depth_attention_norm";
+const NORM_CAT_KERNEL: &str = "depth_attention_norm_cat";
 const COPY_KERNEL: &str = "depth_attention_copy";
 const CONTROL_NORM_KERNEL: &str = "depth_attention_control_norm";
 
@@ -144,6 +145,14 @@ pub(crate) struct MixStatesShape {
 /// The ranges of one row norm launch: `dst = src * rms_scale(src)`.
 pub(crate) struct NormCall<'a> {
     pub(crate) src: DeviceRange<'a>,
+    pub(crate) dst: DeviceRange<'a>,
+    pub(crate) health: DeviceRange<'a>,
+}
+
+/// Multi-row RMS norm + 2-way concatenation into `[rows, 2 * width]` for controller gates.
+pub(crate) struct NormCatCall<'a> {
+    pub(crate) src_a: DeviceRange<'a>,
+    pub(crate) src_b: DeviceRange<'a>,
     pub(crate) dst: DeviceRange<'a>,
     pub(crate) health: DeviceRange<'a>,
 }
@@ -764,24 +773,111 @@ impl Frame {
         self.encode(&kernel, &bound, &params, [grid_x, 1, 1], [THREADS, 1, 1], 1)
     }
 
-    /// Encodes fused cross-pass controller apply + RMS norm with `gamma`.
+    /// Encodes multi-row RMS norm + 2-way concatenation into `[rows, 2 * width]`.
+    pub(crate) fn depth_attention_norm_cat(
+        &mut self,
+        call: NormCatCall<'_>,
+        width: usize,
+        eps: f32,
+        rows: usize,
+    ) -> Result<(), EngError> {
+        check_shape("norm_cat", 0, 0, width, eps)?;
+        if !(1..=MAX_STATES).contains(&rows) {
+            return Err(EngError::BadRequest(format!(
+                "the Metal depth stream norm_cat takes 1 to {MAX_STATES} rows, got {rows}"
+            )));
+        }
+        let shared = self.shared();
+        let src_bytes = rows
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(F32))
+            .ok_or_else(|| {
+                EngError::BadRequest("depth stream norm_cat size overflow".to_owned())
+            })?;
+        let dst_bytes = src_bytes
+            .checked_mul(2)
+            .ok_or_else(|| EngError::BadRequest("depth stream norm_cat dst overflow".to_owned()))?;
+        check_exact(shared, "norm_cat src_a", &call.src_a, src_bytes)?;
+        check_exact(shared, "norm_cat src_b", &call.src_b, src_bytes)?;
+        check_exact(shared, "norm_cat dst", &call.dst, dst_bytes)?;
+        check_exact(shared, "norm_cat health", &call.health, F32)?;
+        check_apart("norm_cat dst", &call.dst, "norm_cat src_a", &call.src_a)?;
+        check_apart("norm_cat dst", &call.dst, "norm_cat src_b", &call.src_b)?;
+        check_apart("norm_cat dst", &call.dst, "norm_cat health", &call.health)?;
+        check_apart(
+            "norm_cat health",
+            &call.health,
+            "norm_cat src_a",
+            &call.src_a,
+        )?;
+        check_apart(
+            "norm_cat health",
+            &call.health,
+            "norm_cat src_b",
+            &call.src_b,
+        )?;
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&(width as u32).to_le_bytes());
+        params[4..8].copy_from_slice(&eps.to_le_bytes());
+        let bound = [
+            call.src_a.binding(),
+            call.src_b.binding(),
+            call.dst.binding(),
+            call.health.binding(),
+        ];
+        let kernel = shared.kernel(NORM_CAT_KERNEL, SOURCE)?;
+        self.encode(
+            &kernel,
+            &bound,
+            &params,
+            [THREADS, rows, 2],
+            [THREADS, 1, 1],
+            1,
+        )
+    }
+
+    /// Encodes fused cross-pass controller apply + RMS norm with `gamma` for one row.
     pub(crate) fn depth_attention_control_norm(
         &mut self,
         call: ControlNormCall<'_>,
         width: usize,
         eps: f32,
     ) -> Result<(), EngError> {
+        self.depth_attention_control_norm_rows(call, width, eps, 1)
+    }
+
+    /// Encodes fused cross-pass controller apply + RMS norm with `gamma` across `rows` rows.
+    pub(crate) fn depth_attention_control_norm_rows(
+        &mut self,
+        call: ControlNormCall<'_>,
+        width: usize,
+        eps: f32,
+        rows: usize,
+    ) -> Result<(), EngError> {
         check_shape("control_norm", 0, 0, width, eps)?;
+        if !(1..=MAX_STATES).contains(&rows) {
+            return Err(EngError::BadRequest(format!(
+                "the Metal depth stream control_norm takes 1 to {MAX_STATES} rows, got {rows}"
+            )));
+        }
         let shared = self.shared();
         let row = width * F32;
-        check_exact(shared, "control_norm x", &call.x, row)?;
-        check_exact(shared, "control_norm msg", &call.msg, row)?;
-        check_exact(shared, "control_norm gain", &call.gain, row)?;
-        check_exact(shared, "control_norm forget", &call.forget, row)?;
+        let mat = rows
+            .checked_mul(row)
+            .ok_or_else(|| EngError::BadRequest("depth stream control_norm overflow".to_owned()))?;
+        check_exact(shared, "control_norm x", &call.x, mat)?;
+        check_exact(shared, "control_norm msg", &call.msg, mat)?;
+        check_exact(shared, "control_norm gain", &call.gain, mat)?;
+        check_exact(shared, "control_norm forget", &call.forget, mat)?;
         check_exact(shared, "control_norm gamma", &call.gamma, row)?;
-        check_exact(shared, "control_norm out", &call.out, row)?;
+        check_exact(shared, "control_norm out", &call.out, mat)?;
         check_exact(shared, "control_norm health", &call.health, F32)?;
-        check_apart("control_norm out", &call.out, "control_norm health", &call.health)?;
+        check_apart(
+            "control_norm out",
+            &call.out,
+            "control_norm health",
+            &call.health,
+        )?;
         for (name, r) in [
             ("x", &call.x),
             ("msg", &call.msg),
@@ -809,7 +905,7 @@ impl Frame {
             &kernel,
             &bound,
             &params,
-            [THREADS, 1, 1],
+            [THREADS, rows, 1],
             [THREADS, 1, 1],
             1,
         )

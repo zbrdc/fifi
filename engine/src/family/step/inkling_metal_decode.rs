@@ -25,19 +25,18 @@ use super::inkling_metal_bounds::{
 };
 
 const MAX_STREAM_BLOCKS: usize = 32;
-const MIX_EPS: f32 = 1e-6;
-const ROUTE_NORMALIZATION_FLOOR: f32 = 1.0 / 16384.0;
-const SCONV_TAPS: usize = RELATIVE_PREP_TAPS; // 4
-const SCONV_PAST: usize = SCONV_TAPS - 1; // 3
+pub(super) const MIX_EPS: f32 = 1e-6;
+pub(super) const ROUTE_NORMALIZATION_FLOOR: f32 = 1.0 / 16384.0;
+pub(super) const SCONV_TAPS: usize = RELATIVE_PREP_TAPS; // 4
+pub(super) const SCONV_PAST: usize = SCONV_TAPS - 1; // 3
 
 /// Per-visit exported `[k, v, attn, mlp]` GPU convolution history tails.
 pub(crate) type ExportedVisitConvs = Vec<[Vec<Vec<f32>>; 4]>;
 
 pub(crate) fn resident_decode_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("FIFI_METAL_INKLING_RESIDENT_DECODE").as_deref() != Ok("0")
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var("FIFI_METAL_INKLING_RESIDENT_DECODE").as_deref() != Ok("0"))
 }
 
 /// Model geometry and math constants passed from `CpuForward` into the resident Metal decode step.
@@ -76,11 +75,11 @@ pub(crate) struct VisitConvTails<'a> {
 }
 
 /// Per-visit persistent Metal convolution history buffers (`taps - 1 = 3` rows each).
-struct VisitConvBufs {
-    k_hist: DeviceBuffer,
-    v_hist: DeviceBuffer,
-    attn_hist: DeviceBuffer,
-    mlp_hist: DeviceBuffer,
+pub(super) struct VisitConvBufs {
+    pub(super) k_hist: DeviceBuffer,
+    pub(super) v_hist: DeviceBuffer,
+    pub(super) attn_hist: DeviceBuffer,
+    pub(super) mlp_hist: DeviceBuffer,
 }
 
 /// Persistent GPU scratch, cached 1D weights, and per-visit conv histories for single-frame decode.
@@ -88,13 +87,15 @@ pub(super) struct InklingResidentDecode {
     n_visits: usize,
     hidden: usize,
     kv_ch: usize,
-    conv_synced: bool,
-    visit_convs: Vec<VisitConvBufs>,
+    pub(super) n_pairs: usize,
+    pub(super) weights_cached: bool,
+    pub(super) conv_synced: bool,
+    pub(super) visit_convs: Vec<VisitConvBufs>,
     /// Cached 1D F32 weights / sliced rows / expert outer scales on GPU (~8 MiB total).
-    f32_vecs: HashMap<String, DeviceBuffer>,
+    pub(super) f32_vecs: HashMap<String, DeviceBuffer>,
     /// Full aligned GPU copies for 3D MoE code/scale stacks cut by the final partial page (e.g.
     /// layer 9 `w2_weight`), so all 128 experts run device-routed without host fallback.
-    moe_copies: HashMap<(usize, usize), DeviceBuffer>,
+    pub(super) moe_copies: HashMap<(usize, usize), DeviceBuffer>,
     // Depth streams: [current | sealed[0..MAX_STREAM_BLOCKS]]
     stream_a: DeviceBuffer,
     stream_b: DeviceBuffer,
@@ -130,9 +131,9 @@ pub(super) struct InklingResidentDecode {
     moe_out_buf: DeviceBuffer,
     // Head & status words
     logits_buf: DeviceBuffer,
-    health_buf: DeviceBuffer,
-    prep_status_buf: DeviceBuffer,
-    router_status_buf: DeviceBuffer,
+    pub(super) health_buf: DeviceBuffer,
+    pub(super) prep_status_buf: DeviceBuffer,
+    pub(super) router_status_buf: DeviceBuffer,
 }
 
 fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
@@ -183,6 +184,8 @@ impl InklingResidentDecode {
             n_visits: cfg.visits.len(),
             hidden: h,
             kv_ch,
+            n_pairs,
+            weights_cached: false,
             conv_synced: false,
             visit_convs,
             f32_vecs: HashMap::new(),
@@ -292,7 +295,7 @@ impl InklingResidentDecode {
         Ok(())
     }
 
-    fn moe_range<'a>(
+    pub(super) fn moe_range<'a>(
         &'a self,
         pages: &'a DeviceBuffer,
         abs: usize,
@@ -381,49 +384,41 @@ impl MetalSafetensorsProjection {
         Ok(Some(out))
     }
 
-    /// Runs ONE full single-token Inkling 2 Mini decode step (`embed_row` -> all 48 visits ->
-    /// `final_hidden` -> `lm_head` -> `softcap`) in ONE single `MetalFrame` (1 GPU sync/token).
+    /// Initializes shared GPU weight/conv caches (`resident_decode`) and syncs conv histories if
+    /// needed. Returns `Ok(Some(n_pairs))` once all BF16 weights, 1D F32 weights, rel tables, and
+    /// MoE stacks are resident on GPU, or `Ok(None)` if a required BF16 weight is unavailable.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decode_token_resident(
+    pub(super) fn ensure_resident_ready(
         &self,
         metadata: &NemotronShardReader,
         file_bytes: &[u8],
         cfg: &InklingDecodeConfig<'_>,
-        pos: usize,
-        embed_row: &[f32],
         conv_tails: &[VisitConvTails<'_>],
-        output_head_name: &str,
+        output_head_name: Option<&str>,
         mut load_vec: impl FnMut(&str, usize) -> Result<Vec<f32>, EngError>,
         mut load_row: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
-    ) -> Result<Option<Vec<f32>>, EngError> {
-        if !resident_decode_enabled() || !self.has_relative_rings() {
-            return Ok(None);
-        }
+    ) -> Result<Option<usize>, EngError> {
         let h = cfg.hidden;
         let q_ch = cfg.q_heads * RELATIVE_HEAD_DIM;
         let kv_ch = cfg.kv_heads * RELATIVE_HEAD_DIM;
         let rel_len = cfg.q_heads * cfg.d_rel;
-        if embed_row.len() != h {
-            return Err(EngError::BadRequest(
-                "embed row length mismatches hidden width".to_owned(),
-            ));
-        }
-
-        // Probe layer 0 MoE `n_pairs` to size scratch on first call.
-        let w2_0 = self.cached_moe_stack(metadata, file_bytes, "model.llm.layers.0.mlp.experts.w2_weight")?;
-        let n_pairs = w2_0.cols;
 
         if self.resident_decode.borrow().is_none() {
-            let rd = InklingResidentDecode::new(&self.ctx, cfg, n_pairs)?;
+            let w2_0 = self.cached_moe_stack(
+                metadata,
+                file_bytes,
+                "model.llm.layers.0.mlp.experts.w2_weight",
+            )?;
+            let rd = InklingResidentDecode::new(&self.ctx, cfg, w2_0.cols)?;
             *self.resident_decode.borrow_mut() = Some(rd);
         }
 
-        // Phase 1: Ensure every BF16 weight offset, 1D F32 weight buffer, rel table, and MoE stack
-        // is cached on GPU before opening the single MetalFrame.
         let mut visit_bf16_ready = true;
+        let n_pairs;
         {
             let mut rd_opt = self.resident_decode.borrow_mut();
             let rd = rd_opt.as_mut().expect("resident decode initialized");
+            n_pairs = rd.n_pairs;
             if !rd.conv_synced {
                 rd.sync_convs_from_host(conv_tails)?;
             }
@@ -437,10 +432,16 @@ impl MetalSafetensorsProjection {
                 Ok(true)
             };
 
-            // Output head + final query + final norm
-            if !ensure_bf16(output_head_name, cfg.vocab, h)? {
+            if let Some(head_name) = output_head_name
+                && !ensure_bf16(head_name, cfg.vocab, h)?
+            {
                 visit_bf16_ready = false;
             }
+            if rd.weights_cached {
+                return Ok(visit_bf16_ready.then_some(n_pairs));
+            }
+
+            // Final query + final norm
             rd.ensure_vec(&self.ctx, "model.llm.attn_res.output_query", || {
                 load_vec("model.llm.attn_res.output_query", h)
             })?;
@@ -518,8 +519,16 @@ impl MetalSafetensorsProjection {
                     (format!("{attn}.wo_ud.weight"), h, q_ch),
                 ];
                 if !local {
-                    proj_reqs.push((format!("{attn}.k_sconv.weight_proj"), cfg.kv_heads * SCONV_TAPS, h));
-                    proj_reqs.push((format!("{attn}.v_sconv.weight_proj"), cfg.kv_heads * SCONV_TAPS, h));
+                    proj_reqs.push((
+                        format!("{attn}.k_sconv.weight_proj"),
+                        cfg.kv_heads * SCONV_TAPS,
+                        h,
+                    ));
+                    proj_reqs.push((
+                        format!("{attn}.v_sconv.weight_proj"),
+                        cfg.kv_heads * SCONV_TAPS,
+                        h,
+                    ));
                 }
                 for (nm, r, c) in proj_reqs {
                     if !ensure_bf16(&nm, r, c)? {
@@ -541,8 +550,12 @@ impl MetalSafetensorsProjection {
                 } else {
                     format!("{attn}.v_sconv.static_w")
                 };
-                rd.ensure_vec(&self.ctx, &ks_name, || load_vec(&ks_name, SCONV_TAPS * kv_ch))?;
-                rd.ensure_vec(&self.ctx, &vs_name, || load_vec(&vs_name, SCONV_TAPS * kv_ch))?;
+                rd.ensure_vec(&self.ctx, &ks_name, || {
+                    load_vec(&ks_name, SCONV_TAPS * kv_ch)
+                })?;
+                rd.ensure_vec(&self.ctx, &vs_name, || {
+                    load_vec(&vs_name, SCONV_TAPS * kv_ch)
+                })?;
                 let table_name = format!("{attn}.rel_logits_proj.proj");
                 if !self.rel_tables.borrow().contains_key(&table_name) {
                     let tbl = load_vec(&table_name, cfg.d_rel * cfg.rel_extent)?;
@@ -562,7 +575,9 @@ impl MetalSafetensorsProjection {
                     visit_bf16_ready = false;
                 }
                 let r_bias = format!("{layer}.mlp.gate.bias");
-                rd.ensure_vec(&self.ctx, &r_bias, || load_vec(&r_bias, cfg.n_routed_experts))?;
+                rd.ensure_vec(&self.ctx, &r_bias, || {
+                    load_vec(&r_bias, cfg.n_routed_experts)
+                })?;
                 let w13_name = format!("{layer}.mlp.experts.w13_weight");
                 let w2_name = format!("{layer}.mlp.experts.w2_weight");
                 let w13 = self.cached_moe_stack(metadata, file_bytes, &w13_name)?;
@@ -575,8 +590,55 @@ impl MetalSafetensorsProjection {
                 rd.ensure_vec(&self.ctx, &w2_ok, || Ok(w2.outer_scales.clone()))?;
                 let _ = roles;
             }
+            if visit_bf16_ready {
+                rd.weights_cached = true;
+            }
         }
-        if !visit_bf16_ready {
+        Ok(visit_bf16_ready.then_some(n_pairs))
+    }
+
+    /// Runs ONE full single-token Inkling 2 Mini decode step (`embed_row` -> all 48 visits ->
+    /// `final_hidden` -> `lm_head` -> `softcap`) in ONE single `MetalFrame` (1 GPU sync/token).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_token_resident(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        cfg: &InklingDecodeConfig<'_>,
+        pos: usize,
+        embed_row: &[f32],
+        conv_tails: &[VisitConvTails<'_>],
+        output_head_name: &str,
+        load_vec: impl FnMut(&str, usize) -> Result<Vec<f32>, EngError>,
+        load_row: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
+    ) -> Result<Option<Vec<f32>>, EngError> {
+        if !resident_decode_enabled() || !self.has_relative_rings() {
+            return Ok(None);
+        }
+        let h = cfg.hidden;
+        let q_ch = cfg.q_heads * RELATIVE_HEAD_DIM;
+        let kv_ch = cfg.kv_heads * RELATIVE_HEAD_DIM;
+        let rel_len = cfg.q_heads * cfg.d_rel;
+        if embed_row.len() != h {
+            return Err(EngError::BadRequest(
+                "embed row length mismatches hidden width".to_owned(),
+            ));
+        }
+
+        // Phase 1: Ensure every BF16 weight offset, 1D F32 weight buffer, rel table, and MoE stack
+        // is cached on GPU before opening the single MetalFrame.
+        if self
+            .ensure_resident_ready(
+                metadata,
+                file_bytes,
+                cfg,
+                conv_tails,
+                Some(output_head_name),
+                load_vec,
+                load_row,
+            )?
+            .is_none()
+        {
             return Ok(None);
         }
 
@@ -586,8 +648,12 @@ impl MetalSafetensorsProjection {
         rd.stream_a.write(0, &f32_to_le_bytes(embed_row))?;
         let pos_i32 = i32::try_from(pos)
             .map_err(|_| EngError::BadRequest("position overflows i32".to_owned()))?;
-        self.attn_pos_buf.borrow().write(0, &pos_i32.to_le_bytes())?;
-        self.attn_status_buf.borrow().write(0, &0i32.to_le_bytes())?;
+        self.attn_pos_buf
+            .borrow()
+            .write(0, &pos_i32.to_le_bytes())?;
+        self.attn_status_buf
+            .borrow()
+            .write(0, &0i32.to_le_bytes())?;
         rd.health_buf.write(0, &0.0f32.to_le_bytes())?;
         rd.router_status_buf.write(0, &0i32.to_le_bytes())?;
 
@@ -600,21 +666,22 @@ impl MetalSafetensorsProjection {
         let pos_buf = self.attn_pos_buf.borrow();
         let attn_status_buf = self.attn_status_buf.borrow();
 
-        let bf16_range = |name: &str, rows: usize, cols: usize| -> Result<DeviceRange<'_>, EngError> {
-            let abs = bf16_cache
-                .get(&(name.to_owned(), rows, cols))
-                .and_then(|v| *v)
-                .expect("cached BF16 offset");
-            let w_bytes = rows * cols * 2;
-            if abs.is_multiple_of(4) && abs + w_bytes <= self.pages.bytes() {
-                self.pages.range(abs, w_bytes)
-            } else {
-                copies
-                    .get(&(abs, w_bytes))
-                    .expect("cached BF16 copy")
-                    .range(0, w_bytes)
-            }
-        };
+        let bf16_range =
+            |name: &str, rows: usize, cols: usize| -> Result<DeviceRange<'_>, EngError> {
+                let abs = bf16_cache
+                    .get(&(name.to_owned(), rows, cols))
+                    .and_then(|v| *v)
+                    .expect("cached BF16 offset");
+                let w_bytes = rows * cols * 2;
+                if abs.is_multiple_of(4) && abs + w_bytes <= self.pages.bytes() {
+                    self.pages.range(abs, w_bytes)
+                } else {
+                    copies
+                        .get(&(abs, w_bytes))
+                        .expect("cached BF16 copy")
+                        .range(0, w_bytes)
+                }
+            };
         let f32_range = |key: &str| -> Result<DeviceRange<'_>, EngError> {
             let b = rd.f32_vecs.get(key).expect("cached f32 vec");
             b.range(0, b.bytes())
@@ -628,10 +695,10 @@ impl MetalSafetensorsProjection {
         let suffix = cfg.core_start + cfg.num_passes * width;
 
         let encode_visit = |frame: &mut Frame,
-                                visit: LayerVisit,
-                                cur_is_a: bool,
-                                n_sealed: &mut usize,
-                                bank_info: Option<(usize, usize)>|
+                            visit: LayerVisit,
+                            cur_is_a: bool,
+                            n_sealed: &mut usize,
+                            bank_info: Option<(usize, usize)>|
          -> Result<(), EngError> {
             let cur_stream = if cur_is_a { &rd.stream_a } else { &rd.stream_b };
             let bank_stream = if cur_is_a { &rd.stream_b } else { &rd.stream_a };

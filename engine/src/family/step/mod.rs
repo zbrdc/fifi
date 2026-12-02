@@ -135,6 +135,8 @@ pub(crate) mod inkling_metal;
 pub(crate) mod inkling_metal_bounds;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod inkling_metal_decode;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod inkling_metal_prefill;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
 #[allow(

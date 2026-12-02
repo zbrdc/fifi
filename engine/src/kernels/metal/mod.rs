@@ -57,8 +57,9 @@ pub(crate) use resident::depth_attention::{
     AddCall as DepthAddCall, ControlNormCall as DepthControlNormCall,
     MAX_MIX_JOBS as DEPTH_MAX_MIX_JOBS, MixCall as DepthMixCall, MixJob as DepthMixJob,
     MixShape as DepthMixShape, MixStatesCall as DepthMixStatesCall,
-    MixStatesShape as DepthMixStatesShape, NormCall as DepthNormCall, SealCall as DepthSealCall,
-    States as DepthStates, StreamShape as DepthStreamShape,
+    MixStatesShape as DepthMixStatesShape, NormCall as DepthNormCall,
+    NormCatCall as DepthNormCatCall, SealCall as DepthSealCall, States as DepthStates,
+    StreamShape as DepthStreamShape,
 };
 pub(crate) use resident::fp_quant_matvec::{
     FP_QUANT_MAX_MOE_EXPERTS, FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR,
@@ -84,6 +85,7 @@ pub(crate) use resident::relative_attention::{
 pub(crate) use resident::relative_prep::{
     LogScale as RelativeLogScale, PREP_TAPS as RELATIVE_PREP_TAPS, PrepCall as RelativePrepCall,
     PrepMath as RelativePrepMath, PrepShape as RelativePrepShape,
+    position_scale as relative_position_scale,
 };
 pub(crate) use resident::rms_norm::RmsNormCall;
 pub(crate) use resident::router::{
@@ -91,7 +93,7 @@ pub(crate) use resident::router::{
     RouterSigmoidCall, RouterWeights, router_logits_bytes, router_packed_logits_bytes,
 };
 pub(crate) use resident::row_add::RowAddCall;
-pub(crate) use resident::short_conv::ShortConvCall;
+pub(crate) use resident::short_conv::{ShortConvBatchCall, ShortConvCall};
 pub(crate) use resident::softcap::SoftcapCall;
 pub(crate) use resident::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
 pub(crate) use weights::{MetalWeight, MetalWeightEncoding, MetalWeights, WeightMap};

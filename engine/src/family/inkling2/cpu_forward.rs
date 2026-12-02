@@ -821,8 +821,15 @@ impl CpuForward {
             return Err(bad("token or sequence is outside the Inkling text limits"));
         }
         if !self.taps.is_empty() {
-            return tokens.iter().try_for_each(|&t| self.token(t, false).map(|_| ()));
+            return tokens
+                .iter()
+                .try_for_each(|&t| self.token(t, false).map(|_| ()));
         }
+
+        if self.try_metal_resident_prefill(tokens)? {
+            return Ok(());
+        }
+
         self.sync_metal_resident_convs_to_host()?;
 
         self.window = None;
@@ -975,6 +982,99 @@ impl CpuForward {
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn try_metal_resident_prefill(&mut self, tokens: &[u32]) -> Result<bool, EngError> {
+        use crate::family::step::inkling_metal_decode::{InklingDecodeConfig, VisitConvTails};
+        use crate::family::step::inkling_metal_prefill::{
+            MAX_RESIDENT_PREFILL_M, resident_prefill_enabled,
+        };
+        if !resident_prefill_enabled() || !self.taps.is_empty() {
+            return Ok(false);
+        }
+        let Some((metal, meta, bytes)) = self.weights.metal_ref() else {
+            return Ok(false);
+        };
+        if !metal.has_relative_rings() {
+            return Ok(false);
+        }
+        let owned_tails: Vec<[Vec<Vec<f32>>; 4]> = if metal.resident_decode_convs_active() {
+            Vec::new()
+        } else {
+            self.state.iter().map(|s| s.metal_conv_tails()).collect()
+        };
+        let tail_refs: Vec<VisitConvTails<'_>> = owned_tails
+            .iter()
+            .map(|t| VisitConvTails {
+                k: &t[0],
+                v: &t[1],
+                attn: &t[2],
+                mlp: &t[3],
+            })
+            .collect();
+        let heads = self.heads(Attention::Global);
+        let cfg = InklingDecodeConfig {
+            visits: &self.visits,
+            core_start: self.spec.core.core_start,
+            core_end: self.spec.core.core_end,
+            num_passes: self.spec.core.num_passes,
+            n_layers_per_attn_res_block: self.spec.n_layers_per_attn_res_block,
+            hidden: self.hidden(),
+            gate_rank: self.spec.core.gate_rank as usize,
+            q_heads: heads.query,
+            kv_heads: heads.kv,
+            d_rel: self.math.d_rel,
+            rel_extent: self.math.rel_extent,
+            n_routed_experts: self.spec.n_routed_experts as usize,
+            top_k: self.spec.num_experts_per_tok as usize,
+            vocab: self.spec.unpadded_vocab_size as usize,
+            rms_norm_eps: self.math.rms_norm_eps,
+            qk_l2_clip: self.math.qk_l2_clip_threshold,
+            rel_l2_clip: self.math.rel_l2_clip_threshold,
+            log_floor: self.math.log_scaling_n_floor as u32,
+            log_alpha: self.math.log_scaling_alpha,
+            mlp_caps: [self.math.mlp_gate_softcap, self.math.mlp_up_softcap],
+            route_scale: self.math.route_scale,
+            final_logit_softcap: self.math.final_logit_softcapping,
+        };
+        self.window = None;
+        self.failed = true;
+        let weights = &self.weights;
+        for (chunk_idx, chunk) in tokens.chunks(MAX_RESIDENT_PREFILL_M).enumerate() {
+            let embed_rows: Vec<Vec<f32>> = chunk
+                .iter()
+                .map(|&id| self.embed(id).map(Stream::into_current))
+                .collect::<Result<_, _>>()?;
+            let tails_slice: &[VisitConvTails<'_>] = if chunk_idx == 0 { &tail_refs } else { &[] };
+            let ran = metal.prefill_chunk_resident(
+                meta,
+                bytes,
+                &cfg,
+                self.position,
+                &embed_rows,
+                tails_slice,
+                |name, len| Ok(weights.vec(name, len)?.into_owned()),
+                |name, row, width| Ok(weights.row(name, row, width)?.into_owned()),
+            )?;
+            if !ran {
+                if chunk_idx > 0 {
+                    return Err(bad(
+                        "resident Metal prefill fell back mid-sequence after advancing GPU state",
+                    ));
+                }
+                self.failed = false;
+                return Ok(false);
+            }
+            for slot in &mut self.state {
+                for _ in 0..chunk.len() {
+                    slot.advance_metal_position();
+                }
+            }
+            self.position += chunk.len();
+        }
+        self.failed = false;
+        Ok(true)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     fn metal_visit_grouped(
         &self,
         visit: LayerVisit,
@@ -999,9 +1099,11 @@ impl CpuForward {
         let physical = visit.weight_layer;
         let layer = format!("model.llm.layers.{physical}");
         let local = visit.attention == Attention::Local;
-        let Some((metal, meta, bytes)) = self.weights.metal_ref().filter(|_| {
-            crate::family::step::inkling_metal::batch_enabled()
-        }) else {
+        let Some((metal, meta, bytes)) = self
+            .weights
+            .metal_ref()
+            .filter(|_| crate::family::step::inkling_metal::batch_enabled())
+        else {
             for (t, stream) in streams.iter_mut().enumerate() {
                 self.layer(visit, state, stream, banks.map(|b| &b[t]), false)?;
             }
@@ -1031,7 +1133,13 @@ impl CpuForward {
             let refs = names.each_ref().map(|t| t.each_ref().map(String::as_str));
             let gate_refs: Vec<[&[f32]; 3]> = ctrls
                 .iter()
-                .map(|c| [c[0].gate.as_slice(), c[1].gate.as_slice(), c[2].gate.as_slice()])
+                .map(|c| {
+                    [
+                        c[0].gate.as_slice(),
+                        c[1].gate.as_slice(),
+                        c[2].gate.as_slice(),
+                    ]
+                })
                 .collect();
             let shape = [self.spec.core.gate_rank as usize, self.hidden()];
             let projs = metal
@@ -1111,7 +1219,13 @@ impl CpuForward {
         let experts = self.spec.n_routed_experts as usize;
         let mlp_refs: Vec<&[f32]> = mlp_inputs.iter().map(Vec::as_slice).collect();
         let router_logits = metal
-            .project_bf16_multi(meta, bytes, &format!("{prefix}.gate.weight"), experts, &mlp_refs)?
+            .project_bf16_multi(
+                meta,
+                bytes,
+                &format!("{prefix}.gate.weight"),
+                experts,
+                &mlp_refs,
+            )?
             .ok_or_else(|| bad("Metal grouped router projection unavailable"))?;
         let bias = self.weights.vec(&format!("{prefix}.gate.bias"), experts)?;
         let routes: Vec<MoeRoute> = router_logits
@@ -1152,8 +1266,16 @@ impl CpuForward {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn seed_metal_context_for_bench(&mut self, retained_pos: usize) -> Result<(), EngError> {
+    #[cfg(all(
+        test,
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn seed_metal_context_for_bench(
+        &mut self,
+        retained_pos: usize,
+    ) -> Result<(), EngError> {
         self.reset();
         if retained_pos == 0 {
             return Ok(());
@@ -1166,10 +1288,12 @@ impl CpuForward {
             let local_rows = retained_pos.min(swa_window);
             let global_rows = retained_pos.min(self.context);
             let row = std::sync::Arc::new(vec![0.01f32; kv_width]);
-            let local_kv: std::collections::VecDeque<std::sync::Arc<Vec<f32>>> =
-                (0..local_rows).map(|_| std::sync::Arc::clone(&row)).collect();
-            let global_kv: std::collections::VecDeque<std::sync::Arc<Vec<f32>>> =
-                (0..global_rows).map(|_| std::sync::Arc::clone(&row)).collect();
+            let local_kv: std::collections::VecDeque<std::sync::Arc<Vec<f32>>> = (0..local_rows)
+                .map(|_| std::sync::Arc::clone(&row))
+                .collect();
+            let global_kv: std::collections::VecDeque<std::sync::Arc<Vec<f32>>> = (0..global_rows)
+                .map(|_| std::sync::Arc::clone(&row))
+                .collect();
             for (slot, visit) in self.visits.iter().enumerate() {
                 if visit.attention == Attention::Local {
                     metal.write_relative_ring_rows(slot, retained_pos, &local_kv, &local_kv)?;
@@ -1186,7 +1310,12 @@ impl CpuForward {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(
+        test,
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
     pub(crate) fn bench_resident_token(&mut self, id: u32) -> Result<(), EngError> {
         let _ = self.try_metal_resident_token(id)?;
         Ok(())

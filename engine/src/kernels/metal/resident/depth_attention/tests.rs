@@ -540,10 +540,18 @@ fn depth_attention_control_norm_matches_cpu_reference() {
     let rig = Rig::new();
     let width = 320;
     let eps = 1e-6f32;
-    let x_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.13).sin()) * 1.4).collect();
-    let msg_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.29).cos()) * 0.9).collect();
-    let gain_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.07) - 0.5).sin()).collect();
-    let forget_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.11) + 0.3).cos()).collect();
+    let x_v: Vec<f32> = (0..width)
+        .map(|i| ((i as f32 * 0.13).sin()) * 1.4)
+        .collect();
+    let msg_v: Vec<f32> = (0..width)
+        .map(|i| ((i as f32 * 0.29).cos()) * 0.9)
+        .collect();
+    let gain_v: Vec<f32> = (0..width)
+        .map(|i| ((i as f32 * 0.07) - 0.5).sin())
+        .collect();
+    let forget_v: Vec<f32> = (0..width)
+        .map(|i| ((i as f32 * 0.11) + 0.3).cos())
+        .collect();
     let gamma_v: Vec<f32> = (0..width).map(|i| 0.8 + 0.002 * (i as f32)).collect();
 
     let mut controlled: Vec<f32> = (0..width)
@@ -583,10 +591,120 @@ fn depth_attention_control_norm_matches_cpu_reference() {
 
     let got = floats(&out.read("control_norm out"));
     for (i, (&g, &w)) in got.iter().zip(&controlled).enumerate() {
-        assert!(
-            (g - w).abs() < 1e-5,
-            "control_norm[{i}]: got={g} want={w}"
-        );
+        assert!((g - w).abs() < 1e-5, "control_norm[{i}]: got={g} want={w}");
     }
     assert_eq!(floats(&health.read("control_norm health"))[0].to_bits(), 0);
+}
+
+#[test]
+fn depth_attention_norm_cat_and_control_norm_rows_match_single_row() {
+    let rig = Rig::new();
+    let rows = 11usize;
+    let width = 320usize;
+    let eps = 1e-6f32;
+    let make = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + seed * 13) % 97) as f32 - 48.0) * 0.03125)
+            .collect()
+    };
+    let a_v = make(rows * width, 1);
+    let b_v = make(rows * width, 2);
+    let g_v = make(rows * width, 3);
+    let f_v = make(rows * width, 4);
+    let gamma_v = make(width, 5);
+
+    let a_buf = Padded::new(&rig.ctx, &f32_bytes(&a_v), 4);
+    let b_buf = Padded::new(&rig.ctx, &f32_bytes(&b_v), 4);
+    let cat_buf = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; rows * 2 * width]), 4);
+    let g_buf = Padded::new(&rig.ctx, &f32_bytes(&g_v), 4);
+    let f_buf = Padded::new(&rig.ctx, &f32_bytes(&f_v), 4);
+    let gamma_buf = Padded::new(&rig.ctx, &f32_bytes(&gamma_v), 4);
+    let out_batch = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; rows * width]), 4);
+    let health = Padded::new(&rig.ctx, &f32_bytes(&[0.0]), 4);
+
+    let mut frame = rig.ctx.frame();
+    frame
+        .depth_attention_norm_cat(
+            NormCatCall {
+                src_a: a_buf.all(),
+                src_b: b_buf.all(),
+                dst: cat_buf.all(),
+                health: health.all(),
+            },
+            width,
+            eps,
+            rows,
+        )
+        .expect("norm_cat");
+    frame
+        .depth_attention_control_norm_rows(
+            ControlNormCall {
+                x: a_buf.all(),
+                msg: b_buf.all(),
+                gain: g_buf.all(),
+                forget: f_buf.all(),
+                gamma: gamma_buf.all(),
+                out: out_batch.all(),
+                health: health.all(),
+            },
+            width,
+            eps,
+            rows,
+        )
+        .expect("control_norm_rows");
+    frame.drain().expect("drain");
+
+    let got_cat = floats(&cat_buf.read("norm_cat"));
+    let got_ctrl = floats(&out_batch.read("control_norm_rows"));
+    assert_eq!(floats(&health.read("health"))[0].to_bits(), 0);
+
+    // Compare row-by-row against single-row dispatches bit-for-bit.
+    let one_cat_a = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; width]), 4);
+    let one_cat_b = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; width]), 4);
+    let one_ctrl = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; width]), 4);
+    for r in 0..rows {
+        let off = r * width * 4;
+        let len = width * 4;
+        let mut f = rig.ctx.frame();
+        f.depth_attention_norm_rows(
+            &[
+                NormCall {
+                    src: a_buf.range(off, len),
+                    dst: one_cat_a.all(),
+                    health: health.all(),
+                },
+                NormCall {
+                    src: b_buf.range(off, len),
+                    dst: one_cat_b.all(),
+                    health: health.all(),
+                },
+            ],
+            (width, eps),
+        )
+        .expect("single norm");
+        f.depth_attention_control_norm(
+            ControlNormCall {
+                x: a_buf.range(off, len),
+                msg: b_buf.range(off, len),
+                gain: g_buf.range(off, len),
+                forget: f_buf.range(off, len),
+                gamma: gamma_buf.all(),
+                out: one_ctrl.all(),
+                health: health.all(),
+            },
+            width,
+            eps,
+        )
+        .expect("single control_norm");
+        f.drain().expect("drain single");
+        let want_a = floats(&one_cat_a.read("a"));
+        let want_b = floats(&one_cat_b.read("b"));
+        let want_c = floats(&one_ctrl.read("c"));
+        assert_eq!(&got_cat[r * 2 * width..(r * 2 + 1) * width], &want_a[..]);
+        assert_eq!(
+            &got_cat[(r * 2 + 1) * width..(r * 2 + 2) * width],
+            &want_b[..]
+        );
+        assert_eq!(&got_ctrl[r * width..(r + 1) * width], &want_c[..]);
+    }
 }

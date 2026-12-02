@@ -11,7 +11,7 @@
 //! text and changes nothing. The suite runs with `--test-threads=1`, because tests of it hold
 //! adapter leases.
 
-use super::{SHORT_CONV_MAX_TAPS, SHORT_CONV_MAX_WIDTH, ShortConvCall};
+use super::{SHORT_CONV_MAX_TAPS, SHORT_CONV_MAX_WIDTH, ShortConvBatchCall, ShortConvCall};
 use crate::EngError;
 use crate::kernels::metal::MetalContext;
 use crate::kernels::metal::testkit::{Padded, Rig, Rng, f32_bytes, floats};
@@ -490,4 +490,73 @@ fn bad_arguments_are_refused_before_any_launch() {
     assert_eq!(floats(&pool.read("pool")), vec![0.0; width * taps]);
     assert_eq!(floats(&state.read("state")), vec![0.0; width]);
     assert_eq!(floats(&health.read("health"))[0].to_bits(), HEALTH_BEFORE);
+}
+
+#[test]
+fn short_conv_batch_matches_sequential_single_row_bit_for_bit() {
+    let rig = Rig::new();
+    let width = 257usize;
+    let taps = 4usize;
+    let rows = 13usize;
+    let stride = 5usize;
+    let make = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 29 + seed * 17) % 101) as f32 - 50.0) * 0.015625)
+            .collect()
+    };
+    let input_v = make(rows * width, 1);
+    let kernel_v = make(taps * width, 2);
+    let init_hist = make((taps - 1) * width, 3);
+    let init_state = make(((rows - 1) * stride + 1) * width, 4);
+
+    let in_buf = Padded::new(&rig.ctx, &f32_bytes(&input_v), 4);
+    let k_buf = Padded::new(&rig.ctx, &f32_bytes(&kernel_v), 4);
+    let hist_batch = Padded::new(&rig.ctx, &f32_bytes(&init_hist), 4);
+    let out_batch = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; rows * width]), 4);
+    let state_batch = Padded::new(&rig.ctx, &f32_bytes(&init_state), 4);
+    let health_batch = Padded::new(&rig.ctx, &f32_bytes(&[0.0]), 4);
+
+    let mut frame = rig.ctx.frame();
+    frame
+        .short_conv_batch(ShortConvBatchCall {
+            input: in_buf.all(),
+            kernel: k_buf.all(),
+            history: hist_batch.all(),
+            out: out_batch.all(),
+            state: Some((state_batch.all(), stride)),
+            health: health_batch.all(),
+            width,
+            taps,
+            rows,
+        })
+        .expect("short_conv_batch");
+    frame.drain().expect("drain batch");
+
+    let hist_seq = Padded::new(&rig.ctx, &f32_bytes(&init_hist), 4);
+    let out_seq = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; rows * width]), 4);
+    let state_seq = Padded::new(&rig.ctx, &f32_bytes(&init_state), 4);
+    let health_seq = Padded::new(&rig.ctx, &f32_bytes(&[0.0]), 4);
+    for r in 0..rows {
+        let row_bytes = width * 4;
+        rig.ctx
+            .short_conv(ShortConvCall {
+                input: in_buf.range(r * row_bytes, row_bytes),
+                kernel: k_buf.all(),
+                history: hist_seq.all(),
+                out: out_seq.range(r * row_bytes, row_bytes),
+                state: Some(state_seq.range(r * stride * row_bytes, row_bytes)),
+                health: health_seq.all(),
+                width,
+                taps,
+            })
+            .expect("short_conv seq");
+    }
+
+    assert_eq!(floats(&out_batch.read("ob")), floats(&out_seq.read("os")));
+    assert_eq!(floats(&hist_batch.read("hb")), floats(&hist_seq.read("hs")));
+    assert_eq!(
+        floats(&state_batch.read("sb")),
+        floats(&state_seq.read("ss"))
+    );
+    assert_eq!(floats(&health_batch.read("health"))[0].to_bits(), 0);
 }
