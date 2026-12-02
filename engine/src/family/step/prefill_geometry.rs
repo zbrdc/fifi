@@ -1,8 +1,9 @@
-//! Prefill geometry flags: the strict value parsers every route of a family shares, and the
-//! check that a route with a fixed geometry honours what the environment asks for. One rule for
-//! the allowed values lives here; a family passes its flag names, and a route refuses an explicit
-//! option it cannot honour before anything loads, so an option never appears to work while the
-//! route ignores it.
+//! Prefill geometry flags: the strict value parsers every route of a family shares, the read of
+//! what the environment asks into the geometry a route admits, and the row-projector capacity
+//! that geometry must fit. One rule for the allowed values lives here; a family passes its flag
+//! names, a route refuses an explicit option it cannot honour before anything loads, so an
+//! option never appears to work while the route ignores it, and a piece the projector cannot
+//! take is refused by its flag, never silently reduced.
 
 use std::ffi::OsStr;
 
@@ -13,6 +14,10 @@ pub(crate) const CHUNK_ROWS: [u32; 5] = [16, 128, 512, 1024, 2048];
 
 /// The piece size an absent chunk-rows flag selects.
 pub(crate) const DEFAULT_CHUNK_ROWS: u32 = 1024;
+
+/// `row_add`'s float limit per launch: a prefill piece of `piece_rows` rows adds
+/// `piece_rows * hidden` values in one launch.
+pub(crate) const ROW_ADD_MAX: usize = 4_194_304;
 
 /// An absent `name` is `default`; `0` and `1` are false and true; every other value is refused.
 pub(crate) fn bool_flag(
@@ -66,26 +71,39 @@ pub(crate) struct PrefillFlagNames {
     pub fixed_admission: &'static str,
 }
 
-/// The geometry of a loop route that takes none of the options: every prefill is chunked into
-/// pieces of `piece_rows` rows, there is no KV8 context staging and no staged split, and
-/// admission keeps one fixed reserve.
-#[derive(Debug)]
-pub(crate) struct FixedGeometry {
-    pub piece_rows: u32,
+/// The prefill geometry a shared loop route admits: every prefill is chunked into pieces of
+/// `piece_rows` rows, the size the family's chunk-rows flag selects ([`DEFAULT_CHUNK_ROWS`] when
+/// it is absent); the route has no KV8 context staging and no staged split, and admission keeps
+/// one fixed reserve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PrefillGeometry {
+    pub piece_rows: usize,
+    /// The family's chunk-rows flag, named in a capacity refusal as the way to a smaller piece
+    /// (the default piece of a wide model needs it as much as an explicit one); empty only when
+    /// no family named one, as for [`PrefillGeometry::default`].
+    pub flag: &'static str,
 }
 
-impl FixedGeometry {
-    /// Checks an explicit request against this geometry. An explicit fixed admission is honoured
-    /// by construction and makes the result `true`; every other explicit option is refused with
-    /// `route` and `specialist`, the way back to the route that honours it. A misspelled value
-    /// gets the parser's refusal, as on the specialist route.
-    pub(crate) fn admit(
-        &self,
+impl Default for PrefillGeometry {
+    fn default() -> Self {
+        Self {
+            piece_rows: DEFAULT_CHUNK_ROWS as usize,
+            flag: "",
+        }
+    }
+}
+
+impl PrefillGeometry {
+    /// Reads an explicit request. The chunk-rows flag selects the piece size; an explicit fixed
+    /// admission is honoured by construction and makes the second element `true`; every other
+    /// explicit option is refused with `route` and `specialist`, the way back to the route that
+    /// honours it. A misspelled value gets the parser's refusal, as on the specialist route.
+    pub(crate) fn from_request(
         request: &PrefillRequest<'_>,
         names: &PrefillFlagNames,
         route: &str,
         specialist: &str,
-    ) -> Result<bool, EngError> {
+    ) -> Result<(Self, bool), EngError> {
         let refuse = |flag: &str, value: &OsStr, why: &str| {
             EngError::BadRequest(format!(
                 "engine config: {flag}={} is not supported on the {route} ({why}); {specialist}, or unset {flag}",
@@ -99,14 +117,7 @@ impl FixedGeometry {
                 "it chunks every prefill",
             ));
         }
-        let rows = rows_flag(names.chunk_rows, request.chunk_rows)?;
-        if rows != self.piece_rows {
-            return Err(refuse(
-                names.chunk_rows,
-                request.chunk_rows.unwrap_or_default(),
-                &format!("its prefill pieces are {} rows", self.piece_rows),
-            ));
-        }
+        let piece_rows = rows_flag(names.chunk_rows, request.chunk_rows)? as usize;
         for (flag, value, why) in [
             (
                 names.context_staging,
@@ -132,7 +143,35 @@ impl FixedGeometry {
                 "it admits against one fixed reserve and has no legacy-headroom mode",
             ));
         }
-        Ok(request.fixed_admission.is_some())
+        Ok((
+            Self {
+                piece_rows,
+                flag: names.chunk_rows,
+            },
+            request.fixed_admission.is_some(),
+        ))
+    }
+
+    /// The row-projector capacity, checked against the model's hidden size before any weight
+    /// loads: `row_add` takes a whole piece's residual add in one launch, so a piece the
+    /// projector cannot take is refused here, never reduced, with the flag as the way back.
+    pub(crate) fn check_capacity(&self, hidden: usize) -> Result<(), EngError> {
+        if self
+            .piece_rows
+            .checked_mul(hidden)
+            .is_none_or(|values| values > ROW_ADD_MAX)
+        {
+            let way_back = if self.flag.is_empty() {
+                String::new()
+            } else {
+                format!("; set {} to a smaller size", self.flag)
+            };
+            return Err(EngError::BadRequest(format!(
+                "engine config: prefill pieces of {} rows at hidden {hidden} exceed the row projector's one-launch limit of {ROW_ADD_MAX} values{way_back}",
+                self.piece_rows
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -160,9 +199,9 @@ mod tests {
         }
     }
 
-    fn admit(piece_rows: u32, request: &PrefillRequest<'_>) -> Result<bool, EngError> {
-        FixedGeometry { piece_rows }.admit(
-            request,
+    fn read(field: &str, value: &'static str) -> Result<(PrefillGeometry, bool), EngError> {
+        PrefillGeometry::from_request(
+            &one(field, value),
             &NAMES,
             "test shared route",
             "set FAM_SHARED=0 for the specialist route",
@@ -174,8 +213,26 @@ mod tests {
     }
 
     #[test]
-    fn nothing_explicit_is_admitted_without_fixed_admission() {
-        assert_eq!(admit(1024, &PrefillRequest::default()), Ok(false));
+    fn nothing_explicit_is_the_default_geometry_without_fixed_admission() {
+        let read = PrefillGeometry::from_request(&PrefillRequest::default(), &NAMES, "r", "s");
+        let default_rows = DEFAULT_CHUNK_ROWS as usize;
+        assert_eq!(
+            read,
+            Ok((
+                PrefillGeometry {
+                    piece_rows: default_rows,
+                    flag: NAMES.chunk_rows,
+                },
+                false,
+            ))
+        );
+        assert_eq!(
+            PrefillGeometry::default(),
+            PrefillGeometry {
+                piece_rows: default_rows,
+                flag: "",
+            }
+        );
     }
 
     #[test]
@@ -186,12 +243,6 @@ mod tests {
                 "FAM_CHUNK_PREFILL",
                 "0",
                 "it chunks every prefill",
-            ),
-            (
-                "chunk_rows",
-                "FAM_CHUNK_ROWS",
-                "512",
-                "its prefill pieces are 1024 rows",
             ),
             (
                 "context_staging",
@@ -224,7 +275,7 @@ mod tests {
                 "it admits against one fixed reserve and has no legacy-headroom mode",
             ),
         ] {
-            let text = text(admit(1024, &one(field, value)).unwrap_err());
+            let text = text(read(field, value).unwrap_err());
             assert!(
                 text.contains(&format!(
                     "engine config: {flag}={value} is not supported on the test shared route ({why}); \
@@ -236,17 +287,50 @@ mod tests {
     }
 
     #[test]
-    fn honours_what_matches_its_geometry() {
-        for (field, value, said) in [
-            ("chunk_prefill", "1", false),
-            ("chunk_rows", "1024", false),
-            ("fixed_admission", "1", true),
-        ] {
-            assert_eq!(admit(1024, &one(field, value)), Ok(said), "{field}={value}");
+    fn the_chunk_rows_flag_selects_the_piece_size() {
+        for (value, rows) in [("16", 16), ("512", 512), ("1024", 1024), ("2048", 2048)] {
+            let geometry = PrefillGeometry {
+                piece_rows: rows,
+                flag: NAMES.chunk_rows,
+            };
+            assert_eq!(read("chunk_rows", value), Ok((geometry, false)), "{value}");
         }
-        // The geometry decides which piece size is honoured.
-        assert_eq!(admit(512, &one("chunk_rows", "512")), Ok(false));
-        assert!(text(admit(512, &one("chunk_rows", "1024")).unwrap_err()).contains("512 rows"));
+        let by_default = PrefillGeometry {
+            piece_rows: 1024,
+            flag: NAMES.chunk_rows,
+        };
+        assert_eq!(read("chunk_prefill", "1"), Ok((by_default, false)));
+        assert_eq!(read("fixed_admission", "1"), Ok((by_default, true)));
+    }
+
+    #[test]
+    fn a_piece_above_the_row_projector_capacity_is_refused_by_its_flag() {
+        let (geometry, _) = read("chunk_rows", "2048").unwrap();
+        assert_eq!(geometry.check_capacity(2048), Ok(()));
+        let message = text(geometry.check_capacity(4096).unwrap_err());
+        assert!(
+            message.contains(
+                "engine config: prefill pieces of 2048 rows at hidden 4096 exceed the row projector's \
+                 one-launch limit of 4194304 values; set FAM_CHUNK_ROWS to a smaller size"
+            ),
+            "{message}"
+        );
+        // The default piece fits a hidden of 4096 exactly. Above it a family that named its
+        // flag gets the way back; the bare default, which names none, does not.
+        let (family_default, _) = read("fixed_admission", "1").unwrap();
+        assert_eq!(family_default.check_capacity(4096), Ok(()));
+        let message = text(family_default.check_capacity(4097).unwrap_err());
+        assert!(
+            message.contains(
+                "of 1024 rows at hidden 4097 exceed the row projector's one-launch limit of \
+                 4194304 values; set FAM_CHUNK_ROWS to a smaller size"
+            ),
+            "{message}"
+        );
+        let bare = PrefillGeometry::default();
+        let message = text(bare.check_capacity(4097).unwrap_err());
+        assert!(message.contains("of 4194304 values"), "{message}");
+        assert!(!message.contains("set "), "{message}");
     }
 
     #[test]
@@ -258,7 +342,7 @@ mod tests {
             ("wide_stage", "wide"),
             ("fixed_admission", "-1"),
         ] {
-            let text = text(admit(1024, &one(field, value)).unwrap_err());
+            let text = text(read(field, value).unwrap_err());
             assert!(text.contains("must be"), "{field}={value}: {text}");
             assert!(!text.contains("FAM_SHARED"), "{field}={value}: {text}");
         }

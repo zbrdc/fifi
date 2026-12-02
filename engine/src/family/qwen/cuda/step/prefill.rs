@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::family::speculate::taps::FeatureTapBuffer;
+use crate::family::step::prefill_geometry::ROW_ADD_MAX;
 use crate::family::step::recipe::{Layer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, OnDevice};
@@ -24,13 +25,14 @@ use crate::family::step::walk::{self, Half};
 use crate::family::step::{attend, delta, ffn, site};
 use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
 
-/// Rows of one chunk. The prefill chunk cap is 4096; at 1024 the attention partials fit three
-/// splits under the 64 MiB part cap, and `row_add` takes a whole chunk's residual add in one
-/// launch.
-pub(crate) const PREFILL_ROWS: usize = 1024;
-
-/// `row_add`'s float limit per launch.
-const ROW_ADD_MAX: usize = 4_194_304;
+/// Rows of one chunk unless the admitted geometry selects another size
+/// ([`crate::family::step::prefill_geometry::PrefillGeometry`]). The prefill chunk cap is 4096;
+/// at 1024 the attention partials fit three splits under the 64 MiB part cap, and `row_add`
+/// takes a whole chunk's residual add in one launch. Production code reads the admitted
+/// geometry; the tests keep this name for the default piece.
+#[cfg(test)]
+pub(crate) const PREFILL_ROWS: usize =
+    crate::family::step::prefill_geometry::DEFAULT_CHUNK_ROWS as usize;
 
 /// `FIFI_SENSENOVA_PREFILL_GEMM=dq` puts every Q4_K/Q6_K projection on the dequantizing GEMM
 /// (f32 activations, no q8_1 step): 4.8x slower than MMQ at 1024 rows (305 against 1490
@@ -41,9 +43,12 @@ pub(super) fn exact_gemm() -> bool {
     *ON.get_or_init(|| std::env::var("FIFI_SENSENOVA_PREFILL_GEMM").is_ok_and(|v| v == "dq"))
 }
 
-/// The prefill scratch: every decode row buffer at [`PREFILL_ROWS`] rows, the MMQ q8_1
-/// columns of the four projection widths, and the attention partials at the part cap.
+/// The prefill scratch: every decode row buffer at `piece_rows` rows (the admitted geometry's
+/// piece size), the MMQ q8_1 columns of the four projection widths, and the attention partials
+/// at the part cap.
 pub(super) struct Rows {
+    /// Rows of one prefill piece this scratch holds.
+    pub(super) piece_rows: usize,
     pub(super) core: Core,
     /// The two mHC streams of every row, adjacent as `[a || b]`.
     pub(super) streams: DeviceBuffer,
@@ -79,34 +84,37 @@ fn q8_rows(k: usize, rows: usize) -> Result<usize, EngError> {
     q8_1_bytes(k, rows).ok_or_else(|| EngError::BadRequest("a q8 rows size overflows".to_owned()))
 }
 
-/// Allocates the scratch for a step of `shape`; `nsm` is the device's SM count.
+/// Allocates the scratch for a step of `shape` with prefill pieces of `piece_rows` rows; `nsm`
+/// is the device's SM count.
 pub(super) fn open_rows(
     ctx: &CudaContext,
     shape: &LoopShape,
     nsm: usize,
     q8_kv: bool,
+    piece_rows: usize,
 ) -> Result<Rows, EngError> {
     let (h, ff) = (shape.hidden, shape.feed_forward);
     let value_width = shape.delta_value_heads * shape.delta_value_dim;
     let q_width = shape.heads_q * shape.head_dim;
     let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads).max(attn_row(shape));
-    if PREFILL_ROWS.checked_mul(h).is_none_or(|n| n > ROW_ADD_MAX) {
+    if piece_rows.checked_mul(h).is_none_or(|n| n > ROW_ADD_MAX) {
         return Err(EngError::BadRequest(
             "the Loop shape's hidden breaks row_add's one-launch limit over a prefill chunk"
                 .to_owned(),
         ));
     }
     let a = OnDevice(ctx);
-    let floats = |width: usize| a.zeroed(PREFILL_ROWS * width * F32);
+    let floats = |width: usize| a.zeroed(piece_rows * width * F32);
     let (cd, vw, qw) = (shape.conv_dim(), value_width, q_width);
-    let w = [PREFILL_ROWS, h, ff, proj_width, cd, vw, qw, shape.vocab];
+    let w = [piece_rows, h, ff, proj_width, cd, vw, qw, shape.vocab];
     let (core, q8a, q8f) = crate::family::step::dormant_exec::open_step_core_and_acts(ctx, w, nsm)?;
     Ok(Rows {
+        piece_rows,
         core,
         streams: floats(2 * h)?,
         routed: floats(h)?,
         router_normed: floats(2 * h)?,
-        router_q8: a.zeroed(q8_rows(2 * h, PREFILL_ROWS)?)?,
+        router_q8: a.zeroed(q8_rows(2 * h, piece_rows)?)?,
         router_logits: floats(8)?,
         route_cell: floats(6)?,
         attn_out: floats(q_width)?,
@@ -145,12 +153,14 @@ impl LoopStep<'_> {
             d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0, embed_rows, h)?;
         }
         // On the decoding routes a piece is as many rows as the attention that scores in f32
-        // takes in one launch and its scratch holds.
+        // takes in one launch and its scratch holds; otherwise the admitted geometry's piece.
         let piece = if self.exact_chunks {
             let one = self.attn_dims.row_part_bytes(1)?;
-            (self.rows.part.bytes() / one).clamp(1, attend::ROW_ATTENTION_ROWS)
+            (self.rows.part.bytes() / one)
+                .clamp(1, attend::ROW_ATTENTION_ROWS)
+                .min(self.rows.piece_rows)
         } else {
-            PREFILL_ROWS
+            self.rows.piece_rows
         };
         let mut m = 0;
         for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
@@ -507,8 +517,9 @@ impl StepModelHost for LoopStep<'static> {
         Ok(if self.exact_chunks {
             (self.rows.part.bytes() / self.attn_dims.row_part_bytes(1)?)
                 .clamp(1, attend::ROW_ATTENTION_ROWS)
+                .min(self.rows.piece_rows)
         } else {
-            PREFILL_ROWS
+            self.rows.piece_rows
         })
     }
     fn host_can_graph(&self, pos: usize) -> bool {

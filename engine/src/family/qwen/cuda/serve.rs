@@ -3,9 +3,10 @@
 //! load and the step follow from that, so every model of the lineage starts here.
 //!
 //! The engine thread builds everything CUDA inside the worker's `make`. A request's prompt rows
-//! take the prefill in pieces of up to [`PREFILL_ROWS`] rows; the pending token and every drawn
-//! token take one decode step, and the head's row is read back for the host sampler. The
-//! embedding row is gathered on the host: the table is not part of the device load.
+//! take the prefill in pieces of the admitted geometry's rows ([`PrefillGeometry`]); the pending
+//! token and every drawn token take one decode step, and the head's row is read back for the
+//! host sampler. The embedding row is gathered on the host: the table is not part of the device
+//! load.
 //!
 //! Lifetime: the worker needs an executor without a lifetime and the step borrows the device
 //! load, so the load is `Box::leak`ed once per engine. ONE card engine is built per process: a
@@ -19,8 +20,7 @@ use std::{
 };
 
 use super::step::{
-    LoopPart, LoopPrefixPath, LoopStep, PREFILL_ROWS, Routing, looped,
-    step_pooled_sessions_from_env,
+    LoopPart, LoopPrefixPath, LoopStep, Routing, looped, step_pooled_sessions_from_env,
 };
 use crate::EngError;
 use crate::family::{
@@ -34,6 +34,7 @@ use crate::family::{
     session::{DecodeSession, Kept, StoreLimits},
     session_park::SingleEngineGuard,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
+    step::prefill_geometry::PrefillGeometry,
     step::state::{SnapshotShape, StateSnapshot},
     step::state_disk::{DiskPlan, TIER_LABEL},
     step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
@@ -114,6 +115,7 @@ fn load_card_step(
     sessions: usize,
     exact_sessions: bool,
     guard: &mut SingleEngineGuard,
+    geometry: PrefillGeometry,
 ) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     let t_start = Instant::now();
@@ -124,6 +126,8 @@ fn load_card_step(
     let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
     let (model, routing) = model_of(&gguf)?;
+    // The row-projector capacity needs the model's hidden size; checked before any weight loads.
+    geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     let t_weights = Instant::now();
     let (loaded, mut expert_store) = if evict_cfg.enabled
@@ -146,7 +150,7 @@ fn load_card_step(
             Some(file),
             &model_layers,
             moe_dims,
-            PREFILL_ROWS,
+            geometry.piece_rows,
             kv_per_cell,
             evict_cfg,
         )?;
@@ -196,6 +200,7 @@ fn load_card_step(
         sessions,
         exact_sessions,
         &mut expert_store,
+        geometry.piece_rows,
     ) {
         Ok(step) => step,
         Err(EngError::MemoryPlan(_)) if table > 0 => LoopStep::open_planned_with_experts(
@@ -209,6 +214,7 @@ fn load_card_step(
             sessions,
             exact_sessions,
             &mut expert_store,
+            geometry.piece_rows,
         )?,
         Err(error) => return Err(error),
     };
@@ -261,6 +267,7 @@ pub(crate) fn start(
         none_limits,
         Some(crate::family::executor::KEPT_LIMITS),
         None,
+        PrefillGeometry::default(),
     )
 }
 
@@ -290,6 +297,7 @@ pub(crate) fn start_with_sessions(
     prefix_limits: StoreLimits,
     plain_reuse: Option<StoreLimits>,
     disk: Option<DiskPlan>,
+    geometry: PrefillGeometry,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     crate::family::yarn_policy::validate_routed_yarn_override(
@@ -305,8 +313,9 @@ pub(crate) fn start_with_sessions(
     let mut guard = acquire_card_guard()?;
     let requested = context_limit.map(|limit| limit as usize);
     let pooled_seqs = max_seqs.filter(|_| pools_sessions(max_seqs, dflash2.is_some()));
+    let piece = geometry.piece_rows;
     if let Some(seqs) = pooled_seqs {
-        return spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
+        return spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
             let began = Instant::now();
             let (_ctx, gguf, model, step) = load_card_step(
                 &file,
@@ -317,6 +326,7 @@ pub(crate) fn start_with_sessions(
                 seqs,
                 !allow_single,
                 &mut guard,
+                geometry,
             )?;
             let rows = step.cache_rows();
             let funded = step.funded_sessions().unwrap_or(seqs);
@@ -340,7 +350,7 @@ pub(crate) fn start_with_sessions(
                 card,
                 eos,
                 sampler_vocab,
-                PREFILL_ROWS,
+                piece,
                 funded,
                 allow_single,
                 shape,
@@ -366,16 +376,17 @@ pub(crate) fn start_with_sessions(
             let admitted_seqs = crate::family::executor::ExecutorOps::max_seqs(&pooled);
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {admitted_seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {admitted_seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions in prefill pieces of {} rows",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 prefix_limits.roots,
                 prefix_limits.entries,
+                piece,
             );
             Ok((pooled, session))
         });
     }
-    spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
+    spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
         let began = Instant::now();
         let (ctx, gguf, model, mut step) = load_card_step(
             &file,
@@ -386,6 +397,7 @@ pub(crate) fn start_with_sessions(
             1,
             true,
             &mut guard,
+            geometry,
         )?;
         let rows = step.cache_rows();
         let kv_fmt = step.kv_format_label();
@@ -423,7 +435,7 @@ pub(crate) fn start_with_sessions(
                         crate::family::mem::process_resident_bytes(),
                     );
                     spec = spec.with_reuse_limits(
-                        PREFILL_ROWS,
+                        piece,
                         budget,
                         crate::family::step::keep::admit,
                         kept,
@@ -452,7 +464,7 @@ pub(crate) fn start_with_sessions(
                     eos,
                     sampler_vocab,
                     rows,
-                    PREFILL_ROWS,
+                    piece,
                     kept,
                 );
                 (msg, p, s)
@@ -778,7 +790,7 @@ impl DeviceStep for CardDevice {
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
         let mut cursor = pos;
-        for chunk in tokens.chunks(PREFILL_ROWS) {
+        for chunk in tokens.chunks(self.step.prefill_rows()) {
             let rows = self.projector.rows(&self.embd, chunk)?;
             self.step.note_dormant_tokens(cursor, chunk)?;
             self.step.prefill(&rows, cursor)?;

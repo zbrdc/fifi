@@ -38,7 +38,7 @@ use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 use crate::family::engine_announce::{Announcement, announce_failure, await_announced};
 use crate::family::mem::card_short::{CardFigures, CardShort, CardVerdict, decide_for};
 use crate::family::step::prefill_geometry::{
-    FixedGeometry, PrefillFlagNames, PrefillRequest, bool_flag, rows_flag,
+    PrefillFlagNames, PrefillGeometry, PrefillRequest, bool_flag, rows_flag,
 };
 use crate::family::step::route::{self, Backends, Persistence as DiskPersistence};
 use crate::{
@@ -1001,15 +1001,15 @@ const PREFILL_FLAG_NAMES: PrefillFlagNames = PrefillFlagNames {
 };
 
 /// What an explicit `Q36_CUDA_*` prefill flag of the specialist means on the shared `LoopStep`
-/// route, which takes none of the options: pieces of
-/// [`crate::family::qwen::cuda::step::PREFILL_ROWS`] rows, one fixed reserve, no KV8 context
-/// staging or staged split. The shared rule ([`FixedGeometry::admit`]) refuses what the route
-/// cannot honour here, before the tokenizer load, and returns whether
-/// `Q36_CUDA_KV8_FIXED_ADMISSION=1` was explicit, which the route honours by construction.
-/// `FIFI_Q36_SHARED_STEP=0` is the route that honours every value.
+/// route: `Q36_CUDA_CHUNK_ROWS` selects the rows of a prefill piece, checked against the row
+/// projector's capacity once the model's hidden size is known; an explicit
+/// `Q36_CUDA_KV8_FIXED_ADMISSION=1` is honoured by construction; the other options the route
+/// cannot honour (one fixed reserve, no KV8 context staging or staged split) are refused here by
+/// the shared rule, before the tokenizer load. `FIFI_Q36_SHARED_STEP=0` is the route that honours
+/// every value.
 fn shared_step_flags(
     var_os: impl Fn(&'static str) -> Option<std::ffi::OsString>,
-) -> Result<bool, EngError> {
+) -> Result<(PrefillGeometry, bool), EngError> {
     let (chunk, rows, staging, wide, fixed) = (
         var_os(CHUNK_PREFILL_VAR),
         var_os(CHUNK_ROWS_VAR),
@@ -1017,10 +1017,7 @@ fn shared_step_flags(
         var_os(WIDE_STAGE_VAR),
         var_os(FIXED_ADMISSION_VAR),
     );
-    FixedGeometry {
-        piece_rows: crate::family::qwen::cuda::step::PREFILL_ROWS as u32,
-    }
-    .admit(
+    PrefillGeometry::from_request(
         &PrefillRequest {
             chunk_prefill: chunk.as_deref(),
             chunk_rows: rows.as_deref(),
@@ -1044,7 +1041,7 @@ pub(crate) fn start_shared_step(
     // The specialist `start` makes the same checks and report before its tokenizer load: a
     // misspelled admission flag is refused and an ignored MLX key named on either path.
     check_start(settings)?;
-    let fixed_admission_explicit = shared_step_flags(std::env::var_os)?;
+    let (geometry, fixed_admission_explicit) = shared_step_flags(std::env::var_os)?;
     if fixed_admission_explicit {
         eprintln!(
             "q36 cuda: {FIXED_ADMISSION_VAR}=1 is the shared LoopStep route's only admission: it keeps one fixed reserve ({} MiB runtime floor plus the embedding table)",
@@ -1102,6 +1099,7 @@ pub(crate) fn start_shared_step(
             settings.prefix_store_entries,
         ),
         disk,
+        geometry,
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;

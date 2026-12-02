@@ -566,7 +566,7 @@ impl LoopStep<'_> {
     /// by them, so a load that computes otherwise never reads one.
     pub(crate) fn numeric_path(&self) -> String {
         format!(
-            "kv {}; decode projections {}; chunk projections {}; prefill rows {PREFILL_ROWS}; routing {:?}",
+            "kv {}; decode projections {}; chunk projections {}; prefill rows {}; routing {:?}",
             if self.q8_kv { "int8-g32" } else { "f16" },
             if self.dq {
                 "f32 decode matvec"
@@ -578,6 +578,7 @@ impl LoopStep<'_> {
             } else {
                 "mmq"
             },
+            self.rows.piece_rows,
             self.routing,
         )
     }

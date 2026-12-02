@@ -703,7 +703,7 @@ fn kv8_default_and_kill_switch_preserve_fp16_startup() {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[test]
-fn shared_step_refuses_the_specialist_stage_flags_and_rows_before_checkpoint_access() {
+fn shared_step_refuses_the_specialist_stage_flags_before_checkpoint_access() {
     let value = config(
         "127.0.0.1:0",
         Some(serde_json::json!({ "kv_dtype": "q8", "capture": false })),
@@ -711,7 +711,6 @@ fn shared_step_refuses_the_specialist_stage_flags_and_rows_before_checkpoint_acc
     for (name, flag) in [
         ("Q36_CUDA_CPF_STAGE_128K", "1"),
         ("Q36_CUDA_CPF_STAGE_128K", "0"),
-        ("Q36_CUDA_CHUNK_ROWS", "512"),
     ] {
         let output = run(&value, &[(name, flag), ("FIFI_Q36_SHARED_STEP", "1")]);
         let text = stderr(&output);
@@ -723,14 +722,15 @@ fn shared_step_refuses_the_specialist_stage_flags_and_rows_before_checkpoint_acc
         let text = stderr(&output);
         assert!(text.contains("tokenizer.json is missing"), "{text}");
     }
-    // The shared route's own piece size, set explicitly, changes nothing.
-    let output = run(
-        &value,
-        &[
-            ("Q36_CUDA_CHUNK_ROWS", "1024"),
-            ("FIFI_Q36_SHARED_STEP", "1"),
-        ],
-    );
-    let text = stderr(&output);
-    assert!(text.contains("tokenizer.json is missing"), "{text}");
+    // A piece size the shared route honours, set explicitly, stops at the same tokenizer pin:
+    // the row-projector capacity is checked once the model's hidden size is known, at the load.
+    for rows in ["512", "1024", "2048"] {
+        let output = run(
+            &value,
+            &[("Q36_CUDA_CHUNK_ROWS", rows), ("FIFI_Q36_SHARED_STEP", "1")],
+        );
+        let text = stderr(&output);
+        assert!(text.contains("tokenizer.json is missing"), "{rows}: {text}");
+        assert!(!text.contains("CHUNK_ROWS must be"), "{rows}: {text}");
+    }
 }

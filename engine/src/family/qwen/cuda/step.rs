@@ -65,6 +65,7 @@ use crate::family::step::moe;
 mod prefill;
 mod sessions;
 
+#[cfg(test)]
 pub(crate) use prefill::PREFILL_ROWS;
 pub(crate) use sessions::{LoopPart, LoopPrefixPath, step_pooled_sessions_from_env};
 
@@ -165,8 +166,8 @@ pub(crate) struct LoopStep<'a> {
     params: DeviceBuffer,
     ones_router: DeviceBuffer,
     inv_freq: DeviceBuffer,
-    /// The scratch rows of a chunk, sized for `PREFILL_ROWS` rows; a decode step works in
-    /// the first row of each.
+    /// The scratch rows of a chunk, sized for the admitted prefill piece; a decode step works
+    /// in the first row of each.
     rows: prefill::Rows,
 }
 
@@ -339,6 +340,7 @@ impl<'a> LoopStep<'a> {
             1,
             true,
             &mut none_store,
+            prefill::PREFILL_ROWS,
         )
     }
 
@@ -360,10 +362,11 @@ impl<'a> LoopStep<'a> {
         sessions: usize,
         exact_sessions: bool,
         expert_store: &mut Option<CompactedExpertStore>,
+        prefill_rows: usize,
     ) -> Result<Self, EngError> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
-        let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
+        let floor = requested.unwrap_or(trained).min(prefill_rows);
         let spec = Self::plan_spec(model);
         let (rows, funded_sessions, q8, dormant) = plan_step_rows(
             &ctx,
@@ -387,6 +390,7 @@ impl<'a> LoopStep<'a> {
                     &mut probe_none,
                     has_external_routed,
                     max_ceiling,
+                    prefill_rows,
                 )?;
                 let supports_sessions = probe.check_sessions().is_ok();
                 Ok((probe, supports_sessions))
@@ -403,6 +407,7 @@ impl<'a> LoopStep<'a> {
             expert_store,
             has_external_routed,
             max_ceiling,
+            prefill_rows,
         )?;
         step.funded_sessions = Some(funded_sessions);
         Ok(step)
@@ -422,6 +427,11 @@ impl<'a> LoopStep<'a> {
     /// The positions the step's cache holds.
     pub(crate) fn cache_rows(&self) -> usize {
         self.cache_rows
+    }
+
+    /// Rows of one prefill piece: the admitted geometry the scratch holds.
+    pub(crate) fn prefill_rows(&self) -> usize {
+        self.rows.piece_rows
     }
 
     /// The executor of any model of the lineage over a completed device load.
@@ -445,6 +455,7 @@ impl<'a> LoopStep<'a> {
             &mut none_store,
             false,
             cache_rows,
+            prefill::PREFILL_ROWS,
         )
     }
 
@@ -476,6 +487,7 @@ impl<'a> LoopStep<'a> {
             &mut none_store,
             false,
             cache_rows,
+            prefill::PREFILL_ROWS,
         )
     }
 
@@ -501,6 +513,7 @@ impl<'a> LoopStep<'a> {
             &mut none_store,
             false,
             cache_rows,
+            prefill::PREFILL_ROWS,
         )
     }
 
@@ -516,6 +529,7 @@ impl<'a> LoopStep<'a> {
         expert_store: &mut Option<CompactedExpertStore>,
         external_routed: bool,
         trained_ceiling_cells: usize,
+        prefill_rows: usize,
     ) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let h = shape.hidden;
@@ -547,7 +561,7 @@ impl<'a> LoopStep<'a> {
             conv_dim: shape.conv_dim(),
         };
         let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        let nr = prefill::PREFILL_ROWS;
+        let nr = prefill_rows;
         let moe = open_step_moe(&ctx, model.experts, h, shape.feed_forward, nr)?;
         layers.iter().try_for_each(|layer| {
             layer.check_with_external_routed(&map, dims, Some(attn_dims), external_routed)
@@ -609,7 +623,7 @@ impl<'a> LoopStep<'a> {
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = ctx.upload(&le_f32(&yarn_inv_freq(rope)))?;
-        let rows = prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv)?;
+        let rows = prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv, prefill_rows)?;
         Ok(Self {
             stream,
             layers,
@@ -724,7 +738,7 @@ impl<'a> LoopStep<'a> {
                     &self.stream,
                     tracker,
                     is_prefill,
-                    PREFILL_ROWS,
+                    self.rows.piece_rows,
                 )
             })
         {
@@ -1027,7 +1041,7 @@ impl<'a> LoopStep<'a> {
             deficit_bytes,
             slack_bytes: 0,
             prefill_active,
-            prefill_chunk_tokens: PREFILL_ROWS,
+            prefill_chunk_tokens: self.rows.piece_rows,
             allow_cold_boot: false,
             force_restore_all: false,
         };
@@ -1052,7 +1066,7 @@ impl<'a> LoopStep<'a> {
             deficit_bytes: 0,
             slack_bytes,
             prefill_active,
-            prefill_chunk_tokens: PREFILL_ROWS,
+            prefill_chunk_tokens: self.rows.piece_rows,
             allow_cold_boot: false,
             force_restore_all: false,
         };
@@ -1088,7 +1102,7 @@ impl<'a> LoopStep<'a> {
             deficit_bytes,
             slack_bytes: 0,
             prefill_active,
-            prefill_chunk_tokens: PREFILL_ROWS,
+            prefill_chunk_tokens: self.rows.piece_rows,
             allow_cold_boot: false,
             force_restore_all: false,
         };
@@ -1127,7 +1141,7 @@ impl<'a> LoopStep<'a> {
             deficit_bytes: 0,
             slack_bytes,
             prefill_active,
-            prefill_chunk_tokens: PREFILL_ROWS,
+            prefill_chunk_tokens: self.rows.piece_rows,
             allow_cold_boot: false,
             force_restore_all: false,
         };
