@@ -70,6 +70,68 @@ fn read_policy_tags(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The shared classification fixtures: the hyphenated tokens and lines both scanners
+/// (this gate and the publisher sanitizer) must classify the same way.
+struct Classification {
+    arithmetic: Vec<String>,
+    code: Vec<String>,
+    arithmetic_lines: Vec<String>,
+    code_lines: Vec<(String, Vec<String>)>,
+}
+
+/// Fails closed like the allowlist: the fixtures are a contract, not an optional extra.
+fn read_classification(path: &Path) -> Classification {
+    let policy: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap_or_else(|error| {
+            panic!("shared policy unreadable at {}: {error}", path.display())
+        }))
+        .unwrap_or_else(|error| panic!("shared policy must be valid JSON: {error}"));
+    let block = &policy["classification"];
+    let strings = |key: &str| -> Vec<String> {
+        block[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("policy classification.{key} must be an array"))
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or_else(|| {
+                        panic!("policy classification.{key} entries must be strings")
+                    })
+                    .to_string()
+            })
+            .collect()
+    };
+    let code_lines = block["code_lines"]
+        .as_array()
+        .expect("policy classification.code_lines must be an array")
+        .iter()
+        .map(|case| {
+            let line = case["line"]
+                .as_str()
+                .expect("every code_lines entry names a line")
+                .to_string();
+            let codes = case["codes"]
+                .as_array()
+                .expect("every code_lines entry lists codes")
+                .iter()
+                .map(|code| {
+                    code.as_str()
+                        .expect("code_lines codes must be strings")
+                        .to_string()
+                })
+                .collect();
+            (line, codes)
+        })
+        .collect();
+    Classification {
+        arithmetic: strings("arithmetic"),
+        code: strings("code"),
+        arithmetic_lines: strings("arithmetic_lines"),
+        code_lines,
+    }
+}
+
 /// Tells whether the text after a phrase starts the number or code that makes it a reference.
 type Follows = fn(&str) -> bool;
 
@@ -282,11 +344,16 @@ fn labels(line: &str) -> Vec<String> {
     found
 }
 
-/// A work-item code: an uppercase head, then hyphenated parts that are numbers with an
+/// A work-item code: a code-shaped word that is not arithmetic index notation.
+fn is_tag(word: &str) -> bool {
+    tag_shaped(word) && !is_arithmetic(word)
+}
+
+/// The code shape: an uppercase head, then hyphenated parts that are numbers with an
 /// optional trailing letter, uppercase words, single lowercase letters, or a lowercase letter
 /// followed by such a number. A code carries a digit or a one-letter part, which keeps
-/// capitalized emphasis out. A single capital minus a number is arithmetic.
-fn is_tag(word: &str) -> bool {
+/// capitalized emphasis out.
+fn tag_shaped(word: &str) -> bool {
     let mut parts = word.split('-');
     let Some(head) = parts.next() else {
         return false;
@@ -298,11 +365,15 @@ fn is_tag(word: &str) -> bool {
     let tail: Vec<&str> = parts.collect();
     let shaped = head_ok && !tail.is_empty() && tail.iter().all(|part| is_tag_part(part));
     let coded = word.chars().any(|c| c.is_ascii_digit()) || tail.iter().any(|part| part.len() == 1);
-    let arithmetic = head.len() == 1
-        && tail
-            .iter()
-            .all(|part| part.chars().all(|c| c.is_ascii_digit()));
-    shaped && coded && !arithmetic
+    shaped && coded
+}
+
+/// Arithmetic index notation such as N-1 or the range 0..K-1: a single capital letter, then
+/// digits only. The policy's shared classification fixtures pin this reading in both scanners.
+fn is_arithmetic(word: &str) -> bool {
+    let mut parts = word.split('-');
+    parts.next().is_some_and(|head| head.len() == 1)
+        && parts.all(|part| part.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn is_tag_part(part: &str) -> bool {
@@ -430,6 +501,62 @@ fn the_label_rules_match_codes_and_skip_ordinary_words() {
         labels("a decision tree, the lane width, Content-Type, sm_86, a fix for it").is_empty()
     );
     assert!(labels(concat!("PER-LAYER growth over C", "-1 rows")).is_empty());
+}
+
+#[test]
+fn both_scanners_classify_the_shared_fixtures_alike() {
+    // This gate's half of the contract: every shared fixture classifies as the policy's
+    // classification block says. The publisher suite asserts the sanitizer's half against
+    // the same fixtures (test_policy_and_gate.py).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    if !root.join("scripts").is_dir() {
+        assert!(
+            std::env::var("FIFI_TEST_REQUIRE_DATA").as_deref() != Ok("1"),
+            "FIFI_TEST_REQUIRE_DATA=1 but the tooling directory is absent: the classification fixtures cannot run"
+        );
+        eprintln!("skipping: no development tooling directory");
+        return;
+    }
+    let fixtures = read_classification(&shared_policy_path());
+    let allowed = allowed_tags();
+    for token in &fixtures.arithmetic {
+        assert!(
+            tag_shaped(token) && is_arithmetic(token),
+            "{token}: an arithmetic fixture must be code-shaped, so the exception is what accepts it"
+        );
+        assert!(
+            labels(token).is_empty(),
+            "{token}: arithmetic index notation is not a label"
+        );
+    }
+    for token in &fixtures.code {
+        assert!(
+            tag_shaped(token) && !is_arithmetic(token),
+            "{token}: a code fixture must be code-shaped and not arithmetic"
+        );
+        assert!(
+            !allowed.contains(token),
+            "{token}: a code fixture may never be allowlisted"
+        );
+        assert_eq!(
+            labels(token),
+            std::slice::from_ref(token),
+            "{token}: a work-item code is a label"
+        );
+    }
+    for line in &fixtures.arithmetic_lines {
+        assert!(
+            labels(line).is_empty(),
+            "{line}: arithmetic notation in context is not a label"
+        );
+    }
+    for (line, codes) in &fixtures.code_lines {
+        assert_eq!(
+            &labels(line),
+            codes,
+            "{line}: the code fixtures in context are labels"
+        );
+    }
 }
 
 #[test]
