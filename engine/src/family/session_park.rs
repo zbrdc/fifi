@@ -22,7 +22,6 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(unix)]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -879,6 +878,21 @@ impl SessionParkConfig {
     }
 }
 
+/// Per-stage wall-clock timing breakdown of the most recent [`SessionParkStore`] restoration.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct RestoreStageBreakdown {
+    pub(crate) plan_ns: u64,
+    pub(crate) io_verify_ns: u64,
+    pub(crate) gdn_h2d_ns: u64,
+    pub(crate) kv_h2d_ns: u64,
+    pub(crate) drain_ns: u64,
+    pub(crate) total_ns: u64,
+    pub(crate) waves: u64,
+    pub(crate) coalesced_reads: u64,
+    pub(crate) blocks_restored: u64,
+}
+
 /// Atomic counters and gauges for idle-session parking and semantic GDN anchors.
 #[derive(Default)]
 pub(crate) struct SessionParkTelemetry {
@@ -925,6 +939,7 @@ pub(crate) struct SessionParkTelemetry {
     save_hint: Mutex<SaveHint>,
     restore_skip_blocks: Mutex<Option<usize>>,
     anchor_meta: Mutex<Vec<AnchorSlotMeta>>,
+    last_restore_stages: Mutex<RestoreStageBreakdown>,
 }
 
 impl SessionParkTelemetry {
@@ -968,6 +983,21 @@ impl SessionParkTelemetry {
 
     pub(crate) fn set_anchor_meta(&self, meta: Vec<AnchorSlotMeta>) {
         *self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner()) = meta;
+    }
+
+    pub(crate) fn set_last_restore_stages(&self, stages: RestoreStageBreakdown) {
+        *self
+            .last_restore_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stages;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_restore_stages(&self) -> RestoreStageBreakdown {
+        *self
+            .last_restore_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn best_anchor_meta(&self, prompt: &[u32], limit: usize) -> Option<AnchorSlotMeta> {
@@ -1472,7 +1502,28 @@ fn run_spill_writer(
     }
 }
 
-/// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with SHA-256 verification.
+type DiskReadErr = (Vec<ChunkId>, EngError);
+type PreparedDiskReads = (Vec<(usize, Vec<u8>)>, Vec<DiskReadItem>);
+type VerifiedBatch = (Vec<(usize, Vec<u8>)>, usize);
+type RunResult = Result<VerifiedDiskRun, DiskReadErr>;
+
+/// Immutable descriptor for one verified on-disk NVMe spill read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiskReadItem {
+    pub(crate) out_idx: usize,
+    pub(crate) chunk_id: ChunkId,
+    pub(crate) slot_idx: usize,
+    pub(crate) len: usize,
+    pub(crate) expected_digest: [u8; 32],
+}
+
+/// Coalesced slab read buffer plus verified `(out_idx, byte_offset, byte_len)` slices inside `buf`.
+pub(crate) struct VerifiedDiskRun {
+    pub(crate) items: Vec<(usize, usize, usize)>,
+    pub(crate) buf: Vec<u8>,
+}
+
+/// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with digest verification.
 pub(crate) struct FreelistSpillStore {
     #[cfg(unix)]
     file: File,
@@ -1644,6 +1695,28 @@ impl FreelistSpillStore {
         true
     }
 
+    /// Moves all present `cids` to the MRU tail in one `O(N)` pass, preserving exact sequential
+    /// `touch()` eviction ordering (including repeated touches and duplicate block identities).
+    pub(crate) fn touch_batch(&mut self, cids: &[ChunkId]) {
+        if cids.is_empty() || self.lru.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(cids.len());
+        let mut moved = Vec::with_capacity(cids.len());
+        // Walk in reverse so the last occurrence of any duplicate wins, matching repeated `touch()`.
+        for &cid in cids.iter().rev() {
+            if self.slots.contains_key(&cid) && seen.insert(cid) {
+                moved.push(cid);
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        moved.reverse();
+        self.lru.retain(|id| !seen.contains(id));
+        self.lru.extend(moved);
+    }
+
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
         if let Some(slot_idx) = self.free_slots.pop() {
             return Ok((slot_idx, true));
@@ -1785,6 +1858,8 @@ impl FreelistSpillStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn read_verified(
         &mut self,
         chunk_id: &ChunkId,
@@ -1851,6 +1926,270 @@ impl FreelistSpillStore {
         }
         self.touch(chunk_id);
         Ok(Some(buf))
+    }
+
+    /// Resolves a batch of `ChunkId`s into ready inflight payloads or immutable on-disk read
+    /// descriptors so callers can execute coalesced parallel `pread` + parallel digest checks
+    /// without holding `&mut self`.
+    pub(crate) fn prepare_disk_read_items(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+    ) -> Result<PreparedDiskReads, DiskReadErr> {
+        #[cfg(unix)]
+        self.drain_completed_digests();
+
+        let mut ready = Vec::new();
+        let mut disk_items = Vec::new();
+        let mut bad_cids = Vec::new();
+        let mut first_err: Option<EngError> = None;
+
+        for &(out_idx, cid) in requests {
+            let Some(meta) = self.slots.get(&cid).copied() else {
+                bad_cids.push(cid);
+                first_err.get_or_insert_with(|| {
+                    EngError::Checkpoint("session_park: NVMe block missing".into())
+                });
+                continue;
+            };
+            #[cfg(unix)]
+            let expected_digest = if let Some(d) = meta.digest {
+                d
+            } else {
+                // Check inflight, completed_digests, and failed_ops under one lock acquisition so
+                // a concurrent completion in `run_spill_writer` cannot slip between checks.
+                let state = {
+                    let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(arc_bytes) = guard.inflight.get(&meta.op_seq).cloned() {
+                        Ok(Err(arc_bytes))
+                    } else if let Some(d) = guard.completed_digests.remove(&meta.op_seq) {
+                        Ok(Ok(d))
+                    } else {
+                        let err = guard
+                            .failed_ops
+                            .remove(&meta.op_seq)
+                            .or_else(|| guard.write_err.take())
+                            .unwrap_or_else(|| "missing background spill digest".to_owned());
+                        Err(err)
+                    }
+                };
+                match state {
+                    Ok(Err(arc_bytes)) => {
+                        ready.push((out_idx, (*arc_bytes).clone()));
+                        continue;
+                    }
+                    Ok(Ok(d)) => {
+                        if let Some(slot_meta) = self.slots.get_mut(&cid) {
+                            slot_meta.digest = Some(d);
+                        }
+                        d
+                    }
+                    Err(err) => {
+                        bad_cids.push(cid);
+                        first_err.get_or_insert_with(|| {
+                            EngError::Checkpoint(format!(
+                                "session_park: NVMe spill write failed: {err}"
+                            ))
+                        });
+                        continue;
+                    }
+                }
+            };
+            #[cfg(not(unix))]
+            let expected_digest = meta.digest.unwrap_or_default();
+
+            disk_items.push(DiskReadItem {
+                out_idx,
+                chunk_id: cid,
+                slot_idx: meta.slot_idx,
+                len: meta.len,
+                expected_digest,
+            });
+        }
+
+        if !bad_cids.is_empty() {
+            for cid in &bad_cids {
+                self.remove(cid);
+            }
+            return Err((
+                bad_cids,
+                first_err.unwrap_or_else(|| {
+                    EngError::Checkpoint("session_park: NVMe block missing".into())
+                }),
+            ));
+        }
+        Ok((ready, disk_items))
+    }
+
+    /// Executes coalesced parallel NVMe reads and parallel digest verification for `disk_items`
+    /// using an immutable borrow of the underlying slab store, optionally reusing pre-faulted run
+    /// buffers from `recycle_pool` to avoid repeated `mmap`/`munmap` TLB shootdowns across waves.
+    pub(crate) fn execute_disk_read_items_with_pool(
+        &self,
+        disk_items: &[DiskReadItem],
+        recycle_pool: Option<&Mutex<Vec<Vec<u8>>>>,
+    ) -> Result<(Vec<VerifiedDiskRun>, usize), DiskReadErr> {
+        if disk_items.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
+        let stride = self.slot_stride_bytes;
+        let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
+
+        let mut sorted: Vec<DiskReadItem> = disk_items.to_vec();
+        sorted.sort_unstable_by_key(|item| item.slot_idx);
+
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut run_start = 0usize;
+        for i in 1..sorted.len() {
+            let prev = sorted[i - 1].slot_idx;
+            let cur = sorted[i].slot_idx;
+            let contiguous = cur == prev || cur == prev.saturating_add(1);
+            let span_slots = cur.saturating_sub(sorted[run_start].slot_idx) + 1;
+            if !contiguous || span_slots > max_run_slots {
+                runs.push((run_start, i));
+                run_start = i;
+            }
+        }
+        runs.push((run_start, sorted.len()));
+        let coalesced_count = runs.len();
+
+        let run_one = |start: usize, end: usize| -> RunResult {
+            let slice = &sorted[start..end];
+            let first_slot = slice[0].slot_idx;
+            let last_slot = slice[slice.len() - 1].slot_idx;
+            let span_slots = last_slot.saturating_sub(first_slot) + 1;
+            let run_bytes = span_slots.saturating_mul(stride);
+            let mut buf = recycle_pool
+                .and_then(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).pop())
+                .unwrap_or_default();
+            if buf.len() != run_bytes {
+                buf.resize(run_bytes, 0);
+            }
+            #[cfg(unix)]
+            {
+                let file_off = (first_slot as u64).saturating_mul(stride as u64);
+                if let Err(e) = read_exact_at(&self.file, file_off, &mut buf) {
+                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                    return Err((
+                        bad,
+                        EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}")),
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                for s in 0..span_slots {
+                    let dst_off = s * stride;
+                    let src = &self.mem_slots[first_slot + s];
+                    let copy_len = src.len().min(stride);
+                    buf[dst_off..dst_off + copy_len].copy_from_slice(&src[..copy_len]);
+                }
+            }
+            let mut bad_cids = Vec::new();
+            let mut locs = Vec::with_capacity(slice.len());
+            for item in slice {
+                let off = (item.slot_idx - first_slot).saturating_mul(stride);
+                let payload = &buf[off..off + item.len];
+                let actual: [u8; 32] = Sha256::digest(payload).into();
+                if actual != item.expected_digest {
+                    bad_cids.push(item.chunk_id);
+                } else {
+                    locs.push((item.out_idx, off, item.len));
+                }
+            }
+            if !bad_cids.is_empty() {
+                return Err((
+                    bad_cids,
+                    EngError::Checkpoint(
+                        "session_park: NVMe spill block failed digest verification".to_owned(),
+                    ),
+                ));
+            }
+            Ok(VerifiedDiskRun { items: locs, buf })
+        };
+
+        let results: Vec<RunResult> = if runs.len() <= 1 {
+            runs.iter().map(|&(s, e)| run_one(s, e)).collect()
+        } else {
+            let workers = runs
+                .len()
+                .min(std::thread::available_parallelism().map_or(8, |n| n.get()))
+                .min(12);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let collected: Mutex<Vec<RunResult>> = Mutex::new(Vec::with_capacity(runs.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let runs_ref = &runs;
+                    let run_one_ref = &run_one;
+                    let next_ref = &next_idx;
+                    let out_ref = &collected;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= runs_ref.len() {
+                                break;
+                            }
+                            let (s, e) = runs_ref[i];
+                            local.push(run_one_ref(s, e));
+                        }
+                        out_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local);
+                    });
+                }
+            });
+            collected.into_inner().unwrap_or_else(|e| e.into_inner())
+        };
+
+        let mut verified = Vec::with_capacity(results.len());
+        let mut all_bad = Vec::new();
+        let mut first_err: Option<EngError> = None;
+        for r in results {
+            match r {
+                Ok(run) => verified.push(run),
+                Err((bad, err)) => {
+                    all_bad.extend(bad);
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        if !all_bad.is_empty() {
+            return Err((
+                all_bad,
+                first_err.unwrap_or_else(|| {
+                    EngError::Checkpoint(
+                        "session_park: NVMe spill block failed digest verification".to_owned(),
+                    )
+                }),
+            ));
+        }
+        Ok((verified, coalesced_count))
+    }
+
+    pub(crate) fn read_verified_batch(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+    ) -> Result<VerifiedBatch, DiskReadErr> {
+        let (mut ready, disk_items) = self.prepare_disk_read_items(requests)?;
+        let (runs, coalesced) = match self.execute_disk_read_items_with_pool(&disk_items, None) {
+            Ok(ok) => ok,
+            Err((bad, err)) => {
+                for cid in &bad {
+                    self.remove(cid);
+                }
+                return Err((bad, err));
+            }
+        };
+        let cids: Vec<ChunkId> = requests.iter().map(|&(_, cid)| cid).collect();
+        self.touch_batch(&cids);
+        for run in runs {
+            for (out_idx, off, len) in run.items {
+                ready.push((out_idx, run.buf[off..off + len].to_vec()));
+            }
+        }
+        Ok((ready, coalesced))
     }
 
     pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
@@ -2149,8 +2488,10 @@ impl PingPongStaging {
         Ok(true)
     }
 
-    /// Writes `src` into `buf` at `offset` via the bounded `<= 4 MiB` ping-pong pinned staging pair.
-    pub(crate) fn write_device_chunked(
+    /// Writes `src` into `buf` at `offset` via the bounded `<= 4 MiB` ping-pong pinned staging pair
+    /// WITHOUT synchronizing at the end; callers must invoke [`Self::drain_all`] before relying on
+    /// completion or reusing staging across streams.
+    pub(crate) fn write_device_chunked_async(
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
@@ -2181,8 +2522,78 @@ impl PingPongStaging {
             }
             cursor += chunk_len;
         }
-        self.drain_all(stream)?;
         Ok(())
+    }
+
+    /// Packs consecutive equal-sized slices into up to `slot_bytes` of a ping-pong pinned slot
+    /// and issues one large async H2D copy per slot instead of one copy per block.
+    pub(crate) fn write_contiguous_blocks_async(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        buf: &DeviceBuffer,
+        start_offset: usize,
+        block_bytes: usize,
+        blocks: &[&[u8]],
+    ) -> Result<(), EngError> {
+        if blocks.is_empty() || block_bytes == 0 {
+            return Ok(());
+        }
+        if block_bytes > self.slot_bytes {
+            for (i, blk) in blocks.iter().enumerate() {
+                self.write_device_chunked_async(
+                    ctx,
+                    stream,
+                    buf,
+                    start_offset + i * block_bytes,
+                    blk,
+                )?;
+            }
+            return Ok(());
+        }
+        let max_per_slot = (self.slot_bytes / block_bytes).max(1);
+        let mut blk_idx = 0usize;
+        while blk_idx < blocks.len() {
+            let slot_idx = self.next;
+            self.next = 1 - self.next;
+            if self.slots[slot_idx].pending_stream().is_some() {
+                self.slots[slot_idx].wait(&self.events[slot_idx])?;
+            }
+            let batch_count = max_per_slot.min(blocks.len() - blk_idx);
+            let mut pin_off = 0usize;
+            for blk in &blocks[blk_idx..blk_idx + batch_count] {
+                if blk.len() != block_bytes {
+                    return Err(bad_request("contiguous block payload length mismatch"));
+                }
+                self.slots[slot_idx].write(pin_off, blk)?;
+                pin_off += block_bytes;
+            }
+            let dev_off = start_offset + blk_idx * block_bytes;
+            let range = buf.range(dev_off, pin_off)?;
+            if let Err(e) = ctx.copy_from_pinned(stream, &mut self.slots[slot_idx], 0, range) {
+                let _ = self.drain_all(stream);
+                return Err(e);
+            }
+            if let Err(e) = stream.record(&self.events[slot_idx]) {
+                let _ = self.drain_all(stream);
+                return Err(e);
+            }
+            blk_idx += batch_count;
+        }
+        Ok(())
+    }
+
+    /// Writes `src` into `buf` at `offset` via the bounded `<= 4 MiB` ping-pong pinned staging pair.
+    pub(crate) fn write_device_chunked(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        buf: &DeviceBuffer,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<(), EngError> {
+        self.write_device_chunked_async(ctx, stream, buf, offset, src)?;
+        self.drain_all(stream)
     }
 }
 
@@ -2414,7 +2825,11 @@ impl SessionParkStore {
             )?
         };
         if store.config.any_armed() {
-            store.staging = Some(PingPongStaging::new(ctx, store.config.staging_slot_bytes)?);
+            match PingPongStaging::new(ctx, store.config.staging_slot_bytes) {
+                Ok(staging) => store.staging = Some(staging),
+                Err(e @ EngError::BadRequest(_)) => return Err(e),
+                Err(_) => store.staging = None,
+            }
             store.copy_stream = ctx.stream().ok();
             store.copy_fence = ctx.event().ok();
         }
@@ -2613,21 +3028,25 @@ impl SessionParkStore {
         self.telemetry.set_anchor_meta(meta);
     }
 
-    fn touch_block(&mut self, chunk_id: &ChunkId) {
-        let Some(tier) = self.block_tier.get(chunk_id).copied() else {
+    fn touch_blocks_batch(&mut self, cids: &[ChunkId]) {
+        if cids.is_empty() {
             return;
-        };
-        match tier {
-            BlockTier::Peer => {}
-            BlockTier::HostRam => {
-                let key = self.park_key_for(chunk_id);
-                let _ = self.ram.touch_exact(&key);
-            }
-            BlockTier::Nvme => {
-                if let Some(nvme) = &mut self.nvme {
-                    nvme.touch(chunk_id);
+        }
+        let mut nvme_cids = Vec::new();
+        for &cid in cids {
+            match self.block_tier.get(&cid).copied() {
+                Some(BlockTier::HostRam) => {
+                    let key = self.park_key_for(&cid);
+                    let _ = self.ram.touch_exact(&key);
                 }
+                Some(BlockTier::Nvme) => nvme_cids.push(cid),
+                _ => {}
             }
+        }
+        if !nvme_cids.is_empty()
+            && let Some(nvme) = &mut self.nvme
+        {
+            nvme.touch_batch(&nvme_cids);
         }
     }
 
@@ -3007,6 +3426,7 @@ impl SessionParkStore {
 
         let mut tx = self.begin_tx();
         let mut reused = 0u64;
+        let mut reused_cids: Vec<ChunkId> = Vec::new();
         let mut written = 0u64;
         let mut deferred_owner: Option<u64> = None;
 
@@ -3018,7 +3438,7 @@ impl SessionParkStore {
                 }
                 let cid = block_chunks[b * self.attend_slots + layer_slot];
                 if self.has_block(&cid) {
-                    self.touch_block(&cid);
+                    reused_cids.push(cid);
                     self.temp_pin(&mut tx, cid);
                     reused += 1;
                     continue;
@@ -3063,6 +3483,7 @@ impl SessionParkStore {
             }
         }
 
+        self.touch_blocks_batch(&reused_cids);
         if let SaveHint::MaterializeBlocksOnly { slot_id, .. } = effective_hint {
             for anchor in &mut self.anchors {
                 if anchor.vram_owner_slot == Some(slot_id)
@@ -3152,19 +3573,21 @@ impl SessionParkStore {
         anchor: &SemanticGdnAnchor,
         skip_blocks: usize,
     ) -> Result<Vec<LoadedBlock>, EngError> {
-        let mut out = Vec::with_capacity(anchor.block_chunks.len());
+        let total = anchor.block_chunks.len();
+        let mut out: Vec<LoadedBlock> = (0..total).map(|_| (BlockTier::Peer, Vec::new(), 0)).collect();
         let skip_chunks = skip_blocks.min(anchor.full_blocks) * self.attend_slots;
+        let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
+
         for (idx, &cid) in anchor.block_chunks.iter().enumerate() {
             if idx < skip_chunks {
-                out.push((BlockTier::Peer, Vec::new(), 0));
                 continue;
             }
             let tier = self.block_tier.get(&cid).copied().ok_or_else(|| {
                 EngError::Checkpoint("session_park: anchor block missing from tier index".into())
             })?;
-            let began = Instant::now();
-            let bytes = match tier {
+            match tier {
                 BlockTier::HostRam => {
+                    let began = Instant::now();
                     let key = self.park_key_for(&cid);
                     let Some(payload) = self.ram.restore_exact(&key) else {
                         self.block_tier.remove(&cid);
@@ -3172,38 +3595,46 @@ impl SessionParkStore {
                             "session_park: HostRam block missing".into(),
                         ));
                     };
-                    payload.kv_rows.clone()
+                    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    out[idx] = (BlockTier::HostRam, payload.kv_rows.clone(), ns);
                 }
                 BlockTier::Nvme => {
-                    let Some(nvme) = self.nvme.as_mut() else {
-                        self.block_tier.remove(&cid);
-                        return Err(EngError::Checkpoint(
-                            "session_park: NVMe store absent".into(),
-                        ));
-                    };
-                    match nvme.read_verified(&cid) {
-                        Ok(Some(bytes)) => bytes,
-                        Ok(None) => {
-                            self.block_tier.remove(&cid);
-                            return Err(EngError::Checkpoint(
-                                "session_park: NVMe block missing".into(),
-                            ));
-                        }
-                        Err(err) => {
-                            self.block_tier.remove(&cid);
-                            return Err(err);
-                        }
-                    }
+                    nvme_reqs.push((idx, cid));
                 }
                 BlockTier::Peer => {
                     return Err(EngError::Checkpoint(
                         "session_park: peer tier inactive".into(),
                     ));
                 }
-            };
-            let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            out.push((tier, bytes, ns));
+            }
         }
+
+        if !nvme_reqs.is_empty() {
+            let began = Instant::now();
+            let Some(nvme) = self.nvme.as_mut() else {
+                for &(_, cid) in &nvme_reqs {
+                    self.block_tier.remove(&cid);
+                }
+                return Err(EngError::Checkpoint(
+                    "session_park: NVMe store absent".into(),
+                ));
+            };
+            let (loaded, _coalesced) = match nvme.read_verified_batch(&nvme_reqs) {
+                Ok(ok) => ok,
+                Err((bad_cids, err)) => {
+                    for cid in &bad_cids {
+                        self.block_tier.remove(cid);
+                    }
+                    return Err(err);
+                }
+            };
+            let elapsed_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let per_block_ns = (elapsed_ns / (loaded.len().max(1) as u64)).max(1);
+            for (idx, bytes) in loaded {
+                out[idx] = (BlockTier::Nvme, bytes, per_block_ns);
+            }
+        }
+
         Ok(out)
     }
 
@@ -3306,6 +3737,7 @@ impl SessionParkStore {
     /// Finds the longest valid stored [`SemanticGdnAnchor`] covering a strict prefix of `prompt`
     /// (`key.len() <= limit && key.len() < prompt.len()`), verifies every block before calling
     /// `apply`, and drops any corrupted/stale anchor to fall back cleanly to the next-longest one.
+    #[cfg(test)]
     pub(crate) fn restore_longest_prefix(
         &mut self,
         prompt: &[u32],
@@ -3504,11 +3936,27 @@ fn write_q8_slices_chunked(
     valid_tokens: usize,
     payload: &[u8],
 ) -> Result<(), EngError> {
+    write_q8_slices_chunked_async(ctx, stream, staging, layout, planes, block_idx, valid_tokens, payload)?;
+    staging.drain_all(stream)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_q8_slices_chunked_async(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    layout: &BlockPlaneLayout,
+    planes: &[(&DeviceBuffer, usize)],
+    block_idx: usize,
+    valid_tokens: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
     let slices = layout.slice_ranges(block_idx, valid_tokens)?;
     let unpacked = layout.unpack_block_slices(valid_tokens, payload)?;
     for (slice, (_, _, src)) in slices.into_iter().zip(unpacked) {
         let (buf, base) = planes[slice.plane_idx];
-        staging.write_device_chunked(ctx, stream, buf, base + slice.byte_offset, src)?;
+        staging.write_device_chunked_async(ctx, stream, buf, base + slice.byte_offset, src)?;
     }
     Ok(())
 }
@@ -3568,6 +4016,23 @@ fn write_f16_span_chunked(
     row_bytes: usize,
     payload: &[u8],
 ) -> Result<(), EngError> {
+    write_f16_span_chunked_async(ctx, stream, staging, k_buf, v_buf, start_row, rows, row_bytes, payload)?;
+    staging.drain_all(stream)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_f16_span_chunked_async(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    k_buf: (&DeviceBuffer, usize),
+    v_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
     if rows == 0 {
         return Ok(());
     }
@@ -3576,8 +4041,8 @@ fn write_f16_span_chunked(
         return Err(bad_request("F16 span payload length mismatch"));
     }
     let off = start_row * row_bytes;
-    staging.write_device_chunked(ctx, stream, k_buf.0, k_buf.1 + off, &payload[..plane_len])?;
-    staging.write_device_chunked(ctx, stream, v_buf.0, v_buf.1 + off, &payload[plane_len..])?;
+    staging.write_device_chunked_async(ctx, stream, k_buf.0, k_buf.1 + off, &payload[..plane_len])?;
+    staging.write_device_chunked_async(ctx, stream, v_buf.0, v_buf.1 + off, &payload[plane_len..])?;
     Ok(())
 }
 
@@ -3607,7 +4072,7 @@ fn read_f16_single_span_chunked(
 
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
-fn write_f16_single_span_chunked(
+fn write_f16_single_span_chunked_async(
     ctx: &CudaContext,
     stream: &DeviceStream,
     staging: &mut PingPongStaging,
@@ -3625,7 +4090,69 @@ fn write_f16_single_span_chunked(
         return Err(bad_request("single-plane F16 span payload length mismatch"));
     }
     let off = start_row * row_bytes;
-    staging.write_device_chunked(ctx, stream, k_buf.0, k_buf.1 + off, payload)
+    staging.write_device_chunked_async(ctx, stream, k_buf.0, k_buf.1 + off, payload)
+}
+
+#[cfg(feature = "native-cuda")]
+fn write_q8_slices_sync(
+    stream: &DeviceStream,
+    layout: &BlockPlaneLayout,
+    planes: &[(&DeviceBuffer, usize)],
+    block_idx: usize,
+    valid_tokens: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    let slices = layout.slice_ranges(block_idx, valid_tokens)?;
+    let unpacked = layout.unpack_block_slices(valid_tokens, payload)?;
+    for (slice, (_, _, src)) in slices.into_iter().zip(unpacked) {
+        let (buf, base) = planes[slice.plane_idx];
+        buf.write_at(stream, base + slice.byte_offset, src)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_f16_span_sync(
+    stream: &DeviceStream,
+    k_buf: (&DeviceBuffer, usize),
+    v_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let plane_len = rows * row_bytes;
+    if payload.len() != plane_len * 2 {
+        return Err(bad_request("F16 span payload length mismatch"));
+    }
+    let off = start_row * row_bytes;
+    k_buf.0.write_at(stream, k_buf.1 + off, &payload[..plane_len])?;
+    v_buf.0.write_at(stream, v_buf.1 + off, &payload[plane_len..])?;
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn write_f16_single_span_sync(
+    stream: &DeviceStream,
+    k_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let plane_len = rows * row_bytes;
+    if payload.len() != plane_len {
+        return Err(bad_request("single-plane F16 span payload length mismatch"));
+    }
+    let off = start_row * row_bytes;
+    k_buf.0.write_at(stream, k_buf.1 + off, payload)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -4110,7 +4637,10 @@ impl SessionParkStore {
         res
     }
 
-    /// Restores the longest valid [`SemanticGdnAnchor`] into a [`LoopStep`] [`State`].
+    /// Restores the longest valid [`SemanticGdnAnchor`] into a [`LoopStep`] [`State`] using a
+    /// wave-overlapped pipeline: coalesced parallel NVMe `pread` + parallel digest verification
+    /// for wave `w + 1` runs concurrently with layer-contiguous async ping-pong H2D for wave `w`,
+    /// terminating with a single stream drain/synchronize.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_loop_step_anchor(
         &mut self,
@@ -4120,6 +4650,8 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
+        const RESTORE_WAVE_BLOCKS: usize = 64;
+        let total_t0 = Instant::now();
         if !self.config.any_armed() || prompt.len() < 2 {
             let _ = self.telemetry.take_restore_skip_blocks();
             self.record_restore_miss();
@@ -4134,6 +4666,7 @@ impl SessionParkStore {
             )));
         }
         let capacity = state.rows();
+        let max_len = limit.min(capacity).min(prompt.len() - 1);
         let (hkv, hd, q8, single_plane) =
             (self.heads_kv, self.head_dim, self.q8_kv, self.single_plane);
         let attend_slots = self.attend_slots;
@@ -4148,145 +4681,480 @@ impl SessionParkStore {
         } else {
             None
         };
-        let mut staging = self.staging.take().ok_or_else(|| {
-            let _ = self.telemetry.take_restore_skip_blocks();
-            bad_request("ping-pong staging uninitialized")
-        })?;
         let row_bytes = hkv * hd * 2;
         let full_block_bytes = self.full_block_bytes;
+        let Some(mut staging) = self.staging.take() else {
+            return self.restore_loop_step_anchor_sync(
+                stream,
+                state,
+                prompt,
+                limit,
+                layout.as_ref(),
+            );
+        };
+        let mut allow_skip = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
 
-        let res = self.restore_longest_prefix(prompt, limit.min(capacity), |anchor, loaded| {
+        struct WavePlan {
+            start_b: usize,
+            w_blocks: usize,
+            ram_blocks: Vec<(usize, Vec<u8>)>,
+            ready_nvme: Vec<(usize, Vec<u8>)>,
+            disk_items: Vec<DiskReadItem>,
+        }
+        struct WavePayload {
+            start_b: usize,
+            w_blocks: usize,
+            ram_blocks: Vec<(usize, Vec<u8>)>,
+            ready_nvme: Vec<(usize, Vec<u8>)>,
+            disk_runs: Vec<VerifiedDiskRun>,
+            coalesced: usize,
+            io_ns: u64,
+        }
+
+        let res: Result<usize, EngError> = loop {
+            let plan_t0 = Instant::now();
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, anchor) in self.anchors.iter().enumerate() {
+                if anchor.key.len() <= max_len
+                    && prompt.starts_with(&anchor.key)
+                    && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
+                {
+                    best = Some((idx, anchor.key.len()));
+                }
+            }
+            let Some((idx, _)) = best else {
+                self.record_restore_miss();
+                break Ok(0);
+            };
+            if self.promote_fork_ancestor_for_key(prompt) {
+                self.sync_tier_gauges();
+            }
+            let anchor = self.anchors[idx].clone();
             let fed = anchor.key.len() - 1;
             if fed > capacity {
-                return Err(bad_request("anchor exceeds session capacity"));
+                break Err(bad_request("anchor exceeds session capacity"));
             }
             if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
-                return Err(EngError::Checkpoint(
+                break Err(EngError::Checkpoint(
                     "LoopStep tail_kv slot count mismatch".into(),
                 ));
             }
+            let mut layout_err: Option<EngError> = None;
             for slot in 0..attend_slots {
-                match (single_plane, state.value_buffer(slot)?) {
-                    (true, None) | (false, Some(_)) => {}
-                    (true, Some(_)) => {
-                        return Err(bad_request(
-                            "unexpected attention value plane on single-plane park store",
-                        ));
+                match state.value_buffer(slot) {
+                    Ok(v_opt) => match (single_plane, v_opt) {
+                        (true, None) | (false, Some(_)) => {}
+                        (true, Some(_)) => {
+                            layout_err = Some(bad_request(
+                                "unexpected attention value plane on single-plane park store",
+                            ));
+                            break;
+                        }
+                        (false, None) => {
+                            layout_err = Some(bad_request("missing attention value plane"));
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        layout_err = Some(e);
+                        break;
                     }
-                    (false, None) => return Err(bad_request("missing attention value plane")),
                 }
+            }
+            if let Some(e) = layout_err {
+                break Err(e);
             }
             if let Some((ring, record)) = state.delta_buffers_opt()
                 && (anchor.gdn.buffers.len() != 2
                     || anchor.gdn.buffers[0].len() != ring.bytes()
                     || anchor.gdn.buffers[1].len() != record.bytes())
             {
-                return Err(EngError::Checkpoint(
+                break Err(EngError::Checkpoint(
                     "LoopStep GDN snapshot buffer length mismatch".into(),
                 ));
             }
-            let skip_blocks = if attend_slots > 0 && full_block_bytes > 0 {
-                loaded.iter().take_while(|(_, b, _)| b.is_empty()).count() / attend_slots
-            } else {
-                0
-            };
-            if skip_blocks == 0 {
-                state.reset(stream)?;
-            } else {
-                zero_loop_step_kv_from_row(
-                    stream,
-                    state,
-                    layout.as_ref(),
-                    single_plane,
-                    row_bytes,
-                    skip_blocks * block_tokens,
-                    capacity,
-                )?;
+
+            let skip_blocks = allow_skip.min(anchor.full_blocks);
+            let mut waves: Vec<WavePlan> = Vec::new();
+            let mut restored_cids: Vec<ChunkId> = Vec::new();
+            let mut plan_failed = false;
+
+            let mut wave_start = skip_blocks;
+            while wave_start < anchor.full_blocks {
+                let wave_end = (wave_start + RESTORE_WAVE_BLOCKS).min(anchor.full_blocks);
+                let w_blocks = wave_end - wave_start;
+                let mut ram_blocks = Vec::new();
+                let mut nvme_reqs = Vec::new();
+
+                for b in wave_start..wave_end {
+                    let local_b = b - wave_start;
+                    for slot in 0..attend_slots {
+                        let global_idx = b * attend_slots + slot;
+                        let local_idx = local_b * attend_slots + slot;
+                        let cid = anchor.block_chunks[global_idx];
+                        let Some(tier) = self.block_tier.get(&cid).copied() else {
+                            plan_failed = true;
+                            break;
+                        };
+                        match tier {
+                            BlockTier::HostRam => {
+                                let key = self.park_key_for(&cid);
+                                let Some(payload) = self.ram.restore_exact(&key) else {
+                                    self.block_tier.remove(&cid);
+                                    plan_failed = true;
+                                    break;
+                                };
+                                ram_blocks.push((local_idx, payload.kv_rows.clone()));
+                                restored_cids.push(cid);
+                            }
+                            BlockTier::Nvme => {
+                                nvme_reqs.push((local_idx, cid));
+                                restored_cids.push(cid);
+                            }
+                            BlockTier::Peer => {
+                                plan_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if plan_failed {
+                        break;
+                    }
+                }
+                if plan_failed {
+                    break;
+                }
+
+                let (ready_nvme, disk_items) = if nvme_reqs.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let Some(nvme) = self.nvme.as_mut() else {
+                        for &(_, cid) in &nvme_reqs {
+                            self.block_tier.remove(&cid);
+                        }
+                        plan_failed = true;
+                        break;
+                    };
+                    match nvme.prepare_disk_read_items(&nvme_reqs) {
+                        Ok(pair) => pair,
+                        Err((bad_cids, _)) => {
+                            for cid in &bad_cids {
+                                self.block_tier.remove(cid);
+                            }
+                            plan_failed = true;
+                            break;
+                        }
+                    }
+                };
+
+                waves.push(WavePlan {
+                    start_b: wave_start,
+                    w_blocks,
+                    ram_blocks,
+                    ready_nvme,
+                    disk_items,
+                });
+                wave_start = wave_end;
             }
-            let apply_res = (|| -> Result<Vec<(BlockTier, u64, u64)>, EngError> {
-                if let Some((ring, record)) = state.delta_buffers_opt() {
-                    staging.write_device_chunked(ctx, stream, ring, 0, &anchor.gdn.buffers[0])?;
-                    staging.write_device_chunked(ctx, stream, record, 0, &anchor.gdn.buffers[1])?;
+
+            if plan_failed {
+                allow_skip = 0;
+                self.evict_anchor_at(idx);
+                self.sync_tier_gauges();
+                continue;
+            }
+            let plan_ns = u64::try_from(plan_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+            // Reset or rewind KV rows, then enqueue async GDN transfer immediately so GPU DMA
+            // overlaps with Wave 0 NVMe read + digest verification.
+            if skip_blocks == 0 {
+                if let Err(e) = state.reset(stream) {
+                    break Err(e);
                 }
-                let mut timings = Vec::with_capacity(loaded.len());
-                for (idx, (tier, bytes, read_ns)) in loaded.iter().enumerate() {
-                    if bytes.is_empty() && full_block_bytes > 0 {
-                        continue;
-                    }
-                    let b = idx / attend_slots;
-                    let slot = idx % attend_slots;
-                    let spec = state.visit_spec(slot)?;
-                    let k = state.key_buffer(slot)?;
-                    let copy_began = Instant::now();
-                    if single_plane {
-                        if let Some(layout) = &layout {
-                            write_q8_slices_chunked(
-                                ctx,
-                                stream,
-                                &mut staging,
-                                layout,
-                                &[(k, 0), (k, spec.k_scales_offset)],
-                                b,
-                                block_tokens,
-                                bytes,
-                            )?;
-                        } else {
-                            write_f16_single_span_chunked(
-                                ctx,
-                                stream,
-                                &mut staging,
-                                (k, 0),
-                                b * block_tokens,
-                                block_tokens,
-                                row_bytes,
-                                bytes,
-                            )?;
+            } else if let Err(e) = zero_loop_step_kv_from_row(
+                stream,
+                state,
+                layout.as_ref(),
+                single_plane,
+                row_bytes,
+                skip_blocks * block_tokens,
+                capacity,
+            ) {
+                break Err(e);
+            }
+
+            let gdn_t0 = Instant::now();
+            if let Some((ring, record)) = state.delta_buffers_opt()
+                && let Err(e) = staging
+                    .write_device_chunked_async(ctx, stream, ring, 0, &anchor.gdn.buffers[0])
+                    .and_then(|()| {
+                        staging.write_device_chunked_async(
+                            ctx,
+                            stream,
+                            record,
+                            0,
+                            &anchor.gdn.buffers[1],
+                        )
+                    })
+            {
+                let _ = staging.drain_all(stream);
+                let _ = state.reset(stream);
+                break Err(e);
+            }
+            let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+            let num_waves = waves.len() as u64;
+            let mut timings: Vec<(BlockTier, u64, u64)> =
+                Vec::with_capacity(anchor.block_chunks.len());
+            let mut io_wait_ns = 0u64;
+            let mut kv_h2d_ns = 0u64;
+            let mut total_coalesced = 0u64;
+            let mut total_blocks = 0u64;
+            let mut io_corruption: Option<Vec<ChunkId>> = None;
+            let mut gpu_err: Option<EngError> = None;
+
+            if !waves.is_empty() {
+                let nvme_ref = self.nvme.as_ref();
+                let recycle_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+                std::thread::scope(|scope| {
+                    let (tx, rx) =
+                        mpsc::sync_channel::<Result<WavePayload, (Vec<ChunkId>, EngError)>>(1);
+                    let pool_ref = &recycle_pool;
+                    scope.spawn(move || {
+                        for wp in waves {
+                            let w_t0 = Instant::now();
+                            let (disk_runs, coalesced) = if wp.disk_items.is_empty() {
+                                (Vec::new(), 0)
+                            } else {
+                                let Some(nv) = nvme_ref else {
+                                    let bad: Vec<ChunkId> =
+                                        wp.disk_items.iter().map(|d| d.chunk_id).collect();
+                                    let _ = tx.send(Err((
+                                        bad,
+                                        EngError::Checkpoint("session_park: NVMe absent".into()),
+                                    )));
+                                    return;
+                                };
+                                match nv.execute_disk_read_items_with_pool(
+                                    &wp.disk_items,
+                                    Some(pool_ref),
+                                ) {
+                                    Ok(ok) => ok,
+                                    Err(err_pair) => {
+                                        let _ = tx.send(Err(err_pair));
+                                        return;
+                                    }
+                                }
+                            };
+                            let io_ns =
+                                u64::try_from(w_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            if tx
+                                .send(Ok(WavePayload {
+                                    start_b: wp.start_b,
+                                    w_blocks: wp.w_blocks,
+                                    ram_blocks: wp.ram_blocks,
+                                    ready_nvme: wp.ready_nvme,
+                                    disk_runs,
+                                    coalesced,
+                                    io_ns,
+                                }))
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
-                    } else {
-                        let v = state
-                            .value_buffer(slot)?
-                            .ok_or_else(|| bad_request("missing attention value plane"))?;
-                        if let Some(layout) = &layout {
-                            write_q8_slices_chunked(
-                                ctx,
-                                stream,
-                                &mut staging,
-                                layout,
-                                &[
-                                    (k, 0),
-                                    (k, spec.k_scales_offset),
-                                    (v, 0),
-                                    (v, spec.v_scales_offset),
-                                ],
-                                b,
-                                block_tokens,
-                                bytes,
-                            )?;
-                        } else {
-                            write_f16_span_chunked(
-                                ctx,
-                                stream,
-                                &mut staging,
-                                (k, 0),
-                                (v, 0),
-                                b * block_tokens,
-                                block_tokens,
-                                row_bytes,
-                                bytes,
-                            )?;
+                    });
+
+                    loop {
+                        let recv_t0 = Instant::now();
+                        let msg = rx.recv();
+                        io_wait_ns = io_wait_ns.saturating_add(
+                            u64::try_from(recv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        let Ok(wave_res) = msg else {
+                            break;
+                        };
+                        let wave = match wave_res {
+                            Ok(w) => w,
+                            Err((bad_cids, _)) => {
+                                io_corruption = Some(bad_cids);
+                                break;
+                            }
+                        };
+                        total_coalesced = total_coalesced.saturating_add(wave.coalesced as u64);
+
+                        let wave_chunks = wave.w_blocks * attend_slots;
+                        let mut slice_map: Vec<(&[u8], BlockTier)> =
+                            vec![(&[], BlockTier::Peer); wave_chunks];
+                        for (loc, bytes) in &wave.ram_blocks {
+                            slice_map[*loc] = (bytes.as_slice(), BlockTier::HostRam);
+                        }
+                        for (loc, bytes) in &wave.ready_nvme {
+                            slice_map[*loc] = (bytes.as_slice(), BlockTier::Nvme);
+                        }
+                        for run in &wave.disk_runs {
+                            for &(loc, off, len) in &run.items {
+                                slice_map[loc] = (&run.buf[off..off + len], BlockTier::Nvme);
+                            }
+                        }
+
+                        let h2d_t0 = Instant::now();
+                        let wave_h2d_res: Result<(), EngError> = (|| {
+                            if single_plane && layout.is_none() {
+                                let mut layer_slices: Vec<&[u8]> =
+                                    Vec::with_capacity(wave.w_blocks);
+                                for slot in 0..attend_slots {
+                                    let k = state.key_buffer(slot)?;
+                                    layer_slices.clear();
+                                    for local_b in 0..wave.w_blocks {
+                                        let (bytes, _) = slice_map[local_b * attend_slots + slot];
+                                        layer_slices.push(bytes);
+                                    }
+                                    staging.write_contiguous_blocks_async(
+                                        ctx,
+                                        stream,
+                                        k,
+                                        wave.start_b * block_tokens * row_bytes,
+                                        full_block_bytes,
+                                        &layer_slices,
+                                    )?;
+                                }
+                            } else {
+                                for local_b in 0..wave.w_blocks {
+                                    let b = wave.start_b + local_b;
+                                    for slot in 0..attend_slots {
+                                        let (bytes, _) = slice_map[local_b * attend_slots + slot];
+                                        if bytes.is_empty() && full_block_bytes > 0 {
+                                            continue;
+                                        }
+                                        let spec = state.visit_spec(slot)?;
+                                        let k = state.key_buffer(slot)?;
+                                        if single_plane {
+                                            if let Some(layout) = &layout {
+                                                write_q8_slices_chunked_async(
+                                                    ctx,
+                                                    stream,
+                                                    &mut staging,
+                                                    layout,
+                                                    &[(k, 0), (k, spec.k_scales_offset)],
+                                                    b,
+                                                    block_tokens,
+                                                    bytes,
+                                                )?;
+                                            } else {
+                                                write_f16_single_span_chunked_async(
+                                                    ctx,
+                                                    stream,
+                                                    &mut staging,
+                                                    (k, 0),
+                                                    b * block_tokens,
+                                                    block_tokens,
+                                                    row_bytes,
+                                                    bytes,
+                                                )?;
+                                            }
+                                        } else {
+                                            let v = state.value_buffer(slot)?.ok_or_else(|| {
+                                                bad_request("missing attention value plane")
+                                            })?;
+                                            if let Some(layout) = &layout {
+                                                write_q8_slices_chunked_async(
+                                                    ctx,
+                                                    stream,
+                                                    &mut staging,
+                                                    layout,
+                                                    &[
+                                                        (k, 0),
+                                                        (k, spec.k_scales_offset),
+                                                        (v, 0),
+                                                        (v, spec.v_scales_offset),
+                                                    ],
+                                                    b,
+                                                    block_tokens,
+                                                    bytes,
+                                                )?;
+                                            } else {
+                                                write_f16_span_chunked_async(
+                                                    ctx,
+                                                    stream,
+                                                    &mut staging,
+                                                    (k, 0),
+                                                    (v, 0),
+                                                    b * block_tokens,
+                                                    block_tokens,
+                                                    row_bytes,
+                                                    bytes,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })();
+                        let h2d_ns =
+                            u64::try_from(h2d_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        kv_h2d_ns = kv_h2d_ns.saturating_add(h2d_ns);
+
+                        if let Err(e) = wave_h2d_res {
+                            gpu_err = Some(e);
+                            break;
+                        }
+
+                        let per_chunk_ns = (wave.io_ns.saturating_add(h2d_ns)
+                            / (wave_chunks.max(1) as u64))
+                        .max(1);
+                        for &(bytes, tier) in &slice_map {
+                            if bytes.is_empty() && full_block_bytes > 0 {
+                                continue;
+                            }
+                            total_blocks = total_blocks.saturating_add(1);
+                            timings.push((tier, bytes.len() as u64, per_chunk_ns));
+                        }
+                        // Return pre-faulted run buffers to the bounded wave pool (<= 16 x 4 MiB =
+                        // 64 MiB cap; dropped automatically when restore exits -> zero RSS retention).
+                        drop(slice_map);
+                        if !wave.disk_runs.is_empty() {
+                            let mut pool = recycle_pool.lock().unwrap_or_else(|e| e.into_inner());
+                            for run in wave.disk_runs {
+                                if pool.len() < 16 {
+                                    pool.push(run.buf);
+                                }
+                            }
                         }
                     }
-                    let copy_ns =
-                        u64::try_from(copy_began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    timings.push((*tier, bytes.len() as u64, read_ns.saturating_add(copy_ns)));
+                });
+            }
+
+            if let Some(bad_cids) = io_corruption {
+                let _ = staging.drain_all(stream);
+                let _ = state.reset(stream);
+                for cid in &bad_cids {
+                    if let Some(nvme) = self.nvme.as_mut() {
+                        nvme.remove(cid);
+                    }
+                    self.block_tier.remove(cid);
                 }
+                allow_skip = 0;
+                self.evict_anchor_at(idx);
+                self.sync_tier_gauges();
+                continue;
+            }
+            if let Some(e) = gpu_err {
+                let _ = staging.drain_all(stream);
+                let _ = state.reset(stream);
+                break Err(e);
+            }
+
+            let drain_t0 = Instant::now();
+            let tail_res: Result<(), EngError> = (|| {
                 if anchor.tail_rows > 0 {
                     for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
                         let spec = state.visit_spec(slot)?;
                         let k = state.key_buffer(slot)?;
                         if single_plane {
                             if let Some(layout) = &layout {
-                                write_q8_slices_chunked(
+                                write_q8_slices_chunked_async(
                                     ctx,
                                     stream,
                                     &mut staging,
@@ -4297,7 +5165,7 @@ impl SessionParkStore {
                                     tail_bytes,
                                 )?;
                             } else {
-                                write_f16_single_span_chunked(
+                                write_f16_single_span_chunked_async(
                                     ctx,
                                     stream,
                                     &mut staging,
@@ -4313,7 +5181,7 @@ impl SessionParkStore {
                                 .value_buffer(slot)?
                                 .ok_or_else(|| bad_request("missing attention value plane"))?;
                             if let Some(layout) = &layout {
-                                write_q8_slices_chunked(
+                                write_q8_slices_chunked_async(
                                     ctx,
                                     stream,
                                     &mut staging,
@@ -4329,7 +5197,7 @@ impl SessionParkStore {
                                     tail_bytes,
                                 )?;
                             } else {
-                                write_f16_span_chunked(
+                                write_f16_span_chunked_async(
                                     ctx,
                                     stream,
                                     &mut staging,
@@ -4344,16 +5212,254 @@ impl SessionParkStore {
                         }
                     }
                 }
+                staging.drain_all(stream)?;
                 stream.synchronize()?;
-                Ok(timings)
+                Ok(())
             })();
-            if apply_res.is_err() {
+            if let Err(e) = tail_res {
+                let _ = staging.drain_all(stream);
                 let _ = state.reset(stream);
+                break Err(e);
             }
-            apply_res
-        });
+            let drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+            self.touch_blocks_batch(&restored_cids);
+            let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.telemetry.set_last_restore_stages(RestoreStageBreakdown {
+                plan_ns,
+                io_verify_ns: io_wait_ns,
+                gdn_h2d_ns,
+                kv_h2d_ns,
+                drain_ns,
+                total_ns,
+                waves: num_waves,
+                coalesced_reads: total_coalesced,
+                blocks_restored: total_blocks,
+            });
+            self.commit_loaded_restore(idx, &anchor, timings);
+            break Ok(anchor.key.len());
+        };
         self.staging = Some(staging);
-        res
+        match res {
+            Ok(n) => Ok(n),
+            Err(e @ EngError::BadRequest(_)) => Err(e),
+            Err(_) => self.restore_loop_step_anchor_sync(
+                stream,
+                state,
+                prompt,
+                limit,
+                layout.as_ref(),
+            ),
+        }
+    }
+
+    /// Synchronous recovery path for `LoopStep` anchor restoration when async ping-pong pinned
+    /// staging is unavailable or fails admission/transfer. Uses stream-ordered `DeviceBuffer::write_at`
+    /// without pinned staging or background wave threads.
+    fn restore_loop_step_anchor_sync(
+        &mut self,
+        stream: &DeviceStream,
+        state: &State,
+        prompt: &[u32],
+        limit: usize,
+        layout: Option<&BlockPlaneLayout>,
+    ) -> Result<usize, EngError> {
+        let total_t0 = Instant::now();
+        let capacity = state.rows();
+        let max_len = limit.min(capacity).min(prompt.len().saturating_sub(1));
+        let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, max_len)? else {
+            return Ok(0);
+        };
+        let fed = anchor.key.len() - 1;
+        if fed > capacity {
+            return Err(bad_request("anchor exceeds session capacity"));
+        }
+        let attend_slots = self.attend_slots;
+        let block_tokens = self.config.block_tokens;
+        let single_plane = self.single_plane;
+        let row_bytes = self.heads_kv * self.head_dim * 2;
+        let skip_chunks = loaded
+            .iter()
+            .take_while(|(t, b, _)| *t == BlockTier::Peer && b.is_empty())
+            .count();
+        let skip_blocks = skip_chunks
+            .checked_div(attend_slots)
+            .map_or(0, |b| b.min(anchor.full_blocks));
+        if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
+            return Err(EngError::Checkpoint(
+                "LoopStep tail_kv slot count mismatch".into(),
+            ));
+        }
+        if let Some((ring, record)) = state.delta_buffers_opt()
+            && (anchor.gdn.buffers.len() != 2
+                || anchor.gdn.buffers[0].len() != ring.bytes()
+                || anchor.gdn.buffers[1].len() != record.bytes())
+        {
+            return Err(EngError::Checkpoint(
+                "LoopStep GDN buffer byte length mismatch".into(),
+            ));
+        }
+
+        if skip_blocks == 0 {
+            state.reset(stream)?;
+        } else {
+            zero_loop_step_kv_from_row(
+                stream,
+                state,
+                layout,
+                single_plane,
+                row_bytes,
+                skip_blocks * block_tokens,
+                capacity,
+            )?;
+        }
+
+        let gdn_t0 = Instant::now();
+        if let Some((ring, record)) = state.delta_buffers_opt() {
+            ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
+            record.write_at(stream, 0, &anchor.gdn.buffers[1])?;
+        }
+        let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let kv_t0 = Instant::now();
+        let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
+        let mut blocks_restored = 0u64;
+        for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
+            let b = chunk_idx / attend_slots;
+            let slot = chunk_idx % attend_slots;
+            if b < skip_blocks {
+                continue;
+            }
+            if !bytes.is_empty() {
+                let spec = state.visit_spec(slot)?;
+                let k = state.key_buffer(slot)?;
+                if single_plane {
+                    if let Some(layout) = layout {
+                        write_q8_slices_sync(
+                            stream,
+                            layout,
+                            &[(k, 0), (k, spec.k_scales_offset)],
+                            b,
+                            block_tokens,
+                            bytes,
+                        )?;
+                    } else {
+                        write_f16_single_span_sync(
+                            stream,
+                            (k, 0),
+                            b * block_tokens,
+                            block_tokens,
+                            row_bytes,
+                            bytes,
+                        )?;
+                    }
+                } else {
+                    let v = state
+                        .value_buffer(slot)?
+                        .ok_or_else(|| bad_request("missing attention value plane"))?;
+                    if let Some(layout) = layout {
+                        write_q8_slices_sync(
+                            stream,
+                            layout,
+                            &[
+                                (k, 0),
+                                (k, spec.k_scales_offset),
+                                (v, 0),
+                                (v, spec.v_scales_offset),
+                            ],
+                            b,
+                            block_tokens,
+                            bytes,
+                        )?;
+                    } else {
+                        write_f16_span_sync(
+                            stream,
+                            (k, 0),
+                            (v, 0),
+                            b * block_tokens,
+                            block_tokens,
+                            row_bytes,
+                            bytes,
+                        )?;
+                    }
+                }
+                blocks_restored = blocks_restored.saturating_add(1);
+                timings.push((*tier, bytes.len() as u64, *ns));
+            }
+        }
+        if anchor.tail_rows > 0 {
+            for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                let spec = state.visit_spec(slot)?;
+                let k = state.key_buffer(slot)?;
+                if single_plane {
+                    if let Some(layout) = layout {
+                        write_q8_slices_sync(
+                            stream,
+                            layout,
+                            &[(k, 0), (k, spec.k_scales_offset)],
+                            anchor.full_blocks,
+                            anchor.tail_rows,
+                            tail_bytes,
+                        )?;
+                    } else {
+                        write_f16_single_span_sync(
+                            stream,
+                            (k, 0),
+                            anchor.full_blocks * block_tokens,
+                            anchor.tail_rows,
+                            row_bytes,
+                            tail_bytes,
+                        )?;
+                    }
+                } else {
+                    let v = state
+                        .value_buffer(slot)?
+                        .ok_or_else(|| bad_request("missing attention value plane"))?;
+                    if let Some(layout) = layout {
+                        write_q8_slices_sync(
+                            stream,
+                            layout,
+                            &[
+                                (k, 0),
+                                (k, spec.k_scales_offset),
+                                (v, 0),
+                                (v, spec.v_scales_offset),
+                            ],
+                            anchor.full_blocks,
+                            anchor.tail_rows,
+                            tail_bytes,
+                        )?;
+                    } else {
+                        write_f16_span_sync(
+                            stream,
+                            (k, 0),
+                            (v, 0),
+                            anchor.full_blocks * block_tokens,
+                            anchor.tail_rows,
+                            row_bytes,
+                            tail_bytes,
+                        )?;
+                    }
+                }
+            }
+        }
+        stream.synchronize()?;
+        let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.telemetry.set_last_restore_stages(RestoreStageBreakdown {
+            plan_ns: 0,
+            io_verify_ns: 0,
+            gdn_h2d_ns,
+            kv_h2d_ns,
+            drain_ns: 0,
+            total_ns,
+            waves: 0,
+            coalesced_reads: 0,
+            blocks_restored,
+        });
+        let restored_len = anchor.key.len();
+        self.commit_loaded_restore(idx, &anchor, timings);
+        Ok(restored_len)
     }
 
     /// Saves a semantic GDN anchor from a [`QwenResidentStep`] `ResidentState`.
@@ -6615,6 +7721,61 @@ mod tests {
                 "cold restore V mismatch slot {slot}"
             );
         }
+
+        // 5. Synchronous recovery fallback when async ping-pong staging is absent / unadmitted.
+        let saved_staging = store.staging.take();
+        let sync_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+        let sync_n = store
+            .restore_loop_step_anchor(&ctx, &stream, &sync_state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(sync_n, key.len());
+        for slot in 0..attend_slots {
+            let got_k = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    sync_state.key_buffer(slot).unwrap(),
+                    0,
+                    plane,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            let got_v = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    sync_state.value_buffer(slot).unwrap().unwrap(),
+                    0,
+                    plane,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                got_k, expected_k[slot],
+                "sync fallback restore K mismatch slot {slot}"
+            );
+            assert_eq!(
+                got_v, expected_v[slot],
+                "sync fallback restore V mismatch slot {slot}"
+            );
+        }
+        let (sync_ring, sync_rec) = sync_state.delta_buffers_opt().unwrap();
+        assert_eq!(
+            rw.read_device_chunked(&ctx, &stream, sync_ring, 0, expected_ring.len(), &cancel)
+                .unwrap()
+                .unwrap(),
+            expected_ring
+        );
+        assert_eq!(
+            rw.read_device_chunked(&ctx, &stream, sync_rec, 0, expected_rec.len(), &cancel)
+                .unwrap()
+                .unwrap(),
+            expected_rec
+        );
+        store.staging = saved_staging;
     }
 
     #[cfg(feature = "native-cuda")]
@@ -7811,6 +8972,85 @@ mod tests {
         store.clear_all_anchors_for_test();
         assert_eq!(store.chunk_refcount_len(), 0);
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn touch_batch_matches_sequential_touch_including_duplicates_and_large_scale() {
+        let dir_a = temp_nvme_dir("touch-batch-seq");
+        let dir_b = temp_nvme_dir("touch-batch-bulk");
+        let mut seq_store = FreelistSpillStore::open(&dir_a, 64, None).unwrap();
+        let mut bulk_store = FreelistSpillStore::open(&dir_b, 64, None).unwrap();
+        let mk_id = |n: u64| -> ChunkId {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            bytes
+        };
+        let payload = vec![0xA5u8; 64];
+        for i in 0..8u64 {
+            seq_store.enqueue_spill(mk_id(i), payload.clone()).unwrap();
+            bulk_store.enqueue_spill(mk_id(i), payload.clone()).unwrap();
+        }
+        seq_store.flush();
+        bulk_store.flush();
+        let pattern = [
+            mk_id(0),
+            mk_id(3),
+            mk_id(1),
+            mk_id(0),
+            mk_id(999), // absent
+            mk_id(2),
+            mk_id(1),
+            mk_id(4),
+            mk_id(0),
+        ];
+        for id in &pattern {
+            seq_store.touch(id);
+        }
+        bulk_store.touch_batch(&pattern);
+        assert_eq!(
+            bulk_store.lru, seq_store.lru,
+            "touch_batch must match sequential touch eviction ordering on duplicates and misses"
+        );
+        // Verify pop_lru_unpinned evicts the exact same sequence from both stores.
+        for _ in 0..8 {
+            assert_eq!(
+                bulk_store.pop_lru_unpinned(|_| false),
+                seq_store.pop_lru_unpinned(|_| false)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        // Synthetic 1M-context scale (57,344 blocks = 8,192 x 7 MLA layers): verify O(N) latency.
+        let dir_1m = temp_nvme_dir("touch-batch-1m");
+        let mut store_1m = FreelistSpillStore::open(&dir_1m, 64, None).unwrap();
+        let n = 57_344usize;
+        let ids: Vec<ChunkId> = (0..n as u64).map(mk_id).collect();
+        for (idx, &id) in ids.iter().enumerate() {
+            store_1m.slots.insert(
+                id,
+                SpillSlotMeta {
+                    slot_idx: idx,
+                    len: 64,
+                    #[cfg(unix)]
+                    op_seq: idx as u64,
+                    digest: Some([0u8; 32]),
+                },
+            );
+            store_1m.lru.push_back(id);
+        }
+        let subset: Vec<ChunkId> = ids.iter().step_by(2).copied().collect();
+        let t0 = Instant::now();
+        store_1m.touch_batch(&subset);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(store_1m.lru.len(), n);
+        assert_eq!(store_1m.lru.front().copied(), Some(ids[1]));
+        assert_eq!(store_1m.lru.back().copied(), subset.last().copied());
+        assert!(
+            elapsed_ms < 500.0,
+            "1M-scale O(N) touch_batch took {elapsed_ms:.1} ms (expected well below 500 ms)"
+        );
+        let _ = std::fs::remove_dir_all(&dir_1m);
     }
 
     #[test]

@@ -4622,4 +4622,232 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base_nvme);
     }
+
+    /// Workstream B: Per-stage pipelined NVMe restoration profiler across configurable context
+    /// lengths (`FIFI_RAON_R5_RESTORE_PROFILE_CTXS`, default `"8192"`; set `"65536,131072,260096"`
+    /// for the full 64K / 128K / 256K RTX 3090 + Samsung 990 PRO sweep).
+    ///
+    /// Measures plan, exposed I/O+verify wait, GDN H2D, layer-contiguous ping-pong KV H2D, final
+    /// stream drain, delta prefill, first-token decode, total TTFT, effective GB/s, and NVML GPU
+    /// energy across 2 cold NVMe restore cycles per context length while verifying exact parity.
+    #[test]
+    #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
+    fn cuda_raon1_r5_pipelined_restore_stage_profile() {
+        use crate::sched::job::PrefixSource;
+        use crate::server::NvmlEnergyMeter;
+        use std::time::Instant;
+
+        let path = PathBuf::from(
+            std::env::var("RAON_Q4_KM").expect("RAON_Q4_KM names the Raon-1 Q4_K_M GGUF file"),
+        );
+        assert!(
+            device_present("cuda_raon1_r5_pipelined_restore_stage_profile"),
+            "needs a CUDA device"
+        );
+        let ctx_list: Vec<usize> = std::env::var("FIFI_RAON_R5_RESTORE_PROFILE_CTXS")
+            .unwrap_or_else(|_| "8192".to_owned())
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                let v: usize = s.trim().parse().expect("parse ctx length");
+                assert!(v >= 4_096 && v.is_multiple_of(CHUNK));
+                v
+            })
+            .collect();
+        assert!(!ctx_list.is_empty());
+
+        let bundle =
+            crate::tokenizer::gguf::bundle_from_gguf_for(&path, crate::family::RAON1_PROTOCOL)
+                .expect("load Raon-1 tokenizer");
+        let eos = bundle.eos_token_ids().to_vec();
+        let vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+        let text_identity = *bundle.identity();
+        let decode_steps = 16u32;
+        let cancel_false = AtomicBool::new(false);
+        let energy_meter = NvmlEnergyMeter::open();
+
+        let base_nvme = std::env::var("FIFI_RAON_R5_RESTORE_PROFILE_NVME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| temp_spill_dir("r5-restore-prof"));
+        std::fs::create_dir_all(&base_nvme).expect("create profile spill dir");
+
+        let max_ctx = *ctx_list.iter().max().unwrap();
+        let requested_limit = if max_ctx >= 200_000 {
+            None
+        } else {
+            Some((max_ctx + 2_048).div_ceil(1_024) * 1_024)
+        };
+        let model = Raon1Device::load_pooled(&path, requested_limit, &mut |_| {})
+            .expect("load_pooled Raon-1 restore profile");
+        let ceiling = model.ceiling_cells();
+        let header = model.weights_header().clone();
+        let pos_enc = model.position_encoding();
+        let shape = model.snapshot_shape();
+
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 512 * 1024 * 1024,
+            // Force virtually all MLA blocks to Samsung 990 PRO NVMe so cold restore measures real NVMe.
+            park_budget_bytes: 16 * 147_456,
+            nvme_dir: Some(base_nvme.clone()),
+            nvme_max_bytes: Some(8u64 << 30),
+            ..SessionParkConfig::default()
+        };
+        let park = {
+            let io = model.shortlist_io();
+            let (state, _) = model.step_state();
+            Some(
+                SessionParkStore::from_step_state_config(
+                    io.ctx,
+                    state,
+                    &header,
+                    &text_identity,
+                    &pos_enc,
+                    park_cfg,
+                )
+                .expect("open restore profile SessionParkStore"),
+            )
+        };
+        let (mut engine, mut s1) = finish_pooled_step_host(
+            model,
+            eos,
+            vocab,
+            CHUNK,
+            2,
+            false,
+            shape,
+            StoreLimits {
+                roots: 0,
+                entries: 0,
+            },
+            None,
+            park,
+        )
+        .expect("build restore profile engine");
+        let tel = ExecutorOps::session_park_telemetry_arc(&engine).expect("profile tel");
+
+        let mut results = Vec::new();
+        for (idx_ctx, &req_ctx) in ctx_list.iter().enumerate() {
+            let ctx = req_ctx.min((ceiling.saturating_sub(1_024) / CHUNK) * CHUNK);
+            let prompt_t1 = make_prompt(211 + idx_ctx as u32 * 37, ctx + 1);
+            let mut prompt_t2 = prompt_t1.clone();
+            prompt_t2.extend_from_slice(&make_prompt(307 + idx_ctx as u32 * 19, 64));
+
+            // Prefill once, save TurnPreThink, capture exact continuous golden, then evict to NVMe.
+            engine.step_mut().clear_park_anchors_for_test();
+            engine
+                .reset_for_request(&mut s1, prompt_t2.len(), Some(decode_steps), true)
+                .expect("profile build reset");
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_t1).expect("profile prefill t1");
+            assert!(
+                engine
+                    .save_semantic_anchor(&s1, &prompt_t1, AnchorKind::TurnPreThink, &cancel_false)
+                    .expect("profile save TurnPreThink")
+            );
+            ExecutorOps::prefill(&mut engine, &mut s1, &prompt_t2[prompt_t1.len()..])
+                .expect("profile suffix prefill");
+            let ref_toks = decode_exact_steps(&mut engine, &mut s1, &bundle, decode_steps);
+            let evict_t0 = Instant::now();
+            engine
+                .park_idle_session(&mut s1, ParkReason::MemoryPressure, &cancel_false)
+                .expect("profile pressure evict to NVMe");
+            let materialize_evict_ms = evict_t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(engine.pool_free_cells(), ceiling);
+
+            // Run 2 back-to-back cold NVMe restores (cycle 1 = cold after spill, cycle 2 = repeat).
+            let mut cycles = Vec::new();
+            for cycle in 1..=2usize {
+                let e0 = energy_meter.energy_mj();
+                let t0 = Instant::now();
+                engine
+                    .reset_for_request(&mut s1, prompt_t2.len(), Some(decode_steps), true)
+                    .expect("profile restore reset");
+                let r = ExecutorOps::restore_prefix(&mut engine, &mut s1, &prompt_t2)
+                    .expect("profile restore");
+                let restore_wall_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                assert_eq!(r, prompt_t1.len());
+                assert_eq!(
+                    ExecutorOps::prefix_report(&engine).expect("rep").tier.source,
+                    PrefixSource::Disk
+                );
+                let stages = tel.last_restore_stages();
+
+                let delta_t0 = Instant::now();
+                ExecutorOps::prefill(&mut engine, &mut s1, &prompt_t2[r..])
+                    .expect("profile restore delta");
+                let delta_prefill_ms = delta_t0.elapsed().as_secs_f64() * 1_000.0;
+
+                let tok1_t0 = Instant::now();
+                let mut g = greedy_gen(&bundle, decode_steps);
+                let first = ExecutorOps::decode(&mut engine, &mut s1, &mut g).expect("tok1");
+                let first_tok_ms = tok1_t0.elapsed().as_secs_f64() * 1_000.0;
+                let total_ttft_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                let energy_j = energy_meter.delta_joules(e0);
+
+                let mut got = first.tokens;
+                while got.len() < decode_steps as usize {
+                    let b = ExecutorOps::decode(&mut engine, &mut s1, &mut g).expect("dec");
+                    got.extend_from_slice(&b.tokens);
+                    if b.finish.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(got, ref_toks, "ctx={ctx} cycle={cycle} exact parity");
+                assert!(
+                    engine.step_ref().device_ref().token_step_replayed(),
+                    "ctx={ctx} cycle={cycle} graph replay"
+                );
+                engine
+                    .park_idle_session(&mut s1, ParkReason::MemoryPressure, &cancel_false)
+                    .expect("profile re-evict");
+                assert_eq!(engine.pool_free_cells(), ceiling);
+
+                let payload_bytes = (ctx as f64) * 8_064.0 + 58_761_248.0;
+                let restore_s = (stages.total_ns as f64 / 1e9).max(1e-6);
+                cycles.push(serde_json::json!({
+                    "cycle": cycle,
+                    "plan_ms": stages.plan_ns as f64 / 1e6,
+                    "io_verify_exposed_ms": stages.io_verify_ns as f64 / 1e6,
+                    "gdn_h2d_ms": stages.gdn_h2d_ns as f64 / 1e6,
+                    "kv_h2d_ms": stages.kv_h2d_ns as f64 / 1e6,
+                    "drain_ms": stages.drain_ns as f64 / 1e6,
+                    "restore_internal_ms": stages.total_ns as f64 / 1e6,
+                    "restore_wall_ms": restore_wall_ms,
+                    "delta_prefill_ms": delta_prefill_ms,
+                    "first_tok_ms": first_tok_ms,
+                    "total_ttft_ms": total_ttft_ms,
+                    "effective_restore_gb_s": payload_bytes / restore_s / 1e9,
+                    "waves": stages.waves,
+                    "coalesced_reads": stages.coalesced_reads,
+                    "blocks_restored": stages.blocks_restored,
+                    "energy_j": energy_j,
+                }));
+            }
+
+            results.push(serde_json::json!({
+                "ctx_tokens": ctx,
+                "ceiling_cells": ceiling,
+                "materialize_evict_ms": materialize_evict_ms,
+                "cycles": cycles,
+            }));
+        }
+
+        let report = serde_json::json!({
+            "ceiling_cells": ceiling,
+            "profiles": results,
+        });
+        if let Ok(out_path) = std::env::var("FIFI_RAON_R5_RESTORE_PROFILE_JSON") {
+            std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+                .expect("write restore profile JSON");
+        }
+        eprintln!(
+            "=== Raon-1 R5 Pipelined Restore Stage Profile PASS ===\n{}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+        engine.step_mut().clear_park_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&base_nvme);
+    }
 }
