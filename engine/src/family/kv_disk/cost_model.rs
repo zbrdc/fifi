@@ -1166,6 +1166,10 @@ pub(crate) struct ShadowAuditCounters {
     pub(crate) decision_agreements: u64,
     pub(crate) decision_disagreements: u64,
     pub(crate) counterfactual_savings_ms: f64,
+    /// Latency regret (ms) incurred when F3d proposed Restore but actual restore exceeded recompute.
+    pub(crate) false_restore_regret_ms: f64,
+    /// Latency regret (ms) incurred when F3d proposed Recompute but actual restore was faster.
+    pub(crate) false_recompute_regret_ms: f64,
 }
 
 impl ShadowAuditCounters {
@@ -1189,6 +1193,21 @@ impl ShadowAuditCounters {
         let err = actual_ms - estimate.expected_ms;
         self.sum_bias_ms += err;
         self.sum_abs_pct_err += err.abs() / actual_ms;
+
+        if let Some(prop) = proposed
+            && prop.recompute_ms.is_finite()
+            && prop.recompute_ms > 0.0
+        {
+            match prop.action {
+                RestoreAction::Restore if actual_ms > prop.recompute_ms => {
+                    self.false_restore_regret_ms += actual_ms - prop.recompute_ms;
+                }
+                RestoreAction::Recompute if actual_ms < prop.recompute_ms => {
+                    self.false_recompute_regret_ms += prop.recompute_ms - actual_ms;
+                }
+                _ => {}
+            }
+        }
 
         if let (Some(prod), Some(prop)) = (production_action, proposed) {
             if prod == prop.action {
@@ -1248,6 +1267,18 @@ impl ShadowAuditCounters {
             0.0
         } else {
             self.sum_abs_pct_err / (self.observations as f64)
+        }
+    }
+
+    pub(crate) fn total_regret_ms(&self) -> f64 {
+        self.false_restore_regret_ms + self.false_recompute_regret_ms
+    }
+
+    pub(crate) fn mean_regret_ms(&self) -> f64 {
+        if self.observations == 0 {
+            0.0
+        } else {
+            self.total_regret_ms() / (self.observations as f64)
         }
     }
 }
@@ -2192,7 +2223,7 @@ mod tests {
             bytes: u64,
             est: RestoreCostEstimate,
             actual_ms: f64,
-        ) -> (u64, u64, u64, u64) {
+        ) -> (u64, u64, u64, u64, f64, f64) {
             // 16 KiB/token KV density across 6 realistic prefill speeds (500..16000 tok/s).
             let prefix_tokens = ((bytes / (16 << 10)).max(256)) as usize;
             let rates = [500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0];
@@ -2200,6 +2231,8 @@ mod tests {
             let mut wrong = 0u64;
             let mut false_restore = 0u64;
             let mut false_recompute = 0u64;
+            let mut false_restore_regret_ms = 0.0;
+            let mut false_recompute_regret_ms = 0.0;
             for rate in rates {
                 let recompute_ms = (prefix_tokens as f64 / rate) * 1_000.0;
                 let truth_restore = actual_ms <= recompute_ms;
@@ -2210,12 +2243,21 @@ mod tests {
                     wrong += 1;
                     if pred_restore {
                         false_restore += 1;
+                        false_restore_regret_ms += (actual_ms - recompute_ms).max(0.0);
                     } else {
                         false_recompute += 1;
+                        false_recompute_regret_ms += (recompute_ms - actual_ms).max(0.0);
                     }
                 }
             }
-            (total, wrong, false_restore, false_recompute)
+            (
+                total,
+                wrong,
+                false_restore,
+                false_recompute,
+                false_restore_regret_ms,
+                false_recompute_regret_ms,
+            )
         }
 
         fn measure_buffered_read_ms(path: &Path, drop_cache: bool) -> (f64, u64) {
@@ -2252,6 +2294,8 @@ mod tests {
             let mut dec_wrong = 0u64;
             let mut dec_false_restore = 0u64;
             let mut dec_false_recompute = 0u64;
+            let mut dec_false_restore_regret_ms = 0.0;
+            let mut dec_false_recompute_regret_ms = 0.0;
 
             let quota = if include_8gib { 12 * GIB } else { 8 * GIB };
             let main_dir = root.join("main_cache");
@@ -2272,11 +2316,14 @@ mod tests {
                 let bias = est.expected_ms / actual_ms.max(0.01);
                 let ape = (est.expected_ms - actual_ms).abs() / actual_ms.max(0.01);
                 let covered = actual_ms <= est.conservative_ms;
-                let (dt, dw, dfr, dfrec) = eval_decision_errors(bytes, est, actual_ms);
+                let (dt, dw, dfr, dfrec, fr_reg_ms, frec_reg_ms) =
+                    eval_decision_errors(bytes, est, actual_ms);
                 dec_total += dt;
                 dec_wrong += dw;
                 dec_false_restore += dfr;
                 dec_false_recompute += dfrec;
+                dec_false_restore_regret_ms += fr_reg_ms;
+                dec_false_recompute_regret_ms += frec_reg_ms;
                 shadow_observe_restore(
                     &mut audit,
                     name,
@@ -2311,6 +2358,9 @@ mod tests {
                     "decision_wrong": dw,
                     "decision_false_restore": dfr,
                     "decision_false_recompute": dfrec,
+                    "false_restore_regret_ms": (fr_reg_ms * 10.0).round() / 10.0,
+                    "false_recompute_regret_ms": (frec_reg_ms * 10.0).round() / 10.0,
+                    "total_regret_ms": ((fr_reg_ms + frec_reg_ms) * 10.0).round() / 10.0,
                     "decision_total": dt,
                     "extra": extra,
                 }));
@@ -2760,6 +2810,15 @@ mod tests {
                     .iter()
                     .map(|r| r["decision_false_recompute"].as_u64().unwrap_or(0))
                     .sum();
+                let fr_reg: f64 = subset
+                    .iter()
+                    .map(|r| r["false_restore_regret_ms"].as_f64().unwrap_or(0.0))
+                    .sum();
+                let frec_reg: f64 = subset
+                    .iter()
+                    .map(|r| r["false_recompute_regret_ms"].as_f64().unwrap_or(0.0))
+                    .sum();
+                let tot_reg = fr_reg + frec_reg;
                 serde_json::json!({
                     "observations": n,
                     "mean_bias_ratio": (mean_bias * 1000.0).round() / 1000.0,
@@ -2772,6 +2831,10 @@ mod tests {
                     "decision_wrong_rate": (dw as f64 / dt.max(1) as f64 * 1000.0).round() / 1000.0,
                     "decision_false_restore": dfr,
                     "decision_false_recompute": dfrec,
+                    "false_restore_regret_ms": (fr_reg * 10.0).round() / 10.0,
+                    "false_recompute_regret_ms": (frec_reg * 10.0).round() / 10.0,
+                    "total_regret_ms": (tot_reg * 10.0).round() / 10.0,
+                    "mean_regret_ms": (tot_reg / dt.max(1) as f64 * 10.0).round() / 10.0,
                 })
             }
 
@@ -2819,8 +2882,13 @@ mod tests {
                     "decision_wrong_rate": (dec_wrong as f64 / dec_total.max(1) as f64 * 1000.0).round() / 1000.0,
                     "decision_false_restore": dec_false_restore,
                     "decision_false_recompute": dec_false_recompute,
+                    "false_restore_regret_ms": (dec_false_restore_regret_ms * 10.0).round() / 10.0,
+                    "false_recompute_regret_ms": (dec_false_recompute_regret_ms * 10.0).round() / 10.0,
+                    "total_regret_ms": ((dec_false_restore_regret_ms + dec_false_recompute_regret_ms) * 10.0).round() / 10.0,
+                    "mean_regret_ms": ((dec_false_restore_regret_ms + dec_false_recompute_regret_ms) / dec_total.max(1) as f64 * 10.0).round() / 10.0,
                     "shadow_audit_coverage": (audit.conservative_coverage() * 1000.0).round() / 1000.0,
                     "shadow_audit_mape": (audit.mape() * 1000.0).round() / 1000.0,
+                    "shadow_audit_total_regret_ms": (audit.total_regret_ms() * 10.0).round() / 10.0,
                 },
                 "gc_only_summary": summarize_subset(&gc_subset),
                 "by_size_range": by_size_range,
