@@ -1001,10 +1001,9 @@ impl DiskTier {
         self.queued
             .iter()
             .any(|held| held.key == key && held.tenant_scope.as_deref() == tenant_scope)
-            || self
-                .copying
-                .as_ref()
-                .is_some_and(|c| c.held.key == key && c.held.tenant_scope.as_deref() == tenant_scope)
+            || self.copying.as_ref().is_some_and(|c| {
+                c.held.key == key && c.held.tenant_scope.as_deref() == tenant_scope
+            })
             || self.cache.has_exact_in_scope(key, tenant_scope)
     }
 
@@ -1143,14 +1142,19 @@ impl DiskTier {
 pub(crate) struct Stored<'a> {
     pub(crate) key: &'a [u32],
     pub(crate) tip: bool,
+    pub(crate) tenant_scope: Option<&'a str>,
 }
 
-/// Whether a tip of `entries` is dead: a longer tip of the same conversation covers every prompt
-/// it would.
+/// Whether a tip of `entries` is dead: a longer tip of the same tenant/namespace and conversation
+/// covers every prompt it would.
 fn extended_by_a_tip(entries: &[Stored<'_>], of: &Stored<'_>) -> bool {
+    let of_scope = of.tenant_scope.filter(|s| !s.is_empty());
     of.tip
         && entries.iter().any(|newer| {
-            newer.tip && newer.key.len() > of.key.len() && newer.key.starts_with(of.key)
+            newer.tip
+                && newer.tenant_scope.filter(|s| !s.is_empty()) == of_scope
+                && newer.key.len() > of.key.len()
+                && newer.key.starts_with(of.key)
         })
 }
 

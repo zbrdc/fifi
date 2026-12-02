@@ -332,14 +332,17 @@ fn spill_picks_offer_the_oldest_entries_and_skip_a_tip_that_a_longer_tip_extends
         Stored {
             key: &base,
             tip: true,
+            tenant_scope: None,
         },
         Stored {
             key: &other,
             tip: false,
+            tenant_scope: None,
         },
         Stored {
             key: &longer,
             tip: true,
+            tenant_scope: None,
         },
     ];
     // Two to offer: the first is dead (its conversation continued), so only the block entry.
@@ -351,13 +354,29 @@ fn spill_picks_offer_the_oldest_entries_and_skip_a_tip_that_a_longer_tip_extends
         Stored {
             key: &base,
             tip: false,
+            tenant_scope: None,
         },
         Stored {
             key: &longer,
             tip: true,
+            tenant_scope: None,
         },
     ];
     assert_eq!(spill_picks(&block_then_tip, 2), vec![0, 1]);
+    // A longer tip under a different tenant never eclipses another tenant's shorter tip.
+    let cross_tenant = [
+        Stored {
+            key: &base,
+            tip: true,
+            tenant_scope: Some("tenant:alpha"),
+        },
+        Stored {
+            key: &longer,
+            tip: true,
+            tenant_scope: Some("tenant:beta"),
+        },
+    ];
+    assert_eq!(spill_picks(&cross_tenant, 2), vec![0, 1]);
 }
 
 #[test]
@@ -371,23 +390,41 @@ fn stop_picks_are_the_live_tips_newest_first() {
         Stored {
             key: &base,
             tip: true,
+            tenant_scope: None,
         },
         Stored {
             key: &block,
             tip: false,
+            tenant_scope: None,
         },
         Stored {
             key: &other,
             tip: true,
+            tenant_scope: None,
         },
         Stored {
             key: &longer,
             tip: true,
+            tenant_scope: None,
         },
     ];
     // The dead tip and the block entry stay in memory; the newest tip goes first.
     assert_eq!(stop_picks(&entries), vec![3, 2]);
     assert_eq!(stop_picks(&[]), Vec::<usize>::new());
+    // Different tenant scopes remain independently live on graceful stop.
+    let cross_tenant = [
+        Stored {
+            key: &base,
+            tip: true,
+            tenant_scope: Some("tenant:alpha"),
+        },
+        Stored {
+            key: &longer,
+            tip: true,
+            tenant_scope: Some("tenant:beta"),
+        },
+    ];
+    assert_eq!(stop_picks(&cross_tenant), vec![1, 0]);
 }
 
 #[test]

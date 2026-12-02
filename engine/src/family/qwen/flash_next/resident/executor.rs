@@ -785,6 +785,10 @@ impl ExecutorOps for FlashExecutor {
             Ok(())
         })
     }
+
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.prefix.set_tenant_scope(scope);
+    }
 }
 
 #[cfg(test)]

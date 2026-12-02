@@ -169,6 +169,15 @@ impl ExecutorOps for QwenResidentStep<'_> {
         )
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        crate::family::step::state_disk::bind_step_tenant_scope(
+            &mut self.prefix,
+            self.disk.as_mut(),
+            self.park.as_mut(),
+            scope,
+        );
+    }
+
     fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
         st.history()
     }

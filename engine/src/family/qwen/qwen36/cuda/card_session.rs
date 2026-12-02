@@ -938,6 +938,10 @@ impl ExecutorOps for CardSession {
         self.prefix.limits()
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.prefix.set_tenant_scope(scope);
+    }
+
     fn prefix_report(&self) -> Option<PrefixReport> {
         (self.prefix.limits().entries > 0)
             .then(|| stored_prefix_report(&self.prefix, self.prefix_lookup))
@@ -1139,6 +1143,13 @@ impl ExecutorOps for Q36CudaStep {
         match self {
             Self::Single(step) => step.prefix_limits(),
             Self::Cards(session) => session.prefix_limits(),
+        }
+    }
+
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        match self {
+            Self::Single(step) => step.set_tenant_scope(scope),
+            Self::Cards(session) => session.set_tenant_scope(scope),
         }
     }
 

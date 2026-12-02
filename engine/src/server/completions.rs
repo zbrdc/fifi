@@ -30,7 +30,13 @@ use std::sync::Arc;
 
 /// Fields of the OpenAI completions API that the server does not implement and that would change
 /// the reply or its shape: a request that sets one to a real value gets `400`.
-const UNSUPPORTED: [&str; 2] = ["suffix", "best_of"];
+const UNSUPPORTED: [&str; 5] = [
+    "suffix",
+    "best_of",
+    "response_format",
+    "tool_choice",
+    "tools",
+];
 
 /// A completion request that passed validation.
 struct CompletionInput {
@@ -522,6 +528,15 @@ mod tests {
             (request(json!({"logprobs": true})), "logprobs must be"),
             (request(json!({"best_of": 2})), "best_of is not supported"),
             (request(json!({"suffix": "x"})), "suffix is not supported"),
+            (
+                request(json!({"response_format": {"type": "json_object"}})),
+                "response_format is not supported",
+            ),
+            (
+                request(json!({"tool_choice": "auto"})),
+                "tool_choice is not supported",
+            ),
+            (request(json!({"tools": []})), "tools is not supported"),
         ];
         for (body, expected) in cases {
             let (status, reply) = post(&app, &body).await;
@@ -538,6 +553,7 @@ mod tests {
         let engine = testkit::engine(testkit::script("ok"));
         let body = request(json!({
             "n": 1, "echo": false, "logprobs": null, "best_of": null, "suffix": null,
+            "response_format": null, "tool_choice": null, "tools": null,
             "x-unknown": 1
         }));
         let (status, reply) = post(&app(&engine, 4_096), &body).await;

@@ -1164,6 +1164,11 @@ impl<S, P> PrefixStore<S, P> {
         self.active_tenant_label = normalized.map(std::sync::Arc::from);
     }
 
+    /// Returns the active canonical tenant/namespace scope, if set.
+    pub(crate) fn tenant_scope(&self) -> Option<&str> {
+        self.active_tenant_label.as_deref()
+    }
+
     /// Preserves a longer entry through one subsequent request.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn with_recent_longer_protection(mut self) -> Self {
@@ -1665,7 +1670,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// A promotion that finds no root to drop leaves the entry in the LRU list as a use and
     /// returns `Some(false)`.
     fn use_duplicate(&mut self, key: &[u32], path: &P, kind: SaveKind) -> Option<bool> {
-        let same = |stored: &Stored<S, P>| stored.saved.key == key && self.matches_scope(stored, path);
+        let same =
+            |stored: &Stored<S, P>| stored.saved.key == key && self.matches_scope(stored, path);
         if let Some(pos) = self.roots.iter().position(same) {
             let mut stored = self.roots.remove(pos);
             stored.requests_since_use = 0;
@@ -1843,8 +1849,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let active_tenant = self.active_tenant;
         let same_tenant_key =
             |stored: &Stored<S, P>| stored.saved.key == key && stored.saved.tenant == active_tenant;
-        let needs_slot = self.lru.len() >= self.limits.entries
-            && !self.lru.iter().any(same_tenant_key);
+        let needs_slot =
+            self.lru.len() >= self.limits.entries && !self.lru.iter().any(same_tenant_key);
         let primary_victim = if needs_slot {
             // The ancestor is spent first even without protect_recent_longer: spending the
             // superseded tip is the only choice that can never evict a warm conversation to
@@ -7945,7 +7951,17 @@ mod tests {
         // Tenant A populates both a root and a tip under scope "tenant:alpha".
         slot.set_tenant_scope(Some("tenant:alpha"));
         let (step_root, session_root) = held(&root);
-        assert!(save_as(&session_root, &mut slot, &step_root, &root, 0, SaveKind::Root).unwrap());
+        assert!(
+            save_as(
+                &session_root,
+                &mut slot,
+                &step_root,
+                &root,
+                0,
+                SaveKind::Root
+            )
+            .unwrap()
+        );
         let (step_tip, session_tip) = held(&tip);
         assert!(save(&session_tip, &mut slot, &step_tip, &tip, 0).unwrap());
 
@@ -7959,7 +7975,17 @@ mod tests {
         );
         // Tenant B saving the identical tokens keeps its own isolated entry without colliding.
         let (step_b_save, session_b_save) = held(&root);
-        assert!(save_as(&session_b_save, &mut slot, &step_b_save, &root, 0, SaveKind::Root).unwrap());
+        assert!(
+            save_as(
+                &session_b_save,
+                &mut slot,
+                &step_b_save,
+                &root,
+                0,
+                SaveKind::Root
+            )
+            .unwrap()
+        );
         assert_eq!(slot.roots_len(), 2);
 
         // Tenant A & C mapped into trusted shared namespace "shared:team" share entries cleanly.

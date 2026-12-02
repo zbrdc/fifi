@@ -1667,6 +1667,15 @@ impl ExecutorOps for Q36Executor {
         self.prefix.limits()
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        crate::family::step::state_disk::bind_step_tenant_scope(
+            &mut self.prefix,
+            self.disk.as_mut(),
+            None,
+            scope,
+        );
+    }
+
     /// The prefix-store report of this executor: the entries the store holds after the job's save
     /// points and their charged bytes — each `ResidentSnapshot` holds its own growth permit, so the
     /// executor sums `charged_bytes` over the stored states; the store never sizes a snapshot —

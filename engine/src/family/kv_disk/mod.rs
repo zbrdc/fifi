@@ -520,6 +520,14 @@ impl Shared {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn scoped_namespaces(&self, tenant_scope: Option<&str>) -> ([u8; 32], Option<[u8; 32]>) {
+        let scope = tenant_scope.unwrap_or_default();
+        let identity = self.base_load.with_tenant_scope(scope).record();
+        let namespace = identity.namespace();
+        let legacy_namespace = self.legacy_namespace_for(scope, namespace);
+        (namespace, legacy_namespace)
+    }
+
     fn scope_pair(&self, state: &State, tenant_scope: Option<&str>) -> ([u8; 32], Identity) {
         match tenant_scope.filter(|s| !s.is_empty()) {
             Some(scope) => {
@@ -530,6 +538,13 @@ impl Shared {
             }
             None => (state.namespace, state.identity.clone()),
         }
+    }
+
+    fn legacy_namespace_for(&self, scope: &str, canonical_namespace: [u8; 32]) -> Option<[u8; 32]> {
+        self.legacy_base_load
+            .as_ref()
+            .map(|legacy| legacy.with_tenant_scope(scope).record().namespace())
+            .filter(|ns| *ns != canonical_namespace)
     }
 
     /// Removes one entry and every object no other entry names.
@@ -2280,12 +2295,7 @@ impl KvDisk {
         let scoped = self.shared.base_load.with_tenant_scope(scope);
         let identity = scoped.record();
         let namespace = identity.namespace();
-        let legacy_namespace = self
-            .shared
-            .legacy_base_load
-            .as_ref()
-            .map(|legacy| legacy.with_tenant_scope(scope).record().namespace())
-            .filter(|ns| *ns != namespace);
+        let legacy_namespace = self.shared.legacy_namespace_for(scope, namespace);
         let mut state = self.shared.lock();
         state.namespace = namespace;
         state.legacy_namespace = legacy_namespace;
@@ -2355,18 +2365,35 @@ impl KvDisk {
     /// configured legacy entries exist at equal length, canonical always wins.
     pub(crate) fn lookup(&self, prompt: &[u32]) -> Option<Candidate> {
         let state = self.shared.lock();
-        let namespace = state.namespace;
-        let legacy_namespace = state.legacy_namespace;
+        Self::lookup_in_namespaces(&state, state.namespace, state.legacy_namespace, prompt)
+    }
+
+    /// The longest stored key visible under exact canonical `tenant_scope` (`None` = unscoped).
+    pub(crate) fn lookup_in_scope(
+        &self,
+        prompt: &[u32],
+        tenant_scope: Option<&str>,
+    ) -> Option<Candidate> {
+        let (namespace, legacy_namespace) = self.shared.scoped_namespaces(tenant_scope);
+        let state = self.shared.lock();
+        Self::lookup_in_namespaces(&state, namespace, legacy_namespace, prompt)
+    }
+
+    fn matching_candidates<'a>(
+        state: &'a State,
+        namespace: [u8; 32],
+        legacy_namespace: Option<[u8; 32]>,
+        prompt: &'a [u32],
+    ) -> impl Iterator<Item = Candidate> + 'a {
         state
             .records
             .iter()
-            .filter(|record| {
+            .filter(move |record| {
                 (record.namespace == namespace || legacy_namespace == Some(record.namespace))
                     && record.tokens.len() < prompt.len()
                     && prompt.starts_with(&record.tokens)
             })
-            .max_by_key(|record| (record.tokens.len(), record.namespace == namespace))
-            .map(|record| Candidate {
+            .map(move |record| Candidate {
                 sha: record.sha,
                 key_len: record.tokens.len(),
                 capture: record.capture,
@@ -2375,29 +2402,39 @@ impl KvDisk {
             })
     }
 
+    fn lookup_in_namespaces(
+        state: &State,
+        namespace: [u8; 32],
+        legacy_namespace: Option<[u8; 32]>,
+        prompt: &[u32],
+    ) -> Option<Candidate> {
+        Self::matching_candidates(state, namespace, legacy_namespace, prompt)
+            .max_by_key(|candidate| (candidate.key_len, !candidate.legacy))
+    }
+
     /// Every stored key of this load (or configured legacy migration namespace) that is a strict
     /// prefix of `prompt`, longest first (canonical before legacy on ties).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lookup_all(&self, prompt: &[u32]) -> Vec<Candidate> {
         let state = self.shared.lock();
-        let namespace = state.namespace;
-        let legacy_namespace = state.legacy_namespace;
-        let mut found: Vec<Candidate> = state
-            .records
-            .iter()
-            .filter(|record| {
-                (record.namespace == namespace || legacy_namespace == Some(record.namespace))
-                    && record.tokens.len() < prompt.len()
-                    && prompt.starts_with(&record.tokens)
-            })
-            .map(|record| Candidate {
-                sha: record.sha,
-                key_len: record.tokens.len(),
-                capture: record.capture,
-                legacy: record.namespace != namespace,
-                namespace: record.namespace,
-            })
-            .collect();
+        let mut found: Vec<Candidate> =
+            Self::matching_candidates(&state, state.namespace, state.legacy_namespace, prompt)
+                .collect();
+        found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
+        found
+    }
+
+    /// Scoped variant of [`Self::lookup_all`]. When `tenant_scope` is `None`, resolves to the
+    /// load's unscoped root namespace.
+    pub(crate) fn lookup_all_in_scope(
+        &self,
+        prompt: &[u32],
+        tenant_scope: Option<&str>,
+    ) -> Vec<Candidate> {
+        let (namespace, legacy_namespace) = self.shared.scoped_namespaces(tenant_scope);
+        let state = self.shared.lock();
+        let mut found: Vec<Candidate> =
+            Self::matching_candidates(&state, namespace, legacy_namespace, prompt).collect();
         found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
         found
     }

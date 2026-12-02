@@ -1186,6 +1186,7 @@ fn work_loop<E: ExecutorOps>(
                 drop(dp.reserve);
                 continue;
             }
+            executor.set_tenant_scope(dp.job.tenant_scope.as_deref());
             match executor.start_async_disk_promote(
                 &dp.job.prompt,
                 dp.job.prefix_boundary,

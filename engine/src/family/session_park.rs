@@ -4686,44 +4686,6 @@ pub(crate) fn merge_park_catalog(
 
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_loop_card_disk(
-    limits: crate::family::session::StoreLimits,
-    identity: &crate::family::session::PrefixIdentity,
-    dormant: bool,
-    shape: &crate::family::step::state::SnapshotShape,
-    resolved: &crate::family::kv_disk::Resolved,
-    origin: &'static str,
-    step_numeric_path: &str,
-    batched_window: bool,
-    rope_dims: usize,
-    freq_base: f32,
-    rope_factor: f32,
-    original_context: usize,
-    sections: [u32; 3],
-) -> Option<crate::family::kv_disk::HostStoreDisk> {
-    let pos = crate::family::step::layout::PositionEncoding::rotary(
-        rope_dims,
-        freq_base,
-        rope_factor,
-        original_context,
-        sections,
-        None,
-    );
-    open_card_disk(
-        limits,
-        identity,
-        dormant,
-        shape,
-        resolved,
-        origin,
-        step_numeric_path,
-        batched_window,
-        &pos,
-    )
-}
-
-#[cfg(feature = "native-cuda")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_card_disk(
     limits: crate::family::session::StoreLimits,
     identity: &crate::family::session::PrefixIdentity,
@@ -8069,6 +8031,30 @@ mod tests {
         assert_eq!(r2.tier.disk_ms, 2);
         assert!(r2.tier.disk_written_entries >= 1);
         assert!(r2.tier.disk_written_bytes >= blk_bytes as u64);
+    }
+
+    #[test]
+    fn freelist_spill_store_reads_flushed_short_blocks_without_eof() {
+        let dir = temp_nvme_dir("short-slot-eof");
+        let mut store = FreelistSpillStore::open(&dir, 9_216, None).unwrap();
+        let c0: ChunkId = [0x11u8; 32];
+        let c1: ChunkId = [0x22u8; 32];
+        let p0 = vec![0xA5u8; 256];
+        let p1 = vec![0x5Au8; 192];
+        store.enqueue_spill(c0, p0.clone()).unwrap();
+        store.enqueue_spill(c1, p1.clone()).unwrap();
+        store.flush();
+
+        let (single, _) = store.read_verified_batch(&[(0, c0)]).unwrap();
+        assert_eq!(single, vec![(0, p0.clone())]);
+
+        let (mut coalesced, runs) = store.read_verified_batch(&[(0, c0), (1, c1)]).unwrap();
+        coalesced.sort_by_key(|(idx, _)| *idx);
+        assert_eq!(runs, 1);
+        assert_eq!(coalesced, vec![(0, p0), (1, p1)]);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

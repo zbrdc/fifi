@@ -322,10 +322,38 @@ fn store_empty() -> PrefixStore<Snap, u8> {
 #[test]
 fn a_short_snapshot_or_a_key_of_the_wrong_length_is_not_offered() {
     let short = snap(10, 1);
-    assert!(held_of(&Fake, &key(11, 1), SaveKind::Tip, &short, Reason::Stop, None).is_none());
+    assert!(
+        held_of(
+            &Fake,
+            &key(11, 1),
+            SaveKind::Tip,
+            &short,
+            Reason::Stop,
+            None
+        )
+        .is_none()
+    );
     let long = snap(1_500, 1);
-    assert!(held_of(&Fake, &key(1_500, 1), SaveKind::Tip, &long, Reason::Stop, None).is_none());
-    let held = held_of(&Fake, &key(1_501, 1), SaveKind::Tip, &long, Reason::Stop, None).unwrap();
+    assert!(
+        held_of(
+            &Fake,
+            &key(1_500, 1),
+            SaveKind::Tip,
+            &long,
+            Reason::Stop,
+            None
+        )
+        .is_none()
+    );
+    let held = held_of(
+        &Fake,
+        &key(1_501, 1),
+        SaveKind::Tip,
+        &long,
+        Reason::Stop,
+        None,
+    )
+    .unwrap();
     assert_eq!((held.positions, held.capture), (1_500, Capture::Tip));
     assert_eq!(held.bytes, Fake::bytes_of(1_500) as u64);
 }
@@ -1172,4 +1200,303 @@ fn legacy_entries_migrate_losslessly_and_preserve_canonical_priority_and_fail_cl
             "corrupted legacy entry must be removed from index"
         );
     }
+}
+
+#[test]
+fn unscoped_load_identity_derives_isolated_tenant_scopes_through_bind_helper() {
+    use crate::family::step::state_disk::bind_step_tenant_scope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = open(dir.path(), 4);
+    let mut st = store(4);
+    let prompt_key = key(MIN_POSITIONS + 8, 71);
+    let mut prompt = prompt_key.clone();
+    prompt.push(9_999);
+    let alpha_snap = snap(prompt_key.len() - 1, 11);
+    let beta_snap = snap(prompt_key.len() - 1, 22);
+    let unscoped_snap = snap(prompt_key.len() - 1, 33);
+
+    bind_step_tenant_scope(&mut st, Some(&mut disk), None, Some("tenant:alpha"));
+    assert!(
+        st.save_loaded(
+            &prompt_key,
+            *prompt_key.last().unwrap(),
+            0,
+            SaveKind::Tip,
+            alpha_snap.clone(),
+        )
+        .unwrap()
+    );
+    disk.drain_within(&Fake, &st, &PATIENT);
+
+    bind_step_tenant_scope(&mut st, Some(&mut disk), None, Some("tenant:beta"));
+    assert!(st.snapshot_for(&prompt_key, &0).is_none());
+    assert!(disk.tier.cache.lookup(&prompt).is_none());
+    assert!(
+        st.save_loaded(
+            &prompt_key,
+            *prompt_key.last().unwrap(),
+            0,
+            SaveKind::Tip,
+            beta_snap.clone(),
+        )
+        .unwrap()
+    );
+    disk.drain_within(&Fake, &st, &PATIENT);
+
+    bind_step_tenant_scope(&mut st, Some(&mut disk), None, None);
+    assert!(st.snapshot_for(&prompt_key, &0).is_none());
+    assert!(disk.tier.cache.lookup(&prompt).is_none());
+    assert!(
+        st.save_loaded(
+            &prompt_key,
+            *prompt_key.last().unwrap(),
+            0,
+            SaveKind::Tip,
+            unscoped_snap.clone(),
+        )
+        .unwrap()
+    );
+    disk.drain_within(&Fake, &st, &PATIENT);
+
+    let mut fresh_st = store(4);
+    bind_step_tenant_scope(&mut fresh_st, Some(&mut disk), None, Some("tenant:alpha"));
+    disk.promote(&mut Fake, &mut fresh_st, &0, &prompt);
+    assert_eq!(
+        fresh_st
+            .snapshot_for(&prompt_key, &0)
+            .expect("alpha restored")
+            .data
+            .as_slice(),
+        alpha_snap.data.as_slice()
+    );
+    bind_step_tenant_scope(&mut fresh_st, Some(&mut disk), None, Some("tenant:beta"));
+    assert!(fresh_st.snapshot_for(&prompt_key, &0).is_none());
+    disk.promote(&mut Fake, &mut fresh_st, &0, &prompt);
+    assert_eq!(
+        fresh_st
+            .snapshot_for(&prompt_key, &0)
+            .expect("beta restored")
+            .data
+            .as_slice(),
+        beta_snap.data.as_slice()
+    );
+    bind_step_tenant_scope(&mut fresh_st, Some(&mut disk), None, None);
+    disk.promote(&mut Fake, &mut fresh_st, &0, &prompt);
+    assert_eq!(
+        fresh_st
+            .snapshot_for(&prompt_key, &0)
+            .expect("unscoped restored")
+            .data
+            .as_slice(),
+        unscoped_snap.data.as_slice()
+    );
+}
+
+#[test]
+fn async_promote_and_retry_preserve_job_tenant_scope_across_tenant_switch() {
+    use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, with_test_probe_rate};
+    use crate::family::step::state_disk::bind_step_tenant_scope;
+    use std::collections::HashSet;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let dir = tempfile::tempdir().unwrap();
+    let resolved = Resolved {
+        dir: dir.path().join("cache"),
+        quota_bytes: 1 << 30,
+        host_bytes: None,
+    };
+    let mut disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        HostStoreDisk::open("fake", &resolved, "test", &load(), 8)
+    })
+    .expect("tier opens");
+
+    let long_key = key(MIN_POSITIONS + 24, 53);
+    let short_key = long_key[..MIN_POSITIONS + 4].to_vec();
+    let mut prompt = long_key.clone();
+    prompt.push(7_777);
+    let alpha_short_snap = snap(short_key.len() - 1, 13);
+    let alpha_long_snap = snap(long_key.len() - 1, 29);
+    let beta_long_snap = snap(long_key.len() - 1, 97);
+    let unscoped_short_snap = snap(short_key.len() - 1, 41);
+
+    let obj_dir = resolved.dir.join("objects");
+    let current_objs = || -> HashSet<std::path::PathBuf> {
+        std::fs::read_dir(&obj_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file())
+            .collect()
+    };
+
+    // 1. Persist Alpha short + long (tracking Alpha's long object files), Beta long, and unscoped short.
+    let mut seed_st = store(8);
+    bind_step_tenant_scope(&mut seed_st, Some(&mut disk), None, Some("tenant:alpha"));
+    assert!(
+        seed_st
+            .save_loaded(
+                &short_key,
+                *short_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                alpha_short_snap.clone(),
+            )
+            .unwrap()
+    );
+    disk.drain_within(&Fake, &seed_st, &PATIENT);
+    let before_alpha_long = current_objs();
+    let mut seed_alpha_long = store(8);
+    bind_step_tenant_scope(
+        &mut seed_alpha_long,
+        Some(&mut disk),
+        None,
+        Some("tenant:alpha"),
+    );
+    assert!(
+        seed_alpha_long
+            .save_loaded(
+                &long_key,
+                *long_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                alpha_long_snap.clone(),
+            )
+            .unwrap()
+    );
+    disk.drain_within(&Fake, &seed_alpha_long, &PATIENT);
+    let alpha_long_objs: Vec<std::path::PathBuf> = current_objs()
+        .difference(&before_alpha_long)
+        .cloned()
+        .collect();
+    assert!(!alpha_long_objs.is_empty());
+
+    bind_step_tenant_scope(&mut seed_st, Some(&mut disk), None, Some("tenant:beta"));
+    assert!(
+        seed_st
+            .save_loaded(
+                &long_key,
+                *long_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                beta_long_snap.clone(),
+            )
+            .unwrap()
+    );
+    disk.drain_within(&Fake, &seed_st, &PATIENT);
+
+    bind_step_tenant_scope(&mut seed_st, Some(&mut disk), None, None);
+    assert!(
+        seed_st
+            .save_loaded(
+                &short_key,
+                *short_key.last().unwrap(),
+                0,
+                SaveKind::Tip,
+                unscoped_short_snap.clone(),
+            )
+            .unwrap()
+    );
+    disk.drain_within(&Fake, &seed_st, &PATIENT);
+
+    let poll_job = |disk: &mut HostStoreDisk, st: &mut PrefixStore<Snap, u8>, job_id: u64| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let done = disk.poll_async_promotes(&mut Fake, st, &0);
+            if let Some((_, ok)) = done.into_iter().find(|(id, _)| *id == job_id) {
+                return ok;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("async promote {job_id} stalled");
+    };
+
+    // 2. Start Alpha async promote, switch immediately to Beta before polling, verify isolation.
+    let mut live_st = store(8);
+    bind_step_tenant_scope(&mut live_st, Some(&mut disk), None, Some("tenant:alpha"));
+    let job_alpha = match disk.begin_async_promote(
+        &Fake,
+        &live_st,
+        &0,
+        &prompt,
+        Arc::new(AtomicBool::new(false)),
+    ) {
+        AsyncPromoteStart::Started(id) => id,
+        _ => panic!("alpha async promote must start"),
+    };
+    bind_step_tenant_scope(&mut live_st, Some(&mut disk), None, Some("tenant:beta"));
+    assert!(poll_job(&mut disk, &mut live_st, job_alpha));
+    assert_eq!(live_st.tenant_scope(), Some("tenant:beta"));
+    assert!(live_st.snapshot_for(&long_key, &0).is_none());
+    bind_step_tenant_scope(&mut live_st, Some(&mut disk), None, Some("tenant:alpha"));
+    assert_eq!(
+        live_st
+            .snapshot_for(&long_key, &0)
+            .expect("alpha async promote landed in alpha scope")
+            .data
+            .as_slice(),
+        alpha_long_snap.data.as_slice()
+    );
+
+    // 3. Start unscoped (None) async promote, switch immediately to Alpha, verify unscoped isolation.
+    bind_step_tenant_scope(&mut live_st, Some(&mut disk), None, None);
+    let job_unscoped = match disk.begin_async_promote(
+        &Fake,
+        &live_st,
+        &0,
+        &prompt,
+        Arc::new(AtomicBool::new(false)),
+    ) {
+        AsyncPromoteStart::Started(id) => id,
+        _ => panic!("unscoped async promote must start"),
+    };
+    bind_step_tenant_scope(&mut live_st, Some(&mut disk), None, Some("tenant:alpha"));
+    assert!(poll_job(&mut disk, &mut live_st, job_unscoped));
+    assert_eq!(live_st.tenant_scope(), Some("tenant:alpha"));
+    assert!(live_st.snapshot_for(&short_key, &0).is_none());
+    bind_step_tenant_scope(&mut live_st, Some(&mut disk), None, None);
+    assert_eq!(
+        live_st
+            .snapshot_for(&short_key, &0)
+            .expect("unscoped job landed in unscoped namespace")
+            .data
+            .as_slice(),
+        unscoped_short_snap.data.as_slice()
+    );
+
+    // 4. Corrupt Alpha's long object on disk, start Alpha promote (picks corrupt long_key), switch
+    //    immediately to Beta, poll until fallback retry completes -> retry MUST pick Alpha's
+    //    short_key (never Beta's long_key) and save into Alpha's namespace.
+    let mut raw = std::fs::read(&alpha_long_objs[0]).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0xFF;
+    std::fs::write(&alpha_long_objs[0], &raw).unwrap();
+
+    let mut retry_st = store(8);
+    bind_step_tenant_scope(&mut retry_st, Some(&mut disk), None, Some("tenant:alpha"));
+    let job_retry = match disk.begin_async_promote(
+        &Fake,
+        &retry_st,
+        &0,
+        &prompt,
+        Arc::new(AtomicBool::new(false)),
+    ) {
+        AsyncPromoteStart::Started(id) => id,
+        _ => panic!("alpha fallback async promote must start"),
+    };
+    bind_step_tenant_scope(&mut retry_st, Some(&mut disk), None, Some("tenant:beta"));
+    assert!(poll_job(&mut disk, &mut retry_st, job_retry));
+    assert_eq!(retry_st.tenant_scope(), Some("tenant:beta"));
+    assert!(retry_st.snapshot_for(&long_key, &0).is_none());
+    assert!(retry_st.snapshot_for(&short_key, &0).is_none());
+    bind_step_tenant_scope(&mut retry_st, Some(&mut disk), None, Some("tenant:alpha"));
+    assert!(retry_st.snapshot_for(&long_key, &0).is_none());
+    assert_eq!(
+        retry_st
+            .snapshot_for(&short_key, &0)
+            .expect("corrupt-fallback retry stayed scoped to alpha")
+            .data
+            .as_slice(),
+        alpha_short_snap.data.as_slice()
+    );
 }

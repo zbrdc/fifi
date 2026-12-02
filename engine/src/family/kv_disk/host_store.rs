@@ -326,15 +326,41 @@ pub(crate) enum AsyncPromoteStart {
     Started(u64),
 }
 
+fn stored_views<'a, S>(
+    entries: &[(&'a [u32], SaveKind, &'a S, Option<&'a str>)],
+) -> Vec<Stored<'a>> {
+    entries
+        .iter()
+        .map(|&(key, kind, _, tenant_scope)| Stored {
+            key,
+            tip: kind == SaveKind::Tip,
+            tenant_scope,
+        })
+        .collect()
+}
+
 struct AsyncPromoteJob {
     job_id: u64,
     read_id: u64,
     candidate_sha: H64,
+    tenant_scope: Option<String>,
     reserved_landing_bytes: u64,
     prompt: Vec<u32>,
     cancel: Arc<AtomicBool>,
     began: Instant,
     attempts_left: usize,
+}
+
+fn with_store_tenant_scope<S, P, R>(
+    store: &mut PrefixStore<S, P>,
+    scope: Option<&str>,
+    f: impl FnOnce(&mut PrefixStore<S, P>) -> R,
+) -> R {
+    let prev = store.tenant_scope().map(str::to_owned);
+    store.set_tenant_scope(scope);
+    let out = f(store);
+    store.set_tenant_scope(prev.as_deref());
+    out
 }
 
 /// The disk tier of one engine whose prefixes live in a host store.
@@ -997,23 +1023,12 @@ impl HostStoreDisk {
             return;
         }
         let entries: Vec<_> = store.entries_lru_with_tenant().collect();
-        let view: Vec<Stored<'_>> = entries
-            .iter()
-            .map(|&(key, kind, _, _)| Stored {
-                key,
-                tip: kind == SaveKind::Tip,
-            })
-            .collect();
+        let view = stored_views(&entries);
         for at in spill_picks(&view, want) {
             let (key, kind, snapshot, tenant_scope) = entries[at];
-            if let Some(held) = self.prepare_held(
-                family,
-                key,
-                kind,
-                snapshot,
-                Reason::Watermark,
-                tenant_scope,
-            ) {
+            if let Some(held) =
+                self.prepare_held(family, key, kind, snapshot, Reason::Watermark, tenant_scope)
+            {
                 self.tier.enqueue(held);
             }
         }
@@ -1095,13 +1110,7 @@ impl HostStoreDisk {
             }
         }
         let entries: Vec<_> = store.entries_lru_with_tenant().collect();
-        let view: Vec<Stored<'_>> = entries
-            .iter()
-            .map(|&(key, kind, _, _)| Stored {
-                key,
-                tip: kind == SaveKind::Tip,
-            })
-            .collect();
+        let view = stored_views(&entries);
         let tips: Vec<Held> = stop_picks(&view)
             .into_iter()
             .filter_map(|at| {
@@ -1145,11 +1154,12 @@ impl HostStoreDisk {
         store: &Store<F>,
         path: &F::Path,
         prompt: &[u32],
+        tenant_scope: Option<&str>,
         check_inflight_dedup: bool,
     ) -> Result<Option<(super::Candidate, SlabLayout, usize)>, ()> {
         let label = self.label;
         let ram_best = store.longest_candidate_len(prompt, path).unwrap_or(0);
-        let candidates = self.tier.cache.lookup_all(prompt);
+        let candidates = self.tier.cache.lookup_all_in_scope(prompt, tenant_scope);
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -1212,10 +1222,10 @@ impl HostStoreDisk {
         }
         let (_, candidate, shape, total, _) = eligible.remove(0);
         if check_inflight_dedup
-            && self
-                .async_promotes
-                .iter()
-                .any(|active| active.candidate_sha == candidate.sha)
+            && self.async_promotes.iter().any(|active| {
+                active.candidate_sha == candidate.sha
+                    && active.tenant_scope.as_deref() == tenant_scope
+            })
         {
             return Err(());
         }
@@ -1232,9 +1242,15 @@ impl HostStoreDisk {
         prompt: &[u32],
     ) -> bool {
         let label = self.label;
-        let Ok(Some((candidate, shape, _total))) =
-            self.select_promote_candidate(family, store, path, prompt, false)
-        else {
+        let tenant_scope = store.tenant_scope().map(str::to_owned);
+        let Ok(Some((candidate, shape, _total))) = self.select_promote_candidate(
+            family,
+            store,
+            path,
+            prompt,
+            tenant_scope.as_deref(),
+            false,
+        ) else {
             return false;
         };
         let tier = &mut self.tier;
@@ -1335,7 +1351,11 @@ impl HostStoreDisk {
         path: &P,
         prompt: &[u32],
     ) -> bool {
-        let Some(candidate) = self.tier.cache.lookup(prompt) else {
+        let Some(candidate) = self
+            .tier
+            .cache
+            .lookup_in_scope(prompt, store.tenant_scope())
+        else {
             return false;
         };
         !store
@@ -1372,8 +1392,16 @@ impl HostStoreDisk {
             return AsyncPromoteStart::Busy;
         }
         let prompt_vec = prompt.to_vec();
+        let tenant_scope = store.tenant_scope().map(str::to_owned);
         let began = Instant::now();
-        match self.start_next_async_candidate(family, store, path, &prompt_vec, &cancel) {
+        match self.start_next_async_candidate(
+            family,
+            store,
+            path,
+            &prompt_vec,
+            tenant_scope.as_deref(),
+            &cancel,
+        ) {
             AsyncCandidateStart::Started {
                 read_id,
                 candidate_sha,
@@ -1385,6 +1413,7 @@ impl HostStoreDisk {
                     job_id,
                     read_id,
                     candidate_sha,
+                    tenant_scope,
                     reserved_landing_bytes: landing_bytes,
                     prompt: prompt_vec,
                     cancel,
@@ -1404,11 +1433,12 @@ impl HostStoreDisk {
         store: &Store<F>,
         path: &F::Path,
         prompt: &[u32],
+        tenant_scope: Option<&str>,
         cancel: &Arc<AtomicBool>,
     ) -> AsyncCandidateStart {
         let label = self.label;
         let (candidate, shape, total) =
-            match self.select_promote_candidate(family, store, path, prompt, true) {
+            match self.select_promote_candidate(family, store, path, prompt, tenant_scope, true) {
                 Ok(Some(selected)) => selected,
                 Ok(None) => return AsyncCandidateStart::NotNeeded,
                 Err(()) => return AsyncCandidateStart::Busy,
@@ -1530,13 +1560,15 @@ impl HostStoreDisk {
                         finished.push((job.job_id, false));
                         continue;
                     };
-                    match store.save_loaded(
-                        &job.prompt[..candidate.key_len],
-                        pending,
-                        path.clone(),
-                        kind_of(candidate.capture),
-                        snapshot,
-                    ) {
+                    match with_store_tenant_scope(store, job.tenant_scope.as_deref(), |store| {
+                        store.save_loaded(
+                            &job.prompt[..candidate.key_len],
+                            pending,
+                            path.clone(),
+                            kind_of(candidate.capture),
+                            snapshot,
+                        )
+                    }) {
                         Ok(true) => {
                             self.tier.counters.restored += 1;
                             self.tier.record_hit(Hit {
@@ -1595,13 +1627,18 @@ impl HostStoreDisk {
                             read_id,
                             candidate_sha,
                             landing_bytes,
-                        } = self.start_next_async_candidate(
-                            family,
-                            store,
-                            path,
-                            &job.prompt,
-                            &job.cancel,
-                        ) {
+                        } =
+                            with_store_tenant_scope(store, job.tenant_scope.as_deref(), |store| {
+                                self.start_next_async_candidate(
+                                    family,
+                                    store,
+                                    path,
+                                    &job.prompt,
+                                    job.tenant_scope.as_deref(),
+                                    &job.cancel,
+                                )
+                            })
+                        {
                             job.read_id = read_id;
                             job.candidate_sha = candidate_sha;
                             job.reserved_landing_bytes = landing_bytes;

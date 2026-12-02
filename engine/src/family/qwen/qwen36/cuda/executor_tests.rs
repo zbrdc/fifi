@@ -541,3 +541,51 @@ fn served_peer_executor_forwards_the_prefix_report() {
         "{report}"
     );
 }
+
+#[test]
+fn served_executors_wire_set_tenant_scope() {
+    let (_, wrapper) = include_str!("card_session.rs")
+        .split_once("impl ExecutorOps for Q36CudaStep")
+        .unwrap();
+    let scope_fn = pinned(section_of(
+        wrapper,
+        "card_session.rs",
+        "fn set_tenant_scope(",
+    ));
+    assert!(
+        scope_fn.contains("Self::Cards(session)=>session.set_tenant_scope(scope)"),
+        "{scope_fn}"
+    );
+    assert!(
+        scope_fn.contains("Self::Single(step)=>step.set_tenant_scope(scope)"),
+        "{scope_fn}"
+    );
+    for (name, src) in [
+        (
+            "qwen36/cuda/card_session.rs",
+            include_str!("card_session.rs"),
+        ),
+        ("qwen36/cuda/executor.rs", include_str!("executor.rs")),
+        (
+            "qwen36/resident/executor.rs",
+            include_str!("../resident/executor.rs"),
+        ),
+        (
+            "flint/mlx_executor.rs",
+            include_str!("../../../flint/mlx_executor.rs"),
+        ),
+        (
+            "gemma4/serve.rs",
+            include_str!("../../../gemma/gemma4/serve.rs"),
+        ),
+        (
+            "flash_next/resident/executor.rs",
+            include_str!("../../flash_next/resident/executor.rs"),
+        ),
+    ] {
+        assert!(
+            src.contains("fn set_tenant_scope(&mut self, scope: Option<&str>)"),
+            "{name} must implement ExecutorOps::set_tenant_scope"
+        );
+    }
+}

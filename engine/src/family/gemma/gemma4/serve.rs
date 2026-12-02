@@ -402,6 +402,15 @@ mod device {
             self.prefix.limits()
         }
 
+        fn set_tenant_scope(&mut self, scope: Option<&str>) {
+            crate::family::step::state_disk::bind_step_tenant_scope(
+                &mut self.prefix,
+                self.disk.as_mut(),
+                None,
+                scope,
+            );
+        }
+
         fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
             // The prompt must stay below the cells the session holds: one more than its tokens.
             self.model.make_room(

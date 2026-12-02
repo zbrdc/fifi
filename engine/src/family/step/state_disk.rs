@@ -476,7 +476,7 @@ pub(crate) fn load_identity(
 
 /// Shared tenant/namespace binding helper for executors carrying prefix, KV-disk, and
 /// session-park state across requests.
-#[cfg(feature = "native-cuda")]
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 pub(crate) fn bind_step_tenant_scope<S, P>(
     prefix: &mut PrefixStore<S, P>,
     disk: Option<&mut HostStoreDisk>,

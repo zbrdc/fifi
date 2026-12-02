@@ -877,6 +877,15 @@ impl ExecutorOps for FlintExecutor {
         PREFIX_STORE_LIMITS
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        crate::family::step::state_disk::bind_step_tenant_scope(
+            &mut self.prefix,
+            self.disk.as_mut(),
+            None,
+            scope,
+        );
+    }
+
     fn save_prefix(&mut self, st: &FlintSession, key: &[u32], kind: SaveKind) -> Result<bool> {
         // Retention admission (enforced by default): the worst case a save
         // commits - the new entry, the transient overlap with the entry it
