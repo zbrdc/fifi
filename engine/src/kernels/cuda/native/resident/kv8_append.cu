@@ -20,6 +20,7 @@
 
 #include "abi.h"
 #include "device.h"
+#include "resident/hadamard_fwht.cuh"
 #include "resident/kv8_append.h"
 #include "resident/multi_row.h"
 
@@ -52,6 +53,7 @@ struct Args {
     int code_scale;
     const inference_cuda_kv_row *rows;  // the many-rows entry: row t appends to rows[t]'s planes; else null
     int ring;                   // 0: cell = position; R > 0: cell = position % R (rows: each row's own position word)
+    uint64_t sign_seed;         // kHadamardSkipSeed: disabled; else forward D_l * H_D before quantization
 };
 
 // NaN-propagating max: `fmaxf` returns the other operand when one is NaN, so a group holding a
@@ -96,8 +98,11 @@ __device__ inline int quant_code(float x, float s) {
 // kMany: row t is the single token of its own sequence, so the position word, the status word and
 // the four planes come from rows[t] and the token's cell is the position itself (m is the row
 // count). kMany = false is the kernel of the single sequence, unchanged.
-template <bool kMany = false>
+// kHadamard: when true (kDim in {128, 256}), applies forward R = H_D D_l to K and V in registers
+// and shared memory before quantization (zero extra kernel launches or HBM round-trips).
+template <bool kMany = false, bool kHadamard = false, int kDim = 0>
 __global__ void kv8_append_k(Args a) {
+    __shared__ float s_fwht[kHadamard ? kDim : 1];
     const int kvh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     // Poison rule, as in attn_prep: the position of token 0 is read from the device (decode) or
     // validated here (chunk) and tested, in 64 bits, against the cells before any other memory
@@ -132,7 +137,12 @@ __global__ void kv8_append_k(Args a) {
     const size_t in_at = ((size_t)t * a.n_kv_head + kvh) * a.head_dim + d;
     const size_t code_at = (size_t)kvh * cells * a.head_dim + cell * a.head_dim + d;
     const size_t scale_at = (size_t)kvh * cells * groups + cell * groups + d / kGroup;
-    const float kx = a.k[in_at], vx = a.v[in_at];
+    float kx = a.k[in_at], vx = a.v[in_at];
+    if constexpr (kHadamard) {
+        const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, d);
+        kx = inference::fwht_block<kDim>(kx * sgn, s_fwht);
+        vx = inference::fwht_block<kDim>(vx * sgn, s_fwht);
+    }
     const float kmax = warp_max_a(fabsf(kx));
     const float vmax = warp_max_a(fabsf(vx));
     const float kd = __fdiv_rn(kmax, 127.f);
@@ -220,12 +230,19 @@ Args make_args(const void *k, const void *v, void *k_codes, void *k_scales, void
     a.cells = cells;
     a.code_scale = code_scale;
     a.ring = ring;
+    a.sign_seed = inference::kHadamardSkipSeed;
     return a;
 }
 
 Failure launch(const Args &a, cudaStream_t s) {
     Failure failure;
-    kv8_append_k<><<<dim3(a.n_kv_head, a.m), a.head_dim, 0, s>>>(a);
+    if (a.sign_seed == inference::kHadamardSkipSeed) {
+        kv8_append_k<><<<dim3(a.n_kv_head, a.m), a.head_dim, 0, s>>>(a);
+    } else if (a.head_dim == 256) {
+        kv8_append_k<false, true, 256><<<dim3(a.n_kv_head, a.m), 256, 0, s>>>(a);
+    } else {
+        kv8_append_k<false, true, 128><<<dim3(a.n_kv_head, a.m), 128, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }
@@ -340,6 +357,64 @@ extern "C" int inference_cuda_kv8_chunk_k_launch(const inference_cuda_kv8_chunk_
                            in->t, in->n_kv_head, in->head_dim, in->cells, in->code_scale, in->ring);
         a.pos0 = in->pos0;
         const Failure failure = launch_k(a, (cudaStream_t)stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_append_hadamard_launch(const inference_cuda_kv8_append_args *in,
+                                                         uint64_t sign_seed, void *stream,
+                                                         int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        const bool pointers = in != NULL && valid_data(in->k, in->v, in->k_codes, in->k_scales,
+                                                       in->v_codes, in->v_scales) &&
+                              in->pos != NULL && in->status != NULL && aligned_to(in->pos, 4) &&
+                              aligned_to(in->status, 4);
+        const bool dim_ok = sign_seed == inference::kHadamardSkipSeed ||
+                            (in != NULL && (in->head_dim == 128 || in->head_dim == 256));
+        if (!pointers || !dim_ok || !valid_geometry(in->m, in->n_kv_head, in->head_dim, in->cells) ||
+            in->m > kMaxM || !valid_code_scale(in->code_scale) ||
+            !valid_ring(in->ring, in->m, in->cells)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Args a = make_args(in->k, in->v, in->k_codes, in->k_scales, in->v_codes, in->v_scales,
+                           in->m, in->n_kv_head, in->head_dim, in->cells, in->code_scale, in->ring);
+        a.pos_dev = (const int *)in->pos;
+        a.status = (int *)in->status;
+        a.sign_seed = sign_seed;
+        const Failure failure = launch(a, (cudaStream_t)stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_chunk_hadamard_launch(const inference_cuda_kv8_chunk_args *in,
+                                                        uint64_t sign_seed, void *stream,
+                                                        int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        const bool pointers =
+            in != NULL && valid_data(in->k, in->v, in->k_codes, in->k_scales, in->v_codes,
+                                     in->v_scales);
+        const bool position = in == NULL || (in->pos0 >= 0 && (long long)in->pos0 + in->t <= (in->ring > 0 ? (long long)kMaxCells : (long long)in->cells));
+        const bool dim_ok = sign_seed == inference::kHadamardSkipSeed ||
+                            (in != NULL && (in->head_dim == 128 || in->head_dim == 256));
+        if (!pointers || !position || !dim_ok ||
+            !valid_geometry(in->t, in->n_kv_head, in->head_dim, in->cells) ||
+            in->t > kMaxChunk || !valid_code_scale(in->code_scale) || in->reserved != 0 ||
+            !valid_ring(in->ring, in->t, in->cells)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Args a = make_args(in->k, in->v, in->k_codes, in->k_scales, in->v_codes, in->v_scales,
+                           in->t, in->n_kv_head, in->head_dim, in->cells, in->code_scale, in->ring);
+        a.pos0 = in->pos0;
+        a.sign_seed = sign_seed;
+        const Failure failure = launch(a, (cudaStream_t)stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

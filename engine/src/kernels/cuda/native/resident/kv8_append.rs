@@ -93,6 +93,20 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_kv8_append_hadamard_launch"]
+    fn kv8_append_hadamard_launch_raw(
+        args: *const Kv8AppendArgsRaw,
+        sign_seed: u64,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_kv8_chunk_hadamard_launch"]
+    fn kv8_chunk_hadamard_launch_raw(
+        args: *const Kv8ChunkArgsRaw,
+        sign_seed: u64,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 /// Every integer argument of the launches, already bounded and converted by the wrapper before
@@ -276,6 +290,79 @@ pub(in crate::kernels::cuda) fn kv8_chunk_launch(
     // SAFETY: as `kv8_append_launch`; `check_data` proved the six data ranges, and the C entry
     // re-checks the addresses plus `pos0 + t <= cells` before any launch.
     let status = unsafe { kv8_chunk_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn kv8_append_hadamard_launch(
+    stream: &RawStream,
+    io: Kv8DataRaw<'_>,
+    words: Kv8WordsRaw<'_>,
+    sign_seed: u64,
+) -> Result<(), DeviceFailure> {
+    check_data(&io)?;
+    check_words(&io, &words)?;
+    let ints = io.ints;
+    if sign_seed != u64::MAX && ints.head_dim != 128 && ints.head_dim != 256 {
+        return Err(invalid_argument());
+    }
+    let args = Kv8AppendArgsRaw {
+        k: io.k.address().cast_const(),
+        v: io.v.address().cast_const(),
+        k_codes: io.k_codes.address(),
+        k_scales: io.k_scales.address(),
+        v_codes: io.v_codes.address(),
+        v_scales: io.v_scales.address(),
+        pos: words.pos.address().cast_const(),
+        status: words.status.address(),
+        m: ints.rows,
+        n_kv_head: ints.n_kv_head,
+        head_dim: ints.head_dim,
+        cells: ints.cells,
+        code_scale: ints.code_scale,
+        ring: ints.ring,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: as `kv8_append_launch`; `head_dim` is additionally checked in `{128, 256}` when
+    // `sign_seed != u64::MAX`, matching the fused FWHT entry contract.
+    let status = unsafe {
+        kv8_append_hadamard_launch_raw(&raw const args, sign_seed, stream.0.as_ptr(), &mut stage)
+    };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn kv8_chunk_hadamard_launch(
+    stream: &RawStream,
+    io: Kv8DataRaw<'_>,
+    pos0: c_int,
+    sign_seed: u64,
+) -> Result<(), DeviceFailure> {
+    check_data(&io)?;
+    let ints = io.ints;
+    if sign_seed != u64::MAX && ints.head_dim != 128 && ints.head_dim != 256 {
+        return Err(invalid_argument());
+    }
+    let args = Kv8ChunkArgsRaw {
+        k: io.k.address().cast_const(),
+        v: io.v.address().cast_const(),
+        k_codes: io.k_codes.address(),
+        k_scales: io.k_scales.address(),
+        v_codes: io.v_codes.address(),
+        v_scales: io.v_scales.address(),
+        pos0,
+        t: ints.rows,
+        n_kv_head: ints.n_kv_head,
+        head_dim: ints.head_dim,
+        cells: ints.cells,
+        code_scale: ints.code_scale,
+        ring: ints.ring,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: as `kv8_chunk_launch`; `head_dim` is additionally checked in `{128, 256}` when
+    // `sign_seed != u64::MAX`, matching the fused FWHT chunk entry contract.
+    let status = unsafe {
+        kv8_chunk_hadamard_launch_raw(&raw const args, sign_seed, stream.0.as_ptr(), &mut stage)
+    };
     checked(status, stage)
 }
 

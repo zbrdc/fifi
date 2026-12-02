@@ -110,6 +110,14 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_attn_decode_q8_hadamard_launch"]
+    fn attn_decode_q8_hadamard_launch_raw(
+        args: *const AttnDecodeQ8ArgsRaw,
+        sinks: *const f32,
+        sign_seed: u64,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 /// Zero the device-written kernel identity before a fixture leg.
@@ -341,7 +349,7 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_launch(
     stream: &RawStream,
     io: AttnDecodeQ8Raw<'_>,
 ) -> Result<(), DeviceFailure> {
-    launch_inner(stream, io, None)
+    launch_inner(stream, io, None, None)
 }
 
 pub(in crate::kernels::cuda) fn attn_decode_q8_sinks_launch(
@@ -349,13 +357,23 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_sinks_launch(
     io: AttnDecodeQ8Raw<'_>,
     sinks: RawRange<'_>,
 ) -> Result<(), DeviceFailure> {
-    launch_inner(stream, io, Some(sinks))
+    launch_inner(stream, io, Some(sinks), None)
+}
+
+pub(in crate::kernels::cuda) fn attn_decode_q8_hadamard_launch(
+    stream: &RawStream,
+    io: AttnDecodeQ8Raw<'_>,
+    sinks: Option<RawRange<'_>>,
+    sign_seed: u64,
+) -> Result<(), DeviceFailure> {
+    launch_inner(stream, io, sinks, Some(sign_seed))
 }
 
 fn launch_inner(
     stream: &RawStream,
     io: AttnDecodeQ8Raw<'_>,
     sinks: Option<RawRange<'_>>,
+    hadamard_seed: Option<u64>,
 ) -> Result<(), DeviceFailure> {
     check_attn(&io)?;
     if let Some(sinks) = &sinks {
@@ -405,14 +423,23 @@ fn launch_inner(
     // `inference_cuda_free` synchronizes the device first. `args` lives across the call and the
     // entry copies it before returning. `stream` is live for the call.
     let status = unsafe {
-        match sinks {
-            Some(sinks) => attn_decode_q8_sinks_launch_raw(
+        match (hadamard_seed, sinks) {
+            (Some(seed), sinks) => attn_decode_q8_hadamard_launch_raw(
+                &raw const args,
+                sinks.map_or(std::ptr::null(), |r| r.address().cast::<f32>().cast_const()),
+                seed,
+                stream.0.as_ptr(),
+                &mut stage,
+            ),
+            (None, Some(sinks)) => attn_decode_q8_sinks_launch_raw(
                 &raw const args,
                 sinks.address().cast::<f32>().cast_const(),
                 stream.0.as_ptr(),
                 &mut stage,
             ),
-            None => attn_decode_q8_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage),
+            (None, None) => {
+                attn_decode_q8_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+            }
         }
     };
     checked(status, stage)

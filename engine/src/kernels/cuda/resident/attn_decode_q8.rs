@@ -32,7 +32,8 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::attn_decode_q8::{
-    self, AttnDecodeQ8Raw, AttnQ8Ints, attn_decode_q8_launch, attn_decode_q8_sinks_launch,
+    self, AttnDecodeQ8Raw, AttnQ8Ints, attn_decode_q8_hadamard_launch, attn_decode_q8_launch,
+    attn_decode_q8_sinks_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 
@@ -326,7 +327,7 @@ impl CudaContext {
         stream: &DeviceStream,
         call: AttnDecodeQ8Call<'_>,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_inner(stream, call, None)
+        self.attn_decode_q8_inner(stream, call, None, None)
     }
 
     /// Adds one raw F32 zero-value softmax logit per query head, without QK scaling.
@@ -338,7 +339,19 @@ impl CudaContext {
         call: AttnDecodeQ8Call<'_>,
         sinks: DeviceRange<'_>,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_inner(stream, call, Some(sinks))
+        self.attn_decode_q8_inner(stream, call, Some(sinks), None)
+    }
+
+    /// Fused Walsh-Hadamard (`D_l * H_D`, `head_dim` in `{128, 256}`) KV8 decode attention:
+    /// rotates Q in shared memory inside the part kernel and applies inverse `D_l * H_D` before
+    /// `sigmoid(gate)` inside the combine kernel (zero extra launches).
+    pub(crate) fn attn_decode_q8_hadamard(
+        &self,
+        stream: &DeviceStream,
+        call: AttnDecodeQ8Call<'_>,
+        sign_seed: u64,
+    ) -> Result<(), EngError> {
+        self.attn_decode_q8_inner(stream, call, None, Some(sign_seed))
     }
 
     fn attn_decode_q8_inner(
@@ -346,6 +359,7 @@ impl CudaContext {
         stream: &DeviceStream,
         call: AttnDecodeQ8Call<'_>,
         sinks: Option<DeviceRange<'_>>,
+        hadamard_seed: Option<u64>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let ints = convert_ints(&call)?;
@@ -387,9 +401,10 @@ impl CudaContext {
                 ints,
                 scale,
             };
-            match sinks {
-                Some(sinks) => attn_decode_q8_sinks_launch(raw, io, sinks),
-                None => attn_decode_q8_launch(raw, io),
+            match (hadamard_seed, sinks) {
+                (Some(seed), sinks) => attn_decode_q8_hadamard_launch(raw, io, sinks, seed),
+                (None, Some(sinks)) => attn_decode_q8_sinks_launch(raw, io, sinks),
+                (None, None) => attn_decode_q8_launch(raw, io),
             }
         })
     }

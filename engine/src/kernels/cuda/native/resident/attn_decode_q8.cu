@@ -41,6 +41,7 @@
 #include "resident/attn_decode_q8.h"
 #include "resident/multi_row.h"
 #include "resident/attn_split_reduce.cuh"
+#include "resident/hadamard_fwht.cuh"
 
 namespace {
 
@@ -67,6 +68,7 @@ struct Args {
     // The many-rows entry: row t of the launch is one token of its own sequence (m rows, one token each);
     // rows[t] holds that sequence's planes and its step block. Null for every other launch.
     const inference_cuda_kv_row *rows = nullptr;
+    uint64_t sign_seed = inference::kHadamardSkipSeed;
 };
 
 // The planes and the visible-key word of one grid row: the launch's own for a single sequence
@@ -182,13 +184,14 @@ __device__ inline float reduce4(const float (&a)[4], int lane, int &head) {
     return d;
 }
 
-template <int D, bool kMany = false>
+template <int D, bool kMany = false, bool kHadamard = false>
 __global__ void __launch_bounds__(256) attn_q8_part_k(Args a) {
     constexpr int G = kGroup, NCH = D / 128;  // chunks of 4 dims per lane: 2 (D 256) or 1 (D 128)
     static_assert(D == 128 || D == 256, "head_dim 128 or 256");
     __shared__ float s_sc[G][kTile + 1];      // scores of the tile, head-major, padded
     __shared__ __align__(16) float s_p[kTile][G];  // probabilities, key-major (float4 reads)
     __shared__ float s_corr[G];
+    __shared__ __align__(16) float s_fwht[kHadamard ? D : 1];
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const RowView rw = row_of<kMany>(a, t);
@@ -213,13 +216,32 @@ __global__ void __launch_bounds__(256) attn_q8_part_k(Args a) {
     // This lane's dims are 4 * lane .. +3, and for D 256 also 128 + 4 * lane .. +3; the group of
     // chunk c is 4c + lane / 8. q is pre-scaled once.
     float4 qv[G][2];
+    if constexpr (kHadamard) {
+        const float sgn = own ? inference::hadamard_rademacher_sign(a.sign_seed, tid) : 1.0f;
 #pragma unroll
-    for (int g = 0; g < G; ++g) {
-        const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+        for (int g = 0; g < G; ++g) {
+            const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+            const float q_in = own ? (qh[tid] * sgn) : 0.0f;
+            const float q_rot = inference::fwht_block<D>(q_in, s_fwht);
+            if (own) {
+                s_fwht[tid] = q_rot * a.scale;
+            }
+            __syncthreads();
 #pragma unroll
-        for (int c = 0; c < NCH; ++c) {
-            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
-            qv[g][c].x *= a.scale; qv[g][c].y *= a.scale; qv[g][c].z *= a.scale; qv[g][c].w *= a.scale;
+            for (int c = 0; c < NCH; ++c) {
+                qv[g][c] = *reinterpret_cast<const float4 *>(s_fwht + 128 * c + 4 * lane);
+            }
+            __syncthreads();
+        }
+    } else {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+            for (int c = 0; c < NCH; ++c) {
+                qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+                qv[g][c].x *= a.scale; qv[g][c].y *= a.scale; qv[g][c].z *= a.scale; qv[g][c].w *= a.scale;
+            }
         }
     }
     float acc[G];
@@ -795,7 +817,7 @@ __device__ __forceinline__ unsigned short ld_cs_u16(const unsigned short *ptr) {
 // LDG.E.S8 byte loads) with exact 0-ULP 0x4B000000 byte-perm FP32 unpack and bank-conflict-free
 // in-place softmax. Enabled by default when register-V and prefetch are on; set
 // INFERENCE_CUDA_KV8_ATTN_PEAK=0 before startup to fall back to the bitwise-equal prefetch kernel.
-template <int D, bool kMany = false>
+template <int D, bool kMany = false, bool kHadamard = false>
 __global__ void __launch_bounds__(256, 2) attn_q8_peak_d256_part_k(Args a) {
     constexpr int G = kGroup;
     constexpr int kGroups = D / kQuant;
@@ -874,15 +896,38 @@ __global__ void __launch_bounds__(256, 2) attn_q8_peak_d256_part_k(Args a) {
             const signed char *kp = k_codes + (size_t)kvh * code_stride + 8 * lane;
             const unsigned short *ksp = k_scales + (size_t)kvh * scale_stride + (lane >> 2);
             float4 qv[G][2];
+            if constexpr (kHadamard) {
+                // Reuse s_p (32,768 B) as scratch to rotate all G=8 heads (9,216 B <= 32,768 B):
+                // zero extra shared memory, preserving 41,632 B < 48 KiB (2 blocks/SM).
+                float *s_q_all = reinterpret_cast<float *>(s_p);
+                float *s_fwht = s_q_all + G * D;
+                const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, tid);
+                const float *q_base = a.q + ((size_t)t * a.n_head + (size_t)kvh * G) * D;
 #pragma unroll
-            for (int g = 0; g < G; ++g) {
-                const float *qh = q_kvh + (size_t)g * D;
-                float4 qa = __ldg(reinterpret_cast<const float4 *>(qh));
-                float4 qb = __ldg(reinterpret_cast<const float4 *>(qh + 4));
-                qa.x *= a.scale; qa.y *= a.scale; qa.z *= a.scale; qa.w *= a.scale;
-                qb.x *= a.scale; qb.y *= a.scale; qb.z *= a.scale; qb.w *= a.scale;
-                qv[g][0] = qa;
-                qv[g][1] = qb;
+                for (int g = 0; g < G; ++g) {
+                    const float q_in = q_base[(size_t)g * D + tid] * sgn;
+                    const float q_rot = inference::fwht_block<D>(q_in, s_fwht);
+                    s_q_all[(size_t)g * D + tid] = q_rot * a.scale;
+                }
+                __syncthreads();
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float *qh = s_q_all + (size_t)g * D + 8 * lane;
+                    qv[g][0] = *reinterpret_cast<const float4 *>(qh);
+                    qv[g][1] = *reinterpret_cast<const float4 *>(qh + 4);
+                }
+                __syncthreads();
+            } else {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float *qh = q_kvh + (size_t)g * D;
+                    float4 qa = __ldg(reinterpret_cast<const float4 *>(qh));
+                    float4 qb = __ldg(reinterpret_cast<const float4 *>(qh + 4));
+                    qa.x *= a.scale; qa.y *= a.scale; qa.z *= a.scale; qa.w *= a.scale;
+                    qb.x *= a.scale; qb.y *= a.scale; qb.z *= a.scale; qb.w *= a.scale;
+                    qv[g][0] = qa;
+                    qv[g][1] = qb;
+                }
             }
             const int n_blk = nvalid >> kBlkShift;
 #pragma unroll 1
@@ -1273,10 +1318,11 @@ __global__ void __launch_bounds__(256, 2) attn_q8_peak_d256_part_k(Args a) {
     }
 }
 
-template <int D, bool kMany = false>
+template <int D, bool kMany = false, bool kHadamard = false>
 __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
     constexpr int G = kGroup;
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
+    __shared__ __align__(16) float s_fwht[kHadamard ? D : 1];
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int kvh = h / G, g = h % G;
     float *o = a.out + ((size_t)t * a.n_head + h) * D + d;
@@ -1312,21 +1358,26 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
     const float l_init = a.sinks == nullptr ? 0.f : expf(a.sinks[h] - M);
     float L, A;
     inference::attn_split_sum(n_active, l_init, s_w, s_l, ac, ac_step, L, A);
+    float y = A / L;
+    if constexpr (kHadamard) {
+        y = inference::fwht_block<D>(y, s_fwht) * inference::hadamard_rademacher_sign(a.sign_seed, d);
+    }
     const float sig = a.proj == NULL
                           ? 1.f
                           : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
-    *o = (A / L) * sig;
+    *o = y * sig;
 }
 
 // Dedicated GQA group=4 split-KV Int8G32 kernels (leaves every group=8 kernel untouched).
 // Supports head_dim 128 and 256, linear and ring/window caches, single-sequence and many-rows.
-template <int D, bool kMany = false>
+template <int D, bool kMany = false, bool kHadamard = false>
 __global__ void __launch_bounds__(256, 2) attn_q8_g4_part_k(Args a) {
     constexpr int G = 4, NCH = D / 128;
     static_assert(D == 128 || D == 256, "head_dim 128 or 256");
     __shared__ float s_sc[G][kTile + 1];
     __shared__ __align__(16) float s_p[kTile][G];
     __shared__ float s_corr[G];
+    __shared__ __align__(16) float s_fwht[kHadamard ? D : 1];
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const RowView rw = row_of<kMany>(a, t);
@@ -1349,14 +1400,33 @@ __global__ void __launch_bounds__(256, 2) attn_q8_g4_part_k(Args a) {
     const bool own = tid < D;
 
     float4 qv[G][2];
+    if constexpr (kHadamard) {
+        const float sgn = own ? inference::hadamard_rademacher_sign(a.sign_seed, tid) : 1.0f;
 #pragma unroll
-    for (int g = 0; g < G; ++g) {
-        const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+        for (int g = 0; g < G; ++g) {
+            const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+            const float q_in = own ? (qh[tid] * sgn) : 0.0f;
+            const float q_rot = inference::fwht_block<D>(q_in, s_fwht);
+            if (own) {
+                s_fwht[tid] = q_rot * a.scale;
+            }
+            __syncthreads();
 #pragma unroll
-        for (int c = 0; c < NCH; ++c) {
-            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
-            qv[g][c].x *= a.scale; qv[g][c].y *= a.scale;
-            qv[g][c].z *= a.scale; qv[g][c].w *= a.scale;
+            for (int c = 0; c < NCH; ++c) {
+                qv[g][c] = *reinterpret_cast<const float4 *>(s_fwht + 128 * c + 4 * lane);
+            }
+            __syncthreads();
+        }
+    } else {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+            for (int c = 0; c < NCH; ++c) {
+                qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+                qv[g][c].x *= a.scale; qv[g][c].y *= a.scale;
+                qv[g][c].z *= a.scale; qv[g][c].w *= a.scale;
+            }
         }
     }
     float acc[G] = {0.f, 0.f, 0.f, 0.f};
@@ -1835,10 +1905,11 @@ __global__ void __launch_bounds__(256, 2) attn_q8_g4_multi_part_k(Args a) {
     }
 }
 
-template <int D, bool kMany = false>
+template <int D, bool kMany = false, bool kHadamard = false>
 __global__ void __launch_bounds__(D) attn_q8_g4_combine_k(Args a) {
     constexpr int G = 4;
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
+    __shared__ __align__(16) float s_fwht[kHadamard ? D : 1];
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int kvh = h / G, g = h % G;
     float *o = a.out + ((size_t)t * a.n_head + h) * D + d;
@@ -1869,10 +1940,14 @@ __global__ void __launch_bounds__(D) attn_q8_g4_combine_k(Args a) {
     const float l_init = a.sinks == nullptr ? 0.f : expf(a.sinks[h] - M);
     float L, A;
     inference::attn_split_sum(n_active, l_init, s_w, s_l, ac, ac_step, L, A);
+    float y = A / L;
+    if constexpr (kHadamard) {
+        y = inference::fwht_block<D>(y, s_fwht) * inference::hadamard_rademacher_sign(a.sign_seed, d);
+    }
     const float sig = a.proj == NULL
                           ? 1.f
                           : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
-    *o = (A / L) * sig;
+    *o = y * sig;
 }
 
 bool aligned_to(const void *p, size_t n) { return ((uintptr_t)p % n) == 0; }
@@ -2110,6 +2185,50 @@ Failure enqueue_g4(const Args &a, cudaStream_t s) {
     return failure;
 }
 
+template <int D>
+Failure enqueue_hadamard(const Args &a, cudaStream_t s) {
+    Failure failure;
+    if constexpr (D == 256) {
+        const bool peak_aligned = aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8);
+        if (register_v_enabled() && v_prefetch_enabled() && peak_enabled() && peak_aligned) {
+            static const bool carved = [] {
+                cudaFuncSetAttribute(
+                    reinterpret_cast<const void *>(attn_q8_peak_d256_part_k<256, false, true>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                (void)cudaGetLastError();
+                return true;
+            }();
+            (void)carved;
+            attn_q8_peak_d256_part_k<256, false, true>
+                <<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+        } else {
+            attn_q8_part_k<256, false, true>
+                <<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+        }
+    } else {
+        attn_q8_part_k<D, false, true><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+    }
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        attn_q8_combine_k<D, false, true><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
+template <int D>
+Failure enqueue_g4_hadamard(const Args &a, cudaStream_t s) {
+    Failure failure;
+    attn_q8_g4_part_k<D, false, true><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        attn_q8_g4_combine_k<D, false, true><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
 }  // namespace
 
 // Floats of `part` for the rule above (the layout of attn_decode); the Rust side pins the same
@@ -2161,6 +2280,50 @@ static int launch_decode(const inference_cuda_attn_decode_q8_args *in,
 extern "C" int inference_cuda_attn_decode_q8_launch(const inference_cuda_attn_decode_q8_args *in,
     void *stream, int *out_stage) {
     return launch_decode(in, nullptr, stream, out_stage);
+}
+
+extern "C" int inference_cuda_attn_decode_q8_hadamard_launch(
+    const inference_cuda_attn_decode_q8_args *in, const float *sinks, uint64_t sign_seed,
+    void *stream, int *out_stage) {
+    if (sign_seed == inference::kHadamardSkipSeed) {
+        return launch_decode(in, sinks, stream, out_stage);
+    }
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid(in) || (sinks != nullptr && !aligned_to(sinks, sizeof(float)))) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Args a = {(const float *)in->q,
+                  (const float *)in->proj,
+                  (const signed char *)in->k_codes,
+                  (const unsigned short *)in->k_scales,
+                  (const signed char *)in->v_codes,
+                  (const unsigned short *)in->v_scales,
+                  (const int *)in->kv_len,
+                  (float *)in->part,
+                  (float *)in->out,
+                  in->ld,
+                  in->m,
+                  in->n_head,
+                  in->n_kv_head,
+                  in->cells,
+                  in->max_splits,
+                  in->min_keys,
+                  in->window,
+                  in->ring,
+                  in->scale,
+                  sinks};
+        a.sign_seed = sign_seed;
+        const cudaStream_t s = (cudaStream_t)stream;
+        const bool g4 = in->n_head == 4 * in->n_kv_head;
+        const Failure failure = g4
+            ? (in->head_dim == 128 ? enqueue_g4_hadamard<128>(a, s) : enqueue_g4_hadamard<256>(a, s))
+            : (in->head_dim == 128 ? enqueue_hadamard<128>(a, s) : enqueue_hadamard<256>(a, s));
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
 }
 
 // The many-rows entry: n rows, each the single token of a sequence of its own (multi_row.h). The

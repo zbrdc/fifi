@@ -34,6 +34,7 @@
 #define INFERENCE_CUDA_RESIDENT_KV8_APPEND_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,6 +99,13 @@ int inference_cuda_kv8_chunk_launch(const inference_cuda_kv8_chunk_args *args, v
  * (grid n_kv_head by t, head_dim threads). */
 int inference_cuda_kv8_chunk_k_launch(const inference_cuda_kv8_chunk_args *args, void *stream,
                                        int *out_stage);
+/* Fused Walsh-Hadamard (D_l * H_D, head_dim in {128, 256}) + KV8 append/chunk entries:
+ * identical args struct and frozen Int8G32 storage layout, zero extra launches.
+ * sign_seed == UINT64_MAX routes directly to the unrotated kernel. */
+int inference_cuda_kv8_append_hadamard_launch(const inference_cuda_kv8_append_args *args,
+                                              uint64_t sign_seed, void *stream, int *out_stage);
+int inference_cuda_kv8_chunk_hadamard_launch(const inference_cuda_kv8_chunk_args *args,
+                                             uint64_t sign_seed, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }

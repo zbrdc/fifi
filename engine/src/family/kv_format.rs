@@ -57,7 +57,7 @@ impl KvTransform {
     pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "off" | "0" => Ok(Self::None),
-            "q8_dh256" | "int8_dh256" => Ok(Self::Int8DH256),
+            "1" | "dh256" | "q8_dh256" | "int8_dh256" => Ok(Self::Int8DH256),
             "q4_sym_plain" | "int4_sym_plain" => Ok(Self::Int4SymPlain),
             "q4_sym_dh256" | "int4_sym_dh256" => Ok(Self::Int4SymDH256),
             "q4_sym_dh256_sink4" | "int4_sym_dh256_sink4" => Ok(Self::Int4SymDH256Sink4),
@@ -84,6 +84,12 @@ impl KvTransform {
     /// True when Q, K, V are rotated into the Walsh-Hadamard basis and O must be inverted before gating.
     pub(crate) const fn uses_hadamard(self) -> bool {
         !matches!(self, Self::None | Self::Int4SymPlain)
+    }
+
+    /// True when the fused zero-extra-launch KV8 (`kv8_append_hadamard` + `attn_decode_q8_hadamard`)
+    /// execution path serves this transform.
+    pub(crate) const fn uses_fused_kv8(self) -> bool {
+        matches!(self, Self::Int8DH256)
     }
 
     /// True when K and V use symmetric Int4 quantization over Int8G32 carrier planes.

@@ -32,7 +32,8 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::kv8_append::{
-    Kv8DataRaw, Kv8Ints, Kv8WordsRaw, kv8_append_launch, kv8_chunk_launch,
+    Kv8DataRaw, Kv8Ints, Kv8WordsRaw, kv8_append_hadamard_launch, kv8_append_launch,
+    kv8_chunk_hadamard_launch, kv8_chunk_launch,
 };
 
 /// Values per fp16 scale: the frozen group of the format.
@@ -380,6 +381,91 @@ impl CudaContext {
         let raw = raw_data(self, &data, ints)?;
         self.launch_on(stream, move |raw_stream| {
             kv8_chunk_launch(raw_stream, raw, pos0)
+        })
+    }
+
+    /// Fused Walsh-Hadamard (`D_l * H_D`, `head_dim` in `{128, 256}`) + KV8 decode append:
+    /// rotates K and V in registers/shared memory and writes the frozen Int8G32 layout in one launch.
+    pub(crate) fn kv8_append_hadamard(
+        &self,
+        stream: &DeviceStream,
+        shape: Kv8Shape,
+        data: Kv8Data<'_>,
+        pos: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+        sign_seed: u64,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let ints = check_shape("kv8_append_hadamard", &shape, MAX_DECODE_ROWS)?;
+        if sign_seed != u64::MAX && shape.head_dim != 128 && shape.head_dim != 256 {
+            return Err(rule(
+                "kv8_append_hadamard",
+                &format!("head_dim {} is not 128 or 256", shape.head_dim),
+            ));
+        }
+        check_fit(&data, &shape)?;
+        check_apart(&data, &shape)?;
+        require_fit("pos", &pos, 4, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let raw = raw_data(self, &data, ints)?;
+        let words = Kv8WordsRaw {
+            pos: self.raw_range(&pos)?,
+            status: self.raw_range(&status)?,
+        };
+        let status_claim = Claim::of("status", &status, 4);
+        for other in [
+            Claim::of("k", &data.k, shape.row_bytes()),
+            Claim::of("v", &data.v, shape.row_bytes()),
+            Claim::of("k_codes", &data.k_codes, shape.code_bytes()),
+            Claim::of("k_scales", &data.k_scales, shape.scale_bytes()),
+            Claim::of("v_codes", &data.v_codes, shape.code_bytes()),
+            Claim::of("v_scales", &data.v_scales, shape.scale_bytes()),
+            Claim::of("pos", &pos, 4),
+        ] {
+            require_apart(&status_claim, &other)?;
+        }
+        self.launch_on(stream, move |raw_stream| {
+            kv8_append_hadamard_launch(raw_stream, raw, words, sign_seed)
+        })
+    }
+
+    /// Fused Walsh-Hadamard (`D_l * H_D`, `head_dim` in `{128, 256}`) + KV8 prefill chunk append:
+    /// rotates K and V in registers/shared memory and writes the frozen Int8G32 layout in one launch.
+    pub(crate) fn kv8_chunk_hadamard(
+        &self,
+        stream: &DeviceStream,
+        shape: Kv8Shape,
+        data: Kv8Data<'_>,
+        pos0: usize,
+        sign_seed: u64,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let ints = check_shape("kv8_chunk_hadamard", &shape, MAX_CHUNK_ROWS)?;
+        if sign_seed != u64::MAX && shape.head_dim != 128 && shape.head_dim != 256 {
+            return Err(rule(
+                "kv8_chunk_hadamard",
+                &format!("head_dim {} is not 128 or 256", shape.head_dim),
+            ));
+        }
+        if pos0
+            .checked_add(shape.rows)
+            .is_none_or(|end| end > shape.position_limit())
+        {
+            return Err(rule(
+                "kv8_chunk_hadamard",
+                &format!(
+                    "pos0 {pos0} + rows {} is above the {} of the plane",
+                    shape.rows,
+                    shape.position_limit_text()
+                ),
+            ));
+        }
+        let pos0 = to_int("kv8_chunk_hadamard", pos0)?;
+        check_fit(&data, &shape)?;
+        check_apart(&data, &shape)?;
+        let raw = raw_data(self, &data, ints)?;
+        self.launch_on(stream, move |raw_stream| {
+            kv8_chunk_hadamard_launch(raw_stream, raw, pos0, sign_seed)
         })
     }
 }

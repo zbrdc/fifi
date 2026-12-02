@@ -30,6 +30,7 @@
 #define INFERENCE_CUDA_ATTN_DECODE_Q8_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -66,6 +67,12 @@ int inference_cuda_attn_decode_q8_launch(const inference_cuda_attn_decode_q8_arg
  * Only the final combine adds its zero-value term. The original entry means no sinks. */
 int inference_cuda_attn_decode_q8_sinks_launch(const inference_cuda_attn_decode_q8_args *args,
     const float *sinks, void *stream, int *out_stage);
+/* Fused Walsh-Hadamard (D_l * H_D, head_dim in {128, 256}) KV8 decode attention:
+ * rotates Q in shared memory inside the part kernel and applies inverse D_l * H_D before
+ * sigmoid(gate) inside the combine kernel (zero extra kernel launches).
+ * sign_seed == UINT64_MAX routes directly to the unrotated kernel. */
+int inference_cuda_attn_decode_q8_hadamard_launch(const inference_cuda_attn_decode_q8_args *args,
+    const float *sinks, uint64_t sign_seed, void *stream, int *out_stage);
 
 
 // Paged m1 linear entries use the same struct. Both take a positive visible count.

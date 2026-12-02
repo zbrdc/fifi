@@ -874,7 +874,6 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn set_kv_transform(
         &mut self,
         tx: crate::family::kv_format::KvTransform,

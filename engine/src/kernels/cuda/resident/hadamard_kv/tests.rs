@@ -42,6 +42,21 @@ fn whole(buf: &DeviceBuffer) -> DeviceRange<'_> {
     buf.range(0, buf.bytes()).expect("whole range")
 }
 
+fn rand_f32(rng: &mut Rng, len: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|_| {
+            let u = (rng.next_u64() >> 40) as f32 / ((1u64 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn download_vec(ctx: &CudaContext, buf: &DeviceBuffer) -> Vec<u8> {
+    let mut host = vec![0u8; buf.bytes()];
+    ctx.download(buf, &mut host).expect("download");
+    host
+}
+
 fn rademacher_host(seed: u64, idx: usize) -> f32 {
     if seed == 0 {
         return 1.0;
@@ -733,6 +748,496 @@ fn kv4_packed_storage_decode_parity_and_bandwidth_bench() {
     }
     println!(
         "KV4_BENCH_JSON:{{\"q4_layer_bytes_256k\":{q4_total_layer_bytes},\"q8_layer_bytes_256k\":{q8_total_layer_bytes},\"mem_reduction_pct\":{mem_reduction_pct:.2},\"fwht_qo_ms_per_layer\":{fwht_ms:.5},\"lengths\":[{}]}}",
+        entries.join(",")
+    );
+    testkit::record_gpu_passed(NAME);
+}
+
+/// P0 Objective C.9: verifies exact numerical parity between fused zero-extra-launch
+/// (`kv8_append_hadamard` + `attn_decode_q8_hadamard`) and unfused (4 extra FWHT launches/layer)
+/// `Int8G32 + D*H_D` across both `D=256 (G=8, Qwen3.6, multi-tile > 1024 keys)` and
+/// `D=128 (G=4)` geometries, then benchmarks baseline `Int8G32`, unfused `Int8G32 + D*H_256`,
+/// and fused `Int8G32 + D*H_256` on RTX 3090 across `1K..256K` tokens.
+#[test]
+#[ignore = "requires CUDA device via fifi-gpu-run"]
+fn kv8_hadamard_fused_vs_unfused_rtx3090_bench() {
+    const NAME: &str = "kv8_hadamard_fused_vs_unfused_rtx3090_bench";
+    if !testkit::device_present(NAME) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let mut rng = Rng::new(0x2026_1202_f05e_0008);
+    let seed = 0x517c_c1b7_2722_0a95u64 | 1;
+
+    // 1. Exact parity check across Qwen3.6 (G=8, D=256, 1536 keys > 1024 peak tile) and G=4, D=128.
+    for &(n_head, n_kv_head, head_dim, kv_len) in
+        &[(16usize, 2usize, 256usize, 1_536usize), (8, 2, 128, 320)]
+    {
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let ld = n_head * 2 * head_dim;
+        let q_h = rand_f32(&mut rng, n_head * head_dim, 1.0);
+        let proj_h = rand_f32(&mut rng, ld, 1.0);
+        let k_chunk_h = rand_f32(&mut rng, (kv_len - 1) * n_kv_head * head_dim, 1.5);
+        let v_chunk_h = rand_f32(&mut rng, (kv_len - 1) * n_kv_head * head_dim, 1.5);
+        let k_last_h = rand_f32(&mut rng, n_kv_head * head_dim, 1.5);
+        let v_last_h = rand_f32(&mut rng, n_kv_head * head_dim, 1.5);
+
+        let q_orig = ctx.upload(&f32_to_bytes(&q_h)).expect("q");
+        let q_rot = ctx.upload(&f32_to_bytes(&q_h)).expect("q_rot");
+        let proj_buf = ctx.upload(&f32_to_bytes(&proj_h)).expect("proj");
+        let k_chunk = ctx.upload(&f32_to_bytes(&k_chunk_h)).expect("kc");
+        let v_chunk = ctx.upload(&f32_to_bytes(&v_chunk_h)).expect("vc");
+        let k_chunk_rot = ctx.upload(&f32_to_bytes(&k_chunk_h)).expect("kcr");
+        let v_chunk_rot = ctx.upload(&f32_to_bytes(&v_chunk_h)).expect("vcr");
+        let k_last = ctx.upload(&f32_to_bytes(&k_last_h)).expect("kl");
+        let v_last = ctx.upload(&f32_to_bytes(&v_last_h)).expect("vl");
+        let k_last_rot = ctx.upload(&f32_to_bytes(&k_last_h)).expect("klr");
+        let v_last_rot = ctx.upload(&f32_to_bytes(&v_last_h)).expect("vlr");
+
+        let code_bytes = n_kv_head * kv_len * head_dim;
+        let scale_bytes = n_kv_head * kv_len * (head_dim / 32) * 2;
+        let kc_f = ctx.allocate(code_bytes).expect("kcf");
+        let ks_f = ctx.allocate(scale_bytes).expect("ksf");
+        let vc_f = ctx.allocate(code_bytes).expect("vcf");
+        let vs_f = ctx.allocate(scale_bytes).expect("vsf");
+        let kc_u = ctx.allocate(code_bytes).expect("kcu");
+        let ks_u = ctx.allocate(scale_bytes).expect("ksu");
+        let vc_u = ctx.allocate(code_bytes).expect("vcu");
+        let vs_u = ctx.allocate(scale_bytes).expect("vsu");
+
+        let pos_dev = ctx
+            .upload(&((kv_len - 1) as i32).to_le_bytes())
+            .expect("pos");
+        let kv_len_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("len");
+        let status_dev = ctx.upload(&0i32.to_le_bytes()).expect("st");
+        let part_bytes = crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for(
+            1,
+            n_head,
+            head_dim,
+            AttnSplit::Q8.max_splits,
+        )
+        .expect("part bytes");
+        let part = ctx.allocate(part_bytes).expect("part");
+        let out_f = ctx.allocate(n_head * head_dim * 4).expect("out_f");
+        let out_u = ctx.allocate(n_head * head_dim * 4).expect("out_u");
+
+        // Fused path: kv8_chunk_hadamard + kv8_append_hadamard + attn_decode_q8_hadamard (0 extra launches).
+        ctx.kv8_chunk_hadamard(
+            &stream,
+            Kv8Shape::linear(
+                kv_len - 1,
+                n_kv_head,
+                head_dim,
+                kv_len,
+                Kv8CodeScale::StoredHalf,
+            ),
+            Kv8Data {
+                k: whole(&k_chunk),
+                v: whole(&v_chunk),
+                k_codes: whole(&kc_f),
+                k_scales: whole(&ks_f),
+                v_codes: whole(&vc_f),
+                v_scales: whole(&vs_f),
+            },
+            0,
+            seed,
+        )
+        .expect("fused chunk");
+        ctx.kv8_append_hadamard(
+            &stream,
+            Kv8Shape::linear(1, n_kv_head, head_dim, kv_len, Kv8CodeScale::StoredHalf),
+            Kv8Data {
+                k: whole(&k_last),
+                v: whole(&v_last),
+                k_codes: whole(&kc_f),
+                k_scales: whole(&ks_f),
+                v_codes: whole(&vc_f),
+                v_scales: whole(&vs_f),
+            },
+            whole(&pos_dev),
+            whole(&status_dev),
+            seed,
+        )
+        .expect("fused append");
+        ctx.attn_decode_q8_hadamard(
+            &stream,
+            AttnDecodeQ8Call {
+                shape: AttnQ8Shape {
+                    m: 1,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    cells: kv_len,
+                    ld,
+                },
+                span: AttnSpan::FULL,
+                split: AttnSplit::Q8,
+                scale,
+                q: whole(&q_orig),
+                proj: Some(whole(&proj_buf)),
+                k_codes: whole(&kc_f),
+                k_scales: whole(&ks_f),
+                v_codes: whole(&vc_f),
+                v_scales: whole(&vs_f),
+                kv_len: whole(&kv_len_dev),
+                part: whole(&part),
+                out: whole(&out_f),
+            },
+            seed,
+        )
+        .expect("fused attn");
+
+        // Unfused path: separate FWHT on q, k, v + standard kv8 + standard attn_decode_q8 + separate IFWHT+gate.
+        for (buf, rows, nh) in [
+            (&k_chunk_rot, kv_len - 1, n_kv_head),
+            (&v_chunk_rot, kv_len - 1, n_kv_head),
+            (&k_last_rot, 1, n_kv_head),
+            (&v_last_rot, 1, n_kv_head),
+            (&q_rot, 1, n_head),
+        ] {
+            ctx.hadamard_rows(
+                &stream,
+                HadamardRowsCall {
+                    x: whole(buf),
+                    proj: None,
+                    sign_seed: seed,
+                    rows,
+                    n_head: nh,
+                    head_dim,
+                    ld: 0,
+                    inverse: false,
+                },
+            )
+            .expect("unfused fwd");
+        }
+        ctx.kv8_chunk(
+            &stream,
+            Kv8Shape::linear(
+                kv_len - 1,
+                n_kv_head,
+                head_dim,
+                kv_len,
+                Kv8CodeScale::StoredHalf,
+            ),
+            Kv8Data {
+                k: whole(&k_chunk_rot),
+                v: whole(&v_chunk_rot),
+                k_codes: whole(&kc_u),
+                k_scales: whole(&ks_u),
+                v_codes: whole(&vc_u),
+                v_scales: whole(&vs_u),
+            },
+            0,
+        )
+        .expect("unfused chunk");
+        ctx.kv8_append(
+            &stream,
+            Kv8Shape::linear(1, n_kv_head, head_dim, kv_len, Kv8CodeScale::StoredHalf),
+            Kv8Data {
+                k: whole(&k_last_rot),
+                v: whole(&v_last_rot),
+                k_codes: whole(&kc_u),
+                k_scales: whole(&ks_u),
+                v_codes: whole(&vc_u),
+                v_scales: whole(&vs_u),
+            },
+            whole(&pos_dev),
+            whole(&status_dev),
+        )
+        .expect("unfused append");
+        ctx.attn_decode_q8(
+            &stream,
+            AttnDecodeQ8Call {
+                shape: AttnQ8Shape {
+                    m: 1,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    cells: kv_len,
+                    ld,
+                },
+                span: AttnSpan::FULL,
+                split: AttnSplit::Q8,
+                scale,
+                q: whole(&q_rot),
+                proj: None,
+                k_codes: whole(&kc_u),
+                k_scales: whole(&ks_u),
+                v_codes: whole(&vc_u),
+                v_scales: whole(&vs_u),
+                kv_len: whole(&kv_len_dev),
+                part: whole(&part),
+                out: whole(&out_u),
+            },
+        )
+        .expect("unfused attn");
+        ctx.hadamard_rows(
+            &stream,
+            HadamardRowsCall {
+                x: whole(&out_u),
+                proj: Some(whole(&proj_buf)),
+                sign_seed: seed,
+                rows: 1,
+                n_head,
+                head_dim,
+                ld,
+                inverse: true,
+            },
+        )
+        .expect("unfused inv");
+        stream.synchronize().expect("sync parity");
+
+        // Fused and unfused KV planes must be byte-identical, and outputs must match tightly.
+        assert_eq!(
+            download_vec(&ctx, &kc_f),
+            download_vec(&ctx, &kc_u),
+            "fused vs unfused k_codes mismatch (D={head_dim}, G={})",
+            n_head / n_kv_head
+        );
+        assert_eq!(
+            download_vec(&ctx, &ks_f),
+            download_vec(&ctx, &ks_u),
+            "fused vs unfused k_scales mismatch (D={head_dim})"
+        );
+        assert_eq!(
+            download_vec(&ctx, &vc_f),
+            download_vec(&ctx, &vc_u),
+            "fused vs unfused v_codes mismatch (D={head_dim})"
+        );
+        let got_f = bytes_to_f32(&download_vec(&ctx, &out_f));
+        let got_u = bytes_to_f32(&download_vec(&ctx, &out_u));
+        let max_err = got_f
+            .iter()
+            .zip(&got_u)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 2e-5,
+            "fused vs unfused attn mismatch (D={head_dim}, G={}, kv_len={kv_len}): max_err={max_err}",
+            n_head / n_kv_head
+        );
+        println!(
+            "KV8_FUSED_PARITY_OK d={head_dim} g={} kv_len={kv_len} kv_bitwise_eq=true max_out_err={max_err:.8}",
+            n_head / n_kv_head
+        );
+    }
+
+    // 2. RTX 3090 overhead-recovery benchmark on Qwen3.6 geometry (16 Q, 2 KV, D=256) at 1K..256K.
+    let (n_head, n_kv_head, head_dim, max_cells) = (16usize, 2usize, 256usize, 262_144usize);
+    let scale = 1.0f32 / 16.0;
+    let ld = n_head * 2 * head_dim;
+    let q_buf = ctx
+        .upload(&f32_to_bytes(&rand_f32(&mut rng, n_head * head_dim, 1.0)))
+        .expect("q");
+    let k_row = ctx
+        .upload(&f32_to_bytes(&rand_f32(
+            &mut rng,
+            n_kv_head * head_dim,
+            1.0,
+        )))
+        .expect("k");
+    let v_row = ctx
+        .upload(&f32_to_bytes(&rand_f32(
+            &mut rng,
+            n_kv_head * head_dim,
+            1.0,
+        )))
+        .expect("v");
+    let proj_buf = ctx
+        .upload(&f32_to_bytes(&rand_f32(&mut rng, ld, 1.0)))
+        .expect("proj");
+    let status_dev = ctx.upload(&0i32.to_le_bytes()).expect("st");
+    let kc = ctx.allocate(n_kv_head * max_cells * head_dim).expect("kc");
+    let ksc = ctx
+        .allocate(n_kv_head * max_cells * (head_dim / 32) * 2)
+        .expect("ksc");
+    let vc = ctx.allocate(n_kv_head * max_cells * head_dim).expect("vc");
+    let vsc = ctx
+        .allocate(n_kv_head * max_cells * (head_dim / 32) * 2)
+        .expect("vsc");
+    kc.zero_at(&stream, 0, kc.bytes()).expect("z");
+    ksc.zero_at(&stream, 0, ksc.bytes()).expect("z");
+    vc.zero_at(&stream, 0, vc.bytes()).expect("z");
+    vsc.zero_at(&stream, 0, vsc.bytes()).expect("z");
+    let part = ctx
+        .allocate(attn_q8_part_bytes(1, n_kv_head, head_dim, AttnSplit::Q8.max_splits).unwrap())
+        .expect("part");
+    let out = ctx.allocate(n_head * head_dim * 4).expect("out");
+
+    let mut entries = Vec::new();
+    for &kv_len in &[1_024usize, 4_096, 32_768, 65_536, 131_072, 262_144] {
+        let pos_dev = ctx
+            .upload(&((kv_len - 1) as i32).to_le_bytes())
+            .expect("pos");
+        let kv_len_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("len");
+        let append_shape =
+            Kv8Shape::linear(1, n_kv_head, head_dim, max_cells, Kv8CodeScale::StoredHalf);
+        let attn_shape = AttnQ8Shape {
+            m: 1,
+            n_head,
+            n_kv_head,
+            head_dim,
+            cells: max_cells,
+            ld,
+        };
+
+        let base_ms = bench_ms(&ctx, &stream, 10, 50, || {
+            ctx.kv8_append(
+                &stream,
+                append_shape,
+                Kv8Data {
+                    k: whole(&k_row),
+                    v: whole(&v_row),
+                    k_codes: whole(&kc),
+                    k_scales: whole(&ksc),
+                    v_codes: whole(&vc),
+                    v_scales: whole(&vsc),
+                },
+                whole(&pos_dev),
+                whole(&status_dev),
+            )
+            .expect("base append");
+            ctx.attn_decode_q8(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: attn_shape,
+                    span: AttnSpan::FULL,
+                    split: AttnSplit::Q8,
+                    scale,
+                    q: whole(&q_buf),
+                    proj: Some(whole(&proj_buf)),
+                    k_codes: whole(&kc),
+                    k_scales: whole(&ksc),
+                    v_codes: whole(&vc),
+                    v_scales: whole(&vsc),
+                    kv_len: whole(&kv_len_dev),
+                    part: whole(&part),
+                    out: whole(&out),
+                },
+            )
+            .expect("base attn");
+        });
+
+        let unfused_ms = bench_ms(&ctx, &stream, 10, 50, || {
+            for (buf, nh) in [(&q_buf, n_head), (&k_row, n_kv_head), (&v_row, n_kv_head)] {
+                ctx.hadamard_rows(
+                    &stream,
+                    HadamardRowsCall {
+                        x: whole(buf),
+                        proj: None,
+                        sign_seed: seed,
+                        rows: 1,
+                        n_head: nh,
+                        head_dim,
+                        ld: 0,
+                        inverse: false,
+                    },
+                )
+                .expect("unfused qkv");
+            }
+            ctx.kv8_append(
+                &stream,
+                append_shape,
+                Kv8Data {
+                    k: whole(&k_row),
+                    v: whole(&v_row),
+                    k_codes: whole(&kc),
+                    k_scales: whole(&ksc),
+                    v_codes: whole(&vc),
+                    v_scales: whole(&vsc),
+                },
+                whole(&pos_dev),
+                whole(&status_dev),
+            )
+            .expect("unfused append");
+            ctx.attn_decode_q8(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: attn_shape,
+                    span: AttnSpan::FULL,
+                    split: AttnSplit::Q8,
+                    scale,
+                    q: whole(&q_buf),
+                    proj: None,
+                    k_codes: whole(&kc),
+                    k_scales: whole(&ksc),
+                    v_codes: whole(&vc),
+                    v_scales: whole(&vsc),
+                    kv_len: whole(&kv_len_dev),
+                    part: whole(&part),
+                    out: whole(&out),
+                },
+            )
+            .expect("unfused attn");
+            ctx.hadamard_rows(
+                &stream,
+                HadamardRowsCall {
+                    x: whole(&out),
+                    proj: Some(whole(&proj_buf)),
+                    sign_seed: seed,
+                    rows: 1,
+                    n_head,
+                    head_dim,
+                    ld,
+                    inverse: true,
+                },
+            )
+            .expect("unfused inv");
+        });
+
+        let fused_ms = bench_ms(&ctx, &stream, 10, 50, || {
+            ctx.kv8_append_hadamard(
+                &stream,
+                append_shape,
+                Kv8Data {
+                    k: whole(&k_row),
+                    v: whole(&v_row),
+                    k_codes: whole(&kc),
+                    k_scales: whole(&ksc),
+                    v_codes: whole(&vc),
+                    v_scales: whole(&vsc),
+                },
+                whole(&pos_dev),
+                whole(&status_dev),
+                seed,
+            )
+            .expect("fused append");
+            ctx.attn_decode_q8_hadamard(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: attn_shape,
+                    span: AttnSpan::FULL,
+                    split: AttnSplit::Q8,
+                    scale,
+                    q: whole(&q_buf),
+                    proj: Some(whole(&proj_buf)),
+                    k_codes: whole(&kc),
+                    k_scales: whole(&ksc),
+                    v_codes: whole(&vc),
+                    v_scales: whole(&vsc),
+                    kv_len: whole(&kv_len_dev),
+                    part: whole(&part),
+                    out: whole(&out),
+                },
+                seed,
+            )
+            .expect("fused attn");
+        });
+
+        let unfused_ovh_us = (unfused_ms - base_ms) * 1000.0;
+        let fused_ovh_us = (fused_ms - base_ms) * 1000.0;
+        entries.push(format!(
+            "{{\"kv_len\":{kv_len},\"base_us\":{:.2},\"unfused_us\":{:.2},\"fused_us\":{:.2},\"unfused_ovh_us\":{unfused_ovh_us:.2},\"fused_ovh_us\":{fused_ovh_us:.2},\"tok10_unfused_ovh_us\":{:.2},\"tok10_fused_ovh_us\":{:.2}}}",
+            base_ms * 1000.0,
+            unfused_ms * 1000.0,
+            fused_ms * 1000.0,
+            unfused_ovh_us * 10.0,
+            fused_ovh_us * 10.0
+        ));
+    }
+    println!(
+        "KV8_FUSED_BENCH_JSON:{{\"geometry\":\"qwen36_16q_2kv_d256\",\"full_layers\":10,\"lengths\":[{}]}}",
         entries.join(",")
     );
     testkit::record_gpu_passed(NAME);

@@ -2060,25 +2060,39 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
     )?;
     let tx = run.state.kv_transform();
     if let Some(parts) = kv8 {
-        kv_hadamard::rotate_qkv_rows(
-            launch.ctx,
-            launch.stream,
-            tx,
-            ctx.ord,
-            run.rows.m(),
-            g.attn.heads_q,
-            g.attn.heads_kv,
-            g.attn.head_dim,
-            run.v(ChunkSlot::Q)?,
-            parts.k,
-            parts.v,
-        )?;
+        if tx.uses_fused_kv8() {
+            kv_hadamard::rotate_q_rows(
+                launch.ctx,
+                launch.stream,
+                tx,
+                ctx.ord,
+                run.rows.m(),
+                g.attn.heads_q,
+                g.attn.head_dim,
+                run.v(ChunkSlot::Q)?,
+            )?;
+        } else {
+            kv_hadamard::rotate_qkv_rows(
+                launch.ctx,
+                launch.stream,
+                tx,
+                ctx.ord,
+                run.rows.m(),
+                g.attn.heads_q,
+                g.attn.heads_kv,
+                g.attn.head_dim,
+                run.v(ChunkSlot::Q)?,
+                parts.k,
+                parts.v,
+            )?;
+        }
         let mut shape = kv8_shape(g, run.state.layout().kv.capacity);
         shape.rows = run.rows.m();
         kv_hadamard::append_kv8_or_int4_chunk(
             launch.ctx,
             launch.stream,
             tx,
+            ctx.ord,
             shape,
             Kv8Data {
                 k: parts.k,

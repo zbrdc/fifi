@@ -46,11 +46,45 @@ pub(crate) fn rotate_qkv_rows(
     Ok(())
 }
 
-/// Dispatches decode KV append to either standard `kv8_append` or symmetric `Int4G32` carrier.
+/// Applies forward `R = H_d D_l` in place to `q` rows only (used with fused `kv8_chunk_hadamard`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rotate_q_rows(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    tx: KvTransform,
+    layer_ord: usize,
+    rows: usize,
+    heads_q: usize,
+    head_dim: usize,
+    q: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    if !tx.uses_hadamard() {
+        return Ok(());
+    }
+    ctx.hadamard_rows(
+        stream,
+        HadamardRowsCall {
+            x: q,
+            proj: None,
+            sign_seed: tx.layer_seed(layer_ord),
+            rows,
+            n_head: heads_q,
+            head_dim,
+            ld: 0,
+            inverse: false,
+        },
+    )
+}
+
+/// Dispatches decode KV append to standard `kv8_append`, fused `kv8_append_hadamard`, or symmetric
+/// `Int4G32` carrier.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_kv8_or_int4_decode(
     ctx: &CudaContext,
     stream: &DeviceStream,
     tx: KvTransform,
+    layer_ord: usize,
+    fused_kv8: bool,
     shape: Kv8Shape,
     data: Kv8Data<'_>,
     pos: DeviceRange<'_>,
@@ -58,22 +92,28 @@ pub(crate) fn append_kv8_or_int4_decode(
 ) -> Result<(), EngError> {
     if tx.is_int4_sym() {
         ctx.kv_int4_carrier_append(stream, shape, data, pos, status, tx.sink_tokens())
+    } else if fused_kv8 {
+        ctx.kv8_append_hadamard(stream, shape, data, pos, status, tx.layer_seed(layer_ord))
     } else {
         ctx.kv8_append(stream, shape, data, pos, status)
     }
 }
 
-/// Dispatches prefill chunk KV append to either standard `kv8_chunk` or symmetric `Int4G32` carrier.
+/// Dispatches prefill chunk KV append to standard `kv8_chunk`, fused `kv8_chunk_hadamard`, or
+/// symmetric `Int4G32` carrier.
 pub(crate) fn append_kv8_or_int4_chunk(
     ctx: &CudaContext,
     stream: &DeviceStream,
     tx: KvTransform,
+    layer_ord: usize,
     shape: Kv8Shape,
     data: Kv8Data<'_>,
     pos0: usize,
 ) -> Result<(), EngError> {
     if tx.is_int4_sym() {
         ctx.kv_int4_carrier_chunk(stream, shape, data, pos0, tx.sink_tokens())
+    } else if tx.uses_fused_kv8() {
+        ctx.kv8_chunk_hadamard(stream, shape, data, pos0, tx.layer_seed(layer_ord))
     } else {
         ctx.kv8_chunk(stream, shape, data, pos0)
     }
@@ -361,25 +401,40 @@ mod tests {
             .expect("v");
 
         src.begin_prefill().expect("begin prefill");
-        rotate_qkv_rows(
-            &ctx,
-            &stream,
-            src.kv_transform(),
-            0,
-            rows,
-            heads_q,
-            heads_kv,
-            head_dim,
-            q_buf.range(0, q_buf.bytes()).unwrap(),
-            k_buf.range(0, k_buf.bytes()).unwrap(),
-            v_buf.range(0, v_buf.bytes()).unwrap(),
-        )
-        .expect("rotate qkv");
+        if src.kv_transform().uses_fused_kv8() {
+            rotate_q_rows(
+                &ctx,
+                &stream,
+                src.kv_transform(),
+                0,
+                rows,
+                heads_q,
+                head_dim,
+                q_buf.range(0, q_buf.bytes()).unwrap(),
+            )
+            .expect("rotate q");
+        } else {
+            rotate_qkv_rows(
+                &ctx,
+                &stream,
+                src.kv_transform(),
+                0,
+                rows,
+                heads_q,
+                heads_kv,
+                head_dim,
+                q_buf.range(0, q_buf.bytes()).unwrap(),
+                k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_buf.range(0, v_buf.bytes()).unwrap(),
+            )
+            .expect("rotate qkv");
+        }
         let shape = Kv8Shape::linear(rows, heads_kv, head_dim, cells, Kv8CodeScale::StoredHalf);
         append_kv8_or_int4_chunk(
             &ctx,
             &stream,
             src.kv_transform(),
+            0,
             shape,
             Kv8Data {
                 k: k_buf.range(0, k_buf.bytes()).unwrap(),

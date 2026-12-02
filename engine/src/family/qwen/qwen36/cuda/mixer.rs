@@ -754,19 +754,26 @@ impl<'a> Mixers<'a> {
                         inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
                     },
                 )?;
-                kv_hadamard::rotate_qkv_rows(
-                    ctx,
-                    stream,
-                    run.state.kv_transform(),
-                    run.ordinal,
-                    BLOCK_ROWS,
-                    g.attn.heads_q,
-                    g.attn.heads_kv,
-                    g.attn.head_dim,
-                    self.view(q)?,
-                    self.view(k_rows)?,
-                    self.view(v_rows)?,
-                )
+                let tx = run.state.kv_transform();
+                let fused_kv8 = tx.uses_fused_kv8()
+                    && self.parts.paged.is_none()
+                    && self.parts.sparse.is_none();
+                if !fused_kv8 {
+                    kv_hadamard::rotate_qkv_rows(
+                        ctx,
+                        stream,
+                        tx,
+                        run.ordinal,
+                        BLOCK_ROWS,
+                        g.attn.heads_q,
+                        g.attn.heads_kv,
+                        g.attn.head_dim,
+                        self.view(q)?,
+                        self.view(k_rows)?,
+                        self.view(v_rows)?,
+                    )?;
+                }
+                Ok(())
             }
             BlockOp::Kv8Append {
                 k,
@@ -805,10 +812,14 @@ impl<'a> Mixers<'a> {
                         view.buffer()
                             .range(view.offset() + at * F32, kv_width * F32)
                     };
+                    let tx = run.state.kv_transform();
+                    let fused_kv8 = tx.uses_fused_kv8() && self.parts.sparse.is_none();
                     kv_hadamard::append_kv8_or_int4_decode(
                         ctx,
                         stream,
-                        run.state.kv_transform(),
+                        tx,
+                        run.ordinal,
+                        fused_kv8,
                         kv8_shape(g, run.state.layout().kv.capacity),
                         Kv8Data {
                             k: slice(k, k_at)?,
@@ -886,24 +897,30 @@ impl<'a> Mixers<'a> {
                     // post-refusal fallback share it (R2).
                     let dense = || {
                         let tx = run.state.kv_transform();
-                        ctx.attn_decode_q8(
-                            stream,
-                            AttnDecodeQ8Call {
-                                shape: attn_q8_shape(g, run.state.layout().kv.capacity),
-                                span: AttnSpan::FULL,
-                                split,
-                                scale: g.attn.scale,
-                                q: self.view(q)?,
-                                proj: (!tx.uses_hadamard()).then_some(self.view(proj)?),
-                                k_codes: run.state.kv_plane(run.ordinal, k_codes)?,
-                                k_scales: run.state.kv_plane(run.ordinal, k_scales)?,
-                                v_codes: run.state.kv_plane(run.ordinal, v_codes)?,
-                                v_scales: run.state.kv_plane(run.ordinal, v_scales)?,
-                                kv_len: run.state.step_field(kv_len)?,
-                                part: self.view(part)?,
-                                out: self.view(out)?,
-                            },
-                        )?;
+                        let fused_kv8 = tx.uses_fused_kv8() && self.parts.sparse.is_none();
+                        let call = AttnDecodeQ8Call {
+                            shape: attn_q8_shape(g, run.state.layout().kv.capacity),
+                            span: AttnSpan::FULL,
+                            split,
+                            scale: g.attn.scale,
+                            q: self.view(q)?,
+                            proj: (fused_kv8 || !tx.uses_hadamard()).then_some(self.view(proj)?),
+                            k_codes: run.state.kv_plane(run.ordinal, k_codes)?,
+                            k_scales: run.state.kv_plane(run.ordinal, k_scales)?,
+                            v_codes: run.state.kv_plane(run.ordinal, v_codes)?,
+                            v_scales: run.state.kv_plane(run.ordinal, v_scales)?,
+                            kv_len: run.state.step_field(kv_len)?,
+                            part: self.view(part)?,
+                            out: self.view(out)?,
+                        };
+                        if fused_kv8 {
+                            return ctx.attn_decode_q8_hadamard(
+                                stream,
+                                call,
+                                tx.layer_seed(run.ordinal),
+                            );
+                        }
+                        ctx.attn_decode_q8(stream, call)?;
                         kv_hadamard::finish_attn_out(
                             ctx,
                             stream,
