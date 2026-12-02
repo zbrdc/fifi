@@ -1360,12 +1360,13 @@ impl GgufCuda {
         let mut resident_attention_plan = resident_attention;
         let t_pre_attn = std::time::Instant::now();
         let mut pre_admitted_attention = None;
-        if !full_expert_fit && partial_resident_attention {
-            if let Some(plan) = resident_attention_plan.take() {
-                let charge_reserve = Switch::ResidentAttentionReserve.on();
-                if let Ok(attn) = plan.try_load(&context, charge_reserve)? {
-                    pre_admitted_attention = Some(attn);
-                }
+        if !full_expert_fit
+            && partial_resident_attention
+            && let Some(plan) = resident_attention_plan.take()
+        {
+            let charge_reserve = Switch::ResidentAttentionReserve.on();
+            if let Ok(attn) = plan.try_load(&context, charge_reserve)? {
+                pre_admitted_attention = Some(attn);
             }
         }
         let pre_attn_ms = if pre_admitted_attention.is_some() {

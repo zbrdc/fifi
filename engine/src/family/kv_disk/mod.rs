@@ -36,6 +36,10 @@ pub(crate) use host_store::AsyncPromoteStart;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use host_store::bounded_by_cap;
 pub(crate) use host_store::default_host_budget;
+#[allow(
+    unused_imports,
+    reason = "re-exported for MLX and Gemma4/Qwen3.6 kv_tier callers"
+)]
 pub(crate) use host_store::object_per_part;
 pub(crate) use host_store::{
     AsyncDiskOwner, DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily,

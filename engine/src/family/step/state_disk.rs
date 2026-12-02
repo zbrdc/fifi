@@ -244,6 +244,7 @@ pub(crate) fn entry_layout(
 /// Returns the per-row byte width of each contiguous sub-tensor inside one canonical attention
 /// plane (`[head 0: rows 0..fed][head 1: rows 0..fed]...`), matching `SnapshotShape` and
 /// `qwen36::resident::state::snapshot_io`.
+#[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
 pub(crate) fn plane_subtensor_row_bytes(
     format: KvFormat,
     row_shape: KvRowShape,
@@ -291,6 +292,7 @@ pub(crate) fn plane_subtensor_row_bytes(
 /// Chooses a load-constant power-of-two `frame_rows >= DEFAULT_FRAME_ROWS` so every full
 /// `PageChunk` frame boundary aligns with 4096-token block checkpoints and stays within the
 /// 256-dependency manifest limit up to `context_limit`.
+#[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
 pub(crate) fn framed_layout_rows(
     shape: &SnapshotShape,
     context_limit: usize,
@@ -324,6 +326,7 @@ pub(crate) fn framed_layout_rows(
 /// fixed-state objects first, then each full linear attention visit sliced into immutable
 /// `frame_rows`-row `PageChunk` objects (packing K + V sub-tensors across heads so full frames are
 /// content-identical across growing prefix lengths). Windowed/indexed visits emit whole `Pages`.
+#[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
 pub(crate) fn entry_layout_framed(
     shape: &SnapshotShape,
     positions: usize,
