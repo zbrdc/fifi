@@ -25,6 +25,8 @@ mod resident_mlp;
 mod walk;
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod piece_walk_tests;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod weight_visit_tests;
 
 struct PromptRow<'a> {

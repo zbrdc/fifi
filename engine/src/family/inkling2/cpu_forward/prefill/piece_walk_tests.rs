@@ -1,0 +1,149 @@
+//! The lineage walk of inkling2 on a card through the shared `family::step::walk::feed`: one
+//! token stream in pieces of each requested size, every position's logits row written to a
+//! file, compared outside against the one-row walk. Test-only; production code is unchanged.
+
+use std::{fs, io::Write, path::Path};
+
+use super::CpuForward;
+use crate::EngError;
+use crate::family::step::walk::{self, ChunkStep, HeadRows};
+
+/// The production CUDA stepper as the shared walk sees it. The dispatch is `feed_rows`': a
+/// piece of more than one row takes the grouped prefill when it is supported, one row takes
+/// the decode path. The served piece reads no head; this reads every row's.
+struct Stepper<'a> {
+    model: &'a mut CpuForward,
+    /// The piece under test, which the walk cuts.
+    piece: usize,
+    /// The logits of each row of the piece just run.
+    rows: Vec<Vec<f32>>,
+}
+
+impl ChunkStep for Stepper<'_> {
+    fn family(&self) -> &'static str {
+        "inkling2"
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.piece
+    }
+
+    fn cells(&self) -> usize {
+        self.model.context
+    }
+
+    fn vocab(&self) -> usize {
+        self.model.spec.unpadded_vocab_size as usize
+    }
+
+    fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        assert_eq!(self.model.position, pos0, "the state holds other positions");
+        if tokens.len() > 1 && self.model.supports_grouped_prefill() {
+            return self.run_grouped(tokens);
+        }
+        let rows = tokens
+            .iter()
+            .map(|&t| self.model.token(t, true))
+            .collect::<Result<Vec<_>, EngError>>()?;
+        self.rows = rows.into_iter().flatten().collect();
+        Ok(())
+    }
+
+    fn head_row(&self, row: usize) -> Result<Vec<f32>, EngError> {
+        Ok(self.rows[row].clone())
+    }
+
+    fn drain(&self) -> Result<(), EngError> {
+        Ok(())
+    }
+}
+
+impl Stepper<'_> {
+    /// The preamble of `prefill_grouped`, then the piece's rows with their head inputs.
+    fn run_grouped(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        let model = &mut *self.model;
+        model.materialize_token_rows()?;
+        model.prepare_prefill_residency(tokens.len())?;
+        model.window = None;
+        model.failed = true;
+        let mut state = std::mem::take(&mut model.state);
+        let rows = model.run_grouped_rows(&mut state, tokens, false)?;
+        let logits = rows
+            .into_iter()
+            .map(|row| {
+                let row = model.finish_row(&row.stream, row.taps, true)?;
+                model.logits_for_head(row.head_input.as_deref().expect("head input collected"))
+            })
+            .collect::<Result<Vec<_>, EngError>>()?;
+        model.state = state;
+        model.position += tokens.len();
+        model.failed = false;
+        self.rows = logits;
+        Ok(())
+    }
+}
+
+/// The stream of the walk: `<path>` when it is there, else `count` hashed ids inside the
+/// vocabulary (the hash of `tests::synthetic_ids`), written to `<path>` for the next run.
+fn ids_of(path: &str, count: usize, vocab: usize) -> Vec<u32> {
+    if let Ok(text) = fs::read_to_string(path) {
+        return text.lines().map(|line| line.parse().unwrap()).collect();
+    }
+    let mut state = 16_u64 ^ 0x9e37_79b9_7f4a_7c15;
+    let ids: Vec<u32> = (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            128 + ((state >> 33) as usize % (vocab - 256)) as u32
+        })
+        .collect();
+    let text = ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path, text).unwrap();
+    ids
+}
+
+/// Teacher-forces `FIFI_INKLING_TOKENS` tokens (default 2056) through the CUDA forward in pieces of
+/// each row count of `FIFI_INKLING_K_ROWS` (comma list, default `1`), writing every position's
+/// logits row to `<FIFI_INKLING_ROWS_OUT>.k<rows>` as f32. The one-row piece is the reference. Not a
+/// gate: the rows are compared outside.
+#[test]
+#[ignore = "needs FIFI_INKLING_MODEL_DIR, FIFI_INKLING_ROWS_OUT and a CUDA device; run with --ignored"]
+fn card_runs_the_lineage_in_pieces() {
+    let (Ok(dir), Ok(out)) = (
+        std::env::var("FIFI_INKLING_MODEL_DIR"),
+        std::env::var("FIFI_INKLING_ROWS_OUT"),
+    ) else {
+        eprintln!("skipped: set FIFI_INKLING_MODEL_DIR and FIFI_INKLING_ROWS_OUT");
+        return;
+    };
+    let count: usize = std::env::var("FIFI_INKLING_TOKENS").map_or(2056, |v| v.parse().unwrap());
+    let pieces: Vec<usize> = std::env::var("FIFI_INKLING_K_ROWS")
+        .map(|list| list.split(',').map(|k| k.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![1]);
+    for &piece in &pieces {
+        let mut model = CpuForward::open(Path::new(&dir), count + 1).unwrap();
+        model.enable_cuda(0).unwrap();
+        let vocab = model.spec.unpadded_vocab_size as usize;
+        let ids = ids_of(&format!("{out}.ids"), count, vocab);
+        let mut stepper = Stepper {
+            model: &mut model,
+            piece,
+            rows: Vec::new(),
+        };
+        let logits = walk::feed(&mut stepper, &ids, 0, HeadRows::All).unwrap();
+        assert_eq!(logits.len(), count);
+        let mut file = fs::File::create(format!("{out}.k{piece}")).unwrap();
+        for row in &logits {
+            let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            file.write_all(&bytes).unwrap();
+        }
+        eprintln!(
+            "FIFI_INKLING_K_ROWS {piece}: vocab {vocab}, tokens {count}, one logits row per position written"
+        );
+    }
+}
