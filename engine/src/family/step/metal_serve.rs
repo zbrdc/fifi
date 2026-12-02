@@ -4,12 +4,13 @@
 //!
 //! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`), Mellum 2.1
 //! (`mellum2_1`) GGUF workloads through 32K (`<= 32_768`), and qualified Inkling 2 Mini
-//! (`inkling2_mini`) safetensors workloads through 32K (`<= 32_768`) promote to native Metal by
-//! default on the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), with explicit
-//! rollback via `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` / `FIFI_INKLING2_MINI_METAL=0`.
-//! Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`), Mellum 2.1 or Inkling 2 Mini above 32K,
-//! non-M4-Max Apple Silicon hardware, and unsupported checkpoint formats or geometries remain
-//! opt-in while MLX stays the default fallback.
+//! (`inkling2_mini`) safetensors workloads through 256K (`<= 262_144`, F16 KV) promote to native
+//! Metal by default on the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), with
+//! explicit rollback via `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` / `FIFI_INKLING2_MINI_METAL=0`.
+//! Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`), Mellum 2.1 above 32K, Inkling 2 Mini above 256K
+//! (including 512K Int8 via `FIFI_METAL_INKLING_KV_FORMAT=int8|auto`), non-M4-Max Apple Silicon
+//! hardware, and unsupported checkpoint formats or geometries remain opt-in while MLX stays the
+//! default fallback.
 
 use crate::EngError;
 use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
@@ -32,10 +33,11 @@ pub(crate) const METAL_MELLUM_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// `FIFI_MELLUM_METAL=1`.
 pub(crate) const METAL_MELLUM_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
-/// Maximum context limit qualified for default-on Inkling 2 Mini native Metal serving on M4 Max.
-/// Contexts above 32,768 retain the existing compatible backend unless explicitly opted in via
+/// Maximum context limit qualified for default-on Inkling 2 Mini native Metal serving on M4 Max
+/// using FP16 KV. Contexts above 262,144 (including 512K Int8 via
+/// `FIFI_METAL_INKLING_KV_FORMAT=int8|auto`) remain explicit opt-in via
 /// `FIFI_INKLING2_MINI_METAL=1`.
-pub(crate) const METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
+pub(crate) const METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 262_144;
 
 /// Maximum native context limit admitted by the Mellum 2.1 native Metal serving launcher.
 pub(crate) const METAL_MELLUM_MAX_CONTEXT_LIMIT: u32 = 131_072;
@@ -815,8 +817,8 @@ pub(crate) fn check_mellum_backend(
 pub(crate) enum InklingMetalSelection {
     /// Explicit `FIFI_INKLING2_MINI_METAL=1` opt-in.
     ExplicitOptIn,
-    /// Automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 32,768`
-    /// context, qualified Inkling 2 Mini safetensors format and geometry).
+    /// Automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 262,144`
+    /// context with F16 KV, qualified Inkling 2 Mini safetensors format and geometry).
     QualifiedM4MaxDefault,
     /// Explicit `FIFI_INKLING2_MINI_METAL=0` rollback to the existing MLX backend.
     ExplicitRollback,
@@ -917,7 +919,7 @@ pub(crate) fn is_qualified_inkling2_mini_safetensors(model_dir: &Path) -> bool {
 /// - `FIFI_INKLING2_MINI_METAL=0`: explicit rollback to the existing MLX backend on all hardware
 ///   and contexts.
 /// - Unset/empty: promote to native Metal automatically only when `native-metal` is compiled,
-///   `effective_context_limit <= 32_768`, the checkpoint is a qualified Inkling 2 Mini
+///   `effective_context_limit <= 262_144`, the checkpoint is a qualified Inkling 2 Mini
 ///   safetensors directory with supported geometry, and the host matches the qualified Apple
 ///   M4 Max profile (`>= 28 GiB` working set). All other configurations retain the existing
 ///   compatible backend unchanged.
@@ -942,7 +944,7 @@ pub(crate) fn resolve_inkling2_mini_metal_selection(
             }
             if effective_context_limit > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT {
                 return Ok(InklingMetalSelection::FallbackMlx(
-                    "context above 32,768 requires explicit FIFI_INKLING2_MINI_METAL=1",
+                    "context above 262,144 requires explicit FIFI_INKLING2_MINI_METAL=1",
                 ));
             }
             if !is_qualified_safetensors {
@@ -1029,7 +1031,7 @@ pub(crate) fn inkling2_mini_metal_selected_from_env() -> Result<bool, EngError> 
 /// - `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0`: explicit rollback -> disabled (`false`).
 /// - `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=1`: explicit opt-in -> enabled (`true`).
 /// - Unset/empty: default-ON (`true`) ONLY within the qualified Apple M4 Max (`>= 28 GiB` working
-///   set) and `context_limit <= 32,768` envelope; disabled (`false`) outside that envelope.
+///   set) and `context_limit <= 262,144` envelope; disabled (`false`) outside that envelope.
 /// - Any other non-empty env value returns [`EngError::BadRequest`].
 pub(crate) fn resolve_inkling2_mini_metal_prefix_reuse(
     use_metal: bool,
@@ -1395,11 +1397,14 @@ mod tests {
         let m4_mini = Some(("Apple M4", 16usize << 30));
         let m3_max = Some(("Apple M3 Max", 36usize << 30));
 
-        // 1. Qualified safetensors + M4 Max >= 28 GiB + context <= 32,768 -> default-on when unset/empty.
+        // 1. Qualified safetensors + M4 Max >= 28 GiB + context <= 262,144 -> default-on when unset/empty.
         for (label, flag, ctx, dev) in [
             ("unset 1K M4 Max 31G", None, 1_024, m4_max),
             ("empty 32K M4 Max 31G", Some(""), 32_768, m4_max),
-            ("unset 32K M4 Max 28G", None, 32_768, m4_max_28g),
+            ("unset 64K M4 Max 31G", None, 65_536, m4_max),
+            ("unset 128K M4 Max 31G", None, 131_072, m4_max),
+            ("unset 256K M4 Max 31G", None, 262_144, m4_max),
+            ("unset 256K M4 Max 28G", None, 262_144, m4_max_28g),
         ] {
             let sel =
                 resolve_inkling2_mini_metal_selection(true, flag, true, ctx, dev).expect(label);
@@ -1409,6 +1414,7 @@ mod tests {
 
         // 2. Explicit FIFI_INKLING2_MINI_METAL=0 rolls back to MLX on all profiles and builds.
         for (native, ctx, dev) in [
+            (true, 262_144, m4_max),
             (true, 32_768, m4_max),
             (true, 1_024, m4_max),
             (false, 32_768, None),
@@ -1419,11 +1425,16 @@ mod tests {
             assert!(!sel.use_metal());
         }
 
-        // 3. Explicit FIFI_INKLING2_MINI_METAL=1 opts in on supported native-metal builds (incl. >32K / other SKUs),
+        // 3. Explicit FIFI_INKLING2_MINI_METAL=1 opts in on supported native-metal builds (incl. >256K / other SKUs),
         //    and refuses when native-metal is not compiled.
         assert_eq!(
+            resolve_inkling2_mini_metal_selection(true, Some("1"), true, 524_288, m4_max)
+                .expect("opt-in 512K"),
+            InklingMetalSelection::ExplicitOptIn
+        );
+        assert_eq!(
             resolve_inkling2_mini_metal_selection(true, Some("1"), true, 65_536, m4_mini)
-                .expect("opt-in 64K"),
+                .expect("opt-in 64K non-M4-Max"),
             InklingMetalSelection::ExplicitOptIn
         );
         assert_eq!(
@@ -1440,12 +1451,12 @@ mod tests {
             resolve_inkling2_mini_metal_selection(true, Some("yes"), true, 32_768, m4_max).is_err()
         );
 
-        // 5. Guardrails: non-Metal build, context > 32,768, unsupported format/geometry,
+        // 5. Guardrails: non-Metal build, context > 262,144, unsupported format/geometry,
         //    working set < 28 GiB, non-M4-Max SKU, or missing device retain existing MLX default.
         for (label, native, qualified_sf, ctx, dev) in [
             ("non-metal build", false, true, 32_768, m4_max),
-            ("context 32,769", true, true, 32_769, m4_max),
-            ("context 65,536", true, true, 65_536, m4_max),
+            ("context 262,145", true, true, 262_145, m4_max),
+            ("context 524,288", true, true, 524_288, m4_max),
             (
                 "unsupported format or geometry",
                 true,
@@ -2004,10 +2015,14 @@ mod tests {
         let m4_max_small = Some(("Apple M4 Max", 24usize << 30));
         let m3_max = Some(("Apple M3 Max", 36usize << 30));
 
-        // Qualified M4 Max + <= 32K + env unset/empty -> default-ON when prefix_reuse: true.
+        // Qualified M4 Max + <= 256K + env unset/empty -> default-ON when prefix_reuse: true.
         assert!(
             resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_768, m4_max).unwrap(),
             "qualified M4 Max <= 32K defaults ON"
+        );
+        assert!(
+            resolve_inkling2_mini_metal_prefix_reuse(true, None, 262_144, m4_max).unwrap(),
+            "qualified M4 Max <= 256K defaults ON"
         );
         assert!(
             resolve_inkling2_mini_metal_prefix_reuse(true, Some(""), 4_096, m4_max).unwrap(),
@@ -2016,24 +2031,24 @@ mod tests {
 
         // Explicit rollback (env=0) disables even inside qualified envelope.
         assert!(
-            !resolve_inkling2_mini_metal_prefix_reuse(true, Some("0"), 32_768, m4_max).unwrap(),
+            !resolve_inkling2_mini_metal_prefix_reuse(true, Some("0"), 262_144, m4_max).unwrap(),
             "FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0 must disable"
         );
 
-        // Explicit opt-in (env=1) enables whenever Metal is selected (including > 32K or other SKUs).
+        // Explicit opt-in (env=1) enables whenever Metal is selected (including > 256K or other SKUs).
         assert!(
-            resolve_inkling2_mini_metal_prefix_reuse(true, Some("1"), 65_536, m4_max).unwrap(),
-            "env=1 opts in above 32K"
+            resolve_inkling2_mini_metal_prefix_reuse(true, Some("1"), 524_288, m4_max).unwrap(),
+            "env=1 opts in above 256K"
         );
         assert!(
             resolve_inkling2_mini_metal_prefix_reuse(true, Some("1"), 32_768, m3_max).unwrap(),
             "env=1 opts in on non-M4-Max SKU"
         );
 
-        // Outside qualified envelope (context > 32K, < 28 GiB working set, or other SKU) + unset -> disabled.
+        // Outside qualified envelope (context > 256K, < 28 GiB working set, or other SKU) + unset -> disabled.
         assert!(
-            !resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_769, m4_max).unwrap(),
-            "above 32K context stays opt-in when env unset"
+            !resolve_inkling2_mini_metal_prefix_reuse(true, None, 262_145, m4_max).unwrap(),
+            "above 256K context stays opt-in when env unset"
         );
         assert!(
             !resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_768, m4_max_small).unwrap(),
