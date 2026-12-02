@@ -28,6 +28,69 @@ const ENV_PREFILL_BUDGET_MIB_PER_K: &str = "FIFI_MOE_EVICT_PREFILL_BUDGET_MIB_PE
 const ENV_MAX_PCT: &str = "FIFI_MOE_EVICT_MAX_PCT";
 const ENV_MAX_LAYERS_PCT: &str = "FIFI_MOE_EVICT_MAX_LAYERS_PCT";
 const ENV_USE_MAILBOX: &str = "FIFI_MOE_EVICT_MAILBOX";
+const ENV_POLICY: &str = "FIFI_MOE_EVICT_POLICY";
+const ENV_SWAP_MIN_DWELL: &str = "FIFI_MOE_EVICT_SWAP_MIN_DWELL";
+const ENV_SWAP_RATIO: &str = "FIFI_MOE_EVICT_SWAP_RATIO";
+const ENV_MAX_SWAPS: &str = "FIFI_MOE_EVICT_MAX_SWAPS";
+
+/// Default minimum dwell epochs before an expert participates in a zero-net-VRAM swap.
+pub(crate) const DEFAULT_MIN_SWAP_DWELL_EPOCHS: u64 = 2;
+/// Default hysteresis advantage ratio (`1.5x`) required to promote an evicted expert over a
+/// resident expert in-place.
+pub(crate) const DEFAULT_SWAP_HYSTERESIS_RATIO: f64 = 1.5;
+/// Default payback horizon (in epochs) over which `CostAware` requires avoided PCIe reload bytes
+/// to strictly exceed the 1x promotion transfer cost.
+pub(crate) const DEFAULT_SWAP_PAYBACK_EPOCHS: f64 = 4.0;
+/// Default cap on in-place slot swaps per compacted layer per heat epoch.
+pub(crate) const DEFAULT_MAX_SWAPS_PER_LAYER_PER_EPOCH: usize = 4;
+
+/// Residency replacement policy for already-compacted layers (`FIFI_MOE_EVICT_POLICY`).
+///
+/// Default is [`Self::Static`] (no runtime slot replacement; preserves existing behavior until
+/// adaptive replacement is qualified). Non-static policies perform zero-net-VRAM in-place slot
+/// swaps inside already-compacted [`ExpertBank`]s without allocating VRAM or invalidating graphs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MoeEvictPolicy {
+    /// Keep initial compacted residency until pressure eviction or idle slack restoration.
+    #[default]
+    Static,
+    /// Promote most recently accessed evicted experts over stalest resident experts.
+    Lru,
+    /// Promote highest decayed token-frequency (`decode_ema + prefill_ema`) evicted experts.
+    DecayedLfu,
+    /// Separate prefill vs. decode demand (empirical chunk presence during prefill; decode EMA
+    /// during decode).
+    PhaseAware,
+    /// Promote only when expected avoided PCIe transfer bytes over `swap_payback_epochs` strictly
+    /// exceed the 1x promotion transfer cost, combining phase-aware empirical chunk probability
+    /// and recent decode reload rate.
+    CostAware,
+}
+
+impl MoeEvictPolicy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Lru => "lru",
+            Self::DecayedLfu => "decayed_lfu",
+            Self::PhaseAware => "phase_aware",
+            Self::CostAware => "cost_aware",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "static" => Ok(Self::Static),
+            "lru" => Ok(Self::Lru),
+            "decayed_lfu" | "lfu" => Ok(Self::DecayedLfu),
+            "phase_aware" | "phase" => Ok(Self::PhaseAware),
+            "cost_aware" | "cost" => Ok(Self::CostAware),
+            other => Err(bad_request(format!(
+                "{ENV_POLICY}={other:?} is invalid (use static, lru, decayed_lfu, phase_aware, or cost_aware)"
+            ))),
+        }
+    }
+}
 
 /// Default decode reload latency budget (`150 us/token` = `0.15 ms/token`).
 pub(crate) const DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN: f64 = 150.0;
@@ -101,6 +164,18 @@ pub(crate) struct MoeEvictConfig {
     /// `n == 1` misses execute through the bit-exact GPU `Q8_1` single-pass combine path instead
     /// of CPU `Q8g` (~`5e-4` FP16 scale divergence) + split `tiered_wait_add`.
     pub(crate) use_mailbox: bool,
+    /// Adaptive zero-net-VRAM replacement policy inside already-compacted layers (default `Static`).
+    pub(crate) policy: MoeEvictPolicy,
+    /// Minimum dwell epochs since last migration/swap before an expert can be swapped again.
+    pub(crate) min_swap_dwell_epochs: u64,
+    /// Hysteresis multiplier (`>= 1.0`) by which a promoted expert's score must exceed the
+    /// displaced resident expert's score.
+    pub(crate) swap_hysteresis_ratio: f64,
+    /// Payback horizon (in epochs) over which `CostAware` requires avoided reload bytes to exceed
+    /// the 1x promotion cost.
+    pub(crate) swap_payback_epochs: f64,
+    /// Maximum in-place swaps permitted per compacted layer on any single heat epoch.
+    pub(crate) max_swaps_per_layer_per_epoch: usize,
 }
 
 impl Default for MoeEvictConfig {
@@ -120,6 +195,11 @@ impl Default for MoeEvictConfig {
             nominal_pcie_gb_s: 16.0,
             pcie_ewma_alpha: DEFAULT_PCIE_EWMA_ALPHA,
             use_mailbox: false,
+            policy: MoeEvictPolicy::Static,
+            min_swap_dwell_epochs: DEFAULT_MIN_SWAP_DWELL_EPOCHS,
+            swap_hysteresis_ratio: DEFAULT_SWAP_HYSTERESIS_RATIO,
+            swap_payback_epochs: DEFAULT_SWAP_PAYBACK_EPOCHS,
+            max_swaps_per_layer_per_epoch: DEFAULT_MAX_SWAPS_PER_LAYER_PER_EPOCH,
         }
     }
 }
@@ -136,13 +216,17 @@ impl MoeEvictConfig {
                 }
             }
         };
-        Self::parse_env_all(
+        Self::parse_env_full(
             read(ENV_EVICT_ENABLE)?.as_deref(),
             read(ENV_DECODE_BUDGET_US)?.as_deref(),
             read(ENV_PREFILL_BUDGET_MIB_PER_K)?.as_deref(),
             read(ENV_MAX_PCT)?.as_deref(),
             read(ENV_MAX_LAYERS_PCT)?.as_deref(),
             read(ENV_USE_MAILBOX)?.as_deref(),
+            read(ENV_POLICY)?.as_deref(),
+            read(ENV_SWAP_MIN_DWELL)?.as_deref(),
+            read(ENV_SWAP_RATIO)?.as_deref(),
+            read(ENV_MAX_SWAPS)?.as_deref(),
         )
     }
 
@@ -171,6 +255,33 @@ impl MoeEvictConfig {
         max_pct: Option<&str>,
         max_layers_pct: Option<&str>,
         use_mailbox: Option<&str>,
+    ) -> Result<Self, EngError> {
+        Self::parse_env_full(
+            enable,
+            decode_budget_us,
+            prefill_budget_mib,
+            max_pct,
+            max_layers_pct,
+            use_mailbox,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn parse_env_full(
+        enable: Option<&str>,
+        decode_budget_us: Option<&str>,
+        prefill_budget_mib: Option<&str>,
+        max_pct: Option<&str>,
+        max_layers_pct: Option<&str>,
+        use_mailbox: Option<&str>,
+        policy: Option<&str>,
+        swap_min_dwell: Option<&str>,
+        swap_ratio: Option<&str>,
+        max_swaps: Option<&str>,
     ) -> Result<Self, EngError> {
         let mut cfg = Self::default();
         if let Some(raw) = enable {
@@ -239,6 +350,27 @@ impl MoeEvictConfig {
                 }
             }
         }
+        if let Some(raw) = policy {
+            cfg.policy = MoeEvictPolicy::parse(raw)?;
+        }
+        if let Some(raw) = swap_min_dwell {
+            let v: u64 = raw.trim().parse().map_err(|_| {
+                bad_request(format!("{ENV_SWAP_MIN_DWELL}={raw:?} is not a u64"))
+            })?;
+            cfg.min_swap_dwell_epochs = v;
+        }
+        if let Some(raw) = swap_ratio {
+            let v: f64 = raw.trim().parse().map_err(|_| {
+                bad_request(format!("{ENV_SWAP_RATIO}={raw:?} is not a float"))
+            })?;
+            cfg.swap_hysteresis_ratio = v;
+        }
+        if let Some(raw) = max_swaps {
+            let v: usize = raw.trim().parse().map_err(|_| {
+                bad_request(format!("{ENV_MAX_SWAPS}={raw:?} is not a usize"))
+            })?;
+            cfg.max_swaps_per_layer_per_epoch = v;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -289,6 +421,18 @@ impl MoeEvictConfig {
             return Err(bad_request(format!(
                 "pcie_ewma_alpha ({}) must be in (0.0, 1.0]",
                 self.pcie_ewma_alpha
+            )));
+        }
+        if !self.swap_hysteresis_ratio.is_finite() || self.swap_hysteresis_ratio < 1.0 {
+            return Err(bad_request(format!(
+                "swap_hysteresis_ratio ({}) must be finite and >= 1.0",
+                self.swap_hysteresis_ratio
+            )));
+        }
+        if !self.swap_payback_epochs.is_finite() || self.swap_payback_epochs <= 0.0 {
+            return Err(bad_request(format!(
+                "swap_payback_epochs ({}) must be finite and > 0.0",
+                self.swap_payback_epochs
             )));
         }
         Ok(())
@@ -374,6 +518,30 @@ impl EvictPlan {
     }
 }
 
+/// One zero-net-VRAM in-place expert replacement inside an already-compacted layer: evict
+/// resident `evict_expert` and load `promote_expert` directly into its freed bank slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpertSwap {
+    pub(crate) layer: usize,
+    pub(crate) evict_expert: usize,
+    pub(crate) promote_expert: usize,
+    pub(crate) bytes: u64,
+}
+
+/// Zero-net-VRAM in-place rebalancing plan produced by [`MoeEvictController::plan_rebalance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RebalancePlan {
+    pub(crate) epoch: u64,
+    pub(crate) swaps: Vec<ExpertSwap>,
+    pub(crate) total_swap_bytes: u64,
+}
+
+impl RebalancePlan {
+    pub(crate) fn is_noop(&self) -> bool {
+        self.swaps.is_empty()
+    }
+}
+
 /// Portable status snapshot suitable for `/metrics` and qualification reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct MoeEvictReport {
@@ -388,6 +556,8 @@ pub(crate) struct MoeEvictReport {
     pub(crate) observed_pcie_gb_s: f64,
     pub(crate) evictions_committed_total: u64,
     pub(crate) restorations_committed_total: u64,
+    pub(crate) swaps_committed_total: u64,
+    pub(crate) swap_bytes_total: u64,
     pub(crate) physical_reloads_total: u64,
     pub(crate) physical_reload_bytes_total: u64,
     pub(crate) physical_reload_us_total: u64,
@@ -415,6 +585,8 @@ pub(crate) struct MoeEvictController {
     projected_prefill_bytes_per_k_tok: u64,
     evictions_committed_total: u64,
     restorations_committed_total: u64,
+    swaps_committed_total: u64,
+    swap_bytes_total: u64,
     physical_reloads_total: u64,
     physical_reload_bytes_total: u64,
     physical_reload_us_total: u64,
@@ -463,6 +635,8 @@ impl MoeEvictController {
             projected_prefill_bytes_per_k_tok: 0,
             evictions_committed_total: 0,
             restorations_committed_total: 0,
+            swaps_committed_total: 0,
+            swap_bytes_total: 0,
             physical_reloads_total: 0,
             physical_reload_bytes_total: 0,
             physical_reload_us_total: 0,
@@ -593,6 +767,13 @@ impl MoeEvictController {
     /// `record_physical_reload(bytes, 0)` enqueue, without double-counting reload count or bytes.
     pub(crate) fn record_pcie_timing_sample(&mut self, bytes: u64, elapsed_us: u64) {
         self.physical_reload_us_total = self.physical_reload_us_total.saturating_add(elapsed_us);
+        self.record_pcie_bandwidth_sample(bytes, elapsed_us);
+    }
+
+    /// Updates the EWMA PCIe bandwidth estimator from an observed H2D transfer (e.g. an in-place
+    /// slot swap) without incrementing `physical_reloads_total` or `physical_reload_bytes_total`,
+    /// keeping reload and swap byte counters strictly disjoint.
+    pub(crate) fn record_pcie_bandwidth_sample(&mut self, bytes: u64, elapsed_us: u64) {
         if bytes == 0 || elapsed_us == 0 {
             return;
         }
@@ -1254,6 +1435,215 @@ impl MoeEvictController {
         }
     }
 
+    /// Plans zero-net-VRAM in-place expert replacements (`evict_expert` <-> `promote_expert`)
+    /// inside already-compacted layers under `self.cfg.policy`.
+    ///
+    /// Preserves exact resident slot count and reclaimed VRAM in every layer, enforces dwell
+    /// hysteresis (`min_swap_dwell_epochs`), advantage hysteresis (`swap_hysteresis_ratio`),
+    /// per-layer swap cap (`max_swaps_per_layer_per_epoch`), and (for [`MoeEvictPolicy::CostAware`])
+    /// strict payback over `swap_payback_epochs` against the 1x promotion transfer cost.
+    pub(crate) fn plan_rebalance(
+        &self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+    ) -> RebalancePlan {
+        let epoch = heat.epochs_ingested();
+        let heat_geom = heat.geometry();
+        if !self.cfg.enabled
+            || self.cfg.policy == MoeEvictPolicy::Static
+            || self.gross_evicted_bytes == 0
+            || self.cfg.max_swaps_per_layer_per_epoch == 0
+            || epoch == 0
+            || heat_geom.layers != self.geom.layers
+            || heat_geom.experts_per_layer != self.geom.experts_per_layer
+        {
+            return RebalancePlan {
+                epoch,
+                swaps: Vec::new(),
+                total_swap_bytes: 0,
+            };
+        }
+
+        let e = self.geom.experts_per_layer;
+        let decay_norm = f64::from(1.0 - heat.config().epoch_ema_decay).max(1e-6);
+        let decode_epoch_steps = heat.config().epoch_steps.max(1) as f64;
+        let dec_tokens = heat.decode_tokens();
+        let score_of = |layer: usize, flat: usize| -> (f64, f64) {
+            let dec_ema = f64::from(heat.decode_ema()[flat]) * decay_norm;
+            let pre_ema = f64::from(heat.prefill_ema()[flat]) * decay_norm;
+            let pre_chunk = heat.empirical_prefill_chunk_prob(flat);
+            let layer_mult = if dec_tokens > 0 {
+                (heat.layer_decode_tokens()[layer] as f64 / dec_tokens as f64).max(1.0)
+            } else {
+                1.0
+            };
+            // Unclamped expected decode reloads per epoch (every decode hit reloads `expert_bytes`).
+            let dec_reloads_per_epoch = dec_ema * layer_mult * decode_epoch_steps;
+            match self.cfg.policy {
+                MoeEvictPolicy::Static => (0.0, 0.0),
+                MoeEvictPolicy::Lru => {
+                    let last = heat.last_seen_epoch(flat) as f64;
+                    (last, dec_ema + pre_ema)
+                }
+                MoeEvictPolicy::DecayedLfu => (dec_ema + pre_ema, pre_chunk),
+                MoeEvictPolicy::PhaseAware => {
+                    if is_prefill {
+                        (pre_chunk + 0.05 * pre_ema, dec_ema)
+                    } else {
+                        (dec_ema * layer_mult + 0.1 * pre_chunk, pre_ema)
+                    }
+                }
+                MoeEvictPolicy::CostAware => {
+                    // Expected reloads per epoch in units of `expert_bytes`:
+                    // - Prefill epoch: empirical chunk-hit probability + weighted decode contribution.
+                    // - Decode epoch: unclamped expected decode reloads/epoch + weighted prefill contribution.
+                    let expected_reloads_per_epoch = if is_prefill {
+                        pre_chunk + 0.25 * dec_reloads_per_epoch
+                    } else {
+                        dec_reloads_per_epoch + 0.25 * pre_chunk
+                    };
+                    (expected_reloads_per_epoch, dec_ema + pre_ema)
+                }
+            }
+        };
+
+        let mut swaps = Vec::new();
+        let mut total_swap_bytes = 0u64;
+        for layer in 0..self.geom.layers {
+            let evicted_in_layer = self.layer_evicted_count[layer];
+            if evicted_in_layer == 0 || evicted_in_layer >= e {
+                continue;
+            }
+            let bytes = self.layer_expert_bytes[layer];
+            let mut resident: Vec<(usize, f64, f64)> = Vec::new();
+            let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
+            for expert in 0..e {
+                let flat = layer * e + expert;
+                let dwell_ok = self.last_transition_epoch[flat]
+                    .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+                if !dwell_ok {
+                    continue;
+                }
+                let (primary, tie) = score_of(layer, flat);
+                if self.evicted[flat] {
+                    if primary > 0.0 {
+                        evicted.push((expert, primary, tie));
+                    }
+                } else {
+                    resident.push((expert, primary, tie));
+                }
+            }
+            if resident.is_empty() || evicted.is_empty() {
+                continue;
+            }
+            // Sort resident coldest-first, evicted hottest-first (deterministic tie-break by id).
+            resident.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            evicted.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let cap = resident
+                .len()
+                .min(evicted.len())
+                .min(self.cfg.max_swaps_per_layer_per_epoch);
+            for i in 0..cap {
+                let (cold_e, cold_s, _) = resident[i];
+                let (hot_e, hot_s, _) = evicted[i];
+                if hot_s <= cold_s {
+                    break;
+                }
+                let advantage_ok = match self.cfg.policy {
+                    MoeEvictPolicy::Lru => {
+                        // Require hot expert to be strictly more recent by at least 1 epoch.
+                        hot_s >= cold_s + 1.0
+                    }
+                    MoeEvictPolicy::CostAware => {
+                        let ratio_ok = if cold_s > 0.0 {
+                            hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
+                        } else {
+                            hot_s > 0.0
+                        };
+                        let payback_ok =
+                            (hot_s - cold_s) * self.cfg.swap_payback_epochs > 1.0;
+                        ratio_ok && payback_ok
+                    }
+                    MoeEvictPolicy::DecayedLfu | MoeEvictPolicy::PhaseAware => {
+                        if cold_s > 0.0 {
+                            hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
+                        } else {
+                            hot_s > 0.0
+                        }
+                    }
+                    MoeEvictPolicy::Static => false,
+                };
+                if !advantage_ok {
+                    break;
+                }
+                swaps.push(ExpertSwap {
+                    layer,
+                    evict_expert: cold_e,
+                    promote_expert: hot_e,
+                    bytes,
+                });
+                total_swap_bytes = total_swap_bytes.saturating_add(bytes);
+            }
+        }
+        RebalancePlan {
+            epoch,
+            swaps,
+            total_swap_bytes,
+        }
+    }
+
+    /// Commits a subset or full set of zero-net-VRAM swaps after in-place GPU slot writes succeed.
+    pub(crate) fn commit_rebalance(
+        &mut self,
+        plan: &RebalancePlan,
+        heat: &MoeHeatEpochTracker,
+        prefill_chunk_tokens: usize,
+    ) {
+        let e = self.geom.experts_per_layer;
+        let mut committed = 0u64;
+        for swap in &plan.swaps {
+            if swap.layer >= self.geom.layers
+                || swap.evict_expert >= e
+                || swap.promote_expert >= e
+                || swap.evict_expert == swap.promote_expert
+            {
+                continue;
+            }
+            let flat_evict = swap.layer * e + swap.evict_expert;
+            let flat_promote = swap.layer * e + swap.promote_expert;
+            if !self.evicted[flat_evict] && self.evicted[flat_promote] {
+                self.evicted[flat_evict] = true;
+                self.evicted[flat_promote] = false;
+                self.last_transition_epoch[flat_evict] = Some(plan.epoch);
+                self.last_transition_epoch[flat_promote] = Some(plan.epoch);
+                self.swaps_committed_total = self.swaps_committed_total.saturating_add(1);
+                self.swap_bytes_total = self
+                    .swap_bytes_total
+                    .saturating_add(self.layer_expert_bytes[swap.layer]);
+                committed += 1;
+            }
+        }
+        if committed > 0 && self.gross_evicted_bytes > 0 {
+            let heat_geom = heat.geometry();
+            if heat_geom.layers == self.geom.layers
+                && heat_geom.experts_per_layer == self.geom.experts_per_layer
+            {
+                let chunk = prefill_chunk_tokens.max(1);
+                let (dec_us, pre_bytes) = self.current_evicted_totals(heat, chunk);
+                self.projected_decode_reload_us_per_tok = dec_us;
+                self.projected_prefill_bytes_per_k_tok = pre_bytes;
+            }
+        }
+    }
+
     /// Returns a portable telemetry snapshot of current physical eviction state.
     pub(crate) fn report(&self) -> MoeEvictReport {
         let evicted_experts: u64 = self.layer_evicted_count.iter().map(|&c| c as u64).sum();
@@ -1273,6 +1663,8 @@ impl MoeEvictController {
             observed_pcie_gb_s: self.observed_pcie_gb_s,
             evictions_committed_total: self.evictions_committed_total,
             restorations_committed_total: self.restorations_committed_total,
+            swaps_committed_total: self.swaps_committed_total,
+            swap_bytes_total: self.swap_bytes_total,
             physical_reloads_total: self.physical_reloads_total,
             physical_reload_bytes_total: self.physical_reload_bytes_total,
             physical_reload_us_total: self.physical_reload_us_total,
@@ -2009,5 +2401,317 @@ mod tests {
             "20 GB/s sample must nudge EWMA above default {gb_before} GB/s (got {})",
             after.observed_pcie_gb_s
         );
+    }
+
+    #[test]
+    fn adaptive_policy_env_parsing_fails_closed_and_defaults_to_static() {
+        let def = MoeEvictConfig::parse_env_full(
+            None, None, None, None, None, None, None, None, None, None,
+        )
+        .expect("default");
+        assert_eq!(def.policy, MoeEvictPolicy::Static);
+        assert_eq!(def.policy.as_str(), "static");
+        for (raw, expected) in [
+            ("static", MoeEvictPolicy::Static),
+            ("lru", MoeEvictPolicy::Lru),
+            ("decayed_lfu", MoeEvictPolicy::DecayedLfu),
+            ("phase_aware", MoeEvictPolicy::PhaseAware),
+            ("cost_aware", MoeEvictPolicy::CostAware),
+        ] {
+            let parsed = MoeEvictConfig::parse_env_full(
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(raw),
+                Some("2"),
+                Some("1.5"),
+                Some("4"),
+            )
+            .expect("valid policy");
+            assert_eq!(parsed.policy, expected);
+        }
+        assert!(
+            MoeEvictConfig::parse_env_full(
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("bogus_policy"),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            MoeEvictConfig::parse_env_full(
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("cost_aware"),
+                None,
+                Some("0.5"),
+                None,
+            )
+            .is_err()
+        );
+        for (dwell, ratio, max_swaps) in [
+            (Some("bad"), None, None),
+            (None, Some("NaN"), None),
+            (None, Some("inf"), None),
+            (None, None, Some("-1")),
+        ] {
+            assert!(
+                MoeEvictConfig::parse_env_full(
+                    Some("1"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("cost_aware"),
+                    dwell,
+                    ratio,
+                    max_swaps,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_policies_cut_pcie_traffic_under_working_set_shift_and_reject_transient_noise() {
+        // Replay a multi-phase routing trace across all 5 policies at identical compacted VRAM
+        // budget (8/32 experts evicted per layer = 25% compacted):
+        // - Warmup (4 epochs): [0..24) hot, [24..32) cold -> initial compaction evicts [24..32).
+        // - Working-set shift (24 prefill chunks): [0..16) + [24..32) hot; [16..24) cold.
+        // - Transient noise burst (1 chunk): evicted expert 16 gets a single 1-chunk spike;
+        //   CostAware payback gating must reject promoting it (avoiding transient thrashing).
+        let (layers, n_experts, top_k) = (2usize, 32usize, 8usize);
+        let expert_bytes = 2u64 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
+
+        let replay = |policy: MoeEvictPolicy| -> (u64, u64, u64, u64) {
+            let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+            let cfg = MoeEvictConfig {
+                enabled: true,
+                policy,
+                max_evict_pct: 25,
+                max_evicted_layers_pct: 100,
+                decode_reload_budget_us_per_token: 2_000.0,
+                prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+                min_epochs_before_evict: 1,
+                min_evict_dwell_epochs: 0,
+                min_resident_dwell_epochs: 0,
+                staging_reserve_bytes: 0,
+                min_swap_dwell_epochs: 2,
+                swap_hysteresis_ratio: 1.5,
+                swap_payback_epochs: 4.0,
+                max_swaps_per_layer_per_epoch: 4,
+                ..MoeEvictConfig::default()
+            };
+            let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+
+            // Warmup: [0..24) hot, [24..32) cold -> initial static compaction evicts [24..32).
+            let mut warm_pre = vec![0u32; layers * n_experts];
+            for l in 0..layers {
+                for e in 0..24 {
+                    warm_pre[l * n_experts + e] = 64;
+                }
+            }
+            for _ in 0..4 {
+                heat.ingest_epoch_deltas(&vec![0u32; layers * n_experts], &warm_pre);
+            }
+            let init_plan = ctrl.plan(
+                &heat,
+                MemoryPressureDemand {
+                    deficit_bytes: (layers * 8) as u64 * expert_bytes,
+                    prefill_active: true,
+                    prefill_chunk_tokens: 512,
+                    ..Default::default()
+                },
+            );
+            ctrl.commit_plan_with_heat(&init_plan, &heat, 512);
+            assert_eq!(ctrl.report().evicted_experts, (layers * 8) as u64);
+
+            // Shifted workload (24 prefill chunks): [0..16) + [24..32) hot; [16..24) cold!
+            let mut shift_pre = vec![0u32; layers * n_experts];
+            for l in 0..layers {
+                for e in 0..16 {
+                    shift_pre[l * n_experts + e] = 64;
+                }
+                for e in 24..32 {
+                    shift_pre[l * n_experts + e] = 64;
+                }
+            }
+            let mut reload_bytes = 0u64;
+            let zeros = vec![0u32; layers * n_experts];
+            for _ in 0..24 {
+                // Charge physical staging reload for every evicted expert hit in this chunk.
+                for l in 0..layers {
+                    for e in 0..n_experts {
+                        if shift_pre[l * n_experts + e] > 0 && ctrl.is_evicted(l, e) {
+                            reload_bytes += expert_bytes;
+                        }
+                    }
+                }
+                heat.ingest_epoch_deltas(&zeros, &shift_pre);
+                let reb = ctrl.plan_rebalance(&heat, true);
+                if !reb.is_noop() {
+                    ctrl.commit_rebalance(&reb, &heat, 512);
+                }
+                // Zero-net-VRAM invariant: evicted count never changes on rebalance!
+                assert_eq!(ctrl.report().evicted_experts, (layers * 8) as u64);
+            }
+            // One-shot transient noise spike on now-evicted expert 16 (single chunk only).
+            let swaps_before_noise = ctrl.report().swaps_committed_total;
+            let mut noise_pre = shift_pre.clone();
+            for l in 0..layers {
+                noise_pre[l * n_experts + 16] = 8;
+            }
+            heat.ingest_epoch_deltas(&zeros, &noise_pre);
+            let noise_reb = ctrl.plan_rebalance(&heat, true);
+            if !noise_reb.is_noop() {
+                ctrl.commit_rebalance(&noise_reb, &heat, 512);
+            }
+            let noise_swaps = ctrl.report().swaps_committed_total - swaps_before_noise;
+            let rep = ctrl.report();
+            (reload_bytes, rep.swap_bytes_total, rep.swaps_committed_total, noise_swaps)
+        };
+
+        let (static_rel, static_swp, static_cnt, _) = replay(MoeEvictPolicy::Static);
+        let (lru_rel, lru_swp, _, _) = replay(MoeEvictPolicy::Lru);
+        let (lfu_rel, lfu_swp, _, _) = replay(MoeEvictPolicy::DecayedLfu);
+        let (phase_rel, phase_swp, _, _) = replay(MoeEvictPolicy::PhaseAware);
+        let (cost_rel, cost_swp, cost_cnt, cost_noise_swaps) = replay(MoeEvictPolicy::CostAware);
+
+        assert_eq!(static_cnt, 0);
+        assert_eq!(static_swp, 0);
+        assert!(cost_cnt > 0, "CostAware must adapt to sustained working-set shift");
+        assert_eq!(
+            cost_noise_swaps, 0,
+            "CostAware payback gating must reject 1-chunk transient noise spike"
+        );
+        for (name, rel, swp) in [
+            ("Lru", lru_rel, lru_swp),
+            ("DecayedLfu", lfu_rel, lfu_swp),
+            ("PhaseAware", phase_rel, phase_swp),
+            ("CostAware", cost_rel, cost_swp),
+        ] {
+            let total = rel + swp;
+            assert!(
+                total * 2 < static_rel,
+                "{name} total PCIe ({total}) must cut >50% vs Static ({static_rel})"
+            );
+        }
+        // CostAware & PhaseAware must beat Static by >70% on sustained working-set shift!
+        assert!(
+            (phase_rel + phase_swp) * 10 < static_rel * 3,
+            "PhaseAware ({}) must cut >70% vs Static ({static_rel})",
+            phase_rel + phase_swp
+        );
+        assert!(
+            (cost_rel + cost_swp) * 10 < static_rel * 3,
+            "CostAware ({}) must cut >70% vs Static ({static_rel})",
+            cost_rel + cost_swp
+        );
+    }
+
+    #[test]
+    fn cost_aware_decode_rebalance_distinguishes_high_vs_moderate_decode_rates_and_commit_guards() {
+        // Regression test for unclamped decode reload scoring: an evicted expert hit on 100% of
+        // decode tokens (~16 reloads/epoch) must displace a resident expert hit on ~7% of decode
+        // tokens (~1.12 reloads/epoch) rather than saturating both at 1.0!
+        let (layers, n_experts, top_k) = (1usize, 16usize, 4usize);
+        let expert_bytes = 2u64 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::CostAware,
+            max_evict_pct: 25,
+            max_evicted_layers_pct: 100,
+            decode_reload_budget_us_per_token: 20_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            staging_reserve_bytes: 0,
+            min_swap_dwell_epochs: 2,
+            swap_hysteresis_ratio: 1.5,
+            swap_payback_epochs: 4.0,
+            max_swaps_per_layer_per_epoch: 2,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+        let zeros = vec![0u32; n_experts];
+
+        // Warmup: [0..12) resident, [12..16) evicted.
+        let mut init_dec = vec![0u32; n_experts];
+        init_dec[..12].fill(16);
+        heat.ingest_epoch_deltas(&init_dec, &zeros);
+        let init_plan = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 4 * expert_bytes,
+                ..Default::default()
+            },
+        );
+        ctrl.commit_plan_with_heat(&init_plan, &heat, 512);
+        assert_eq!(ctrl.report().evicted_experts, 4);
+
+        // Shift decode workload across 8 epochs:
+        // - Resident experts [0..10): ~100% hit rate (100/100 tokens)
+        // - Resident experts [10..12): ~7% hit rate (7/100 tokens -> > 1/16, previously saturated!)
+        // - Evicted experts [12..14): ~100% hit rate (100/100 tokens)
+        let mut shift_dec = vec![0u32; n_experts];
+        shift_dec[..10].fill(100);
+        shift_dec[10..12].fill(7);
+        shift_dec[12..14].fill(100);
+        let mut total_swapped = 0usize;
+        for _ in 0..8 {
+            heat.ingest_epoch_deltas(&shift_dec, &zeros);
+            let reb = ctrl.plan_rebalance(&heat, false);
+            assert!(
+                reb.swaps.len() <= cfg.max_swaps_per_layer_per_epoch,
+                "must respect max_swaps_per_layer_per_epoch"
+            );
+            if !reb.is_noop() {
+                total_swapped += reb.swaps.len();
+                ctrl.commit_rebalance(&reb, &heat, 512);
+            }
+        }
+        assert!(total_swapped >= 2, "unclamped CostAware decode must promote [12..14) over 7%-hit [10..12)");
+        assert!(!ctrl.is_evicted(0, 12) && !ctrl.is_evicted(0, 13));
+        assert!(ctrl.is_evicted(0, 10) && ctrl.is_evicted(0, 11));
+        assert_eq!(ctrl.report().evicted_experts, 4);
+
+        // Verify commit_rebalance ignores OOB, self-swap, duplicate, and mismatched-geometry plans.
+        let before = ctrl.report();
+        let bad_plan = RebalancePlan {
+            epoch: heat.epochs_ingested(),
+            swaps: vec![
+                ExpertSwap { layer: 99, evict_expert: 0, promote_expert: 10, bytes: expert_bytes },
+                ExpertSwap { layer: 0, evict_expert: 0, promote_expert: 0, bytes: expert_bytes },
+                ExpertSwap { layer: 0, evict_expert: 10, promote_expert: 0, bytes: expert_bytes }, // reversed residency
+            ],
+            total_swap_bytes: 3 * expert_bytes,
+        };
+        ctrl.commit_rebalance(&bad_plan, &heat, 512);
+        assert_eq!(ctrl.report().swaps_committed_total, before.swaps_committed_total);
+        assert_eq!(ctrl.report().evicted_experts, 4);
+
+        // Mismatched geometry heat tracker returns noop cleanly without panicking.
+        let wrong_geom = MoeHeatGeometry::with_default_granule(2, 8, 2, expert_bytes, 10_880);
+        let wrong_heat = MoeHeatEpochTracker::new(wrong_geom, heat_cfg()).expect("wrong heat");
+        assert!(ctrl.plan_rebalance(&wrong_heat, false).is_noop());
     }
 }

@@ -712,9 +712,25 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(super) fn finish_moe_heat_step(&self, is_prefill: bool) -> Result<(), EngError> {
-        self.moe_heat
-            .as_ref()
-            .map_or(Ok(()), |h| h.on_step_end(&self.ctx, &self.stream, is_prefill))
+        let Some(heat) = self.moe_heat.as_ref() else {
+            return Ok(());
+        };
+        heat.on_step_end(&self.ctx, &self.stream, is_prefill)?;
+        if let Some(store) = self.expert_store.as_ref()
+            && store.adaptive_rebalance_enabled()
+            && let Some(res) = heat.with_epoch_tracker(|tracker| {
+                store.maybe_rebalance_in_place(
+                    &self.ctx,
+                    &self.stream,
+                    tracker,
+                    is_prefill,
+                    PREFILL_ROWS,
+                )
+            })
+        {
+            res?;
+        }
+        Ok(())
     }
 
     fn exec_decode_step(

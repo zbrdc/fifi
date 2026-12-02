@@ -481,6 +481,14 @@ pub(crate) struct MoeHeatEpochTracker {
     prefill_counts: Vec<u64>,
     decode_ema: Vec<f32>,
     prefill_ema: Vec<f32>,
+    /// Binary per-prefill-epoch presence EMA (`1.0` if expert was hit at least once in that
+    /// prefill epoch, decayed by `epoch_ema_decay` only on active prefill epochs). Captures
+    /// correlated empirical chunk-hit probability rather than only independent-token estimates.
+    prefill_chunk_ema: Vec<f32>,
+    /// 1-based `epochs_ingested` index when each expert was last selected in decode (`0` = never).
+    decode_last_epoch: Vec<u64>,
+    /// 1-based `epochs_ingested` index when each expert was last selected in prefill (`0` = never).
+    prefill_last_epoch: Vec<u64>,
     layer_decode_tokens: Vec<u64>,
     layer_prefill_tokens: Vec<u64>,
     decode_lookups: u64,
@@ -500,6 +508,9 @@ impl MoeHeatEpochTracker {
             prefill_counts: vec![0; total],
             decode_ema: vec![0.0; total],
             prefill_ema: vec![0.0; total],
+            prefill_chunk_ema: vec![0.0; total],
+            decode_last_epoch: vec![0; total],
+            prefill_last_epoch: vec![0; total],
             layer_decode_tokens: vec![0; geom.layers],
             layer_prefill_tokens: vec![0; geom.layers],
             decode_lookups: 0,
@@ -546,6 +557,31 @@ impl MoeHeatEpochTracker {
         &self.prefill_ema
     }
 
+    pub(crate) fn prefill_chunk_ema(&self) -> &[f32] {
+        &self.prefill_chunk_ema
+    }
+
+    /// Empirical probability (`[0.0, 1.0]`) that expert `flat` is needed at least once during a
+    /// recent prefill chunk, derived from its binary chunk-presence EMA.
+    pub(crate) fn empirical_prefill_chunk_prob(&self, flat: usize) -> f64 {
+        let ema = f64::from(self.prefill_chunk_ema[flat]);
+        (ema * f64::from(1.0 - self.cfg.epoch_ema_decay)).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn decode_last_epoch(&self) -> &[u64] {
+        &self.decode_last_epoch
+    }
+
+    pub(crate) fn prefill_last_epoch(&self) -> &[u64] {
+        &self.prefill_last_epoch
+    }
+
+    /// Most recent epoch (`1..=epochs_ingested`, or `0` if never hit) in which expert `flat`
+    /// was selected in either decode or prefill.
+    pub(crate) fn last_seen_epoch(&self, flat: usize) -> u64 {
+        self.decode_last_epoch[flat].max(self.prefill_last_epoch[flat])
+    }
+
     pub(crate) fn layer_decode_tokens(&self) -> &[u64] {
         &self.layer_decode_tokens
     }
@@ -577,6 +613,7 @@ impl MoeHeatEpochTracker {
         }
         let decay = self.cfg.epoch_ema_decay;
         let top_k = self.geom.top_k as u64;
+        let next_epoch = self.epochs_ingested.saturating_add(1);
         let mut any_activity = false;
 
         for layer in 0..layers {
@@ -600,6 +637,7 @@ impl MoeHeatEpochTracker {
                         let flat = base + e;
                         self.decode_counts[flat] += d;
                         self.decode_ema[flat] += (d as f32) * inv;
+                        self.decode_last_epoch[flat] = next_epoch;
                     }
                 }
             }
@@ -617,19 +655,24 @@ impl MoeHeatEpochTracker {
                 for v in &mut self.prefill_ema[base..base + experts] {
                     *v *= decay;
                 }
+                for v in &mut self.prefill_chunk_ema[base..base + experts] {
+                    *v *= decay;
+                }
                 for e in 0..experts {
                     let d = u64::from(prefill_deltas[base + e]);
                     if d > 0 {
                         let flat = base + e;
                         self.prefill_counts[flat] += d;
                         self.prefill_ema[flat] += (d as f32) * inv;
+                        self.prefill_chunk_ema[flat] += 1.0;
+                        self.prefill_last_epoch[flat] = next_epoch;
                     }
                 }
             }
         }
 
         if any_activity {
-            self.epochs_ingested += 1;
+            self.epochs_ingested = next_epoch;
         }
     }
 
@@ -1420,5 +1463,57 @@ mod tests {
         assert_eq!(epoch_rep.prefill_tokens, 4);
         assert_eq!(epoch_rep.decode_lookups, 10 * 8 * 2);
         assert_eq!(epoch_rep.prefill_lookups, 4 * 8 * 2);
+    }
+
+    #[test]
+    fn empirical_chunk_ema_and_last_seen_epochs_track_phases_independently() {
+        let geom = MoeHeatGeometry::with_default_granule(1, 8, 2, 1 << 20, 10_880);
+        let cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Gpu,
+            epoch_ema_decay: 0.5,
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut heat = MoeHeatEpochTracker::new(geom, cfg).expect("heat");
+        let zeros = vec![0u32; 8];
+
+        // Zero-activity epoch must not advance epochs_ingested or timestamps.
+        heat.ingest_epoch_deltas(&zeros, &zeros);
+        assert_eq!(heat.epochs_ingested(), 0);
+        assert_eq!(heat.last_seen_epoch(0), 0);
+
+        // Epoch 1: prefill hits expert 0 & 1.
+        let mut pre = vec![0u32; 8];
+        pre[0] = 10;
+        pre[1] = 10;
+        heat.ingest_epoch_deltas(&zeros, &pre);
+        assert_eq!(heat.epochs_ingested(), 1);
+        assert_eq!(heat.prefill_last_epoch()[0], 1);
+        assert_eq!(heat.decode_last_epoch()[0], 0);
+        let chunk_ema_after_1 = heat.prefill_chunk_ema()[0];
+        assert!((chunk_ema_after_1 - 1.0).abs() < 1e-6);
+
+        // Epoch 2: decode-only hits expert 2 -> must NOT decay prefill_chunk_ema!
+        let mut dec = vec![0u32; 8];
+        dec[2] = 4;
+        dec[3] = 4;
+        heat.ingest_epoch_deltas(&dec, &zeros);
+        assert_eq!(heat.epochs_ingested(), 2);
+        assert_eq!(heat.prefill_chunk_ema()[0], chunk_ema_after_1);
+        assert_eq!(heat.decode_last_epoch()[2], 2);
+        assert_eq!(heat.last_seen_epoch(2), 2);
+        assert_eq!(heat.last_seen_epoch(0), 1);
+
+        // Epoch 3: prefill hits expert 0 again (not 1) -> expert 0 rises, expert 1 decays by 0.5.
+        let mut pre2 = vec![0u32; 8];
+        pre2[0] = 10;
+        pre2[4] = 10;
+        heat.ingest_epoch_deltas(&zeros, &pre2);
+        assert_eq!(heat.epochs_ingested(), 3);
+        assert!((heat.prefill_chunk_ema()[0] - 1.5).abs() < 1e-6);
+        assert!((heat.prefill_chunk_ema()[1] - 0.5).abs() < 1e-6);
+        assert!((0.0..=1.0).contains(&heat.empirical_prefill_chunk_prob(0)));
+        assert_eq!(heat.prefill_last_epoch()[0], 3);
+        assert_eq!(heat.prefill_last_epoch()[1], 1);
     }
 }

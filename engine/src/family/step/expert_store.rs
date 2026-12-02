@@ -27,7 +27,7 @@ use crate::EngError;
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::moe_evict::{
     D2D_COMPACT_HEADROOM_BYTES, EvictPlan, MemoryPressureDemand, MoeEvictConfig,
-    MoeEvictController, MoeEvictReport,
+    MoeEvictController, MoeEvictPolicy, MoeEvictReport, RebalancePlan,
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, ExpertKernel, MappedRegion};
@@ -375,8 +375,8 @@ enum LayerResidency {
         bank: ExpertBank,
         /// Device `i32[n_experts]`: bank slot index for resident experts, `-1` for evicted.
         slot_row_dev: DeviceBuffer,
-        /// Host mirror of `slot_row_dev`.
-        expert_to_slot: Vec<i32>,
+        /// Host mirror of `slot_row_dev` (interior-mutable for zero-net-VRAM in-place swaps).
+        expert_to_slot: RefCell<Vec<i32>>,
     },
     /// Transient placeholder used ONLY while swapping/dropping in low-VRAM drop-then-reload mode.
     Empty,
@@ -500,6 +500,11 @@ pub(crate) struct CompactedExpertStore {
     region: Option<Arc<dyn MappedRegion>>,
     mailbox_armed: Cell<bool>,
     last_mailbox_seq: Cell<u64>,
+    last_rebalance_epoch: Cell<u64>,
+    /// Set if an in-place `slot_row_dev.write_at` ever fails after mutating `ExpertBank`,
+    /// forcing `disables_graph()` so CUDA-graphed Mailbox never routes against stale device slots.
+    slot_row_sync_failed: Cell<bool>,
+    adaptive_policy: bool,
     compacted_layers: usize,
     /// Temporary pinned and host scratch for restore/fallback uploads (avoids repeated allocations).
     transfer_pinned: RefCell<Option<PinnedBuf>>,
@@ -759,6 +764,9 @@ impl CompactedExpertStore {
             region,
             mailbox_armed: Cell::new(false),
             last_mailbox_seq: Cell::new(0),
+            last_rebalance_epoch: Cell::new(0),
+            slot_row_sync_failed: Cell::new(false),
+            adaptive_policy: cfg.policy != MoeEvictPolicy::Static,
             compacted_layers: 0,
             transfer_pinned: RefCell::new(None),
             transfer_host_buf: RefCell::new(Vec::new()),
@@ -851,11 +859,19 @@ impl CompactedExpertStore {
         )
     }
 
+    /// True when at least one layer is compacted AND an adaptive replacement policy
+    /// (`FIFI_MOE_EVICT_POLICY != static`) is configured. O(1) gate for per-step heat hooks so
+    /// default `Static` policy avoids extra epoch-tracker polling.
+    pub(crate) fn adaptive_rebalance_enabled(&self) -> bool {
+        self.compacted_layers > 0 && self.adaptive_policy
+    }
+
     /// True if single-token CUDA Graph capture must be disabled: any layer is compacted and the
     /// opt-in CPU `Mailbox` (`FIFI_MOE_EVICT_MAILBOX=1`) is not active (either disabled by default
-    /// for 0-ULP GPU-staged parity, or unavailable on sharded GGUF / unsupported devices).
+    /// for 0-ULP GPU-staged parity, unavailable on sharded GGUF / unsupported devices, or after a
+    /// device `slot_row_dev` sync error).
     pub(crate) fn disables_graph(&self) -> bool {
-        self.any_compacted() && self.mailbox.is_none()
+        (self.any_compacted() && self.mailbox.is_none()) || self.slot_row_sync_failed.get()
     }
 
     pub(crate) fn report(&self) -> MoeEvictReport {
@@ -991,6 +1007,146 @@ impl CompactedExpertStore {
         Ok(((shrink_cells, restored_bytes), partial_err))
     }
 
+    /// Performs zero-net-VRAM in-place expert slot swaps inside already-compacted layers when a
+    /// non-static replacement policy is enabled (`FIFI_MOE_EVICT_POLICY != static`) and a new heat
+    /// epoch has ingested.
+    ///
+    /// Instant O(1) no-op when `policy == Static`, no layers are compacted, or the current epoch
+    /// was already evaluated. Overwrites displaced resident slots directly via
+    /// `fill_bank_slot_from_file` and updates `slot_row_dev` in place — zero VRAM reallocation,
+    /// zero D2D copies, and zero CUDA Graph invalidations.
+    pub(crate) fn maybe_rebalance_in_place(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        prefill_chunk_tokens: usize,
+    ) -> Result<usize, EngError> {
+        if !self.any_compacted() {
+            return Ok(0);
+        }
+        let epoch = heat.epochs_ingested();
+        if epoch == 0 || epoch <= self.last_rebalance_epoch.get() {
+            return Ok(0);
+        }
+        let plan = {
+            let ctrl = self.controller.borrow();
+            if ctrl.config().policy == MoeEvictPolicy::Static {
+                self.last_rebalance_epoch.set(epoch);
+                return Ok(0);
+            }
+            ctrl.plan_rebalance(heat, is_prefill)
+        };
+        self.last_rebalance_epoch.set(epoch);
+        if plan.is_noop() {
+            return Ok(0);
+        }
+
+        // Wait for queued compute on `stream` and any async cold-stage DMA on `copy_stream`
+        // before mutating resident `ExpertBank` slots and `slot_row_dev` in place.
+        stream.synchronize()?;
+        self.finish_decode_after_sync(stream)?;
+        self.drain_cold_stages();
+
+        let mut by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, swap) in plan.swaps.iter().enumerate() {
+            if swap.layer < self.layers.len() {
+                by_layer.entry(swap.layer).or_default().push(idx);
+            }
+        }
+
+        let mut committed = Vec::new();
+        let mut first_err: Option<EngError> = None;
+        let mut total_h2d_bytes = 0u64;
+        let mut total_h2d_us = 0u64;
+
+        'layers: for (layer_idx, swap_indices) in by_layer {
+            let layer = &self.layers[layer_idx];
+            let LayerResidency::Compacted {
+                bank,
+                slot_row_dev,
+                expert_to_slot,
+            } = &layer.residency
+            else {
+                continue;
+            };
+            let mut slot_map = expert_to_slot.borrow_mut();
+            let mut layer_swaps = Vec::new();
+            for swap_idx in swap_indices {
+                let swap = plan.swaps[swap_idx];
+                if swap.evict_expert >= layer.n_experts
+                    || swap.promote_expert >= layer.n_experts
+                    || swap.evict_expert == swap.promote_expert
+                {
+                    continue;
+                }
+                let slot = slot_map[swap.evict_expert];
+                if slot < 0 || slot_map[swap.promote_expert] >= 0 {
+                    continue;
+                }
+                match self.fill_bank_slot_from_file(
+                    ctx,
+                    stream,
+                    layer,
+                    bank,
+                    slot as usize,
+                    swap.promote_expert,
+                ) {
+                    Ok((b, us)) => {
+                        slot_map[swap.evict_expert] = -1;
+                        slot_map[swap.promote_expert] = slot;
+                        total_h2d_bytes = total_h2d_bytes.saturating_add(b);
+                        total_h2d_us = total_h2d_us.saturating_add(us);
+                        layer_swaps.push(swap);
+                    }
+                    Err(err) => {
+                        first_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if !layer_swaps.is_empty() {
+                // `bank` and `expert_to_slot` are already updated for `layer_swaps`, so always
+                // record them as committed in `controller` to keep residency consistent. If the
+                // device `slot_row_dev` flush fails, latch `slot_row_sync_failed` so Mailbox
+                // never routes against the stale device table and eager decode uses host `expert_to_slot`.
+                committed.extend(layer_swaps);
+                let row_bytes = encode_i32s(&slot_map);
+                if let Err(err) = slot_row_dev.write_at(stream, 0, &row_bytes) {
+                    self.slot_row_sync_failed.set(true);
+                    first_err = Some(err);
+                    break 'layers;
+                }
+            }
+            if first_err.is_some() {
+                break 'layers;
+            }
+        }
+
+        if total_h2d_bytes > 0 {
+            // Calibrate PCIe EWMA from swap H2D without double-counting into reload counters.
+            self.controller
+                .borrow_mut()
+                .record_pcie_bandwidth_sample(total_h2d_bytes, total_h2d_us);
+        }
+        let swapped = committed.len();
+        if !committed.is_empty() {
+            let committed_plan = RebalancePlan {
+                epoch: plan.epoch,
+                total_swap_bytes: committed.iter().map(|s| s.bytes).sum(),
+                swaps: committed,
+            };
+            self.controller
+                .borrow_mut()
+                .commit_rebalance(&committed_plan, heat, prefill_chunk_tokens);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(swapped)
+    }
+
     pub(crate) fn is_mailbox_armed(&self) -> bool {
         self.mailbox_armed.get()
     }
@@ -999,6 +1155,7 @@ impl CompactedExpertStore {
     /// least one layer is compacted. No-op when all layers are full.
     pub(crate) fn prepare_decode_step(&self) {
         if self.any_compacted()
+            && !self.slot_row_sync_failed.get()
             && !self.mailbox_armed.get()
             && let Some(server) = &self.mailbox_server
         {
@@ -1217,15 +1374,27 @@ impl CompactedExpertStore {
         dst_slot: usize,
         expert: usize,
     ) -> Result<(u64, u64), EngError> {
-        let max_slice = layer.slice_bytes.into_iter().max().unwrap_or(0);
+        let [s0, s1, s2] = layer.slice_bytes;
+        let max_slice = s0.max(s1).max(s2);
+        let total_slice_bytes = s0
+            .checked_add(s1)
+            .and_then(|v| v.checked_add(s2))
+            .ok_or_else(|| EngError::BadRequest("expert_store: expert slice bytes overflow".into()))?;
         let mut pinned_slot = self.transfer_pinned.borrow_mut();
         if pinned_slot.as_ref().is_none_or(|b| b.len() < max_slice) {
             *pinned_slot = Some(ctx.pinned_buf(max_slice)?);
         }
         let pinned = pinned_slot.as_mut().expect("allocated above");
         let mut host_tmp = self.transfer_host_buf.borrow_mut();
-        if host_tmp.len() < max_slice {
-            host_tmp.resize(max_slice, 0);
+        if host_tmp.len() < total_slice_bytes {
+            host_tmp.resize(total_slice_bytes, 0);
+        }
+        // Pre-read all 3 slices (gate, up, down) into host memory BEFORE issuing any H2D copy
+        // into `bank` so any file/mmap read failure never leaves a torn mixed-expert slot.
+        let offsets = [0usize, s0, s0 + s1];
+        for (which, &off) in offsets.iter().enumerate() {
+            let n = layer.slice_bytes[which];
+            self.read_expert_slice(layer, which, expert, &mut host_tmp[off..off + n])?;
         }
         let started = Instant::now();
         let mut copied = 0u64;
@@ -1235,8 +1404,8 @@ impl CompactedExpertStore {
             (2usize, bank.down().buffer()),
         ] {
             let n = layer.slice_bytes[which];
-            self.read_expert_slice(layer, which, expert, &mut host_tmp[..n])?;
-            pinned.write(0, &host_tmp[..n])?;
+            let off = offsets[which];
+            pinned.write(0, &host_tmp[off..off + n])?;
             let dst = dst_buf.range(dst_slot * n, n)?;
             let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
             pinned.synchronize_after_enqueue(stream, queued)?;
@@ -1373,6 +1542,7 @@ impl CompactedExpertStore {
         if self.compacted_layers == 0 {
             // All layers back to Full: drain and physically release cold staging banks too.
             self.drain_cold_stages();
+            self.slot_row_sync_failed.set(false);
             self.cold_stages.borrow_mut().clear();
         } else if self.cold_stages.borrow().is_empty() {
             // A full-restore plan partially failed and left some layers compacted: re-allocate
@@ -1463,6 +1633,7 @@ impl CompactedExpertStore {
         stream.synchronize()?;
         self.finish_decode_after_sync(stream)?;
         self.drain_cold_stages();
+        self.slot_row_sync_failed.set(false);
         self.cold_stages.borrow_mut().clear();
         let mut rolled_back = Vec::new();
         let mut first_err: Option<EngError> = None;
@@ -1473,6 +1644,7 @@ impl CompactedExpertStore {
             let e_bytes = self.layers[layer_idx].expert_bytes();
             let evicted_in_layer: Vec<usize> = match &self.layers[layer_idx].residency {
                 LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot
+                    .borrow()
                     .iter()
                     .enumerate()
                     .filter_map(|(e, &slot)| (slot < 0).then_some(e))
@@ -1587,7 +1759,7 @@ impl CompactedExpertStore {
             let mut h2d_us = 0u64;
             for e in 0..n_experts {
                 let old_slot = match &self.layers[layer_idx].residency {
-                    LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot[e],
+                    LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot.borrow()[e],
                     LayerResidency::Full(_) => e as i32,
                     LayerResidency::Empty => -1,
                 };
@@ -1673,7 +1845,7 @@ impl CompactedExpertStore {
                 let e = usize::from(expert_u16);
                 let old_slot = match &self.layers[layer_idx].residency {
                     LayerResidency::Full(_) => e as i32,
-                    LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot[e],
+                    LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot.borrow()[e],
                     LayerResidency::Empty => -1,
                 };
                 if old_slot >= 0 {
@@ -1738,7 +1910,7 @@ impl CompactedExpertStore {
             self.layers[layer_idx].residency = LayerResidency::Compacted {
                 bank: new_bank,
                 slot_row_dev,
-                expert_to_slot,
+                expert_to_slot: RefCell::new(expert_to_slot),
             };
         } else {
             // Never drop the existing bank for a non-shrinking resize (restore/grow): leave the
@@ -1793,7 +1965,7 @@ impl CompactedExpertStore {
                     self.layers[layer_idx].residency = LayerResidency::Compacted {
                         bank: new_bank,
                         slot_row_dev,
-                        expert_to_slot,
+                        expert_to_slot: RefCell::new(expert_to_slot),
                     };
                 }
                 Err(err) => {
@@ -1871,6 +2043,7 @@ impl CompactedExpertStore {
                 if n == 1
                     && allow_mailbox_graph
                     && !io.exact
+                    && !self.slot_row_sync_failed.get()
                     && self.mailbox_armed.get()
                     && let Some(mailbox) = self.mailbox.as_ref()
                 {
@@ -1927,11 +2100,12 @@ impl CompactedExpertStore {
                         },
                     )
                 } else {
+                    let slot_map = expert_to_slot.borrow();
                     self.forward_compacted_staged(
                         io,
                         layer,
                         bank,
-                        expert_to_slot,
+                        &slot_map,
                         names,
                         (d, join),
                         sc,
@@ -4672,6 +4846,395 @@ mod tests {
         assert_bit_exact("post_restore n=1", &ref_n1, &post_n1);
         assert_bit_exact("post_restore n=4", &ref_n4, &post_n4);
         assert_bit_exact("post_restore n=12", &ref_n12, &post_n12);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn in_place_rebalance_swaps_experts_with_zero_vram_alloc_and_zero_ulp_parity() {
+        use std::rc::Rc;
+
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::{Alloc, OnDevice};
+
+        if !crate::kernels::cuda::device_present(
+            "in_place_rebalance_swaps_experts_with_zero_vram_alloc_and_zero_ulp_parity",
+        ) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_e1_rebalance_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (layers, n_experts, hidden, inter, top_k) = (1usize, 32usize, 512usize, 256usize, 4usize);
+        let mut seed = 0xE1A0_7711u64;
+        let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
+            let mut buf = random_q4k_weight(rows, k, seed);
+            for blk in buf.as_chunks_mut::<144>().0 {
+                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+            buf
+        };
+        let g = scaled_q4k(n_experts * inter, hidden, &mut seed);
+        let u = scaled_q4k(n_experts * inter, hidden, &mut seed);
+        let d = scaled_q4k(n_experts * hidden, inter, &mut seed);
+        // Router col 0 picks [24, 25, 26, 27] (initially evicted cold, then promoted hot!).
+        let mut router_f32 = vec![0.0f32; n_experts * hidden];
+        for (e, bias) in [(24usize, 4.0f32), (25, 3.8), (26, 3.6), (27, 3.4)] {
+            router_f32[e * hidden] = bias;
+        }
+        let entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
+            (
+                "blk.0.ffn_gate_exps.weight".into(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                g,
+            ),
+            (
+                "blk.0.ffn_up_exps.weight".into(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                u,
+            ),
+            (
+                "blk.0.ffn_down_exps.weight".into(),
+                vec![inter as u64, hidden as u64, n_experts as u64],
+                12,
+                d,
+            ),
+            (
+                "blk.0.ffn_gate_inp.weight".into(),
+                vec![hidden as u64, n_experts as u64],
+                0,
+                encode_f32s(&router_f32),
+            ),
+        ];
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims, ty, _), &off) in entries.iter().zip(&offsets) {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        let data_start = out.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if out.len() < at + payload.len() {
+                out.resize(at + payload.len(), 0);
+            }
+            out[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, out).expect("write rebalance gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let non_routed_names = vec!["blk.0.ffn_gate_inp.weight".to_string()];
+        let weights =
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &[])
+                .expect("load router");
+        let make_moe_names = || Names {
+            router: "blk.0.ffn_gate_inp.weight".into(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let moe_names = make_moe_names();
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    stem: "blk.0".into(),
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(make_moe_names()),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 16usize;
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::CostAware,
+            decode_reload_budget_us_per_token: 2000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 25,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            min_swap_dwell_epochs: 2,
+            swap_hysteresis_ratio: 1.5,
+            swap_payback_epochs: 4.0,
+            max_swaps_per_layer_per_epoch: 4,
+            staging_reserve_bytes: 512 << 10,
+            ..MoeEvictConfig::default()
+        };
+        let mut store = CompactedExpertStore::from_gguf(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            max_rows,
+            10_880,
+            cfg,
+        )
+        .expect("store");
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let io = StepIo {
+            family: "e1_rebalance",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        let run_n = |store: &CompactedExpertStore, n: usize| -> Vec<f32> {
+            let mut x_host = vec![0.0f32; n * hidden];
+            for r in 0..n {
+                x_host[r * hidden] = 1.0;
+                for j in 1..hidden {
+                    let v = ((r * 31 + j * 97) % 200) as f32 / 100.0 - 0.75;
+                    x_host[r * hidden + j] = v * 0.4;
+                }
+            }
+            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(&io, x_f32.range(0, n * hidden * 4).unwrap(), &x_q8, hidden, n)
+                .expect("quantize");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            store
+                .forward_routed(
+                    &io,
+                    0,
+                    &moe_names,
+                    (dims, ffn::Join::Swiglu),
+                    &sc,
+                    None,
+                    Rows::both(&x_q8, &x_f32),
+                    n,
+                    &out_buf,
+                    false,
+                )
+                .expect("forward_routed");
+            stream.synchronize().expect("sync");
+            let mut raw = vec![0u8; n * hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        // 1. Capture exact Full-resident references.
+        let ref_1 = run_n(&store, 1);
+        let ref_4 = run_n(&store, 4);
+        let ref_12 = run_n(&store, 12);
+
+        // 2. Evict [24..32) initially (so router picks [24, 25, 26, 27] are ALL cold misses!).
+        let geom = MoeHeatGeometry::with_default_granule(
+            layers,
+            n_experts,
+            top_k,
+            store.layers[0].expert_bytes(),
+            10_880,
+        );
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut init_pre = vec![0u32; n_experts];
+        init_pre[..24].fill(64);
+        heat.ingest_epoch_deltas(&vec![0u32; n_experts], &init_pre);
+        let plan = store.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 32 << 20,
+                prefill_active: true,
+                prefill_chunk_tokens: 512,
+                ..Default::default()
+            },
+        );
+        let (mig, err) = store.apply_plan(&ctx, &stream, &heat, &plan).expect("evict");
+        assert!(err.is_none() && mig.evicted_delta == 8);
+        let vram_before_swap = store.layers[0].current_vram_bytes();
+        let slots_before_swap = store.layers[0].resident_slots();
+        let reloads_before_cold = store.report().physical_reloads_total;
+        let cold_1 = run_n(&store, 1);
+        assert!(
+            store.report().physical_reloads_total > reloads_before_cold,
+            "before rebalance, [24..28) must be cold misses"
+        );
+        assert_eq!(
+            ref_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cold_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "pre-swap cold path must be 0-ULP bit-exact"
+        );
+
+        // 3. Shift heat: [24..28) become hot across 6 prefill chunks while [16..24) go cold!
+        let reloads_before_swap = store.report().physical_reloads_total;
+        let reload_bytes_before_swap = store.report().physical_reload_bytes_total;
+        let graph_inv_before = store.report().graph_invalidations_total;
+        let (bank_gate_ptr_before, slot_row_ptr_before) = match &store.layers[0].residency {
+            LayerResidency::Compacted {
+                bank, slot_row_dev, ..
+            } => (
+                bank.gate().buffer() as *const DeviceBuffer as usize,
+                slot_row_dev as *const DeviceBuffer as usize,
+            ),
+            _ => panic!("expected compacted layer 0"),
+        };
+        let mut shifted_pre = vec![0u32; n_experts];
+        shifted_pre[..16].fill(64);
+        shifted_pre[24..28].fill(64);
+        let zeros = vec![0u32; n_experts];
+        let mut total_swaps = 0usize;
+        for _ in 0..6 {
+            heat.ingest_epoch_deltas(&zeros, &shifted_pre);
+            total_swaps += store
+                .maybe_rebalance_in_place(&ctx, &stream, &heat, true, 512)
+                .expect("rebalance");
+        }
+        assert!(total_swaps >= 4, "expected [24..28) promoted in-place, got {total_swaps} swaps");
+        assert_eq!(
+            store.layers[0].current_vram_bytes(),
+            vram_before_swap,
+            "in-place rebalance must preserve exact VRAM footprint"
+        );
+        assert_eq!(
+            store.layers[0].resident_slots(),
+            slots_before_swap,
+            "in-place rebalance must preserve exact resident slot count"
+        );
+        assert_eq!(
+            store.report().graph_invalidations_total,
+            graph_inv_before,
+            "in-place rebalance must not invalidate CUDA Graphs"
+        );
+        assert_eq!(
+            store.report().physical_reloads_total,
+            reloads_before_swap,
+            "in-place swap bytes must not double-count into physical_reloads_total"
+        );
+        assert_eq!(
+            store.report().physical_reload_bytes_total,
+            reload_bytes_before_swap,
+            "in-place swap bytes must stay strictly disjoint from physical_reload_bytes_total"
+        );
+        assert_eq!(store.report().swaps_committed_total, total_swaps as u64);
+        assert_eq!(
+            store.report().swap_bytes_total,
+            (total_swaps as u64) * store.layers[0].expert_bytes()
+        );
+        // Verify device `slot_row_dev` matches host `expert_to_slot` bit-for-bit and neither
+        // `ExpertBank` nor `slot_row_dev` was reallocated.
+        match &store.layers[0].residency {
+            LayerResidency::Compacted {
+                bank,
+                slot_row_dev,
+                expert_to_slot,
+            } => {
+                assert_eq!(
+                    bank.gate().buffer() as *const DeviceBuffer as usize,
+                    bank_gate_ptr_before
+                );
+                assert_eq!(slot_row_dev as *const DeviceBuffer as usize, slot_row_ptr_before);
+                let mut raw = vec![0u8; n_experts * 4];
+                slot_row_dev.read_at(&stream, 0, &mut raw).expect("read slot_row_dev");
+                let dev_slots: Vec<i32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c))
+                    .collect();
+                assert_eq!(
+                    dev_slots,
+                    *expert_to_slot.borrow(),
+                    "device slot_row_dev must match host expert_to_slot after in-place swap"
+                );
+            }
+            _ => panic!("expected compacted layer 0"),
+        }
+
+        // 4. After rebalance, [24..28) are ALL resident bank hits (0 physical reloads!) and
+        //    match Full-resident to 0 ULP across n=1, n=4, n=12!
+        let reloads_after_swap = store.report().physical_reloads_total;
+        let hot_1 = run_n(&store, 1);
+        let hot_4 = run_n(&store, 4);
+        let hot_12 = run_n(&store, 12);
+        assert_eq!(
+            store.report().physical_reloads_total,
+            reloads_after_swap,
+            "promoted [24..28) must execute as 0-reload resident bank hits"
+        );
+        assert_eq!(
+            ref_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            hot_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "post-swap n=1 must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            ref_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            hot_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "post-swap n=4 must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            hot_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "post-swap n=12 must be 0-ULP bit-exact"
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }

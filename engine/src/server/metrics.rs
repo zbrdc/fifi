@@ -1188,6 +1188,20 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
     );
     write_u64(
         out,
+        "fifi_moe_evict_swaps_committed_total",
+        "Total zero-net-VRAM in-place expert slot swaps committed inside compacted banks.",
+        "counter",
+        |e| e.swaps_committed_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_swap_bytes_total",
+        "Total expert weight bytes promoted via zero-net-VRAM in-place slot swaps.",
+        "counter",
+        |e| e.swap_bytes_total,
+    );
+    write_u64(
+        out,
         "fifi_moe_evict_physical_reloads_total",
         "Total physical cold-expert PCIe reload transfers executed.",
         "counter",
@@ -2464,6 +2478,8 @@ mod tests {
             observed_pcie_gb_s: 15.25,
             evictions_committed_total: 512,
             restorations_committed_total: 0,
+            swaps_committed_total: 7,
+            swap_bytes_total: 12_386_304,
             physical_reloads_total: 12,
             physical_reload_bytes_total: 21_233_664,
             physical_reload_us_total: 1_450,
@@ -2477,6 +2493,8 @@ mod tests {
             "fifi_moe_evict_net_extra_kv_cells{engine=\"e1\",model=\"qwen36\"} 77056",
             "fifi_moe_evict_projected_decode_reload_us_per_tok{engine=\"e1\",model=\"qwen36\"} 14.5000",
             "fifi_moe_evict_observed_pcie_gb_s{engine=\"e1\",model=\"qwen36\"} 15.2500",
+            "fifi_moe_evict_swaps_committed_total{engine=\"e1\",model=\"qwen36\"} 7",
+            "fifi_moe_evict_swap_bytes_total{engine=\"e1\",model=\"qwen36\"} 12386304",
             "fifi_moe_evict_graph_invalidations_total{engine=\"e1\",model=\"qwen36\"} 1",
             "fifi_moe_evict_mailbox_decode_misses_total{engine=\"e1\",model=\"qwen36\"} 3",
         ] {
