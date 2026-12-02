@@ -30,6 +30,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 struct Slot<S> {
+    slot_id: u64,
     session: S,
     job: Job,
     cursor: usize,
@@ -93,6 +94,13 @@ pub(super) struct TickCounters {
     sessions_trimmed: AtomicU64,
     /// Finished sessions released at once because the executor keeps only one.
     sessions_dropped: AtomicU64,
+    /// Coalesced followers that restored a prefix checkpointed by an in-flight cold leader.
+    coalesced_followers: AtomicU64,
+    /// Prompt tokens restored by coalesced followers instead of redundantly prefilled.
+    coalesced_tokens_saved: AtomicU64,
+    /// Coalesced followers released early because their leader cancelled, failed, retried, or
+    /// declined saving the checkpoint.
+    coalesced_leader_fallbacks: AtomicU64,
 }
 
 /// A copy of the counters at one moment.
@@ -109,6 +117,9 @@ pub(crate) struct TickSnapshot {
     pub(crate) sessions_reused: u64,
     pub(crate) sessions_trimmed: u64,
     pub(crate) sessions_dropped: u64,
+    pub(crate) coalesced_followers: u64,
+    pub(crate) coalesced_tokens_saved: u64,
+    pub(crate) coalesced_leader_fallbacks: u64,
 }
 
 impl TickCounters {
@@ -126,6 +137,9 @@ impl TickCounters {
             sessions_reused: read(&self.sessions_reused),
             sessions_trimmed: read(&self.sessions_trimmed),
             sessions_dropped: read(&self.sessions_dropped),
+            coalesced_followers: read(&self.coalesced_followers),
+            coalesced_tokens_saved: read(&self.coalesced_tokens_saved),
+            coalesced_leader_fallbacks: read(&self.coalesced_leader_fallbacks),
         }
     }
 
@@ -294,6 +308,97 @@ struct H2dRestoring<S> {
     reserve: crate::sched::slo::PrefillReserve,
     restored: usize,
     restore_started: Instant,
+    from_coalesce: bool,
+}
+
+/// An incoming cold job waiting for an active prefilling leader (`leader_id`) to checkpoint the
+/// common `shared_len`-token prefix into `PrefixStore` so this follower can restore it instead of
+/// redundantly prefilling those tokens.
+struct CoalesceWaiting {
+    leader_id: u64,
+    shared_len: usize,
+    job: Job,
+    ticket: QueueTicket,
+    reserve: crate::sched::slo::PrefillReserve,
+}
+
+/// A coalesced follower woken by its leader's checkpoint (or released early as a fallback when its
+/// leader cancelled/failed/retried/skipped saving) and ready for immediate admission.
+struct CoalesceReady {
+    job: Job,
+    ticket: QueueTicket,
+    reserve: crate::sched::slo::PrefillReserve,
+    was_fallback: bool,
+}
+
+/// Wakes followers waiting on `leader_id` for checkpoints up to `saved_at`. If `saved_ok` is false
+/// (the store declined to save the checkpoint), followers are released immediately as fallbacks so
+/// they never stall.
+fn wake_coalesce_waiters(
+    leader_id: u64,
+    saved_at: usize,
+    saved_ok: bool,
+    coalesce_waiting: &mut Vec<CoalesceWaiting>,
+    coalesce_ready: &mut VecDeque<CoalesceReady>,
+    ticks: &TickCounters,
+) {
+    let mut idx = 0;
+    while idx < coalesce_waiting.len() {
+        if coalesce_waiting[idx].leader_id == leader_id
+            && coalesce_waiting[idx].shared_len <= saved_at
+        {
+            let waiter = coalesce_waiting.remove(idx);
+            if !saved_ok {
+                TickCounters::add(&ticks.coalesced_leader_fallbacks, 1);
+            }
+            coalesce_ready.push_back(CoalesceReady {
+                job: waiter.job,
+                ticket: waiter.ticket,
+                reserve: waiter.reserve,
+                was_fallback: !saved_ok,
+            });
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+/// Invariant guard: releases any coalesced follower whose leader left `slots`, entered decode
+/// (`ready`), was retried (`retried`), was cancelled, or already moved past `shared_len` without a
+/// matching `pending_save`. Guarantees no follower can ever hang on any leader exit path.
+fn reconcile_coalesce_waiters<S>(
+    slots: &[Slot<S>],
+    coalesce_waiting: &mut Vec<CoalesceWaiting>,
+    coalesce_ready: &mut VecDeque<CoalesceReady>,
+    ticks: &TickCounters,
+) {
+    let mut idx = 0;
+    while idx < coalesce_waiting.len() {
+        let leader_alive = slots
+            .iter()
+            .find(|slot| slot.slot_id == coalesce_waiting[idx].leader_id)
+            .is_some_and(|leader| {
+                !leader.ready
+                    && !leader.retried
+                    && !leader.job.generation.cancel.load(Ordering::SeqCst)
+                    && (leader.cursor < coalesce_waiting[idx].shared_len
+                        || leader
+                            .pending_save
+                            .is_some_and(|(at, _)| at == coalesce_waiting[idx].shared_len))
+            });
+        if !leader_alive {
+            let waiter = coalesce_waiting.remove(idx);
+            TickCounters::add(&ticks.coalesced_leader_fallbacks, 1);
+            coalesce_ready.push_back(CoalesceReady {
+                job: waiter.job,
+                ticket: waiter.ticket,
+                reserve: waiter.reserve,
+                was_fallback: true,
+            });
+        } else {
+            idx += 1;
+        }
+    }
 }
 
 /// How many 8 MiB pinned staging chunks one concurrent-decode tick submits to the copy stream
@@ -580,6 +685,7 @@ fn build_slot<E: ExecutorOps>(
         },
     };
     let mut slot = Slot {
+        slot_id: 0,
         session,
         job,
         cursor: 0,
@@ -731,7 +837,7 @@ fn prefill<E: ExecutorOps>(
     prefill_chunk: usize,
     shared: &Shared,
     defer_save: bool,
-) -> Result<Duration, EngError> {
+) -> Result<(Duration, Option<(usize, bool)>), EngError> {
     let rows = piece_rows(executor, slot, prefill_chunk)?;
     let end = slot.cursor + rows;
     let piece = span(&slot.job.prompt, slot.cursor, end)?;
@@ -756,16 +862,17 @@ fn prefill<E: ExecutorOps>(
     slot.cursor = end;
     if slot.job.generation.cancel.load(Ordering::SeqCst) {
         refresh_report(executor, slot);
-        return Ok(pf_elapsed);
+        return Ok((pf_elapsed, None));
     }
+    let mut completed_save = None;
     if let Some((at, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
         if defer_save && at < slot.job.prompt.len() {
             slot.pending_save = Some((at, kind));
             refresh_report(executor, slot);
-            return Ok(pf_elapsed);
+            return Ok((pf_elapsed, None));
         }
         let span_toks = span(&slot.job.prompt, 0, at)?;
-        super::run_save_point(
+        let saved = super::run_save_point(
             executor,
             &slot.session,
             span_toks,
@@ -774,6 +881,7 @@ fn prefill<E: ExecutorOps>(
             &slot.job.generation.cancel,
         )?;
         sync_prefix_catalog(shared, executor);
+        completed_save = Some((at, saved));
     }
     refresh_report(executor, slot);
     if slot.cursor == slot.job.prompt.len() {
@@ -791,11 +899,13 @@ fn prefill<E: ExecutorOps>(
         shared.update_moe_heat(executor.moe_heat_report());
         shared.update_moe_evict(executor.moe_evict_report());
     }
-    Ok(pf_elapsed)
+    Ok((pf_elapsed, completed_save))
 }
 
 /// Feeds up to `pieces` whole pieces of one slot's prompt. It stops when they are fed, the prompt
-/// is whole, the slot is cancelled, a deferred save point is parked, or a piece feeds nothing.
+/// is whole, the slot is cancelled, a deferred save point is parked, a coalesced-waiter save point
+/// just completed (so waiters wake on the next tick without waiting for the leader's suffix), or a
+/// piece feeds nothing.
 fn prefill_pieces<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
@@ -803,20 +913,28 @@ fn prefill_pieces<E: ExecutorOps>(
     pieces: usize,
     shared: &Shared,
     defer_save: bool,
-) -> Result<Duration, EngError> {
+    has_coalesce_waiters: bool,
+) -> Result<(Duration, Vec<(usize, bool)>), EngError> {
     let mut pure_pf = Duration::ZERO;
+    let mut saves = Vec::new();
     for _ in 0..pieces {
         let before = slot.cursor;
-        pure_pf += prefill(executor, slot, prefill_chunk, shared, defer_save)?;
+        let (elapsed, saved) = prefill(executor, slot, prefill_chunk, shared, defer_save)?;
+        pure_pf += elapsed;
+        let woke = saved.is_some();
+        if let Some(save) = saved {
+            saves.push(save);
+        }
         if slot.cursor == before
             || slot.cursor == slot.job.prompt.len()
             || slot.pending_save.is_some()
+            || (woke && has_coalesce_waiters)
             || slot.job.generation.cancel.load(Ordering::SeqCst)
         {
             break;
         }
     }
-    Ok(pure_pf)
+    Ok((pure_pf, saves))
 }
 
 /// The whole pieces each cold slot feeds this tick, in slot order. `rows` is the tick's prompt row
@@ -887,7 +1005,10 @@ fn work_loop<E: ExecutorOps>(
     let policy = executor.batch_policy();
     let mut pool = Pool::new(session, &shared.ticks, policy.idle_trim);
     let mut slots: Vec<Slot<E::Session>> = Vec::new();
+    let mut next_slot_id: u64 = 1;
     let mut waiting: VecDeque<Waiting> = VecDeque::new();
+    let mut coalesce_waiting: Vec<CoalesceWaiting> = Vec::new();
+    let mut coalesce_ready: VecDeque<CoalesceReady> = VecDeque::new();
     let mut disk_promoting: Vec<DiskPromoting> = Vec::new();
     let mut disk_wait_queue: VecDeque<DiskPromoting> = VecDeque::new();
     let mut promoted_ready: VecDeque<DiskPromoting> = VecDeque::new();
@@ -911,6 +1032,8 @@ fn work_loop<E: ExecutorOps>(
         let async_in_flight = !disk_promoting.is_empty()
             || !disk_wait_queue.is_empty()
             || !promoted_ready.is_empty()
+            || !coalesce_waiting.is_empty()
+            || !coalesce_ready.is_empty()
             || h2d_restoring.is_some();
         // Pooled sessions that have idled for the trim interval go, even while other streams
         // run; an idle engine keeps one.
@@ -968,6 +1091,15 @@ fn work_loop<E: ExecutorOps>(
                                     h2d.slot.cursor,
                                 );
                                 h2d.slot.reserve = h2d.reserve;
+                                if h2d.from_coalesce && h2d.slot.cursor > 0 {
+                                    TickCounters::add(&shared.ticks.coalesced_followers, 1);
+                                    TickCounters::add(
+                                        &shared.ticks.coalesced_tokens_saved,
+                                        h2d.slot.cursor as u64,
+                                    );
+                                }
+                                h2d.slot.slot_id = next_slot_id;
+                                next_slot_id = next_slot_id.wrapping_add(1);
                                 slots.push(h2d.slot);
                             }
                             Err(error) => {
@@ -1095,6 +1227,40 @@ fn work_loop<E: ExecutorOps>(
             drop(held.ticket);
             drop(held.reserve);
         }
+        // Cancel any coalesced follower whose client disconnected while waiting.
+        let mut cw_idx = 0;
+        while cw_idx < coalesce_waiting.len() {
+            if coalesce_waiting[cw_idx]
+                .job
+                .generation
+                .cancel
+                .load(Ordering::SeqCst)
+            {
+                let waiter = coalesce_waiting.remove(cw_idx);
+                unregister(shared, &waiter.job);
+                cancel_unstarted(waiter.job);
+                drop(waiter.ticket);
+                drop(waiter.reserve);
+            } else {
+                cw_idx += 1;
+            }
+        }
+        while let Some(pos) = coalesce_ready
+            .iter()
+            .position(|ready| ready.job.generation.cancel.load(Ordering::SeqCst))
+        {
+            let ready = coalesce_ready.remove(pos).expect("index in bounds");
+            unregister(shared, &ready.job);
+            cancel_unstarted(ready.job);
+            drop(ready.ticket);
+            drop(ready.reserve);
+        }
+        reconcile_coalesce_waiters(
+            &slots,
+            &mut coalesce_waiting,
+            &mut coalesce_ready,
+            &shared.ticks,
+        );
         // If a live SLO config change was staged while jobs were active, build a
         // consistent snapshot of every live slot and waiting/restoring job and swap in fresh
         // generation-bound reservations before polling new jobs or enforcing deadlines.
@@ -1102,6 +1268,8 @@ fn work_loop<E: ExecutorOps>(
             let mut snaps = Vec::with_capacity(
                 slots.len()
                     + waiting.len()
+                    + coalesce_waiting.len()
+                    + coalesce_ready.len()
                     + usize::from(h2d_restoring.is_some())
                     + disk_promoting.len()
                     + disk_wait_queue.len()
@@ -1126,6 +1294,26 @@ fn work_loop<E: ExecutorOps>(
                         false,
                     )
                     .with_prompt(held.job.prompt.len()),
+                );
+            }
+            for waiter in &coalesce_waiting {
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        waiter.job.prompt.len().saturating_sub(waiter.shared_len),
+                        waiter.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(waiter.job.prompt.len()),
+                );
+            }
+            for ready in &coalesce_ready {
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        ready.job.prompt.len(),
+                        ready.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(ready.job.prompt.len()),
                 );
             }
             if let Some(h2d) = &h2d_restoring {
@@ -1180,6 +1368,16 @@ fn work_loop<E: ExecutorOps>(
                         held.reserve = r;
                     }
                 }
+                for waiter in &mut coalesce_waiting {
+                    if let Some(r) = it.next() {
+                        waiter.reserve = r;
+                    }
+                }
+                for ready in &mut coalesce_ready {
+                    if let Some(r) = it.next() {
+                        ready.reserve = r;
+                    }
+                }
                 if let Some(h2d) = &mut h2d_restoring
                     && let Some(r) = it.next()
                 {
@@ -1219,93 +1417,125 @@ fn work_loop<E: ExecutorOps>(
             }
             // Priority order:
             //   1. A promoted-from-disk job ready to enter H2D/admit (when H2D slot is free).
-            //   2. A capacity-deferred waiting job.
-            //   3. A fresh incoming job from `jobs`.
-            let (job, ticket, mut reserve, fresh, already_promoted, was_waiting) =
-                if h2d_restoring.is_none() && !promoted_ready.is_empty() {
-                    let dp = promoted_ready.pop_front().expect("non-empty");
-                    (dp.job, dp.ticket, dp.reserve, false, true, false)
-                } else if let Some(mut held) = waiting.pop_front() {
-                    if active_total < held.live
-                        || (Instant::now() >= held.retry_at
-                            && (!pool.free.is_empty() || executor.can_admit_session()))
-                    {
-                        (held.job, held.ticket, held.reserve, false, false, true)
-                    } else {
-                        if Instant::now() >= held.retry_at {
-                            held.retry_at = Instant::now() + WAIT_RETRY;
-                        }
-                        waiting.push_front(held);
-                        break;
+            //   2. A woken coalesced follower ready to restore its leader's saved prefix (or
+            //      re-admit after leader fallback).
+            //   3. A capacity-deferred waiting job.
+            //   4. A fresh incoming job from `jobs`.
+            let (
+                job,
+                ticket,
+                mut reserve,
+                fresh,
+                already_promoted,
+                was_waiting,
+                from_coalesce,
+                coalesce_fallback,
+            ) = if h2d_restoring.is_none() && !promoted_ready.is_empty() {
+                let dp = promoted_ready.pop_front().expect("non-empty");
+                (dp.job, dp.ticket, dp.reserve, false, true, false, false, false)
+            } else if let Some(ready) = coalesce_ready.pop_front() {
+                (
+                    ready.job,
+                    ready.ticket,
+                    ready.reserve,
+                    false,
+                    false,
+                    false,
+                    true,
+                    ready.was_fallback,
+                )
+            } else if let Some(mut held) = waiting.pop_front() {
+                if active_total < held.live
+                    || (Instant::now() >= held.retry_at
+                        && (!pool.free.is_empty() || executor.can_admit_session()))
+                {
+                    (
+                        held.job,
+                        held.ticket,
+                        held.reserve,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                    )
+                } else {
+                    if Instant::now() >= held.retry_at {
+                        held.retry_at = Instant::now() + WAIT_RETRY;
+                    }
+                    waiting.push_front(held);
+                    break;
+                }
+            } else {
+                let has_async_pending = !disk_promoting.is_empty()
+                    || !disk_wait_queue.is_empty()
+                    || !promoted_ready.is_empty()
+                    || !coalesce_waiting.is_empty()
+                    || !coalesce_ready.is_empty()
+                    || h2d_restoring.is_some();
+                let message = if slots.is_empty() && has_async_pending {
+                    match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
+                        Ok(message) => Some(message),
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => None,
+                    }
+                } else if slots.is_empty() {
+                    shared.set_state(EngineState::Ready);
+                    // An executor with background work (a disk write-behind) wakes between
+                    // jobs to advance it, as in the single-session worker.
+                    let background = executor.background_pending();
+                    let base_wait = match (pool.idle_trim, background) {
+                        (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
+                        (Some(trim), false) => Some(trim),
+                        (None, true) => Some(super::BACKGROUND_POLL),
+                        (None, false) => None,
+                    };
+                    let wait = match (base_wait, executor.next_background_wait()) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    match wait {
+                        Some(wait) => match jobs.recv_timeout(wait) {
+                            Ok(message) => Some(message),
+                            Err(RecvTimeoutError::Timeout) => {
+                                if background || executor.background_pending() {
+                                    executor.background_step();
+                                    if !executor.background_pending() {
+                                        sync_prefix_catalog(shared, executor);
+                                    }
+                                }
+                                pool.trim(Instant::now(), 1);
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => None,
+                        },
+                        None => jobs.recv().ok(),
                     }
                 } else {
-                    let has_async_pending = !disk_promoting.is_empty()
-                        || !disk_wait_queue.is_empty()
-                        || !promoted_ready.is_empty()
-                        || h2d_restoring.is_some();
-                    let message = if slots.is_empty() && has_async_pending {
-                        match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
-                            Ok(message) => Some(message),
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => None,
-                        }
-                    } else if slots.is_empty() {
-                        shared.set_state(EngineState::Ready);
-                        // An executor with background work (a disk write-behind) wakes between
-                        // jobs to advance it, as in the single-session worker.
-                        let background = executor.background_pending();
-                        let base_wait = match (pool.idle_trim, background) {
-                            (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
-                            (Some(trim), false) => Some(trim),
-                            (None, true) => Some(super::BACKGROUND_POLL),
-                            (None, false) => None,
-                        };
-                        let wait = match (base_wait, executor.next_background_wait()) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
-                        match wait {
-                            Some(wait) => match jobs.recv_timeout(wait) {
-                                Ok(message) => Some(message),
-                                Err(RecvTimeoutError::Timeout) => {
-                                    if background || executor.background_pending() {
-                                        executor.background_step();
-                                        if !executor.background_pending() {
-                                            sync_prefix_catalog(shared, executor);
-                                        }
-                                    }
-                                    pool.trim(Instant::now(), 1);
-                                    continue;
-                                }
-                                Err(RecvTimeoutError::Disconnected) => None,
-                            },
-                            None => jobs.recv().ok(),
-                        }
-                    } else {
-                        jobs.try_recv().ok()
-                    };
-                    let Some(message) = message else {
-                        if slots.is_empty() && !has_async_pending {
-                            if let Some(line) = shared.slo.prefix_calibration_line() {
-                                eprintln!("{line}");
-                            }
-                            shared.set_state(EngineState::Stopped);
-                            return;
-                        }
-                        break;
-                    };
-                    let (job, ticket, reserve) = match message {
-                        Message::Job(job, ticket, reserve) => (job, ticket, reserve),
-                        Message::ReconcileSlo => break,
-                        Message::Stop => {
-                            shared.stop.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    };
-                    (job, ticket, reserve, true, false, false)
+                    jobs.try_recv().ok()
                 };
+                let Some(message) = message else {
+                    if slots.is_empty() && !has_async_pending {
+                        if let Some(line) = shared.slo.prefix_calibration_line() {
+                            eprintln!("{line}");
+                        }
+                        shared.set_state(EngineState::Stopped);
+                        return;
+                    }
+                    break;
+                };
+                let (job, ticket, reserve) = match message {
+                    Message::Job(job, ticket, reserve) => (job, ticket, reserve),
+                    Message::ReconcileSlo => break,
+                    Message::Stop => {
+                        shared.stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                };
+                (job, ticket, reserve, true, false, false, false, false)
+            };
             if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
                 if !fresh {
                     unregister(shared, &job);
@@ -1349,6 +1579,63 @@ fn work_loop<E: ExecutorOps>(
                 shared.set_state(EngineState::Busy);
                 send_data(&job.events, JobEvent::Started);
                 register(shared, &job);
+            }
+            // Opt-in in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE=1`): if an active
+            // prefilling slot is computing a compatible cold prefix not yet covered by `PrefixStore`,
+            // inject a save point at the shared boundary and hold this follower until the leader
+            // checkpoints it into `PrefixStore`.
+            let coalesce_cfg = shared.coalesce_config();
+            if coalesce_cfg.enabled
+                && !already_promoted
+                && !(from_coalesce && !coalesce_fallback)
+                && (!executor.semantic_anchors_armed() || executor.has_disk_tier())
+                && let Some(tip) = job.prefix_boundary
+            {
+                let leaders: Vec<crate::sched::coalesce::LeaderView<'_>> = slots
+                    .iter()
+                    .filter(|slot| !slot.ready)
+                    .map(|slot| crate::sched::coalesce::LeaderView {
+                        slot_id: slot.slot_id,
+                        prompt: &slot.job.prompt,
+                        prefix_boundary: slot.job.prefix_boundary,
+                        cursor: slot.cursor,
+                        pending_save_at: slot.pending_save.map(|(at, _)| at),
+                        retried: slot.retried,
+                        cancelled: slot.job.generation.cancel.load(Ordering::SeqCst),
+                    })
+                    .collect();
+                if !leaders.is_empty() {
+                    let warm = crate::sched::coalesce::best_warm_prefix_len(
+                        &executor.prefix_catalog(),
+                        &job.prompt,
+                        tip,
+                    );
+                    if let Some(matched) = crate::sched::coalesce::pick_leader(
+                        &leaders,
+                        &job.prompt,
+                        Some(tip),
+                        warm,
+                        executor.prefix_limits().entries,
+                        coalesce_cfg,
+                    ) && let Some(leader) =
+                        slots.iter_mut().find(|slot| slot.slot_id == matched.leader_id)
+                    {
+                        if leader.cursor < matched.shared_len {
+                            crate::sched::coalesce::inject_save_point(
+                                &mut leader.points,
+                                matched.shared_len,
+                            );
+                        }
+                        coalesce_waiting.push(CoalesceWaiting {
+                            leader_id: matched.leader_id,
+                            shared_len: matched.shared_len,
+                            job,
+                            ticket,
+                            reserve,
+                        });
+                        continue;
+                    }
+                }
             }
             // Offload NVMe read + SHA-256 verification onto the bounded background reader pool
             // before touching GPU sessions or blocking active decode ticks.
@@ -1399,6 +1686,15 @@ fn work_loop<E: ExecutorOps>(
                     drop(ticket);
                     reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
                     slot.reserve = reserve;
+                    if from_coalesce && !coalesce_fallback && slot.cursor > 0 {
+                        TickCounters::add(&shared.ticks.coalesced_followers, 1);
+                        TickCounters::add(
+                            &shared.ticks.coalesced_tokens_saved,
+                            slot.cursor as u64,
+                        );
+                    }
+                    slot.slot_id = next_slot_id;
+                    next_slot_id = next_slot_id.wrapping_add(1);
                     slots.push(slot);
                 }
                 Ok(BuiltSlot::AsyncH2d {
@@ -1451,6 +1747,15 @@ fn work_loop<E: ExecutorOps>(
                                         slot.cursor,
                                     );
                                     slot.reserve = reserve;
+                                    if from_coalesce && !coalesce_fallback && slot.cursor > 0 {
+                                        TickCounters::add(&shared.ticks.coalesced_followers, 1);
+                                        TickCounters::add(
+                                            &shared.ticks.coalesced_tokens_saved,
+                                            slot.cursor as u64,
+                                        );
+                                    }
+                                    slot.slot_id = next_slot_id;
+                                    next_slot_id = next_slot_id.wrapping_add(1);
                                     slots.push(slot);
                                     if had_ready_decoders
                                         && shared.slo.adaptive_enabled()
@@ -1479,6 +1784,7 @@ fn work_loop<E: ExecutorOps>(
                                 reserve,
                                 restored,
                                 restore_started,
+                                from_coalesce: from_coalesce && !coalesce_fallback,
                             });
                             break;
                         }
@@ -1671,9 +1977,17 @@ fn work_loop<E: ExecutorOps>(
                 });
                 tick.executor_call(called);
                 match save_res {
-                    Ok(_) => {
+                    Ok(saved) => {
                         sync_prefix_catalog(shared, executor);
                         refresh_report(executor, &mut slots[save_idx]);
+                        wake_coalesce_waiters(
+                            slots[save_idx].slot_id,
+                            at,
+                            saved,
+                            &mut coalesce_waiting,
+                            &mut coalesce_ready,
+                            &shared.ticks,
+                        );
                         if decode_rows > 0 {
                             save_consumed_tick = true;
                             break;
@@ -1775,6 +2089,10 @@ fn work_loop<E: ExecutorOps>(
                     continue;
                 }
                 let cursor = slots[index].cursor;
+                let leader_id = slots[index].slot_id;
+                let has_waiters = coalesce_waiting
+                    .iter()
+                    .any(|w| w.leader_id == leader_id);
                 let called = Instant::now();
                 let result = prefill_pieces(
                     executor,
@@ -1783,14 +2101,25 @@ fn work_loop<E: ExecutorOps>(
                     pieces,
                     shared,
                     defer_save,
+                    has_waiters,
                 );
                 tick.executor_call(called);
-                if let Ok(pf_elapsed) = result {
+                if let Ok((pf_elapsed, saves)) = &result {
                     let fed = slots[index].cursor.saturating_sub(cursor);
                     TickCounters::add(&shared.ticks.prefill_rows, fed as u64);
                     slots[index].reserve.consume_prefill(fed);
                     async_prefill_tokens = async_prefill_tokens.saturating_add(fed);
-                    async_prefill_wall += pf_elapsed;
+                    async_prefill_wall += *pf_elapsed;
+                    for &(saved_at, saved_ok) in saves {
+                        wake_coalesce_waiters(
+                            leader_id,
+                            saved_at,
+                            saved_ok,
+                            &mut coalesce_waiting,
+                            &mut coalesce_ready,
+                            &shared.ticks,
+                        );
+                    }
                 }
                 // A denied call can already have fed rows. Charge its grant and retry
                 // on a later tick. Successful short pieces return unused rows immediately.
@@ -2203,6 +2532,14 @@ fn work_loop<E: ExecutorOps>(
     for held in waiting.drain(..) {
         unregister(shared, &held.job);
         cancel_unstarted(held.job);
+    }
+    for waiter in coalesce_waiting.drain(..) {
+        unregister(shared, &waiter.job);
+        cancel_unstarted(waiter.job);
+    }
+    for ready in coalesce_ready.drain(..) {
+        unregister(shared, &ready.job);
+        cancel_unstarted(ready.job);
     }
     for mut slot in slots {
         cancelled(&mut slot);

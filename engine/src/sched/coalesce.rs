@@ -1,0 +1,340 @@
+//! In-flight cold-prefix coalescing for the shared batching scheduler.
+//!
+//! When multiple cold requests arrive concurrently with a compatible shared prefix that is not yet
+//! present in `PrefixStore`, electing one active prefilling slot as the leader and holding
+//! compatible followers until the leader checkpoints the shared prefix eliminates redundant cold
+//! prefill computation (`N × L` -> `1 × L`) without requiring a separate GPU copy-on-write path.
+//!
+//! Opt-in and default-off (`FIFI_HONEYCOMB_COALESCE=1`) until qualified.
+
+use std::collections::VecDeque;
+
+use crate::sched::slo::PrefixCatalogEntry;
+use crate::family::session::SaveKind;
+
+/// Default minimum uncached shared prefix length (tokens) required to coalesce a follower behind
+/// an in-flight cold leader. Avoids delaying requests that share only short chat-template headers.
+pub(crate) const DEFAULT_MIN_COALESCE_TOKENS: usize = 256;
+
+/// Lower clamp for explicit `FIFI_HONEYCOMB_COALESCE_MIN_TOKENS` overrides.
+const MIN_ALLOWED_COALESCE_TOKENS: usize = 16;
+
+/// Runtime configuration for in-flight cold-prefix coalescing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoalesceConfig {
+    pub(crate) enabled: bool,
+    pub(crate) min_tokens: usize,
+}
+
+impl Default for CoalesceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_tokens: DEFAULT_MIN_COALESCE_TOKENS,
+        }
+    }
+}
+
+impl CoalesceConfig {
+    /// Parses `FIFI_HONEYCOMB_COALESCE` (opt-in, default off) and optional
+    /// `FIFI_HONEYCOMB_COALESCE_MIN_TOKENS`.
+    pub(crate) fn from_env() -> Self {
+        Self::from_raw(
+            std::env::var("FIFI_HONEYCOMB_COALESCE").ok().as_deref(),
+            std::env::var("FIFI_HONEYCOMB_COALESCE_MIN_TOKENS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    pub(crate) fn from_raw(enabled_raw: Option<&str>, min_tokens_raw: Option<&str>) -> Self {
+        let enabled = enabled_raw.is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            )
+        });
+        let min_tokens = min_tokens_raw
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map_or(DEFAULT_MIN_COALESCE_TOKENS, |v| {
+                v.max(MIN_ALLOWED_COALESCE_TOKENS)
+            });
+        Self {
+            enabled,
+            min_tokens,
+        }
+    }
+}
+
+/// Read-only view of an active prefilling slot considered as a coalescing leader.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeaderView<'a> {
+    pub(crate) slot_id: u64,
+    pub(crate) prompt: &'a [u32],
+    pub(crate) prefix_boundary: Option<usize>,
+    pub(crate) cursor: usize,
+    pub(crate) pending_save_at: Option<usize>,
+    pub(crate) retried: bool,
+    pub(crate) cancelled: bool,
+}
+
+/// Selected leader and exact checkpoint token length for a coalesced follower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoalesceMatch {
+    pub(crate) leader_id: u64,
+    pub(crate) shared_len: usize,
+}
+
+/// Exact longest common token prefix length of `a` and `b`.
+pub(crate) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Longest warm prefix already held in the executor's `PrefixStore` catalog that strictly covers
+/// a prefix of `prompt` within `tip` (`0 < len <= tip` and `len < prompt.len()`).
+pub(crate) fn best_warm_prefix_len(
+    catalog: &[PrefixCatalogEntry],
+    prompt: &[u32],
+    tip: usize,
+) -> usize {
+    let limit = tip.min(prompt.len().saturating_sub(1));
+    if limit == 0 {
+        return 0;
+    }
+    catalog
+        .iter()
+        .filter(|entry| {
+            let len = entry.key.len();
+            len > 0 && len <= limit && prompt.starts_with(&entry.key)
+        })
+        .map(|entry| entry.key.len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Picks the best in-flight prefilling leader for an incoming cold job.
+///
+/// Guarantees:
+/// - Returns `None` when coalescing is disabled, prefix storage has `0` entries, or the follower
+///   has no reusable `prefix_boundary`.
+/// - Never coalesces if an existing warm entry in `PrefixStore` already covers within `min_tokens`
+///   of the leader's shared prefix.
+/// - Never coalesces behind a retried, cancelled, or already-past-checkpoint leader.
+/// - Guarantees `shared_len` lies strictly inside both prompts and both `prefix_boundary` limits so
+///   the leader's save and the follower's restore both satisfy the `q < prompt.len()` contract.
+pub(crate) fn pick_leader(
+    leaders: &[LeaderView<'_>],
+    follower_prompt: &[u32],
+    follower_boundary: Option<usize>,
+    warm_covered: usize,
+    prefix_store_entries: usize,
+    cfg: CoalesceConfig,
+) -> Option<CoalesceMatch> {
+    if !cfg.enabled || prefix_store_entries == 0 {
+        return None;
+    }
+    let follower_tip = follower_boundary?;
+    let follower_max = follower_tip.min(follower_prompt.len().saturating_sub(1));
+    if follower_max < cfg.min_tokens {
+        return None;
+    }
+    let min_needed = warm_covered.saturating_add(cfg.min_tokens);
+    let mut best: Option<(CoalesceMatch, usize)> = None;
+    for leader in leaders {
+        if leader.retried || leader.cancelled {
+            continue;
+        }
+        let Some(leader_tip) = leader.prefix_boundary else {
+            continue;
+        };
+        let leader_max = leader_tip.min(leader.prompt.len().saturating_sub(1));
+        let bound = follower_max.min(leader_max);
+        if bound < min_needed {
+            continue;
+        }
+        let shared_len = common_prefix_len(&leader.prompt[..bound], &follower_prompt[..bound]);
+        if shared_len < min_needed {
+            continue;
+        }
+        // Leader must not have already moved past `shared_len` without a pending save at it.
+        if leader.cursor >= shared_len && leader.pending_save_at != Some(shared_len) {
+            continue;
+        }
+        let remaining = shared_len.saturating_sub(leader.cursor);
+        let candidate = CoalesceMatch {
+            leader_id: leader.slot_id,
+            shared_len,
+        };
+        let better = match best {
+            None => true,
+            Some((prev, prev_rem)) => {
+                candidate.shared_len > prev.shared_len
+                    || (candidate.shared_len == prev.shared_len && remaining < prev_rem)
+            }
+        };
+        if better {
+            best = Some((candidate, remaining));
+        }
+    }
+    best.map(|(matched, _)| matched)
+}
+
+/// Inserts a `SaveKind::Block` checkpoint at `at` into a leader's sorted `points` queue if no save
+/// point already exists at `at`, preserving existing `Root`/`Tip` kinds and ascending order.
+pub(crate) fn inject_save_point(points: &mut VecDeque<(usize, SaveKind)>, at: usize) {
+    if at == 0 {
+        return;
+    }
+    if points.iter().any(|&(pos, _)| pos == at) {
+        return;
+    }
+    let insert_at = points
+        .iter()
+        .position(|&(pos, _)| pos > at)
+        .unwrap_or(points.len());
+    points.insert(insert_at, (at, SaveKind::Block));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_on(min_tokens: usize) -> CoalesceConfig {
+        CoalesceConfig {
+            enabled: true,
+            min_tokens,
+        }
+    }
+
+    fn leader(slot_id: u64, prompt: &[u32], tip: usize, cursor: usize) -> LeaderView<'_> {
+        LeaderView {
+            slot_id,
+            prompt,
+            prefix_boundary: Some(tip),
+            cursor,
+            pending_save_at: None,
+            retried: false,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn config_is_default_off_and_parses_explicit_enable_words() {
+        assert!(!CoalesceConfig::from_raw(None, None).enabled);
+        assert_eq!(
+            CoalesceConfig::from_raw(None, None).min_tokens,
+            DEFAULT_MIN_COALESCE_TOKENS
+        );
+        for off in ["0", "false", "off", "", "no", "maybe"] {
+            assert!(!CoalesceConfig::from_raw(Some(off), None).enabled, "{off}");
+        }
+        for on in ["1", "true", "on", " ON ", "True"] {
+            assert!(CoalesceConfig::from_raw(Some(on), None).enabled, "{on}");
+        }
+        assert_eq!(CoalesceConfig::from_raw(Some("1"), Some("4")).min_tokens, 16);
+        assert_eq!(
+            CoalesceConfig::from_raw(Some("1"), Some("512")).min_tokens,
+            512
+        );
+    }
+
+    #[test]
+    fn picks_leader_for_partial_and_exact_prefixes_and_skips_warm_hits() {
+        let mut p1: Vec<u32> = (0..100).collect();
+        p1.extend(1000..1040);
+        let mut p2: Vec<u32> = (0..100).collect();
+        p2.extend(2000..2040);
+
+        let leaders = [leader(7, &p1, 130, 32)];
+        // Partial match: LCP is 100, strictly inside both prompts and both prefix_boundaries.
+        assert_eq!(
+            pick_leader(&leaders, &p2, Some(130), 0, 4, cfg_on(32)),
+            Some(CoalesceMatch {
+                leader_id: 7,
+                shared_len: 100,
+            })
+        );
+        // Warm prefix already covers 80 tokens -> delta is 20 < min_tokens(32) -> admit directly.
+        assert_eq!(
+            pick_leader(&leaders, &p2, Some(130), 80, 4, cfg_on(32)),
+            None
+        );
+        // Disabled config or zero store capacity never coalesces.
+        assert_eq!(
+            pick_leader(&leaders, &p2, Some(130), 0, 4, CoalesceConfig::default()),
+            None
+        );
+        assert_eq!(
+            pick_leader(&leaders, &p2, Some(130), 0, 0, cfg_on(32)),
+            None
+        );
+        // No prefix_boundary on follower disables coalescing.
+        assert_eq!(pick_leader(&leaders, &p2, None, 0, 4, cfg_on(32)), None);
+    }
+
+    #[test]
+    fn skips_retried_cancelled_and_past_cursor_leaders_unless_pending_save_matches() {
+        let p1: Vec<u32> = (0..120).collect();
+        let mut p2: Vec<u32> = (0..100).collect();
+        p2.extend(500..520);
+
+        let mut retried = leader(1, &p1, 110, 20);
+        retried.retried = true;
+        let mut cancelled = leader(2, &p1, 110, 20);
+        cancelled.cancelled = true;
+        let past = leader(3, &p1, 110, 100);
+        assert_eq!(
+            pick_leader(&[retried, cancelled, past], &p2, Some(110), 0, 4, cfg_on(32)),
+            None
+        );
+
+        let mut pending_exact = leader(4, &p1, 110, 100);
+        pending_exact.pending_save_at = Some(100);
+        assert_eq!(
+            pick_leader(&[pending_exact], &p2, Some(110), 0, 4, cfg_on(32)),
+            Some(CoalesceMatch {
+                leader_id: 4,
+                shared_len: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn tie_breaks_by_longest_shared_prefix_then_closest_leader() {
+        let p_short: Vec<u32> = (0..64).chain(900..960).collect();
+        let p_long: Vec<u32> = (0..100).chain(800..860).collect();
+        let follower: Vec<u32> = (0..100).chain(700..760).collect();
+
+        let leaders = [
+            leader(1, &p_short, 110, 60),
+            leader(2, &p_long, 110, 10),
+            leader(3, &p_long, 110, 70),
+        ];
+        // Leader 3 has both longest shared_len (100) and smallest remaining (30 < 90).
+        assert_eq!(
+            pick_leader(&leaders, &follower, Some(110), 0, 4, cfg_on(32)),
+            Some(CoalesceMatch {
+                leader_id: 3,
+                shared_len: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn inject_save_point_keeps_sorted_order_and_preserves_existing_kinds() {
+        let mut pts = VecDeque::from([(64, SaveKind::Root), (256, SaveKind::Tip)]);
+        inject_save_point(&mut pts, 128);
+        inject_save_point(&mut pts, 64); // existing Root preserved
+        inject_save_point(&mut pts, 256); // existing Tip preserved
+        inject_save_point(&mut pts, 32);
+        assert_eq!(
+            pts.into_iter().collect::<Vec<_>>(),
+            vec![
+                (32, SaveKind::Block),
+                (64, SaveKind::Root),
+                (128, SaveKind::Block),
+                (256, SaveKind::Tip),
+            ]
+        );
+    }
+}

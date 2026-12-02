@@ -4752,3 +4752,194 @@ fn off_mode_memory_pressure_wave_reclaims_idle_queues_contended_rejects_unsatisf
     let _ = raw_events(solo_long_h);
     assert_eq!(engine.shutdown().state, EngineState::Stopped);
 }
+
+#[test]
+fn inflight_coalescing_deduplicates_four_way_cold_shared_prefix_and_preserves_parity() {
+    use crate::sched::coalesce::CoalesceConfig;
+
+    let shared: Vec<u32> = (0..64).map(|i| i % 5).collect();
+    let prompts: Vec<Vec<u32>> = (0..4u32)
+        .map(|k| {
+            let mut p = shared.clone();
+            p.extend((0..12).map(|j| (k + j) % 5));
+            p
+        })
+        .collect();
+
+    // Baseline: coalescing default-off (all 4 jobs cold-prefill the full 76 tokens = 304 rows).
+    let log_off = Log::default();
+    let mut fake_off = WindowFake::new(&log_off);
+    fake_off.max = 4;
+    fake_off.saved_keys = Some(Vec::new());
+    fake_off.spacing = Some(16);
+    let (eng_off, rel_off) = start_with_budget(fake_off, 16);
+    let mut handles_off = Vec::new();
+    for p in &prompts {
+        let (j, h) = job(p, 4);
+        eng_off
+            .handle()
+            .try_submit(j.with_prefix_boundary(64).expect("boundary"))
+            .expect("submit off");
+        handles_off.push(h);
+    }
+    rel_off.send(()).expect("release off");
+    let ref_tokens: Vec<Vec<u32>> = handles_off
+        .into_iter()
+        .map(|h| collected_tokens(&collect(h)))
+        .collect();
+    let snap_off = snapshot(&eng_off);
+    assert_eq!(snap_off.coalesced_followers, 0);
+    assert_eq!(snap_off.coalesced_tokens_saved, 0);
+    assert_eq!(snap_off.prefill_rows, 4 * 76, "{snap_off:?}");
+    eng_off.shutdown();
+
+    // Candidate: in-flight coalescing armed (min_tokens=32). Only leader prefills the 64-token
+    // shared prefix; 3 followers restore 64 tokens each and prefill only their 12-token tails.
+    let log_on = Log::default();
+    let mut fake_on = WindowFake::new(&log_on);
+    fake_on.max = 4;
+    fake_on.saved_keys = Some(Vec::new());
+    fake_on.spacing = Some(16);
+    let (eng_on, rel_on) = start_with_budget(fake_on, 16);
+    eng_on.handle().shared.set_coalesce_config(CoalesceConfig {
+        enabled: true,
+        min_tokens: 32,
+    });
+    let mut handles_on = Vec::new();
+    for p in &prompts {
+        let (j, h) = job(p, 4);
+        eng_on
+            .handle()
+            .try_submit(j.with_prefix_boundary(64).expect("boundary"))
+            .expect("submit on");
+        handles_on.push(h);
+    }
+    rel_on.send(()).expect("release on");
+    let mut got_tokens = Vec::new();
+    let mut reused = Vec::new();
+    for h in handles_on {
+        let evs = collect(h);
+        reused.push(usage(&evs).reused_tokens);
+        got_tokens.push(collected_tokens(&evs));
+    }
+    let snap_on = snapshot(&eng_on);
+    assert_eq!(got_tokens, ref_tokens, "exact continuation parity");
+    assert_eq!(reused, vec![0, 64, 64, 64], "leader cold, 3 followers hit");
+    assert_eq!(snap_on.coalesced_followers, 3, "{snap_on:?}");
+    assert_eq!(snap_on.coalesced_tokens_saved, 3 * 64, "{snap_on:?}");
+    assert_eq!(snap_on.coalesced_leader_fallbacks, 0, "{snap_on:?}");
+    assert_eq!(
+        snap_on.prefill_rows,
+        76 + 3 * 12,
+        "192 redundant prefill rows eliminated: {snap_on:?}"
+    );
+    eng_on.shutdown();
+}
+
+#[test]
+fn inflight_coalescing_injects_block_checkpoint_for_partial_prefix_match() {
+    use crate::sched::coalesce::CoalesceConfig;
+
+    // Prompts share 48 tokens, then diverge for 32 tokens before their boundary at 72.
+    let shared: Vec<u32> = (0..48).map(|i| i % 5).collect();
+    let mut p1 = shared.clone();
+    p1.extend((0..32).map(|i| (i + 1) % 5));
+    let mut p2 = shared.clone();
+    p2.extend((0..32).map(|i| (i + 3) % 5));
+
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.saved_keys = Some(Vec::new());
+    fake.spacing = Some(16);
+    let (engine, release) = start_with_budget(fake, 16);
+    engine.handle().shared.set_coalesce_config(CoalesceConfig {
+        enabled: true,
+        min_tokens: 32,
+    });
+
+    let (j1, h1) = job(&p1, 3);
+    let (j2, h2) = job(&p2, 3);
+    engine
+        .handle()
+        .try_submit(j1.with_prefix_boundary(72).expect("b1"))
+        .expect("submit 1");
+    engine
+        .handle()
+        .try_submit(j2.with_prefix_boundary(72).expect("b2"))
+        .expect("submit 2");
+    release.send(()).expect("release");
+
+    let u1 = usage(&collect(h1));
+    let u2 = usage(&collect(h2));
+    let snap = snapshot(&engine);
+    assert_eq!(u1.reused_tokens, 0);
+    assert_eq!(u2.reused_tokens, 48, "restored partial shared block at LCP=48");
+    assert_eq!(snap.coalesced_followers, 1, "{snap:?}");
+    assert_eq!(snap.coalesced_tokens_saved, 48, "{snap:?}");
+    assert_eq!(snap.prefill_rows, 80 + 32, "{snap:?}");
+    engine.shutdown();
+}
+
+#[test]
+fn inflight_coalescing_handles_leader_cancel_failover_and_follower_cancel_cleanly() {
+    use crate::sched::coalesce::CoalesceConfig;
+
+    let shared: Vec<u32> = (0..64).map(|i| i % 5).collect();
+    let prompts: Vec<Vec<u32>> = (0..4u32)
+        .map(|k| {
+            let mut p = shared.clone();
+            p.extend((0..12).map(|j| (k + j) % 5));
+            p
+        })
+        .collect();
+
+    // Case 1: Leader cancelled mid-prefill -> followers fail over cleanly, follower #1 becomes
+    // the new leader, and followers #2/#3 re-coalesce behind it without stalling.
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.saved_keys = Some(Vec::new());
+    fake.spacing = Some(16);
+    let (pf_hit_tx, pf_hit_rx) = mpsc::channel();
+    let (pf_rel_tx, pf_rel_rx) = mpsc::channel();
+    fake.hold_prefill = Some((pf_hit_tx, pf_rel_rx));
+    let (engine, release) = start_with_budget(fake, 16);
+    engine.handle().shared.set_coalesce_config(CoalesceConfig {
+        enabled: true,
+        min_tokens: 32,
+    });
+
+    let mut handles = Vec::new();
+    for p in &prompts {
+        let (j, h) = job(p, 3);
+        engine
+            .handle()
+            .try_submit(j.with_prefix_boundary(64).expect("b"))
+            .expect("submit");
+        handles.push(h);
+    }
+    release.send(()).expect("release");
+    // Wait until leader enters its first 16-token prefill piece (followers 1..3 are now parked).
+    pf_hit_rx.recv_timeout(WAIT).expect("leader in prefill");
+    // Cancel leader (0) AND waiting follower (2); release leader prefill so failover runs.
+    handles[0].cancel();
+    handles[2].cancel();
+    pf_rel_tx.send(()).expect("release leader prefill");
+
+    let _ = raw_events(handles.remove(0));
+    let u1 = usage(&collect(handles.remove(0)));
+    let _ = raw_events(handles.remove(0));
+    let u3 = usage(&collect(handles.remove(0)));
+    let snap = snapshot(&engine);
+    assert_eq!(u1.completion_tokens, 3, "promoted follower #1 completed");
+    assert_eq!(u3.completion_tokens, 3, "re-coalesced follower #3 completed");
+    assert_eq!(u3.reused_tokens, 64, "follower #3 re-coalesced behind #1");
+    assert!(
+        snap.coalesced_leader_fallbacks >= 2,
+        "fallback counter recorded leader cancel: {snap:?}"
+    );
+    assert_eq!(snap.coalesced_followers, 1, "follower #3 coalesced: {snap:?}");
+    assert_eq!(snap.coalesced_tokens_saved, 64, "{snap:?}");
+    engine.shutdown();
+}

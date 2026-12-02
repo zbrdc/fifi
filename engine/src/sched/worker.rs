@@ -187,6 +187,8 @@ struct Shared {
     total_kv_cells: AtomicUsize,
     /// Maximum KV cells a single session can obtain on the device.
     max_session_cells: AtomicUsize,
+    /// Opt-in in-flight cold-prefix coalescing policy (`FIFI_HONEYCOMB_COALESCE=1`, default off).
+    coalesce: Mutex<crate::sched::coalesce::CoalesceConfig>,
 }
 
 struct ActiveJob {
@@ -220,7 +222,17 @@ impl Shared {
             has_session_capacity: AtomicBool::new(false),
             total_kv_cells: AtomicUsize::new(0),
             max_session_cells: AtomicUsize::new(0),
+            coalesce: Mutex::new(crate::sched::coalesce::CoalesceConfig::from_env()),
         }
+    }
+
+    pub(super) fn coalesce_config(&self) -> crate::sched::coalesce::CoalesceConfig {
+        *lock(&self.coalesce)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_coalesce_config(&self, cfg: crate::sched::coalesce::CoalesceConfig) {
+        *lock(&self.coalesce) = cfg;
     }
 
     pub(super) fn sync_session_capacity(
@@ -1590,11 +1602,12 @@ pub(super) fn run_save_point<E: ExecutorOps>(
     kind: SaveKind,
     retried: bool,
     cancel: &AtomicBool,
-) -> Result<(), EngError> {
+) -> Result<bool, EngError> {
+    let mut saved = false;
     if (!executor.semantic_anchors_armed() || executor.has_disk_tier())
         && (kind != SaveKind::Root || executor.prefix_limits().roots > 0)
     {
-        executor.save_prefix(session, span_toks, kind)?;
+        saved = executor.save_prefix(session, span_toks, kind)?;
     }
     if executor.semantic_anchors_armed() && !retried {
         match kind {
@@ -1613,7 +1626,7 @@ pub(super) fn run_save_point<E: ExecutorOps>(
             SaveKind::Periodic | SaveKind::Block => {}
         }
     }
-    Ok(())
+    Ok(saved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1700,7 +1713,7 @@ fn start<E: ExecutorOps>(
         }
         // The head fed through `point`; the save that follows it cannot change what was fed.
         next = point;
-        run_save_point(
+        let _ = run_save_point(
             executor,
             session,
             span(plan.tokens, 0, point)?,

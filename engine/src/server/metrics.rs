@@ -204,6 +204,35 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
         &rows,
         |s| s.ticks.sessions_dropped,
     );
+    if rows.iter().any(|row| {
+        row.snapshot.ticks.coalesced_followers > 0
+            || row.snapshot.ticks.coalesced_leader_fallbacks > 0
+    }) {
+        write_family(
+            &mut out,
+            "fifi_sched_coalesced_followers_total",
+            "Follower jobs that restored a prefix checkpointed by an in-flight cold leader.",
+            "counter",
+            &rows,
+            |s| s.ticks.coalesced_followers,
+        );
+        write_family(
+            &mut out,
+            "fifi_sched_coalesced_tokens_saved_total",
+            "Prompt tokens restored by in-flight coalesced followers instead of redundantly prefilled.",
+            "counter",
+            &rows,
+            |s| s.ticks.coalesced_tokens_saved,
+        );
+        write_family(
+            &mut out,
+            "fifi_sched_coalesced_leader_fallbacks_total",
+            "Coalesced followers released early because their leader cancelled, failed, retried, or skipped saving.",
+            "counter",
+            &rows,
+            |s| s.ticks.coalesced_leader_fallbacks,
+        );
+    }
     write_family(
         &mut out,
         "fifi_sched_admitted_total",
