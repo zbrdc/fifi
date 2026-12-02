@@ -282,6 +282,20 @@ impl GemmQScratch {
 }
 
 impl Workspace {
+    /// Releases any retained device and pinned prefill scratch immediately, returning reclaimed
+    /// device VRAM bytes so phase residency transitions and progressive KV growth recover the full
+    /// expert budget.
+    pub(super) fn release(&mut self) -> u64 {
+        let Some(scratch) = self.scratch.take() else {
+            return 0;
+        };
+        let gemm_q_bytes = scratch
+            .gemm_q
+            .as_ref()
+            .map_or(0, |q| q.buffer.bytes() as u64);
+        (scratch.buffer.bytes() as u64).saturating_add(gemm_q_bytes)
+    }
+
     fn cached(&mut self, shape: Geometry) -> Option<&mut Scratch> {
         self.scratch
             .as_mut()

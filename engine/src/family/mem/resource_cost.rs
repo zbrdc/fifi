@@ -650,6 +650,72 @@ pub(crate) struct PhaseTransitionRequest {
     pub(crate) contention: ContentionState,
 }
 
+/// Negotiated PCIe link state (`generation`, `lane_width`) used to detect link speed shifts
+/// (for example laptop Gen 1 ↔ Gen 4 transitions) and invalidate stale PCIe transfer calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PcieLinkState {
+    pub(crate) generation: u32,
+    pub(crate) width: u32,
+}
+
+impl PcieLinkState {
+    /// Conservative usable H2D/D2H DMA throughput prior (`GB/s`) for a negotiated PCIe link.
+    pub(crate) fn estimated_effective_gb_s(self) -> f64 {
+        let per_lane_gb_s = match self.generation {
+            1 => 0.18,
+            2 => 0.36,
+            3 => 0.72,
+            4 => 1.40,
+            5 => 2.75,
+            _ => 0.50,
+        };
+        (per_lane_gb_s * (self.width.max(1) as f64)).clamp(0.5, 64.0)
+    }
+}
+
+/// Best-effort zero-dependency Linux sysfs probe returning the active negotiated PCIe link
+/// `(generation, width)` of the first NVIDIA GPU (`vendor 0x10de`, class `0x03xxxx`). Returns
+/// `None` on non-Linux hosts or when sysfs PCI attributes are absent.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_nvidia_pcie_link() -> Option<PcieLinkState> {
+    let entries = std::fs::read_dir("/sys/bus/pci/devices").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let vendor = std::fs::read_to_string(path.join("vendor")).ok()?;
+        if vendor.trim() != "0x10de" {
+            continue;
+        }
+        let class = std::fs::read_to_string(path.join("class"))
+            .ok()
+            .unwrap_or_default();
+        if !class.trim().starts_with("0x03") {
+            continue;
+        }
+        let speed_raw = std::fs::read_to_string(path.join("current_link_speed")).ok()?;
+        let width_raw = std::fs::read_to_string(path.join("current_link_width")).ok()?;
+        let gt_s: f64 = speed_raw.split_whitespace().next()?.parse().ok()?;
+        let width: u32 = width_raw.trim().parse().ok()?;
+        let generation = if gt_s >= 30.0 {
+            5
+        } else if gt_s >= 14.0 {
+            4
+        } else if gt_s >= 7.0 {
+            3
+        } else if gt_s >= 4.0 {
+            2
+        } else {
+            1
+        };
+        return Some(PcieLinkState { generation, width });
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_linux_nvidia_pcie_link() -> Option<PcieLinkState> {
+    None
+}
+
 /// Shared calibrated estimator unifying latency, conservative bounds, energy, confidence,
 /// contention, and learned transfer overlap across fifi's memory subsystems.
 #[derive(Clone, Debug)]
@@ -663,6 +729,8 @@ pub(crate) struct ResourceCostEstimator {
     end_to_end_restore_bps: Option<(f64, f64)>,
     /// True when an ingested F3d storage profile reports active NVMe runtime degradation.
     storage_runtime_degraded: bool,
+    /// Last observed negotiated PCIe link state; changes invalidate stale PCIe H2D/D2H buckets.
+    observed_pcie_link: Option<PcieLinkState>,
     compute: ComputeThroughputCalibration,
     energy: EnergyProfile,
 }
@@ -681,9 +749,37 @@ impl ResourceCostEstimator {
             learned_overlap: BTreeMap::new(),
             end_to_end_restore_bps: None,
             storage_runtime_degraded: false,
+            observed_pcie_link: None,
             compute: ComputeThroughputCalibration::default(),
             energy: EnergyProfile::default(),
         }
+    }
+
+    /// Observes the active negotiated PCIe link state. If the link generation or width changed
+    /// since the previous observation, invalidates stale PCIe H2D/D2H transfer calibration buckets
+    /// (preserving NVMe calibration) and returns `true`.
+    pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+        let changed = self.observed_pcie_link.is_some_and(|prev| prev != link);
+        if changed {
+            self.channels.retain(|scope, _| {
+                !matches!(
+                    scope.channel,
+                    TransferChannel::HostToDevicePcie | TransferChannel::DeviceToHostPcie
+                )
+            });
+            self.learned_overlap.retain(|(_, ch, _), _| {
+                !matches!(
+                    ch,
+                    TransferChannel::HostToDevicePcie | TransferChannel::DeviceToHostPcie
+                )
+            });
+        }
+        self.observed_pcie_link = Some(link);
+        changed
+    }
+
+    pub(crate) fn observed_pcie_link(&self) -> Option<PcieLinkState> {
+        self.observed_pcie_link
     }
 
     pub(crate) fn with_energy_profile(mut self, energy: EnergyProfile) -> Self {
@@ -893,8 +989,10 @@ impl ResourceCostEstimator {
         now_secs: f64,
     ) -> (f64, f64, CalibrationConfidence, f64, bool) {
         let effective_contention = if self.storage_runtime_degraded
-            && matches!(channel, TransferChannel::NvmeRead | TransferChannel::NvmeWrite)
-        {
+            && matches!(
+                channel,
+                TransferChannel::NvmeRead | TransferChannel::NvmeWrite
+            ) {
             ContentionState::Degraded
         } else {
             contention
@@ -970,8 +1068,8 @@ impl ResourceCostEstimator {
         let nominal = channel.nominal_bps(self.hardware);
         let exp_bps = (nominal / effective_contention.expected_latency_multiplier())
             .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
-        let tail_bps = (nominal / effective_contention.conservative_multiplier())
-            .clamp(MIN_RATE_BPS, exp_bps);
+        let tail_bps =
+            (nominal / effective_contention.conservative_multiplier()).clamp(MIN_RATE_BPS, exp_bps);
         let conf = CalibrationConfidence {
             sample_count: 0,
             relative_ci_width: PRIOR_RELATIVE_CI_WIDTH,
@@ -1053,16 +1151,25 @@ impl ResourceCostEstimator {
                 0.0
             };
             // Charge DMA energy for both NVMe read and PCIe H2D staging.
-            let nv_jpb =
-                finite_non_neg(self.energy.transfer_joules_per_byte(TransferChannel::NvmeRead))
-                    .unwrap_or(0.0);
+            let nv_jpb = finite_non_neg(
+                self.energy
+                    .transfer_joules_per_byte(TransferChannel::NvmeRead),
+            )
+            .unwrap_or(0.0);
             let h2d_jpb = finite_non_neg(
                 self.energy
                     .transfer_joules_per_byte(TransferChannel::HostToDevicePcie),
             )
             .unwrap_or(0.0);
             let dma_j = (req.transfer_bytes as f64) * (nv_jpb + h2d_jpb);
-            (exp, cons, combine_confidence(h2d_conf, nv_conf), h2d_age.max(nv_age), ov, dma_j)
+            (
+                exp,
+                cons,
+                combine_confidence(h2d_conf, nv_conf),
+                h2d_age.max(nv_age),
+                ov,
+                dma_j,
+            )
         } else {
             let ov = if req.async_overlapped {
                 self.learned_overlap_ratio(TransferChannel::HostToDevicePcie, req.transfer_bytes)
@@ -1080,7 +1187,8 @@ impl ResourceCostEstimator {
         let exposed_exp = raw_exp * (1.0 - overlap);
         // Conservative bound discounts learned overlap by 50% so overlap jitter never hides stalls.
         let exposed_cons = (raw_cons * (1.0 - overlap * 0.5)).max(exposed_exp);
-        let stall_j = (exposed_exp.max(0.0) / 1_000.0) * finite_non_neg(self.energy.stall_watts).unwrap_or(0.0);
+        let stall_j = (exposed_exp.max(0.0) / 1_000.0)
+            * finite_non_neg(self.energy.stall_watts).unwrap_or(0.0);
         OperationCostEstimate {
             expected_latency_ms: exposed_exp,
             conservative_latency_ms: exposed_cons,
@@ -1207,9 +1315,7 @@ impl ResourceCostEstimator {
             exposed_exp,
         );
         // Temporary staging coexists with the destination KV allocation until restore completes.
-        let total_peak = req
-            .snapshot_bytes
-            .saturating_add(req.temporary_stage_bytes);
+        let total_peak = req.snapshot_bytes.saturating_add(req.temporary_stage_bytes);
         Some(OperationCostEstimate {
             expected_latency_ms: exposed_exp,
             conservative_latency_ms: exposed_cons,
@@ -1550,8 +1656,14 @@ mod tests {
             ContentionState::Idle,
             10.0,
         );
-        assert!((age - 600.0).abs() < 1e-6, "startup staleness must be preserved (got {age})");
-        assert!(conf.relative_ci_width < 0.20, "20-sample external profile must tighten CI");
+        assert!(
+            (age - 600.0).abs() < 1e-6,
+            "startup staleness must be preserved (got {age})"
+        );
+        assert!(
+            conf.relative_ci_width < 0.20,
+            "20-sample external profile must tighten CI"
+        );
 
         // Bulk prefill (>= 512) must NOT fall back to small-delta prefill calibration.
         let mut rcm_small_only = RestoreCostModel::default();
@@ -1628,7 +1740,10 @@ mod tests {
             20.0,
         );
         assert!(deg_conf.degraded);
-        assert!(deg_ms > 70.0, "degraded NVMe rate must override Idle query (got {deg_ms} ms)");
+        assert!(
+            deg_ms > 70.0,
+            "degraded NVMe rate must override Idle query (got {deg_ms} ms)"
+        );
     }
 
     #[test]
@@ -1661,5 +1776,60 @@ mod tests {
         assert!(!parse_bool_flag(COST_MODEL_SHADOW_VAR, "0").unwrap());
         assert!(parse_bool_flag(COST_MODEL_SHADOW_VAR, "true").unwrap());
         assert!(parse_bool_flag(COST_MODEL_SHADOW_VAR, "maybe").is_err());
+    }
+
+    #[test]
+    fn pcie_link_change_invalidates_pcie_calibration_only() {
+        let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        assert!(!est.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8
+        }));
+        est.record_transfer(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            1000.0,
+            ContentionState::Idle,
+            10.0,
+        );
+        est.record_transfer(
+            TransferChannel::NvmeRead,
+            1 << 30,
+            500.0,
+            ContentionState::Idle,
+            10.0,
+        );
+        // Same link must not invalidate calibration.
+        assert!(!est.observe_pcie_link(PcieLinkState {
+            generation: 1,
+            width: 8
+        }));
+        let (_, _, h2d_before, _) = est.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            ContentionState::Idle,
+            12.0,
+        );
+        assert_eq!(h2d_before.sample_count, 1);
+
+        // Negotiated link upshifts Gen 1 -> Gen 4: PCIe calibration clears, NVMe stays intact.
+        assert!(est.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 8
+        }));
+        let (_, _, h2d_after, _) = est.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            ContentionState::Idle,
+            15.0,
+        );
+        let (_, _, nvme_after, _) = est.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            1 << 30,
+            ContentionState::Idle,
+            15.0,
+        );
+        assert_eq!(h2d_after.sample_count, 0);
+        assert_eq!(nvme_after.sample_count, 1);
     }
 }

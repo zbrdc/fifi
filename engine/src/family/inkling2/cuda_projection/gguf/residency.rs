@@ -14,7 +14,7 @@ use crate::{
         vram_headroom_for_total,
     },
     family::mapped_file::MappedFile,
-    kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange},
+    kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, PinnedUploader},
     weights::repack_nvfp4_into,
 };
 
@@ -281,6 +281,47 @@ impl ResidentExperts {
         let w2 = ctx.allocate(down.bytes.len())?;
         ctx.upload_at(&w13, 0, gate.bytes)?;
         ctx.upload_at(&w2, 0, down.bytes)?;
+        self.finish_whole_layer_insert(experts, layer, file, w13, w2, drop_page_cache)
+    }
+
+    /// Re-uploads both packed expert stacks of `layer` through a double-buffered asynchronous
+    /// [`PinnedUploader`] only if the post-allocation free VRAM respects `headroom`. Returns
+    /// `Ok(true)` when admitted and enqueued, or `Ok(false)` (leaving VRAM untouched with zero
+    /// DMA queued) if the driver-rounded allocation would breach `headroom`. Caller must call
+    /// `uploader.finish()` before launching kernels against the promoted layers.
+    pub(super) fn reload_whole_layer_pinned(
+        &mut self,
+        ctx: &CudaContext,
+        uploader: &mut PinnedUploader,
+        experts: u32,
+        layer: &ExpertLayer<'_>,
+        file: &MappedFile,
+        headroom: u64,
+    ) -> Result<bool, EngError> {
+        let [gate, down] = &layer.parts;
+        let w13 = ctx.allocate(gate.bytes.len())?;
+        let w2 = ctx.allocate(down.bytes.len())?;
+        if (ctx.memory_info()?.free as u64) < headroom {
+            drop(w2);
+            drop(w13);
+            return Ok(false);
+        }
+        uploader.upload(ctx, &w13, 0, gate.bytes)?;
+        uploader.upload(ctx, &w2, 0, down.bytes)?;
+        self.finish_whole_layer_insert(experts, layer, file, w13, w2, false)?;
+        Ok(true)
+    }
+
+    fn finish_whole_layer_insert(
+        &mut self,
+        experts: u32,
+        layer: &ExpertLayer<'_>,
+        file: &MappedFile,
+        w13: DeviceBuffer,
+        w2: DeviceBuffer,
+        drop_page_cache: bool,
+    ) -> Result<(), EngError> {
+        let [gate, down] = &layer.parts;
         if drop_page_cache {
             file.drop_cache(gate.file_range.clone())?;
             file.drop_cache(down.file_range.clone())?;
@@ -420,8 +461,10 @@ impl ResidentExperts {
         let slot_map = build_compacted_slot_map(n_exp, &keep_ids);
         let meta = PackedLayerMeta::from_layer(layer, experts)?;
         self.whole.remove(&lid);
-        self.banks
-            .insert(lid, [Some(Bank::Original(new_g)), Some(Bank::Original(new_d))]);
+        self.banks.insert(
+            lid,
+            [Some(Bank::Original(new_g)), Some(Bank::Original(new_d))],
+        );
         self.compacted_slots.insert(lid, slot_map);
         self.part_meta.insert(lid, meta);
         self.placement.evict_layer(lid);

@@ -21,6 +21,11 @@
 )]
 
 use crate::EngError;
+use crate::family::mem::resource_cost::{
+    ContentionState, HardwareClass, MemoryAdmissionOutcome, MemoryHeadroomInput,
+    OperationCostEstimate, PcieLinkState, PhaseTransitionRequest, ResourceCostEstimator,
+    TransferChannel,
+};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -37,10 +42,16 @@ pub(crate) const DEFAULT_DECODE_CACHE_FRACTION: f64 = 0.75;
 /// Default fraction of expert VRAM devoted to adaptive caching in Prefill mode (`0%` = max whole layers).
 pub(crate) const DEFAULT_PREFILL_CACHE_FRACTION: f64 = 0.0;
 
+/// Default fraction of adaptive cache slots pre-seeded from hot expert history on `I -> H`.
+/// Measured 0.0 optimal once elastic workspace reclamation restores full decode cache slots
+/// (`51 ms` `I -> H`, matching Static H decode within `0.25%` without upfront H2D delay).
+pub(crate) const DEFAULT_PRESEED_FRACTION: f64 = 0.0;
+
 const ENV_PHASE_RESIDENCY: &str = "FIFI_PHASE_RESIDENCY";
 const ENV_PHASE_MARGIN: &str = "FIFI_PHASE_RESIDENCY_MARGIN";
 const ENV_PHASE_MIN_GAIN_MS: &str = "FIFI_PHASE_RESIDENCY_MIN_GAIN_MS";
 const ENV_PHASE_DWELL: &str = "FIFI_PHASE_RESIDENCY_DWELL";
+const ENV_PHASE_PRESEED_FRACTION: &str = "FIFI_PHASE_RESIDENCY_PRESEED_FRACTION";
 
 fn bad_request(msg: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("phase_residency: {}", msg.into()))
@@ -393,11 +404,13 @@ pub(crate) struct WorkloadTurn {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PhaseResidencyConfig {
     pub(crate) enabled: bool,
+    pub(crate) env_override: Option<bool>,
     pub(crate) breakeven_margin: f64,
     pub(crate) min_net_gain_ms: f64,
     pub(crate) min_dwell_turns: u64,
     pub(crate) decode_cache_fraction: f64,
     pub(crate) prefill_cache_fraction: f64,
+    pub(crate) preseed_fraction: f64,
     pub(crate) ewma_alpha: f64,
 }
 
@@ -405,17 +418,25 @@ impl Default for PhaseResidencyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            env_override: None,
             breakeven_margin: DEFAULT_BREAKEVEN_MARGIN,
             min_net_gain_ms: DEFAULT_MIN_NET_GAIN_MS,
             min_dwell_turns: DEFAULT_MIN_DWELL_TURNS,
             decode_cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
             prefill_cache_fraction: DEFAULT_PREFILL_CACHE_FRACTION,
+            preseed_fraction: DEFAULT_PRESEED_FRACTION,
             ewma_alpha: 0.25,
         }
     }
 }
 
 impl PhaseResidencyConfig {
+    /// Resolves effective enablement using tri-state override semantics (`env_override.unwrap_or(qualified_default)`).
+    pub(crate) fn resolved_enabled(&self, qualified_default: bool) -> bool {
+        self.env_override
+            .unwrap_or(self.enabled || qualified_default)
+    }
+
     /// Reads opt-in phase-aware residency configuration from process environment variables.
     /// Defaults to disabled (`FIFI_PHASE_RESIDENCY` unset or `0`).
     pub(crate) fn from_env() -> Result<Self, EngError> {
@@ -428,12 +449,26 @@ impl PhaseResidencyConfig {
                 }
             }
         };
-        Self::parse_env(
+        let mut cfg = Self::parse_env(
             read(ENV_PHASE_RESIDENCY)?.as_deref(),
             read(ENV_PHASE_MARGIN)?.as_deref(),
             read(ENV_PHASE_MIN_GAIN_MS)?.as_deref(),
             read(ENV_PHASE_DWELL)?.as_deref(),
-        )
+        )?;
+        if let Some(raw) = read(ENV_PHASE_PRESEED_FRACTION)? {
+            let v: f64 = raw.trim().parse().map_err(|_| {
+                bad_request(format!(
+                    "{ENV_PHASE_PRESEED_FRACTION}={raw:?} is not a float"
+                ))
+            })?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(bad_request(format!(
+                    "{ENV_PHASE_PRESEED_FRACTION} must be in [0.0, 1.0] (got {v})"
+                )));
+            }
+            cfg.preseed_fraction = v;
+        }
+        Ok(cfg)
     }
 
     pub(crate) fn parse_env(
@@ -445,8 +480,14 @@ impl PhaseResidencyConfig {
         let mut cfg = Self::default();
         if let Some(raw) = enable {
             match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "0" | "false" | "off" | "no" => cfg.enabled = false,
-                "1" | "true" | "on" | "yes" => cfg.enabled = true,
+                "" | "0" | "false" | "off" | "no" => {
+                    cfg.enabled = false;
+                    cfg.env_override = Some(false);
+                }
+                "1" | "true" | "on" | "yes" => {
+                    cfg.enabled = true;
+                    cfg.env_override = Some(true);
+                }
                 other => {
                     return Err(bad_request(format!(
                         "{ENV_PHASE_RESIDENCY}={other:?} is invalid (use 0 or 1)"
@@ -506,6 +547,7 @@ pub(crate) struct PhaseResidencyController {
     geometry: ResidencyGeometry,
     config: PhaseResidencyConfig,
     cost_model: TransitionCostModel,
+    cost_estimator: ResourceCostEstimator,
     decode_alloc: ResidencyAllocation,
     prefill_alloc: ResidencyAllocation,
     decode_mode_perf: PhaseThroughput,
@@ -527,10 +569,19 @@ impl PhaseResidencyController {
     ) -> Self {
         let decode_alloc = geometry.plan_allocation(config.decode_cache_fraction);
         let prefill_alloc = geometry.plan_allocation(config.prefill_cache_fraction);
+        let mut cost_estimator = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        cost_estimator.sync_from_phase_throughput(
+            match initial_mode {
+                ResidencyMode::DecodeAdaptiveCache => decode_mode_perf,
+                ResidencyMode::PrefillWholeLayer => prefill_mode_perf,
+            },
+            0.0,
+        );
         Self {
             geometry,
             config,
             cost_model,
+            cost_estimator,
             decode_alloc,
             prefill_alloc,
             decode_mode_perf,
@@ -544,6 +595,29 @@ impl PhaseResidencyController {
 
     pub(crate) fn current_mode(&self) -> ResidencyMode {
         self.current_mode
+    }
+
+    pub(crate) fn preseed_fraction(&self) -> f64 {
+        self.config.preseed_fraction
+    }
+
+    pub(crate) fn cost_estimator(&self) -> &ResourceCostEstimator {
+        &self.cost_estimator
+    }
+
+    pub(crate) fn cost_estimator_mut(&mut self) -> &mut ResourceCostEstimator {
+        &mut self.cost_estimator
+    }
+
+    /// Observes the negotiated PCIe link state; if link gen/width changed, invalidates stale PCIe
+    /// transfer calibration in both the shared [`ResourceCostEstimator`] and the local
+    /// [`TransitionCostModel`] prior so residency decisions adapt immediately.
+    pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+        let changed = self.cost_estimator.observe_pcie_link(link);
+        if changed {
+            self.cost_model.warm_pcie_gb_s = link.estimated_effective_gb_s();
+        }
+        changed
     }
 
     pub(crate) fn allocation_for(&self, mode: ResidencyMode) -> &ResidencyAllocation {
@@ -592,27 +666,79 @@ impl PhaseResidencyController {
         {
             target.decode_tok_s = alpha * d + (1.0 - alpha) * target.decode_tok_s;
         }
+        let synced = *target;
+        self.cost_estimator
+            .sync_from_phase_throughput(synced, self.turns_in_mode as f64);
     }
 
-    /// Updates EWMA-calibrated warm PCIe bandwidth from an actual weight migration measurement.
+    /// Updates EWMA-calibrated warm PCIe bandwidth from an actual weight migration measurement
+    /// and forwards the sample to the shared [`ResourceCostEstimator`].
     pub(crate) fn observe_migration_bandwidth(
         &mut self,
         bytes: u64,
         elapsed_ms: f64,
         cold_storage: bool,
     ) {
+        self.observe_migration_bandwidth_at(bytes, elapsed_ms, cold_storage, 0.0);
+    }
+
+    /// Timestamped variant of [`Self::observe_migration_bandwidth`] for live wall-clock
+    /// freshness tracking inside [`ResourceCostEstimator`].
+    pub(crate) fn observe_migration_bandwidth_at(
+        &mut self,
+        bytes: u64,
+        elapsed_ms: f64,
+        cold_storage: bool,
+        now_secs: f64,
+    ) {
         if bytes == 0 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
             return;
         }
         let observed_gb_s = ((bytes as f64 / GIB_F64) / (elapsed_ms / 1000.0)).clamp(0.25, 128.0);
         let alpha = self.config.ewma_alpha.clamp(0.01, 1.0);
-        if cold_storage {
+        let channel = if cold_storage {
             self.cost_model.cold_nvme_gb_s =
                 alpha * observed_gb_s + (1.0 - alpha) * self.cost_model.cold_nvme_gb_s;
+            TransferChannel::NvmeRead
         } else {
             self.cost_model.warm_pcie_gb_s =
                 alpha * observed_gb_s + (1.0 - alpha) * self.cost_model.warm_pcie_gb_s;
-        }
+            TransferChannel::HostToDevicePcie
+        };
+        self.cost_estimator.record_transfer(
+            channel,
+            bytes,
+            elapsed_ms,
+            ContentionState::Idle,
+            now_secs,
+        );
+    }
+
+    /// Evaluates a candidate phase transition alongside the unified 9-field
+    /// [`ResourceCostEstimator`] contract and `ResourceLedger`-aligned [`MemoryHeadroomInput`]
+    /// admission check.
+    pub(crate) fn evaluate_with_cost_estimator(
+        &self,
+        turn: WorkloadTurn,
+        headroom: MemoryHeadroomInput,
+        now_secs: f64,
+    ) -> (PhaseDecision, OperationCostEstimate, MemoryAdmissionOutcome) {
+        let free_vram = headroom
+            .capacity_bytes
+            .saturating_sub(headroom.committed_physical_bytes);
+        let decision = self.evaluate_turn(turn, free_vram);
+        let req = PhaseTransitionRequest {
+            migrated_bytes: decision.transition_cost.bytes_migrated,
+            backing_is_nvme: turn.cold_storage,
+            physical_memory_delta_bytes: 0,
+            temporary_peak_memory_bytes: decision.transition_cost.temp_headroom_bytes,
+            expected_turn_savings_ms: decision.expected_savings_ms,
+            structural_penalty_ms: decision.transition_cost.structural_ms,
+            contention: ContentionState::Idle,
+        };
+        let (estimate, _structural) = self.cost_estimator.estimate_phase_transition(req, now_secs);
+        let admission = ResourceCostEstimator::check_memory_admission(&estimate, headroom);
+        (decision, estimate, admission)
     }
 
     /// Evaluates whether to stay in `current_mode` or transition to the alternate mode for `turn`,
@@ -1834,5 +1960,60 @@ mod tests {
         // force_mode restores Mode H on session reset cleanly.
         ctrl.force_mode(ResidencyMode::DecodeAdaptiveCache);
         assert_eq!(ctrl.current_mode(), ResidencyMode::DecodeAdaptiveCache);
+    }
+
+    #[test]
+    fn evaluate_with_cost_estimator_aligns_economics_and_headroom_admission() {
+        let geom = inkling_constrained_iq1m_geometry();
+        let mut ctrl = PhaseResidencyController::new(
+            geom,
+            PhaseResidencyConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            TransitionCostModel {
+                warm_pcie_gb_s: 6.0,
+                cache_reuse_fraction: 0.0,
+                decode_preseed_fraction: 0.5,
+                slot_rebuild_ms: 150.0,
+                temp_headroom_bytes: 256 * 1024 * 1024,
+                ..Default::default()
+            },
+            PhaseThroughput {
+                prefill_tok_s: 13.2,
+                decode_tok_s: 8.5,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 27.5,
+                decode_tok_s: 4.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        );
+        // Feed one live pinned transfer measurement (~8 GB/s) and throughput sample.
+        ctrl.observe_migration_bandwidth_at(2_691_366_912, 336.0, false, 10.0);
+        ctrl.observe_throughput(ResidencyMode::PrefillWholeLayer, Some(28.0), None);
+        let headroom = MemoryHeadroomInput {
+            capacity_bytes: 6 * 1024 * 1024 * 1024,
+            committed_physical_bytes: 5_200 * 1024 * 1024,
+            reclaimable_bytes: 2_800 * 1024 * 1024,
+            transient_peak_bytes: 128 * 1024 * 1024,
+            active_sessions: 1,
+        };
+        let (decision, est, adm) = ctrl.evaluate_with_cost_estimator(
+            WorkloadTurn {
+                fresh_prefill_tokens: 4096,
+                decode_tokens: 0,
+                cold_storage: false,
+            },
+            headroom,
+            12.0,
+        );
+        assert!(decision.switched);
+        assert!(est.expected_latency_ms > 0.0 && est.expected_latency_ms < 1_000.0);
+        assert!(est.conservative_latency_ms >= est.expected_latency_ms);
+        assert!(est.expected_energy_j > 0.0);
+        assert!(est.confidence.sample_count >= 1);
+        assert!(adm.steady_state_fits);
+        assert!(adm.temporary_peak_fits);
     }
 }

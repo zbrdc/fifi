@@ -1621,7 +1621,7 @@ impl CpuForward {
     pub(super) fn prepare_decode_residency(&mut self) -> Result<(), EngError> {
         let expected_decode = self.request_decode_limit.unwrap_or(128) as usize;
         let switched = if let Weights::Gguf(w) = &self.weights {
-            w.prepare_decode_residency(expected_decode)?
+            w.prepare_decode_residency(&self.spec, expected_decode)?
         } else {
             false
         };

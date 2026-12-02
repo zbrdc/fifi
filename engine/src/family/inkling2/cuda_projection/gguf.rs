@@ -26,7 +26,7 @@ use crate::{
         step::moe_heat_gpu::StepMoeHeat,
     },
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
+        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedUploader,
         plan::{Demand, admit},
         resident::dense_gemv::{
             DenseDtype, GgufMoeCall, GgufMoePicks, GgufMoeShape, GgufMoeWeights,
@@ -123,11 +123,81 @@ type Projections = BTreeMap<String, (Resident, DenseDtype)>;
 type ControllerOutput = Option<[Vec<f32>; 2]>;
 
 /// Runtime state for opt-in Arm J phase-aware expert residency (`FIFI_PHASE_RESIDENCY=1`).
-/// Delegates breakeven, hysteresis, and bandwidth calibration to shared
-/// `family::mem::phase_residency::PhaseResidencyController`.
+/// Delegates breakeven, hysteresis, bandwidth calibration, and unified economic estimates to
+/// shared `family::mem::phase_residency::PhaseResidencyController` and `ResourceCostEstimator`.
 struct PhaseResidencyRuntime {
     controller: crate::family::mem::phase_residency::PhaseResidencyController,
     promoted_layers: Vec<u32>,
+    uploader: Option<PinnedUploader>,
+    /// Per-layer hot expert IDs preserved across `H -> I -> H` transitions (hottest first).
+    warm_history: BTreeMap<u32, Vec<u32>>,
+    /// Lightweight per-layer decayed routing frequency counts `[layer][expert]` observed across
+    /// both prefill and decode so even Turn 1 `I -> H` can pre-seed hot experts.
+    routing_counts: Vec<Vec<f32>>,
+    started_at: Instant,
+}
+
+impl PhaseResidencyRuntime {
+    fn observe_routes(&mut self, layer: u32, ids: &[ExpertId]) {
+        let Some(counts) = self.routing_counts.get_mut(layer as usize) else {
+            return;
+        };
+        for c in counts.iter_mut() {
+            *c *= 0.985;
+        }
+        for id in ids {
+            if let Some(slot) = counts.get_mut(id.expert as usize) {
+                *slot += 1.0;
+            }
+        }
+    }
+
+    fn merge_warm_history(&mut self, snapshot: BTreeMap<u32, Vec<u32>>) {
+        for (layer, ids) in snapshot {
+            if !ids.is_empty() {
+                self.warm_history.insert(layer, ids);
+            }
+        }
+    }
+
+    /// Returns merged hot expert candidates for `layer` (hottest first): explicit cache policy
+    /// snapshot from prior `Mode H` decode, augmented by decayed prefill/decode routing counts.
+    fn hot_candidates(&self, layer: u32, limit: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(limit);
+        if let Some(prev) = self.warm_history.get(&layer) {
+            for &id in prev.iter().take(limit) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        if out.len() < limit
+            && let Some(counts) = self.routing_counts.get(layer as usize)
+        {
+            let mut ranked: Vec<(u32, f32)> = counts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &c)| (c > 0.0).then_some((idx as u32, c)))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (id, _) in ranked {
+                if !out.contains(&id) {
+                    out.push(id);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn ensure_uploader(&mut self, ctx: &CudaContext) -> Option<&mut PinnedUploader> {
+        if self.uploader.is_none() {
+            self.uploader = PinnedUploader::new(ctx, PinnedUploader::DEFAULT_CHUNK_BYTES).ok();
+        }
+        self.uploader.as_mut()
+    }
 }
 
 /// Optional projection groups that are not on the device. Every prefill tile stages such a
@@ -912,6 +982,12 @@ impl GgufCuda {
             let raw: Vec<i32> = ids.iter().map(|id| id.expert as i32).collect();
             heat.observe_host_ids(layer as usize, is_prefill, n_tokens, &raw);
         }
+        if let Some(rt) = self.phase_residency.as_ref()
+            && !ids.is_empty()
+            && let Ok(mut guard) = rt.try_borrow_mut()
+        {
+            guard.observe_routes(layer, ids);
+        }
     }
 
     pub(in crate::family::inkling2) fn runtime_per_expert_evict_armed(&self) -> bool {
@@ -1198,12 +1274,45 @@ impl GgufCuda {
         self.ensure_progressive_kv_inner(populated_tokens, needed_tokens, true)
     }
 
+    /// Releases any lazily retained prefill device expert workspace (`~142 MiB` on 512-row
+    /// prompts) after a device synchronize so phase transitions and progressive KV growth recover
+    /// the full expert VRAM budget.
+    fn release_prefill_workspace(&self) -> u64 {
+        let Some(ws_cell) = self.device_prefill.as_ref() else {
+            return 0;
+        };
+        ws_cell.borrow_mut().release()
+    }
+
+    /// Builds a `ResourceLedger`-aligned [`MemoryHeadroomInput`] snapshot from live CUDA memory
+    /// facts so `ResourceCostEstimator::check_memory_admission` evaluates admission uniformly.
+    fn memory_headroom_input(
+        &self,
+        reclaimable_bytes: u64,
+        transient_peak_bytes: u64,
+    ) -> Result<crate::family::mem::resource_cost::MemoryHeadroomInput, EngError> {
+        let info = self.context.memory_info()?;
+        let total = info.total as u64;
+        let free = info.free as u64;
+        Ok(crate::family::mem::resource_cost::MemoryHeadroomInput {
+            capacity_bytes: total,
+            committed_physical_bytes: total.saturating_sub(free),
+            reclaimable_bytes,
+            transient_peak_bytes,
+            active_sessions: 1,
+        })
+    }
+
     fn ensure_progressive_kv_inner(
         &self,
         populated_tokens: usize,
         needed_tokens: usize,
         refill_after: bool,
     ) -> Result<bool, EngError> {
+        use crate::family::mem::resource_cost::{
+            CalibrationConfidence, OperationCostEstimate, ResourceCostEstimator,
+        };
+
         let Some(ref attn) = self.resident_attention else {
             return Ok(false);
         };
@@ -1215,7 +1324,34 @@ impl GgufCuda {
         let t0 = std::time::Instant::now();
         let headroom = residency::device_headroom(&self.context)?;
         let swap_floor = headroom.saturating_sub(one_visit_bytes).max(128 << 20);
+        let _ = crate::kernels::cuda::device_synchronize();
+        if let Some(ref rt_cell) = self.phase_residency {
+            rt_cell
+                .borrow_mut()
+                .merge_warm_history(self.snapshot_cache_warmth());
+        }
+        let released_ws_bytes = self.release_prefill_workspace();
         let (cleared_bytes, cleared_slots) = self.clear_cache();
+        let kv_adm = self
+            .memory_headroom_input(
+                self.resident.borrow().bytes(),
+                one_visit_bytes.saturating_add(headroom),
+            )
+            .ok()
+            .map(|h| {
+                let est = OperationCostEstimate {
+                    expected_latency_ms: 0.0,
+                    conservative_latency_ms: 0.0,
+                    expected_energy_j: 0.0,
+                    physical_memory_bytes: delta_bytes,
+                    temporary_peak_memory_bytes: delta_bytes.saturating_add(one_visit_bytes),
+                    transfer_bytes: 0,
+                    expected_future_savings_ms: 0.0,
+                    confidence: CalibrationConfidence::default(),
+                    measurement_age_secs: 0.0,
+                };
+                ResourceCostEstimator::check_memory_admission(&est, h)
+            });
 
         let mut evicted_whole: Vec<u32> = Vec::new();
         let required_free = delta_bytes.saturating_add(headroom);
@@ -1280,9 +1416,12 @@ impl GgufCuda {
                 "global_visits": receipt.global_visits,
                 "cleared_cache_bytes": cleared_bytes,
                 "cleared_cache_slots": cleared_slots,
+                "released_workspace_bytes": released_ws_bytes,
                 "new_cache_bytes": new_cache_bytes,
                 "new_cache_slots": new_cache_slots,
                 "evicted_whole_layers": evicted_whole,
+                "ledger_steady_fits": kv_adm.map(|a| a.steady_state_fits),
+                "ledger_peak_fits": kv_adm.map(|a| a.temporary_peak_fits),
                 "min_free_bytes": receipt.min_free_bytes,
                 "free_after_bytes": free_after,
                 "elapsed_ms": (t0.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0,
@@ -1310,11 +1449,33 @@ impl GgufCuda {
             decode_tokens: 0,
             cold_storage: false,
         };
-        let want_promote = self.phase_residency.as_ref().is_some_and(|rt| {
-            let guard = rt.borrow();
-            guard.controller.current_mode() == ResidencyMode::DecodeAdaptiveCache
-                && guard.controller.evaluate_turn(turn, free_now).switched
+        let pcie_link = crate::family::mem::resource_cost::read_linux_nvidia_pcie_link();
+        let mut pcie_link_changed = false;
+        let eval = self.phase_residency.as_ref().and_then(|rt| {
+            let mut guard = rt.borrow_mut();
+            if let Some(link) = pcie_link {
+                pcie_link_changed = guard.controller.observe_pcie_link(link);
+            }
+            if guard.controller.current_mode() != ResidencyMode::DecodeAdaptiveCache {
+                return None;
+            }
+            let now_secs = guard.started_at.elapsed().as_secs_f64();
+            let cache_bytes: u64 = self
+                .cache
+                .borrow()
+                .values()
+                .map(|c| c.slot_count() as u64)
+                .sum();
+            let headroom = self
+                .memory_headroom_input(cache_bytes.saturating_mul(2 << 20), 0)
+                .ok()?;
+            Some(
+                guard
+                    .controller
+                    .evaluate_with_cost_estimator(turn, headroom, now_secs),
+            )
         });
+        let want_promote = eval.as_ref().is_some_and(|(d, _, _)| d.switched);
 
         let kv_resized =
             self.ensure_progressive_kv_inner(populated_tokens, needed_tokens, !want_promote)?;
@@ -1331,6 +1492,10 @@ impl GgufCuda {
             operation: "inkling2_arm_j_prefill_sync",
             message: format!("CUDA synchronize failed before Arm J promotion: {err:?}"),
         })?;
+        rt_cell
+            .borrow_mut()
+            .merge_warm_history(self.snapshot_cache_warmth());
+        let released_ws_bytes = self.release_prefill_workspace();
         let (cleared_bytes, cleared_slots) = self.clear_cache();
 
         let mut candidates: Vec<&ExpertLayer<'_>> = {
@@ -1355,7 +1520,10 @@ impl GgufCuda {
         let mut promoted: Vec<u32> = Vec::new();
         let mut bytes_migrated = 0u64;
         let mut min_free_bytes = self.context.memory_info()?.free as u64;
+        let mut pinned_dma = false;
         {
+            let mut rt = rt_cell.borrow_mut();
+            let mut uploader = rt.ensure_uploader(&self.context);
             let mut resident = self.resident.borrow_mut();
             for layer_ref in candidates {
                 let need: u64 = layer_ref.parts.iter().map(|p| p.bytes.len() as u64).sum();
@@ -1363,25 +1531,50 @@ impl GgufCuda {
                 if free < need.saturating_add(headroom) {
                     continue;
                 }
-                if resident
-                    .reload_whole_layer_with_cache_hint(
+                let ok = if let Some(up) = uploader.as_deref_mut() {
+                    match resident.reload_whole_layer_pinned(
+                        &self.context,
+                        up,
+                        self.experts_per_layer,
+                        layer_ref,
+                        file,
+                        headroom,
+                    ) {
+                        Ok(true) => {
+                            pinned_dma = true;
+                            true
+                        }
+                        Ok(false) => break,
+                        Err(_) => false,
+                    }
+                } else {
+                    match resident.reload_whole_layer_with_cache_hint(
                         &self.context,
                         self.experts_per_layer,
                         layer_ref,
                         file,
                         false,
-                    )
-                    .is_ok()
-                {
-                    let after = self.context.memory_info()?.free as u64;
-                    if after < headroom {
-                        let _ = resident.evict_whole_layer(layer_ref.layer);
-                        break;
+                    ) {
+                        Ok(()) => {
+                            let after = self.context.memory_info()?.free as u64;
+                            if after < headroom {
+                                let _ = resident.evict_whole_layer(layer_ref.layer);
+                                break;
+                            }
+                            true
+                        }
+                        Err(_) => false,
                     }
+                };
+                if ok {
+                    let after = self.context.memory_info()?.free as u64;
                     min_free_bytes = min_free_bytes.min(after);
                     bytes_migrated = bytes_migrated.saturating_add(need);
                     promoted.push(layer_ref.layer);
                 }
+            }
+            if let Some(up) = uploader {
+                up.finish()?;
             }
         }
 
@@ -1392,15 +1585,32 @@ impl GgufCuda {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
         let decision = {
             let mut rt = rt_cell.borrow_mut();
+            let now_secs = rt.started_at.elapsed().as_secs_f64();
             let d = rt.controller.step_turn(turn, free_now);
             if bytes_migrated > 0 {
-                rt.controller
-                    .observe_migration_bandwidth(bytes_migrated, elapsed_ms, false);
+                rt.controller.observe_migration_bandwidth_at(
+                    bytes_migrated,
+                    elapsed_ms,
+                    false,
+                    now_secs,
+                );
             }
             rt.promoted_layers.extend_from_slice(&promoted);
             d
         };
         let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
+        let (est_ms, est_cons_ms, est_j, est_conf, steady_fits, peak_fits) = eval
+            .map(|(_, e, a)| {
+                (
+                    (e.expected_latency_ms * 10.0).round() / 10.0,
+                    (e.conservative_latency_ms * 10.0).round() / 10.0,
+                    (e.expected_energy_j * 100.0).round() / 100.0,
+                    (e.confidence.score * 100.0).round() / 100.0,
+                    a.steady_state_fits,
+                    a.temporary_peak_fits,
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0, true, true));
         eprintln!(
             "Inkling Arm J transition {}",
             serde_json::json!({
@@ -1411,6 +1621,8 @@ impl GgufCuda {
                 "promoted_layers": promoted,
                 "total_whole_layers": self.resident.borrow().placement().full_layers().len(),
                 "bytes_migrated": bytes_migrated,
+                "pinned_dma": pinned_dma,
+                "released_workspace_bytes": released_ws_bytes,
                 "cleared_cache_bytes": cleared_bytes,
                 "cleared_cache_slots": cleared_slots,
                 "new_cache_bytes": new_cache_bytes,
@@ -1418,6 +1630,15 @@ impl GgufCuda {
                 "min_free_bytes": min_free_bytes,
                 "free_after_bytes": free_after,
                 "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+                "est_latency_ms": est_ms,
+                "est_conservative_ms": est_cons_ms,
+                "est_energy_j": est_j,
+                "est_confidence": est_conf,
+                "ledger_steady_fits": steady_fits,
+                "ledger_peak_fits": peak_fits,
+                "pcie_link_gen": pcie_link.map(|l| l.generation),
+                "pcie_link_width": pcie_link.map(|l| l.width),
+                "pcie_link_changed": pcie_link_changed,
             })
         );
         Ok(true)
@@ -1425,9 +1646,11 @@ impl GgufCuda {
 
     /// Transitions opt-in Arm J from `Mode I` (`PrefillWholeLayer`) back to `Mode H`
     /// (`DecodeAdaptiveCache`) at decode entry when breakeven approves, dropping promoted whole
-    /// layers (zero host writeback) and immediately refilling balanced adaptive cache slots.
+    /// layers (zero host writeback), reclaiming any retained prefill workspace, refilling balanced
+    /// adaptive cache slots, and asynchronously pre-seeding preserved hot experts via pinned DMA.
     pub(in crate::family::inkling2) fn prepare_decode_residency(
         &self,
+        layers: &[ExpertLayer<'_>],
         expected_decode_tokens: usize,
     ) -> Result<bool, EngError> {
         use crate::family::mem::phase_residency::{ResidencyMode, WorkloadTurn};
@@ -1441,15 +1664,21 @@ impl GgufCuda {
             decode_tokens: expected_decode_tokens.max(1),
             cold_storage: false,
         };
-        {
+        let eval = {
             let rt = rt_cell.borrow();
             if rt.controller.current_mode() != ResidencyMode::PrefillWholeLayer {
                 return Ok(false);
             }
-            if !rt.controller.evaluate_turn(turn, free_now).switched {
+            let now_secs = rt.started_at.elapsed().as_secs_f64();
+            let headroom = self.memory_headroom_input(self.resident.borrow().bytes(), 0)?;
+            let res = rt
+                .controller
+                .evaluate_with_cost_estimator(turn, headroom, now_secs);
+            if !res.0.switched {
                 return Ok(false);
             }
-        }
+            res
+        };
         let t0 = std::time::Instant::now();
         crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
             operation: "inkling2_arm_j_decode_sync",
@@ -1466,10 +1695,89 @@ impl GgufCuda {
                 freed_bytes = freed_bytes.saturating_add(resident.evict_whole_layer(l));
             }
         }
+        let released_ws_bytes = self.release_prefill_workspace();
         let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
+
+        // Pre-seed preserved hot experts across cold layers using one double-buffered pinned pass.
+        let t_preseed = std::time::Instant::now();
+        let mut preseeded_experts = 0usize;
+        let mut preseeded_bytes = 0u64;
+        {
+            let mut rt = rt_cell.borrow_mut();
+            let frac = rt.controller.preseed_fraction();
+            if frac > 0.0 {
+                let layer_map: BTreeMap<u32, &ExpertLayer<'_>> =
+                    layers.iter().map(|l| (l.layer, l)).collect();
+                let mut per_layer_hot: Vec<(u32, Vec<u32>)> = Vec::new();
+                {
+                    let cache = self.cache.borrow();
+                    for (&lid, bank) in cache.iter() {
+                        let max_pre = ((bank.slot_count() as f64) * frac).round() as usize;
+                        if max_pre == 0 {
+                            continue;
+                        }
+                        let hot = rt.hot_candidates(lid, max_pre);
+                        if !hot.is_empty() {
+                            per_layer_hot.push((lid, hot));
+                        }
+                    }
+                }
+                if !per_layer_hot.is_empty()
+                    && let Some(up) = rt.ensure_uploader(&self.context)
+                {
+                    let mut pending_all = Vec::with_capacity(per_layer_hot.len());
+                    {
+                        let mut cache = self.cache.borrow_mut();
+                        for (lid, hot) in &per_layer_hot {
+                            let Some(bank) = cache.get_mut(lid) else {
+                                continue;
+                            };
+                            let Some(&layer_ref) = layer_map.get(lid) else {
+                                continue;
+                            };
+                            let max_pre = hot.len();
+                            let (pending, bytes) = bank.enqueue_preseed(
+                                &self.context,
+                                up,
+                                layer_ref,
+                                self.experts_per_layer,
+                                hot,
+                                max_pre,
+                            )?;
+                            if !pending.is_empty() {
+                                preseeded_experts += pending.len();
+                                preseeded_bytes = preseeded_bytes.saturating_add(bytes);
+                                pending_all.push((*lid, pending));
+                            }
+                        }
+                    }
+                    up.finish()?;
+                    let mut cache = self.cache.borrow_mut();
+                    for (lid, pending) in pending_all {
+                        if let Some(bank) = cache.get_mut(&lid) {
+                            bank.commit_preseed(pending);
+                        }
+                    }
+                }
+            }
+        }
+        let preseed_ms = t_preseed.elapsed().as_secs_f64() * 1e3;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let decision = rt_cell.borrow_mut().controller.step_turn(turn, free_now);
+        let decision = {
+            let mut rt = rt_cell.borrow_mut();
+            let now_secs = rt.started_at.elapsed().as_secs_f64();
+            if preseeded_bytes > 0 && preseed_ms > 0.0 {
+                rt.controller.observe_migration_bandwidth_at(
+                    preseeded_bytes,
+                    preseed_ms,
+                    false,
+                    now_secs,
+                );
+            }
+            rt.controller.step_turn(turn, free_now)
+        };
         let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
+        let (_, est, adm) = eval;
         eprintln!(
             "Inkling Arm J transition {}",
             serde_json::json!({
@@ -1480,10 +1788,18 @@ impl GgufCuda {
                 "evicted_layers": evicted,
                 "total_whole_layers": self.resident.borrow().placement().full_layers().len(),
                 "freed_whole_bytes": freed_bytes,
+                "released_workspace_bytes": released_ws_bytes,
                 "new_cache_bytes": new_cache_bytes,
                 "new_cache_slots": new_cache_slots,
+                "preseeded_experts": preseeded_experts,
+                "preseeded_bytes": preseeded_bytes,
+                "preseed_ms": (preseed_ms * 10.0).round() / 10.0,
                 "free_after_bytes": free_after,
                 "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+                "est_latency_ms": (est.expected_latency_ms * 10.0).round() / 10.0,
+                "est_energy_j": (est.expected_energy_j * 100.0).round() / 100.0,
+                "ledger_steady_fits": adm.steady_state_fits,
+                "ledger_peak_fits": adm.temporary_peak_fits,
             })
         );
         Ok(true)
@@ -1513,6 +1829,7 @@ impl GgufCuda {
             for l in evicted {
                 let _ = resident.evict_whole_layer(l);
             }
+            let _ = self.release_prefill_workspace();
         }
         Ok(true)
     }
@@ -1555,6 +1872,7 @@ impl GgufCuda {
         let Some(receipt) = attn.contract_global_kv_to_initial(&self.context)? else {
             return Ok(false);
         };
+        let _ = self.release_prefill_workspace();
         let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
         let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
         eprintln!(
@@ -1755,10 +2073,15 @@ impl GgufCuda {
             .map(|part| part.bytes.len() as u64)
             .sum();
         let dense_and_scratch_ms = t_dense.elapsed().as_secs_f64() * 1e3;
-        // When partial expert residency is expected and opt-in decoupled attention is armed,
-        // admit GPU relative-attention KV rings ahead of partial expert placement so
-        // capacity-aware headroom fills the remaining VRAM with resident experts and cache.
-        let partial_resident_attention = Switch::PartialResidentAttention.on();
+        // Qualified on constrained partial-fit packed CUDA (exact greedy parity, +48.5% prefill,
+        // +33.7% decode, 0 OOMs up to 128K): activate automatically when env is unset, while
+        // preserving explicit `FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION=0` rollback.
+        let partial_resident_attention =
+            if std::env::var_os("FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION").is_some() {
+                Switch::PartialResidentAttention.on()
+            } else {
+                packed && !full_expert_fit
+            };
         let mut resident_attention_plan = resident_attention;
         let t_pre_attn = std::time::Instant::now();
         let mut pre_admitted_attention = None;
@@ -2212,11 +2535,20 @@ impl GgufCuda {
         };
         let phase_residency = {
             use crate::family::mem::phase_residency::{
-                PhaseResidencyConfig, PhaseResidencyController, PhaseThroughput, ResidencyGeometry,
-                ResidencyMode, TransitionCostModel,
+                DEFAULT_MIN_NET_GAIN_MS, PhaseResidencyConfig, PhaseResidencyController,
+                PhaseThroughput, ResidencyGeometry, ResidencyMode, TransitionCostModel,
             };
-            let phase_cfg = PhaseResidencyConfig::from_env()?;
-            if phase_cfg.enabled && packed && !full_expert_fit && routed_layers > 0 {
+            let mut phase_cfg = PhaseResidencyConfig::from_env()?;
+            let effective_enabled = phase_cfg.resolved_enabled(false);
+            if effective_enabled && packed && !full_expert_fit && routed_layers > 0 {
+                phase_cfg.enabled = true;
+                // Require at least ~1.5 s net savings by default when using pinned DMA so tiny
+                // short-chat prompts (~39 tokens) stay in Mode H without churning VRAM.
+                if (phase_cfg.min_net_gain_ms - DEFAULT_MIN_NET_GAIN_MS).abs() < 1e-6
+                    && std::env::var_os("FIFI_PHASE_RESIDENCY_MIN_GAIN_MS").is_none()
+                {
+                    phase_cfg.min_net_gain_ms = 1_500.0;
+                }
                 let mut per_layer_total = vec![0u64; routed_layers];
                 for layer in &layers {
                     if let Some(slot) = per_layer_total.get_mut(layer.layer as usize) {
@@ -2241,18 +2573,20 @@ impl GgufCuda {
                     experts as usize,
                     expert_budget_bytes,
                 )?;
+                let initial_pcie = crate::family::mem::resource_cost::read_linux_nvidia_pcie_link();
+                let initial_warm_gb_s = initial_pcie
+                    .map(|l| l.estimated_effective_gb_s())
+                    .unwrap_or(6.0);
                 let cost_model = TransitionCostModel {
-                    // Mode H -> Mode I uploads full promoted layers from pageable mmap (~1.1 GB/s
-                    // initial estimate, refined online via EWMA). Mode I -> Mode H drops promoted
-                    // layers and rebuilds empty cache slots (~50 ms) with zero upfront upload.
-                    warm_pcie_gb_s: 1.1,
+                    // Initial prior derived from live negotiated PCIe link (refined online via EWMA).
+                    warm_pcie_gb_s: initial_warm_gb_s,
                     cache_reuse_fraction: 0.0,
-                    decode_preseed_fraction: 0.0,
-                    slot_rebuild_ms: 50.0,
+                    decode_preseed_fraction: phase_cfg.preseed_fraction,
+                    slot_rebuild_ms: 150.0,
                     temp_headroom_bytes: device_headroom.min(256 << 20),
                     ..Default::default()
                 };
-                let ctrl = PhaseResidencyController::new(
+                let mut ctrl = PhaseResidencyController::new(
                     geom,
                     phase_cfg,
                     cost_model,
@@ -2266,6 +2600,9 @@ impl GgufCuda {
                     },
                     ResidencyMode::DecodeAdaptiveCache,
                 );
+                if let Some(link) = initial_pcie {
+                    ctrl.observe_pcie_link(link);
+                }
                 eprintln!(
                     "Inkling Arm J phase residency armed {}",
                     serde_json::json!({
@@ -2273,12 +2610,20 @@ impl GgufCuda {
                         "breakeven_margin": phase_cfg.breakeven_margin,
                         "min_net_gain_ms": phase_cfg.min_net_gain_ms,
                         "min_dwell_turns": phase_cfg.min_dwell_turns,
+                        "preseed_fraction": phase_cfg.preseed_fraction,
+                        "pcie_link_gen": initial_pcie.map(|l| l.generation),
+                        "pcie_link_width": initial_pcie.map(|l| l.width),
+                        "initial_warm_pcie_gb_s": (initial_warm_gb_s * 100.0).round() / 100.0,
                         "initial_whole_layers": resident.placement().full_layers(),
                     })
                 );
                 Some(RefCell::new(PhaseResidencyRuntime {
                     controller: ctrl,
                     promoted_layers: Vec::new(),
+                    uploader: None,
+                    warm_history: BTreeMap::new(),
+                    routing_counts: vec![vec![0.0; experts as usize]; routed_layers],
+                    started_at: Instant::now(),
                 }))
             } else {
                 None

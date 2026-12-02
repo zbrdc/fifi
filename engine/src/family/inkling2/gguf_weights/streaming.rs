@@ -302,7 +302,10 @@ impl GgufTextWeights {
     }
 
     #[cfg(test)]
-    pub(in crate::family::inkling2) fn set_forced_host_route_layers_for_test(&self, layers: &[u32]) {
+    pub(in crate::family::inkling2) fn set_forced_host_route_layers_for_test(
+        &self,
+        layers: &[u32],
+    ) {
         if let Some(cuda) = self.cuda.as_ref() {
             cuda.set_forced_host_route_layers_for_test(layers);
         }
@@ -401,12 +404,14 @@ impl GgufTextWeights {
 
     pub(in crate::family::inkling2) fn prepare_decode_residency(
         &self,
+        spec: &super::TextSpec,
         expected_decode_tokens: usize,
     ) -> Result<bool, EngError> {
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok(false);
         };
-        cuda.prepare_decode_residency(expected_decode_tokens)
+        let layers = self.expert_layers(spec, u64::MAX, false, true)?;
+        cuda.prepare_decode_residency(&layers, expected_decode_tokens)
     }
 
     pub(in crate::family::inkling2) fn reset_phase_residency(&self) -> Result<bool, EngError> {

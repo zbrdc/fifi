@@ -1,5 +1,5 @@
 //! Retain frequently selected expert pairs in the admitted VRAM left after whole layers.
-use super::{GgufCuda, bad, streaming::Matrix};
+use super::{ExpertLayer, GgufCuda, bad, streaming::Matrix};
 use crate::family::inkling2::switches::Switch;
 use crate::{
     EngError,
@@ -8,10 +8,11 @@ use crate::{
         inkling2::TextSpec,
         qwen::qwen36::tiered::{PolicyMode, TieredConfig, policy::ExpertPolicy},
     },
-    kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange},
+    kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, PinnedUploader},
 };
 
 type Part = ([usize; 2], f32);
+pub(super) type PreseedPending = Vec<(usize, [Part; 2])>;
 struct Slot {
     expert: Option<u32>,
     ready: Option<[Part; 2]>,
@@ -95,6 +96,107 @@ impl LayerCache {
     pub(super) fn hit(&self, expert: u32) -> Option<usize> {
         self.assigned(expert)
             .filter(|&slot| self.slots[slot].ready.is_some())
+    }
+
+    /// Returns up to `limit` hot expert IDs in this layer ordered hottest first (from decayed
+    /// [`ExpertPolicy`] scores, appending any currently ready slot experts not yet ranked).
+    pub(super) fn hot_experts(&self, limit: usize) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .policy
+            .ranked_hot(0, limit)
+            .into_iter()
+            .map(u32::from)
+            .collect();
+        if out.len() < limit {
+            for slot in &self.slots {
+                if slot.ready.is_some()
+                    && let Some(e) = slot.expert
+                    && !out.contains(&e)
+                {
+                    out.push(e);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Enqueues asynchronous pinned DMA uploads for up to `max_preseed` hot experts from `layer`
+    /// into free cache slots of this bank. Caller MUST call `uploader.finish()` and then pass the
+    /// returned pending descriptors to [`Self::commit_preseed`] before any decode kernel reads them.
+    pub(super) fn enqueue_preseed(
+        &mut self,
+        ctx: &CudaContext,
+        uploader: &mut PinnedUploader,
+        layer: &ExpertLayer<'_>,
+        experts_per_layer: u32,
+        hot_ids: &[u32],
+        max_preseed: usize,
+    ) -> Result<(PreseedPending, u64), EngError> {
+        let n = experts_per_layer as usize;
+        let [gate, down] = &layer.parts;
+        if n == 0
+            || max_preseed == 0
+            || gate.bytes.len() != self.bytes[0].saturating_mul(n)
+            || down.bytes.len() != self.bytes[1].saturating_mul(n)
+        {
+            return Ok((Vec::new(), 0));
+        }
+        let b0 = self.bytes[0];
+        let b1 = self.bytes[1];
+        let slot_stride = b0 + b1;
+        let shapes = [
+            gate.shape.map(|d| d as usize),
+            down.shape.map(|d| d as usize),
+        ];
+        let cap = max_preseed.min(self.slots.len());
+        let mut pending = Vec::new();
+        let mut total_bytes = 0u64;
+        for &expert in hot_ids {
+            if pending.len() >= cap {
+                break;
+            }
+            if expert >= experts_per_layer || self.assigned(expert).is_some() {
+                continue;
+            }
+            let Some(slot_idx) = self.slots.iter().position(|s| s.expert.is_none()) else {
+                break;
+            };
+            if self.policy.preload(0, expert as u16).is_err() {
+                break;
+            }
+            let e_idx = expert as usize;
+            let g_slice = &gate.bytes[e_idx * b0..(e_idx + 1) * b0];
+            let d_slice = &down.bytes[e_idx * b1..(e_idx + 1) * b1];
+            let g_scale =
+                crate::family::inkling2::gguf_weights::expert_scale(gate.tensor_scales, e_idx)?;
+            let d_scale =
+                crate::family::inkling2::gguf_weights::expert_scale(down.tensor_scales, e_idx)?;
+            let off0 = slot_idx * slot_stride;
+            let off1 = off0 + b0;
+            uploader.upload(ctx, &self.arena, off0, g_slice)?;
+            uploader.upload(ctx, &self.arena, off1, d_slice)?;
+            self.slots[slot_idx].expert = Some(expert);
+            self.slots[slot_idx].ready = None;
+            pending.push((slot_idx, [(shapes[0], g_scale), (shapes[1], d_scale)]));
+            total_bytes = total_bytes.saturating_add((b0 + b1) as u64);
+        }
+        Ok((pending, total_bytes))
+    }
+
+    /// Publishes pre-seeded slots after `uploader.finish()` has completed all queued DMA writes.
+    pub(super) fn commit_preseed(&mut self, pending: PreseedPending) {
+        for (slot_idx, parts) in pending {
+            if let Some(slot) = self.slots.get_mut(slot_idx) {
+                slot.ready = Some(parts);
+            }
+        }
+    }
+
+    pub(super) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     fn range(&self, slot: usize, part: usize) -> Result<DeviceRange<'_>, EngError> {
@@ -213,6 +315,20 @@ impl GgufCuda {
             })
         );
         Ok(())
+    }
+
+    /// Snapshots per-layer hot expert IDs (ordered hottest first) from active cache banks so
+    /// phase residency transitions can preserve cache warmth across `H -> I -> H`.
+    pub(super) fn snapshot_cache_warmth(&self) -> std::collections::BTreeMap<u32, Vec<u32>> {
+        let cache = self.cache.borrow();
+        let mut out = std::collections::BTreeMap::new();
+        for (&layer, bank) in cache.iter() {
+            let hot = bank.hot_experts(bank.slot_count());
+            if !hot.is_empty() {
+                out.insert(layer, hot);
+            }
+        }
+        out
     }
 
     /// Drops every adaptive expert cache bank immediately (zero host writeback), returning

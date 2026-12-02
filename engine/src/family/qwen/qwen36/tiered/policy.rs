@@ -144,6 +144,28 @@ impl ExpertPolicy {
             .unwrap_or(false)
     }
 
+    /// Returns up to `limit` experts in `layer` with positive decayed score, ordered hottest
+    /// first (breaking ties by lowest expert ID).
+    pub fn ranked_hot(&self, layer: usize, limit: usize) -> Vec<u16> {
+        let Some(scores) = self.scores.get(layer) else {
+            return Vec::new();
+        };
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(usize, f64)> = scores
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &s)| (s > 0.0).then_some((id, s)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(id, _)| id as u16)
+            .collect()
+    }
+
     /// Marks `expert` resident in the bank of `layer` before the first token (a preload): the
     /// caller then fills the slot through the residency table. Only an adaptive policy takes it,
     /// only for an expert that is not resident, and only while the bank has a free slot.

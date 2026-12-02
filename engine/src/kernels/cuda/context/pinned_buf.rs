@@ -395,6 +395,108 @@ impl Drop for PinnedBuf {
     }
 }
 
+/// Reusable double-buffered page-locked host-to-device bulk uploader (`2 × chunk_bytes` pinned
+/// host staging on a dedicated non-blocking [`DeviceStream`]).
+///
+/// Overlaps host `memcpy` from pageable/mmap slices with asynchronous PCIe DMA so multi-gigabyte
+/// expert promotions and hot-expert pre-seeds transfer at full pinned PCIe bandwidth without
+/// permanently locking gigabytes of host RAM.
+pub(crate) struct PinnedUploader {
+    stream: DeviceStream,
+    bufs: [PinnedBuf; 2],
+    events: [DeviceEvent; 2],
+    in_flight: [bool; 2],
+    next_slot: usize,
+    chunk_bytes: usize,
+}
+
+impl PinnedUploader {
+    /// Default per-buffer chunk size (`8 MiB`, `16 MiB` total page-locked staging).
+    pub(crate) const DEFAULT_CHUNK_BYTES: usize = 8 << 20;
+
+    /// Allocates a double-buffered pinned uploader with two `chunk_bytes` page-locked buffers.
+    pub(crate) fn new(ctx: &CudaContext, chunk_bytes: usize) -> Result<Self, EngError> {
+        if chunk_bytes == 0 {
+            return Err(refuse("pinned uploader chunk size must be positive"));
+        }
+        let stream = ctx.stream()?;
+        let b0 = ctx.pinned_buf(chunk_bytes)?;
+        let b1 = ctx.pinned_buf(chunk_bytes)?;
+        let e0 = ctx.host_sync_event()?;
+        let e1 = ctx.host_sync_event()?;
+        Ok(Self {
+            stream,
+            bufs: [b0, b1],
+            events: [e0, e1],
+            in_flight: [false, false],
+            next_slot: 0,
+            chunk_bytes,
+        })
+    }
+
+    /// Streams `bytes` into `dst` starting at byte `offset` through the double-buffered pinned
+    /// pipeline. Returns as soon as the final chunk is enqueued; call [`Self::finish`] before
+    /// reading `dst` from another stream or the default stream.
+    pub(crate) fn upload(
+        &mut self,
+        ctx: &CudaContext,
+        dst: &super::DeviceBuffer,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), EngError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or_else(|| refuse("pinned upload offset overflow"))?;
+        if end > dst.bytes() {
+            return Err(refuse(format!(
+                "pinned upload of {} bytes at offset {offset} exceeds device buffer of {} bytes",
+                bytes.len(),
+                dst.bytes()
+            )));
+        }
+        let mut cur = offset;
+        for chunk in bytes.chunks(self.chunk_bytes) {
+            let slot = self.next_slot & 1;
+            if self.in_flight[slot] {
+                self.bufs[slot].wait(&self.events[slot])?;
+                self.in_flight[slot] = false;
+            }
+            self.bufs[slot].write(0, chunk)?;
+            let range = dst.range(cur, chunk.len())?;
+            ctx.copy_from_pinned(&self.stream, &mut self.bufs[slot], 0, range)?;
+            self.stream.record(&self.events[slot])?;
+            self.in_flight[slot] = true;
+            self.next_slot = slot ^ 1;
+            cur += chunk.len();
+        }
+        Ok(())
+    }
+
+    /// Waits for every queued asynchronous transfer to complete on the GPU and releases both
+    /// staging slots for reuse.
+    pub(crate) fn finish(&mut self) -> Result<(), EngError> {
+        let mut first_err: Option<EngError> = None;
+        for slot in 0..2 {
+            if self.in_flight[slot] {
+                let res = self.bufs[slot].wait(&self.events[slot]);
+                self.in_flight[slot] = false;
+                if let Err(err) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +951,39 @@ mod tests {
         drop(buf);
         assert_eq!(ctx.live_owners(), before, "the owner released its count");
         assert_eq!(ctx.destroy_calls(), destroys + 1, "one native free");
+    }
+
+    #[test]
+    fn pinned_uploader_streams_multi_chunk_payload_bit_exact() {
+        if !testkit::device_present("pinned_uploader_streams_multi_chunk_payload_bit_exact") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        // 5 chunks + uneven tail across the 2-slot double buffer.
+        let chunk = 64 * 1024;
+        let len = chunk * 5 + 137;
+        let payload: Vec<u8> = (0..len)
+            .map(|i: usize| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let dst = ctx.allocate(len + 256).expect("device buffer");
+        let mut uploader = PinnedUploader::new(&ctx, chunk).expect("uploader");
+        uploader
+            .upload(&ctx, &dst, 128, &payload)
+            .expect("queued upload");
+        uploader.finish().expect("finish upload");
+        let mut got = vec![0u8; len];
+        let stream = ctx.stream().expect("readback stream");
+        let mut back = ctx.pinned_buf(len).expect("readback pinned");
+        let ev = ctx.host_sync_event().expect("readback event");
+        ctx.copy_to_pinned(&stream, dst.range(128, len).expect("range"), &mut back, 0)
+            .expect("copy_to_pinned");
+        stream.record(&ev).expect("record");
+        back.wait(&ev).expect("wait");
+        back.read(0, &mut got).expect("read");
+        assert_eq!(
+            got, payload,
+            "double-buffered pinned upload must be bit-exact"
+        );
     }
 }
 
