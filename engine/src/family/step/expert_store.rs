@@ -240,13 +240,126 @@ impl ColdStageBank {
         harvested
     }
 
+    fn ring_slot_bytes(&self) -> usize {
+        self.ring.first().map_or(0, |s| s.buf.len())
+    }
+
+    /// Reuses this bank's pinned DMA ring to enqueue an asynchronous H2D copy of `src_bytes` into
+    /// `dst` on `copy_stream` without allocating any new VRAM or pinned buffer and without
+    /// synchronizing the compute stream.
+    fn enqueue_from_host_slice(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        dst: DeviceRange<'_>,
+        src_bytes: &[u8],
+    ) -> Result<(), EngError> {
+        let slot_idx = self.ring_cursor % self.ring.len();
+        self.ring_cursor = self.ring_cursor.wrapping_add(1);
+        let slot = &mut self.ring[slot_idx];
+        if slot.pending {
+            slot.buf.wait(&slot.event)?;
+            slot.pending = false;
+        }
+        slot.buf.write(0, src_bytes)?;
+        ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+        slot.pending = true;
+        copy_stream.record(&slot.event)?;
+        Ok(())
+    }
+
+    /// Packs all 3 slices `[gate, up, down]` of one expert (plus optional trailing `slot_row_dev`
+    /// bytes when they fit inside the `RING_BATCH * max_slice` pinned slot) at disjoint offsets
+    /// into ONE `RingSlot`, issues the async H2D copies on `copy_stream`, and records a single
+    /// completion event. This provides up to `RING_DEPTH = 4` full expert swaps per batch with
+    /// zero ring wrap-around and zero host waits on `swap_readers_done`.
+    ///
+    /// Returns `Ok(slot_row_included)` on success, or `Err((slices_started, err))` on
+    /// error so the caller knows whether `bank` already received a partial write (`slices_started > 0`).
+    fn enqueue_packed_expert(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        dsts: [DeviceRange<'_>; 3],
+        slices: [&[u8]; 3],
+        trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+    ) -> Result<bool, (usize, EngError)> {
+        let expert_total = slices[0].len() + slices[1].len() + slices[2].len();
+        let slot_cap = self.ring_slot_bytes();
+        if expert_total <= slot_cap {
+            let slot_idx = self.ring_cursor % self.ring.len();
+            self.ring_cursor = self.ring_cursor.wrapping_add(1);
+            let slot = &mut self.ring[slot_idx];
+            if slot.pending {
+                if let Err(err) = slot.buf.wait(&slot.event) {
+                    return Err((0, err));
+                }
+                slot.pending = false;
+            }
+            let off0 = 0usize;
+            let off1 = slices[0].len();
+            let off2 = off1 + slices[1].len();
+            let offs = [off0, off1, off2];
+            for (&off, &bytes) in offs.iter().zip(slices.iter()) {
+                if let Err(err) = slot.buf.write(off, bytes) {
+                    return Err((0, err));
+                }
+            }
+            let pack_row = trailing_slot_row
+                .as_ref()
+                .is_some_and(|(_, rb)| expert_total.saturating_add(rb.len()) <= slot_cap);
+            if pack_row
+                && let Some((_, rb)) = trailing_slot_row.as_ref()
+                && let Err(err) = slot.buf.write(expert_total, rb)
+            {
+                return Err((0, err));
+            }
+            let [d0, d1, d2] = dsts;
+            let mut started = 0usize;
+            for (dst, off) in [(d0, off0), (d1, off1), (d2, off2)] {
+                if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, off, dst) {
+                    if started > 0 {
+                        slot.pending = true;
+                        let _ = copy_stream.record(&slot.event);
+                    }
+                    return Err((started, err));
+                }
+                started += 1;
+            }
+            if pack_row && let Some((row_dst, _)) = trailing_slot_row {
+                if let Err(err) =
+                    ctx.copy_from_pinned(copy_stream, &mut slot.buf, expert_total, row_dst)
+                {
+                    slot.pending = true;
+                    let _ = copy_stream.record(&slot.event);
+                    return Err((started, err));
+                }
+            }
+            slot.pending = true;
+            if let Err(err) = copy_stream.record(&slot.event) {
+                return Err((started, err));
+            }
+            return Ok(pack_row);
+        }
+        // Fallback if a single expert's combined 3 slices ever exceed one ring slot.
+        let [d0, d1, d2] = dsts;
+        let mut started = 0usize;
+        for (dst, bytes) in [(d0, slices[0]), (d1, slices[1]), (d2, slices[2])] {
+            if let Err(err) = self.enqueue_from_host_slice(ctx, copy_stream, dst, bytes) {
+                return Err((started, err));
+            }
+            started += 1;
+        }
+        Ok(false)
+    }
+
     /// Asynchronously stages `experts` (at most `self.cap`) into `self.banks[bank_idx]` channels
     /// `0..experts.len()` for the requested stack indices (`0` = gate, `1` = up, `2` = down) on
     /// `copy_stream` and records `self.ready[bank_idx]`.
     ///
-    /// Waits on GPU for `self.consumed[bank_idx]` (WAR) if `bank_live[bank_idx]` is set, and only
-    /// host-waits an individual pinned ring slot when wrapping onto an in-flight slot. Returns
-    /// `(bytes_enqueued, harvested_timing_samples)`.
+    /// When `sync_drain` is `true` (`FIFI_MOE_EVICT_ASYNC_STAGE=0` same-binary E2-disabled
+    /// control), drains the pinned ring slots on the caller's stream before returning so staging
+    /// stays strictly serialized with compute. Returns `(bytes_enqueued, harvested_timing_samples)`.
     #[allow(clippy::too_many_arguments)]
     fn stage_into(
         &mut self,
@@ -258,6 +371,7 @@ impl ColdStageBank {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
+        sync_drain: bool,
     ) -> Result<(u64, Vec<(u64, u64)>), EngError> {
         if experts.is_empty() || stacks.is_empty() {
             return Err(EngError::BadRequest(
@@ -354,11 +468,29 @@ impl ColdStageBank {
                 self.calib[bank_idx].bytes = total_bytes;
                 self.calib[bank_idx].active = true;
             }
-            copy_stream.record(&self.ready[bank_idx])?;
+            if sync_drain {
+                for slot in &mut self.ring {
+                    if slot.pending {
+                        slot.buf.wait(&slot.event)?;
+                        slot.pending = false;
+                    }
+                }
+                if started_timing {
+                    self.calib[bank_idx].done.synchronize()?;
+                }
+            } else {
+                copy_stream.record(&self.ready[bank_idx])?;
+            }
             Ok(total_bytes)
         })();
         match res {
-            Ok(total_bytes) => Ok((total_bytes, harvested)),
+            Ok(total_bytes) => {
+                let mut harvested = harvested;
+                if sync_drain {
+                    harvested.extend(self.harvest_completed_timings()?);
+                }
+                Ok((total_bytes, harvested))
+            }
             Err(err) => {
                 let _ = self.drain(copy_stream);
                 Err(err)
@@ -501,11 +633,23 @@ pub(crate) struct CompactedExpertStore {
     mailbox_armed: Cell<bool>,
     last_mailbox_seq: Cell<u64>,
     last_rebalance_epoch: Cell<u64>,
-    /// Set if an in-place `slot_row_dev.write_at` ever fails after mutating `ExpertBank`,
+    /// Epoch index of the most recent committed in-place swap batch (enforces
+    /// `swap_min_epoch_interval` batching cooldown between GPU swaps).
+    last_swap_epoch: Cell<u64>,
+    /// Set if an in-place `slot_row_dev` update ever fails after mutating `ExpertBank`,
     /// forcing `disables_graph()` so CUDA-graphed Mailbox never routes against stale device slots.
     slot_row_sync_failed: Cell<bool>,
     adaptive_policy: bool,
+    /// True when E2 double-buffered async `copy_stream` cold staging and async E1.2 swaps are
+    /// enabled (`FIFI_MOE_EVICT_ASYNC_STAGE=1`, default ON; `=0` forces same-binary sync mode).
+    async_cold_staging: bool,
     compacted_layers: usize,
+    /// GPU-only WAR fence recorded on compute `stream` before async E1.2 swaps overwrite slots.
+    swap_readers_done: RefCell<Option<DeviceEvent>>,
+    /// GPU-only RAW fence recorded on `copy_stream` after async E1.2 swaps + `slot_row_dev` DMA.
+    swap_ready: RefCell<Option<DeviceEvent>>,
+    /// Deferred non-blocking GPU timing for async E1.2 swap batches on `copy_stream`.
+    swap_calib: RefCell<Option<CalibTiming>>,
     /// Temporary pinned and host scratch for restore/fallback uploads (avoids repeated allocations).
     transfer_pinned: RefCell<Option<PinnedBuf>>,
     transfer_host_buf: RefCell<Vec<u8>>,
@@ -765,9 +909,14 @@ impl CompactedExpertStore {
             mailbox_armed: Cell::new(false),
             last_mailbox_seq: Cell::new(0),
             last_rebalance_epoch: Cell::new(0),
+            last_swap_epoch: Cell::new(0),
             slot_row_sync_failed: Cell::new(false),
             adaptive_policy: cfg.policy != MoeEvictPolicy::Static,
+            async_cold_staging: cfg.async_cold_staging,
             compacted_layers: 0,
+            swap_readers_done: RefCell::new(None),
+            swap_ready: RefCell::new(None),
+            swap_calib: RefCell::new(None),
             transfer_pinned: RefCell::new(None),
             transfer_host_buf: RefCell::new(Vec::new()),
         })
@@ -814,11 +963,19 @@ impl CompactedExpertStore {
                 samples.extend(done);
             }
         }
-        if !samples.is_empty()
+        let swap_sample = self
+            .swap_calib
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut opt| opt.as_mut().and_then(|c| c.try_harvest().ok().flatten()));
+        if (!samples.is_empty() || swap_sample.is_some())
             && let Ok(mut ctrl) = self.controller.try_borrow_mut()
         {
             for (bytes, elapsed_us) in samples {
                 ctrl.record_pcie_timing_sample(bytes, elapsed_us);
+            }
+            if let Some((bytes, elapsed_us)) = swap_sample {
+                ctrl.record_pcie_bandwidth_sample(bytes, elapsed_us);
             }
         }
     }
@@ -838,11 +995,21 @@ impl CompactedExpertStore {
             samples.extend(stage.drain(copy_stream));
             stage.bank_live = [false, false];
         }
-        if !samples.is_empty()
+        let swap_sample = self.swap_calib.try_borrow_mut().ok().and_then(|mut opt| {
+            opt.as_mut().and_then(|c| {
+                let res = c.try_harvest().ok().flatten();
+                c.active = false;
+                res
+            })
+        });
+        if (!samples.is_empty() || swap_sample.is_some())
             && let Ok(mut ctrl) = self.controller.try_borrow_mut()
         {
             for (bytes, elapsed_us) in samples {
                 ctrl.record_pcie_timing_sample(bytes, elapsed_us);
+            }
+            if let Some((bytes, elapsed_us)) = swap_sample {
+                ctrl.record_pcie_bandwidth_sample(bytes, elapsed_us);
             }
         }
     }
@@ -1011,10 +1178,15 @@ impl CompactedExpertStore {
     /// non-static replacement policy is enabled (`FIFI_MOE_EVICT_POLICY != static`) and a new heat
     /// epoch has ingested.
     ///
-    /// Instant O(1) no-op when `policy == Static`, no layers are compacted, or the current epoch
-    /// was already evaluated. Overwrites displaced resident slots directly via
-    /// `fill_bank_slot_from_file` and updates `slot_row_dev` in place — zero VRAM reallocation,
-    /// zero D2D copies, and zero CUDA Graph invalidations.
+    /// **E1.2 asynchronous path (`async_cold_staging == true` and CPU Mailbox not armed):**
+    /// 1. Pre-stages all incoming `[gate, up, down]` weight slices into host memory BEFORE
+    ///    touching GPU streams (zero file-I/O stalls on the GPU critical path, never torn slots).
+    /// 2. Records a GPU-only WAR fence (`swap_readers_done`) on compute `stream` and awaits it on
+    ///    E2's shared `copy_stream` — **zero host `stream.synchronize()` stalls**.
+    /// 3. Reuses the layer's existing `ColdStageBank::ring` pinned DMA slots on `copy_stream` to
+    ///    upload replacement weights and updated `slot_row_dev` (zero new permanent VRAM pool).
+    /// 4. Records a GPU-only RAW fence (`swap_ready`) on `copy_stream` and awaits it on compute
+    ///    `stream`, then publishes updated host `expert_to_slot` and commits to `controller`.
     pub(crate) fn maybe_rebalance_in_place(
         &self,
         ctx: &CudaContext,
@@ -1031,107 +1203,426 @@ impl CompactedExpertStore {
             return Ok(0);
         }
         let plan = {
-            let ctrl = self.controller.borrow();
+            let mut ctrl = self.controller.borrow_mut();
             if ctrl.config().policy == MoeEvictPolicy::Static {
                 self.last_rebalance_epoch.set(epoch);
                 return Ok(0);
             }
-            ctrl.plan_rebalance(heat, is_prefill)
+            let interval = ctrl.config().swap_min_epoch_interval;
+            let last_swapped = self.last_swap_epoch.get();
+            if last_swapped > 0 && epoch.saturating_sub(last_swapped) < interval {
+                self.last_rebalance_epoch.set(epoch);
+                return Ok(0);
+            }
+            ctrl.plan_rebalance_with_context(heat, is_prefill, 1, self.async_cold_staging)
         };
         self.last_rebalance_epoch.set(epoch);
         if plan.is_noop() {
             return Ok(0);
         }
 
-        // Wait for queued compute on `stream` and any async cold-stage DMA on `copy_stream`
-        // before mutating resident `ExpertBank` slots and `slot_row_dev` in place.
-        stream.synchronize()?;
-        self.finish_decode_after_sync(stream)?;
-        self.drain_cold_stages();
-
-        let mut by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (idx, swap) in plan.swaps.iter().enumerate() {
-            if swap.layer < self.layers.len() {
-                by_layer.entry(swap.layer).or_default().push(idx);
+        // Phase 1: Filter valid swaps and pre-stage ALL 3 weight slices `[gate, up, down]` into
+        // host memory BEFORE touching GPU streams so file/mmap reads never block GPU execution
+        // and any read error leaves VRAM untouched.
+        struct StagedSwap {
+            swap: crate::family::mem::moe_evict::ExpertSwap,
+            slot: i32,
+            host_offsets: [usize; 3],
+        }
+        let mut by_layer: BTreeMap<usize, Vec<StagedSwap>> = BTreeMap::new();
+        let mut pre_read_err: Option<EngError> = None;
+        let mut host_tmp = self.transfer_host_buf.borrow_mut();
+        let mut host_cursor = 0usize;
+        {
+            let mut seen_layer_pairs: BTreeMap<usize, Vec<crate::family::mem::moe_evict::ExpertSwap>> =
+                BTreeMap::new();
+            for &swap in &plan.swaps {
+                if swap.layer < self.layers.len() {
+                    seen_layer_pairs.entry(swap.layer).or_default().push(swap);
+                }
+            }
+            'prestage: for (layer_idx, layer_plan) in seen_layer_pairs {
+                let layer = &self.layers[layer_idx];
+                let LayerResidency::Compacted { expert_to_slot, .. } = &layer.residency else {
+                    continue;
+                };
+                let slot_map = expert_to_slot.borrow();
+                let mut claimed_evict = Vec::new();
+                let mut claimed_promote = Vec::new();
+                let [s0, s1, s2] = layer.slice_bytes;
+                let expert_total = s0.saturating_add(s1).saturating_add(s2);
+                for swap in layer_plan {
+                    if swap.evict_expert >= layer.n_experts
+                        || swap.promote_expert >= layer.n_experts
+                        || swap.evict_expert == swap.promote_expert
+                        || claimed_evict.contains(&swap.evict_expert)
+                        || claimed_promote.contains(&swap.promote_expert)
+                    {
+                        continue;
+                    }
+                    let slot = slot_map[swap.evict_expert];
+                    if slot < 0 || slot_map[swap.promote_expert] >= 0 {
+                        continue;
+                    }
+                    let needed = match host_cursor.checked_add(expert_total) {
+                        Some(v) => v,
+                        None => {
+                            pre_read_err = Some(EngError::BadRequest(
+                                "expert_store: pre-stage host buffer size overflow".into(),
+                            ));
+                            break 'prestage;
+                        }
+                    };
+                    if host_tmp.len() < needed {
+                        host_tmp.resize(needed, 0);
+                    }
+                    let off0 = host_cursor;
+                    let off1 = off0 + s0;
+                    let off2 = off1 + s1;
+                    let offsets = [off0, off1, off2];
+                    let mut read_ok = true;
+                    for (which, &off) in offsets.iter().enumerate() {
+                        let n = layer.slice_bytes[which];
+                        if let Err(err) = self.read_expert_slice(
+                            layer,
+                            which,
+                            swap.promote_expert,
+                            &mut host_tmp[off..off + n],
+                        ) {
+                            pre_read_err = Some(err);
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                    if !read_ok {
+                        break 'prestage;
+                    }
+                    host_cursor = needed;
+                    claimed_evict.push(swap.evict_expert);
+                    claimed_promote.push(swap.promote_expert);
+                    by_layer.entry(layer_idx).or_default().push(StagedSwap {
+                        swap,
+                        slot,
+                        host_offsets: offsets,
+                    });
+                }
             }
         }
+
+        if by_layer.is_empty() {
+            if let Some(err) = pre_read_err {
+                return Err(err);
+            }
+            return Ok(0);
+        }
+
+        let can_async = self.async_cold_staging
+            && !self.mailbox_armed.get()
+            && self.copy_stream.borrow().is_some();
 
         let mut committed = Vec::new();
-        let mut first_err: Option<EngError> = None;
-        let mut total_h2d_bytes = 0u64;
-        let mut total_h2d_us = 0u64;
+        let mut gpu_err: Option<EngError> = None;
 
-        'layers: for (layer_idx, swap_indices) in by_layer {
-            let layer = &self.layers[layer_idx];
-            let LayerResidency::Compacted {
-                bank,
-                slot_row_dev,
-                expert_to_slot,
-            } = &layer.residency
-            else {
-                continue;
-            };
-            let mut slot_map = expert_to_slot.borrow_mut();
-            let mut layer_swaps = Vec::new();
-            for swap_idx in swap_indices {
-                let swap = plan.swaps[swap_idx];
-                if swap.evict_expert >= layer.n_experts
-                    || swap.promote_expert >= layer.n_experts
-                    || swap.evict_expert == swap.promote_expert
-                {
-                    continue;
-                }
-                let slot = slot_map[swap.evict_expert];
-                if slot < 0 || slot_map[swap.promote_expert] >= 0 {
-                    continue;
-                }
-                match self.fill_bank_slot_from_file(
-                    ctx,
-                    stream,
-                    layer,
+        if can_async {
+            // Phase 2 (Async E1.2): GPU-only WAR fence on compute `stream` -> async H2D via E2's
+            // shared `copy_stream` + `ColdStageBank::ring` -> GPU-only RAW fence back to `stream`.
+            // ZERO host `stream.synchronize()` and ZERO new permanent VRAM staging pool!
+            let copy_guard = self.copy_stream.borrow();
+            let copy_stream = copy_guard.as_ref().expect("checked above");
+            if self.swap_readers_done.borrow().is_none() {
+                *self.swap_readers_done.borrow_mut() = Some(ctx.event()?);
+            }
+            if self.swap_ready.borrow().is_none() {
+                *self.swap_ready.borrow_mut() = Some(ctx.event()?);
+            }
+            if self.swap_calib.borrow().is_none() {
+                *self.swap_calib.borrow_mut() = Some(CalibTiming::new(ctx)?);
+            }
+            // Non-blockingly harvest prior swap batch timing before starting a new sample.
+            if let Some(sample) = self
+                .swap_calib
+                .borrow_mut()
+                .as_mut()
+                .and_then(|c| c.try_harvest().ok().flatten())
+            {
+                self.controller
+                    .borrow_mut()
+                    .record_pcie_bandwidth_sample(sample.0, sample.1);
+            }
+
+            let readers_done_guard = self.swap_readers_done.borrow();
+            let readers_done = readers_done_guard.as_ref().expect("created above");
+            let ready_guard = self.swap_ready.borrow();
+            let swap_ready = ready_guard.as_ref().expect("created above");
+
+            // WAR fence: ensure all queued compute kernels on `stream` finish reading old slots.
+            stream.record(readers_done)?;
+            copy_stream.wait(readers_done)?;
+
+            let mut swap_calib_guard = self.swap_calib.borrow_mut();
+            let swap_calib = swap_calib_guard.as_mut().expect("created above");
+            let record_calib = !swap_calib.active;
+            let mut started_timing = false;
+            let mut total_enqueued_bytes = 0u64;
+            let mut stages = self.cold_stages.borrow_mut();
+
+            'async_layers: for (layer_idx, staged_list) in by_layer {
+                let layer = &self.layers[layer_idx];
+                let LayerResidency::Compacted {
                     bank,
-                    slot as usize,
-                    swap.promote_expert,
-                ) {
-                    Ok((b, us)) => {
-                        slot_map[swap.evict_expert] = -1;
-                        slot_map[swap.promote_expert] = slot;
-                        total_h2d_bytes = total_h2d_bytes.saturating_add(b);
-                        total_h2d_us = total_h2d_us.saturating_add(us);
-                        layer_swaps.push(swap);
-                    }
-                    Err(err) => {
-                        first_err = Some(err);
+                    slot_row_dev,
+                    expert_to_slot,
+                } = &layer.residency
+                else {
+                    continue;
+                };
+                let Some(stage) = stages.iter_mut().find(|s| s.quant == layer.geometry.quant)
+                else {
+                    gpu_err = Some(EngError::Backend {
+                        operation: "moe_evict_swap",
+                        message: "expert_store: missing cold stage ring for async swap".into(),
+                    });
+                    break 'async_layers;
+                };
+                let mut slot_map = expert_to_slot.borrow_mut();
+                let mut layer_swaps = Vec::new();
+                let mut row_flushed = false;
+                let [s0, s1, s2] = layer.slice_bytes;
+                let max_slice = s0.max(s1).max(s2);
+                let layer_count = staged_list.len();
+                for (item_idx, item) in staged_list.into_iter().enumerate() {
+                    let dst_slot = item.slot as usize;
+                    // Pre-validate all 3 device ranges and ring capacity BEFORE issuing slice 0
+                    // so bounds/capacity failures never leave a torn mixed-expert slot.
+                    if max_slice > stage.ring_slot_bytes() {
+                        gpu_err = Some(EngError::BadRequest(
+                            "expert_store: swap slice exceeds cold stage ring slot capacity".into(),
+                        ));
                         break;
                     }
+                    let ranges = (|| -> Result<[DeviceRange<'_>; 3], EngError> {
+                        Ok([
+                            bank.gate().buffer().range(dst_slot * s0, s0)?,
+                            bank.up().buffer().range(dst_slot * s1, s1)?,
+                            bank.down().buffer().range(dst_slot * s2, s2)?,
+                        ])
+                    })();
+                    let dsts = match ranges {
+                        Ok(r) => r,
+                        Err(err) => {
+                            gpu_err = Some(err);
+                            break;
+                        }
+                    };
+                    if record_calib && !started_timing {
+                        if let Err(err) = copy_stream.record_timing(&swap_calib.t_start) {
+                            gpu_err = Some(err);
+                            break;
+                        }
+                        started_timing = true;
+                    }
+                    let slices = [
+                        &host_tmp[item.host_offsets[0]..item.host_offsets[0] + s0],
+                        &host_tmp[item.host_offsets[1]..item.host_offsets[1] + s1],
+                        &host_tmp[item.host_offsets[2]..item.host_offsets[2] + s2],
+                    ];
+                    // On the final swap of this layer, opportunistically pack `slot_row_dev` into
+                    // the SAME `RingSlot` so a 4-swap layer uses only 4 ring slots total (zero wrap!).
+                    let next_row_bytes: Option<Vec<u8>> = if item_idx + 1 == layer_count {
+                        let mut preview = slot_map.clone();
+                        preview[item.swap.evict_expert] = -1;
+                        preview[item.swap.promote_expert] = item.slot;
+                        Some(encode_i32s(&preview))
+                    } else {
+                        None
+                    };
+                    let trailing = next_row_bytes.as_deref().and_then(|rb| {
+                        slot_row_dev.range(0, rb.len()).ok().map(|r_dst| (r_dst, rb))
+                    });
+                    match stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing) {
+                        Ok(packed_row) => {
+                            total_enqueued_bytes =
+                                total_enqueued_bytes.saturating_add((s0 + s1 + s2) as u64);
+                            slot_map[item.swap.evict_expert] = -1;
+                            slot_map[item.swap.promote_expert] = item.slot;
+                            layer_swaps.push(item.swap);
+                            if packed_row {
+                                row_flushed = true;
+                            }
+                        }
+                        Err((started_slices, err)) => {
+                            if started_slices > 0 {
+                                // Fail closed: unmap torn victim slot so neither staged nor
+                                // Mailbox execution can read partial weights.
+                                slot_map[item.swap.evict_expert] = -1;
+                                self.slot_row_sync_failed.set(true);
+                            }
+                            gpu_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if !layer_swaps.is_empty() {
+                    committed.extend(layer_swaps);
+                    if !row_flushed {
+                        let row_bytes = encode_i32s(&slot_map);
+                        let row_res = if row_bytes.len() <= stage.ring_slot_bytes() {
+                            slot_row_dev.range(0, row_bytes.len()).and_then(|dst| {
+                                stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes)
+                            })
+                        } else {
+                            slot_row_dev.write_at(copy_stream, 0, &row_bytes)
+                        };
+                        if let Err(err) = row_res {
+                            self.slot_row_sync_failed.set(true);
+                            gpu_err = Some(err);
+                            break 'async_layers;
+                        }
+                    }
+                }
+                if gpu_err.is_some() {
+                    break 'async_layers;
                 }
             }
-            if !layer_swaps.is_empty() {
-                // `bank` and `expert_to_slot` are already updated for `layer_swaps`, so always
-                // record them as committed in `controller` to keep residency consistent. If the
-                // device `slot_row_dev` flush fails, latch `slot_row_sync_failed` so Mailbox
-                // never routes against the stale device table and eager decode uses host `expert_to_slot`.
-                committed.extend(layer_swaps);
-                let row_bytes = encode_i32s(&slot_map);
-                if let Err(err) = slot_row_dev.write_at(stream, 0, &row_bytes) {
-                    self.slot_row_sync_failed.set(true);
-                    first_err = Some(err);
-                    break 'layers;
-                }
-            }
-            if first_err.is_some() {
-                break 'layers;
-            }
-        }
 
-        if total_h2d_bytes > 0 {
-            // Calibrate PCIe EWMA from swap H2D without double-counting into reload counters.
-            self.controller
-                .borrow_mut()
-                .record_pcie_bandwidth_sample(total_h2d_bytes, total_h2d_us);
+            if started_timing {
+                if copy_stream.record_timing(&swap_calib.t_end).is_ok()
+                    && copy_stream.record(&swap_calib.done).is_ok()
+                {
+                    swap_calib.bytes = total_enqueued_bytes;
+                    swap_calib.active = true;
+                }
+            }
+            if total_enqueued_bytes > 0 {
+                // RAW fence: future compute on `stream` waits on GPU for `copy_stream` swaps +
+                // `slot_row_dev` update before reading the updated bank slots.
+                if let Err(err) =
+                    copy_stream.record(swap_ready).and_then(|()| stream.wait(swap_ready))
+                {
+                    gpu_err = Some(err);
+                }
+            }
+            drop(stages);
+            drop(swap_calib_guard);
+            drop(ready_guard);
+            drop(readers_done_guard);
+            drop(copy_guard);
+            if gpu_err.is_some() {
+                self.drain_cold_stages();
+            }
+        } else {
+            // Synchronous fallback (`FIFI_MOE_EVICT_ASYNC_STAGE=0` or CPU Mailbox armed).
+            stream.synchronize()?;
+            self.finish_decode_after_sync(stream)?;
+            self.drain_cold_stages();
+
+            // Pre-size pinned transfer buffer across ALL layers before mutating any layer so an
+            // allocation failure cannot abort mid-batch after earlier layers committed GPU writes.
+            let max_slice_all = by_layer
+                .keys()
+                .map(|&l| self.layers[l].slice_bytes.into_iter().max().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            let mut pinned_slot = self.transfer_pinned.borrow_mut();
+            if pinned_slot.as_ref().is_none_or(|b| b.len() < max_slice_all) {
+                *pinned_slot = Some(ctx.pinned_buf(max_slice_all)?);
+            }
+            let pinned = pinned_slot.as_mut().expect("allocated above");
+
+            let mut total_h2d_bytes = 0u64;
+            let mut total_h2d_us = 0u64;
+
+            'sync_layers: for (layer_idx, staged_list) in by_layer {
+                let layer = &self.layers[layer_idx];
+                let LayerResidency::Compacted {
+                    bank,
+                    slot_row_dev,
+                    expert_to_slot,
+                } = &layer.residency
+                else {
+                    continue;
+                };
+                let [s0, s1, s2] = layer.slice_bytes;
+                let mut slot_map = expert_to_slot.borrow_mut();
+                let mut layer_swaps = Vec::new();
+                for item in staged_list {
+                    let dst_slot = item.slot as usize;
+                    // Pre-validate all 3 device ranges BEFORE issuing slice 0.
+                    let ranges = (|| -> Result<[DeviceRange<'_>; 3], EngError> {
+                        Ok([
+                            bank.gate().buffer().range(dst_slot * s0, s0)?,
+                            bank.up().buffer().range(dst_slot * s1, s1)?,
+                            bank.down().buffer().range(dst_slot * s2, s2)?,
+                        ])
+                    })();
+                    let [d0, d1, d2] = match ranges {
+                        Ok(r) => r,
+                        Err(err) => {
+                            gpu_err = Some(err);
+                            break;
+                        }
+                    };
+                    let started = Instant::now();
+                    let mut copied = 0u64;
+                    let mut started_slices = 0usize;
+                    let mut swap_ok = true;
+                    for (which, dst) in [(0usize, d0), (1usize, d1), (2usize, d2)] {
+                        let n = layer.slice_bytes[which];
+                        let off = item.host_offsets[which];
+                        let copy_res = pinned
+                            .write(0, &host_tmp[off..off + n])
+                            .and_then(|()| {
+                                let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
+                                pinned.synchronize_after_enqueue(stream, queued)
+                            });
+                        if let Err(err) = copy_res {
+                            if started_slices > 0 {
+                                // Fail closed: unmap torn victim slot.
+                                slot_map[item.swap.evict_expert] = -1;
+                                self.slot_row_sync_failed.set(true);
+                            }
+                            gpu_err = Some(err);
+                            swap_ok = false;
+                            break;
+                        }
+                        started_slices += 1;
+                        copied = copied.saturating_add(n as u64);
+                    }
+                    if !swap_ok {
+                        break;
+                    }
+                    let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    slot_map[item.swap.evict_expert] = -1;
+                    slot_map[item.swap.promote_expert] = item.slot;
+                    total_h2d_bytes = total_h2d_bytes.saturating_add(copied);
+                    total_h2d_us = total_h2d_us.saturating_add(us.max(1));
+                    layer_swaps.push(item.swap);
+                }
+                if !layer_swaps.is_empty() {
+                    committed.extend(layer_swaps);
+                    let row_bytes = encode_i32s(&slot_map);
+                    if let Err(err) = slot_row_dev.write_at(stream, 0, &row_bytes) {
+                        self.slot_row_sync_failed.set(true);
+                        gpu_err = Some(err);
+                        break 'sync_layers;
+                    }
+                }
+                if gpu_err.is_some() {
+                    break 'sync_layers;
+                }
+            }
+
+            if total_h2d_bytes > 0 {
+                self.controller
+                    .borrow_mut()
+                    .record_pcie_bandwidth_sample(total_h2d_bytes, total_h2d_us);
+            }
         }
+        drop(host_tmp);
+
         let swapped = committed.len();
         if !committed.is_empty() {
+            self.last_swap_epoch.set(epoch);
             let committed_plan = RebalancePlan {
                 epoch: plan.epoch,
                 total_swap_bytes: committed.iter().map(|s| s.bytes).sum(),
@@ -1141,7 +1632,7 @@ impl CompactedExpertStore {
                 .borrow_mut()
                 .commit_rebalance(&committed_plan, heat, prefill_chunk_tokens);
         }
-        if let Some(err) = first_err {
+        if let Some(err) = gpu_err.or(pre_read_err) {
             return Err(err);
         }
         Ok(swapped)
@@ -2317,25 +2808,45 @@ impl CompactedExpertStore {
             }
         };
 
+        let async_stage = self.async_cold_staging;
+        let xfer_stream = if async_stage { copy_stream } else { io.stream };
         let staged_res = (|| -> Result<(), EngError> {
-            let (bytes, harvested) = stage.stage_into(
-                io.ctx,
-                copy_stream,
-                0,
-                layer,
-                batches[0],
-                &[0, 1, 2],
-                &self.gguf,
-                self.region.as_ref(),
-            )?;
-            record_reload(bytes, harvested);
+            if async_stage {
+                let (bytes, harvested) = stage.stage_into(
+                    io.ctx,
+                    xfer_stream,
+                    0,
+                    layer,
+                    batches[0],
+                    &[0, 1, 2],
+                    &self.gguf,
+                    self.region.as_ref(),
+                    false,
+                )?;
+                record_reload(bytes, harvested);
+            }
 
             for (batch_idx, batch) in batches.iter().enumerate() {
-                let cur = batch_idx & 1;
+                let cur = if async_stage { batch_idx & 1 } else { 0 };
                 let next = cur ^ 1;
                 let b0 = batch_idx * stage_cap;
                 let b1 = b0 + batch.len();
-                io.stream.wait(&stage.ready[cur])?;
+                if async_stage {
+                    io.stream.wait(&stage.ready[cur])?;
+                } else {
+                    let (bytes, harvested) = stage.stage_into(
+                        io.ctx,
+                        xfer_stream,
+                        0,
+                        layer,
+                        batch,
+                        &[0, 1, 2],
+                        &self.gguf,
+                        self.region.as_ref(),
+                        true,
+                    )?;
+                    record_reload(bytes, harvested);
+                }
 
                 let (c_gate, c_up, c_down) = (
                     stage.banks[cur].gate(),
@@ -2480,27 +2991,30 @@ impl CompactedExpertStore {
                         }
                     }
                 }
-                io.stream.record(&stage.consumed[cur])?;
-                stage.bank_live[cur] = true;
+                if async_stage {
+                    io.stream.record(&stage.consumed[cur])?;
+                    stage.bank_live[cur] = true;
 
-                if batch_idx + 1 < batches.len() {
-                    let (bytes, harvested) = stage.stage_into(
-                        io.ctx,
-                        copy_stream,
-                        next,
-                        layer,
-                        batches[batch_idx + 1],
-                        &[0, 1, 2],
-                        &self.gguf,
-                        self.region.as_ref(),
-                    )?;
-                    record_reload(bytes, harvested);
+                    if batch_idx + 1 < batches.len() {
+                        let (bytes, harvested) = stage.stage_into(
+                            io.ctx,
+                            xfer_stream,
+                            next,
+                            layer,
+                            batches[batch_idx + 1],
+                            &[0, 1, 2],
+                            &self.gguf,
+                            self.region.as_ref(),
+                            false,
+                        )?;
+                        record_reload(bytes, harvested);
+                    }
                 }
             }
             Ok(())
         })();
         if let Err(err) = staged_res {
-            let _ = stage.drain(copy_stream);
+            let _ = stage.drain(xfer_stream);
             if io.stream.synchronize().is_ok() {
                 stage.bank_live = [false, false];
             }
@@ -2663,11 +3177,14 @@ impl CompactedExpertStore {
             })?;
         let stage_cap = stage.cap;
         let batches: Vec<&[u16]> = cold_unique.chunks(stage_cap).collect();
-        // When all cold batches fit across the 2 double-buffered banks (`<= 2 * stage_cap`),
-        // stage `[gate, up, down]` once in Phase 1 so `down` stays VRAM-resident for Phase 2
-        // with zero Phase-2 H2D transfers. For `>= 3` batches, ping-pong `[gate, up]` in Phase 1
-        // and `[down]` in Phase 2 so every cold slice still crosses PCIe at most once.
-        let all_in_two_banks = batches.len() <= 2;
+        let async_stage = self.async_cold_staging;
+        let xfer_stream = if async_stage { copy_stream } else { io.stream };
+        // When async double-buffering is active and all cold batches fit across the 2 banks
+        // (`<= 2 * stage_cap`), stage `[gate, up, down]` once in Phase 1 so `down` stays
+        // VRAM-resident for Phase 2 with zero Phase-2 H2D transfers. When `async_stage == false`
+        // (`FIFI_MOE_EVICT_ASYNC_STAGE=0`), serialize single-bank `[gate, up]` then `[down]` on
+        // `io.stream` with zero copy/compute overlap.
+        let all_in_two_banks = async_stage && batches.len() <= 2;
         let phase1_stacks: &[usize] = if all_in_two_banks { &[0, 1, 2] } else { &[0, 1] };
         let record_reload = |bytes: u64, harvested: Vec<(u64, u64)>| {
             let mut ctrl = self.controller.borrow_mut();
@@ -2710,24 +3227,42 @@ impl CompactedExpertStore {
         let down_dst = sc.down.range(0, total_cols * hidden * 4)?;
         let grouped_res = (|| -> Result<(), EngError> {
             // Overlap batch 0 H2D on `copy_stream` with `run_shared_cuda` tail + `bank.gate/up`.
-            let (bytes, harvested) = stage.stage_into(
-                io.ctx,
-                copy_stream,
-                0,
-                layer,
-                batches[0],
-                phase1_stacks,
-                &self.gguf,
-                self.region.as_ref(),
-            )?;
-            record_reload(bytes, harvested);
+            if async_stage {
+                let (bytes, harvested) = stage.stage_into(
+                    io.ctx,
+                    xfer_stream,
+                    0,
+                    layer,
+                    batches[0],
+                    phase1_stacks,
+                    &self.gguf,
+                    self.region.as_ref(),
+                    false,
+                )?;
+                record_reload(bytes, harvested);
+            }
 
-            // Phase 1: cold gate + up (double-buffered ping-pong across `banks[0..2]`).
+            // Phase 1: cold gate + up (double-buffered ping-pong across `banks[0..2]` when async).
             for (batch_idx, batch) in batches.iter().enumerate() {
-                let cur = batch_idx & 1;
+                let cur = if async_stage { batch_idx & 1 } else { 0 };
                 let next = cur ^ 1;
                 let cold_ids = make_cold_ids(batch_idx, batch.len())?;
-                io.stream.wait(&stage.ready[cur])?;
+                if async_stage {
+                    io.stream.wait(&stage.ready[cur])?;
+                } else {
+                    let (bytes, harvested) = stage.stage_into(
+                        io.ctx,
+                        xfer_stream,
+                        0,
+                        layer,
+                        batch,
+                        phase1_stacks,
+                        &self.gguf,
+                        self.region.as_ref(),
+                        true,
+                    )?;
+                    record_reload(bytes, harvested);
+                }
                 routed_gemm(
                     io.ctx,
                     io.stream,
@@ -2746,22 +3281,25 @@ impl CompactedExpertStore {
                     stride,
                     up_dst,
                 )?;
-                if !all_in_two_banks {
-                    io.stream.record(&stage.consumed[cur])?;
-                    stage.bank_live[cur] = true;
-                }
-                if batch_idx + 1 < batches.len() {
-                    let (bytes, harvested) = stage.stage_into(
-                        io.ctx,
-                        copy_stream,
-                        next,
-                        layer,
-                        batches[batch_idx + 1],
-                        phase1_stacks,
-                        &self.gguf,
-                        self.region.as_ref(),
-                    )?;
-                    record_reload(bytes, harvested);
+                if async_stage {
+                    if !all_in_two_banks {
+                        io.stream.record(&stage.consumed[cur])?;
+                        stage.bank_live[cur] = true;
+                    }
+                    if batch_idx + 1 < batches.len() {
+                        let (bytes, harvested) = stage.stage_into(
+                            io.ctx,
+                            xfer_stream,
+                            next,
+                            layer,
+                            batches[batch_idx + 1],
+                            phase1_stacks,
+                            &self.gguf,
+                            self.region.as_ref(),
+                            false,
+                        )?;
+                        record_reload(bytes, harvested);
+                    }
                 }
             }
 
@@ -2829,24 +3367,42 @@ impl CompactedExpertStore {
                     stage.bank_live[batch_idx] = true;
                 }
             } else {
-                // Overlap batch 0 down H2D on `copy_stream` with `swiglu_rows` + `bank.down`.
-                let (bytes, harvested) = stage.stage_into(
-                    io.ctx,
-                    copy_stream,
-                    0,
-                    layer,
-                    batches[0],
-                    &[2],
-                    &self.gguf,
-                    self.region.as_ref(),
-                )?;
-                record_reload(bytes, harvested);
+                // Overlap batch 0 down H2D on `copy_stream` with `swiglu_rows` + `bank.down` when async.
+                if async_stage {
+                    let (bytes, harvested) = stage.stage_into(
+                        io.ctx,
+                        xfer_stream,
+                        0,
+                        layer,
+                        batches[0],
+                        &[2],
+                        &self.gguf,
+                        self.region.as_ref(),
+                        false,
+                    )?;
+                    record_reload(bytes, harvested);
+                }
 
                 for (batch_idx, batch) in batches.iter().enumerate() {
-                    let cur = batch_idx & 1;
+                    let cur = if async_stage { batch_idx & 1 } else { 0 };
                     let next = cur ^ 1;
                     let cold_ids = make_cold_ids(batch_idx, batch.len())?;
-                    io.stream.wait(&stage.ready[cur])?;
+                    if async_stage {
+                        io.stream.wait(&stage.ready[cur])?;
+                    } else {
+                        let (bytes, harvested) = stage.stage_into(
+                            io.ctx,
+                            xfer_stream,
+                            0,
+                            layer,
+                            batch,
+                            &[2],
+                            &self.gguf,
+                            self.region.as_ref(),
+                            true,
+                        )?;
+                        record_reload(bytes, harvested);
+                    }
                     routed_gemm(
                         io.ctx,
                         io.stream,
@@ -2856,27 +3412,30 @@ impl CompactedExpertStore {
                         hidden,
                         down_dst,
                     )?;
-                    io.stream.record(&stage.consumed[cur])?;
-                    stage.bank_live[cur] = true;
-                    if batch_idx + 1 < batches.len() {
-                        let (bytes, harvested) = stage.stage_into(
-                            io.ctx,
-                            copy_stream,
-                            next,
-                            layer,
-                            batches[batch_idx + 1],
-                            &[2],
-                            &self.gguf,
-                            self.region.as_ref(),
-                        )?;
-                        record_reload(bytes, harvested);
+                    if async_stage {
+                        io.stream.record(&stage.consumed[cur])?;
+                        stage.bank_live[cur] = true;
+                        if batch_idx + 1 < batches.len() {
+                            let (bytes, harvested) = stage.stage_into(
+                                io.ctx,
+                                xfer_stream,
+                                next,
+                                layer,
+                                batches[batch_idx + 1],
+                                &[2],
+                                &self.gguf,
+                                self.region.as_ref(),
+                                false,
+                            )?;
+                            record_reload(bytes, harvested);
+                        }
                     }
                 }
             }
             Ok(())
         })();
         if let Err(err) = grouped_res {
-            let _ = stage.drain(copy_stream);
+            let _ = stage.drain(xfer_stream);
             if io.stream.synchronize().is_ok() {
                 stage.bank_live = [false, false];
             }
@@ -5125,8 +5684,8 @@ mod tests {
         );
 
         // 3. Shift heat: [24..28) become hot across 6 prefill chunks while [16..24) go cold!
-        let reloads_before_swap = store.report().physical_reloads_total;
-        let reload_bytes_before_swap = store.report().physical_reload_bytes_total;
+        //    Enqueue an unsynchronized `forward_routed(n=12)` right before the async E1.2 swap so
+        //    GPU-only WAR (`swap_readers_done`) and RAW (`swap_ready`) fences are directly stressed.
         let graph_inv_before = store.report().graph_invalidations_total;
         let (bank_gate_ptr_before, slot_row_ptr_before) = match &store.layers[0].residency {
             LayerResidency::Compacted {
@@ -5142,12 +5701,91 @@ mod tests {
         shifted_pre[24..28].fill(64);
         let zeros = vec![0u32; n_experts];
         let mut total_swaps = 0usize;
-        for _ in 0..6 {
+        let out_pre_swap = alloc.floats(12 * hidden).expect("out_pre_swap");
+        let out_post_swap = alloc.floats(12 * hidden).expect("out_post_swap");
+        let mut x12_host = vec![0.0f32; 12 * hidden];
+        for r in 0..12 {
+            x12_host[r * hidden] = 1.0;
+            for j in 1..hidden {
+                let v = ((r * 31 + j * 97) % 200) as f32 / 100.0 - 0.75;
+                x12_host[r * hidden + j] = v * 0.4;
+            }
+        }
+        let x12_f32 = ctx.upload(&encode_f32s(&x12_host)).expect("x12_f32");
+        let x12_q8 = alloc.zeroed(q8(hidden, 12)).expect("x12_q8");
+        CudaDev::quantize_q8_1_rows(&io, x12_f32.range(0, 12 * hidden * 4).unwrap(), &x12_q8, hidden, 12)
+            .expect("q x12");
+        let mut swap_epoch_seen = None;
+        for iter in 0..6 {
             heat.ingest_epoch_deltas(&zeros, &shifted_pre);
-            total_swaps += store
+            if iter == 1 {
+                // Unsynchronized compute directly preceding the async swap (stresses WAR fence!).
+                store
+                    .forward_routed(
+                        &io,
+                        0,
+                        &moe_names,
+                        (dims, ffn::Join::Swiglu),
+                        &sc,
+                        None,
+                        Rows::both(&x12_q8, &x12_f32),
+                        12,
+                        &out_pre_swap,
+                        false,
+                    )
+                    .expect("pre-swap unsync forward");
+            }
+            let reloads_pre_call = store.report().physical_reloads_total;
+            let reload_bytes_pre_call = store.report().physical_reload_bytes_total;
+            let swapped_now = store
                 .maybe_rebalance_in_place(&ctx, &stream, &heat, true, 512)
                 .expect("rebalance");
+            assert_eq!(
+                store.report().physical_reloads_total,
+                reloads_pre_call,
+                "async in-place swap must not increment physical_reloads_total"
+            );
+            assert_eq!(
+                store.report().physical_reload_bytes_total,
+                reload_bytes_pre_call,
+                "async in-place swap must not increment physical_reload_bytes_total"
+            );
+            if let Some(prev_ep) = swap_epoch_seen {
+                // Within `DEFAULT_SWAP_MIN_EPOCH_INTERVAL` (4 epochs), cadence cooldown must hold.
+                if heat.epochs_ingested().saturating_sub(prev_ep) < 4 {
+                    assert_eq!(swapped_now, 0, "swap cadence cooldown must hold before interval");
+                }
+            }
+            if swapped_now > 0 {
+                swap_epoch_seen = Some(heat.epochs_ingested());
+                // Unsynchronized compute immediately following async swap (stresses RAW fence!).
+                store
+                    .forward_routed(
+                        &io,
+                        0,
+                        &moe_names,
+                        (dims, ffn::Join::Swiglu),
+                        &sc,
+                        None,
+                        Rows::both(&x12_q8, &x12_f32),
+                        12,
+                        &out_post_swap,
+                        false,
+                    )
+                    .expect("post-swap unsync forward");
+            }
+            total_swaps += swapped_now;
         }
+        stream.synchronize().expect("sync unsync swap sequence");
+        let mut raw_pre = vec![0u8; 12 * hidden * 4];
+        let mut raw_post = vec![0u8; 12 * hidden * 4];
+        out_pre_swap.read_at(&stream, 0, &mut raw_pre).expect("read pre");
+        out_post_swap.read_at(&stream, 0, &mut raw_post).expect("read post");
+        let pre_bits: Vec<u32> = raw_pre.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let post_bits: Vec<u32> = raw_post.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let ref_12_bits: Vec<u32> = ref_12.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(pre_bits, ref_12_bits, "unsync pre-swap output must be 0-ULP bit-exact (WAR fence)");
+        assert_eq!(post_bits, ref_12_bits, "unsync post-swap output must be 0-ULP bit-exact (RAW fence)");
         assert!(total_swaps >= 4, "expected [24..28) promoted in-place, got {total_swaps} swaps");
         assert_eq!(
             store.layers[0].current_vram_bytes(),
@@ -5163,16 +5801,6 @@ mod tests {
             store.report().graph_invalidations_total,
             graph_inv_before,
             "in-place rebalance must not invalidate CUDA Graphs"
-        );
-        assert_eq!(
-            store.report().physical_reloads_total,
-            reloads_before_swap,
-            "in-place swap bytes must not double-count into physical_reloads_total"
-        );
-        assert_eq!(
-            store.report().physical_reload_bytes_total,
-            reload_bytes_before_swap,
-            "in-place swap bytes must stay strictly disjoint from physical_reload_bytes_total"
         );
         assert_eq!(store.report().swaps_committed_total, total_swaps as u64);
         assert_eq!(
@@ -5234,6 +5862,67 @@ mod tests {
             ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             hot_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "post-swap n=12 must be 0-ULP bit-exact"
+        );
+
+        // 5. Verify same-binary E2-disabled synchronous control (`async_cold_staging = false`)
+        //    also preserves 0-ULP bit-exact parity across n=1, n=4, n=12 and sync swap fallback.
+        let sync_cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::PhaseAware,
+            async_cold_staging: false,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 1,
+            min_resident_dwell_epochs: 1,
+            min_swap_dwell_epochs: 2,
+            max_evict_pct: 25,
+            max_evicted_layers_pct: 100,
+            staging_reserve_bytes: 512 << 10,
+            decode_reload_budget_us_per_token: 10_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
+            ..MoeEvictConfig::default()
+        };
+        let mut sync_store = CompactedExpertStore::from_gguf(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            max_rows,
+            10_880,
+            sync_cfg,
+        )
+        .expect("sync store");
+        let (smig, serr) = sync_store
+            .apply_plan(&ctx, &stream, &heat, &plan)
+            .expect("sync evict");
+        assert!(serr.is_none() && smig.evicted_delta == 8);
+        assert_eq!(
+            ref_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            run_n(&sync_store, 1).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "E2=0 sync control n=1 must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            ref_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            run_n(&sync_store, 4).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "E2=0 sync control n=4 must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            run_n(&sync_store, 12).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "E2=0 sync control n=12 must be 0-ULP bit-exact"
+        );
+        // Exercise synchronous in-place rebalance fallback on `sync_store` too.
+        for _ in 0..3 {
+            heat.ingest_epoch_deltas(&zeros, &shifted_pre);
+        }
+        let sync_swaps = sync_store
+            .maybe_rebalance_in_place(&ctx, &stream, &heat, true, 512)
+            .expect("sync rebalance");
+        assert!(sync_swaps >= 4, "sync fallback must promote [24..28), got {sync_swaps}");
+        assert_eq!(
+            ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            run_n(&sync_store, 12).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "E2=0 post-sync-swap n=12 must be 0-ULP bit-exact"
         );
 
         let _ = std::fs::remove_file(&tmp);

@@ -38,9 +38,15 @@ const ENV_POLICY: &str = "FIFI_MOE_EVICT_POLICY";
 const ENV_SWAP_MIN_DWELL: &str = "FIFI_MOE_EVICT_SWAP_MIN_DWELL";
 const ENV_SWAP_RATIO: &str = "FIFI_MOE_EVICT_SWAP_RATIO";
 const ENV_MAX_SWAPS: &str = "FIFI_MOE_EVICT_MAX_SWAPS";
+const ENV_SWAP_INTERVAL: &str = "FIFI_MOE_EVICT_SWAP_INTERVAL";
+const ENV_ASYNC_STAGE: &str = "FIFI_MOE_EVICT_ASYNC_STAGE";
+const ENV_UNIFIED_COST: &str = "FIFI_MOE_EVICT_UNIFIED_COST";
 
 /// Default minimum dwell epochs before an expert participates in a zero-net-VRAM swap.
 pub(crate) const DEFAULT_MIN_SWAP_DWELL_EPOCHS: u64 = 2;
+/// Default minimum epoch interval between successive batched in-place rebalances (amortizes
+/// swap cadence and prevents per-epoch churn).
+pub(crate) const DEFAULT_SWAP_MIN_EPOCH_INTERVAL: u64 = 4;
 /// Default hysteresis advantage ratio (`1.5x`) required to promote an evicted expert over a
 /// resident expert in-place.
 pub(crate) const DEFAULT_SWAP_HYSTERESIS_RATIO: f64 = 1.5;
@@ -49,6 +55,20 @@ pub(crate) const DEFAULT_SWAP_HYSTERESIS_RATIO: f64 = 1.5;
 pub(crate) const DEFAULT_SWAP_PAYBACK_EPOCHS: f64 = 4.0;
 /// Default cap on in-place slot swaps per compacted layer per heat epoch.
 pub(crate) const DEFAULT_MAX_SWAPS_PER_LAYER_PER_EPOCH: usize = 4;
+/// Conservative prior fraction of cold-expert H2D latency hidden by E2 async double-buffering
+/// when evaluating exposed reload savings before empirical overlap samples arrive.
+const DEFAULT_E2_ASYNC_OVERLAP_PRIOR: f64 = 0.65;
+
+/// Base stream-synchronization disruption (`ms`) per active session for an in-place swap batch:
+/// GPU-only event fencing on E1.2 async swaps (`0.01 ms`) vs blocking sync swaps (`0.08 ms`).
+#[inline]
+const fn swap_disruption_base_ms(async_cold_staging_active: bool) -> f64 {
+    if async_cold_staging_active {
+        0.01
+    } else {
+        0.08
+    }
+}
 
 /// Residency replacement policy for already-compacted layers (`FIFI_MOE_EVICT_POLICY`).
 ///
@@ -182,6 +202,14 @@ pub(crate) struct MoeEvictConfig {
     pub(crate) swap_payback_epochs: f64,
     /// Maximum in-place swaps permitted per compacted layer on any single heat epoch.
     pub(crate) max_swaps_per_layer_per_epoch: usize,
+    /// Minimum epoch spacing between committed in-place rebalance batches (`FIFI_MOE_EVICT_SWAP_INTERVAL`).
+    pub(crate) swap_min_epoch_interval: u64,
+    /// E2 double-buffered async `copy_stream` cold staging & async swaps (`FIFI_MOE_EVICT_ASYNC_STAGE`,
+    /// default ON; set `=0` for a same-binary synchronous E2-disabled control).
+    pub(crate) async_cold_staging: bool,
+    /// Opt-in unified `ResourceCostEstimator` economic gating for `CostAware` replacement
+    /// (`FIFI_MOE_EVICT_UNIFIED_COST=1`, default OFF).
+    pub(crate) unified_cost_gate: bool,
     /// Opt-in shadow-mode audit comparing legacy rebalance decisions against `ResourceCostEstimator`
     /// (`FIFI_COST_MODEL_SHADOW=1`, default OFF). Never alters runtime decisions.
     pub(crate) shadow_cost_model: bool,
@@ -209,6 +237,9 @@ impl Default for MoeEvictConfig {
             swap_hysteresis_ratio: DEFAULT_SWAP_HYSTERESIS_RATIO,
             swap_payback_epochs: DEFAULT_SWAP_PAYBACK_EPOCHS,
             max_swaps_per_layer_per_epoch: DEFAULT_MAX_SWAPS_PER_LAYER_PER_EPOCH,
+            swap_min_epoch_interval: DEFAULT_SWAP_MIN_EPOCH_INTERVAL,
+            async_cold_staging: true,
+            unified_cost_gate: false,
             shadow_cost_model: false,
         }
     }
@@ -238,8 +269,36 @@ impl MoeEvictConfig {
             read(ENV_SWAP_RATIO)?.as_deref(),
             read(ENV_MAX_SWAPS)?.as_deref(),
         )?;
+        cfg.apply_e12_env(
+            read(ENV_SWAP_INTERVAL)?.as_deref(),
+            read(ENV_ASYNC_STAGE)?.as_deref(),
+            read(ENV_UNIFIED_COST)?.as_deref(),
+        )?;
         cfg.shadow_cost_model = cost_model_shadow_enabled_from_env()?;
         Ok(cfg)
+    }
+
+    pub(crate) fn apply_e12_env(
+        &mut self,
+        swap_interval: Option<&str>,
+        async_stage: Option<&str>,
+        unified_cost: Option<&str>,
+    ) -> Result<(), EngError> {
+        if let Some(raw) = swap_interval {
+            let v: u64 = raw.trim().parse().map_err(|_| {
+                bad_request(format!("{ENV_SWAP_INTERVAL}={raw:?} is not a u64"))
+            })?;
+            self.swap_min_epoch_interval = v;
+        }
+        if let Some(raw) = async_stage {
+            self.async_cold_staging =
+                crate::family::mem::resource_cost::parse_bool_flag(ENV_ASYNC_STAGE, raw)?;
+        }
+        if let Some(raw) = unified_cost {
+            self.unified_cost_gate =
+                crate::family::mem::resource_cost::parse_bool_flag(ENV_UNIFIED_COST, raw)?;
+        }
+        self.validate()
     }
 
     #[cfg(test)]
@@ -446,6 +505,9 @@ impl MoeEvictConfig {
                 "swap_payback_epochs ({}) must be finite and > 0.0",
                 self.swap_payback_epochs
             )));
+        }
+        if self.swap_min_epoch_interval == 0 {
+            return Err(bad_request("swap_min_epoch_interval must be >= 1"));
         }
         Ok(())
     }
@@ -654,6 +716,23 @@ impl MoeEvictController {
             return Err(bad_request("layer_expert_bytes entries must all be nonzero"));
         }
         let total = geom.total_experts()?;
+        let mut cost_estimator = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        if cfg.async_cold_staging {
+            // Seed conservative E2 copy/compute overlap prior once per distinct PayloadBucket
+            // represented across layers (supports mixed-quant models spanning bucket boundaries).
+            let mut seeded_buckets = Vec::with_capacity(3);
+            for &b in &layer_expert_bytes {
+                let bucket = crate::family::mem::resource_cost::PayloadBucket::of_bytes(b);
+                if !seeded_buckets.contains(&bucket) {
+                    seeded_buckets.push(bucket);
+                    cost_estimator.record_transfer_overlap(
+                        TransferChannel::HostToDevicePcie,
+                        b,
+                        DEFAULT_E2_ASYNC_OVERLAP_PRIOR,
+                    );
+                }
+            }
+        }
         Ok(Self {
             geom,
             cfg,
@@ -674,7 +753,7 @@ impl MoeEvictController {
             physical_reload_us_total: 0,
             graph_invalidations_total: 0,
             mailbox_decode_misses_total: 0,
-            cost_estimator: ResourceCostEstimator::new(HardwareClass::DiscreteCuda),
+            cost_estimator,
             shadow_audit: CostShadowAuditor::default(),
             shadow_enabled: cfg.shadow_cost_model,
             clock_origin: Instant::now(),
@@ -1785,7 +1864,7 @@ impl MoeEvictController {
                         async_cold_staging_active,
                         contention,
                         active_sessions,
-                        sync_disruption_base_ms: 0.05,
+                        sync_disruption_base_ms: swap_disruption_base_ms(async_cold_staging_active),
                     },
                     now_secs,
                 );
@@ -1812,6 +1891,183 @@ impl MoeEvictController {
             }
         }
         summary
+    }
+
+    /// Context-aware rebalance planner used by runtime stores:
+    /// - When `FIFI_MOE_EVICT_UNIFIED_COST=1` with `CostAware`, evaluates each candidate pair via
+    ///   [`ResourceCostEstimator::estimate_expert_replacement`] (`T_exposed_avoided - T_replace -
+    ///   T_disruption`, accounting for E2 async overlap and active-session disruption).
+    /// - Otherwise runs `plan_rebalance` unchanged (and, when `FIFI_COST_MODEL_SHADOW=1`, records
+    ///   shadow-mode counterfactual comparisons without altering production decisions).
+    pub(crate) fn plan_rebalance_with_context(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+    ) -> RebalancePlan {
+        if !(self.cfg.unified_cost_gate && self.cfg.policy == MoeEvictPolicy::CostAware) {
+            if self.shadow_enabled {
+                let _ = self.shadow_compare_rebalance(
+                    heat,
+                    is_prefill,
+                    active_sessions,
+                    async_cold_staging_active,
+                    ContentionState::Idle,
+                );
+            }
+            return self.plan_rebalance(heat, is_prefill);
+        }
+
+        let epoch = heat.epochs_ingested();
+        let noop = RebalancePlan {
+            epoch,
+            swaps: Vec::new(),
+            total_swap_bytes: 0,
+        };
+        if !self.cfg.enabled || self.gross_evicted_bytes == 0 {
+            return noop;
+        }
+        let heat_geom = heat.geometry();
+        if heat_geom.layers != self.geom.layers
+            || heat_geom.experts_per_layer != self.geom.experts_per_layer
+        {
+            return noop;
+        }
+
+        let legacy_set: Option<std::collections::BTreeSet<(usize, usize, usize)>> =
+            if self.shadow_enabled {
+                Some(
+                    self.plan_rebalance(heat, is_prefill)
+                        .swaps
+                        .into_iter()
+                        .map(|s| (s.layer, s.evict_expert, s.promote_expert))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        let e = self.geom.experts_per_layer;
+        let dec_tokens = heat.decode_tokens();
+        let decay_norm = f64::from(1.0 - heat.config().epoch_ema_decay).max(1e-6);
+        let decode_epoch_steps = (heat.config().epoch_steps.max(1)) as f64;
+        let now_secs = self.clock_origin.elapsed().as_secs_f64();
+        let base_disruption_ms = swap_disruption_base_ms(async_cold_staging_active);
+
+        let expected_reloads_of = |layer: usize, flat: usize| -> (f64, f64) {
+            let dec_ema = f64::from(heat.decode_ema()[flat]) * decay_norm;
+            let pre_ema = f64::from(heat.prefill_ema()[flat]) * decay_norm;
+            let pre_chunk = heat.empirical_prefill_chunk_prob(flat);
+            let layer_mult = if dec_tokens > 0 {
+                (heat.layer_decode_tokens()[layer] as f64 / dec_tokens as f64).max(1.0)
+            } else {
+                1.0
+            };
+            let dec_reloads_per_epoch = dec_ema * layer_mult * decode_epoch_steps;
+            let primary = if is_prefill {
+                pre_chunk + 0.25 * dec_reloads_per_epoch
+            } else {
+                dec_reloads_per_epoch + 0.25 * pre_chunk
+            };
+            (primary, dec_ema + pre_ema)
+        };
+
+        let mut swaps = Vec::new();
+        let mut total_swap_bytes = 0u64;
+        for layer in 0..self.geom.layers {
+            let evicted_in_layer = self.layer_evicted_count[layer];
+            if evicted_in_layer == 0 || evicted_in_layer >= e {
+                continue;
+            }
+            let bytes = self.layer_expert_bytes[layer];
+            let mut resident: Vec<(usize, f64, f64)> = Vec::new();
+            let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
+            for expert in 0..e {
+                let flat = layer * e + expert;
+                let dwell_ok = self.last_transition_epoch[flat]
+                    .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+                if !dwell_ok {
+                    continue;
+                }
+                let (reloads, tie) = expected_reloads_of(layer, flat);
+                if self.evicted[flat] {
+                    if reloads > 0.0 {
+                        evicted.push((expert, reloads, tie));
+                    }
+                } else {
+                    resident.push((expert, reloads, tie));
+                }
+            }
+            resident.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            evicted.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let cap = resident
+                .len()
+                .min(evicted.len())
+                .min(self.cfg.max_swaps_per_layer_per_epoch);
+            for i in 0..cap {
+                let (cold_e, cold_r, _) = resident[i];
+                let (hot_e, hot_r, _) = evicted[i];
+                if hot_r <= cold_r {
+                    break;
+                }
+                let ratio_ok = if cold_r > 0.0 {
+                    hot_r >= cold_r * self.cfg.swap_hysteresis_ratio
+                } else {
+                    hot_r > 0.0
+                };
+                if !ratio_ok {
+                    break;
+                }
+                let (est, disruption_ms) = self.cost_estimator.estimate_expert_replacement(
+                    ExpertReplacementRequest {
+                        expert_bytes: bytes,
+                        host_stage_bytes: bytes,
+                        hot_reloads_per_epoch: hot_r,
+                        cold_reloads_per_epoch: cold_r,
+                        payback_epochs: self.cfg.swap_payback_epochs,
+                        backing_is_nvme: false,
+                        async_cold_staging_active,
+                        contention: ContentionState::Idle,
+                        active_sessions,
+                        sync_disruption_base_ms: base_disruption_ms,
+                    },
+                    now_secs,
+                );
+                let unified_act = est.is_economically_beneficial(disruption_ms, 0.0, 0.25);
+                if let Some(ref legacy) = legacy_set {
+                    let legacy_act = legacy.contains(&(layer, cold_e, hot_e));
+                    self.shadow_audit.record_decision_comparison(
+                        legacy_act,
+                        unified_act,
+                        est.net_benefit_ms(disruption_ms),
+                    );
+                }
+                if !unified_act {
+                    break;
+                }
+                swaps.push(ExpertSwap {
+                    layer,
+                    evict_expert: cold_e,
+                    promote_expert: hot_e,
+                    bytes,
+                });
+                total_swap_bytes = total_swap_bytes.saturating_add(bytes);
+            }
+        }
+        RebalancePlan {
+            epoch,
+            swaps,
+            total_swap_bytes,
+        }
     }
 
     /// Commits a subset or full set of zero-net-VRAM swaps after in-place GPU slot writes succeed.
@@ -3019,6 +3275,95 @@ mod tests {
         assert!(
             ctrl.shadow_audit().decision_agreements + ctrl.shadow_audit().decision_disagreements
                 >= 4
+        );
+    }
+
+    #[test]
+    fn e12_env_flags_and_unified_cost_gate_respect_overlap_and_disruption() {
+        let mut cfg = MoeEvictConfig::default();
+        assert!(cfg.async_cold_staging);
+        assert_eq!(cfg.swap_min_epoch_interval, DEFAULT_SWAP_MIN_EPOCH_INTERVAL);
+        assert!(!cfg.unified_cost_gate);
+
+        cfg.apply_e12_env(Some("6"), Some("0"), Some("1"))
+            .expect("valid E1.2 flags");
+        assert_eq!(cfg.swap_min_epoch_interval, 6);
+        assert!(!cfg.async_cold_staging);
+        assert!(cfg.unified_cost_gate);
+        assert!(cfg.apply_e12_env(Some("0"), None, None).is_err());
+        assert!(cfg.apply_e12_env(None, Some("bogus"), None).is_err());
+        assert!(cfg.apply_e12_env(None, None, Some("bogus")).is_err());
+
+        let expert_bytes = 2 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(1, 16, 2, expert_bytes, 10_880);
+        let heat_cfg = MoeHeatConfig {
+            epoch_steps: 16,
+            ..MoeHeatConfig::default()
+        };
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg).expect("heat");
+        let mut ctrl = MoeEvictController::new(
+            geom,
+            MoeEvictConfig {
+                enabled: true,
+                policy: MoeEvictPolicy::CostAware,
+                min_epochs_before_evict: 1,
+                min_swap_dwell_epochs: 1,
+                staging_reserve_bytes: 0,
+                decode_reload_budget_us_per_token: 10_000.0,
+                prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
+                unified_cost_gate: true,
+                async_cold_staging: true,
+                ..MoeEvictConfig::default()
+            },
+        )
+        .expect("ctrl");
+        for _ in 0..8 {
+            ctrl.record_pcie_bandwidth_sample(expert_bytes, 105);
+        }
+        let mut init_counts = vec![0u32; 16];
+        init_counts[..12].fill(16);
+        let empty = vec![0u32; 16];
+        heat.ingest_epoch_deltas(&init_counts, &empty);
+        let evict_plan = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 4 * expert_bytes,
+                prefill_chunk_tokens: 512,
+                ..Default::default()
+            },
+        );
+        ctrl.commit_plan_with_heat(&evict_plan, &heat, 512);
+
+        // Shift working set: evicted [12..14) hit 12x/epoch while resident [10..12) go cold.
+        let mut shifted = vec![0u32; 16];
+        shifted[..10].fill(16);
+        shifted[12] = 12;
+        shifted[13] = 12;
+        for _ in 0..3 {
+            heat.ingest_epoch_deltas(&shifted, &empty);
+        }
+
+        // With E2 disabled (0% overlap), exposed miss savings easily beat 1x replacement cost.
+        let sync_plan = ctrl.plan_rebalance_with_context(&heat, false, 1, false);
+        assert!(
+            sync_plan.swaps.len() >= 2,
+            "sync E2=0 should promote [12..14), got {:?}",
+            sync_plan.swaps
+        );
+
+        // With 95% E2 overlap + 16 active sessions, exposed savings drop below replacement + disruption.
+        for _ in 0..16 {
+            ctrl.cost_estimator_mut().record_transfer_overlap(
+                TransferChannel::HostToDevicePcie,
+                expert_bytes,
+                0.95,
+            );
+        }
+        let heavy_ov_plan = ctrl.plan_rebalance_with_context(&heat, false, 16, true);
+        assert!(
+            heavy_ov_plan.swaps.is_empty(),
+            "95% overlap + high disruption should suppress marginal swaps, got {:?}",
+            heavy_ov_plan.swaps
         );
     }
 }
