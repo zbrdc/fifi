@@ -397,6 +397,8 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             && sampler.is_greedy()
             && !sampler.capture_armed()
             && !sampler.is_grammar_mask_active()
+            && !sampler.has_logits_modifiers()
+            && !sampler.wants_logprobs()
             && sampler.first_top2_margin().is_some();
         if greedy_on_device {
             self.begin();
@@ -412,6 +414,8 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         }
         if self.device.takes_shortlist()
             && !sampler.is_grammar_mask_active()
+            && !sampler.has_logits_modifiers()
+            && !sampler.wants_logprobs()
             && can_shortlist_sample(sampler)
         {
             self.begin();

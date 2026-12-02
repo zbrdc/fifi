@@ -4,34 +4,31 @@
 //! token. The job, the stop strings, the usage, and the stream go through the same admission and
 //! reply pump as a chat completion; only the request fields and the reply shape differ.
 
-use super::chat::{Admission, ReplyMode, Submitted, admit, read_body};
+use super::chat::{Admission, ReplyMode, SubmittedBatch, admit_many, read_body};
 use super::error::ServerError;
 use super::messages::{bad, optional_string};
-use super::reply::collect;
-use super::sse;
+use super::reply::{RunningJob, collect_with_logprobs};
+use super::sse::{self, SseStreamOptions};
 use super::state::AppState;
 use super::tokenize::blocking;
 use super::validate::{
-    RequestedSampling, flag, json_object, requested_max_tokens, requested_sampling, stops,
+    RequestedSampling, completion_logprobs_field, flag, json_object, n_field, requested_max_tokens,
+    requested_sampling, stops, stream_include_usage_field,
 };
-use super::wire::Completion;
+use super::wire::{Completion, TextChoiceSpec, Usage, format_completion_logprobs};
 use crate::family::sampler::SamplingParams;
-use crate::tokenizer::{OutputAssembler, PromptBoundaries};
+use crate::tokenizer::PromptBoundaries;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
+use futures::future::try_join_all;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// Fields of the OpenAI completions API that the server does not implement and that would change
 /// the reply or its shape: a request that sets one to a real value gets `400`.
-///
-/// Other fields of that API are not read and pass unchecked, exactly as on the chat route, whose
-/// parser reads no `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`,
-/// `stream_options` or `user` either: the contract permits extra request members. They have no
-/// effect. In particular, a stream always ends with a usage chunk, whatever `stream_options` says.
-const UNSUPPORTED: [&str; 3] = ["suffix", "logprobs", "best_of"];
+const UNSUPPORTED: [&str; 2] = ["suffix", "best_of"];
 
 /// A completion request that passed validation.
 struct CompletionInput {
@@ -43,6 +40,8 @@ struct CompletionInput {
     sampling: RequestedSampling,
     max_tokens: u32,
     stream: bool,
+    stream_include_usage: bool,
+    n: u32,
 }
 
 /// The route handler. Every failure before the reply is a JSON error.
@@ -59,20 +58,54 @@ async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
     let mut submitted = submit(state, input).await?;
     if stream {
         let keep_alive = state.keep_alive();
-        return Ok(sse::respond_text(
+        return Ok(sse::respond_text_many(
             submitted.head,
-            submitted.running,
+            submitted.choices,
+            SseStreamOptions {
+                bundle: Some(submitted.bundle),
+                logprobs: submitted.logprobs_enabled,
+                include_usage: submitted.stream_include_usage,
+            },
             keep_alive,
         ));
     }
-    let (parts, finish, usage) = match collect(&mut submitted.running).await {
+    let collected = try_join_all(submitted.choices.iter_mut().map(collect_with_logprobs)).await;
+    let results = match collected {
         Ok(done) => done,
         // Same accounting as the chat route: a failed request reports the work it did.
         Err(error) => {
-            return Ok(error.into_response_with_usage(&submitted.running.partial_usage()));
+            let partial = submitted
+                .choices
+                .first()
+                .map_or(Usage::new(0, 0, 0), RunningJob::partial_usage);
+            return Ok(error.into_response_with_usage(&partial));
         }
     };
-    let completion = Completion::reply(&submitted.head, parts.content, finish, usage);
+    let prompt_tokens = results.first().map_or(0, |(_, _, u, _)| u.prompt_tokens());
+    let reused_tokens = results.first().map_or(0, |(_, _, u, _)| u.reused_tokens());
+    let total_completion = results.iter().fold(0u32, |acc, (_, _, u, _)| {
+        acc.saturating_add(u.completion_tokens())
+    });
+    let usage = Usage::new(prompt_tokens, total_completion, reused_tokens);
+    let eos = submitted.bundle.eos_token_ids();
+    let tok = submitted.bundle.tokenizer();
+    let choices = results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (parts, finish, _, raw_lps))| {
+            let logprobs = submitted.logprobs_enabled.then(|| {
+                let mut offset = 0usize;
+                format_completion_logprobs(tok, eos, &raw_lps, &mut offset)
+            });
+            TextChoiceSpec {
+                index: idx as u32,
+                text: parts.content,
+                logprobs,
+                finish: Some(finish),
+            }
+        })
+        .collect();
+    let completion = Completion::from_choices(&submitted.head, choices, usage);
     Ok(Json(completion).into_response())
 }
 
@@ -80,15 +113,19 @@ fn parse_completion(body: &[u8]) -> Result<CompletionInput, ServerError> {
     let object = &json_object(body)?;
     let prompt = prompt_text(object)?;
     check_supported(object)?;
+    let mut sampling = requested_sampling(object)?;
+    sampling.logprobs_top_k = completion_logprobs_field(object)?;
     Ok(CompletionInput {
         model: optional_string(object, "model", "")?,
         engine: optional_string(object, "x-engine", "")?,
         session: optional_string(object, "x-session", "")?,
         prompt,
         stops: completion_stops(object)?,
-        sampling: requested_sampling(object)?,
+        sampling,
         max_tokens: requested_max_tokens(object)?,
         stream: flag(object, "stream")?,
+        stream_include_usage: stream_include_usage_field(object)?,
+        n: n_field(object)?,
     })
 }
 
@@ -124,27 +161,26 @@ fn check_supported(object: &Map<String, Value>) -> Result<(), ServerError> {
     if matches!(object.get("echo"), Some(Value::Bool(true))) {
         return Err(bad("echo is not supported"));
     }
-    match object.get("n") {
-        None | Some(Value::Null) => Ok(()),
-        Some(value) if value.as_u64() == Some(1) => Ok(()),
-        Some(_) => Err(bad("n must be 1: one choice is generated for each request")),
-    }
+    Ok(())
 }
 
-/// Resolves the engine, tokenizes the prompt as written, and queues the job.
-async fn submit(state: &AppState, input: CompletionInput) -> Result<Submitted, ServerError> {
+/// Resolves the engine, tokenizes the prompt as written, and queues `n` jobs.
+async fn submit(state: &AppState, input: CompletionInput) -> Result<SubmittedBatch, ServerError> {
     let entry = state.resolve(
         input.session.as_deref(),
         input.engine.as_deref(),
         input.model.as_deref(),
     )?;
-    let sampling = SamplingParams::from_request(
+    let mut sampling = SamplingParams::from_request(
         input.sampling.temperature,
         input.sampling.top_p,
         input.sampling.top_k,
         &entry.defaults,
     )?;
-    let assembler = OutputAssembler::new(input.stops)?;
+    sampling = sampling.with_penalties(
+        input.sampling.presence_penalty.unwrap_or(0.0),
+        input.sampling.frequency_penalty.unwrap_or(0.0),
+    )?;
     let bundle = Arc::clone(&entry.bundle);
     let text = input.prompt;
     let prompt = blocking(move || bundle.tokenizer().encode(&text)).await?;
@@ -154,10 +190,17 @@ async fn submit(state: &AppState, input: CompletionInput) -> Result<Submitted, S
         prompt,
         boundaries: PromptBoundaries::default(),
         sampling,
-        assembler,
+        logit_bias: input.sampling.logit_bias,
+        seed: input.sampling.seed,
+        logprobs_top_k: input.sampling.logprobs_top_k,
+        stops: input.stops,
         max_tokens: input.max_tokens,
         cap_source: "max_tokens",
         stream: input.stream,
+        stream_include_usage: input.stream_include_usage,
+        n: input.n,
+        constraint: None,
+        thinking_enabled: false,
         // The raw-completions route never arms capture; the field is a
         // chat extension.
         sample_trace: false,
@@ -166,7 +209,7 @@ async fn submit(state: &AppState, input: CompletionInput) -> Result<Submitted, S
         endpoint: "/v1/completions",
         session: input.session.clone(),
     };
-    admit(state, &entry, admission)
+    admit_many(state, &entry, admission)
 }
 
 #[cfg(test)]
@@ -461,9 +504,11 @@ mod tests {
             (request(json!({"stream": "yes"})), "stream"),
             (request(json!({"stop": 5})), "stop"),
             (request(json!({"stop": ["a", 3]})), "stop[1]"),
-            (request(json!({"n": 2})), "n must be 1"),
+            (request(json!({"n": 0})), "n must be"),
+            (request(json!({"n": 9})), "n must be"),
             (request(json!({"echo": true})), "echo is not supported"),
-            (request(json!({"logprobs": 5})), "logprobs is not supported"),
+            (request(json!({"logprobs": 6})), "logprobs must be"),
+            (request(json!({"logprobs": true})), "logprobs must be"),
             (request(json!({"best_of": 2})), "best_of is not supported"),
             (request(json!({"suffix": "x"})), "suffix is not supported"),
         ];
@@ -631,5 +676,52 @@ mod tests {
         let (status, body) = post(&app, &request(json!({}))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["choices"][0]["text"], "ok");
+    }
+
+    #[tokio::test]
+    async fn completions_support_n_seed_logprobs_penalties_and_stream_options() {
+        let engine = testkit::logit_engine(258, |_pos, _hist| {
+            let mut logits = vec![-20.0f32; 258];
+            logits[b'a' as usize] = 3.0;
+            logits[b'b' as usize] = 2.5;
+            logits[b'c' as usize] = 2.0;
+            logits
+        });
+        let router = app(&engine, 4_096);
+
+        let body = request(json!({
+            "temperature": 0.8,
+            "top_k": 3,
+            "max_tokens": 4,
+            "seed": 99,
+            "n": 2,
+            "logprobs": 2
+        }));
+        let (status, reply) = post(&router, &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_schema("Completion", &reply);
+        assert_eq!(reply["choices"].as_array().unwrap().len(), 2);
+        assert_eq!(reply["usage"]["completion_tokens"], 8);
+        let lp0 = &reply["choices"][0]["logprobs"];
+        assert_eq!(lp0["tokens"].as_array().unwrap().len(), 4);
+        assert_eq!(lp0["text_offset"], json!([0, 1, 2, 3]));
+        assert_eq!(lp0["top_logprobs"].as_array().unwrap().len(), 4);
+
+        // stream_options: {"include_usage": false} omits final usage on /v1/completions SSE!
+        let sse_req = request(json!({
+            "temperature": 0.0,
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": false}
+        }));
+        let (s_status, _headers, bytes) =
+            testkit::send(&router, testkit::post_json("/v1/completions", &sse_req)).await;
+        assert_eq!(s_status, StatusCode::OK);
+        let events = testkit::sse_events(&bytes);
+        assert_eq!(events.last().unwrap().data, "[DONE]");
+        for ev in &events[..events.len() - 1] {
+            let v: Value = serde_json::from_str(&ev.data).unwrap();
+            assert!(v.get("usage").is_none(), "expected no usage: {v}");
+        }
     }
 }

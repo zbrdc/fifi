@@ -1,8 +1,31 @@
 use crate::EngError;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Byte (start, end) offsets per token, as reported by an encode.
 pub type ByteOffsets = Vec<(usize, usize)>;
+
+/// Node inside a flat byte trie covering all non-special vocabulary tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct VocabTrieNode {
+    pub child_start: u32,
+    pub child_len: u16,
+    pub token_start: u32,
+    pub token_len: u32,
+}
+
+/// Precomputed byte representations and trie of a tokenizer's vocabulary.
+#[derive(Debug)]
+pub struct VocabPieces {
+    pub bytes: Vec<Vec<u8>>,
+    pub is_special: Vec<bool>,
+    pub special_tokens: Vec<(u32, Vec<u8>)>,
+    pub trie_nodes: Vec<VocabTrieNode>,
+    pub trie_edges: Vec<(u8, u32)>,
+    pub trie_terminals: Vec<u32>,
+    /// Word-packed bitmask (`vocab.div_ceil(32)`) of non-special tokens containing only valid
+    /// UTF-8 JSON string characters with no `"`, `\`, or control byte `< 0x20`.
+    pub plain_json_string_words: Vec<u32>,
+}
 
 pub struct Tokenizer {
     inner: Arc<tokenizers::Tokenizer>,
@@ -22,6 +45,7 @@ pub struct Tokenizer {
     /// the whole-string encoding. Any violation makes the bundle fall back
     /// to the three-pass boundary everywhere.
     boundary_eligible: bool,
+    vocab_pieces: OnceLock<Arc<VocabPieces>>,
 }
 
 /// A synthetic encoding with distinct ids, used to observe the loaded
@@ -216,6 +240,7 @@ impl Tokenizer {
             inner: Arc::new(inner),
             vocab_size,
             boundary_eligible,
+            vocab_pieces: OnceLock::new(),
         })
     }
 
@@ -318,6 +343,36 @@ impl Tokenizer {
         self.vocab_size
     }
 
+    /// Returns cached decoded byte pieces, special tokens, and a compact prefix trie covering
+    /// the tokenizer vocabulary (`0..vocab_size`), computing them once on first use.
+    pub fn vocab_pieces(&self) -> Arc<VocabPieces> {
+        Arc::clone(
+            self.vocab_pieces
+                .get_or_init(|| Arc::new(VocabPieces::build(&self.inner, self.vocab_size))),
+        )
+    }
+
+    /// Returns the display string and raw byte sequence of `id` for OpenAI `logprobs` output.
+    pub fn token_logprob_piece(&self, id: u32) -> (String, Vec<u8>) {
+        let pieces = self.vocab_pieces();
+        let idx = id as usize;
+        if let Some(raw) = pieces.bytes.get(idx)
+            && !raw.is_empty()
+        {
+            let text = String::from_utf8_lossy(raw).into_owned();
+            return (text, raw.clone());
+        }
+        if let Some((_, special)) = pieces.special_tokens.iter().find(|(sid, _)| *sid == id) {
+            let text = String::from_utf8_lossy(special).into_owned();
+            return (text, special.clone());
+        }
+        if let Some(tok) = self.inner.id_to_token(id) {
+            let bytes = tok.as_bytes().to_vec();
+            return (tok, bytes);
+        }
+        (String::new(), Vec::new())
+    }
+
     pub(super) fn shared(&self) -> Arc<tokenizers::Tokenizer> {
         Arc::clone(&self.inner)
     }
@@ -326,4 +381,254 @@ impl Tokenizer {
     pub(super) fn raw(&self) -> &tokenizers::Tokenizer {
         &self.inner
     }
+}
+
+impl VocabPieces {
+    #[cfg(test)]
+    pub(crate) fn from_test_pieces(
+        raw_pieces: &[&[u8]],
+        special_ids: &[(u32, &[u8])],
+    ) -> Arc<Self> {
+        let vocab = raw_pieces.len();
+        let mut bytes: Vec<Vec<u8>> = raw_pieces.iter().map(|p| p.to_vec()).collect();
+        let mut is_special = vec![false; vocab];
+        let mut special_tokens = Vec::new();
+        for &(id, content) in special_ids {
+            if let Some(slot) = is_special.get_mut(id as usize) {
+                *slot = true;
+                bytes[id as usize].clear();
+                special_tokens.push((id, content.to_vec()));
+            }
+        }
+        let mut plain_json_string_words = vec![0u32; vocab.div_ceil(32)];
+        for (idx, piece) in bytes.iter().enumerate() {
+            if !is_special[idx] && !piece.is_empty() && is_plain_safe_json_string(piece) {
+                plain_json_string_words[idx / 32] |= 1u32 << (idx % 32);
+            }
+        }
+        let (trie_nodes, trie_edges, trie_terminals) = build_vocab_trie(&bytes, &is_special);
+        Arc::new(Self {
+            bytes,
+            is_special,
+            special_tokens,
+            trie_nodes,
+            trie_edges,
+            trie_terminals,
+            plain_json_string_words,
+        })
+    }
+
+    fn build(tok: &tokenizers::Tokenizer, vocab_size: u32) -> Self {
+        let vocab = vocab_size as usize;
+        let added = tok.get_added_tokens_decoder();
+        let decoder = tok.get_decoder();
+        let has_byte_level = decoder_has_byte_level(decoder);
+        let has_metaspace = decoder_has_metaspace(decoder);
+        let metaspace_anchor = if has_metaspace {
+            find_metaspace_anchor(tok, vocab_size)
+        } else {
+            None
+        };
+
+        let mut bytes = vec![Vec::new(); vocab];
+        let mut is_special = vec![false; vocab];
+        let mut special_tokens = Vec::new();
+        let mut plain_json_string_words = vec![0u32; vocab.div_ceil(32)];
+
+        for id in 0..vocab_size {
+            let idx = id as usize;
+            if let Some(added_tok) = added.get(&id) {
+                if added_tok.special {
+                    is_special[idx] = true;
+                    special_tokens.push((id, added_tok.content.as_bytes().to_vec()));
+                    continue;
+                }
+                bytes[idx] = added_tok.content.as_bytes().to_vec();
+            } else if let Some(raw_tok) = tok.id_to_token(id) {
+                if let Some(byte) = parse_byte_fallback(&raw_tok) {
+                    bytes[idx] = vec![byte];
+                } else if has_byte_level && let Some(raw_bytes) = decode_gpt2_byte_level(&raw_tok) {
+                    bytes[idx] = raw_bytes;
+                } else if let Ok(decoded) = tok.decode(&[id], false)
+                    && (!decoded.contains('\u{FFFD}') || raw_tok == "\u{FFFD}")
+                {
+                    let resolved = if has_metaspace
+                        && raw_tok.contains('▁')
+                        && !decoded.starts_with(' ')
+                        && let Some((anchor_id, ref anchor_str)) = metaspace_anchor
+                        && let Ok(pair) = tok.decode(&[anchor_id, id], false)
+                        && let Some(tail) = pair.strip_prefix(anchor_str)
+                        && tail.starts_with(' ')
+                    {
+                        tail.as_bytes().to_vec()
+                    } else {
+                        decoded.into_bytes()
+                    };
+                    bytes[idx] = resolved;
+                }
+            } else {
+                is_special[idx] = true;
+                continue;
+            }
+
+            let piece = &bytes[idx];
+            if !piece.is_empty() && is_plain_safe_json_string(piece) {
+                plain_json_string_words[idx / 32] |= 1u32 << (idx % 32);
+            }
+        }
+
+        let (trie_nodes, trie_edges, trie_terminals) = build_vocab_trie(&bytes, &is_special);
+        Self {
+            bytes,
+            is_special,
+            special_tokens,
+            trie_nodes,
+            trie_edges,
+            trie_terminals,
+            plain_json_string_words,
+        }
+    }
+}
+
+fn decoder_has_byte_level(decoder: Option<&tokenizers::DecoderWrapper>) -> bool {
+    match decoder {
+        Some(tokenizers::DecoderWrapper::ByteLevel(_)) => true,
+        Some(tokenizers::DecoderWrapper::Sequence(seq)) => seq
+            .get_decoders()
+            .iter()
+            .any(|inner| decoder_has_byte_level(Some(inner))),
+        _ => false,
+    }
+}
+
+fn decoder_has_metaspace(decoder: Option<&tokenizers::DecoderWrapper>) -> bool {
+    match decoder {
+        Some(tokenizers::DecoderWrapper::Metaspace(_)) => true,
+        Some(tokenizers::DecoderWrapper::Sequence(seq)) => seq
+            .get_decoders()
+            .iter()
+            .any(|inner| decoder_has_metaspace(Some(inner))),
+        _ => false,
+    }
+}
+
+fn find_metaspace_anchor(tok: &tokenizers::Tokenizer, vocab_size: u32) -> Option<(u32, String)> {
+    let added = tok.get_added_tokens_decoder();
+    for id in 0..vocab_size.min(4096) {
+        if added.contains_key(&id) {
+            continue;
+        }
+        let Some(raw) = tok.id_to_token(id) else {
+            continue;
+        };
+        if raw.len() == 1
+            && raw.as_bytes()[0].is_ascii_alphanumeric()
+            && let Ok(decoded) = tok.decode(&[id], false)
+            && !decoded.is_empty()
+            && !decoded.contains('\u{FFFD}')
+        {
+            return Some((id, decoded));
+        }
+    }
+    None
+}
+
+fn parse_byte_fallback(raw: &str) -> Option<u8> {
+    let hex = raw.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() == 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn decode_gpt2_byte_level(raw: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for ch in raw.chars() {
+        out.push(gpt2_unicode_to_byte(ch)?);
+    }
+    Some(out)
+}
+
+fn gpt2_unicode_to_byte(ch: char) -> Option<u8> {
+    let code = ch as u32;
+    if (33..=126).contains(&code) || (161..=172).contains(&code) || (174..=255).contains(&code) {
+        return Some(code as u8);
+    }
+    if !(256..324).contains(&code) {
+        return None;
+    }
+    let idx = code - 256;
+    let byte = if idx <= 32 {
+        idx
+    } else if idx <= 66 {
+        127 + (idx - 33)
+    } else {
+        173
+    };
+    Some(byte as u8)
+}
+
+fn is_plain_safe_json_string(piece: &[u8]) -> bool {
+    std::str::from_utf8(piece).is_ok()
+        && piece.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
+struct BuildTrieNode {
+    children: Vec<(u8, usize)>,
+    terminals: Vec<u32>,
+}
+
+fn build_vocab_trie(
+    bytes: &[Vec<u8>],
+    is_special: &[bool],
+) -> (Vec<VocabTrieNode>, Vec<(u8, u32)>, Vec<u32>) {
+    let mut nodes = vec![BuildTrieNode {
+        children: Vec::new(),
+        terminals: Vec::new(),
+    }];
+
+    for (id, piece) in bytes.iter().enumerate() {
+        if is_special[id] || piece.is_empty() {
+            continue;
+        }
+        let mut cur = 0usize;
+        for &byte in piece {
+            let next = match nodes[cur].children.binary_search_by_key(&byte, |(b, _)| *b) {
+                Ok(pos) => nodes[cur].children[pos].1,
+                Err(pos) => {
+                    let next_idx = nodes.len();
+                    nodes.push(BuildTrieNode {
+                        children: Vec::new(),
+                        terminals: Vec::new(),
+                    });
+                    nodes[cur].children.insert(pos, (byte, next_idx));
+                    next_idx
+                }
+            };
+            cur = next;
+        }
+        nodes[cur].terminals.push(id as u32);
+    }
+
+    let mut flat_nodes = Vec::with_capacity(nodes.len());
+    let mut flat_edges = Vec::new();
+    let mut flat_terminals = Vec::new();
+    for node in nodes {
+        let child_start = flat_edges.len() as u32;
+        let child_len = node.children.len() as u16;
+        for (byte, target) in node.children {
+            flat_edges.push((byte, target as u32));
+        }
+        let token_start = flat_terminals.len() as u32;
+        let token_len = node.terminals.len() as u32;
+        flat_terminals.extend_from_slice(&node.terminals);
+        flat_nodes.push(VocabTrieNode {
+            child_start,
+            child_len,
+            token_start,
+            token_len,
+        });
+    }
+    (flat_nodes, flat_edges, flat_terminals)
 }

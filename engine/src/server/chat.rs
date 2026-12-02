@@ -7,24 +7,28 @@ use super::auth::TenantId;
 use super::error::ServerError;
 use super::messages::bad;
 use super::pieces::ReplyParser;
-use super::reply::{RunningJob, collect};
+use super::reply::{RunningJob, collect_with_logprobs};
 use super::reqlog::{RequestLog, default_clock};
-use super::sse;
+use super::sse::{self, SseStreamOptions};
 use super::state::{AppState, EngineEntry, unix_seconds};
 use super::validate::{ChatInput, parse_chat};
-use super::wire::{ChatCompletion, ReplyHead};
+use super::wire::{ChatChoiceSpec, ChatCompletion, ReplyHead, Usage, format_chat_logprobs};
 use crate::EngError;
 use crate::family::executor::GenerationState;
 use crate::family::sampler::{Sampler, SamplingParams};
 use crate::sched::job::Job;
 use crate::sched::worker::SubmitError;
 use crate::tokenizer::toolcall::Start;
-use crate::tokenizer::{IncrementalDecoder, OutputAssembler, PromptBoundaries, ToolSpec};
+use crate::tokenizer::{
+    IncrementalDecoder, OutputAssembler, OutputConstraintKind, PromptBoundaries, ThinkingMode,
+    ThinkingSchema, TokenizerBundle, ToolSpec, compile_output_constraint,
+};
 use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
+use futures::future::try_join_all;
 use std::sync::Arc;
 
 /// The body cap of the contract: 16 MiB.
@@ -33,6 +37,14 @@ pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct Submitted {
     pub(crate) head: ReplyHead,
     pub(crate) running: RunningJob,
+}
+
+pub(crate) struct SubmittedBatch {
+    pub(crate) head: ReplyHead,
+    pub(crate) choices: Vec<RunningJob>,
+    pub(crate) bundle: Arc<TokenizerBundle>,
+    pub(crate) logprobs_enabled: bool,
+    pub(crate) stream_include_usage: bool,
 }
 
 pub(crate) async fn chat(
@@ -59,43 +71,79 @@ pub(super) async fn read_body(body: Body) -> Result<axum::body::Bytes, ServerErr
 async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Response, ServerError> {
     let bytes = read_body(body).await?;
     let input = parse_chat(&bytes)?;
-    // The stream flag is read before `submit` consumes the input. The headers go out at admission.
     let stream = input.stream;
     let mut submitted =
-        submit_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
+        submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
     if stream {
         let keep_alive = state.keep_alive();
-        return Ok(sse::respond(submitted.head, submitted.running, keep_alive));
+        return Ok(sse::respond_many(
+            submitted.head,
+            submitted.choices,
+            SseStreamOptions {
+                bundle: Some(submitted.bundle),
+                logprobs: submitted.logprobs_enabled,
+                include_usage: submitted.stream_include_usage,
+            },
+            keep_alive,
+        ));
     }
-    let (parts, finish, usage) = match collect(&mut submitted.running).await {
+    let collected = try_join_all(submitted.choices.iter_mut().map(collect_with_logprobs)).await;
+    let results = match collected {
         Ok(done) => done,
-        // A failure after the job started carries the work it had done, so a client
-        // can account for the compute a failed request consumed.
         Err(error) => {
-            return Ok(error.into_response_with_usage(&submitted.running.partial_usage()));
+            let partial = submitted
+                .choices
+                .first()
+                .map_or(Usage::new(0, 0, 0), RunningJob::partial_usage);
+            return Ok(error.into_response_with_usage(&partial));
         }
     };
-    let completion = ChatCompletion::new(&submitted.head, parts, finish, usage);
+    let prompt_tokens = results.first().map_or(0, |(_, _, u, _)| u.prompt_tokens());
+    let reused_tokens = results.first().map_or(0, |(_, _, u, _)| u.reused_tokens());
+    let total_completion = results.iter().fold(0u32, |acc, (_, _, u, _)| {
+        acc.saturating_add(u.completion_tokens())
+    });
+    let usage = Usage::new(prompt_tokens, total_completion, reused_tokens);
+    let eos = submitted.bundle.eos_token_ids();
+    let tok = submitted.bundle.tokenizer();
+    let choices = results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (parts, finish, _, raw_lps))| ChatChoiceSpec {
+            index: idx as u32,
+            parts,
+            finish,
+            logprobs: submitted
+                .logprobs_enabled
+                .then(|| format_chat_logprobs(tok, eos, &raw_lps)),
+        })
+        .collect();
+    let completion = ChatCompletion::from_choices(&submitted.head, choices, usage);
     Ok(Json(completion).into_response())
 }
 
-/// The Anthropic route shares this path: its request became a `ChatInput` before it reached here.
+/// The Anthropic and Responses routes share this path: their request became a `ChatInput` before reaching here.
 pub(crate) async fn submit(
     state: &AppState,
     input: ChatInput,
     method: &'static str,
     endpoint: &'static str,
 ) -> Result<Submitted, ServerError> {
-    submit_for_tenant(state, input, method, endpoint, &TenantId::default_tenant()).await
+    let mut batch =
+        submit_many_for_tenant(state, input, method, endpoint, &TenantId::default_tenant()).await?;
+    Ok(Submitted {
+        head: batch.head,
+        running: batch.choices.remove(0),
+    })
 }
 
-async fn submit_for_tenant(
+async fn submit_many_for_tenant(
     state: &AppState,
     input: ChatInput,
     method: &'static str,
     endpoint: &'static str,
     tenant: &TenantId,
-) -> Result<Submitted, ServerError> {
+) -> Result<SubmittedBatch, ServerError> {
     let stream = input.stream;
     let input_session = input.session.clone();
     let entry = state.resolve(
@@ -103,23 +151,19 @@ async fn submit_for_tenant(
         input.engine.as_deref(),
         input.model.as_deref(),
     )?;
-    // The engine entry owns the defaults: the values of its `generation_config.json`. A field
-    // the request set keeps its value, so an explicit temperature 0 stays greedy. Note that
-    // `parse_chat` checked the bounds of the request fields against `SamplingDefaults::CONTRACT`
-    // only, because no engine was resolved yet; this re-resolution, at submit, applies the
-    // defaults of the engine entry that will actually serve the request.
-    let sampling = SamplingParams::from_request(
+    let mut sampling = SamplingParams::from_request(
         input.sampling.temperature,
         input.sampling.top_p,
         input.sampling.top_k,
         &entry.defaults,
     )?;
-    let assembler = OutputAssembler::new(input.stops)?;
+    sampling = sampling.with_penalties(
+        input.sampling.presence_penalty.unwrap_or(0.0),
+        input.sampling.frequency_penalty.unwrap_or(0.0),
+    )?;
     let bundle = Arc::clone(&entry.bundle);
     let (messages, thinking) = (input.messages, input.thinking);
     let template_tools = input.tools.clone();
-    // The flag follows the engine: one that keeps no prefix store gets no boundary, no warm
-    // tokenization and no save or restore call, as when the config turns the flag off.
     let prefix_reuse = entry.prefix_reuse && entry.handle.keeps_prefix_store();
     let warm = std::sync::Arc::clone(&entry.warm);
     let (prompt, boundaries, start) = tokio::task::spawn_blocking(move || {
@@ -191,6 +235,17 @@ async fn submit_for_tenant(
             message: error.to_string(),
         })
     })??;
+    let thinking_enabled = match thinking.mode {
+        ThinkingMode::On => true,
+        ThinkingMode::Off => false,
+        ThinkingMode::Default => match entry.bundle.protocol().thinking {
+            ThinkingSchema::BooleanFlag { default_on }
+            | ThinkingSchema::FlagAndEffort { default_on }
+            | ThinkingSchema::FlagAndMediumBool { default_on } => default_on,
+            ThinkingSchema::EffortSpectrum { default_off } => !default_off,
+            ThinkingSchema::ModelControlled => start == Start::Reasoning,
+        },
+    };
     let reply = ReplyMode::Chat {
         start,
         tools: input.tools,
@@ -199,17 +254,34 @@ async fn submit_for_tenant(
         prompt,
         boundaries,
         sampling,
-        assembler,
+        logit_bias: input.sampling.logit_bias,
+        seed: input.sampling.seed,
+        logprobs_top_k: input.sampling.logprobs_top_k,
+        stops: input.stops,
         max_tokens: input.max_tokens,
         cap_source: input.max_tokens_source,
         stream,
+        stream_include_usage: input.stream_include_usage,
+        n: input.n,
+        constraint: input.constraint,
+        thinking_enabled,
         sample_trace: input.sample_trace,
         reply,
         method,
         endpoint,
         session: input_session,
     };
-    admit_for_tenant(state, &entry, admission, tenant)
+    admit_many_for_tenant(state, &entry, admission, tenant)
+}
+
+pub(crate) fn choice_seed(base_seed: u64, choice_idx: u32) -> u64 {
+    if choice_idx == 0 {
+        return base_seed;
+    }
+    let mut z = base_seed.wrapping_add(u64::from(choice_idx).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// How a reply reads the generated text.
@@ -226,11 +298,18 @@ pub(super) struct Admission {
     pub(super) prompt: Vec<u32>,
     pub(super) boundaries: PromptBoundaries,
     pub(super) sampling: SamplingParams,
-    pub(super) assembler: OutputAssembler,
+    pub(super) logit_bias: Vec<(u32, f32)>,
+    pub(super) seed: Option<u64>,
+    pub(super) logprobs_top_k: Option<u8>,
+    pub(super) stops: Vec<String>,
     pub(super) max_tokens: u32,
     /// Which request field set `max_tokens`, for the request line.
     pub(super) cap_source: &'static str,
     pub(super) stream: bool,
+    pub(super) stream_include_usage: bool,
+    pub(super) n: u32,
+    pub(super) constraint: Option<OutputConstraintKind>,
+    pub(super) thinking_enabled: bool,
     /// Whether the request armed sampler-trace capture (`x-sample-trace`).
     pub(super) sample_trace: bool,
     pub(super) reply: ReplyMode,
@@ -240,39 +319,45 @@ pub(super) struct Admission {
     pub(super) session: Option<String>,
 }
 
-/// Checks the prompt against the context limit and queues the job on the engine of `entry`.
-/// The chat, Anthropic and completion routes all end here.
-pub(super) fn admit(
+/// Checks the prompt against the context limit and queues `n` sibling jobs on the engine of `entry`.
+pub(super) fn admit_many(
     state: &AppState,
     entry: &EngineEntry,
     admission: Admission,
-) -> Result<Submitted, ServerError> {
-    admit_for_tenant(state, entry, admission, &TenantId::default_tenant())
+) -> Result<SubmittedBatch, ServerError> {
+    admit_many_for_tenant(state, entry, admission, &TenantId::default_tenant())
 }
 
-fn admit_for_tenant(
+fn admit_many_for_tenant(
     state: &AppState,
     entry: &EngineEntry,
     admission: Admission,
     tenant: &TenantId,
-) -> Result<Submitted, ServerError> {
+) -> Result<SubmittedBatch, ServerError> {
     let arrived_at = std::time::Instant::now();
     let Admission {
         prompt,
         boundaries,
         sampling,
-        assembler,
+        logit_bias,
+        seed,
+        logprobs_top_k,
+        stops,
         max_tokens: requested_tokens,
         cap_source,
         stream,
+        stream_include_usage,
+        n,
+        constraint,
+        thinking_enabled,
         sample_trace,
         reply,
         method,
         endpoint,
         session,
     } = admission;
+    let n = n.max(1);
     let prompt_tokens = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
-    // From here on, every end of the request writes one line of the request log.
     let mut log = RequestLog::new(
         state.request_log(),
         default_clock(),
@@ -282,9 +367,6 @@ fn admit_for_tenant(
         method,
         endpoint,
     );
-    // The monitor's ring rides the same lines (count_tokens is filtered
-    // out inside the ring, so the count route needs no wiring); the active
-    // board rides the same lifecycle calls the timings come from.
     log.set_ring(state.recent_ring());
     log.set_active(state.active_board());
     if state.nvml_telemetry().is_some() {
@@ -298,15 +380,9 @@ fn admit_for_tenant(
     if let Some(id) = &session {
         log.set_session(id);
     }
-    // The prompt digests and the LCP with this model's previous request: the
-    // server's own view of render stability, independent of the engine store.
     let lcp = state.note_prompt(&entry.model, &prompt);
     log.set_prompt_digests(&prompt, lcp);
     if prompt_tokens >= entry.context_limit {
-        // The wire names the largest prompt this entry admits — one below
-        // the limit the gate compares against — so every statement on the
-        // wire is true and the invariant prompt > limit holds at the
-        // boundary too.
         return Err(failed(
             &mut log,
             EngError::ContextLimit(EngError::prompt_too_long_message(
@@ -315,7 +391,17 @@ fn admit_for_tenant(
             )),
         ));
     }
-    // The executor enforces this limit. The server counts no tokens.
+    let vocab_size = entry.bundle.vocab_size();
+    for &(token_id, _) in &logit_bias {
+        if token_id >= vocab_size {
+            return Err(failed(
+                &mut log,
+                EngError::BadRequest(format!(
+                    "logit_bias token ID {token_id} is outside model vocabulary size {vocab_size}"
+                )),
+            ));
+        }
+    }
     let max_tokens = requested_tokens.min(entry.context_limit - prompt_tokens);
     let head = ReplyHead {
         id: state.next_completion_id(),
@@ -324,60 +410,15 @@ fn admit_for_tenant(
         engine: entry.id.clone(),
     };
     log.set_id(&head.id);
-    let (parser, decoder) = match reply {
-        ReplyMode::Chat { start, tools } => (
-            ReplyParser::for_protocol(start, &tools, &head.call_prefix(), entry.bundle.protocol()),
-            entry.bundle.chat_decoder(),
-        ),
-        ReplyMode::Raw => (
-            ReplyParser::raw(),
-            IncrementalDecoder::new(entry.bundle.tokenizer()),
-        ),
-    };
-    let mut sampler = Sampler::from_entropy(sampling);
-    let mut trace = None;
-    if sample_trace {
-        // Fail closed: the request asked for capture the process forbids.
-        // The refusal is a request error, like an unknown x-thinking value.
-        if !state.sample_trace_enabled() {
-            return Err(failed(
-                &mut log,
-                EngError::BadRequest(
-                    "x-sample-trace requires the server's sample_trace setting".to_owned(),
-                ),
-            ));
-        }
-        // Arm before generation begins — nothing is captured retroactively —
-        // and register in the ring at submit, so in-progress captures count
-        // against its budgets from the first token on. The aligner replays
-        // the batches through the same tokenizer, attaching each position's
-        // piece and raw offset.
-        let params = sampler.params();
-        let buffer = sampler.arm_capture(super::sampler_trace::PER_REQUEST_POSITION_LIMIT);
-        state.register_trace(
-            &head.id,
-            tenant,
-            super::sampler_trace::TraceMeta {
-                model: head.model.clone(),
-                temperature: params.temperature(),
-                top_p: params.top_p(),
-                top_k: params.top_k(),
-            },
-            std::sync::Arc::clone(&buffer),
-        );
-        trace = Some(super::sampler_trace::TraceAligner::new(
-            entry.bundle.tokenizer(),
-            buffer,
+    if sample_trace && !state.sample_trace_enabled() {
+        return Err(failed(
+            &mut log,
+            EngError::BadRequest(
+                "x-sample-trace requires the server's sample_trace setting".to_owned(),
+            ),
         ));
     }
     let prompt_len = prompt.len();
-    let generation = GenerationState::with_sampler(decoder, sampler).with_max_tokens(max_tokens);
-    let (mut job, handle) =
-        Job::new(prompt, generation).map_err(|error| failed(&mut log, error))?;
-    job = job.with_arrived_at(arrived_at);
-    // Inkling's publisher chat template emits no separate `add_generation_prompt` suffix; every
-    // message ends directly at `<|end_message|>`, so the prefix through `prompt_len - 1` is an
-    // exact append-only boundary while leaving the final token to produce logits.
     let tip = boundaries.tip.or_else(|| {
         (entry.prefix_reuse
             && entry.handle.keeps_prefix_store()
@@ -385,42 +426,185 @@ fn admit_for_tenant(
             && entry.bundle.protocol().name == "inkling")
             .then_some(prompt_len - 1)
     });
-    if let Some(boundary) = tip {
-        // The tokenizer returns a boundary inside the prompt, so a refusal here is a defect.
-        job = job.with_prefix_boundary(boundary).map_err(|error| {
-            failed(
-                &mut log,
-                EngError::Backend {
-                    operation: "prefix_boundary",
-                    message: format!("{error:?}"),
-                },
-            )
-        })?;
-        // The tokenizer puts the root inside the tip, so a refusal here is a defect, too.
-        if let Some(root) = boundaries.root {
-            job = job.with_root_boundary(root).map_err(|error| {
-                failed(
-                    &mut log,
-                    EngError::Backend {
-                        operation: "root_boundary",
-                        message: format!("{error:?}"),
-                    },
-                )
-            })?;
+    let chat_start = match &reply {
+        ReplyMode::Chat { start, .. } => *start,
+        ReplyMode::Raw => Start::Content,
+    };
+
+    let mut primary_log = Some(log);
+    let mut queued: Vec<(Job, RunningJob)> = Vec::with_capacity(n as usize);
+    for choice_idx in 0..n {
+        let assembler = match OutputAssembler::new(stops.clone()) {
+            Ok(a) => a,
+            Err(error) => {
+                if let Some(mut l) = primary_log.take() {
+                    return Err(failed(&mut l, error));
+                }
+                return Err(error.into());
+            }
+        };
+        let (parser, decoder) = match &reply {
+            ReplyMode::Chat { start, tools } => (
+                ReplyParser::for_protocol(
+                    *start,
+                    tools,
+                    &head.call_prefix(),
+                    entry.bundle.protocol(),
+                ),
+                entry.bundle.chat_decoder(),
+            ),
+            ReplyMode::Raw => (
+                ReplyParser::raw(),
+                IncrementalDecoder::new(entry.bundle.tokenizer()),
+            ),
+        };
+        let mut sampler = match seed {
+            Some(base) => Sampler::new(sampling, choice_seed(base, choice_idx)),
+            None => Sampler::from_entropy(sampling),
+        };
+        if !logit_bias.is_empty() {
+            sampler = match sampler.with_logit_bias(logit_bias.clone()) {
+                Ok(s) => s,
+                Err(error) => {
+                    if let Some(mut l) = primary_log.take() {
+                        return Err(failed(&mut l, error));
+                    }
+                    return Err(error.into());
+                }
+            };
         }
-        // The line of this request carries the prefix fields; a request without a boundary
-        // keeps the old line byte for byte.
-        log.set_prefix_boundary();
+        if logprobs_top_k.is_some() {
+            sampler = match sampler.with_logprobs(logprobs_top_k) {
+                Ok(s) => s,
+                Err(error) => {
+                    if let Some(mut l) = primary_log.take() {
+                        return Err(failed(&mut l, error));
+                    }
+                    return Err(error.into());
+                }
+            };
+        }
+        if let Some(ref c) = constraint {
+            let ctrl = compile_output_constraint(
+                c,
+                entry.bundle.protocol(),
+                chat_start,
+                thinking_enabled,
+                entry.bundle.tokenizer(),
+                entry.bundle.eos_token_ids(),
+            )
+            .map_err(|err| EngError::BadRequest(err.0));
+            let ctrl = match ctrl {
+                Ok(c) => c,
+                Err(error) => {
+                    if let Some(mut l) = primary_log.take() {
+                        return Err(failed(&mut l, error));
+                    }
+                    return Err(error.into());
+                }
+            };
+            sampler = sampler.with_lazy_grammar(ctrl);
+        }
+        let mut trace = None;
+        if sample_trace && choice_idx == 0 {
+            let params = sampler.params();
+            let buffer = sampler.arm_capture(super::sampler_trace::PER_REQUEST_POSITION_LIMIT);
+            state.register_trace(
+                &head.id,
+                tenant,
+                super::sampler_trace::TraceMeta {
+                    model: head.model.clone(),
+                    temperature: params.temperature(),
+                    top_p: params.top_p(),
+                    top_k: params.top_k(),
+                },
+                std::sync::Arc::clone(&buffer),
+            );
+            trace = Some(super::sampler_trace::TraceAligner::new(
+                entry.bundle.tokenizer(),
+                buffer,
+            ));
+        }
+        let generation =
+            GenerationState::with_sampler(decoder, sampler).with_max_tokens(max_tokens);
+        let (mut job, handle) = match Job::new(prompt.clone(), generation) {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let Some(mut l) = primary_log.take() {
+                    return Err(failed(&mut l, error));
+                }
+                return Err(error.into());
+            }
+        };
+        job = job.with_arrived_at(arrived_at);
+        if let Some(boundary) = tip {
+            job = match job.with_prefix_boundary(boundary) {
+                Ok(j) => j,
+                Err(error) => {
+                    let wrapped = EngError::Backend {
+                        operation: "prefix_boundary",
+                        message: format!("{error:?}"),
+                    };
+                    if let Some(mut l) = primary_log.take() {
+                        return Err(failed(&mut l, wrapped));
+                    }
+                    return Err(wrapped.into());
+                }
+            };
+            if let Some(root) = boundaries.root {
+                job = match job.with_root_boundary(root) {
+                    Ok(j) => j,
+                    Err(error) => {
+                        let wrapped = EngError::Backend {
+                            operation: "root_boundary",
+                            message: format!("{error:?}"),
+                        };
+                        if let Some(mut l) = primary_log.take() {
+                            return Err(failed(&mut l, wrapped));
+                        }
+                        return Err(wrapped.into());
+                    }
+                };
+            }
+        }
+        let choice_log = primary_log.take().unwrap_or_else(|| {
+            RequestLog::new(
+                Arc::new(std::sync::Mutex::new(std::io::sink())),
+                default_clock(),
+                &entry.model,
+                stream,
+                prompt_tokens,
+                method,
+                endpoint,
+            )
+        });
+        let running = RunningJob::new(handle, assembler, parser, prompt_tokens, choice_log, trace);
+        queued.push((job, running));
     }
-    entry
-        .handle
-        .try_submit(job)
-        .map_err(refusal)
-        .map_err(|error| failed(&mut log, error))?;
-    log.admit();
-    Ok(Submitted {
+
+    let mut choices = Vec::with_capacity(queued.len());
+    for (idx, (job, mut running)) in queued.into_iter().enumerate() {
+        if let Err(err) = entry.handle.try_submit(job) {
+            let server_err = refusal(err);
+            if idx == 0 {
+                running.log.fail(&server_err, 0);
+            }
+            drop(choices);
+            return Err(server_err);
+        }
+        if tip.is_some() {
+            running.log.set_prefix_boundary();
+        }
+        running.log.admit();
+        choices.push(running);
+    }
+
+    Ok(SubmittedBatch {
         head,
-        running: RunningJob::new(handle, assembler, parser, prompt_tokens, log, trace),
+        choices,
+        bundle: Arc::clone(&entry.bundle),
+        logprobs_enabled: logprobs_top_k.is_some(),
+        stream_include_usage,
     })
 }
 
@@ -1581,5 +1765,169 @@ mod tests {
         let (status, again) = post(&app, &request(json!({}))).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_schema("BackendError", &again);
+    }
+
+    #[tokio::test]
+    async fn seed_penalties_logit_bias_logprobs_and_n_work_end_to_end() {
+        let engine = testkit::logit_engine(258, |_pos, _hist| {
+            let mut logits = vec![-20.0f32; 258];
+            logits[b'a' as usize] = 3.0;
+            logits[b'b' as usize] = 2.5;
+            logits[b'c' as usize] = 2.0;
+            logits[b'd' as usize] = 1.5;
+            logits
+        });
+        let router = app(&engine, 4_096);
+
+        // Deterministic seed reproducibility across repeated requests:
+        let req = request(json!({
+            "temperature": 0.9,
+            "top_k": 4,
+            "max_tokens": 5,
+            "seed": 4242,
+            "logprobs": true,
+            "top_logprobs": 3
+        }));
+        let (s1, r1) = post(&router, &req).await;
+        let (s2, r2) = post(&router, &req).await;
+        assert_eq!(s1, StatusCode::OK, "{r1}");
+        assert_eq!(s2, StatusCode::OK, "{r2}");
+        assert_schema("ChatCompletion", &r1);
+        assert_eq!(
+            r1["choices"][0]["message"]["content"],
+            r2["choices"][0]["message"]["content"]
+        );
+        let lps = r1["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .expect("logprobs content");
+        assert_eq!(lps.len(), 5);
+        for item in lps {
+            assert_eq!(item["top_logprobs"].as_array().unwrap().len(), 3);
+        }
+
+        // n: 3 produces 3 choices, choice 0 matches n=1 for same seed, completion_tokens sums all 3:
+        let req_n = request(json!({
+            "temperature": 0.9,
+            "top_k": 4,
+            "max_tokens": 5,
+            "seed": 4242,
+            "n": 3
+        }));
+        let (sn, rn) = post(&router, &req_n).await;
+        assert_eq!(sn, StatusCode::OK, "{rn}");
+        assert_schema("ChatCompletion", &rn);
+        assert_eq!(rn["choices"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            rn["choices"][0]["message"]["content"],
+            r1["choices"][0]["message"]["content"]
+        );
+        assert_eq!(rn["usage"]["completion_tokens"], 15);
+
+        // logit_bias + presence/frequency penalty:
+        let bias_force = request(json!({
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "logit_bias": {"122": 30.0}
+        }));
+        let (sb_ok, rb_ok) = post(&router, &bias_force).await;
+        assert_eq!(sb_ok, StatusCode::OK, "{rb_ok}");
+        assert_eq!(rb_ok["choices"][0]["message"]["content"], "z");
+
+        let pen_req = request(json!({
+            "temperature": 0.0,
+            "max_tokens": 2,
+            "presence_penalty": 2.0,
+            "frequency_penalty": 2.0
+        }));
+        let (sp, rp) = post(&router, &pen_req).await;
+        assert_eq!(sp, StatusCode::OK, "{rp}");
+        // 'a' (3.0) wins token 0, then drops to 3.0 - 4.0 = -1.0 so 'b' (2.5) wins token 1!
+        assert_eq!(rp["choices"][0]["message"]["content"], "ab");
+
+        // Out-of-vocab logit_bias returns 400:
+        let bad_bias = request(json!({"logit_bias": {"258": 5.0}}));
+        let (sb, _) = post(&router, &bad_bias).await;
+        assert_eq!(sb, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn constrained_json_schema_and_forced_tool_choice_succeed_end_to_end() {
+        // Model prefers prose 'X' overwhelmingly, so only grammar masking guides exact JSON & tool calls!
+        let target_json = br#"{"a":7,"b":"ok"}"#;
+        let target_call = b"<tool_call>\n<function=add>\n<parameter=a>\n7\n</parameter>\n</function>\n</tool_call>";
+        let engine = testkit::logit_engine(258, move |_pos, hist| {
+            let mut logits = vec![-20.0f32; 258];
+            logits[b'X' as usize] = 50.0; // illegal in both JSON and <tool_call>!
+            let emitted: Vec<u8> = hist.iter().filter_map(|&t| u8::try_from(t).ok()).collect();
+            for seq in [&target_json[..], &target_call[..]] {
+                if let Some(pos) = (1..=seq.len())
+                    .rev()
+                    .find(|&k| emitted.ends_with(&seq[..k]))
+                {
+                    if let Some(&next_b) = seq.get(pos) {
+                        logits[next_b as usize] = 10.0;
+                    } else {
+                        logits[testkit::EOS as usize] = 10.0;
+                    }
+                }
+            }
+            logits[b'{' as usize] = 5.0;
+            logits[b'<' as usize] = 5.0;
+            logits
+        });
+        let router = app(&engine, 4_096);
+
+        let schema_req = request(json!({
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "pair",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "const": 7 }, "b": { "const": "ok" } },
+                        "required": ["a", "b"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }));
+        let (s_json, r_json) = post(&router, &schema_req).await;
+        assert_eq!(s_json, StatusCode::OK, "{r_json}");
+        assert_eq!(
+            r_json["choices"][0]["message"]["content"],
+            r#"{"a":7,"b":"ok"}"#
+        );
+        assert_eq!(r_json["choices"][0]["finish_reason"], "stop");
+
+        let tool_req = request(json!({
+            "temperature": 0.0,
+            "max_tokens": 96,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "add",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "a": { "type": "integer" } },
+                        "required": ["a"],
+                        "additionalProperties": false
+                    }
+                }
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "add"}}
+        }));
+        let (s_tool, r_tool) = post(&router, &tool_req).await;
+        assert_eq!(s_tool, StatusCode::OK, "{r_tool}");
+        assert_eq!(r_tool["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            r_tool["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "add"
+        );
+        assert_eq!(
+            r_tool["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"a":7}"#
+        );
     }
 }

@@ -316,7 +316,11 @@ impl Tail {
 /// `1..=20`) or the top-20 shortlist with softmax-mass certificate (for open-vocabulary `top_k == 0`
 /// with a finite positive f32 inverse temperature).
 pub(crate) fn can_shortlist_sample(sampler: &Sampler) -> bool {
-    if sampler.capture_armed() || sampler.is_greedy() {
+    if sampler.capture_armed()
+        || sampler.is_greedy()
+        || sampler.has_logits_modifiers()
+        || sampler.wants_logprobs()
+    {
         return false;
     }
     let params = sampler.params();

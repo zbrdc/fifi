@@ -731,3 +731,95 @@ fn a_wrong_row_count_is_an_outer_error() {
     let (mut ga, mut gb) = (generation(5), generation(5));
     assert!(decode_window(&mut family, &mut [&mut a, &mut b], &mut [&mut ga, &mut gb]).is_err());
 }
+
+#[test]
+fn seeded_modified_window_matches_solo_reordered_and_cancelled() {
+    let make_gen = |seed: u64, limit: u32| {
+        let params = SamplingParams::new(0.85, 0.95, 6)
+            .unwrap()
+            .with_penalties(0.4, 0.5)
+            .unwrap();
+        let sampler = Sampler::new(params, seed)
+            .with_logit_bias(vec![(1, 0.6)])
+            .unwrap();
+        GenerationState::with_sampler(IncrementalDecoder::new(&tokenizer()), sampler)
+            .with_max_tokens(limit)
+    };
+    let run_solo = |prompt: &[u32], seed: u64, limit: u32| {
+        let mut family = Rows::new(1);
+        family.device_draw = true;
+        let mut st = session(&mut family, prompt);
+        let mut gen_state = make_gen(seed, limit);
+        let mut tokens: Vec<u32> = Vec::new();
+        loop {
+            let batch = family.decode(&mut st, &mut gen_state).unwrap();
+            tokens.extend(&batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            family.drawn_calls, 0,
+            "penalties/bias must bypass device draw"
+        );
+        tokens
+    };
+    let run_window = |items: &[(&[u32], u64)], limit: u32, cancel_idx: Option<usize>| {
+        let mut family = Rows::new(8);
+        family.device_draw = true;
+        let mut sessions: Vec<RowSession> =
+            items.iter().map(|(p, _)| session(&mut family, p)).collect();
+        let mut gens: Vec<GenerationState> =
+            items.iter().map(|(_, s)| make_gen(*s, limit)).collect();
+        let mut tokens: Vec<Vec<u32>> = vec![Vec::new(); items.len()];
+        let mut live: Vec<usize> = (0..items.len()).collect();
+        let mut step = 0usize;
+        while !live.is_empty() {
+            let mut rows: Vec<&mut RowSession> = Vec::new();
+            let mut row_gens: Vec<&mut GenerationState> = Vec::new();
+            for (idx, (s, g)) in sessions.iter_mut().zip(gens.iter_mut()).enumerate() {
+                if live.contains(&idx) {
+                    rows.push(s);
+                    row_gens.push(g);
+                }
+            }
+            let batches = decode_window(&mut family, &mut rows, &mut row_gens).unwrap();
+            let mut next_live = Vec::new();
+            for (&idx, batch) in live.iter().zip(batches) {
+                let batch = batch.unwrap();
+                tokens[idx].extend(&batch.tokens);
+                if batch.finish.is_none() {
+                    next_live.push(idx);
+                }
+            }
+            step += 1;
+            if step == 1
+                && let Some(cancel) = cancel_idx
+            {
+                gens[cancel].cancel.store(true, Ordering::SeqCst);
+            }
+            live = next_live;
+        }
+        assert_eq!(
+            family.drawn_calls, 0,
+            "window with penalties/bias must bypass device draw"
+        );
+        tokens
+    };
+
+    let p0: &[u32] = &[1, 2, 3];
+    let p1: &[u32] = &[4, 5];
+    let p2: &[u32] = &[6, 7];
+    let solo0 = run_solo(p0, 101, 6);
+    let solo2 = run_solo(p2, 303, 6);
+    let batched = run_window(&[(p0, 101), (p1, 202), (p2, 303)], 6, None);
+    let reordered = run_window(&[(p2, 303), (p1, 202), (p0, 101)], 6, None);
+    let cancelled = run_window(&[(p0, 101), (p1, 202), (p2, 303)], 6, Some(1));
+    assert_eq!(batched[0], solo0);
+    assert_eq!(batched[2], solo2);
+    assert_eq!(reordered[2], solo0);
+    assert_eq!(reordered[0], solo2);
+    assert_eq!(cancelled[0], solo0);
+    assert_eq!(cancelled[2], solo2);
+    assert!(cancelled[1].len() < 6);
+}

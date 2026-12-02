@@ -217,12 +217,23 @@ pub(super) fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, Server
 }
 
 /// Returns true when the choice is `none`, which disables the tools.
-pub(super) fn parse_tool_choice(value: Option<&Value>) -> Result<bool, ServerError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+pub(super) fn parse_tool_choice_mode(
+    value: Option<&Value>,
+) -> Result<ParsedToolChoice, ServerError> {
     match value {
-        None => Ok(false),
+        None | Some(Value::Null) => Ok(ParsedToolChoice::Auto),
         Some(Value::String(choice)) => match choice.as_str() {
-            "none" => Ok(true),
-            "auto" | "required" => Ok(false),
+            "none" => Ok(ParsedToolChoice::None),
+            "auto" => Ok(ParsedToolChoice::Auto),
+            "required" => Ok(ParsedToolChoice::Required),
             _ => Err(bad(
                 "tool_choice must be none, auto, required, or a function object",
             )),
@@ -235,12 +246,21 @@ pub(super) fn parse_tool_choice(value: Option<&Value>) -> Result<bool, ServerErr
                 .get("function")
                 .and_then(Value::as_object)
                 .ok_or_else(|| bad("tool_choice.function must be an object"))?;
-            required_string(function, "name", "tool_choice.function.")?;
-            Ok(false)
+            let name = required_string(function, "name", "tool_choice.function.")?;
+            Ok(ParsedToolChoice::Named(name))
         }
         Some(_) => Err(bad(
             "tool_choice must be none, auto, required, or a function object",
         )),
+    }
+}
+
+pub(super) fn parse_tool_choice(value: Option<&Value>) -> Result<bool, ServerError> {
+    match parse_tool_choice_mode(value)? {
+        ParsedToolChoice::None => Ok(true),
+        ParsedToolChoice::Auto | ParsedToolChoice::Required | ParsedToolChoice::Named(_) => {
+            Ok(false)
+        }
     }
 }
 

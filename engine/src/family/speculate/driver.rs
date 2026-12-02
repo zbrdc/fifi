@@ -561,9 +561,7 @@ impl<D: Drafter> Speculator<D> {
             ring.begin_verify_rows(base_pos, &inputs)?;
         }
         let verify_start = Instant::now();
-        let greedy_fast = generation.sampler.is_greedy()
-            && !generation.sampler.capture_armed()
-            && !self.exact_rejection;
+        let greedy_fast = generation.sampler.allows_device_greedy() && !self.exact_rejection;
         let run_res = if greedy_fast {
             model.run_window_greedy(&inputs, limits.sampler_vocab)
         } else {
@@ -680,6 +678,7 @@ impl<D: Drafter> Speculator<D> {
         limits: &Limits<'_>,
     ) -> Result<Accepted> {
         if self.exact_rejection
+            && !generation.sampler.blocks_device_draw()
             && let Some(first_logits) = model.row_logits(0, limits.sampler_vocab)?
         {
             let params = generation.sampler.params();

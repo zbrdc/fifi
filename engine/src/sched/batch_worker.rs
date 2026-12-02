@@ -2448,6 +2448,9 @@ fn work_loop<E: ExecutorOps>(
                 // served margin rides the slot usage from the window that drew it.
                 slot.usage.first_token_margin = slot.job.generation.sampler.first_top2_margin();
                 slot.finished = batch.finish.is_some();
+                if !batch.tokens.is_empty() {
+                    slot.job.generation.flush_logprobs();
+                }
                 if !send_data(&slot.job.events, JobEvent::Batch(batch)) {
                     slot.job.generation.cancel.store(true, Ordering::SeqCst);
                     slot.slow = true;

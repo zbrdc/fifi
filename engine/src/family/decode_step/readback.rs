@@ -32,7 +32,9 @@ pub(crate) fn device_sampling_supported(
     sync_each: bool,
     vocab_matches: bool,
 ) -> bool {
-    vocab_matches && (params.is_greedy() || (!sync_each && (1..=20).contains(&params.top_k())))
+    !params.has_penalties()
+        && vocab_matches
+        && (params.is_greedy() || (!sync_each && (1..=20).contains(&params.top_k())))
 }
 
 /// The open-vocabulary draw (`top_k` 0 at a positive temperature) rides the same device
@@ -43,7 +45,11 @@ pub(crate) fn device_open_supported(
     sync_each: bool,
     vocab_matches: bool,
 ) -> bool {
-    vocab_matches && !sync_each && !params.is_greedy() && params.top_k() == 0
+    !params.has_penalties()
+        && vocab_matches
+        && !sync_each
+        && !params.is_greedy()
+        && params.top_k() == 0
 }
 const HOST_WRITES_PER_TOKEN: u32 = 1;
 

@@ -27,7 +27,7 @@ use crate::EngError;
 use crate::checkpoint_json::UniqueValue;
 use crate::tokenizer::{ConstraintError, GrammarPhase, LazyGrammarController};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Read};
@@ -41,6 +41,18 @@ pub(crate) const DEFAULT_TOP_P: f64 = 1.0;
 /// The contract maximum for `temperature` (the canonical request encoding of `kernels/sample_canon`
 /// names the same bound; a unit test pins the two together until they share one definition).
 pub(crate) const MAX_TEMPERATURE: f64 = 2.0;
+
+/// Contract bounds for `presence_penalty` and `frequency_penalty`.
+pub(crate) const MIN_PENALTY: f64 = -2.0;
+pub(crate) const MAX_PENALTY: f64 = 2.0;
+
+/// Contract bounds for `logit_bias` values.
+pub(crate) const MIN_LOGIT_BIAS: f64 = -100.0;
+pub(crate) const MAX_LOGIT_BIAS: f64 = 100.0;
+
+/// Maximum top-k alternatives returned for per-token `logprobs`.
+pub(crate) const MAX_CHAT_TOP_LOGPROBS: u8 = 20;
+pub(crate) const MAX_COMPLETION_LOGPROBS: u8 = 5;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 
@@ -270,6 +282,8 @@ pub(crate) struct SamplingParams {
     temperature: f64,
     top_p: f64,
     top_k: u32,
+    presence_penalty: f64,
+    frequency_penalty: f64,
 }
 
 impl SamplingParams {
@@ -288,6 +302,8 @@ impl SamplingParams {
             temperature,
             top_p,
             top_k,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         })
     }
 
@@ -296,7 +312,45 @@ impl SamplingParams {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         }
+    }
+
+    /// Attaches `presence_penalty` and `frequency_penalty` (each finite in `[-2.0, 2.0]`).
+    pub(crate) fn with_penalties(
+        mut self,
+        presence_penalty: f64,
+        frequency_penalty: f64,
+    ) -> Result<Self, EngError> {
+        if !presence_penalty.is_finite() || !(MIN_PENALTY..=MAX_PENALTY).contains(&presence_penalty)
+        {
+            return Err(EngError::BadRequest(format!(
+                "presence_penalty must be between -2 and 2, got {presence_penalty}"
+            )));
+        }
+        if !frequency_penalty.is_finite()
+            || !(MIN_PENALTY..=MAX_PENALTY).contains(&frequency_penalty)
+        {
+            return Err(EngError::BadRequest(format!(
+                "frequency_penalty must be between -2 and 2, got {frequency_penalty}"
+            )));
+        }
+        self.presence_penalty = presence_penalty;
+        self.frequency_penalty = frequency_penalty;
+        Ok(self)
+    }
+
+    pub(crate) fn presence_penalty(&self) -> f64 {
+        self.presence_penalty
+    }
+
+    pub(crate) fn frequency_penalty(&self) -> f64 {
+        self.frequency_penalty
+    }
+
+    pub(crate) fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
     }
 
     /// Builds the settings of a request. An absent field takes its default from `defaults`:
@@ -513,12 +567,38 @@ impl CaptureBuffer {
 
 pub(crate) type CaptureHandle = std::sync::Arc<std::sync::Mutex<CaptureBuffer>>;
 
+/// Per-token log probability record emitted when `logprobs` is requested on a request.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TokenLogprob {
+    pub(crate) token_id: u32,
+    pub(crate) logprob: f32,
+    pub(crate) top_logprobs: Vec<(u32, f32)>,
+}
+
+#[derive(Clone, Debug)]
+struct SamplerSnapshot {
+    token_counts: BTreeMap<u32, u32>,
+    pending_logprobs_len: usize,
+    first_top2_margin: Option<f32>,
+    rng_state: u64,
+}
+
 pub(crate) struct Sampler {
     params: SamplingParams,
     capture: Option<CaptureHandle>,
     /// Optional per-request lazy grammar controller (`None` for unconstrained requests, keeping
     /// zero allocation and zero overhead on the default path).
     grammar: Option<LazyGrammarController>,
+    /// Sorted deduplicated `(token_id, bias)` pairs clamped to `[-100.0, 100.0]`.
+    logit_bias: Vec<(u32, f32)>,
+    /// Per-request generated token counts (excluding prompt/cached prefix tokens).
+    token_counts: BTreeMap<u32, u32>,
+    /// `Some(top_k)` (`0..=20`) when per-token logprobs must be recorded.
+    logprobs_top_k: Option<u8>,
+    /// Logprobs captured for drawn tokens since the last batch flush; rolled back if rejected.
+    pending_logprobs: Vec<TokenLogprob>,
+    /// Checkpoints pushed during speculative verification rounds.
+    checkpoints: Vec<SamplerSnapshot>,
     /// The top-two logit margin of this sampler's first draw (log-only): the raw row gap
     /// before temperature, top-k and top-p. `None` until the first `sample` succeeds,
     /// `Some(top1 - top2)` from that draw alone afterwards. One sampler belongs to one
@@ -536,10 +616,44 @@ impl Sampler {
             params,
             capture: None,
             grammar: None,
+            logit_bias: Vec::new(),
+            token_counts: BTreeMap::new(),
+            logprobs_top_k: None,
+            pending_logprobs: Vec::new(),
+            checkpoints: Vec::new(),
             first_top2_margin: None,
             seed,
             rng: SplitMix64::new(seed),
         }
+    }
+
+    /// Attaches a sorted/validated `logit_bias` table (`token_id -> [-100.0, 100.0]`).
+    pub(crate) fn with_logit_bias(mut self, entries: Vec<(u32, f32)>) -> Result<Self, EngError> {
+        let mut map = BTreeMap::new();
+        for (id, bias) in entries {
+            if !bias.is_finite() || !(MIN_LOGIT_BIAS as f32..=MAX_LOGIT_BIAS as f32).contains(&bias)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "logit_bias for token {id} must be between -100 and 100, got {bias}"
+                )));
+            }
+            map.insert(id, bias);
+        }
+        self.logit_bias = map.into_iter().collect();
+        Ok(self)
+    }
+
+    /// Configures per-token `logprobs` capture (`Some(top_k)` in `0..=20`).
+    pub(crate) fn with_logprobs(mut self, top_k: Option<u8>) -> Result<Self, EngError> {
+        if let Some(k) = top_k
+            && k > MAX_CHAT_TOP_LOGPROBS
+        {
+            return Err(EngError::BadRequest(format!(
+                "top_logprobs must be between 0 and {MAX_CHAT_TOP_LOGPROBS}, got {k}"
+            )));
+        }
+        self.logprobs_top_k = top_k;
+        Ok(self)
     }
 
     /// Attaches an opt-in lazy grammar controller to this sampler.
@@ -551,6 +665,34 @@ impl Sampler {
     /// Replaces or clears the attached lazy grammar controller.
     pub(crate) fn set_lazy_grammar(&mut self, controller: Option<LazyGrammarController>) {
         self.grammar = controller;
+    }
+
+    /// Whether this request carries logit modifiers (penalties or `logit_bias`).
+    pub(crate) fn has_logits_modifiers(&self) -> bool {
+        self.params.has_penalties() || !self.logit_bias.is_empty()
+    }
+
+    /// Whether this request captures per-token `logprobs`.
+    pub(crate) fn wants_logprobs(&self) -> bool {
+        self.logprobs_top_k.is_some()
+    }
+
+    /// Whether device-only draw paths must stand down and hand logits to host `Sampler::sample`.
+    pub(crate) fn blocks_device_draw(&self) -> bool {
+        self.capture.is_some()
+            || self.is_constrained()
+            || self.has_logits_modifiers()
+            || self.wants_logprobs()
+    }
+
+    /// Whether greedy device shortcuts without host readback are sound for this sampler.
+    pub(crate) fn allows_device_greedy(&self) -> bool {
+        self.params.is_greedy() && !self.blocks_device_draw()
+    }
+
+    /// Drains pending captured logprobs for committed tokens in emission order.
+    pub(crate) fn take_logprobs(&mut self) -> Vec<TokenLogprob> {
+        std::mem::take(&mut self.pending_logprobs)
     }
 
     /// Whether this request carries a grammar constraint (including while waiting for a lazy
@@ -572,6 +714,45 @@ impl Sampler {
         self.grammar.as_ref().map(LazyGrammarController::phase)
     }
 
+    /// Pushes a speculative verification rollback checkpoint for both grammar and sampler state
+    /// (generated token frequencies, pending logprobs, margin, RNG state).
+    pub(crate) fn checkpoint_state(&mut self) -> Result<usize, EngError> {
+        if let Some(ctrl) = self.grammar.as_mut() {
+            ctrl.checkpoint().map_err(grammar_err)?;
+        }
+        self.checkpoints.push(SamplerSnapshot {
+            token_counts: self.token_counts.clone(),
+            pending_logprobs_len: self.pending_logprobs.len(),
+            first_top2_margin: self.first_top2_margin,
+            rng_state: self.rng.state,
+        });
+        Ok(self.checkpoints.len())
+    }
+
+    /// Rolls back `depth` speculative checkpoints pushed via [`Self::checkpoint_state`].
+    pub(crate) fn rollback_state(&mut self, depth: usize) -> Result<(), EngError> {
+        if depth == 0 {
+            return Ok(());
+        }
+        if depth > self.checkpoints.len() {
+            return Err(EngError::BadRequest(format!(
+                "sampler rollback depth {depth} exceeds checkpoint depth {}",
+                self.checkpoints.len()
+            )));
+        }
+        if let Some(ctrl) = self.grammar.as_mut() {
+            ctrl.rollback(depth).map_err(grammar_err)?;
+        }
+        let target = self.checkpoints.len() - depth;
+        let snap = self.checkpoints[target].clone();
+        self.checkpoints.truncate(target);
+        self.token_counts = snap.token_counts;
+        self.pending_logprobs.truncate(snap.pending_logprobs_len);
+        self.first_top2_margin = snap.first_top2_margin;
+        self.rng.state = snap.rng_state;
+        Ok(())
+    }
+
     /// Pushes a speculative verification rollback checkpoint onto the grammar controller,
     /// returning the new checkpoint stack depth (`0` when unconstrained).
     pub(crate) fn checkpoint_grammar(&mut self) -> Result<usize, EngError> {
@@ -579,6 +760,12 @@ impl Sampler {
             return Ok(0);
         };
         ctrl.checkpoint().map_err(grammar_err)?;
+        self.checkpoints.push(SamplerSnapshot {
+            token_counts: self.token_counts.clone(),
+            pending_logprobs_len: self.pending_logprobs.len(),
+            first_top2_margin: self.first_top2_margin,
+            rng_state: self.rng.state,
+        });
         Ok(ctrl.checkpoint_depth())
     }
 
@@ -592,11 +779,22 @@ impl Sampler {
                 "cannot roll back grammar checkpoints on an unconstrained sampler".to_owned(),
             ));
         };
-        ctrl.rollback(depth).map_err(grammar_err)
+        ctrl.rollback(depth).map_err(grammar_err)?;
+        if depth > 0 && depth <= self.checkpoints.len() {
+            let target = self.checkpoints.len() - depth;
+            let snap = self.checkpoints[target].clone();
+            self.checkpoints.truncate(target);
+            self.token_counts = snap.token_counts;
+            self.pending_logprobs.truncate(snap.pending_logprobs_len);
+            self.first_top2_margin = snap.first_top2_margin;
+            self.rng.state = snap.rng_state;
+        }
+        Ok(())
     }
 
     /// Clears saved speculative checkpoints after a verification round commits.
     pub(crate) fn clear_grammar_checkpoints(&mut self) {
+        self.checkpoints.clear();
         if let Some(ctrl) = self.grammar.as_mut() {
             ctrl.clear_checkpoints();
         }
@@ -605,6 +803,9 @@ impl Sampler {
     /// Advances the attached lazy grammar controller with a token emitted outside `Sampler::sample`
     /// (such as a pre-trigger device greedy or shortlist pick).
     pub(crate) fn observe_external_token(&mut self, token: u32) -> Result<(), EngError> {
+        if self.params.has_penalties() {
+            *self.token_counts.entry(token).or_insert(0) += 1;
+        }
         let Some(ctrl) = self.grammar.as_mut() else {
             return Ok(());
         };
@@ -662,43 +863,79 @@ impl Sampler {
     /// while active phases mask disallowed logits to `-inf` before sampling and advance the
     /// controller with the picked token.
     pub(crate) fn sample(&mut self, logits: &[f32]) -> Result<u32, EngError> {
-        if self.grammar.is_none() {
-            let token = self.sample_unmasked(logits)?;
-            // Latch the request's first-decode margin after the row proved valid (empty or
-            // non-finite rows fail above and leave the latch untouched).
-            if self.first_top2_margin.is_none() {
-                self.first_top2_margin = top2_margin(logits);
-            }
-            return Ok(token);
-        }
-
         check_logits(logits)?;
-        let mask = self
-            .grammar
-            .as_mut()
-            .expect("checked Some above")
-            .next_bitmask()
-            .map_err(grammar_err)?;
-        let token = match mask {
-            None => self.sample_unmasked(logits)?,
-            Some(bitmask) => {
-                let mut masked = logits.to_vec();
-                bitmask.apply_to_logits(&mut masked);
-                if masked.len() > bitmask.vocab {
-                    masked[bitmask.vocab..].fill(f32::NEG_INFINITY);
-                }
-                self.sample_masked(&masked)?
-            }
+        let has_modifiers = self.has_logits_modifiers();
+        let bitmask = match self.grammar.as_mut() {
+            Some(ctrl) => ctrl.next_bitmask().map_err(grammar_err)?,
+            None => None,
         };
+
+        let token = if !has_modifiers && bitmask.is_none() {
+            let tok = self.sample_unmasked(logits)?;
+            if let Some(top_k) = self.logprobs_top_k {
+                self.pending_logprobs
+                    .push(compute_token_logprob(logits, tok, top_k));
+            }
+            tok
+        } else {
+            let mut working = logits.to_vec();
+            if has_modifiers {
+                self.apply_modifiers(&mut working);
+            }
+            let tok = match bitmask {
+                Some(mask) => {
+                    mask.apply_to_logits(&mut working);
+                    if working.len() > mask.vocab {
+                        working[mask.vocab..].fill(f32::NEG_INFINITY);
+                    }
+                    self.sample_masked(&working)?
+                }
+                None => self.sample_unmasked(&working)?,
+            };
+            if let Some(top_k) = self.logprobs_top_k {
+                self.pending_logprobs
+                    .push(compute_token_logprob(&working, tok, top_k));
+            }
+            tok
+        };
+
+        // Latch the request's first-decode margin after the row proved valid (empty or
+        // non-finite rows fail above and leave the latch untouched).
         if self.first_top2_margin.is_none() {
             self.first_top2_margin = top2_margin(logits);
         }
-        self.grammar
-            .as_mut()
-            .expect("checked Some above")
-            .accept_token(token)
-            .map_err(grammar_err)?;
+        if let Some(ctrl) = self.grammar.as_mut()
+            && let Err(err) = ctrl.accept_token(token)
+        {
+            if self.logprobs_top_k.is_some() {
+                self.pending_logprobs.pop();
+            }
+            return Err(grammar_err(err));
+        }
+        if self.params.has_penalties() {
+            *self.token_counts.entry(token).or_insert(0) += 1;
+        }
         Ok(token)
+    }
+
+    fn apply_modifiers(&self, logits: &mut [f32]) {
+        for &(tok, bias) in &self.logit_bias {
+            if let Some(slot) = logits.get_mut(tok as usize) {
+                *slot = (*slot + bias).clamp(-f32::MAX, f32::MAX);
+            }
+        }
+        if self.params.has_penalties() {
+            for (&tok, &count) in &self.token_counts {
+                if count == 0 {
+                    continue;
+                }
+                if let Some(slot) = logits.get_mut(tok as usize) {
+                    let penalty = (self.params.frequency_penalty * f64::from(count)
+                        + self.params.presence_penalty) as f32;
+                    *slot = (*slot - penalty).clamp(-f32::MAX, f32::MAX);
+                }
+            }
+        }
     }
 
     fn sample_unmasked(&mut self, logits: &[f32]) -> Result<u32, EngError> {
@@ -930,6 +1167,8 @@ impl Sampler {
     pub(crate) fn open_draw_on_device(&self) -> bool {
         self.capture.is_none()
             && !self.is_grammar_mask_active()
+            && !self.has_logits_modifiers()
+            && !self.wants_logprobs()
             && !self.params.is_greedy()
             && self.params.top_k == 0
     }
@@ -1199,6 +1438,78 @@ fn pick_row_masked(
 
 fn grammar_err(err: ConstraintError) -> EngError {
     EngError::BadRequest(format!("grammar constraint: {err}"))
+}
+
+fn compute_token_logprob(logits: &[f32], chosen: u32, top_k: u8) -> TokenLogprob {
+    let mut max_val = f64::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() {
+            let fv = f64::from(v);
+            if fv > max_val {
+                max_val = fv;
+            }
+        }
+    }
+    if !max_val.is_finite() {
+        return TokenLogprob {
+            token_id: chosen,
+            logprob: 0.0,
+            top_logprobs: Vec::new(),
+        };
+    }
+    let mut sum_exp = 0.0_f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum_exp += (f64::from(v) - max_val).exp();
+        }
+    }
+    let log_z = max_val + sum_exp.ln();
+    let chosen_val = logits
+        .get(chosen as usize)
+        .copied()
+        .unwrap_or(f32::NEG_INFINITY);
+    let chosen_lp = if chosen_val.is_finite() {
+        (f64::from(chosen_val) - log_z) as f32
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    let k = (top_k as usize).min(logits.len());
+    let mut top_logprobs = Vec::new();
+    if k > 0 {
+        let mut heap: BinaryHeap<Entry> = BinaryHeap::with_capacity(k);
+        for (idx, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let cand = Entry {
+                index: idx as u32,
+                logit: v,
+            };
+            if heap.len() < k {
+                heap.push(cand);
+            } else if heap
+                .peek()
+                .copied()
+                .is_some_and(|worst| compare_ranked(&cand.pair(), &worst.pair()) == Ordering::Less)
+            {
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+        let mut ranked: Vec<(u32, f32)> = heap.into_iter().map(Entry::pair).collect();
+        ranked.sort_unstable_by(compare_ranked);
+        top_logprobs.reserve(ranked.len());
+        for (id, logit) in ranked {
+            top_logprobs.push((id, (f64::from(logit) - log_z) as f32));
+        }
+    }
+
+    TokenLogprob {
+        token_id: chosen,
+        logprob: chosen_lp,
+        top_logprobs,
+    }
 }
 
 /// The one keep and cumulative walk every path draws through: `weights` are the weights of
@@ -3988,6 +4299,7 @@ mod open_draw_tests {
         DEVICE_MASS_RELATIVE_BOUND, Sampler, SamplingParams, SplitMix64, open_draws, open_pick,
         pick_row, ranked_row, top_logit, weight,
     };
+    use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
 
     const VOCAB: usize = 4096;
 
@@ -4288,5 +4600,81 @@ mod open_draw_tests {
             .sample(&logits)
             .expect_err("all-masked logits must fail");
         assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+    }
+
+    #[test]
+    fn presence_and_frequency_penalties_and_logit_bias_shape_draws_and_roll_back() {
+        let params = SamplingParams::new(0.0, 1.0, 0)
+            .unwrap()
+            .with_penalties(1.0, 1.5)
+            .unwrap();
+        assert!(SamplingParams::greedy().with_penalties(2.1, 0.0).is_err());
+        assert!(SamplingParams::greedy().with_penalties(0.0, -2.1).is_err());
+
+        // Token 0 leads initially (4.0 vs 3.0), but after generating token 0 once,
+        // penalty = 1.5*1 + 1.0 = 2.5 drops token 0 to 1.5 < token 1 (3.0)!
+        let mut s = Sampler::new(params, 7)
+            .with_logit_bias(vec![(2, 0.5)])
+            .unwrap()
+            .with_logprobs(Some(2))
+            .unwrap();
+        assert!(s.blocks_device_draw());
+        assert!(!s.allows_device_greedy());
+
+        let logits = [4.0f32, 3.0, 1.0, 0.0];
+        let t0 = s.sample(&logits).unwrap();
+        assert_eq!(t0, 0);
+
+        s.checkpoint_state().unwrap();
+        let t1 = s.sample(&logits).unwrap();
+        assert_eq!(t1, 1);
+        assert_eq!(s.pending_logprobs.len(), 2);
+
+        // Speculative rollback restores token_counts and pending_logprobs cleanly.
+        s.rollback_state(1).unwrap();
+        assert_eq!(s.pending_logprobs.len(), 1);
+        assert_eq!(s.token_counts.get(&1), None);
+        assert_eq!(s.sample(&logits).unwrap(), 1);
+
+        // Grammar bitmask still overrides logit_bias +100.0 on disallowed token 3.
+        let vocab = 4;
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab, 3, vec![]),
+            AllowedTokenSet::new(vec![1, 2], vec![]),
+        )
+        .into_boxed();
+        let mut constrained = Sampler::greedy()
+            .with_logit_bias(vec![(3, 100.0)])
+            .unwrap()
+            .with_lazy_grammar(ctrl);
+        assert_eq!(constrained.sample(&logits).unwrap(), 1);
+    }
+
+    #[test]
+    fn logprobs_capture_normalized_probabilities_without_perturbing_rng() {
+        let params = SamplingParams::new(0.8, 0.9, 3).unwrap();
+        let mut base = Sampler::new(params, 123);
+        let mut observed = Sampler::new(params, 123).with_logprobs(Some(3)).unwrap();
+        let logits = [1.5f32, 2.0, 0.5, 2.0];
+        for _ in 0..5 {
+            assert_eq!(
+                base.sample(&logits).unwrap(),
+                observed.sample(&logits).unwrap()
+            );
+        }
+        let lps = observed.take_logprobs();
+        assert_eq!(lps.len(), 5);
+        for lp in &lps {
+            assert!(lp.logprob <= 0.0);
+            assert_eq!(lp.top_logprobs.len(), 3);
+            // Ties between index 1 and index 3 (both logit 2.0) go to lower index 1 first.
+            assert_eq!(lp.top_logprobs[0].0, 1);
+            assert_eq!(lp.top_logprobs[1].0, 3);
+            assert_eq!(lp.top_logprobs[2].0, 0);
+            let sum_all: f64 = logits.iter().map(|&v| f64::from(v).exp()).sum();
+            let expected_top0 = (2.0_f64 - sum_all.ln()) as f32;
+            assert!((lp.top_logprobs[0].1 - expected_top0).abs() < 1e-5);
+        }
+        assert!(Sampler::greedy().with_logprobs(Some(21)).is_err());
     }
 }

@@ -470,7 +470,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             "sample_trace": state.sample_trace_enabled(),
             "supervised_engines": state.supervised_engines(),
             "route_trace": route_trace_enabled,
-            "grammar_constrained": false,
+            "grammar_constrained": true,
             "launch_families": launch_families,
         },
         "host": {
@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(body["engines"][0]["context_limit"], 4_096);
         assert_eq!(body["capabilities"]["sample_trace"], false);
         assert_eq!(body["capabilities"]["supervised_engines"], false);
-        assert_eq!(body["capabilities"]["grammar_constrained"], false);
+        assert_eq!(body["capabilities"]["grammar_constrained"], true);
         assert_eq!(
             body["capabilities"]["launch_families"]["qwen3_6_35b_a3b"]["kv_dtypes"],
             serde_json::json!(["f32", "bf16", "q8"])

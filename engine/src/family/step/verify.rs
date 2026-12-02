@@ -308,7 +308,7 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
         sampler: &mut Sampler,
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
-        if sampler.is_greedy() && !sampler.capture_armed() {
+        if sampler.allows_device_greedy() {
             if self.active_window.is_some() {
                 return Err(EngError::BadRequest(
                     "step verify adapter: cannot decode a solo row while a verify window is active"
@@ -554,7 +554,7 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             )));
         }
 
-        if sampler.is_greedy() && !sampler.capture_armed() {
+        if sampler.allows_device_greedy() {
             if let Some(tokens) = &active.window_greedy {
                 return Ok(tokens[row]);
             }

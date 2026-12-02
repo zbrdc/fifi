@@ -1603,6 +1603,9 @@ fn run_job<E: ExecutorOps>(
         let committed = u32::try_from(batch.tokens.len()).unwrap_or(u32::MAX);
         completion_tokens = completion_tokens.saturating_add(committed);
         let finished = batch.finish.is_some();
+        if !batch.tokens.is_empty() {
+            generation.flush_logprobs();
+        }
         if !send_data(events, JobEvent::Batch(batch)) {
             // A full channel or a dropped receiver: the owner is gone or too slow.
             generation.cancel.store(true, Ordering::SeqCst);

@@ -21,7 +21,9 @@ pub use decode::IncrementalDecoder;
 pub use encode::Tokenizer;
 pub use lazy_grammar::{
     AllowedTokenSet, ConstraintError, ConstraintMatcher, GrammarPhase, JsonEnvelopeMatcher,
-    LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+    JsonSchemaMatcher, LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+    OutputConstraintKind, ToolCallConstraintMatcher, compile_output_constraint,
+    validate_output_constraint,
 };
 pub use output::{DecodeBatch, DecodeFinish, OutputAssembler, OutputDelta};
 pub use protocol::{
@@ -83,6 +85,6 @@ pub struct PromptMessage {
 ///
 /// The template receives this JSON value unchanged: key order, nesting, and the
 /// OpenAI `{"type": "function", "function": {...}}` wrapper stay as sent.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(transparent)]
 pub struct ToolSpec(pub serde_json::Value);

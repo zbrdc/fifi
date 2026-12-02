@@ -6,23 +6,41 @@
 
 use super::error::ServerError;
 use super::messages::{
-    bad, optional_string, parse_messages, parse_tool_choice, parse_tools, required_string,
+    ParsedToolChoice, bad, optional_string, parse_messages, parse_tool_choice_mode, parse_tools,
+    required_string,
 };
-use crate::family::sampler::{SamplingDefaults, SamplingParams};
-use crate::tokenizer::{PromptMessage, ReasoningEffort, ThinkingControl, ThinkingMode, ToolSpec};
+use crate::family::sampler::{
+    MAX_CHAT_TOP_LOGPROBS, MAX_COMPLETION_LOGPROBS, MAX_LOGIT_BIAS, MAX_PENALTY, MIN_LOGIT_BIAS,
+    MIN_PENALTY, SamplingDefaults, SamplingParams,
+};
+use crate::tokenizer::{
+    OutputConstraintKind, PromptMessage, ReasoningEffort, ThinkingControl, ThinkingMode, ToolSpec,
+    validate_output_constraint,
+};
 use serde_json::{Map, Value};
 
 /// The contract default for `max_tokens`.
 const DEFAULT_MAX_TOKENS: u32 = 2_048;
 
+/// Maximum independent choices generated per request (`n`).
+pub(crate) const MAX_CHOICES: u32 = 8;
+
+/// Maximum number of token entries in `logit_bias`.
+const MAX_LOGIT_BIAS_ENTRIES: usize = 300;
+
 /// The sampling fields of one request before the engine defaults apply: `None` means the request
 /// omitted the field, and the values have passed the contract bounds check. The chat handler
 /// resolves them against the defaults of the engine that serves the request.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RequestedSampling {
     pub(crate) temperature: Option<f64>,
     pub(crate) top_p: Option<f64>,
     pub(crate) top_k: Option<u64>,
+    pub(crate) presence_penalty: Option<f64>,
+    pub(crate) frequency_penalty: Option<f64>,
+    pub(crate) logit_bias: Vec<(u32, f32)>,
+    pub(crate) seed: Option<u64>,
+    pub(crate) logprobs_top_k: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -40,6 +58,9 @@ pub(crate) struct ChatInput {
     /// `max_tokens`, or `default`), recorded on the request line.
     pub(crate) max_tokens_source: &'static str,
     pub(crate) stream: bool,
+    pub(crate) stream_include_usage: bool,
+    pub(crate) n: u32,
+    pub(crate) constraint: Option<OutputConstraintKind>,
     /// Arms sampler-trace capture for this reply (`x-sample-trace`). The
     /// server refuses the field with 400 unless its `sample_trace` setting
     /// permits capture — see `submit`.
@@ -61,11 +82,12 @@ pub(crate) fn parse_chat(body: &[u8]) -> Result<ChatInput, ServerError> {
     let object = &json_object(body)?;
     let messages = parse_messages(object.get("messages"))?;
     let mut tools = parse_tools(object.get("tools"))?;
-    if parse_tool_choice(object.get("tool_choice"))? {
+    let choice = parse_tool_choice_mode(object.get("tool_choice"))?;
+    if choice == ParsedToolChoice::None {
         tools.clear();
     }
-    check_constrained_output(object)?;
-    let sampling = requested_sampling(object)?;
+    let constraint = resolve_output_constraint(object, &tools, &choice)?;
+    let sampling = requested_chat_sampling(object)?;
     let (max_tokens, max_tokens_source) = chat_output_cap(object)?;
     Ok(ChatInput {
         model: optional_string(object, "model", "")?,
@@ -79,15 +101,16 @@ pub(crate) fn parse_chat(body: &[u8]) -> Result<ChatInput, ServerError> {
         max_tokens,
         max_tokens_source,
         stream: flag(object, "stream")?,
+        stream_include_usage: stream_include_usage_field(object)?,
+        n: n_field(object)?,
+        constraint,
         // A boolean extension field, absent meaning false: `flag` gives the
         // same 400 on a non-boolean value as every other boolean field.
         sample_trace: flag(object, "x-sample-trace")?,
     })
 }
 
-/// Reads `temperature`, `top_p` and `top_k`. The bounds of the fields the request sets are
-/// checked here, before the engine is known. The defaults of the engine that serves the request
-/// apply at submission.
+/// Reads `temperature`, `top_p`, `top_k`, and checks bounds against contract defaults.
 pub(super) fn requested_sampling(
     object: &Map<String, Value>,
 ) -> Result<RequestedSampling, ServerError> {
@@ -95,14 +118,186 @@ pub(super) fn requested_sampling(
         temperature: number(object, "temperature")?,
         top_p: number(object, "top_p")?,
         top_k: count(object, "top_k", 0)?,
+        presence_penalty: penalty_field(object, "presence_penalty")?,
+        frequency_penalty: penalty_field(object, "frequency_penalty")?,
+        logit_bias: logit_bias_field(object)?,
+        seed: seed_field(object.get("seed"))?,
+        logprobs_top_k: None,
     };
-    SamplingParams::from_request(
+    let mut params = SamplingParams::from_request(
         sampling.temperature,
         sampling.top_p,
         sampling.top_k,
         &SamplingDefaults::CONTRACT,
     )?;
+    params = params.with_penalties(
+        sampling.presence_penalty.unwrap_or(0.0),
+        sampling.frequency_penalty.unwrap_or(0.0),
+    )?;
+    let _ = params;
     Ok(sampling)
+}
+
+pub(super) fn requested_chat_sampling(
+    object: &Map<String, Value>,
+) -> Result<RequestedSampling, ServerError> {
+    let mut sampling = requested_sampling(object)?;
+    sampling.logprobs_top_k = chat_logprobs_fields(object)?;
+    Ok(sampling)
+}
+
+pub(super) fn seed_field(value: Option<&Value>) -> Result<Option<u64>, ServerError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .ok_or_else(|| bad("seed must be a non-negative integer"))
+            .map(Some),
+        Some(_) => Err(bad("seed must be a non-negative integer")),
+    }
+}
+
+pub(super) fn penalty_field(
+    object: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<f64>, ServerError> {
+    let val = match object.get(field) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .ok_or_else(|| bad(format!("{field} must be a finite number")))?,
+        Some(_) => return Err(bad(format!("{field} must be a number"))),
+    };
+    if !val.is_finite() || !(MIN_PENALTY..=MAX_PENALTY).contains(&val) {
+        return Err(bad(format!(
+            "{field} must be between {MIN_PENALTY} and {MAX_PENALTY}"
+        )));
+    }
+    Ok(Some(val))
+}
+
+pub(super) fn logit_bias_field(
+    object: &Map<String, Value>,
+) -> Result<Vec<(u32, f32)>, ServerError> {
+    let map = match object.get("logit_bias") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(bad("logit_bias must be an object")),
+    };
+    if map.len() > MAX_LOGIT_BIAS_ENTRIES {
+        return Err(bad(format!(
+            "logit_bias can specify at most {MAX_LOGIT_BIAS_ENTRIES} entries"
+        )));
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for (raw_id, raw_bias) in map {
+        if raw_id.is_empty() || !raw_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad(format!(
+                "logit_bias key `{raw_id}` must be a non-negative integer token ID"
+            )));
+        }
+        let token_id: u32 = raw_id.parse().map_err(|_| {
+            bad(format!(
+                "logit_bias key `{raw_id}` exceeds supported 32-bit token IDs"
+            ))
+        })?;
+        let bias = raw_bias
+            .as_f64()
+            .ok_or_else(|| bad(format!("logit_bias[{raw_id}] must be a number")))?;
+        if !bias.is_finite() || !(MIN_LOGIT_BIAS..=MAX_LOGIT_BIAS).contains(&bias) {
+            return Err(bad(format!(
+                "logit_bias[{raw_id}] must be between {MIN_LOGIT_BIAS} and {MAX_LOGIT_BIAS}"
+            )));
+        }
+        out.push((token_id, bias as f32));
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+pub(super) fn n_field(object: &Map<String, Value>) -> Result<u32, ServerError> {
+    match object.get("n") {
+        None | Some(Value::Null) => Ok(1),
+        Some(Value::Number(num)) => match num.as_u64() {
+            Some(v) if (1..=u64::from(MAX_CHOICES)).contains(&v) => Ok(v as u32),
+            _ => Err(bad(format!(
+                "n must be an integer between 1 and {MAX_CHOICES}"
+            ))),
+        },
+        Some(_) => Err(bad(format!(
+            "n must be an integer between 1 and {MAX_CHOICES}"
+        ))),
+    }
+}
+
+pub(super) fn stream_include_usage_field(object: &Map<String, Value>) -> Result<bool, ServerError> {
+    let Some(val) = object.get("stream_options").filter(|v| !v.is_null()) else {
+        return Ok(true);
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| bad("stream_options must be an object"))?;
+    for (k, v) in obj {
+        if k != "include_usage" {
+            return Err(bad(format!("unknown stream_options field `{k}`")));
+        }
+        if !v.is_null() && !v.is_boolean() {
+            return Err(bad("stream_options.include_usage must be a boolean"));
+        }
+    }
+    Ok(obj
+        .get("include_usage")
+        .and_then(Value::as_bool)
+        .unwrap_or(true))
+}
+
+pub(super) fn chat_logprobs_fields(object: &Map<String, Value>) -> Result<Option<u8>, ServerError> {
+    let logprobs = match object.get("logprobs") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad("logprobs must be a boolean")),
+    };
+    let top_logprobs = match object.get("top_logprobs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v <= u64::from(MAX_CHAT_TOP_LOGPROBS) => Some(v as u8),
+            _ => {
+                return Err(bad(format!(
+                    "top_logprobs must be an integer between 0 and {MAX_CHAT_TOP_LOGPROBS}"
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(bad(format!(
+                "top_logprobs must be an integer between 0 and {MAX_CHAT_TOP_LOGPROBS}"
+            )));
+        }
+    };
+    if top_logprobs.is_some() && !logprobs {
+        return Err(bad("top_logprobs requires logprobs to be true"));
+    }
+    Ok(if logprobs {
+        Some(top_logprobs.unwrap_or(0))
+    } else {
+        None
+    })
+}
+
+pub(super) fn completion_logprobs_field(
+    object: &Map<String, Value>,
+) -> Result<Option<u8>, ServerError> {
+    match object.get("logprobs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v <= u64::from(MAX_COMPLETION_LOGPROBS) => Ok(Some(v as u8)),
+            _ => Err(bad(format!(
+                "logprobs must be an integer between 0 and {MAX_COMPLETION_LOGPROBS}"
+            ))),
+        },
+        Some(_) => Err(bad(format!(
+            "logprobs must be an integer between 0 and {MAX_COMPLETION_LOGPROBS}"
+        ))),
+    }
 }
 
 /// Reads `max_tokens`: at least 1, 2,048 when absent, saturating at the `u32` limit.
@@ -145,25 +340,19 @@ pub(super) fn chat_output_cap(
     })
 }
 
-/// The one place that rejects output controls which need grammar-constrained decoding.
-/// A `response_format` of type `json_object` or `json_schema`, `tool_choice` `required`, and a
-/// named `tool_choice` return `BadRequest` until the grammar slice replaces this function.
-/// `response_format` of type `text` and `tool_choice` `auto` or `none` pass. The shape of every
-/// member is checked first, so a malformed member gets its own message.
-pub(super) fn check_constrained_output(object: &Map<String, Value>) -> Result<(), ServerError> {
-    match object.get("response_format") {
-        None => {}
+pub(super) fn resolve_output_constraint(
+    object: &Map<String, Value>,
+    tools: &[ToolSpec],
+    choice: &ParsedToolChoice,
+) -> Result<Option<OutputConstraintKind>, ServerError> {
+    let format_constraint = match object.get("response_format") {
+        None | Some(Value::Null) => None,
         Some(Value::Object(format)) => {
             match optional_string(format, "type", "response_format.")?.as_deref() {
                 None => return Err(bad("response_format.type is required")),
-                Some("text") => {}
-                Some("json_object") => {
-                    return Err(grammar_unavailable("response_format of type json_object"));
-                }
-                Some("json_schema") => {
-                    check_json_schema_shape(format)?;
-                    return Err(grammar_unavailable("response_format of type json_schema"));
-                }
+                Some("text") => None,
+                Some("json_object") => Some(OutputConstraintKind::JsonObject),
+                Some("json_schema") => Some(validate_json_schema_format(format)?),
                 Some(_) => {
                     return Err(bad(
                         "response_format.type must be text, json_object, or json_schema",
@@ -172,41 +361,78 @@ pub(super) fn check_constrained_output(object: &Map<String, Value>) -> Result<()
             }
         }
         Some(_) => return Err(bad("response_format must be an object")),
-    }
-    match object.get("tool_choice") {
-        Some(Value::String(choice)) if choice == "required" => {
-            Err(grammar_unavailable("tool_choice required"))
+    };
+
+    let tool_constraint = build_tool_constraint(choice, tools)?;
+
+    match (format_constraint, tool_constraint) {
+        (Some(_), Some(_)) => Err(bad(
+            "response_format json constraints cannot be combined with forced tool_choice",
+        )),
+        (Some(c), None) | (None, Some(c)) => {
+            validate_output_constraint(&c).map_err(|err| bad(err.0))?;
+            Ok(Some(c))
         }
-        Some(Value::Object(_)) => Err(grammar_unavailable("a named tool_choice")),
-        _ => Ok(()),
+        (None, None) => Ok(None),
     }
 }
 
-fn grammar_unavailable(what: &str) -> ServerError {
-    bad(format!(
-        "{what} needs grammar-constrained decoding, which is not available yet"
-    ))
+pub(super) fn build_tool_constraint(
+    choice: &ParsedToolChoice,
+    tools: &[ToolSpec],
+) -> Result<Option<OutputConstraintKind>, ServerError> {
+    match choice {
+        ParsedToolChoice::Auto | ParsedToolChoice::None => Ok(None),
+        ParsedToolChoice::Required => {
+            let kind = OutputConstraintKind::ToolChoiceRequired {
+                tools: tools.to_vec(),
+            };
+            validate_output_constraint(&kind).map_err(|err| bad(err.0))?;
+            Ok(Some(kind))
+        }
+        ParsedToolChoice::Named(name) => {
+            let kind = OutputConstraintKind::ToolChoiceNamed {
+                name: name.clone(),
+                tools: tools.to_vec(),
+            };
+            validate_output_constraint(&kind).map_err(|err| bad(err.0))?;
+            Ok(Some(kind))
+        }
+    }
 }
 
-fn check_json_schema_shape(format: &Map<String, Value>) -> Result<(), ServerError> {
-    let schema = format
+/// Validates constrained output controls for tokenization/template endpoints (`tokenize.rs`).
+pub(super) fn check_constrained_output(object: &Map<String, Value>) -> Result<(), ServerError> {
+    let mut tools = parse_tools(object.get("tools"))?;
+    let choice = parse_tool_choice_mode(object.get("tool_choice"))?;
+    if choice == ParsedToolChoice::None {
+        tools.clear();
+    }
+    resolve_output_constraint(object, &tools, &choice).map(|_| ())
+}
+
+pub(super) fn validate_json_schema_format(
+    format: &Map<String, Value>,
+) -> Result<OutputConstraintKind, ServerError> {
+    let js = format
         .get("json_schema")
         .and_then(Value::as_object)
         .ok_or_else(|| bad("response_format.json_schema must be an object"))?;
-    required_string(schema, "name", "response_format.json_schema.")?;
-    if schema
-        .get("schema")
-        .is_some_and(|schema| !schema.is_object())
-    {
-        return Err(bad("response_format.json_schema.schema must be an object"));
-    }
-    if schema
-        .get("strict")
-        .is_some_and(|strict| !strict.is_boolean())
-    {
+    let name = required_string(js, "name", "response_format.json_schema.")?;
+    if js.get("strict").is_some_and(|strict| !strict.is_boolean()) {
         return Err(bad("response_format.json_schema.strict must be a boolean"));
     }
-    Ok(())
+    let schema = match js.get("schema") {
+        Some(Value::Object(_)) => js.get("schema").expect("object").clone(),
+        Some(_) => return Err(bad("response_format.json_schema.schema must be an object")),
+        None => return Err(bad("response_format.json_schema.schema is required")),
+    };
+    let kind = OutputConstraintKind::JsonSchema {
+        name: Some(name),
+        schema,
+    };
+    validate_output_constraint(&kind).map_err(|err| bad(err.0))?;
+    Ok(kind)
 }
 
 fn number(object: &Map<String, Value>, field: &str) -> Result<Option<f64>, ServerError> {
@@ -762,69 +988,122 @@ mod tests {
         assert!(parse(&body).is_ok());
     }
 
-    fn grammar_message(body: &Value) -> String {
-        let message = rejected(body);
-        assert!(
-            message.contains("grammar-constrained decoding"),
-            "the message must say why: {message}"
+    #[test]
+    fn constrained_output_options_parse_cleanly_when_valid() {
+        let json_obj = json!({"model": "m", "messages": user("hi"), "response_format": {"type": "json_object"}});
+        let parsed = parse(&json_obj).expect("json_object accepted");
+        assert_eq!(
+            parsed.constraint,
+            Some(crate::tokenizer::OutputConstraintKind::JsonObject)
         );
-        message
-    }
 
-    #[test]
-    fn response_format_text_and_tool_choice_auto_are_accepted() {
-        let body = json!({
-            "model": "m", "messages": user("hi"),
-            "response_format": {"type": "text"},
-            "tools": [{"type": "function", "function": {"name": "add", "strict": true}}],
-            "tool_choice": "auto"
-        });
-        assert!(parse(&body).is_ok());
-    }
-
-    #[test]
-    fn response_format_json_object_returns_400_that_names_the_grammar() {
-        let body = json!({"model": "m", "messages": user("hi"), "response_format": {"type": "json_object"}});
-        assert!(grammar_message(&body).contains("json_object"));
-    }
-
-    #[test]
-    fn response_format_json_schema_returns_400_that_names_the_grammar() {
-        let body = json!({
+        let json_schema = json!({
             "model": "m", "messages": user("hi"),
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": "reply", "schema": {"type": "object"}, "strict": true}}
+                "name": "reply", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}, "strict": true}}
         });
-        assert!(grammar_message(&body).contains("json_schema"));
-    }
+        assert!(parse(&json_schema).is_ok());
 
-    #[test]
-    fn a_json_schema_format_without_a_schema_member_is_still_gated() {
-        let body = json!({
-            "model": "m", "messages": user("hi"),
-            "response_format": {"type": "json_schema", "json_schema": {"name": "reply"}}
-        });
-        assert!(grammar_message(&body).contains("json_schema"));
-    }
-
-    #[test]
-    fn tool_choice_required_returns_400_that_names_the_grammar() {
-        let body = json!({
+        let required_tool = json!({
             "model": "m", "messages": user("hi"),
             "tools": [{"type": "function", "function": {"name": "add"}}],
             "tool_choice": "required"
         });
-        assert!(grammar_message(&body).contains("tool_choice required"));
-    }
+        assert!(parse(&required_tool).is_ok());
 
-    #[test]
-    fn a_named_tool_choice_returns_400_that_names_the_grammar() {
-        let body = json!({
+        let named_tool = json!({
             "model": "m", "messages": user("hi"),
             "tools": [{"type": "function", "function": {"name": "add"}}],
             "tool_choice": {"type": "function", "function": {"name": "add"}}
         });
-        assert!(grammar_message(&body).contains("named tool_choice"));
+        assert!(parse(&named_tool).is_ok());
+    }
+
+    #[test]
+    fn constrained_output_validation_rejects_invalid_combinations_and_schemas() {
+        let cases = [
+            (
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "reply"}}}),
+                "schema is required",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": {"type": "bogus"}}}}),
+                "unsupported JSON schema type",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": {"type": "object", "patternProperties": {}}}}}),
+                "unsupported JSON schema keyword",
+            ),
+            (json!({"tool_choice": "required"}), "at least one tool"),
+            (
+                json!({"tools": [{"type": "function", "function": {"name": "add"}}], "tool_choice": {"type": "function", "function": {"name": "sub"}}}),
+                "unknown tool",
+            ),
+            (
+                json!({
+                    "tools": [{"type": "function", "function": {"name": "add"}}],
+                    "tool_choice": "required",
+                    "response_format": {"type": "json_object"}
+                }),
+                "cannot be combined",
+            ),
+        ];
+        for (extra, expected) in cases {
+            let mut body = json!({"model": "m", "messages": user("hi")});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let message = rejected(&body);
+            assert!(message.contains(expected), "{extra}: {message}");
+        }
+    }
+
+    #[test]
+    fn sampling_extras_and_bounds_are_validated_strictly() {
+        let valid = parse(&json!({
+            "model": "m", "messages": user("hi"),
+            "n": 3, "seed": 42, "presence_penalty": -1.5, "frequency_penalty": 2.0,
+            "logit_bias": {"0": -100, "12": 100.0},
+            "logprobs": true, "top_logprobs": 5,
+            "stream": true, "stream_options": {"include_usage": false}
+        }))
+        .expect("valid request");
+        assert_eq!(valid.n, 3);
+        assert_eq!(valid.sampling.seed, Some(42));
+        assert_eq!(valid.sampling.presence_penalty, Some(-1.5));
+        assert_eq!(valid.sampling.frequency_penalty, Some(2.0));
+        assert_eq!(valid.sampling.logit_bias, vec![(0, -100.0), (12, 100.0)]);
+        assert_eq!(valid.sampling.logprobs_top_k, Some(5));
+        assert!(!valid.stream_include_usage);
+
+        let bad_cases = [
+            (json!({"seed": -1}), "seed"),
+            (json!({"seed": "42"}), "seed"),
+            (json!({"presence_penalty": 2.5}), "presence_penalty"),
+            (json!({"frequency_penalty": -2.1}), "frequency_penalty"),
+            (json!({"logit_bias": {"abc": 1}}), "logit_bias"),
+            (json!({"logit_bias": {"1": 101}}), "logit_bias"),
+            (json!({"top_logprobs": 5}), "top_logprobs requires logprobs"),
+            (
+                json!({"logprobs": true, "top_logprobs": 21}),
+                "top_logprobs",
+            ),
+            (json!({"n": 0}), "n must be"),
+            (json!({"n": 9}), "n must be"),
+            (json!({"stream_options": "yes"}), "stream_options"),
+            (
+                json!({"stream_options": {"include_usage": "no"}}),
+                "include_usage",
+            ),
+        ];
+        for (extra, expected) in bad_cases {
+            let mut body = json!({"model": "m", "messages": user("hi")});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let message = rejected(&body);
+            assert!(message.contains(expected), "{extra}: {message}");
+        }
     }
 
     #[test]

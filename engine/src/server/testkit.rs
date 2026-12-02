@@ -533,6 +533,90 @@ pub(super) fn probe_engine_without_prefix_store() -> Probes {
     probes_with(Duration::ZERO, None, true)
 }
 
+struct LogitProbe<F> {
+    vocab: usize,
+    step_fn: F,
+}
+
+impl<F> ExecutorOps for LogitProbe<F>
+where
+    F: FnMut(usize, &[u32]) -> Vec<f32> + Send + 'static,
+{
+    type Session = Vec<u32>;
+
+    fn history<'s>(&self, st: &'s Vec<u32>) -> &'s [u32] {
+        st
+    }
+
+    fn reset(&mut self, st: &mut Vec<u32>) -> Result<(), EngError> {
+        st.clear();
+        Ok(())
+    }
+
+    fn prefill(&mut self, st: &mut Vec<u32>, toks: &[u32]) -> Result<(), EngError> {
+        st.clear();
+        st.extend_from_slice(toks);
+        Ok(())
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut Vec<u32>,
+        generation: &mut GenerationState,
+    ) -> Result<DecodeBatch, EngError> {
+        if generation.cancel.load(Ordering::SeqCst) {
+            return Ok(DecodeBatch {
+                tokens: Vec::new(),
+                text: generation.decoder.finish()?,
+                finish: Some(DecodeFinish::Cancelled),
+            });
+        }
+        if generation.remaining_tokens() == Some(0) {
+            return Ok(DecodeBatch {
+                tokens: Vec::new(),
+                text: generation.decoder.finish()?,
+                finish: Some(DecodeFinish::Length),
+            });
+        }
+        let logits = (self.step_fn)(st.len(), st);
+        assert_eq!(logits.len(), self.vocab);
+        let id = generation.sampler.sample(&logits)?;
+        st.push(id);
+        if id == EOS {
+            return Ok(DecodeBatch {
+                tokens: vec![id],
+                text: generation.decoder.finish()?,
+                finish: Some(DecodeFinish::Stop),
+            });
+        }
+        generation.record_generated(1);
+        let mut text = generation.decoder.push(id)?;
+        let finish = (generation.remaining_tokens() == Some(0)).then_some(DecodeFinish::Length);
+        if finish.is_some() {
+            text.push_str(&generation.decoder.finish()?);
+        }
+        Ok(DecodeBatch {
+            tokens: vec![id],
+            text,
+            finish,
+        })
+    }
+
+    fn boundary(&mut self, _st: &mut Vec<u32>) {}
+}
+
+/// Spawns an engine whose `decode` passes full-vocabulary logit vectors directly to
+/// `generation.sampler.sample(&logits)` so server HTTP tests exercise real sampling & grammar.
+pub(super) fn logit_engine<F>(vocab: usize, step_fn: F) -> Engine
+where
+    F: FnMut(usize, &[u32]) -> Vec<f32> + Send + 'static,
+{
+    spawn_engine(512, move |_| {
+        Ok((LogitProbe { vocab, step_fn }, Vec::new()))
+    })
+    .expect("spawn logit engine")
+}
+
 pub(super) fn wait_until(what: &str, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {

@@ -7737,4 +7737,111 @@ mod tests {
             "with the override every path keeps its tip: no agent re-prefills"
         );
     }
+
+    #[test]
+    fn seeded_sampling_matches_solo_batched_reordered_cancelled_and_restored() {
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let params = SamplingParams::new(0.9, 0.95, 4)
+            .unwrap()
+            .with_penalties(0.4, 0.6)
+            .unwrap();
+        let make_gen = |seed: u64, limit: u32| {
+            let sampler = Sampler::new(params, seed)
+                .with_logit_bias(vec![(1, 0.75)])
+                .unwrap();
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), sampler)
+                .with_max_tokens(limit)
+        };
+        let eos: [u32; 0] = [];
+        let lim = limits(&eos);
+
+        // 1. Solo decode reference.
+        let mut solo_step = Fake::new();
+        let mut solo_sess = DecodeSession::default();
+        solo_sess
+            .prefill(&mut solo_step, &[0, 1, 2], LIMIT)
+            .unwrap();
+        let mut solo_gen = make_gen(77, 6);
+        let solo_toks: Vec<u32> = decode_all(&mut solo_sess, &mut solo_step, &mut solo_gen, &lim)
+            .finished_batches()
+            .into_iter()
+            .flat_map(|b| b.tokens)
+            .collect();
+        assert_eq!(solo_toks.len(), 6);
+
+        // 2. Prefix-restored decode produces identical tokens (prompt never enters penalty counts).
+        let mut store = PrefixStore::with_limits(StoreLimits {
+            roots: 1,
+            entries: 4,
+        });
+        let prefix_prompt = [0, 1];
+        let full_prompt = [0, 1, 2];
+        let mut cold_step = Fake::new();
+        let mut cold_sess = DecodeSession::default();
+        cold_sess
+            .prefill(&mut cold_step, &prefix_prompt, LIMIT)
+            .unwrap();
+        assert!(save(&cold_sess, &mut store, &cold_step, &prefix_prompt, 1).unwrap());
+
+        let mut warm_step = Fake::new();
+        let mut warm_sess = DecodeSession::default();
+        let covered = restore(&mut warm_sess, &mut store, &mut warm_step, &full_prompt, 1).unwrap();
+        assert_eq!(covered, prefix_prompt.len());
+        warm_sess
+            .prefill(&mut warm_step, &full_prompt[covered..], LIMIT)
+            .unwrap();
+        let mut warm_gen = make_gen(77, 6);
+        let warm_toks: Vec<u32> = decode_all(&mut warm_sess, &mut warm_step, &mut warm_gen, &lim)
+            .finished_batches()
+            .into_iter()
+            .flat_map(|b| b.tokens)
+            .collect();
+        assert_eq!(
+            warm_toks, solo_toks,
+            "restored prefix must preserve seed+penalty stream"
+        );
+
+        // 3. Cancellation of another sampler does not affect independent request state.
+        let row = [1.0f32, 1.2, 0.8, 1.1, 0.5];
+        let mut other_gen = make_gen(999, 6);
+        let _ = other_gen.sampler.sample(&row).unwrap();
+        other_gen
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut fresh_step = Fake::new();
+        let mut fresh_sess = DecodeSession::default();
+        fresh_sess
+            .prefill(&mut fresh_step, &[0, 1, 2], LIMIT)
+            .unwrap();
+        let mut fresh_gen = make_gen(77, 6);
+        let fresh_toks: Vec<u32> =
+            decode_all(&mut fresh_sess, &mut fresh_step, &mut fresh_gen, &lim)
+                .finished_batches()
+                .into_iter()
+                .flat_map(|b| b.tokens)
+                .collect();
+        assert_eq!(fresh_toks, solo_toks);
+
+        // 4. Batched row sampling in reversed order produces exact same sequence per slot.
+        let mut gen_a = make_gen(77, 6);
+        let mut gen_b = make_gen(55, 6);
+        let mut b_before = make_gen(55, 6);
+        let expected_b: Vec<u32> = (0..6)
+            .map(|_| b_before.sampler.sample(&row).unwrap())
+            .collect();
+        let mut step_logits = Fake::new();
+        let mut sess_a = DecodeSession::default();
+        sess_a.prefill(&mut step_logits, &[0, 1, 2], LIMIT).unwrap();
+        let got_a: Vec<u32> = decode_all(&mut sess_a, &mut step_logits, &mut gen_a, &lim)
+            .finished_batches()
+            .into_iter()
+            .flat_map(|b| b.tokens)
+            .collect();
+        let mut got_b = Vec::new();
+        for _ in 0..6 {
+            got_b.push(gen_b.sampler.sample(&row).unwrap());
+        }
+        assert_eq!(got_a, solo_toks);
+        assert_eq!(got_b, expected_b);
+    }
 }

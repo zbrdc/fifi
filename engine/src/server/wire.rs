@@ -2,9 +2,12 @@
 //!
 //! Each type matches a schema of `api/openapi.yaml`, and the tests check the match.
 
+use crate::family::sampler::TokenLogprob;
 use crate::sched::worker::EngineState;
+use crate::tokenizer::Tokenizer;
 use serde::Serialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FinishReason {
@@ -164,11 +167,112 @@ struct ResponseMessage {
     tool_calls: Vec<ToolCall>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct TopLogprobEntry {
+    pub(crate) token: String,
+    pub(crate) logprob: f32,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct ContentLogprob {
+    pub(crate) token: String,
+    pub(crate) logprob: f32,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) top_logprobs: Vec<TopLogprobEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct ChatLogprobs {
+    pub(crate) content: Vec<ContentLogprob>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct CompletionLogprobs {
+    pub(crate) text_offset: Vec<usize>,
+    pub(crate) token_logprobs: Vec<f32>,
+    pub(crate) top_logprobs: Vec<BTreeMap<String, f32>>,
+    pub(crate) tokens: Vec<String>,
+}
+
+pub(crate) fn format_chat_logprobs(
+    tokenizer: &Tokenizer,
+    eos_ids: &[u32],
+    entries: &[TokenLogprob],
+) -> ChatLogprobs {
+    let mut content = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if eos_ids.contains(&entry.token_id) {
+            continue;
+        }
+        let (token, bytes) = tokenizer.token_logprob_piece(entry.token_id);
+        let mut top_logprobs = Vec::with_capacity(entry.top_logprobs.len());
+        for &(alt_id, alt_lp) in &entry.top_logprobs {
+            let (alt_tok, alt_bytes) = tokenizer.token_logprob_piece(alt_id);
+            top_logprobs.push(TopLogprobEntry {
+                token: alt_tok,
+                logprob: alt_lp,
+                bytes: alt_bytes,
+            });
+        }
+        content.push(ContentLogprob {
+            token,
+            logprob: entry.logprob,
+            bytes,
+            top_logprobs,
+        });
+    }
+    ChatLogprobs { content }
+}
+
+pub(crate) fn format_completion_logprobs(
+    tokenizer: &Tokenizer,
+    eos_ids: &[u32],
+    entries: &[TokenLogprob],
+    offset: &mut usize,
+) -> CompletionLogprobs {
+    let mut text_offset = Vec::with_capacity(entries.len());
+    let mut token_logprobs = Vec::with_capacity(entries.len());
+    let mut top_logprobs = Vec::with_capacity(entries.len());
+    let mut tokens = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if eos_ids.contains(&entry.token_id) {
+            continue;
+        }
+        let (token, _) = tokenizer.token_logprob_piece(entry.token_id);
+        text_offset.push(*offset);
+        *offset += token.len();
+        token_logprobs.push(entry.logprob);
+        let mut alt_map = BTreeMap::new();
+        for &(alt_id, alt_lp) in &entry.top_logprobs {
+            let (alt_tok, _) = tokenizer.token_logprob_piece(alt_id);
+            alt_map.insert(alt_tok, alt_lp);
+        }
+        top_logprobs.push(alt_map);
+        tokens.push(token);
+    }
+    CompletionLogprobs {
+        text_offset,
+        token_logprobs,
+        top_logprobs,
+        tokens,
+    }
+}
+
 #[derive(Serialize)]
 struct Choice {
     index: u32,
     message: ResponseMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<ChatLogprobs>,
     finish_reason: &'static str,
+}
+
+pub(crate) struct ChatChoiceSpec {
+    pub(crate) index: u32,
+    pub(crate) parts: ReplyParts,
+    pub(crate) finish: FinishReason,
+    pub(crate) logprobs: Option<ChatLogprobs>,
 }
 
 #[derive(Serialize)]
@@ -183,33 +287,59 @@ pub(crate) struct ChatCompletion {
 }
 
 impl ChatCompletion {
+    #[cfg(test)]
     pub(crate) fn new(
         head: &ReplyHead,
         parts: ReplyParts,
         finish: FinishReason,
         usage: Usage,
     ) -> Self {
-        let content = if parts.content.is_empty() && !parts.tool_calls.is_empty() {
-            None
-        } else {
-            Some(parts.content)
-        };
+        Self::from_choices(
+            head,
+            vec![ChatChoiceSpec {
+                index: 0,
+                parts,
+                finish,
+                logprobs: None,
+            }],
+            usage,
+        )
+    }
+
+    pub(crate) fn from_choices(
+        head: &ReplyHead,
+        choices: Vec<ChatChoiceSpec>,
+        usage: Usage,
+    ) -> Self {
+        let choices = choices
+            .into_iter()
+            .map(|c| {
+                let content = if c.parts.content.is_empty() && !c.parts.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(c.parts.content)
+                };
+                Choice {
+                    index: c.index,
+                    message: ResponseMessage {
+                        role: "assistant",
+                        content,
+                        reasoning_content: (!c.parts.reasoning.is_empty())
+                            .then_some(c.parts.reasoning),
+                        tool_calls: c.parts.tool_calls,
+                    },
+                    logprobs: c.logprobs,
+                    finish_reason: c.finish.as_str(),
+                }
+            })
+            .collect();
         Self {
             id: head.id.clone(),
             object: "chat.completion",
             created: head.created,
             model: head.model.clone(),
             engine: head.engine.clone(),
-            choices: vec![Choice {
-                index: 0,
-                message: ResponseMessage {
-                    role: "assistant",
-                    content,
-                    reasoning_content: (!parts.reasoning.is_empty()).then_some(parts.reasoning),
-                    tool_calls: parts.tool_calls,
-                },
-                finish_reason: finish.as_str(),
-            }],
+            choices,
             usage,
         }
     }
@@ -267,6 +397,8 @@ struct ChunkChoice {
     index: u32,
     delta: ChoiceDelta,
     #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<ChatLogprobs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     finish_reason: Option<&'static str>,
 }
 
@@ -284,9 +416,15 @@ pub(crate) struct ChatCompletionChunk {
 }
 
 impl ChatCompletionChunk {
+    #[cfg(test)]
     pub(crate) fn role(head: &ReplyHead) -> Self {
+        Self::role_at(head, 0)
+    }
+
+    pub(crate) fn role_at(head: &ReplyHead, index: u32) -> Self {
         Self::build(
             head,
+            index,
             ChoiceDelta {
                 role: Some("assistant"),
                 content: Some(String::new()),
@@ -294,36 +432,73 @@ impl ChatCompletionChunk {
             },
             None,
             None,
+            None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn content(head: &ReplyHead, text: String) -> Self {
+        Self::content_with(head, 0, text, None)
+    }
+
+    pub(crate) fn content_with(
+        head: &ReplyHead,
+        index: u32,
+        text: String,
+        logprobs: Option<ChatLogprobs>,
+    ) -> Self {
         Self::build(
             head,
+            index,
             ChoiceDelta {
                 content: Some(text),
                 ..ChoiceDelta::default()
             },
+            logprobs,
             None,
             None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn reasoning(head: &ReplyHead, text: String) -> Self {
+        Self::reasoning_with(head, 0, text, None)
+    }
+
+    pub(crate) fn reasoning_with(
+        head: &ReplyHead,
+        index: u32,
+        text: String,
+        logprobs: Option<ChatLogprobs>,
+    ) -> Self {
         Self::build(
             head,
+            index,
             ChoiceDelta {
                 reasoning_content: Some(text),
                 ..ChoiceDelta::default()
             },
+            logprobs,
             None,
             None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_call_start(head: &ReplyHead, index: u32, id: String, name: String) -> Self {
-        Self::tool_call(
+        Self::tool_call_start_at(head, 0, index, id, name)
+    }
+
+    pub(crate) fn tool_call_start_at(
+        head: &ReplyHead,
+        choice_index: u32,
+        index: u32,
+        id: String,
+        name: String,
+    ) -> Self {
+        Self::tool_call_at(
             head,
+            choice_index,
             ToolCallDelta {
                 index,
                 id: Some(id),
@@ -333,12 +508,25 @@ impl ChatCompletionChunk {
                     arguments: Some(String::new()),
                 },
             },
+            None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_call_arguments(head: &ReplyHead, index: u32, arguments: String) -> Self {
-        Self::tool_call(
+        Self::tool_call_arguments_at(head, 0, index, arguments, None)
+    }
+
+    pub(crate) fn tool_call_arguments_at(
+        head: &ReplyHead,
+        choice_index: u32,
+        index: u32,
+        arguments: String,
+        logprobs: Option<ChatLogprobs>,
+    ) -> Self {
+        Self::tool_call_at(
             head,
+            choice_index,
             ToolCallDelta {
                 index,
                 id: None,
@@ -348,25 +536,58 @@ impl ChatCompletionChunk {
                     arguments: Some(arguments),
                 },
             },
+            logprobs,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn last(head: &ReplyHead, finish: FinishReason, usage: Usage) -> Self {
+        Self::last_with(head, 0, finish, Some(usage), None)
+    }
+
+    pub(crate) fn last_with(
+        head: &ReplyHead,
+        index: u32,
+        finish: FinishReason,
+        usage: Option<Usage>,
+        logprobs: Option<ChatLogprobs>,
+    ) -> Self {
         Self::build(
             head,
+            index,
             ChoiceDelta::default(),
+            logprobs,
             Some(finish.as_str()),
-            Some(usage),
+            usage,
         )
     }
 
-    fn tool_call(head: &ReplyHead, call: ToolCallDelta) -> Self {
+    pub(crate) fn usage_chunk(head: &ReplyHead, usage: Usage) -> Self {
+        Self {
+            id: head.id.clone(),
+            object: "chat.completion.chunk",
+            created: head.created,
+            model: head.model.clone(),
+            engine: head.engine.clone(),
+            choices: Vec::new(),
+            usage: Some(usage),
+        }
+    }
+
+    fn tool_call_at(
+        head: &ReplyHead,
+        choice_index: u32,
+        call: ToolCallDelta,
+        logprobs: Option<ChatLogprobs>,
+    ) -> Self {
         Self::build(
             head,
+            choice_index,
             ChoiceDelta {
                 tool_calls: vec![call],
                 ..ChoiceDelta::default()
             },
+            logprobs,
             None,
             None,
         )
@@ -374,7 +595,9 @@ impl ChatCompletionChunk {
 
     fn build(
         head: &ReplyHead,
+        index: u32,
         delta: ChoiceDelta,
+        logprobs: Option<ChatLogprobs>,
         finish_reason: Option<&'static str>,
         usage: Option<Usage>,
     ) -> Self {
@@ -385,8 +608,9 @@ impl ChatCompletionChunk {
             model: head.model.clone(),
             engine: head.engine.clone(),
             choices: vec![ChunkChoice {
-                index: 0,
+                index,
                 delta,
+                logprobs,
                 finish_reason,
             }],
             usage,
@@ -394,11 +618,18 @@ impl ChatCompletionChunk {
     }
 }
 
+pub(crate) struct TextChoiceSpec {
+    pub(crate) index: u32,
+    pub(crate) text: String,
+    pub(crate) logprobs: Option<CompletionLogprobs>,
+    pub(crate) finish: Option<FinishReason>,
+}
+
 #[derive(Serialize)]
 struct TextChoice {
     index: u32,
     text: String,
-    logprobs: Option<()>,
+    logprobs: Option<CompletionLogprobs>,
     finish_reason: Option<&'static str>,
 }
 
@@ -417,29 +648,61 @@ pub(crate) struct Completion {
 }
 
 impl Completion {
-    /// The reply of a non-streaming request.
-    pub(crate) fn reply(
+    pub(crate) fn from_choices(
         head: &ReplyHead,
-        text: String,
-        finish: FinishReason,
+        choices: Vec<TextChoiceSpec>,
         usage: Usage,
     ) -> Self {
-        Self::build(head, text, Some(finish.as_str()), Some(usage))
+        Self {
+            id: head.id.clone(),
+            object: "text_completion",
+            created: head.created,
+            model: head.model.clone(),
+            engine: head.engine.clone(),
+            choices: choices
+                .into_iter()
+                .map(|c| TextChoice {
+                    index: c.index,
+                    text: c.text,
+                    logprobs: c.logprobs,
+                    finish_reason: c.finish.map(FinishReason::as_str),
+                })
+                .collect(),
+            usage: Some(usage),
+        }
     }
 
-    /// A stream chunk with generated text.
-    pub(crate) fn chunk(head: &ReplyHead, text: String) -> Self {
-        Self::build(head, text, None, None)
+    pub(crate) fn chunk_with(
+        head: &ReplyHead,
+        index: u32,
+        text: String,
+        logprobs: Option<CompletionLogprobs>,
+    ) -> Self {
+        Self::build(head, index, text, logprobs, None, None)
     }
 
-    /// The final stream chunk: no text, the finish reason, and the usage.
-    pub(crate) fn last(head: &ReplyHead, finish: FinishReason, usage: Usage) -> Self {
-        Self::build(head, String::new(), Some(finish.as_str()), Some(usage))
+    pub(crate) fn last_with(
+        head: &ReplyHead,
+        index: u32,
+        finish: FinishReason,
+        usage: Option<Usage>,
+        logprobs: Option<CompletionLogprobs>,
+    ) -> Self {
+        Self::build(
+            head,
+            index,
+            String::new(),
+            logprobs,
+            Some(finish.as_str()),
+            usage,
+        )
     }
 
     fn build(
         head: &ReplyHead,
+        index: u32,
         text: String,
+        logprobs: Option<CompletionLogprobs>,
         finish_reason: Option<&'static str>,
         usage: Option<Usage>,
     ) -> Self {
@@ -450,9 +713,9 @@ impl Completion {
             model: head.model.clone(),
             engine: head.engine.clone(),
             choices: vec![TextChoice {
-                index: 0,
+                index,
                 text,
-                logprobs: None,
+                logprobs,
                 finish_reason,
             }],
             usage,

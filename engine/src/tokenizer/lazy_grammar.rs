@@ -12,7 +12,14 @@
 //! rejections. Any matcher failure transitions only that request's controller to
 //! `GrammarPhase::Failed(reason)` without panicking.
 
+use super::ToolSpec;
+use super::encode::VocabPieces;
+use super::protocol::{CallGrammar, ChatProtocol, ReasoningFraming};
+use super::toolcall::{Start, ToolSchemas};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// Error returned by a [`ConstraintMatcher`] or controller invariant check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -807,6 +814,4932 @@ impl ConstraintMatcher for JsonEnvelopeMatcher {
     }
 }
 
+/// Server-level constrained generation target compiled into a [`LazyGrammarController`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputConstraintKind {
+    JsonObject,
+    JsonSchema { name: Option<String>, schema: Value },
+    ToolChoiceRequired { tools: Vec<ToolSpec> },
+    ToolChoiceNamed { name: String, tools: Vec<ToolSpec> },
+}
+
+/// Optional leading reasoning configuration permitted before the constrained output body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReasoningPreamble {
+    pub start_in_reasoning: bool,
+    pub allow_optional_open: bool,
+    pub open_marker: Vec<u8>,
+    pub close_marker: Vec<u8>,
+}
+
+impl ReasoningPreamble {
+    pub fn from_protocol(protocol: ChatProtocol, start: Start, thinking_enabled: bool) -> Self {
+        match protocol.framing {
+            ReasoningFraming::Delimited { open, close, .. } => Self {
+                start_in_reasoning: start == Start::Reasoning,
+                allow_optional_open: start == Start::Content
+                    && thinking_enabled
+                    && !open.is_empty(),
+                open_marker: open.as_bytes().to_vec(),
+                close_marker: close.as_bytes().to_vec(),
+            },
+            ReasoningFraming::SectionTagged {
+                thinking, content, ..
+            } => Self {
+                start_in_reasoning: false,
+                allow_optional_open: start == Start::Content
+                    && thinking_enabled
+                    && !thinking.is_empty()
+                    && !content.is_empty(),
+                open_marker: thinking.as_bytes().to_vec(),
+                close_marker: content.as_bytes().to_vec(),
+            },
+        }
+    }
+}
+
+/// Eagerly validates an [`OutputConstraintKind`] schema and tool specification at HTTP request parse time.
+pub fn validate_output_constraint(kind: &OutputConstraintKind) -> Result<(), ConstraintError> {
+    match kind {
+        OutputConstraintKind::JsonObject => Ok(()),
+        OutputConstraintKind::JsonSchema { schema, .. } => {
+            let _ = SchemaProgram::compile(schema)?;
+            Ok(())
+        }
+        OutputConstraintKind::ToolChoiceRequired { tools } => validate_tool_specs(tools, None),
+        OutputConstraintKind::ToolChoiceNamed { name, tools } => {
+            validate_tool_specs(tools, Some(name.as_str()))
+        }
+    }
+}
+
+fn validate_tool_specs(tools: &[ToolSpec], named: Option<&str>) -> Result<(), ConstraintError> {
+    if tools.is_empty() {
+        return Err(ConstraintError(
+            "tool_choice requires at least one tool definition".to_string(),
+        ));
+    }
+    let mut found_named = named.is_none();
+    let mut any_valid = false;
+    for tool in tools {
+        let def = tool.0.get("function").unwrap_or(&tool.0);
+        let Some(name) = def.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(target) = named {
+            if name != target {
+                continue;
+            }
+            found_named = true;
+        }
+        any_valid = true;
+        let params_val = def
+            .get("parameters")
+            .or_else(|| def.get("input_schema"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+        let prog = SchemaProgram::compile(&params_val)?;
+        match prog.node(prog.root_node()) {
+            SchemaNode::Object { .. } | SchemaNode::Any => {}
+            _ => {
+                return Err(ConstraintError(format!(
+                    "tool `{name}` parameters schema must describe an object"
+                )));
+            }
+        }
+    }
+    if !found_named {
+        return Err(ConstraintError(format!(
+            "tool_choice references unknown tool `{}`",
+            named.unwrap_or("")
+        )));
+    }
+    if !any_valid {
+        return Err(ConstraintError(
+            "tools must define at least one valid function".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Compiles a server output constraint into a ready [`LazyGrammarController`].
+pub fn compile_output_constraint(
+    kind: &OutputConstraintKind,
+    protocol: ChatProtocol,
+    start: Start,
+    thinking_enabled: bool,
+    tokenizer: &super::Tokenizer,
+    eos_tokens: &[u32],
+) -> Result<LazyGrammarController, ConstraintError> {
+    let vocab = tokenizer.vocab_size() as usize;
+    let eos_token_id = eos_tokens.first().copied().ok_or_else(|| {
+        ConstraintError("tokenizer has no EOS token ID for constrained decoding".to_string())
+    })?;
+    let pieces = tokenizer.vocab_pieces();
+    let preamble = ReasoningPreamble::from_protocol(protocol, start, thinking_enabled);
+    let eos_set: HashSet<u32> = eos_tokens.iter().copied().collect();
+
+    let matcher: Box<dyn ConstraintMatcher> = match kind {
+        OutputConstraintKind::JsonObject => {
+            let schema = serde_json::json!({ "type": "object" });
+            Box::new(JsonSchemaMatcher::new_with_preamble(
+                &schema,
+                pieces,
+                eos_token_id,
+                eos_set,
+                preamble,
+            )?)
+        }
+        OutputConstraintKind::JsonSchema { schema, .. } => Box::new(
+            JsonSchemaMatcher::new_with_preamble(schema, pieces, eos_token_id, eos_set, preamble)?,
+        ),
+        OutputConstraintKind::ToolChoiceRequired { tools } => {
+            Box::new(ToolCallConstraintMatcher::new(
+                tools,
+                None,
+                protocol.calls,
+                pieces,
+                eos_token_id,
+                eos_set,
+                preamble,
+            )?)
+        }
+        OutputConstraintKind::ToolChoiceNamed { name, tools } => {
+            Box::new(ToolCallConstraintMatcher::new(
+                tools,
+                Some(name.as_str()),
+                protocol.calls,
+                pieces,
+                eos_token_id,
+                eos_set,
+                preamble,
+            )?)
+        }
+    };
+
+    let config = LazyGrammarConfig::new(vocab, eos_token_id, Vec::new()).with_reenter(false);
+    Ok(LazyGrammarController::new(config, matcher))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AdditionalProps {
+    AllowAny,
+    Forbid,
+    Schema(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SchemaNode {
+    Any,
+    Null,
+    Bool(Option<bool>),
+    Number {
+        integer_only: bool,
+        exact_choices: Option<Vec<String>>,
+    },
+    String {
+        exact: Option<String>,
+    },
+    Array {
+        items: Option<usize>,
+        prefix_items: Vec<usize>,
+        items_after_prefix: bool,
+        min_items: usize,
+        max_items: Option<usize>,
+    },
+    Object {
+        properties: Vec<(String, usize)>,
+        required: Vec<String>,
+        additional: AdditionalProps,
+    },
+    Union {
+        branches: Vec<usize>,
+        exclusive: bool,
+    },
+}
+
+/// Compiled JSON Schema arena validated eagerly at request parse/submit time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaProgram {
+    nodes: Vec<SchemaNode>,
+    root: usize,
+}
+
+const UNSUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+    "dependentRequired",
+    "patternProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "propertyNames",
+    "minProperties",
+    "maxProperties",
+    "pattern",
+    "format",
+    "multipleOf",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "uniqueItems",
+    "contentEncoding",
+    "contentMediaType",
+];
+
+impl SchemaProgram {
+    pub(crate) fn compile(schema: &Value) -> Result<Self, ConstraintError> {
+        let mut nodes = Vec::new();
+        let mut compiler = SchemaCompiler {
+            root_doc: schema,
+            nodes: &mut nodes,
+            visiting: Vec::new(),
+        };
+        let root = compiler.compile_value(schema)?;
+        Ok(Self { nodes, root })
+    }
+
+    pub(crate) fn root_node(&self) -> usize {
+        self.root
+    }
+
+    fn node(&self, idx: usize) -> &SchemaNode {
+        &self.nodes[idx]
+    }
+}
+
+struct SchemaCompiler<'a> {
+    root_doc: &'a Value,
+    nodes: &'a mut Vec<SchemaNode>,
+    visiting: Vec<String>,
+}
+
+impl<'a> SchemaCompiler<'a> {
+    fn compile_value(&mut self, value: &Value) -> Result<usize, ConstraintError> {
+        match value {
+            Value::Bool(true) => Ok(self.push(SchemaNode::Any)),
+            Value::Bool(false) => Err(ConstraintError(
+                "JSON schema `false` matches no values".to_string(),
+            )),
+            Value::Object(obj) => self.compile_object(obj),
+            _ => Err(ConstraintError(
+                "JSON schema must be an object or boolean".to_string(),
+            )),
+        }
+    }
+
+    fn push(&mut self, node: SchemaNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        idx
+    }
+
+    fn resolve_pointer<'b>(&self, ptr: &str) -> Result<&'b Value, ConstraintError>
+    where
+        'a: 'b,
+    {
+        if ptr == "#" {
+            return Ok(self.root_doc);
+        }
+        let Some(path) = ptr.strip_prefix("#/") else {
+            return Err(ConstraintError(format!(
+                "unsupported external JSON schema $ref `{ptr}`"
+            )));
+        };
+        let mut cur = self.root_doc;
+        for raw_seg in path.split('/') {
+            let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+            cur = cur
+                .get(&seg)
+                .ok_or_else(|| ConstraintError(format!("unresolved JSON schema $ref `{ptr}`")))?;
+        }
+        Ok(cur)
+    }
+
+    fn compile_object(&mut self, obj: &Map<String, Value>) -> Result<usize, ConstraintError> {
+        if let Some(ref_val) = obj.get("$ref") {
+            let ptr = ref_val
+                .as_str()
+                .ok_or_else(|| ConstraintError("$ref must be a string".to_string()))?;
+            if self.visiting.iter().any(|seen| seen == ptr) {
+                return Err(ConstraintError(format!(
+                    "cyclic JSON schema $ref `{ptr}` is not supported"
+                )));
+            }
+            for kw in UNSUPPORTED_SCHEMA_KEYWORDS {
+                if obj.contains_key(*kw) {
+                    return Err(ConstraintError(format!(
+                        "unsupported JSON schema keyword `{kw}`"
+                    )));
+                }
+            }
+            let target = self.resolve_pointer(ptr)?;
+            self.visiting.push(ptr.to_string());
+            let compiled = self.compile_value(target);
+            self.visiting.pop();
+            return compiled;
+        }
+
+        for kw in UNSUPPORTED_SCHEMA_KEYWORDS {
+            if obj.contains_key(*kw) {
+                return Err(ConstraintError(format!(
+                    "unsupported JSON schema keyword `{kw}`"
+                )));
+            }
+        }
+
+        // Validate container keywords even if ignored for primitives or combined cleanly.
+        if let Some(defs) = obj.get("$defs").or_else(|| obj.get("definitions"))
+            && !defs.is_object()
+        {
+            return Err(ConstraintError(
+                "$defs/definitions in JSON schema must be an object".to_string(),
+            ));
+        }
+
+        let declared_types = parse_type_filter(obj.get("type"))?;
+
+        if let Some(const_val) = obj.get("const") {
+            if let Some(types) = &declared_types
+                && !types.iter().any(|ty| value_matches_type(const_val, *ty))
+            {
+                return Err(ConstraintError(
+                    "JSON schema `const` value does not satisfy `type`".to_string(),
+                ));
+            }
+            return self.compile_literal(const_val);
+        }
+
+        if let Some(enum_val) = obj.get("enum") {
+            let items = enum_val.as_array().ok_or_else(|| {
+                ConstraintError("JSON schema `enum` must be an array".to_string())
+            })?;
+            if items.is_empty() {
+                return Err(ConstraintError(
+                    "JSON schema `enum` must not be empty".to_string(),
+                ));
+            }
+            let mut branches = Vec::new();
+            for item in items {
+                if let Some(types) = &declared_types
+                    && !types.iter().any(|ty| value_matches_type(item, *ty))
+                {
+                    continue;
+                }
+                branches.push(self.compile_literal(item)?);
+            }
+            if branches.is_empty() {
+                return Err(ConstraintError(
+                    "no `enum` variant satisfies the declared `type`".to_string(),
+                ));
+            }
+            if branches.len() == 1 {
+                return Ok(branches[0]);
+            }
+            return Ok(self.push(SchemaNode::Union {
+                branches,
+                exclusive: false,
+            }));
+        }
+
+        if obj.contains_key("anyOf") || obj.contains_key("oneOf") {
+            if obj.contains_key("anyOf") && obj.contains_key("oneOf") {
+                return Err(ConstraintError(
+                    "combining `anyOf` and `oneOf` on the same schema node is unsupported"
+                        .to_string(),
+                ));
+            }
+            let exclusive = obj.contains_key("oneOf");
+            let key = if exclusive { "oneOf" } else { "anyOf" };
+            let arr = obj
+                .get(key)
+                .and_then(Value::as_array)
+                .ok_or_else(|| ConstraintError(format!("JSON schema `{key}` must be an array")))?;
+            if arr.is_empty() {
+                return Err(ConstraintError(format!(
+                    "JSON schema `{key}` must not be empty"
+                )));
+            }
+            let mut branches = Vec::with_capacity(arr.len());
+            for sub in arr {
+                branches.push(self.compile_value(sub)?);
+            }
+            return Ok(self.push(SchemaNode::Union {
+                branches,
+                exclusive,
+            }));
+        }
+
+        let has_obj_kw = obj.contains_key("properties")
+            || obj.contains_key("required")
+            || obj.contains_key("additionalProperties");
+        let has_arr_kw = obj.contains_key("items")
+            || obj.contains_key("prefixItems")
+            || obj.contains_key("minItems")
+            || obj.contains_key("maxItems");
+
+        if let Some(types) = declared_types {
+            if types.len() == 1 {
+                return self.compile_single_typed(types[0], obj);
+            }
+            let mut branches = Vec::with_capacity(types.len());
+            for ty in types {
+                branches.push(self.compile_single_typed(ty, obj)?);
+            }
+            return Ok(self.push(SchemaNode::Union {
+                branches,
+                exclusive: false,
+            }));
+        }
+
+        if has_obj_kw && has_arr_kw {
+            return Err(ConstraintError(
+                "JSON schema cannot mix object and array keywords without `type`".to_string(),
+            ));
+        }
+        if has_obj_kw {
+            return self.compile_single_typed(JsonType::Object, obj);
+        }
+        if has_arr_kw {
+            return self.compile_single_typed(JsonType::Array, obj);
+        }
+
+        Ok(self.push(SchemaNode::Any))
+    }
+
+    fn compile_single_typed(
+        &mut self,
+        ty: JsonType,
+        obj: &Map<String, Value>,
+    ) -> Result<usize, ConstraintError> {
+        match ty {
+            JsonType::Null => Ok(self.push(SchemaNode::Null)),
+            JsonType::Boolean => Ok(self.push(SchemaNode::Bool(None))),
+            JsonType::Integer => Ok(self.push(SchemaNode::Number {
+                integer_only: true,
+                exact_choices: None,
+            })),
+            JsonType::Number => Ok(self.push(SchemaNode::Number {
+                integer_only: false,
+                exact_choices: None,
+            })),
+            JsonType::String => Ok(self.push(SchemaNode::String { exact: None })),
+            JsonType::Array => {
+                let min_items = parse_nonneg_usize(obj.get("minItems"), "minItems")?.unwrap_or(0);
+                let max_items = parse_nonneg_usize(obj.get("maxItems"), "maxItems")?;
+                if let Some(max) = max_items
+                    && min_items > max
+                {
+                    return Err(ConstraintError(format!(
+                        "JSON schema minItems ({min_items}) exceeds maxItems ({max})"
+                    )));
+                }
+                let mut prefix_items = Vec::new();
+                if let Some(prefix_val) = obj.get("prefixItems") {
+                    let arr = prefix_val.as_array().ok_or_else(|| {
+                        ConstraintError("JSON schema prefixItems must be an array".to_string())
+                    })?;
+                    for sub in arr {
+                        prefix_items.push(self.compile_value(sub)?);
+                    }
+                }
+                let (items, items_after_prefix) = match obj.get("items") {
+                    None => (None, true),
+                    Some(Value::Bool(true)) => (None, true),
+                    Some(Value::Bool(false)) => {
+                        if prefix_items.is_empty() {
+                            if min_items > 0 {
+                                return Err(ConstraintError(
+                                    "JSON schema `items: false` with empty prefix conflicts with `minItems > 0`"
+                                        .to_string(),
+                                ));
+                            }
+                            return Ok(self.push(SchemaNode::Array {
+                                items: None,
+                                prefix_items: Vec::new(),
+                                items_after_prefix: false,
+                                min_items,
+                                max_items: Some(0),
+                            }));
+                        }
+                        (None, false)
+                    }
+                    Some(Value::Array(arr)) => {
+                        if !prefix_items.is_empty() {
+                            return Err(ConstraintError(
+                                "cannot specify both array `items` and `prefixItems`".to_string(),
+                            ));
+                        }
+                        for sub in arr {
+                            prefix_items.push(self.compile_value(sub)?);
+                        }
+                        (None, true)
+                    }
+                    Some(sub) => (Some(self.compile_value(sub)?), true),
+                };
+                if !items_after_prefix && min_items > prefix_items.len() {
+                    return Err(ConstraintError(
+                        "JSON schema minItems exceeds allowed tuple prefix length".to_string(),
+                    ));
+                }
+                Ok(self.push(SchemaNode::Array {
+                    items,
+                    prefix_items,
+                    items_after_prefix,
+                    min_items,
+                    max_items,
+                }))
+            }
+            JsonType::Object => {
+                let mut properties = Vec::new();
+                let mut prop_names = BTreeSet::new();
+                if let Some(props_val) = obj.get("properties") {
+                    let props_map = props_val.as_object().ok_or_else(|| {
+                        ConstraintError("JSON schema `properties` must be an object".to_string())
+                    })?;
+                    for (k, v) in props_map {
+                        prop_names.insert(k.clone());
+                        let compiled = self.compile_value(v)?;
+                        properties.push((k.clone(), compiled));
+                    }
+                }
+                let mut required = Vec::new();
+                let mut req_seen = HashSet::new();
+                if let Some(req_val) = obj.get("required") {
+                    let req_arr = req_val.as_array().ok_or_else(|| {
+                        ConstraintError("JSON schema `required` must be an array".to_string())
+                    })?;
+                    for item in req_arr {
+                        let key = item.as_str().ok_or_else(|| {
+                            ConstraintError(
+                                "JSON schema `required` entries must be strings".to_string(),
+                            )
+                        })?;
+                        if req_seen.insert(key.to_string()) {
+                            required.push(key.to_string());
+                        }
+                    }
+                }
+                let additional = match obj.get("additionalProperties") {
+                    None | Some(Value::Bool(true)) => AdditionalProps::AllowAny,
+                    Some(Value::Bool(false)) => AdditionalProps::Forbid,
+                    Some(other) => AdditionalProps::Schema(self.compile_value(other)?),
+                };
+                if additional == AdditionalProps::Forbid {
+                    for req in &required {
+                        if !prop_names.contains(req) {
+                            return Err(ConstraintError(format!(
+                                "JSON schema requires `{req}` which is absent from `properties` while additionalProperties is false"
+                            )));
+                        }
+                    }
+                }
+                Ok(self.push(SchemaNode::Object {
+                    properties,
+                    required,
+                    additional,
+                }))
+            }
+        }
+    }
+
+    fn compile_literal(&mut self, value: &Value) -> Result<usize, ConstraintError> {
+        match value {
+            Value::Null => Ok(self.push(SchemaNode::Null)),
+            Value::Bool(b) => Ok(self.push(SchemaNode::Bool(Some(*b)))),
+            Value::Number(n) => {
+                let raw = n.to_string();
+                let mut choices = vec![raw.clone()];
+                if let Some(int_part) = raw.strip_suffix(".0")
+                    && !choices.iter().any(|s| s == int_part)
+                {
+                    choices.push(int_part.to_string());
+                }
+                let integer_only = n.is_i64() || n.is_u64();
+                Ok(self.push(SchemaNode::Number {
+                    integer_only,
+                    exact_choices: Some(choices),
+                }))
+            }
+            Value::String(s) => Ok(self.push(SchemaNode::String {
+                exact: Some(s.clone()),
+            })),
+            Value::Array(items) => {
+                let mut prefix_items = Vec::with_capacity(items.len());
+                for item in items {
+                    prefix_items.push(self.compile_literal(item)?);
+                }
+                Ok(self.push(SchemaNode::Array {
+                    items: None,
+                    items_after_prefix: false,
+                    min_items: items.len(),
+                    max_items: Some(items.len()),
+                    prefix_items,
+                }))
+            }
+            Value::Object(map) => {
+                let mut properties = Vec::with_capacity(map.len());
+                let mut required = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    required.push(k.clone());
+                    properties.push((k.clone(), self.compile_literal(v)?));
+                }
+                Ok(self.push(SchemaNode::Object {
+                    properties,
+                    required,
+                    additional: AdditionalProps::Forbid,
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsonType {
+    Null,
+    Boolean,
+    Number,
+    Integer,
+    String,
+    Array,
+    Object,
+}
+
+fn parse_one_type(s: &str) -> Result<JsonType, ConstraintError> {
+    match s {
+        "null" => Ok(JsonType::Null),
+        "boolean" => Ok(JsonType::Boolean),
+        "number" => Ok(JsonType::Number),
+        "integer" => Ok(JsonType::Integer),
+        "string" => Ok(JsonType::String),
+        "array" => Ok(JsonType::Array),
+        "object" => Ok(JsonType::Object),
+        other => Err(ConstraintError(format!(
+            "unsupported JSON schema type `{other}`"
+        ))),
+    }
+}
+
+fn parse_type_filter(val: Option<&Value>) -> Result<Option<Vec<JsonType>>, ConstraintError> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    match val {
+        Value::String(s) => Ok(Some(vec![parse_one_type(s)?])),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err(ConstraintError(
+                    "JSON schema `type` array must not be empty".to_string(),
+                ));
+            }
+            let mut types = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    ConstraintError("JSON schema `type` array entries must be strings".to_string())
+                })?;
+                let parsed = parse_one_type(s)?;
+                if !types.contains(&parsed) {
+                    types.push(parsed);
+                }
+            }
+            Ok(Some(types))
+        }
+        _ => Err(ConstraintError(
+            "JSON schema `type` must be a string or array of strings".to_string(),
+        )),
+    }
+}
+
+fn value_matches_type(val: &Value, ty: JsonType) -> bool {
+    match ty {
+        JsonType::Null => val.is_null(),
+        JsonType::Boolean => val.is_boolean(),
+        JsonType::Integer => val.is_i64() || val.is_u64(),
+        JsonType::Number => val.is_number(),
+        JsonType::String => val.is_string(),
+        JsonType::Array => val.is_array(),
+        JsonType::Object => val.is_object(),
+    }
+}
+
+fn parse_nonneg_usize(val: Option<&Value>, field: &str) -> Result<Option<usize>, ConstraintError> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let n = val
+        .as_u64()
+        .ok_or_else(|| ConstraintError(format!("JSON schema `{field}` must be an integer >= 0")))?;
+    let u = usize::try_from(n)
+        .map_err(|_| ConstraintError(format!("JSON schema `{field}` is too large")))?;
+    Ok(Some(u))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Utf8Step {
+    Ready,
+    Cont1,
+    Cont2LowA0,  // lead E0: next 0xA0..=0xBF then Cont1
+    Cont2High9F, // lead ED: next 0x80..=0x9F then Cont1
+    Cont2Any,    // next 0x80..=0xBF then Cont1
+    Cont3Low90,  // lead F0: next 0x90..=0xBF then Cont2Any
+    Cont3High8F, // lead F4: next 0x80..=0x8F then Cont2Any
+    Cont3Any,    // next 0x80..=0xBF then Cont2Any
+}
+
+impl Utf8Step {
+    fn is_ready(self) -> bool {
+        self == Self::Ready
+    }
+
+    fn feed(self, byte: u8) -> Option<Self> {
+        match self {
+            Self::Ready => match byte {
+                0x00..=0x7F => Some(Self::Ready),
+                0xC2..=0xDF => Some(Self::Cont1),
+                0xE0 => Some(Self::Cont2LowA0),
+                0xE1..=0xEC | 0xEE..=0xEF => Some(Self::Cont2Any),
+                0xED => Some(Self::Cont2High9F),
+                0xF0 => Some(Self::Cont3Low90),
+                0xF1..=0xF3 => Some(Self::Cont3Any),
+                0xF4 => Some(Self::Cont3High8F),
+                _ => None,
+            },
+            Self::Cont1 => (0x80..=0xBF).contains(&byte).then_some(Self::Ready),
+            Self::Cont2LowA0 => (0xA0..=0xBF).contains(&byte).then_some(Self::Cont1),
+            Self::Cont2High9F => (0x80..=0x9F).contains(&byte).then_some(Self::Cont1),
+            Self::Cont2Any => (0x80..=0xBF).contains(&byte).then_some(Self::Cont1),
+            Self::Cont3Low90 => (0x90..=0xBF).contains(&byte).then_some(Self::Cont2Any),
+            Self::Cont3High8F => (0x80..=0x8F).contains(&byte).then_some(Self::Cont2Any),
+            Self::Cont3Any => (0x80..=0xBF).contains(&byte).then_some(Self::Cont2Any),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrEscape {
+    None,
+    Backslash,
+    Hex(u8, u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumStage {
+    Start,
+    Minus,
+    Zero,
+    IntDigits,
+    Dot,
+    FracDigits,
+    ExpSignOrDigit,
+    ExpDigitRequired,
+    ExpDigits,
+}
+
+impl NumStage {
+    fn is_complete(self) -> bool {
+        matches!(
+            self,
+            Self::Zero | Self::IntDigits | Self::FracDigits | Self::ExpDigits
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayStage {
+    AfterOpen,
+    AfterValue,
+    Comma,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObjStage {
+    AfterOpen,
+    InKey {
+        bytes: Vec<u8>,
+        escape: StrEscape,
+        utf8: Utf8Step,
+        raw_utf8_buf: [u8; 4],
+        raw_utf8_len: u8,
+    },
+    AfterKey {
+        prop_match: Option<usize>,
+        is_extra: bool,
+        required_extra_name: Option<String>,
+    },
+    AfterColon {
+        prop_match: Option<usize>,
+        required_extra_name: Option<String>,
+    },
+    AfterValue,
+    AfterComma,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JsonFrame {
+    Null {
+        pos: u8,
+    },
+    Bool {
+        target_true: bool,
+        pos: u8,
+    },
+    String {
+        exact: Option<Vec<u8>>,
+        matched: usize,
+        escape: StrEscape,
+        utf8: Utf8Step,
+        raw_utf8_buf: [u8; 4],
+        raw_utf8_len: u8,
+    },
+    Number {
+        integer_only: bool,
+        exact_choices: Option<Vec<String>>,
+        stage: NumStage,
+        buf: Vec<u8>,
+    },
+    Array {
+        node: Option<usize>,
+        count: usize,
+        stage: ArrayStage,
+    },
+    Object {
+        node: Option<usize>,
+        seen_props: Vec<bool>,
+        seen_extra_keys: BTreeSet<String>,
+        stage: ObjStage,
+    },
+}
+
+const MAX_JSON_NESTING: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OneOfMarker {
+    group_id: u64,
+    branch_idx: usize,
+    return_depth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreambleStage {
+    Body,
+    WaitClose { matched: usize },
+    OptionalOpen { pos: usize },
+    AfterCloseWs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SchemaThread {
+    preamble: PreambleStage,
+    stack: Vec<JsonFrame>,
+    expect_value_ws: Option<Option<usize>>, // Some(schema_node) if expecting next value, else top frame active
+    complete: bool,
+    oneof_stack: Vec<OneOfMarker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JsonEngineState {
+    program: Arc<SchemaProgram>,
+    preamble_cfg: ReasoningPreamble,
+    threads: Vec<SchemaThread>,
+    next_group_id: u64,
+}
+
+impl JsonEngineState {
+    fn new(program: Arc<SchemaProgram>, preamble_cfg: ReasoningPreamble) -> Self {
+        let root = Some(program.root_node());
+        let initial_preamble = if preamble_cfg.start_in_reasoning {
+            PreambleStage::WaitClose { matched: 0 }
+        } else if preamble_cfg.allow_optional_open {
+            PreambleStage::OptionalOpen { pos: 0 }
+        } else {
+            PreambleStage::Body
+        };
+
+        let mut base = Self {
+            program,
+            preamble_cfg: preamble_cfg.clone(),
+            threads: Vec::new(),
+            next_group_id: 1,
+        };
+        if matches!(initial_preamble, PreambleStage::OptionalOpen { .. }) {
+            let body_thread = SchemaThread {
+                preamble: PreambleStage::Body,
+                stack: Vec::new(),
+                expect_value_ws: Some(root),
+                complete: false,
+                oneof_stack: Vec::new(),
+            };
+            let open_thread = SchemaThread {
+                preamble: PreambleStage::OptionalOpen { pos: 0 },
+                stack: Vec::new(),
+                expect_value_ws: Some(root),
+                complete: false,
+                oneof_stack: Vec::new(),
+            };
+            // Expand root unions if any immediately when Body is ready.
+            let mut expanded = Vec::new();
+            base.expand_expect_value(&body_thread, &mut expanded);
+            expanded.push(open_thread);
+            base.threads = expanded;
+        } else if matches!(initial_preamble, PreambleStage::Body) {
+            let thread = SchemaThread {
+                preamble: PreambleStage::Body,
+                stack: Vec::new(),
+                expect_value_ws: Some(root),
+                complete: false,
+                oneof_stack: Vec::new(),
+            };
+            let mut expanded = Vec::new();
+            base.expand_expect_value(&thread, &mut expanded);
+            base.threads = expanded;
+        } else {
+            base.threads.push(SchemaThread {
+                preamble: initial_preamble,
+                stack: Vec::new(),
+                expect_value_ws: Some(root),
+                complete: false,
+                oneof_stack: Vec::new(),
+            });
+        }
+        base
+    }
+
+    fn expand_expect_value(&mut self, thread: &SchemaThread, out: &mut Vec<SchemaThread>) {
+        let Some(opt_node) = thread.expect_value_ws else {
+            out.push(thread.clone());
+            return;
+        };
+        let mut work = vec![(thread.clone(), opt_node)];
+        while let Some((cur_thread, node_opt)) = work.pop() {
+            let Some(node_idx) = node_opt else {
+                out.push(cur_thread);
+                continue;
+            };
+            match self.program.node(node_idx) {
+                SchemaNode::Union {
+                    branches,
+                    exclusive,
+                } => {
+                    let group_id = if *exclusive {
+                        let id = self.next_group_id;
+                        self.next_group_id += 1;
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    let return_depth = cur_thread.stack.len();
+                    for (branch_idx, &branch_node) in branches.iter().enumerate() {
+                        let mut forked = cur_thread.clone();
+                        forked.expect_value_ws = Some(Some(branch_node));
+                        if let Some(gid) = group_id {
+                            forked.oneof_stack.push(OneOfMarker {
+                                group_id: gid,
+                                branch_idx,
+                                return_depth,
+                            });
+                        }
+                        work.push((forked, Some(branch_node)));
+                    }
+                }
+                _ => out.push(cur_thread),
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.threads.iter().any(|t| {
+            t.preamble == PreambleStage::Body
+                && (t.complete
+                    || matches!(t.stack.last(), Some(JsonFrame::Number { stage, exact_choices, buf, .. }) if t.stack.len() == 1 && stage.is_complete() && number_matches_exact(buf, exact_choices.as_deref())))
+        })
+    }
+
+    fn can_finish_eos(&self) -> bool {
+        // Filter oneOf completion across top-level threads before permitting EOS!
+        self.top_level_completing_count() > 0
+    }
+
+    fn top_level_completing_count(&self) -> usize {
+        let mut completed: Vec<&SchemaThread> = Vec::new();
+        for t in &self.threads {
+            if t.preamble != PreambleStage::Body {
+                continue;
+            }
+            let valid_done = t.complete
+                || (t.stack.len() == 1
+                    && t.expect_value_ws.is_none()
+                    && matches!(
+                        t.stack.last(),
+                        Some(JsonFrame::Number {
+                            stage,
+                            exact_choices,
+                            buf,
+                            ..
+                        }) if stage.is_complete() && number_matches_exact(buf, exact_choices.as_deref())
+                    ));
+            if valid_done {
+                completed.push(t);
+            }
+        }
+        if completed.is_empty() {
+            return 0;
+        }
+        // Check any root-level oneOf constraints (return_depth == 0).
+        let mut group_counts: BTreeMap<u64, BTreeSet<usize>> = BTreeMap::new();
+        for t in &completed {
+            for m in &t.oneof_stack {
+                if m.return_depth == 0 {
+                    group_counts
+                        .entry(m.group_id)
+                        .or_default()
+                        .insert(m.branch_idx);
+                }
+            }
+        }
+        completed
+            .iter()
+            .filter(|t| {
+                t.oneof_stack.iter().all(|m| {
+                    m.return_depth != 0
+                        || group_counts.get(&m.group_id).is_some_and(|s| s.len() == 1)
+                })
+            })
+            .count()
+    }
+
+    fn allows_reasoning_special(&self) -> bool {
+        self.threads
+            .iter()
+            .any(|t| matches!(t.preamble, PreambleStage::WaitClose { .. }))
+    }
+
+    fn step_bytes(&self, bytes: &[u8]) -> Option<Self> {
+        let mut next = self.clone();
+        for &b in bytes {
+            if !next.step_one_byte(b) {
+                return None;
+            }
+        }
+        Some(next)
+    }
+
+    fn step_one_byte(&mut self, b: u8) -> bool {
+        let mut raw_next: Vec<(SchemaThread, Vec<OneOfMarker>)> = Vec::new();
+        let threads = std::mem::take(&mut self.threads);
+
+        for thread in threads {
+            self.step_thread_byte(thread, b, &mut raw_next);
+        }
+
+        if raw_next.is_empty() {
+            return false;
+        }
+
+        // Enforce exclusive `oneOf` semantics for any marker popped during this byte transition.
+        let mut popped_groups: BTreeMap<(u64, usize), BTreeSet<usize>> = BTreeMap::new();
+        for (_, popped) in &raw_next {
+            for m in popped {
+                popped_groups
+                    .entry((m.group_id, m.return_depth))
+                    .or_default()
+                    .insert(m.branch_idx);
+            }
+        }
+
+        self.threads.clear();
+        for (thread, popped) in raw_next {
+            let valid_oneof = popped.iter().all(|m| {
+                popped_groups
+                    .get(&(m.group_id, m.return_depth))
+                    .is_some_and(|branches| branches.len() == 1)
+            });
+            if valid_oneof {
+                self.push_dedup(thread);
+            }
+        }
+        !self.threads.is_empty()
+    }
+
+    fn push_dedup(&mut self, candidate: SchemaThread) {
+        if !self.threads.contains(&candidate) {
+            self.threads.push(candidate);
+        }
+    }
+
+    fn step_thread_byte(
+        &mut self,
+        mut thread: SchemaThread,
+        b: u8,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        match thread.preamble {
+            PreambleStage::WaitClose { matched } => {
+                // Disallow invalid NUL/C0? Any UTF-8 byte is fine inside reasoning; look for close marker.
+                let marker = &self.preamble_cfg.close_marker;
+                let next_matched = kmp_advance_byte(marker, matched, b);
+                if next_matched == marker.len() {
+                    thread.preamble = PreambleStage::AfterCloseWs;
+                } else {
+                    thread.preamble = PreambleStage::WaitClose {
+                        matched: next_matched,
+                    };
+                }
+                out.push((thread, Vec::new()));
+                return;
+            }
+            PreambleStage::OptionalOpen { pos } => {
+                let open = &self.preamble_cfg.open_marker;
+                if pos < open.len() && b == open[pos] {
+                    if pos + 1 == open.len() {
+                        thread.preamble = PreambleStage::WaitClose { matched: 0 };
+                    } else {
+                        thread.preamble = PreambleStage::OptionalOpen { pos: pos + 1 };
+                    }
+                    out.push((thread, Vec::new()));
+                }
+                return;
+            }
+            PreambleStage::AfterCloseWs => {
+                if is_json_ws(b) {
+                    out.push((thread, Vec::new()));
+                    return;
+                }
+                thread.preamble = PreambleStage::Body;
+                let mut expanded = Vec::new();
+                self.expand_expect_value(&thread, &mut expanded);
+                for exp in expanded {
+                    self.step_body_byte(exp, b, out);
+                }
+                return;
+            }
+            PreambleStage::Body => {}
+        }
+
+        self.step_body_byte(thread, b, out);
+    }
+
+    fn step_body_byte(
+        &mut self,
+        mut thread: SchemaThread,
+        b: u8,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        if thread.complete {
+            if is_json_ws(b) {
+                out.push((thread, Vec::new()));
+            }
+            return;
+        }
+
+        if let Some(node_opt) = thread.expect_value_ws {
+            if is_json_ws(b) {
+                out.push((thread, Vec::new()));
+                return;
+            }
+            if thread.stack.len() >= MAX_JSON_NESTING {
+                return;
+            }
+            self.start_value(thread, node_opt, b, out);
+            return;
+        }
+
+        let Some(top) = thread.stack.last_mut() else {
+            return;
+        };
+
+        match top {
+            JsonFrame::Null { pos } => {
+                const TARGET: &[u8] = b"null";
+                if (*pos as usize) < TARGET.len() && b == TARGET[*pos as usize] {
+                    *pos += 1;
+                    if *pos as usize == TARGET.len() {
+                        let popped = pop_completed_frame(&mut thread);
+                        out.push((thread, popped));
+                    } else {
+                        out.push((thread, Vec::new()));
+                    }
+                }
+            }
+            JsonFrame::Bool { target_true, pos } => {
+                let target: &[u8] = if *target_true { b"true" } else { b"false" };
+                if (*pos as usize) < target.len() && b == target[*pos as usize] {
+                    *pos += 1;
+                    if *pos as usize == target.len() {
+                        let popped = pop_completed_frame(&mut thread);
+                        out.push((thread, popped));
+                    } else {
+                        out.push((thread, Vec::new()));
+                    }
+                }
+            }
+            JsonFrame::String {
+                exact,
+                matched,
+                escape,
+                utf8,
+                raw_utf8_buf,
+                raw_utf8_len,
+            } => {
+                let Some(done) = step_json_string_byte(
+                    b,
+                    exact.as_deref(),
+                    matched,
+                    escape,
+                    utf8,
+                    raw_utf8_buf,
+                    raw_utf8_len,
+                ) else {
+                    return;
+                };
+                if done {
+                    let popped = pop_completed_frame(&mut thread);
+                    out.push((thread, popped));
+                } else {
+                    out.push((thread, Vec::new()));
+                }
+            }
+            JsonFrame::Number {
+                integer_only,
+                exact_choices,
+                stage,
+                buf,
+            } => {
+                if let Some(next_stage) =
+                    step_number_byte(*stage, b, *integer_only, buf, exact_choices.as_deref())
+                {
+                    *stage = next_stage;
+                    buf.push(b);
+                    out.push((thread, Vec::new()));
+                    return;
+                }
+                // Delimiter ends number only if complete and matching any `exact_choices`.
+                if stage.is_complete() && number_matches_exact(buf, exact_choices.as_deref()) {
+                    let popped = pop_completed_frame(&mut thread);
+                    if !popped.is_empty() {
+                        // Defer delimiter byte step on popped parent? First keep popped markers and step!
+                        let mut sub = Vec::new();
+                        self.step_body_byte(thread, b, &mut sub);
+                        for (t, mut inner_pop) in sub {
+                            let mut combined = popped.clone();
+                            combined.append(&mut inner_pop);
+                            out.push((t, combined));
+                        }
+                    } else {
+                        self.step_body_byte(thread, b, out);
+                    }
+                }
+            }
+            JsonFrame::Array { node, count, stage } => {
+                let node = *node;
+                let (min_items, max_items, items, prefix_items, items_after_prefix) = match node {
+                    None => (0usize, None, None, &[][..], true),
+                    Some(n) => match self.program.node(n) {
+                        SchemaNode::Array {
+                            min_items,
+                            max_items,
+                            items,
+                            prefix_items,
+                            items_after_prefix,
+                        } => (
+                            *min_items,
+                            *max_items,
+                            *items,
+                            prefix_items.as_slice(),
+                            *items_after_prefix,
+                        ),
+                        _ => return,
+                    },
+                };
+                match stage {
+                    ArrayStage::AfterOpen => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if b == b']' && *count >= min_items {
+                            let popped = pop_completed_frame(&mut thread);
+                            out.push((thread, popped));
+                            return;
+                        }
+                        if array_can_add_element(
+                            *count,
+                            max_items,
+                            prefix_items.len(),
+                            items_after_prefix,
+                        ) {
+                            let elem_node = array_element_node(*count, items, prefix_items);
+                            *count += 1;
+                            *stage = ArrayStage::AfterValue;
+                            thread.expect_value_ws = Some(elem_node);
+                            let mut expanded = Vec::new();
+                            self.expand_expect_value(&thread, &mut expanded);
+                            for exp in expanded {
+                                self.step_body_byte(exp, b, out);
+                            }
+                        }
+                    }
+                    ArrayStage::AfterValue => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if b == b']' && *count >= min_items {
+                            let popped = pop_completed_frame(&mut thread);
+                            out.push((thread, popped));
+                            return;
+                        }
+                        if b == b','
+                            && array_can_add_element(
+                                *count,
+                                max_items,
+                                prefix_items.len(),
+                                items_after_prefix,
+                            )
+                        {
+                            *stage = ArrayStage::Comma;
+                            out.push((thread, Vec::new()));
+                        }
+                    }
+                    ArrayStage::Comma => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if array_can_add_element(
+                            *count,
+                            max_items,
+                            prefix_items.len(),
+                            items_after_prefix,
+                        ) {
+                            let elem_node = array_element_node(*count, items, prefix_items);
+                            *count += 1;
+                            *stage = ArrayStage::AfterValue;
+                            thread.expect_value_ws = Some(elem_node);
+                            let mut expanded = Vec::new();
+                            self.expand_expect_value(&thread, &mut expanded);
+                            for exp in expanded {
+                                self.step_body_byte(exp, b, out);
+                            }
+                        }
+                    }
+                }
+            }
+            JsonFrame::Object {
+                node,
+                seen_props,
+                seen_extra_keys,
+                stage,
+            } => {
+                let node = *node;
+                let (properties, required, additional) = match node {
+                    None => (&[][..], &[][..], &AdditionalProps::AllowAny),
+                    Some(n) => match self.program.node(n) {
+                        SchemaNode::Object {
+                            properties,
+                            required,
+                            additional,
+                        } => (properties.as_slice(), required.as_slice(), additional),
+                        _ => return,
+                    },
+                };
+
+                let all_required_seen =
+                    object_all_required_seen(properties, required, seen_props, seen_extra_keys);
+                let more_keys_allowed =
+                    *additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+
+                match stage {
+                    ObjStage::AfterOpen => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if b == b'}' && all_required_seen {
+                            let popped = pop_completed_frame(&mut thread);
+                            out.push((thread, popped));
+                            return;
+                        }
+                        if b == b'"' && more_keys_allowed {
+                            *stage = ObjStage::InKey {
+                                bytes: Vec::new(),
+                                escape: StrEscape::None,
+                                utf8: Utf8Step::Ready,
+                                raw_utf8_buf: [0; 4],
+                                raw_utf8_len: 0,
+                            };
+                            out.push((thread, Vec::new()));
+                        }
+                    }
+                    ObjStage::AfterComma => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if b == b'"' && more_keys_allowed {
+                            *stage = ObjStage::InKey {
+                                bytes: Vec::new(),
+                                escape: StrEscape::None,
+                                utf8: Utf8Step::Ready,
+                                raw_utf8_buf: [0; 4],
+                                raw_utf8_len: 0,
+                            };
+                            out.push((thread, Vec::new()));
+                        }
+                    }
+                    ObjStage::InKey {
+                        bytes: key_bytes,
+                        escape,
+                        utf8,
+                        raw_utf8_buf,
+                        raw_utf8_len,
+                    } => {
+                        let key_ok = step_object_key_byte(
+                            b,
+                            key_bytes,
+                            escape,
+                            utf8,
+                            raw_utf8_buf,
+                            raw_utf8_len,
+                            properties,
+                            seen_props,
+                            seen_extra_keys,
+                            additional,
+                        );
+                        match key_ok {
+                            Some(false) => {
+                                out.push((thread, Vec::new()));
+                            }
+                            Some(true) => {
+                                let finished_key = String::from_utf8(key_bytes.clone()).ok();
+                                let Some(key_str) = finished_key else {
+                                    return;
+                                };
+                                if let Some(prop_idx) =
+                                    properties.iter().position(|(name, _)| *name == key_str)
+                                {
+                                    if seen_props[prop_idx] {
+                                        return;
+                                    }
+                                    seen_props[prop_idx] = true;
+                                    *stage = ObjStage::AfterKey {
+                                        prop_match: Some(prop_idx),
+                                        is_extra: false,
+                                        required_extra_name: None,
+                                    };
+                                    out.push((thread, Vec::new()));
+                                } else if *additional != AdditionalProps::Forbid
+                                    && !seen_extra_keys.contains(&key_str)
+                                {
+                                    let req_extra = required
+                                        .iter()
+                                        .any(|r| r == &key_str)
+                                        .then_some(key_str.clone());
+                                    seen_extra_keys.insert(key_str);
+                                    *stage = ObjStage::AfterKey {
+                                        prop_match: None,
+                                        is_extra: true,
+                                        required_extra_name: req_extra,
+                                    };
+                                    out.push((thread, Vec::new()));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    ObjStage::AfterKey {
+                        prop_match,
+                        is_extra: _,
+                        required_extra_name,
+                    } => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if b == b':' {
+                            *stage = ObjStage::AfterColon {
+                                prop_match: *prop_match,
+                                required_extra_name: required_extra_name.clone(),
+                            };
+                            out.push((thread, Vec::new()));
+                        }
+                    }
+                    ObjStage::AfterColon {
+                        prop_match,
+                        required_extra_name: _,
+                    } => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        let val_node = match prop_match {
+                            Some(idx) => Some(properties[*idx].1),
+                            None => match additional {
+                                AdditionalProps::AllowAny => None,
+                                AdditionalProps::Schema(s) => Some(*s),
+                                AdditionalProps::Forbid => return,
+                            },
+                        };
+                        *stage = ObjStage::AfterValue;
+                        thread.expect_value_ws = Some(val_node);
+                        let mut expanded = Vec::new();
+                        self.expand_expect_value(&thread, &mut expanded);
+                        for exp in expanded {
+                            self.step_body_byte(exp, b, out);
+                        }
+                    }
+                    ObjStage::AfterValue => {
+                        if is_json_ws(b) {
+                            out.push((thread, Vec::new()));
+                            return;
+                        }
+                        if b == b'}' && all_required_seen {
+                            let popped = pop_completed_frame(&mut thread);
+                            out.push((thread, popped));
+                            return;
+                        }
+                        if b == b',' && more_keys_allowed {
+                            *stage = ObjStage::AfterComma;
+                            out.push((thread, Vec::new()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_value(
+        &mut self,
+        mut thread: SchemaThread,
+        node_opt: Option<usize>,
+        b: u8,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        thread.expect_value_ws = None;
+        match node_opt.map(|idx| self.program.node(idx).clone()) {
+            None | Some(SchemaNode::Any) => match b {
+                b'n' => {
+                    thread.stack.push(JsonFrame::Null { pos: 1 });
+                    out.push((thread, Vec::new()));
+                }
+                b't' => {
+                    thread.stack.push(JsonFrame::Bool {
+                        target_true: true,
+                        pos: 1,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                b'f' => {
+                    thread.stack.push(JsonFrame::Bool {
+                        target_true: false,
+                        pos: 1,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                b'"' => {
+                    thread.stack.push(JsonFrame::String {
+                        exact: None,
+                        matched: 0,
+                        escape: StrEscape::None,
+                        utf8: Utf8Step::Ready,
+                        raw_utf8_buf: [0; 4],
+                        raw_utf8_len: 0,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                b'-' | b'0'..=b'9' => {
+                    if let Some(stage) = step_number_byte(NumStage::Start, b, false, &[], None) {
+                        thread.stack.push(JsonFrame::Number {
+                            integer_only: false,
+                            exact_choices: None,
+                            stage,
+                            buf: vec![b],
+                        });
+                        out.push((thread, Vec::new()));
+                    }
+                }
+                b'[' => {
+                    thread.stack.push(JsonFrame::Array {
+                        node: None,
+                        count: 0,
+                        stage: ArrayStage::AfterOpen,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                b'{' => {
+                    thread.stack.push(JsonFrame::Object {
+                        node: None,
+                        seen_props: Vec::new(),
+                        seen_extra_keys: BTreeSet::new(),
+                        stage: ObjStage::AfterOpen,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                _ => {}
+            },
+            Some(SchemaNode::Null) => {
+                if b == b'n' {
+                    thread.stack.push(JsonFrame::Null { pos: 1 });
+                    out.push((thread, Vec::new()));
+                }
+            }
+            Some(SchemaNode::Bool(exact)) => match b {
+                b't' if exact != Some(false) => {
+                    thread.stack.push(JsonFrame::Bool {
+                        target_true: true,
+                        pos: 1,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                b'f' if exact != Some(true) => {
+                    thread.stack.push(JsonFrame::Bool {
+                        target_true: false,
+                        pos: 1,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+                _ => {}
+            },
+            Some(SchemaNode::String { exact }) => {
+                if b == b'"' {
+                    thread.stack.push(JsonFrame::String {
+                        exact: exact.map(|s| s.into_bytes()),
+                        matched: 0,
+                        escape: StrEscape::None,
+                        utf8: Utf8Step::Ready,
+                        raw_utf8_buf: [0; 4],
+                        raw_utf8_len: 0,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+            }
+            Some(SchemaNode::Number {
+                integer_only,
+                exact_choices,
+            }) => {
+                if let Some(stage) = step_number_byte(
+                    NumStage::Start,
+                    b,
+                    integer_only,
+                    &[],
+                    exact_choices.as_deref(),
+                ) {
+                    thread.stack.push(JsonFrame::Number {
+                        integer_only,
+                        exact_choices,
+                        stage,
+                        buf: vec![b],
+                    });
+                    out.push((thread, Vec::new()));
+                }
+            }
+            Some(SchemaNode::Array { .. }) => {
+                if b == b'[' {
+                    thread.stack.push(JsonFrame::Array {
+                        node: node_opt,
+                        count: 0,
+                        stage: ArrayStage::AfterOpen,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+            }
+            Some(SchemaNode::Object { properties, .. }) => {
+                if b == b'{' {
+                    thread.stack.push(JsonFrame::Object {
+                        node: node_opt,
+                        seen_props: vec![false; properties.len()],
+                        seen_extra_keys: BTreeSet::new(),
+                        stage: ObjStage::AfterOpen,
+                    });
+                    out.push((thread, Vec::new()));
+                }
+            }
+            Some(SchemaNode::Union { .. }) => {
+                // Should already have been expanded by `expand_expect_value`.
+            }
+        }
+    }
+}
+
+fn pop_completed_frame(thread: &mut SchemaThread) -> Vec<OneOfMarker> {
+    thread.stack.pop();
+    if thread.stack.is_empty() {
+        thread.complete = true;
+    }
+    let depth = thread.stack.len();
+    let mut popped = Vec::new();
+    let mut keep = Vec::with_capacity(thread.oneof_stack.len());
+    for m in thread.oneof_stack.drain(..) {
+        if m.return_depth == depth {
+            popped.push(m);
+        } else {
+            keep.push(m);
+        }
+    }
+    thread.oneof_stack = keep;
+    popped
+}
+
+fn array_can_add_element(
+    count: usize,
+    max_items: Option<usize>,
+    prefix_len: usize,
+    items_after_prefix: bool,
+) -> bool {
+    if let Some(max) = max_items
+        && count >= max
+    {
+        return false;
+    }
+    if !items_after_prefix && count >= prefix_len {
+        return false;
+    }
+    true
+}
+
+fn array_element_node(count: usize, items: Option<usize>, prefix_items: &[usize]) -> Option<usize> {
+    if count < prefix_items.len() {
+        Some(prefix_items[count])
+    } else {
+        items
+    }
+}
+
+fn object_all_required_seen(
+    properties: &[(String, usize)],
+    required: &[String],
+    seen_props: &[bool],
+    seen_extra_keys: &BTreeSet<String>,
+) -> bool {
+    required.iter().all(|req| {
+        if let Some(idx) = properties.iter().position(|(name, _)| name == req) {
+            seen_props[idx]
+        } else {
+            seen_extra_keys.contains(req)
+        }
+    })
+}
+
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn kmp_advance_byte(pattern: &[u8], mut matched: usize, byte: u8) -> usize {
+    if pattern.is_empty() {
+        return 0;
+    }
+    while matched > 0 && pattern[matched] != byte {
+        // Recompute fallback over small framing marker slice cleanly without extra allocation.
+        let suffix = &pattern[..matched];
+        matched = (1..matched)
+            .rev()
+            .find(|&len| suffix[suffix.len() - len..] == pattern[..len])
+            .unwrap_or(0);
+    }
+    if pattern[matched] == byte {
+        matched += 1;
+    }
+    matched
+}
+
+fn step_number_byte(
+    stage: NumStage,
+    b: u8,
+    integer_only: bool,
+    buf: &[u8],
+    exact_choices: Option<&[String]>,
+) -> Option<NumStage> {
+    let next = match stage {
+        NumStage::Start => match b {
+            b'-' => NumStage::Minus,
+            b'0' => NumStage::Zero,
+            b'1'..=b'9' => NumStage::IntDigits,
+            _ => return None,
+        },
+        NumStage::Minus => match b {
+            b'0' => NumStage::Zero,
+            b'1'..=b'9' => NumStage::IntDigits,
+            _ => return None,
+        },
+        NumStage::Zero => match b {
+            b'.' if !integer_only => NumStage::Dot,
+            b'e' | b'E' if !integer_only => NumStage::ExpSignOrDigit,
+            _ => return None,
+        },
+        NumStage::IntDigits => match b {
+            b'0'..=b'9' => NumStage::IntDigits,
+            b'.' if !integer_only => NumStage::Dot,
+            b'e' | b'E' if !integer_only => NumStage::ExpSignOrDigit,
+            _ => return None,
+        },
+        NumStage::Dot => match b {
+            b'0'..=b'9' => NumStage::FracDigits,
+            _ => return None,
+        },
+        NumStage::FracDigits => match b {
+            b'0'..=b'9' => NumStage::FracDigits,
+            b'e' | b'E' => NumStage::ExpSignOrDigit,
+            _ => return None,
+        },
+        NumStage::ExpSignOrDigit => match b {
+            b'+' | b'-' => NumStage::ExpDigitRequired,
+            b'0'..=b'9' => NumStage::ExpDigits,
+            _ => return None,
+        },
+        NumStage::ExpDigitRequired => match b {
+            b'0'..=b'9' => NumStage::ExpDigits,
+            _ => return None,
+        },
+        NumStage::ExpDigits => match b {
+            b'0'..=b'9' => NumStage::ExpDigits,
+            _ => return None,
+        },
+    };
+    if let Some(choices) = exact_choices {
+        let mut candidate = Vec::with_capacity(buf.len() + 1);
+        candidate.extend_from_slice(buf);
+        candidate.push(b);
+        if !choices.iter().any(|c| c.as_bytes().starts_with(&candidate)) {
+            return None;
+        }
+    }
+    Some(next)
+}
+
+fn number_matches_exact(buf: &[u8], exact_choices: Option<&[String]>) -> bool {
+    let Some(choices) = exact_choices else {
+        return true;
+    };
+    choices.iter().any(|c| c.as_bytes() == buf)
+}
+
+/// Steps one byte inside a JSON string (`Some(true)` = closing `"` accepted).
+#[allow(clippy::too_many_arguments)]
+fn step_json_string_byte(
+    b: u8,
+    exact: Option<&[u8]>,
+    matched: &mut usize,
+    escape: &mut StrEscape,
+    utf8: &mut Utf8Step,
+    raw_utf8_buf: &mut [u8; 4],
+    raw_utf8_len: &mut u8,
+) -> Option<bool> {
+    if *escape != StrEscape::None {
+        return step_escape_byte(b, escape, |decoded_bytes| {
+            if let Some(target) = exact {
+                if !target[*matched..].starts_with(decoded_bytes) {
+                    return false;
+                }
+                *matched += decoded_bytes.len();
+            }
+            true
+        })
+        .then_some(false);
+    }
+
+    if !utf8.is_ready() {
+        let next_utf8 = utf8.feed(b)?;
+        raw_utf8_buf[*raw_utf8_len as usize] = b;
+        *raw_utf8_len += 1;
+        *utf8 = next_utf8;
+        if let Some(target) = exact {
+            let chunk = &raw_utf8_buf[..*raw_utf8_len as usize];
+            if utf8.is_ready() {
+                if !target[*matched..].starts_with(chunk) {
+                    return None;
+                }
+                *matched += chunk.len();
+                *raw_utf8_len = 0;
+            }
+        } else if utf8.is_ready() {
+            *raw_utf8_len = 0;
+        }
+        return Some(false);
+    }
+
+    if b == b'"' {
+        if let Some(target) = exact
+            && *matched != target.len()
+        {
+            return None;
+        }
+        return Some(true);
+    }
+    if b == b'\\' {
+        *escape = StrEscape::Backslash;
+        return Some(false);
+    }
+    if b < 0x20 {
+        return None;
+    }
+    let next_utf8 = utf8.feed(b)?;
+    if next_utf8.is_ready() {
+        if let Some(target) = exact {
+            if target.get(*matched) != Some(&b) {
+                return None;
+            }
+            *matched += 1;
+        }
+    } else {
+        raw_utf8_buf[0] = b;
+        *raw_utf8_len = 1;
+        *utf8 = next_utf8;
+    }
+    Some(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_object_key_byte(
+    b: u8,
+    key_bytes: &mut Vec<u8>,
+    escape: &mut StrEscape,
+    utf8: &mut Utf8Step,
+    raw_utf8_buf: &mut [u8; 4],
+    raw_utf8_len: &mut u8,
+    properties: &[(String, usize)],
+    seen_props: &[bool],
+    seen_extra_keys: &BTreeSet<String>,
+    additional: &AdditionalProps,
+) -> Option<bool> {
+    let key_prefix_ok = |bytes: &[u8]| -> bool {
+        if *additional != AdditionalProps::Forbid {
+            return true;
+        }
+        properties
+            .iter()
+            .enumerate()
+            .any(|(i, (name, _))| !seen_props[i] && name.as_bytes().starts_with(bytes))
+    };
+
+    if *escape != StrEscape::None {
+        return step_escape_byte(b, escape, |decoded_bytes| {
+            key_bytes.extend_from_slice(decoded_bytes);
+            key_prefix_ok(key_bytes)
+        })
+        .then_some(false);
+    }
+
+    if !utf8.is_ready() {
+        let next_utf8 = utf8.feed(b)?;
+        raw_utf8_buf[*raw_utf8_len as usize] = b;
+        *raw_utf8_len += 1;
+        *utf8 = next_utf8;
+        if utf8.is_ready() {
+            key_bytes.extend_from_slice(&raw_utf8_buf[..*raw_utf8_len as usize]);
+            *raw_utf8_len = 0;
+            if !key_prefix_ok(key_bytes) {
+                return None;
+            }
+        }
+        return Some(false);
+    }
+
+    if b == b'"' {
+        let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+            return None;
+        };
+        if let Some(idx) = properties.iter().position(|(name, _)| name == key_str) {
+            return (!seen_props[idx]).then_some(true);
+        }
+        return (*additional != AdditionalProps::Forbid && !seen_extra_keys.contains(key_str))
+            .then_some(true);
+    }
+    if b == b'\\' {
+        *escape = StrEscape::Backslash;
+        return Some(false);
+    }
+    if b < 0x20 {
+        return None;
+    }
+    let next_utf8 = utf8.feed(b)?;
+    if next_utf8.is_ready() {
+        key_bytes.push(b);
+        if !key_prefix_ok(key_bytes) {
+            return None;
+        }
+    } else {
+        raw_utf8_buf[0] = b;
+        *raw_utf8_len = 1;
+        *utf8 = next_utf8;
+    }
+    Some(false)
+}
+
+fn step_escape_byte(b: u8, escape: &mut StrEscape, on_decoded: impl FnOnce(&[u8]) -> bool) -> bool {
+    match *escape {
+        StrEscape::None => false,
+        StrEscape::Backslash => {
+            let decoded: Option<u8> = match b {
+                b'"' => Some(b'"'),
+                b'\\' => Some(b'\\'),
+                b'/' => Some(b'/'),
+                b'b' => Some(0x08),
+                b'f' => Some(0x0C),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b't' => Some(b'\t'),
+                b'u' => {
+                    *escape = StrEscape::Hex(0, 0);
+                    return true;
+                }
+                _ => None,
+            };
+            let Some(ch) = decoded else {
+                return false;
+            };
+            *escape = StrEscape::None;
+            on_decoded(&[ch])
+        }
+        StrEscape::Hex(count, acc) => {
+            let Some(digit) = hex_val(b) else {
+                return false;
+            };
+            let next_acc = (acc << 4) | u16::from(digit);
+            if count < 3 {
+                *escape = StrEscape::Hex(count + 1, next_acc);
+                true
+            } else {
+                *escape = StrEscape::None;
+                if (0xD800..=0xDFFF).contains(&next_acc) {
+                    // Surrogates require UTF-16 pairing; allow raw escaped \uXXXX cleanly for unconstrained strings.
+                    let mut buf = [0u8; 4];
+                    let _ = &mut buf;
+                    // Reject unmatched surrogate inside exact matchers only via `\u` bypass check:
+                    // For arbitrary strings `\uD800` could pair next; accept decoded 3 bytes for non-exact!
+                    return on_decoded(&[]);
+                }
+                let Some(ch) = char::from_u32(u32::from(next_acc)) else {
+                    return false;
+                };
+                let mut utf8_buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut utf8_buf);
+                on_decoded(s.as_bytes())
+            }
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn fill_trie_bitmask<S: Clone>(
+    pieces: &VocabPieces,
+    mask: &mut LogitBitmask,
+    init_state: S,
+    step_byte: &mut impl FnMut(&S, u8) -> Option<S>,
+) {
+    let mut stack: Vec<(u32, S)> = vec![(0, init_state)];
+    while let Some((node_idx, state)) = stack.pop() {
+        let node = &pieces.trie_nodes[node_idx as usize];
+        if node.token_len > 0 && node_idx != 0 {
+            let start = node.token_start as usize;
+            let end = start + node.token_len as usize;
+            for &tok_id in &pieces.trie_terminals[start..end] {
+                mask.set(tok_id, true);
+            }
+        }
+        let edge_start = node.child_start as usize;
+        let edge_end = edge_start + node.child_len as usize;
+        for &(byte, next_node) in &pieces.trie_edges[edge_start..edge_end] {
+            if let Some(next_state) = step_byte(&state, byte) {
+                stack.push((next_node, next_state));
+            }
+        }
+    }
+}
+
+/// [`ConstraintMatcher`] enforcing a compiled JSON Schema (plus optional leading reasoning block).
+#[derive(Clone, Debug)]
+pub struct JsonSchemaMatcher {
+    pieces: Arc<VocabPieces>,
+    eos_token_id: u32,
+    eos_tokens: HashSet<u32>,
+    state: JsonEngineState,
+    initial: JsonEngineState,
+    checkpoints: Vec<JsonEngineState>,
+}
+
+impl JsonSchemaMatcher {
+    pub fn new(
+        schema: &Value,
+        pieces: Arc<VocabPieces>,
+        eos_token_id: u32,
+    ) -> Result<Self, ConstraintError> {
+        let mut eos_set = HashSet::new();
+        eos_set.insert(eos_token_id);
+        Self::new_with_preamble(
+            schema,
+            pieces,
+            eos_token_id,
+            eos_set,
+            ReasoningPreamble::default(),
+        )
+    }
+
+    pub fn new_with_preamble(
+        schema: &Value,
+        pieces: Arc<VocabPieces>,
+        eos_token_id: u32,
+        eos_tokens: HashSet<u32>,
+        preamble: ReasoningPreamble,
+    ) -> Result<Self, ConstraintError> {
+        let program = Arc::new(SchemaProgram::compile(schema)?);
+        let initial = JsonEngineState::new(program, preamble);
+        Ok(Self {
+            pieces,
+            eos_token_id,
+            eos_tokens,
+            state: initial.clone(),
+            initial,
+            checkpoints: Vec::new(),
+        })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+}
+
+impl ConstraintMatcher for JsonSchemaMatcher {
+    fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+        mask.clear();
+        let can_eos = self.state.can_finish_eos();
+        if can_eos {
+            mask.set(self.eos_token_id, true);
+        }
+        let in_reasoning = self.state.allows_reasoning_special();
+        for &(special_id, ref content) in &self.pieces.special_tokens {
+            if self.eos_tokens.contains(&special_id) {
+                continue;
+            }
+            if content == self.state.preamble_cfg.close_marker.as_slice()
+                || content == self.state.preamble_cfg.open_marker.as_slice()
+            {
+                if self.state.step_bytes(content).is_some() {
+                    mask.set(special_id, true);
+                }
+            } else if in_reasoning {
+                mask.set(special_id, true);
+            }
+        }
+        fill_trie_bitmask(&self.pieces, mask, self.state.clone(), &mut |st, byte| {
+            st.step_bytes(&[byte])
+        });
+        Ok(())
+    }
+
+    fn accept_token(&mut self, token_id: u32) -> Result<bool, ConstraintError> {
+        let idx = token_id as usize;
+        if idx >= self.pieces.bytes.len() {
+            return Err(ConstraintError(format!(
+                "token {token_id} out of vocabulary range {}",
+                self.pieces.bytes.len()
+            )));
+        }
+        if self.pieces.is_special[idx] {
+            if let Some((_, content)) = self
+                .pieces
+                .special_tokens
+                .iter()
+                .find(|(id, _)| *id == token_id)
+            {
+                if content == self.state.preamble_cfg.close_marker.as_slice()
+                    || content == self.state.preamble_cfg.open_marker.as_slice()
+                {
+                    let Some(next) = self.state.step_bytes(content) else {
+                        return Err(ConstraintError(format!(
+                            "special token {token_id} violates JSON schema preamble"
+                        )));
+                    };
+                    self.state = next;
+                    return Ok(self.state.is_complete());
+                }
+                if self.state.allows_reasoning_special() && !self.eos_tokens.contains(&token_id) {
+                    return Ok(false);
+                }
+            }
+            return Err(ConstraintError(format!(
+                "special token {token_id} disallowed inside JSON schema output"
+            )));
+        }
+
+        let piece = &self.pieces.bytes[idx];
+        let Some(next) = self.state.step_bytes(piece) else {
+            return Err(ConstraintError(format!(
+                "token {token_id} ({:?}) violates JSON schema constraint",
+                String::from_utf8_lossy(piece)
+            )));
+        };
+        self.state = next;
+        Ok(self.state.is_complete())
+    }
+
+    fn checkpoint(&mut self) -> Result<(), ConstraintError> {
+        self.checkpoints.push(self.state.clone());
+        Ok(())
+    }
+
+    fn rollback(&mut self, depth: usize) -> Result<(), ConstraintError> {
+        if depth == 0 {
+            return Ok(());
+        }
+        if depth > self.checkpoints.len() {
+            return Err(ConstraintError(format!(
+                "JsonSchemaMatcher rollback depth {depth} exceeds stack {}",
+                self.checkpoints.len()
+            )));
+        }
+        let target = self.checkpoints.len() - depth;
+        self.state = self.checkpoints[target].clone();
+        self.checkpoints.truncate(target);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.state = self.initial.clone();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompiledTool {
+    name: String,
+    params_program: Arc<SchemaProgram>,
+    param_is_string: Vec<bool>,
+    prop_index: BTreeMap<String, usize>,
+    required: Vec<String>,
+    additional: AdditionalProps,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TagValueMode {
+    RawString {
+        exact: Option<Vec<u8>>,
+        matched: usize,
+        utf8: Utf8Step,
+        close_tag: &'static [u8],
+        close_matched: usize,
+        /// Pending optional `\n` or prefix before `close_tag`.
+        raw_utf8_len: u8,
+        need_leading_nl_check: bool,
+    },
+    Json {
+        engine: Box<JsonEngineState>,
+    },
+    ColonBraceVal {
+        stack: Vec<ColonFrame>,
+        expect_value_ws: Option<Option<usize>>,
+        complete: bool,
+        oneof_stack: Vec<OneOfMarker>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColonFrame {
+    Null {
+        pos: u8,
+    },
+    Bool {
+        target_true: bool,
+        pos: u8,
+    },
+    DelimString {
+        exact: Option<Vec<u8>>,
+        matched: usize,
+        utf8: Utf8Step,
+        raw_utf8_buf: [u8; 4],
+        raw_utf8_len: u8,
+        close_pos: usize,
+        pending_buf: [u8; 5], // `<|"|>` is 5 bytes!
+        pending_len: u8,
+    },
+    Number {
+        integer_only: bool,
+        exact_choices: Option<Vec<String>>,
+        stage: NumStage,
+        buf: Vec<u8>,
+    },
+    Array {
+        node: Option<usize>,
+        count: usize,
+        stage: ArrayStage,
+    },
+    Object {
+        node: Option<usize>,
+        seen_props: Vec<bool>,
+        seen_extra_keys: BTreeSet<String>,
+        stage: ColonObjStage,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColonObjStage {
+    AfterOpen,
+    BareKey {
+        bytes: Vec<u8>,
+    },
+    QuotedKey {
+        bytes: Vec<u8>,
+        utf8: Utf8Step,
+        close_pos: usize,
+        pending_buf: [u8; 5],
+        pending_len: u8,
+    },
+    AfterKey {
+        prop_match: Option<usize>,
+        required_extra_name: Option<String>,
+    },
+    AfterColon {
+        prop_match: Option<usize>,
+    },
+    AfterValue,
+    AfterComma,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolCallThread {
+    Preamble(PreambleStage),
+    BeforeOpenWs {
+        allow_ws: bool,
+        matched: usize,
+    },
+    JsonEnvelopeBody {
+        engine: JsonEngineState,
+        close_pos: usize,
+        closing: bool,
+        done: bool,
+    },
+    XmlFuncPickName {
+        name_buf: Vec<u8>,
+    },
+    XmlFuncAfterName {
+        tool_idx: usize,
+        saw_tag_end: bool,
+    },
+    XmlFuncBodyWs {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+    },
+    XmlFuncTag {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        buf: Vec<u8>,
+    },
+    XmlFuncParamKey {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        key_buf: Vec<u8>,
+    },
+    XmlFuncParamLeadingNl {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        param_idx: Option<usize>,
+        param_node: Option<usize>,
+        is_str: bool,
+    },
+    XmlFuncParamValue {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        mode: TagValueMode,
+    },
+    XmlFuncParamCloseTrailing {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        pos: usize,
+    },
+    XmlFuncClose {
+        pos: usize,
+    },
+    XmlPairsPickName {
+        buf: Vec<u8>,
+    },
+    XmlPairsBody {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        stage: XmlPairsStage,
+    },
+    ColonPickName {
+        name_buf: Vec<u8>,
+    },
+    ColonBody {
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        obj_stage: ColonObjStage,
+        active_val: Option<TagValueMode>,
+    },
+    ColonClose {
+        pos: usize,
+    },
+    Complete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum XmlPairsStage {
+    AfterToolName {
+        buf: Vec<u8>,
+    },
+    InKey {
+        key_buf: Vec<u8>,
+        match_close: usize,
+    },
+    WaitArgValueOpen {
+        key: String,
+        param_idx: Option<usize>,
+        param_node: Option<usize>,
+        is_str: bool,
+        pos: usize,
+    },
+    InValue {
+        mode: TagValueMode,
+    },
+    AfterValueWs {
+        close_pos: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ToolCallEngine {
+    grammar: CallGrammar,
+    preamble: ReasoningPreamble,
+    tools: Vec<CompiledTool>,
+    threads: Vec<ToolCallThread>,
+    next_group_id: u64,
+}
+
+const COLON_QUOTE: &[u8] = b"<|\"|>";
+
+impl ToolCallEngine {
+    fn new(
+        tools_spec: &[ToolSpec],
+        named: Option<&str>,
+        grammar: CallGrammar,
+        preamble: ReasoningPreamble,
+    ) -> Result<Self, ConstraintError> {
+        if matches!(grammar, CallGrammar::Disabled) {
+            return Err(ConstraintError(
+                "tool_choice requires tool calling support, which this model's chat protocol disables"
+                    .to_string(),
+            ));
+        }
+        if tools_spec.is_empty() {
+            return Err(ConstraintError(
+                "tool_choice requires non-empty tools list".to_string(),
+            ));
+        }
+
+        let schemas_helper = ToolSchemas::from_tools(tools_spec);
+        let mut selected = Vec::new();
+        for tool in tools_spec {
+            let def = tool.0.get("function").unwrap_or(&tool.0);
+            let Some(name) = def.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(target) = named
+                && name != target
+            {
+                continue;
+            }
+            let params_val = def
+                .get("parameters")
+                .or_else(|| def.get("input_schema"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+            let program = Arc::new(SchemaProgram::compile(&params_val)?);
+            let (properties, required, additional) = match program.node(program.root_node()) {
+                SchemaNode::Object {
+                    properties,
+                    required,
+                    additional,
+                } => (properties.clone(), required.clone(), additional.clone()),
+                SchemaNode::Any => (Vec::new(), Vec::new(), AdditionalProps::AllowAny),
+                _ => {
+                    return Err(ConstraintError(format!(
+                        "tool `{name}` parameters schema must describe an object"
+                    )));
+                }
+            };
+            let mut prop_index = BTreeMap::new();
+            let mut param_is_string = Vec::with_capacity(properties.len());
+            for (i, (k, _)) in properties.iter().enumerate() {
+                prop_index.insert(k.clone(), i);
+                param_is_string.push(schemas_helper.is_string(name, k));
+            }
+            selected.push(CompiledTool {
+                name: name.to_string(),
+                params_program: program,
+                param_is_string,
+                prop_index,
+                required,
+                additional,
+            });
+        }
+
+        if let Some(target) = named
+            && selected.is_empty()
+        {
+            return Err(ConstraintError(format!(
+                "tool_choice references unknown function `{target}`"
+            )));
+        }
+        if selected.is_empty() {
+            return Err(ConstraintError(
+                "tools must define at least one valid function".to_string(),
+            ));
+        }
+
+        let mut threads = Vec::new();
+        if preamble.start_in_reasoning {
+            threads.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
+                matched: 0,
+            }));
+        } else {
+            if preamble.allow_optional_open {
+                threads.push(ToolCallThread::Preamble(PreambleStage::OptionalOpen {
+                    pos: 0,
+                }));
+            }
+            threads.push(ToolCallThread::BeforeOpenWs {
+                allow_ws: true,
+                matched: 0,
+            });
+        }
+
+        Ok(Self {
+            grammar,
+            preamble,
+            tools: selected,
+            threads,
+            next_group_id: 1,
+        })
+    }
+
+    fn is_complete(&self) -> bool {
+        self.threads
+            .iter()
+            .any(|t| matches!(t, ToolCallThread::Complete))
+    }
+
+    fn allows_reasoning_special(&self) -> bool {
+        self.threads
+            .iter()
+            .any(|t| matches!(t, ToolCallThread::Preamble(PreambleStage::WaitClose { .. })))
+    }
+
+    fn call_open_bytes(&self) -> &'static [u8] {
+        match self.grammar {
+            CallGrammar::XmlFunction | CallGrammar::XmlArgPairs => b"<tool_call>",
+            CallGrammar::ColonBrace => b"<|tool_call>call:",
+            CallGrammar::JsonEnvelope { open, .. } => open.as_bytes(),
+            CallGrammar::Disabled => b"",
+        }
+    }
+
+    fn json_envelope_schema(&self) -> Result<Arc<SchemaProgram>, ConstraintError> {
+        let mut variants = Vec::new();
+        for t in &self.tools {
+            let params_json = serde_json::json!({ "type": "object" });
+            let _ = params_json;
+            // Construct merged schema directly from compiled tool program nodes for speed & exactness.
+            variants.push((t.name.clone(), Arc::clone(&t.params_program)));
+        }
+        // Build combined program where each tool maps to either `"args"` or `"arguments"`.
+        let mut nodes = Vec::new();
+        let mut branches = Vec::new();
+        for (name, prog) in variants {
+            let offset = nodes.len();
+            nodes.extend(
+                prog.nodes
+                    .iter()
+                    .cloned()
+                    .map(|n| offset_schema_node(n, offset)),
+            );
+            let param_root = prog.root + offset;
+            let name_node = push_node(&mut nodes, SchemaNode::String { exact: Some(name) });
+            for arg_key in ["args", "arguments"] {
+                let obj_node = push_node(
+                    &mut nodes,
+                    SchemaNode::Object {
+                        properties: vec![
+                            ("name".to_string(), name_node),
+                            (arg_key.to_string(), param_root),
+                        ],
+                        required: vec!["name".to_string(), arg_key.to_string()],
+                        additional: AdditionalProps::Forbid,
+                    },
+                );
+                branches.push(obj_node);
+            }
+        }
+        let root = if branches.len() == 1 {
+            branches[0]
+        } else {
+            push_node(
+                &mut nodes,
+                SchemaNode::Union {
+                    branches,
+                    exclusive: false,
+                },
+            )
+        };
+        Ok(Arc::new(SchemaProgram { nodes, root }))
+    }
+
+    fn enter_open_body(&mut self) -> ToolCallThread {
+        match self.grammar {
+            CallGrammar::JsonEnvelope { .. } => {
+                let program = self
+                    .json_envelope_schema()
+                    .unwrap_or_else(|_| Arc::clone(&self.tools[0].params_program));
+                ToolCallThread::JsonEnvelopeBody {
+                    engine: JsonEngineState::new(program, ReasoningPreamble::default()),
+                    close_pos: 0,
+                    closing: false,
+                    done: false,
+                }
+            }
+            CallGrammar::XmlFunction => ToolCallThread::XmlFuncAfterName {
+                tool_idx: usize::MAX, // sentinel: wait optional ws + <function=
+                saw_tag_end: false,
+            },
+            CallGrammar::XmlArgPairs => ToolCallThread::XmlPairsPickName { buf: Vec::new() },
+            CallGrammar::ColonBrace => ToolCallThread::ColonPickName {
+                name_buf: Vec::new(),
+            },
+            CallGrammar::Disabled => ToolCallThread::Complete,
+        }
+    }
+
+    fn step_bytes(&self, bytes: &[u8]) -> Option<Self> {
+        let mut next = self.clone();
+        for &b in bytes {
+            if !next.step_one_byte(b) {
+                return None;
+            }
+        }
+        Some(next)
+    }
+
+    fn step_one_byte(&mut self, b: u8) -> bool {
+        let old = std::mem::take(&mut self.threads);
+        let mut out = Vec::new();
+        for thread in old {
+            self.step_thread(thread, b, &mut out);
+        }
+        if out.is_empty() {
+            return false;
+        }
+        for t in out {
+            if !self.threads.contains(&t) {
+                self.threads.push(t);
+            }
+        }
+        true
+    }
+
+    fn step_thread(&mut self, thread: ToolCallThread, b: u8, out: &mut Vec<ToolCallThread>) {
+        match thread {
+            ToolCallThread::Complete => {
+                if is_json_ws(b) {
+                    out.push(ToolCallThread::Complete);
+                }
+            }
+            ToolCallThread::Preamble(PreambleStage::WaitClose { matched }) => {
+                let marker = &self.preamble.close_marker;
+                let next_matched = kmp_advance_byte(marker, matched, b);
+                if next_matched == marker.len() {
+                    out.push(ToolCallThread::BeforeOpenWs {
+                        allow_ws: true,
+                        matched: 0,
+                    });
+                } else {
+                    out.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
+                        matched: next_matched,
+                    }));
+                }
+            }
+            ToolCallThread::Preamble(PreambleStage::OptionalOpen { pos }) => {
+                let open = &self.preamble.open_marker;
+                if pos < open.len() && b == open[pos] {
+                    if pos + 1 == open.len() {
+                        out.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
+                            matched: 0,
+                        }));
+                    } else {
+                        out.push(ToolCallThread::Preamble(PreambleStage::OptionalOpen {
+                            pos: pos + 1,
+                        }));
+                    }
+                }
+            }
+            ToolCallThread::Preamble(_) => {}
+            ToolCallThread::BeforeOpenWs { allow_ws, matched } => {
+                if allow_ws && matched == 0 && is_json_ws(b) {
+                    out.push(ToolCallThread::BeforeOpenWs {
+                        allow_ws: true,
+                        matched: 0,
+                    });
+                    return;
+                }
+                let open = self.call_open_bytes();
+                if matched < open.len() && b == open[matched] {
+                    if matched + 1 == open.len() {
+                        let next_body = self.enter_open_body();
+                        out.push(next_body);
+                    } else {
+                        out.push(ToolCallThread::BeforeOpenWs {
+                            allow_ws: false,
+                            matched: matched + 1,
+                        });
+                    }
+                }
+            }
+            ToolCallThread::JsonEnvelopeBody {
+                mut engine,
+                mut close_pos,
+                closing,
+                done: _,
+            } => {
+                let close = match self.grammar {
+                    CallGrammar::JsonEnvelope { close, .. } => close.as_bytes(),
+                    _ => b"",
+                };
+                if closing {
+                    if close_pos < close.len() && b == close[close_pos] {
+                        close_pos += 1;
+                        if close_pos == close.len() {
+                            out.push(ToolCallThread::Complete);
+                        } else {
+                            out.push(ToolCallThread::JsonEnvelopeBody {
+                                engine,
+                                close_pos,
+                                closing: true,
+                                done: false,
+                            });
+                        }
+                    }
+                    return;
+                }
+                if engine.is_complete() {
+                    if is_json_ws(b) {
+                        out.push(ToolCallThread::JsonEnvelopeBody {
+                            engine,
+                            close_pos: 0,
+                            closing: false,
+                            done: false,
+                        });
+                        return;
+                    }
+                    if !close.is_empty() && b == close[0] {
+                        if close.len() == 1 {
+                            out.push(ToolCallThread::Complete);
+                        } else {
+                            out.push(ToolCallThread::JsonEnvelopeBody {
+                                engine,
+                                close_pos: 1,
+                                closing: true,
+                                done: false,
+                            });
+                        }
+                    }
+                    return;
+                }
+                if engine.step_one_byte(b) {
+                    out.push(ToolCallThread::JsonEnvelopeBody {
+                        engine,
+                        close_pos: 0,
+                        closing: false,
+                        done: false,
+                    });
+                }
+            }
+            // XmlFunction framing: `\s*<function=NAME>\s*(<parameter=KEY>\nVAL\n</parameter>\s*)*</function>\s*</tool_call>`
+            ToolCallThread::XmlFuncAfterName {
+                tool_idx,
+                saw_tag_end,
+            } => {
+                if tool_idx == usize::MAX {
+                    // Wait for `\s*<function=` encoded cleanly via tag buffer in XmlFuncTag sentinel
+                    if is_json_ws(b) {
+                        out.push(ToolCallThread::XmlFuncAfterName {
+                            tool_idx,
+                            saw_tag_end,
+                        });
+                    } else if b == b'<' {
+                        out.push(ToolCallThread::XmlFuncTag {
+                            tool_idx: usize::MAX,
+                            seen_props: Vec::new(),
+                            seen_extra: BTreeSet::new(),
+                            buf: vec![b],
+                        });
+                    }
+                    return;
+                }
+                if !saw_tag_end {
+                    return;
+                }
+                if is_json_ws(b) {
+                    out.push(ToolCallThread::XmlFuncBodyWs {
+                        tool_idx,
+                        seen_props: vec![false; self.tools[tool_idx].prop_index.len()],
+                        seen_extra: BTreeSet::new(),
+                    });
+                } else if b == b'<' {
+                    let seen_props = vec![false; self.tools[tool_idx].prop_index.len()];
+                    out.push(ToolCallThread::XmlFuncTag {
+                        tool_idx,
+                        seen_props,
+                        seen_extra: BTreeSet::new(),
+                        buf: vec![b],
+                    });
+                }
+            }
+            ToolCallThread::XmlFuncPickName { mut name_buf } => {
+                if b == b'>' {
+                    let Ok(name) = std::str::from_utf8(&name_buf) else {
+                        return;
+                    };
+                    if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
+                        out.push(ToolCallThread::XmlFuncAfterName {
+                            tool_idx: idx,
+                            saw_tag_end: true,
+                        });
+                    }
+                    return;
+                }
+                name_buf.push(b);
+                if self
+                    .tools
+                    .iter()
+                    .any(|t| t.name.as_bytes().starts_with(&name_buf))
+                {
+                    out.push(ToolCallThread::XmlFuncPickName { name_buf });
+                }
+            }
+            ToolCallThread::XmlFuncBodyWs {
+                tool_idx,
+                seen_props,
+                seen_extra,
+            } => {
+                if is_json_ws(b) {
+                    out.push(ToolCallThread::XmlFuncBodyWs {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                    });
+                } else if b == b'<' {
+                    out.push(ToolCallThread::XmlFuncTag {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        buf: vec![b],
+                    });
+                }
+            }
+            ToolCallThread::XmlFuncTag {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                mut buf,
+            } => {
+                buf.push(b);
+                if tool_idx == usize::MAX {
+                    const OPEN: &[u8] = b"<function=";
+                    if buf == OPEN {
+                        out.push(ToolCallThread::XmlFuncPickName {
+                            name_buf: Vec::new(),
+                        });
+                    } else if OPEN.starts_with(&buf) {
+                        out.push(ToolCallThread::XmlFuncTag {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                            buf,
+                        });
+                    }
+                    return;
+                }
+                const P_OPEN: &[u8] = b"<parameter=";
+                const F_CLOSE: &[u8] = b"</function>";
+                let tool = &self.tools[tool_idx];
+                let more_params =
+                    tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+                let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+
+                if more_params && buf == P_OPEN {
+                    out.push(ToolCallThread::XmlFuncParamKey {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        key_buf: Vec::new(),
+                    });
+                    return;
+                }
+                if all_req && buf == F_CLOSE {
+                    out.push(ToolCallThread::XmlFuncClose { pos: 0 });
+                    return;
+                }
+                if (more_params && P_OPEN.starts_with(&buf))
+                    || (all_req && F_CLOSE.starts_with(&buf))
+                {
+                    out.push(ToolCallThread::XmlFuncTag {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        buf,
+                    });
+                }
+            }
+            ToolCallThread::XmlFuncParamKey {
+                tool_idx,
+                mut seen_props,
+                mut seen_extra,
+                mut key_buf,
+            } => {
+                let tool = &self.tools[tool_idx];
+                if b == b'>' {
+                    let Ok(key_str) = std::str::from_utf8(&key_buf) else {
+                        return;
+                    };
+                    if key_str.is_empty()
+                        || key_str.chars().any(char::is_whitespace)
+                        || key_str.contains('<')
+                    {
+                        return;
+                    }
+                    if let Some(&pidx) = tool.prop_index.get(key_str) {
+                        if seen_props[pidx] {
+                            return;
+                        }
+                        seen_props[pidx] = true;
+                        let pnode = match tool.params_program.node(tool.params_program.root_node())
+                        {
+                            SchemaNode::Object { properties, .. } => Some(properties[pidx].1),
+                            _ => None,
+                        };
+                        out.push(ToolCallThread::XmlFuncParamLeadingNl {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                            param_idx: Some(pidx),
+                            param_node: pnode,
+                            is_str: tool.param_is_string[pidx],
+                        });
+                    } else if tool.additional != AdditionalProps::Forbid
+                        && !seen_extra.contains(key_str)
+                    {
+                        seen_extra.insert(key_str.to_string());
+                        let pnode = match &tool.additional {
+                            AdditionalProps::AllowAny => None,
+                            AdditionalProps::Schema(s) => Some(*s),
+                            AdditionalProps::Forbid => return,
+                        };
+                        out.push(ToolCallThread::XmlFuncParamLeadingNl {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                            param_idx: None,
+                            param_node: pnode,
+                            is_str: false,
+                        });
+                    }
+                    return;
+                }
+                key_buf.push(b);
+                if b.is_ascii_whitespace() || b == b'<' {
+                    return;
+                }
+                let ok = if tool.additional == AdditionalProps::Forbid {
+                    tool.prop_index
+                        .iter()
+                        .any(|(k, &idx)| !seen_props[idx] && k.as_bytes().starts_with(&key_buf))
+                } else {
+                    true
+                };
+                if ok {
+                    out.push(ToolCallThread::XmlFuncParamKey {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        key_buf,
+                    });
+                }
+            }
+            ToolCallThread::XmlFuncParamLeadingNl {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                param_idx: _,
+                param_node,
+                is_str,
+            } => {
+                if b == b'\n' {
+                    let mode =
+                        self.start_xml_param_value(tool_idx, param_node, is_str, b"</parameter>");
+                    out.push(ToolCallThread::XmlFuncParamValue {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        mode,
+                    });
+                }
+            }
+            ToolCallThread::XmlFuncParamValue {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                mut mode,
+            } => {
+                match &mut mode {
+                    TagValueMode::RawString {
+                        exact,
+                        matched,
+                        utf8,
+                        close_tag,
+                        close_matched,
+                        ..
+                    } => {
+                        if let Some(target) = exact.as_ref() {
+                            // Inside exact string constant (or union?): accept target bytes then optional `\n` + `</parameter>`.
+                            if *close_matched == 0
+                                && *matched < target.len()
+                                && b == target[*matched]
+                            {
+                                *matched += 1;
+                                out.push(ToolCallThread::XmlFuncParamValue {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    mode,
+                                });
+                                return;
+                            }
+                            if *matched == target.len() {
+                                if *close_matched == 0 && b == b'\n' {
+                                    out.push(ToolCallThread::XmlFuncParamValue {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        mode,
+                                    });
+                                    return;
+                                }
+                                if *close_matched < close_tag.len()
+                                    && b == close_tag[*close_matched]
+                                {
+                                    *close_matched += 1;
+                                    if *close_matched == close_tag.len() {
+                                        out.push(ToolCallThread::XmlFuncBodyWs {
+                                            tool_idx,
+                                            seen_props,
+                                            seen_extra,
+                                        });
+                                    } else {
+                                        out.push(ToolCallThread::XmlFuncParamValue {
+                                            tool_idx,
+                                            seen_props,
+                                            seen_extra,
+                                            mode,
+                                        });
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if utf8.is_ready()
+                            && *close_matched < close_tag.len()
+                            && b == close_tag[*close_matched]
+                        {
+                            *close_matched += 1;
+                            if *close_matched == close_tag.len() {
+                                out.push(ToolCallThread::XmlFuncBodyWs {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                });
+                                return;
+                            }
+                            out.push(ToolCallThread::XmlFuncParamValue {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                mode,
+                            });
+                            return;
+                        }
+                        // If we had matched partial prefix of close_tag and diverged, reset close_matched via KMP!
+                        let next_close = kmp_advance_byte(close_tag, *close_matched, b);
+                        if next_close == close_tag.len() {
+                            out.push(ToolCallThread::XmlFuncBodyWs {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                            });
+                            return;
+                        }
+                        if let Some(next_utf8) = utf8.feed(b) {
+                            *utf8 = next_utf8;
+                            *close_matched = if utf8.is_ready() { next_close } else { 0 };
+                            out.push(ToolCallThread::XmlFuncParamValue {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                mode,
+                            });
+                        }
+                    }
+                    TagValueMode::Json { engine } => {
+                        if engine.is_complete() {
+                            if is_json_ws(b) {
+                                out.push(ToolCallThread::XmlFuncParamValue {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    mode,
+                                });
+                                return;
+                            }
+                            const P_CLOSE: &[u8] = b"</parameter>";
+                            if b == P_CLOSE[0] {
+                                out.push(ToolCallThread::XmlFuncParamCloseTrailing {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    pos: 1,
+                                });
+                            }
+                            return;
+                        }
+                        if engine.step_one_byte(b) {
+                            out.push(ToolCallThread::XmlFuncParamValue {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                mode,
+                            });
+                        } else if engine.can_finish_eos() && is_json_ws(b) {
+                            // Wait: top-level JSON number finishing on trailing `\n`!
+                            // Close any open number frame cleanly into Complete state on whitespace!
+                            if close_top_level_number_in_engine(engine) {
+                                out.push(ToolCallThread::XmlFuncParamValue {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    mode,
+                                });
+                            }
+                        } else if engine.can_finish_eos()
+                            && b == b'<'
+                            && close_top_level_number_in_engine(engine)
+                        {
+                            out.push(ToolCallThread::XmlFuncParamCloseTrailing {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                pos: 1,
+                            });
+                        }
+                    }
+                    TagValueMode::ColonBraceVal { .. } => {}
+                }
+            }
+            ToolCallThread::XmlFuncParamCloseTrailing {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                mut pos,
+            } => {
+                const P_CLOSE: &[u8] = b"</parameter>";
+                if pos < P_CLOSE.len() && b == P_CLOSE[pos] {
+                    pos += 1;
+                    if pos == P_CLOSE.len() {
+                        out.push(ToolCallThread::XmlFuncBodyWs {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                        });
+                    } else {
+                        out.push(ToolCallThread::XmlFuncParamCloseTrailing {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                            pos,
+                        });
+                    }
+                }
+            }
+            ToolCallThread::XmlFuncClose { mut pos } => {
+                const TAIL: &[u8] = b"</tool_call>";
+                if pos == 0 && is_json_ws(b) {
+                    out.push(ToolCallThread::XmlFuncClose { pos: 0 });
+                    return;
+                }
+                if pos < TAIL.len() && b == TAIL[pos] {
+                    pos += 1;
+                    if pos == TAIL.len() {
+                        out.push(ToolCallThread::Complete);
+                    } else {
+                        out.push(ToolCallThread::XmlFuncClose { pos });
+                    }
+                }
+            }
+            // XmlArgPairs: `<tool_call>NAME(<arg_key>K</arg_key><arg_value>V</arg_value>)*</tool_call>`
+            ToolCallThread::XmlPairsPickName { mut buf } => {
+                if b == b'<' {
+                    let Ok(name) = std::str::from_utf8(&buf) else {
+                        return;
+                    };
+                    if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
+                        out.push(ToolCallThread::XmlPairsBody {
+                            tool_idx: idx,
+                            seen_props: vec![false; self.tools[idx].prop_index.len()],
+                            seen_extra: BTreeSet::new(),
+                            stage: XmlPairsStage::AfterToolName { buf: vec![b'<'] },
+                        });
+                    }
+                    return;
+                }
+                buf.push(b);
+                if self
+                    .tools
+                    .iter()
+                    .any(|t| t.name.as_bytes().starts_with(&buf))
+                {
+                    out.push(ToolCallThread::XmlPairsPickName { buf });
+                }
+            }
+            ToolCallThread::XmlPairsBody {
+                tool_idx,
+                mut seen_props,
+                mut seen_extra,
+                stage,
+            } => {
+                let tool = &self.tools[tool_idx];
+                let more_params =
+                    tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+                let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+                match stage {
+                    XmlPairsStage::AfterToolName { mut buf } => {
+                        if buf.is_empty() && is_json_ws(b) {
+                            out.push(ToolCallThread::XmlPairsBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                stage: XmlPairsStage::AfterToolName { buf },
+                            });
+                            return;
+                        }
+                        buf.push(b);
+                        const AK_OPEN: &[u8] = b"<arg_key>";
+                        const TC_CLOSE: &[u8] = b"</tool_call>";
+                        if more_params && buf == AK_OPEN {
+                            out.push(ToolCallThread::XmlPairsBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                stage: XmlPairsStage::InKey {
+                                    key_buf: Vec::new(),
+                                    match_close: 0,
+                                },
+                            });
+                            return;
+                        }
+                        if all_req && buf == TC_CLOSE {
+                            out.push(ToolCallThread::Complete);
+                            return;
+                        }
+                        if (more_params && AK_OPEN.starts_with(&buf))
+                            || (all_req && TC_CLOSE.starts_with(&buf))
+                        {
+                            out.push(ToolCallThread::XmlPairsBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                stage: XmlPairsStage::AfterToolName { buf },
+                            });
+                        }
+                    }
+                    XmlPairsStage::InKey {
+                        mut key_buf,
+                        match_close,
+                    } => {
+                        const KEY_CLOSE: &[u8] = b"</arg_key>";
+                        if match_close > 0 || b == b'<' {
+                            let next_m = if b == KEY_CLOSE[match_close] {
+                                match_close + 1
+                            } else {
+                                return;
+                            };
+                            if next_m == KEY_CLOSE.len() {
+                                let Ok(key_str) = std::str::from_utf8(&key_buf) else {
+                                    return;
+                                };
+                                if let Some(&pidx) = tool.prop_index.get(key_str) {
+                                    if seen_props[pidx] {
+                                        return;
+                                    }
+                                    seen_props[pidx] = true;
+                                    let pnode = match tool
+                                        .params_program
+                                        .node(tool.params_program.root_node())
+                                    {
+                                        SchemaNode::Object { properties, .. } => {
+                                            Some(properties[pidx].1)
+                                        }
+                                        _ => None,
+                                    };
+                                    out.push(ToolCallThread::XmlPairsBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        stage: XmlPairsStage::WaitArgValueOpen {
+                                            key: key_str.to_string(),
+                                            param_idx: Some(pidx),
+                                            param_node: pnode,
+                                            is_str: tool.param_is_string[pidx],
+                                            pos: 0,
+                                        },
+                                    });
+                                } else if tool.additional != AdditionalProps::Forbid
+                                    && !seen_extra.contains(key_str)
+                                {
+                                    seen_extra.insert(key_str.to_string());
+                                    let pnode = match &tool.additional {
+                                        AdditionalProps::AllowAny => None,
+                                        AdditionalProps::Schema(s) => Some(*s),
+                                        AdditionalProps::Forbid => return,
+                                    };
+                                    out.push(ToolCallThread::XmlPairsBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        stage: XmlPairsStage::WaitArgValueOpen {
+                                            key: key_str.to_string(),
+                                            param_idx: None,
+                                            param_node: pnode,
+                                            is_str: false,
+                                            pos: 0,
+                                        },
+                                    });
+                                }
+                                return;
+                            }
+                            out.push(ToolCallThread::XmlPairsBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                stage: XmlPairsStage::InKey {
+                                    key_buf,
+                                    match_close: next_m,
+                                },
+                            });
+                            return;
+                        }
+                        if b < 0x20 || b == b'>' {
+                            return;
+                        }
+                        key_buf.push(b);
+                        let ok = if tool.additional == AdditionalProps::Forbid {
+                            tool.prop_index.iter().any(|(k, &idx)| {
+                                !seen_props[idx] && k.as_bytes().starts_with(&key_buf)
+                            })
+                        } else {
+                            true
+                        };
+                        if ok {
+                            out.push(ToolCallThread::XmlPairsBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                stage: XmlPairsStage::InKey {
+                                    key_buf,
+                                    match_close: 0,
+                                },
+                            });
+                        }
+                    }
+                    XmlPairsStage::WaitArgValueOpen {
+                        key: _,
+                        param_idx: _,
+                        param_node,
+                        is_str,
+                        mut pos,
+                    } => {
+                        const OPEN: &[u8] = b"<arg_value>";
+                        if pos == 0 && is_json_ws(b) {
+                            out.push(ToolCallThread::XmlPairsBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                stage: XmlPairsStage::WaitArgValueOpen {
+                                    key: String::new(),
+                                    param_idx: None,
+                                    param_node,
+                                    is_str,
+                                    pos: 0,
+                                },
+                            });
+                            return;
+                        }
+                        if pos < OPEN.len() && b == OPEN[pos] {
+                            pos += 1;
+                            if pos == OPEN.len() {
+                                let mode = self.start_xml_param_value(
+                                    tool_idx,
+                                    param_node,
+                                    is_str,
+                                    b"</arg_value>",
+                                );
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::InValue { mode },
+                                });
+                            } else {
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::WaitArgValueOpen {
+                                        key: String::new(),
+                                        param_idx: None,
+                                        param_node,
+                                        is_str,
+                                        pos,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    XmlPairsStage::InValue { mut mode } => match &mut mode {
+                        TagValueMode::RawString {
+                            exact,
+                            matched,
+                            utf8,
+                            close_tag,
+                            close_matched,
+                            ..
+                        } => {
+                            if let Some(target) = exact.as_ref() {
+                                if *close_matched == 0
+                                    && *matched < target.len()
+                                    && b == target[*matched]
+                                {
+                                    *matched += 1;
+                                    out.push(ToolCallThread::XmlPairsBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        stage: XmlPairsStage::InValue { mode },
+                                    });
+                                    return;
+                                }
+                                if *matched == target.len()
+                                    && *close_matched < close_tag.len()
+                                    && b == close_tag[*close_matched]
+                                {
+                                    *close_matched += 1;
+                                    if *close_matched == close_tag.len() {
+                                        out.push(ToolCallThread::XmlPairsBody {
+                                            tool_idx,
+                                            seen_props,
+                                            seen_extra,
+                                            stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
+                                        });
+                                    } else {
+                                        out.push(ToolCallThread::XmlPairsBody {
+                                            tool_idx,
+                                            seen_props,
+                                            seen_extra,
+                                            stage: XmlPairsStage::InValue { mode },
+                                        });
+                                    }
+                                }
+                                return;
+                            }
+                            let next_close = kmp_advance_byte(close_tag, *close_matched, b);
+                            if next_close == close_tag.len() && utf8.is_ready() {
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
+                                });
+                                return;
+                            }
+                            if let Some(next_utf8) = utf8.feed(b) {
+                                *utf8 = next_utf8;
+                                *close_matched = if utf8.is_ready() { next_close } else { 0 };
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::InValue { mode },
+                                });
+                            }
+                        }
+                        TagValueMode::Json { engine } => {
+                            if engine.is_complete() {
+                                if is_json_ws(b) {
+                                    out.push(ToolCallThread::XmlPairsBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        stage: XmlPairsStage::InValue { mode },
+                                    });
+                                    return;
+                                }
+                                if b == b'<' {
+                                    out.push(ToolCallThread::XmlPairsBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        stage: XmlPairsStage::AfterValueWs { close_pos: 1 },
+                                    });
+                                }
+                                return;
+                            }
+                            if engine.step_one_byte(b) {
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::InValue { mode },
+                                });
+                            } else if engine.can_finish_eos() && is_json_ws(b) {
+                                if close_top_level_number_in_engine(engine) {
+                                    out.push(ToolCallThread::XmlPairsBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        stage: XmlPairsStage::InValue { mode },
+                                    });
+                                }
+                            } else if engine.can_finish_eos()
+                                && b == b'<'
+                                && close_top_level_number_in_engine(engine)
+                            {
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::AfterValueWs { close_pos: 1 },
+                                });
+                            }
+                        }
+                        TagValueMode::ColonBraceVal { .. } => {}
+                    },
+                    XmlPairsStage::AfterValueWs { mut close_pos } => {
+                        const CLOSE: &[u8] = b"</arg_value>";
+                        if close_pos < CLOSE.len() && b == CLOSE[close_pos] {
+                            close_pos += 1;
+                            if close_pos == CLOSE.len() {
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
+                                });
+                            } else {
+                                out.push(ToolCallThread::XmlPairsBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    stage: XmlPairsStage::AfterValueWs { close_pos },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            // ColonBrace framing: `<|tool_call>call:NAME{k1:<|"|>v<|"|>,k2:1}<tool_call|>`
+            ToolCallThread::ColonPickName { mut name_buf } => {
+                if name_buf.is_empty() && is_json_ws(b) {
+                    out.push(ToolCallThread::ColonPickName { name_buf });
+                    return;
+                }
+                if b == b'{' {
+                    let Ok(name) = std::str::from_utf8(&name_buf) else {
+                        return;
+                    };
+                    if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
+                        out.push(ToolCallThread::ColonBody {
+                            tool_idx: idx,
+                            seen_props: vec![false; self.tools[idx].prop_index.len()],
+                            seen_extra: BTreeSet::new(),
+                            obj_stage: ColonObjStage::AfterOpen,
+                            active_val: None,
+                        });
+                    }
+                    return;
+                }
+                name_buf.push(b);
+                if self
+                    .tools
+                    .iter()
+                    .any(|t| t.name.as_bytes().starts_with(&name_buf))
+                {
+                    out.push(ToolCallThread::ColonPickName { name_buf });
+                }
+            }
+            ToolCallThread::ColonBody {
+                tool_idx,
+                mut seen_props,
+                mut seen_extra,
+                mut obj_stage,
+                active_val,
+            } => {
+                if let Some(mut val_mode) = active_val {
+                    let program = Arc::clone(&self.tools[tool_idx].params_program);
+                    match step_colon_value(&program, &mut self.next_group_id, &mut val_mode, b) {
+                        ColonValStep::Continue => {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: Some(val_mode),
+                            });
+                        }
+                        ColonValStep::FinishedConsumed => {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage: ColonObjStage::AfterValue,
+                                active_val: None,
+                            });
+                        }
+                        ColonValStep::FinishedWithLookahead => {
+                            let next_thread = ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage: ColonObjStage::AfterValue,
+                                active_val: None,
+                            };
+                            self.step_thread(next_thread, b, out);
+                        }
+                        ColonValStep::Reject => {}
+                    }
+                    return;
+                }
+
+                let tool = &self.tools[tool_idx];
+                let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+                let more_keys =
+                    tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+
+                match &mut obj_stage {
+                    ColonObjStage::AfterOpen => {
+                        if is_json_ws(b) {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: None,
+                            });
+                            return;
+                        }
+                        if b == b'}' && all_req {
+                            out.push(ToolCallThread::ColonClose { pos: 0 });
+                            return;
+                        }
+                        if more_keys && b == b'<' {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage: ColonObjStage::QuotedKey {
+                                    bytes: Vec::new(),
+                                    utf8: Utf8Step::Ready,
+                                    close_pos: 1,
+                                    pending_buf: [b'<', 0, 0, 0, 0],
+                                    pending_len: 1,
+                                },
+                                active_val: None,
+                            });
+                        } else if more_keys && is_colon_bare_char(b) {
+                            let key = vec![b];
+                            let ok = colon_key_prefix_ok(tool, &seen_props, &key);
+                            if ok {
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage: ColonObjStage::BareKey { bytes: key },
+                                    active_val: None,
+                                });
+                            }
+                        }
+                    }
+                    ColonObjStage::AfterComma => {
+                        if is_json_ws(b) {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: None,
+                            });
+                            return;
+                        }
+                        if more_keys && b == b'<' {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage: ColonObjStage::QuotedKey {
+                                    bytes: Vec::new(),
+                                    utf8: Utf8Step::Ready,
+                                    close_pos: 1,
+                                    pending_buf: [b'<', 0, 0, 0, 0],
+                                    pending_len: 1,
+                                },
+                                active_val: None,
+                            });
+                        } else if more_keys && is_colon_bare_char(b) {
+                            let key = vec![b];
+                            if colon_key_prefix_ok(tool, &seen_props, &key) {
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage: ColonObjStage::BareKey { bytes: key },
+                                    active_val: None,
+                                });
+                            }
+                        }
+                    }
+                    ColonObjStage::BareKey { bytes } => {
+                        if b == b':' || is_json_ws(b) {
+                            let Ok(key_str) = std::str::from_utf8(bytes) else {
+                                return;
+                            };
+                            if let Some(&pidx) = tool.prop_index.get(key_str) {
+                                if seen_props[pidx] {
+                                    return;
+                                }
+                                seen_props[pidx] = true;
+                                let next_stage = if b == b':' {
+                                    ColonObjStage::AfterColon {
+                                        prop_match: Some(pidx),
+                                    }
+                                } else {
+                                    ColonObjStage::AfterKey {
+                                        prop_match: Some(pidx),
+                                        required_extra_name: None,
+                                    }
+                                };
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage: next_stage,
+                                    active_val: None,
+                                });
+                            } else if tool.additional != AdditionalProps::Forbid
+                                && !seen_extra.contains(key_str)
+                            {
+                                seen_extra.insert(key_str.to_string());
+                                let next_stage = if b == b':' {
+                                    ColonObjStage::AfterColon { prop_match: None }
+                                } else {
+                                    ColonObjStage::AfterKey {
+                                        prop_match: None,
+                                        required_extra_name: Some(key_str.to_string()),
+                                    }
+                                };
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage: next_stage,
+                                    active_val: None,
+                                });
+                            }
+                            return;
+                        }
+                        if is_colon_bare_char(b) {
+                            bytes.push(b);
+                            if colon_key_prefix_ok(tool, &seen_props, bytes) {
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage,
+                                    active_val: None,
+                                });
+                            }
+                        }
+                    }
+                    ColonObjStage::QuotedKey {
+                        bytes,
+                        utf8,
+                        close_pos,
+                        pending_buf,
+                        pending_len,
+                    } => {
+                        // First 5 bytes match `<|"|>` opening quote! Use pending_len before close_pos starts at 5.
+                        if *close_pos < 5 && bytes.is_empty() && *pending_len < 5 {
+                            if b == COLON_QUOTE[*close_pos] {
+                                pending_buf[*close_pos] = b;
+                                *close_pos += 1;
+                                *pending_len += 1;
+                                if *close_pos == 5 {
+                                    *pending_len = 0;
+                                    *close_pos = 5; // now in body, close matching at 0..5 -> 10
+                                }
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage,
+                                    active_val: None,
+                                });
+                            }
+                            return;
+                        }
+                        let matched_close = *close_pos - 5;
+                        if utf8.is_ready() && b == COLON_QUOTE[matched_close] {
+                            pending_buf[matched_close] = b;
+                            *pending_len = (matched_close + 1) as u8;
+                            *close_pos += 1;
+                            if *close_pos == 10 {
+                                let Ok(key_str) = std::str::from_utf8(bytes) else {
+                                    return;
+                                };
+                                if key_str.is_empty() {
+                                    return;
+                                }
+                                if let Some(&pidx) = tool.prop_index.get(key_str) {
+                                    if seen_props[pidx] {
+                                        return;
+                                    }
+                                    seen_props[pidx] = true;
+                                    out.push(ToolCallThread::ColonBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        obj_stage: ColonObjStage::AfterKey {
+                                            prop_match: Some(pidx),
+                                            required_extra_name: None,
+                                        },
+                                        active_val: None,
+                                    });
+                                } else if tool.additional != AdditionalProps::Forbid
+                                    && !seen_extra.contains(key_str)
+                                {
+                                    seen_extra.insert(key_str.to_string());
+                                    out.push(ToolCallThread::ColonBody {
+                                        tool_idx,
+                                        seen_props,
+                                        seen_extra,
+                                        obj_stage: ColonObjStage::AfterKey {
+                                            prop_match: None,
+                                            required_extra_name: Some(key_str.to_string()),
+                                        },
+                                        active_val: None,
+                                    });
+                                }
+                                return;
+                            }
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: None,
+                            });
+                            return;
+                        }
+                        if matched_close > 0 {
+                            bytes.extend_from_slice(&pending_buf[..matched_close]);
+                            *pending_len = 0;
+                            *close_pos = 5;
+                        }
+                        if let Some(next_utf8) = utf8.feed(b) {
+                            *utf8 = next_utf8;
+                            bytes.push(b);
+                            if colon_key_prefix_ok(tool, &seen_props, bytes) {
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage,
+                                    active_val: None,
+                                });
+                            }
+                        }
+                    }
+                    ColonObjStage::AfterKey { prop_match, .. } => {
+                        if is_json_ws(b) {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: None,
+                            });
+                            return;
+                        }
+                        if b == b':' {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage: ColonObjStage::AfterColon {
+                                    prop_match: *prop_match,
+                                },
+                                active_val: None,
+                            });
+                        }
+                    }
+                    ColonObjStage::AfterColon { prop_match } => {
+                        if is_json_ws(b) {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: None,
+                            });
+                            return;
+                        }
+                        let val_node = match *prop_match {
+                            Some(idx) => {
+                                match tool.params_program.node(tool.params_program.root_node()) {
+                                    SchemaNode::Object { properties, .. } => {
+                                        Some(properties[idx].1)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            None => match &tool.additional {
+                                AdditionalProps::AllowAny => None,
+                                AdditionalProps::Schema(s) => Some(*s),
+                                AdditionalProps::Forbid => return,
+                            },
+                        };
+                        let mut val_mode = TagValueMode::ColonBraceVal {
+                            stack: Vec::new(),
+                            expect_value_ws: Some(val_node),
+                            complete: false,
+                            oneof_stack: Vec::new(),
+                        };
+                        let program = Arc::clone(&tool.params_program);
+                        match step_colon_value(&program, &mut self.next_group_id, &mut val_mode, b)
+                        {
+                            ColonValStep::Continue => {
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage,
+                                    active_val: Some(val_mode),
+                                });
+                            }
+                            ColonValStep::FinishedConsumed => {
+                                out.push(ToolCallThread::ColonBody {
+                                    tool_idx,
+                                    seen_props,
+                                    seen_extra,
+                                    obj_stage: ColonObjStage::AfterValue,
+                                    active_val: None,
+                                });
+                            }
+                            ColonValStep::FinishedWithLookahead | ColonValStep::Reject => {}
+                        }
+                    }
+                    ColonObjStage::AfterValue => {
+                        if is_json_ws(b) {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage,
+                                active_val: None,
+                            });
+                            return;
+                        }
+                        if b == b'}' && all_req {
+                            out.push(ToolCallThread::ColonClose { pos: 0 });
+                            return;
+                        }
+                        if b == b',' && more_keys {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx,
+                                seen_props,
+                                seen_extra,
+                                obj_stage: ColonObjStage::AfterComma,
+                                active_val: None,
+                            });
+                        }
+                    }
+                }
+            }
+            ToolCallThread::ColonClose { mut pos } => {
+                const CLOSE: &[u8] = b"<tool_call|>";
+                if pos == 0 && is_json_ws(b) {
+                    out.push(ToolCallThread::ColonClose { pos: 0 });
+                    return;
+                }
+                if pos < CLOSE.len() && b == CLOSE[pos] {
+                    pos += 1;
+                    if pos == CLOSE.len() {
+                        out.push(ToolCallThread::Complete);
+                    } else {
+                        out.push(ToolCallThread::ColonClose { pos });
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_xml_param_value(
+        &self,
+        tool_idx: usize,
+        param_node: Option<usize>,
+        is_str: bool,
+        close_tag: &'static [u8],
+    ) -> TagValueMode {
+        let prog = &self.tools[tool_idx].params_program;
+        if is_str {
+            let exact = match param_node.map(|n| prog.node(n)) {
+                Some(SchemaNode::String { exact: Some(s) }) => Some(s.as_bytes().to_vec()),
+                _ => None,
+            };
+            return TagValueMode::RawString {
+                exact,
+                matched: 0,
+                utf8: Utf8Step::Ready,
+                close_tag,
+                close_matched: 0,
+                raw_utf8_len: 0,
+                need_leading_nl_check: false,
+            };
+        }
+        let sub_prog = Arc::new(SchemaProgram {
+            nodes: prog.nodes.clone(),
+            root: param_node.unwrap_or_else(|| {
+                // Create synthetic Any node when unconstrained additional property
+                prog.root_node()
+            }),
+        });
+        let sub_prog = if param_node.is_none() {
+            Arc::new(SchemaProgram {
+                nodes: vec![SchemaNode::Any],
+                root: 0,
+            })
+        } else {
+            sub_prog
+        };
+        TagValueMode::Json {
+            engine: Box::new(JsonEngineState::new(sub_prog, ReasoningPreamble::default())),
+        }
+    }
+}
+
+fn close_top_level_number_in_engine(engine: &mut JsonEngineState) -> bool {
+    let mut kept = Vec::new();
+    for mut t in engine.threads.drain(..) {
+        if t.preamble == PreambleStage::Body
+            && t.stack.len() == 1
+            && let Some(JsonFrame::Number {
+                stage,
+                exact_choices,
+                buf,
+                ..
+            }) = t.stack.last()
+            && stage.is_complete()
+            && number_matches_exact(buf, exact_choices.as_deref())
+        {
+            t.stack.clear();
+            t.complete = true;
+            kept.push(t);
+        }
+    }
+    if kept.is_empty() {
+        return false;
+    }
+    engine.threads = kept;
+    engine.can_finish_eos()
+}
+
+fn xml_all_required_seen(
+    tool: &CompiledTool,
+    seen_props: &[bool],
+    seen_extra: &BTreeSet<String>,
+) -> bool {
+    tool.required.iter().all(|req| {
+        if let Some(&idx) = tool.prop_index.get(req) {
+            seen_props[idx]
+        } else {
+            seen_extra.contains(req)
+        }
+    })
+}
+
+fn is_colon_bare_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn colon_key_prefix_ok(tool: &CompiledTool, seen_props: &[bool], key: &[u8]) -> bool {
+    if tool.additional != AdditionalProps::Forbid {
+        return true;
+    }
+    tool.prop_index
+        .iter()
+        .any(|(k, &idx)| !seen_props[idx] && k.as_bytes().starts_with(key))
+}
+
+enum ColonValStep {
+    Continue,
+    FinishedConsumed,
+    FinishedWithLookahead,
+    Reject,
+}
+
+fn step_colon_value(
+    program: &SchemaProgram,
+    next_group_id: &mut u64,
+    mode: &mut TagValueMode,
+    b: u8,
+) -> ColonValStep {
+    let TagValueMode::ColonBraceVal {
+        stack,
+        expect_value_ws,
+        complete: _,
+        oneof_stack: _,
+    } = mode
+    else {
+        return ColonValStep::Reject;
+    };
+    let _ = next_group_id;
+
+    if let Some(node_opt) = *expect_value_ws {
+        if is_json_ws(b) {
+            return ColonValStep::Continue;
+        }
+        *expect_value_ws = None;
+        let first_node = unwrap_union_node(program, node_opt, b);
+        return start_colon_frame(program, stack, first_node, b);
+    }
+
+    let Some(top) = stack.last_mut() else {
+        return ColonValStep::Reject;
+    };
+    match top {
+        ColonFrame::Null { pos } => {
+            const TARGET: &[u8] = b"null";
+            if (*pos as usize) < TARGET.len() && b == TARGET[*pos as usize] {
+                *pos += 1;
+                if *pos as usize == TARGET.len() {
+                    stack.pop();
+                    return if stack.is_empty() {
+                        ColonValStep::FinishedConsumed
+                    } else {
+                        ColonValStep::Continue
+                    };
+                }
+                return ColonValStep::Continue;
+            }
+            ColonValStep::Reject
+        }
+        ColonFrame::Bool { target_true, pos } => {
+            let target: &[u8] = if *target_true { b"true" } else { b"false" };
+            if (*pos as usize) < target.len() && b == target[*pos as usize] {
+                *pos += 1;
+                if *pos as usize == target.len() {
+                    stack.pop();
+                    return if stack.is_empty() {
+                        ColonValStep::FinishedConsumed
+                    } else {
+                        ColonValStep::Continue
+                    };
+                }
+                return ColonValStep::Continue;
+            }
+            ColonValStep::Reject
+        }
+        ColonFrame::DelimString {
+            exact,
+            matched,
+            utf8,
+            raw_utf8_buf,
+            raw_utf8_len,
+            close_pos,
+            pending_buf,
+            pending_len,
+        } => {
+            // Opening `<|"|>` was 1..5 in close_pos (0..4 already matched `<`, leaving close_pos < 5)
+            if *close_pos < 5 && *pending_len == 0 && bytes_zero(*matched, *raw_utf8_len) {
+                // initial wait for `<|"|>` rest
+                if b == COLON_QUOTE[*close_pos] {
+                    *close_pos += 1;
+                    return ColonValStep::Continue;
+                }
+                return ColonValStep::Reject;
+            }
+            let cpos = *close_pos - 5;
+            if exact.is_none() && utf8.is_ready() && b == COLON_QUOTE[cpos] {
+                pending_buf[cpos] = b;
+                *pending_len = (cpos + 1) as u8;
+                *close_pos += 1;
+                if *close_pos == 10 {
+                    stack.pop();
+                    return if stack.is_empty() {
+                        ColonValStep::FinishedConsumed
+                    } else {
+                        ColonValStep::Continue
+                    };
+                }
+                return ColonValStep::Continue;
+            }
+            if let Some(target) = exact.as_deref()
+                && *matched == target.len()
+                && utf8.is_ready()
+                && b == COLON_QUOTE[cpos]
+            {
+                *close_pos += 1;
+                if *close_pos == 10 {
+                    stack.pop();
+                    return if stack.is_empty() {
+                        ColonValStep::FinishedConsumed
+                    } else {
+                        ColonValStep::Continue
+                    };
+                }
+                return ColonValStep::Continue;
+            }
+            if cpos > 0 {
+                let flushed = &pending_buf[..cpos];
+                if let Some(target) = exact.as_deref() {
+                    if !target[*matched..].starts_with(flushed) {
+                        return ColonValStep::Reject;
+                    }
+                    *matched += flushed.len();
+                }
+                *pending_len = 0;
+                *close_pos = 5;
+            }
+            let Some(next_utf8) = utf8.feed(b) else {
+                return ColonValStep::Reject;
+            };
+            if let Some(target) = exact.as_deref() {
+                if next_utf8.is_ready() && *raw_utf8_len == 0 {
+                    if target.get(*matched) != Some(&b) {
+                        return ColonValStep::Reject;
+                    }
+                    *matched += 1;
+                } else {
+                    raw_utf8_buf[*raw_utf8_len as usize] = b;
+                    *raw_utf8_len += 1;
+                    *utf8 = next_utf8;
+                    if utf8.is_ready() {
+                        let chunk = &raw_utf8_buf[..*raw_utf8_len as usize];
+                        if !target[*matched..].starts_with(chunk) {
+                            return ColonValStep::Reject;
+                        }
+                        *matched += chunk.len();
+                        *raw_utf8_len = 0;
+                    }
+                }
+            } else {
+                *utf8 = next_utf8;
+            }
+            ColonValStep::Continue
+        }
+        ColonFrame::Number {
+            integer_only,
+            exact_choices,
+            stage,
+            buf,
+        } => {
+            if let Some(next_stage) =
+                step_number_byte(*stage, b, *integer_only, buf, exact_choices.as_deref())
+            {
+                *stage = next_stage;
+                buf.push(b);
+                return ColonValStep::Continue;
+            }
+            if stage.is_complete() && number_matches_exact(buf, exact_choices.as_deref()) {
+                stack.pop();
+                if stack.is_empty() {
+                    return ColonValStep::FinishedWithLookahead;
+                }
+                return step_colon_value(program, next_group_id, mode, b);
+            }
+            ColonValStep::Reject
+        }
+        ColonFrame::Array { node, count, stage } => {
+            let (min_items, max_items, items, prefix_items, items_after_prefix) = match *node {
+                None => (0, None, None, &[][..], true),
+                Some(n) => match program.node(n) {
+                    SchemaNode::Array {
+                        min_items,
+                        max_items,
+                        items,
+                        prefix_items,
+                        items_after_prefix,
+                    } => (
+                        *min_items,
+                        *max_items,
+                        *items,
+                        prefix_items.as_slice(),
+                        *items_after_prefix,
+                    ),
+                    _ => return ColonValStep::Reject,
+                },
+            };
+            match stage {
+                ArrayStage::AfterOpen | ArrayStage::AfterValue => {
+                    if is_json_ws(b) {
+                        return ColonValStep::Continue;
+                    }
+                    if b == b']' && *count >= min_items {
+                        stack.pop();
+                        return if stack.is_empty() {
+                            ColonValStep::FinishedConsumed
+                        } else {
+                            ColonValStep::Continue
+                        };
+                    }
+                    let allow_next = match stage {
+                        ArrayStage::AfterOpen => array_can_add_element(
+                            *count,
+                            max_items,
+                            prefix_items.len(),
+                            items_after_prefix,
+                        ),
+                        ArrayStage::AfterValue => {
+                            b == b','
+                                && array_can_add_element(
+                                    *count,
+                                    max_items,
+                                    prefix_items.len(),
+                                    items_after_prefix,
+                                )
+                        }
+                        ArrayStage::Comma => false,
+                    };
+                    if !allow_next {
+                        return ColonValStep::Reject;
+                    }
+                    if matches!(stage, ArrayStage::AfterValue) {
+                        *stage = ArrayStage::Comma;
+                        return ColonValStep::Continue;
+                    }
+                    let elem_node = array_element_node(*count, items, prefix_items);
+                    *count += 1;
+                    *stage = ArrayStage::AfterValue;
+                    let resolved = unwrap_union_node(program, elem_node, b);
+                    start_colon_frame(program, stack, resolved, b)
+                }
+                ArrayStage::Comma => {
+                    if is_json_ws(b) {
+                        return ColonValStep::Continue;
+                    }
+                    let elem_node = array_element_node(*count, items, prefix_items);
+                    *count += 1;
+                    *stage = ArrayStage::AfterValue;
+                    let resolved = unwrap_union_node(program, elem_node, b);
+                    start_colon_frame(program, stack, resolved, b)
+                }
+            }
+        }
+        ColonFrame::Object {
+            node,
+            seen_props,
+            seen_extra_keys,
+            stage,
+        } => {
+            let (properties, required, additional) = match *node {
+                None => (&[][..], &[][..], &AdditionalProps::AllowAny),
+                Some(n) => match program.node(n) {
+                    SchemaNode::Object {
+                        properties,
+                        required,
+                        additional,
+                    } => (properties.as_slice(), required.as_slice(), additional),
+                    _ => return ColonValStep::Reject,
+                },
+            };
+            let all_req =
+                object_all_required_seen(properties, required, seen_props, seen_extra_keys);
+            let more_keys =
+                *additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+            match stage {
+                ColonObjStage::AfterOpen | ColonObjStage::AfterValue => {
+                    if is_json_ws(b) {
+                        return ColonValStep::Continue;
+                    }
+                    if b == b'}' && all_req {
+                        stack.pop();
+                        return if stack.is_empty() {
+                            ColonValStep::FinishedConsumed
+                        } else {
+                            ColonValStep::Continue
+                        };
+                    }
+                    if matches!(stage, ColonObjStage::AfterValue) {
+                        if b == b',' && more_keys {
+                            *stage = ColonObjStage::AfterComma;
+                            return ColonValStep::Continue;
+                        }
+                        return ColonValStep::Reject;
+                    }
+                    if more_keys && is_colon_bare_char(b) {
+                        let key = vec![b];
+                        if *additional == AdditionalProps::Forbid
+                            && !properties
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (k, _))| !seen_props[i] && k.as_bytes().starts_with(&key))
+                        {
+                            return ColonValStep::Reject;
+                        }
+                        *stage = ColonObjStage::BareKey { bytes: key };
+                        return ColonValStep::Continue;
+                    }
+                    ColonValStep::Reject
+                }
+                ColonObjStage::AfterComma => {
+                    if is_json_ws(b) {
+                        return ColonValStep::Continue;
+                    }
+                    if more_keys && is_colon_bare_char(b) {
+                        let key = vec![b];
+                        if *additional == AdditionalProps::Forbid
+                            && !properties
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (k, _))| !seen_props[i] && k.as_bytes().starts_with(&key))
+                        {
+                            return ColonValStep::Reject;
+                        }
+                        *stage = ColonObjStage::BareKey { bytes: key };
+                        return ColonValStep::Continue;
+                    }
+                    ColonValStep::Reject
+                }
+                ColonObjStage::BareKey { bytes } => {
+                    if b == b':' || is_json_ws(b) {
+                        let Ok(key_str) = std::str::from_utf8(bytes) else {
+                            return ColonValStep::Reject;
+                        };
+                        if let Some(pidx) = properties.iter().position(|(k, _)| k == key_str) {
+                            if seen_props[pidx] {
+                                return ColonValStep::Reject;
+                            }
+                            seen_props[pidx] = true;
+                            *stage = if b == b':' {
+                                ColonObjStage::AfterColon {
+                                    prop_match: Some(pidx),
+                                }
+                            } else {
+                                ColonObjStage::AfterKey {
+                                    prop_match: Some(pidx),
+                                    required_extra_name: None,
+                                }
+                            };
+                            return ColonValStep::Continue;
+                        } else if *additional != AdditionalProps::Forbid
+                            && !seen_extra_keys.contains(key_str)
+                        {
+                            seen_extra_keys.insert(key_str.to_string());
+                            *stage = if b == b':' {
+                                ColonObjStage::AfterColon { prop_match: None }
+                            } else {
+                                ColonObjStage::AfterKey {
+                                    prop_match: None,
+                                    required_extra_name: Some(key_str.to_string()),
+                                }
+                            };
+                            return ColonValStep::Continue;
+                        }
+                        return ColonValStep::Reject;
+                    }
+                    if is_colon_bare_char(b) {
+                        bytes.push(b);
+                        if *additional == AdditionalProps::Forbid
+                            && !properties.iter().enumerate().any(|(i, (k, _))| {
+                                !seen_props[i] && k.as_bytes().starts_with(bytes)
+                            })
+                        {
+                            return ColonValStep::Reject;
+                        }
+                        return ColonValStep::Continue;
+                    }
+                    ColonValStep::Reject
+                }
+                ColonObjStage::QuotedKey { .. } => ColonValStep::Reject,
+                ColonObjStage::AfterKey { prop_match, .. } => {
+                    if is_json_ws(b) {
+                        return ColonValStep::Continue;
+                    }
+                    if b == b':' {
+                        *stage = ColonObjStage::AfterColon {
+                            prop_match: *prop_match,
+                        };
+                        return ColonValStep::Continue;
+                    }
+                    ColonValStep::Reject
+                }
+                ColonObjStage::AfterColon { prop_match } => {
+                    if is_json_ws(b) {
+                        return ColonValStep::Continue;
+                    }
+                    let val_node = match *prop_match {
+                        Some(idx) => Some(properties[idx].1),
+                        None => match additional {
+                            AdditionalProps::AllowAny => None,
+                            AdditionalProps::Schema(s) => Some(*s),
+                            AdditionalProps::Forbid => return ColonValStep::Reject,
+                        },
+                    };
+                    *stage = ColonObjStage::AfterValue;
+                    let resolved = unwrap_union_node(program, val_node, b);
+                    start_colon_frame(program, stack, resolved, b)
+                }
+            }
+        }
+    }
+}
+
+fn bytes_zero(matched: usize, raw_len: u8) -> bool {
+    matched == 0 && raw_len == 0
+}
+
+fn unwrap_union_node(program: &SchemaProgram, node: Option<usize>, first_b: u8) -> Option<usize> {
+    let idx = node?;
+    let SchemaNode::Union { branches, .. } = program.node(idx) else {
+        return Some(idx);
+    };
+    branches
+        .iter()
+        .copied()
+        .find(|&b| node_accepts_first_colon_byte(program, b, first_b))
+}
+
+fn node_accepts_first_colon_byte(program: &SchemaProgram, idx: usize, b: u8) -> bool {
+    match program.node(idx) {
+        SchemaNode::Any => true,
+        SchemaNode::Null => b == b'n',
+        SchemaNode::Bool(Some(true)) => b == b't',
+        SchemaNode::Bool(Some(false)) => b == b'f',
+        SchemaNode::Bool(None) => b == b't' || b == b'f',
+        SchemaNode::Number {
+            integer_only,
+            exact_choices,
+        } => step_number_byte(
+            NumStage::Start,
+            b,
+            *integer_only,
+            &[],
+            exact_choices.as_deref(),
+        )
+        .is_some(),
+        SchemaNode::String { .. } => b == b'<',
+        SchemaNode::Array { .. } => b == b'[',
+        SchemaNode::Object { .. } => b == b'{',
+        SchemaNode::Union { branches, .. } => branches
+            .iter()
+            .any(|&sub| node_accepts_first_colon_byte(program, sub, b)),
+    }
+}
+
+fn start_colon_frame(
+    program: &SchemaProgram,
+    stack: &mut Vec<ColonFrame>,
+    node: Option<usize>,
+    b: u8,
+) -> ColonValStep {
+    if stack.len() >= MAX_JSON_NESTING {
+        return ColonValStep::Reject;
+    }
+    let resolved = match node {
+        None => SchemaNode::Any,
+        Some(idx) => program.node(idx).clone(),
+    };
+    match resolved {
+        SchemaNode::Any => match b {
+            b'n' => stack.push(ColonFrame::Null { pos: 1 }),
+            b't' => stack.push(ColonFrame::Bool {
+                target_true: true,
+                pos: 1,
+            }),
+            b'f' => stack.push(ColonFrame::Bool {
+                target_true: false,
+                pos: 1,
+            }),
+            b'<' => stack.push(ColonFrame::DelimString {
+                exact: None,
+                matched: 0,
+                utf8: Utf8Step::Ready,
+                raw_utf8_buf: [0; 4],
+                raw_utf8_len: 0,
+                close_pos: 1,
+                pending_buf: [0; 5],
+                pending_len: 0,
+            }),
+            b'-' | b'0'..=b'9' => {
+                let Some(stage) = step_number_byte(NumStage::Start, b, false, &[], None) else {
+                    return ColonValStep::Reject;
+                };
+                stack.push(ColonFrame::Number {
+                    integer_only: false,
+                    exact_choices: None,
+                    stage,
+                    buf: vec![b],
+                });
+            }
+            b'[' => stack.push(ColonFrame::Array {
+                node: None,
+                count: 0,
+                stage: ArrayStage::AfterOpen,
+            }),
+            b'{' => stack.push(ColonFrame::Object {
+                node: None,
+                seen_props: Vec::new(),
+                seen_extra_keys: BTreeSet::new(),
+                stage: ColonObjStage::AfterOpen,
+            }),
+            _ => return ColonValStep::Reject,
+        },
+        SchemaNode::Null => {
+            if b != b'n' {
+                return ColonValStep::Reject;
+            }
+            stack.push(ColonFrame::Null { pos: 1 });
+        }
+        SchemaNode::Bool(exact) => match b {
+            b't' if exact != Some(false) => stack.push(ColonFrame::Bool {
+                target_true: true,
+                pos: 1,
+            }),
+            b'f' if exact != Some(true) => stack.push(ColonFrame::Bool {
+                target_true: false,
+                pos: 1,
+            }),
+            _ => return ColonValStep::Reject,
+        },
+        SchemaNode::Number {
+            integer_only,
+            exact_choices,
+        } => {
+            let Some(stage) = step_number_byte(
+                NumStage::Start,
+                b,
+                integer_only,
+                &[],
+                exact_choices.as_deref(),
+            ) else {
+                return ColonValStep::Reject;
+            };
+            stack.push(ColonFrame::Number {
+                integer_only,
+                exact_choices,
+                stage,
+                buf: vec![b],
+            });
+        }
+        SchemaNode::String { exact } => {
+            if b != b'<' {
+                return ColonValStep::Reject;
+            }
+            stack.push(ColonFrame::DelimString {
+                exact: exact.map(|s| s.into_bytes()),
+                matched: 0,
+                utf8: Utf8Step::Ready,
+                raw_utf8_buf: [0; 4],
+                raw_utf8_len: 0,
+                close_pos: 1,
+                pending_buf: [0; 5],
+                pending_len: 0,
+            });
+        }
+        SchemaNode::Array { .. } => {
+            if b != b'[' {
+                return ColonValStep::Reject;
+            }
+            stack.push(ColonFrame::Array {
+                node,
+                count: 0,
+                stage: ArrayStage::AfterOpen,
+            });
+        }
+        SchemaNode::Object { properties, .. } => {
+            if b != b'{' {
+                return ColonValStep::Reject;
+            }
+            stack.push(ColonFrame::Object {
+                node,
+                seen_props: vec![false; properties.len()],
+                seen_extra_keys: BTreeSet::new(),
+                stage: ColonObjStage::AfterOpen,
+            });
+        }
+        SchemaNode::Union { .. } => return ColonValStep::Reject,
+    }
+    ColonValStep::Continue
+}
+
+fn push_node(nodes: &mut Vec<SchemaNode>, node: SchemaNode) -> usize {
+    let idx = nodes.len();
+    nodes.push(node);
+    idx
+}
+
+fn offset_schema_node(node: SchemaNode, offset: usize) -> SchemaNode {
+    match node {
+        SchemaNode::Array {
+            items,
+            prefix_items,
+            items_after_prefix,
+            min_items,
+            max_items,
+        } => SchemaNode::Array {
+            items: items.map(|i| i + offset),
+            prefix_items: prefix_items.into_iter().map(|i| i + offset).collect(),
+            items_after_prefix,
+            min_items,
+            max_items,
+        },
+        SchemaNode::Object {
+            properties,
+            required,
+            additional,
+        } => SchemaNode::Object {
+            properties: properties
+                .into_iter()
+                .map(|(k, v)| (k, v + offset))
+                .collect(),
+            required,
+            additional: match additional {
+                AdditionalProps::Schema(s) => AdditionalProps::Schema(s + offset),
+                other => other,
+            },
+        },
+        SchemaNode::Union {
+            branches,
+            exclusive,
+        } => SchemaNode::Union {
+            branches: branches.into_iter().map(|i| i + offset).collect(),
+            exclusive,
+        },
+        other => other,
+    }
+}
+
+/// [`ConstraintMatcher`] forcing a valid model-protocol tool call with schema-validated arguments.
+#[derive(Clone, Debug)]
+pub struct ToolCallConstraintMatcher {
+    pieces: Arc<VocabPieces>,
+    eos_token_id: u32,
+    eos_tokens: HashSet<u32>,
+    engine: ToolCallEngine,
+    initial: ToolCallEngine,
+    checkpoints: Vec<ToolCallEngine>,
+}
+
+impl ToolCallConstraintMatcher {
+    pub fn new(
+        tools: &[ToolSpec],
+        named: Option<&str>,
+        grammar: CallGrammar,
+        pieces: Arc<VocabPieces>,
+        eos_token_id: u32,
+        eos_tokens: HashSet<u32>,
+        preamble: ReasoningPreamble,
+    ) -> Result<Self, ConstraintError> {
+        let initial = ToolCallEngine::new(tools, named, grammar, preamble)?;
+        Ok(Self {
+            pieces,
+            eos_token_id,
+            eos_tokens,
+            engine: initial.clone(),
+            initial,
+            checkpoints: Vec::new(),
+        })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.engine.is_complete()
+    }
+}
+
+impl ConstraintMatcher for ToolCallConstraintMatcher {
+    fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+        mask.clear();
+        if self.engine.is_complete() {
+            mask.set(self.eos_token_id, true);
+        }
+        let in_reasoning = self.engine.allows_reasoning_special();
+        for &(special_id, ref content) in &self.pieces.special_tokens {
+            if self.eos_tokens.contains(&special_id) {
+                continue;
+            }
+            if in_reasoning {
+                mask.set(special_id, true);
+                continue;
+            }
+            if self.engine.step_bytes(content).is_some() {
+                mask.set(special_id, true);
+            }
+        }
+        fill_trie_bitmask(&self.pieces, mask, self.engine.clone(), &mut |eng, byte| {
+            eng.step_bytes(&[byte])
+        });
+        Ok(())
+    }
+
+    fn accept_token(&mut self, token_id: u32) -> Result<bool, ConstraintError> {
+        let idx = token_id as usize;
+        if idx >= self.pieces.bytes.len() {
+            return Err(ConstraintError(format!(
+                "token {token_id} out of vocabulary range {}",
+                self.pieces.bytes.len()
+            )));
+        }
+        if self.pieces.is_special[idx] {
+            if let Some((_, content)) = self
+                .pieces
+                .special_tokens
+                .iter()
+                .find(|(id, _)| *id == token_id)
+            {
+                if let Some(next) = self.engine.step_bytes(content) {
+                    self.engine = next;
+                    return Ok(self.engine.is_complete());
+                }
+                if self.engine.allows_reasoning_special() && !self.eos_tokens.contains(&token_id) {
+                    return Ok(false);
+                }
+            }
+            return Err(ConstraintError(format!(
+                "special token {token_id} disallowed inside forced tool call"
+            )));
+        }
+        let piece = &self.pieces.bytes[idx];
+        let Some(next) = self.engine.step_bytes(piece) else {
+            return Err(ConstraintError(format!(
+                "token {token_id} ({:?}) violates tool call constraint",
+                String::from_utf8_lossy(piece)
+            )));
+        };
+        self.engine = next;
+        Ok(self.engine.is_complete())
+    }
+
+    fn checkpoint(&mut self) -> Result<(), ConstraintError> {
+        self.checkpoints.push(self.engine.clone());
+        Ok(())
+    }
+
+    fn rollback(&mut self, depth: usize) -> Result<(), ConstraintError> {
+        if depth == 0 {
+            return Ok(());
+        }
+        if depth > self.checkpoints.len() {
+            return Err(ConstraintError(format!(
+                "ToolCallConstraintMatcher rollback depth {depth} exceeds stack {}",
+                self.checkpoints.len()
+            )));
+        }
+        let target = self.checkpoints.len() - depth;
+        self.engine = self.checkpoints[target].clone();
+        self.checkpoints.truncate(target);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.engine = self.initial.clone();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,5 +6031,374 @@ mod tests {
         assert!(mask.is_allowed(2));
         healthy_ctrl.accept_token(1).unwrap();
         assert_eq!(healthy_ctrl.phase(), &GrammarPhase::Constrained);
+    }
+
+    fn ascii_vocab() -> Arc<VocabPieces> {
+        // 0..128: single-byte ASCII tokens + common multi-byte tags at 128..
+        let mut owned: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        let extras: &[&[u8]] = &[
+            b"<eos>",        // 128
+            b"<tool_call>",  // 129
+            b"</tool_call>", // 130
+            b"<think>",      // 131
+            b"</think>",     // 132
+            b"<|tool_call>", // 133
+            b"<tool_call|>", // 134
+            b"<|\"|>",       // 135
+            b"\": ",         // 136
+            b"\", \"",       // 137
+            b"<function=",   // 138
+            b"</function>",  // 139
+            b"<parameter=",  // 140
+            b"</parameter>", // 141
+            b"<arg_key>",    // 142
+            b"</arg_key>",   // 143
+            b"<arg_value>",  // 144
+            b"</arg_value>", // 145
+        ];
+        for e in extras {
+            owned.push(e.to_vec());
+        }
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        VocabPieces::from_test_pieces(
+            &refs,
+            &[
+                (128, b"<eos>"),
+                (131, b"<think>"),
+                (132, b"</think>"),
+                (133, b"<|tool_call>"),
+                (134, b"<tool_call|>"),
+                (135, b"<|\"|>"),
+            ],
+        )
+    }
+
+    fn step_str(
+        ctrl: &mut LazyGrammarController,
+        s: &str,
+        eos: u32,
+    ) -> Result<(), ConstraintError> {
+        for &b in s.as_bytes() {
+            let mask = ctrl.next_bitmask()?.expect("constrained bitmask");
+            let tok = u32::from(b);
+            if !mask.is_allowed(tok) {
+                return Err(ConstraintError(format!(
+                    "byte {:?} rejected by bitmask",
+                    char::from(b)
+                )));
+            }
+            ctrl.accept_token(tok)?;
+        }
+        let end_mask = ctrl.next_bitmask()?.expect("end mask");
+        assert!(end_mask.is_allowed(eos), "expected EOS after {:?}", s);
+        ctrl.accept_token(eos)
+    }
+
+    fn schema_ctrl(
+        schema: &Value,
+        vocab: Arc<VocabPieces>,
+    ) -> Result<LazyGrammarController, ConstraintError> {
+        let eos = 128;
+        let v = vocab.bytes.len();
+        let matcher = JsonSchemaMatcher::new(schema, vocab, eos)?;
+        Ok(LazyGrammarController::new(
+            LazyGrammarConfig::new(v, eos, vec![]).with_reenter(false),
+            Box::new(matcher),
+        ))
+    }
+
+    #[test]
+    fn json_schema_matcher_enforces_object_required_additional_and_primitives() {
+        let vocab = ascii_vocab();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "city": { "type": "string" },
+                "count": { "type": "integer" },
+                "ok": { "type": "boolean" },
+                "mode": { "enum": ["fast", "exact"] },
+                "ver": { "const": 2 }
+            },
+            "required": ["city", "count"],
+            "additionalProperties": false
+        });
+        let mut ctrl = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        step_str(
+            &mut ctrl,
+            r#"{"city":"NYC","count":3,"ok":true,"mode":"fast","ver":2}"#,
+            128,
+        )
+        .expect("valid JSON object accepted");
+        assert_eq!(ctrl.phase(), &GrammarPhase::Finished);
+
+        // Missing required `count` cannot close with `}`:
+        let mut ctrl2 = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        let err = step_str(&mut ctrl2, r#"{"city":"NYC"}"#, 128).unwrap_err();
+        assert!(err.0.contains("rejected"));
+
+        // Unknown property `extra` is rejected under additionalProperties: false:
+        let mut ctrl3 = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        assert!(step_str(&mut ctrl3, r#"{"city":"NYC","count":1,"e"#, 128).is_err());
+
+        // Non-integer float rejected for integer:
+        let mut ctrl4 = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        assert!(step_str(&mut ctrl4, r#"{"city":"NYC","count":1.5}"#, 128).is_err());
+    }
+
+    #[test]
+    fn json_schema_matcher_enforces_arrays_min_max_anyof_oneof_and_defs() {
+        let vocab = ascii_vocab();
+        let schema = serde_json::json!({
+            "$defs": {
+                "numOrNull": { "anyOf": [ { "type": "integer" }, { "type": "null" } ] }
+            },
+            "type": "object",
+            "properties": {
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": 2
+                },
+                "opt": { "$ref": "#/$defs/numOrNull" },
+                "choice": {
+                    "oneOf": [
+                        { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"], "additionalProperties": true },
+                        { "type": "object", "properties": { "b": { "type": "string" } }, "required": ["b"], "additionalProperties": true }
+                    ]
+                }
+            },
+            "required": ["tags", "opt", "choice"],
+            "additionalProperties": false
+        });
+        let mut ctrl = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        step_str(
+            &mut ctrl,
+            r#"{"tags":["x","y"],"opt":null,"choice":{"a":1}}"#,
+            128,
+        )
+        .expect("valid nested schema accepted");
+
+        // minItems: 1 rejects empty array []:
+        let mut ctrl_empty_arr = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        assert!(step_str(&mut ctrl_empty_arr, r#"{"tags":[]"#, 128).is_err());
+
+        // maxItems: 2 rejects 3rd element `,`:
+        let mut ctrl_too_many = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        assert!(step_str(&mut ctrl_too_many, r#"{"tags":["a","b","c"]"#, 128).is_err());
+
+        // oneOf rejects object matching BOTH branches (`{"a":1,"b":"x"}`):
+        let mut ctrl_both = schema_ctrl(&schema, Arc::clone(&vocab)).unwrap();
+        assert!(
+            step_str(
+                &mut ctrl_both,
+                r#"{"tags":["a"],"opt":7,"choice":{"a":1,"b":"x"}}"#,
+                128
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn json_schema_rejects_invalid_and_unsupported_schemas_cleanly() {
+        let vocab = ascii_vocab();
+        for bad in [
+            serde_json::json!(false),
+            serde_json::json!("object"),
+            serde_json::json!({ "type": "object", "patternProperties": { "^x": { "type": "string" } } }),
+            serde_json::json!({ "type": "object", "required": ["missing"], "properties": {}, "additionalProperties": false }),
+            serde_json::json!({ "type": "array", "minItems": 3, "maxItems": 1 }),
+            serde_json::json!({ "enum": [] }),
+            serde_json::json!({ "$defs": { "A": { "$ref": "#/$defs/A" } }, "$ref": "#/$defs/A" }),
+        ] {
+            assert!(
+                schema_ctrl(&bad, Arc::clone(&vocab)).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_schema_speculative_checkpoint_and_rollback_preserves_exact_mask() {
+        let vocab = ascii_vocab();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "integer" }, "b": { "const": "ok" } },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        });
+        let mut ctrl = schema_ctrl(&schema, vocab).unwrap();
+        for &b in br#"{"a":"# {
+            ctrl.accept_token(u32::from(b)).unwrap();
+        }
+        let baseline_mask = ctrl.next_bitmask().unwrap().unwrap();
+        ctrl.checkpoint().unwrap();
+        ctrl.accept_token(u32::from(b'9')).unwrap();
+        ctrl.accept_token(u32::from(b',')).unwrap();
+        let diverged_mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert_ne!(baseline_mask, diverged_mask);
+
+        ctrl.rollback(1).unwrap();
+        assert_eq!(ctrl.next_bitmask().unwrap().unwrap(), baseline_mask);
+
+        // Now complete cleanly from restored point.
+        step_str(&mut ctrl, r#"1,"b":"ok"}"#, 128).expect("valid after rollback");
+    }
+
+    #[test]
+    fn tool_call_constraint_matcher_covers_all_protocols_and_rollback() {
+        let vocab = ascii_vocab();
+        let tools = vec![
+            ToolSpec(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "add",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "a": { "type": "integer" },
+                            "label": { "type": "string" }
+                        },
+                        "required": ["a", "label"],
+                        "additionalProperties": false
+                    }
+                }
+            })),
+            ToolSpec(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": { "type": "object", "additionalProperties": false }
+                }
+            })),
+        ];
+
+        let mut eos = HashSet::new();
+        eos.insert(128);
+
+        // 1. XmlFunction named `add`: forces <tool_call>\n<function=add>...
+        let matcher = ToolCallConstraintMatcher::new(
+            &tools,
+            Some("add"),
+            CallGrammar::XmlFunction,
+            Arc::clone(&vocab),
+            128,
+            eos.clone(),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        let mut ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab.bytes.len(), 128, vec![]).with_reenter(false),
+            Box::new(matcher) as Box<dyn ConstraintMatcher>,
+        );
+        step_str(
+            &mut ctrl,
+            "<tool_call>\n<function=add>\n<parameter=a>\n7\n</parameter>\n<parameter=label>\nhi\n</parameter>\n</function>\n</tool_call>",
+            128,
+        )
+        .expect("XmlFunction valid");
+
+        // 2. XmlArgPairs required: allows `ping` with no required params:
+        let matcher = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::XmlArgPairs,
+            Arc::clone(&vocab),
+            128,
+            eos.clone(),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        let mut ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab.bytes.len(), 128, vec![]).with_reenter(false),
+            Box::new(matcher) as Box<dyn ConstraintMatcher>,
+        );
+        step_str(&mut ctrl, "<tool_call>ping</tool_call>", 128).expect("XmlArgPairs valid");
+
+        // 3. ColonBrace named `add` using special tokens <|"|> and <|tool_call> + rollback:
+        let matcher = ToolCallConstraintMatcher::new(
+            &tools,
+            Some("add"),
+            CallGrammar::ColonBrace,
+            Arc::clone(&vocab),
+            128,
+            eos.clone(),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        let mut ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab.bytes.len(), 128, vec![]).with_reenter(false),
+            Box::new(matcher) as Box<dyn ConstraintMatcher>,
+        );
+        ctrl.accept_token(133).unwrap(); // `<|tool_call>`
+        for &b in b"call:add{a:" {
+            ctrl.accept_token(u32::from(b)).unwrap();
+        }
+        ctrl.checkpoint().unwrap();
+        ctrl.accept_token(u32::from(b'9')).unwrap();
+        ctrl.rollback(1).unwrap();
+        for &b in b"4,label:" {
+            ctrl.accept_token(u32::from(b)).unwrap();
+        }
+        ctrl.accept_token(135).unwrap(); // `<|"|>`
+        for &b in b"go" {
+            ctrl.accept_token(u32::from(b)).unwrap();
+        }
+        ctrl.accept_token(135).unwrap(); // `<|"|>`
+        ctrl.accept_token(u32::from(b'}')).unwrap();
+        ctrl.accept_token(134).unwrap(); // `<tool_call|>`
+        assert!(ctrl.next_bitmask().unwrap().unwrap().is_allowed(128));
+        ctrl.accept_token(128).unwrap();
+
+        // 4. JsonEnvelope required:
+        let matcher = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::JsonEnvelope {
+                open: "<call>",
+                close: "</call>",
+            },
+            Arc::clone(&vocab),
+            128,
+            eos.clone(),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        let mut ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab.bytes.len(), 128, vec![]).with_reenter(false),
+            Box::new(matcher) as Box<dyn ConstraintMatcher>,
+        );
+        step_str(
+            &mut ctrl,
+            r#"<call>{"name":"add","arguments":{"a":2,"label":"x"}}</call>"#,
+            128,
+        )
+        .expect("JsonEnvelope valid");
+
+        // 5. Disabled protocol & unknown tool reject cleanly:
+        assert!(
+            ToolCallConstraintMatcher::new(
+                &tools,
+                None,
+                CallGrammar::Disabled,
+                Arc::clone(&vocab),
+                128,
+                eos.clone(),
+                ReasoningPreamble::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            ToolCallConstraintMatcher::new(
+                &tools,
+                Some("nonexistent"),
+                CallGrammar::XmlFunction,
+                vocab,
+                128,
+                eos,
+                ReasoningPreamble::default(),
+            )
+            .is_err()
+        );
     }
 }

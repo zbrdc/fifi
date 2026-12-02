@@ -11,6 +11,7 @@ use super::reqlog::RequestLog;
 use super::sampler_trace::TraceAligner;
 use super::wire::{FinishReason, ReplyParts, ToolCall, Usage};
 use crate::EngError;
+use crate::family::sampler::TokenLogprob;
 use crate::family::session_park::SessionParkReport;
 use crate::sched::job::{
     JobEvent, JobHandle, JobUsage, PrefillBankReport, PrefillPieces, PrefixReport,
@@ -65,6 +66,8 @@ pub(crate) struct RunningJob {
     /// The alignment replay of a traced reply: fed every batch's tokens,
     /// finished at `Done`. `None` on every request that did not arm capture.
     trace: Option<TraceAligner>,
+    /// Per-token logprobs buffered from `JobHandle` as batches commit.
+    pending_logprobs: Vec<TokenLogprob>,
     /// The log of the request. A writer that ends the request without a step writes through it.
     pub(crate) log: RequestLog,
 }
@@ -102,8 +105,14 @@ impl RunningJob {
             session_park: None,
             calls: 0,
             trace,
+            pending_logprobs: Vec::new(),
             log,
         }
+    }
+
+    /// Drains all buffered per-token logprobs emitted since the previous call.
+    pub(crate) fn take_logprobs(&mut self) -> Vec<TokenLogprob> {
+        std::mem::take(&mut self.pending_logprobs)
     }
 
     /// Read after `collect` or a `Done` step: the assembler keeps the recorded match.
@@ -228,6 +237,10 @@ impl RunningJob {
         if let Some(trace) = self.trace.as_mut() {
             trace.on_batch(&batch.tokens);
         }
+        if !batch.tokens.is_empty() {
+            let mut batch_lps = self.handle.drain_logprobs();
+            self.pending_logprobs.append(&mut batch_lps);
+        }
         let delta = self.assembler.push_batch(batch)?;
         let mut pieces = self.parser.push(&delta.text);
         if let Some(finish) = delta.finish.and_then(finish_reason) {
@@ -342,6 +355,14 @@ pub(crate) async fn collect(
     let mut parts = ReplyParts::default();
     add_pieces(&mut parts, pieces);
     Ok((parts, finish, usage))
+}
+
+pub(crate) async fn collect_with_logprobs(
+    job: &mut RunningJob,
+) -> Result<(ReplyParts, FinishReason, Usage, Vec<TokenLogprob>), ServerError> {
+    let (parts, finish, usage) = collect(job).await?;
+    let logprobs = job.take_logprobs();
+    Ok((parts, finish, usage, logprobs))
 }
 
 fn add_pieces(parts: &mut ReplyParts, pieces: Vec<Piece>) {

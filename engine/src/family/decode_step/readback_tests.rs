@@ -264,4 +264,16 @@ fn only_the_open_vocabulary_draw_takes_the_mass_path() {
     );
     // The K-row window rule is unchanged: it never sees the open draw.
     assert!(!device_sampling_supported(open, false, true));
+
+    // Penalties force host sampling so generated-token frequencies are tracked and applied.
+    let penalized = SamplingParams::new(0.7, 1.0, 10)
+        .unwrap()
+        .with_penalties(0.5, 0.0)
+        .unwrap();
+    assert!(!device_sampling_supported(penalized, false, true));
+    let open_pen = SamplingParams::new(0.7, 1.0, 0)
+        .unwrap()
+        .with_penalties(0.0, 0.5)
+        .unwrap();
+    assert!(!device_open_supported(open_pen, false, true));
 }

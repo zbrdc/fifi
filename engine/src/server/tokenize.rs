@@ -580,12 +580,12 @@ mod tests {
             ),
             (
                 "/v1/apply-template",
-                json!({"model": "model-a", "messages": hi(), "response_format": {"type": "json_object"}}),
+                json!({"model": "model-a", "messages": hi(), "response_format": {"type": "xml"}}),
                 "response_format",
             ),
             (
                 "/v1/token/encode",
-                json!({"model": "model-a", "messages": hi(), "response_format": {"type": "json_object"}}),
+                json!({"model": "model-a", "messages": hi(), "response_format": {"type": "json_schema", "json_schema": {}}}),
                 "response_format",
             ),
             (

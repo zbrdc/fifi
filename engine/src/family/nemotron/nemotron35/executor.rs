@@ -123,7 +123,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
         let token = match st.stack.logits() {
             Some(logits) => generation.sampler.sample(logits)?,
             None => {
-                if !generation.sampler.is_greedy() {
+                if !generation.sampler.allows_device_greedy() {
                     return Err(bad(
                         "CUDA device sampling requires greedy decoding until the canonical device sampler is accepted",
                     ));

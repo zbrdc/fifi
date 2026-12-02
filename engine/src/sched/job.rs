@@ -13,6 +13,7 @@
 
 use crate::EngError;
 use crate::family::executor::GenerationState;
+use crate::family::sampler::TokenLogprob;
 use crate::family::session::SaveKind;
 use crate::family::session_park::SessionParkReport;
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
@@ -375,18 +376,26 @@ pub(crate) struct Job {
 
 pub(crate) struct JobHandle {
     pub(crate) events: mpsc::Receiver<JobEvent>,
+    logprobs: Option<mpsc::UnboundedReceiver<Vec<TokenLogprob>>>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Job {
     pub(crate) fn new(
         prompt: Vec<u32>,
-        generation: GenerationState,
+        mut generation: GenerationState,
     ) -> Result<(Job, JobHandle), EngError> {
         if prompt.is_empty() {
             return Err(EngError::BadRequest("prompt has no tokens".to_string()));
         }
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
+        let logprobs = if generation.sampler.wants_logprobs() {
+            let (tx, rx) = mpsc::unbounded_channel();
+            generation.set_logprobs_sender(tx);
+            Some(rx)
+        } else {
+            None
+        };
         let cancel = Arc::clone(&generation.cancel);
         Ok((
             Job {
@@ -399,6 +408,7 @@ impl Job {
             },
             JobHandle {
                 events: receiver,
+                logprobs,
                 cancel,
             },
         ))
@@ -453,6 +463,18 @@ impl JobHandle {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Drains all buffered per-token logprob entries sent prior to the latest `JobEvent::Batch`.
+    pub(crate) fn drain_logprobs(&mut self) -> Vec<TokenLogprob> {
+        let Some(rx) = &mut self.logprobs else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(mut batch) = rx.try_recv() {
+            out.append(&mut batch);
+        }
+        out
     }
 }
 

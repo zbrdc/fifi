@@ -2453,7 +2453,7 @@ impl<'a> QwenResidentStep<'a> {
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
         let vocab_matches = sampler_vocab == self.widths.verdict;
-        if !self.shortlist_on {
+        if !self.shortlist_on || sampler.blocks_device_draw() {
             return Ok(None);
         }
         // A zero `top_p` keeps the top token alone, as on the host.

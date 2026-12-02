@@ -467,7 +467,7 @@ impl TokenStepper for CpuForward {
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if sampler.is_greedy() && !sampler.capture_armed() {
+        if sampler.allows_device_greedy() {
             self.maybe_probe_decode_vram_pressure()?;
             let step = self
                 .phase_profile

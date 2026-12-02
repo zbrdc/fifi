@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "764f8b66608f7562ca583084c3a867978f598af567cc87625cc0be06d3d2244b",
+ "x-source-sha256": "1e348532fb9147b2fd431d724ec06723bb1f4a96fb7c048c18a2423236a44c0e",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -863,6 +863,74 @@
       "minimum": 0,
       "description": "0 turns top-k off. The default is the value in generation_config.json of the serving model, else 0."
      },
+     "presence_penalty": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": -2,
+      "maximum": 2
+     },
+     "frequency_penalty": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": -2,
+      "maximum": 2
+     },
+     "logit_bias": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "additionalProperties": {
+       "type": "number",
+       "minimum": -100,
+       "maximum": 100
+      }
+     },
+     "seed": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0
+     },
+     "logprobs": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "top_logprobs": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 20
+     },
+     "n": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 1,
+      "maximum": 8,
+      "default": 1
+     },
+     "stream_options": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/StreamOptions"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "max_tokens": {
       "type": "integer",
       "default": 2048,
@@ -954,7 +1022,7 @@
     }
    },
    "ResponseFormat": {
-    "description": "Output format. text is the default and applies no constraint. json_object and json_schema get 400 bad_request, because the server has no constrained decoding.",
+    "description": "Output format. text applies no constraint. json_object and json_schema enforce grammar-constrained JSON output matching the schema when specified.",
     "oneOf": [
      {
       "type": "object",
@@ -994,7 +1062,8 @@
        "json_schema": {
         "type": "object",
         "required": [
-         "name"
+         "name",
+         "schema"
         ],
         "properties": {
          "name": {
@@ -1033,7 +1102,7 @@
     }
    },
    "ToolChoice": {
-    "description": "none removes the tools from the prompt. auto, the default, lets the model decide. required and a named function get 400 bad_request, because the server cannot force a tool call.",
+    "description": "none removes the tools from the prompt. auto lets the model decide. required and a named function enforce grammar-constrained tool calls.",
     "oneOf": [
      {
       "type": "string",
@@ -1346,6 +1415,125 @@
      }
     }
    },
+   "StreamOptions": {
+    "type": [
+     "object",
+     "null"
+    ],
+    "additionalProperties": false,
+    "properties": {
+     "include_usage": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": true
+     }
+    }
+   },
+   "TopLogprobItem": {
+    "type": "object",
+    "required": [
+     "token",
+     "logprob",
+     "bytes"
+    ],
+    "properties": {
+     "token": {
+      "type": "string"
+     },
+     "logprob": {
+      "type": "number"
+     },
+     "bytes": {
+      "type": "array",
+      "items": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "ContentLogprob": {
+    "type": "object",
+    "required": [
+     "token",
+     "logprob",
+     "bytes",
+     "top_logprobs"
+    ],
+    "properties": {
+     "token": {
+      "type": "string"
+     },
+     "logprob": {
+      "type": "number"
+     },
+     "bytes": {
+      "type": "array",
+      "items": {
+       "type": "integer"
+      }
+     },
+     "top_logprobs": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/TopLogprobItem"
+      }
+     }
+    }
+   },
+   "ChatLogprobs": {
+    "type": "object",
+    "required": [
+     "content"
+    ],
+    "properties": {
+     "content": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/ContentLogprob"
+      }
+     }
+    }
+   },
+   "CompletionLogprobs": {
+    "type": "object",
+    "required": [
+     "text_offset",
+     "token_logprobs",
+     "top_logprobs",
+     "tokens"
+    ],
+    "properties": {
+     "text_offset": {
+      "type": "array",
+      "items": {
+       "type": "integer"
+      }
+     },
+     "token_logprobs": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      }
+     },
+     "top_logprobs": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": {
+        "type": "number"
+       }
+      }
+     },
+     "tokens": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   },
    "Choice": {
     "type": "object",
     "required": [
@@ -1359,6 +1547,16 @@
      },
      "message": {
       "$ref": "#/components/schemas/ResponseMessage"
+     },
+     "logprobs": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ChatLogprobs"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "finish_reason": {
       "type": "string",
@@ -1451,6 +1649,16 @@
      "delta": {
       "$ref": "#/components/schemas/ChoiceDelta"
      },
+     "logprobs": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ChatLogprobs"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "finish_reason": {
       "type": "string",
       "enum": [
@@ -1458,7 +1666,7 @@
        "length",
        "tool_calls"
       ],
-      "description": "Present on the final chunk only. The values are those of Choice.finish_reason."
+      "description": "Present on the final chunk of each choice. The values are those of Choice.finish_reason."
      }
     }
    },
@@ -1569,7 +1777,48 @@
       "description": "Tool definitions of type function, custom, or namespace."
      },
      "tool_choice": {
-      "description": "none disables tools, auto allows tool calls."
+      "description": "none disables tools, auto allows tool calls, required or a function object forces grammar-constrained tool calling."
+     },
+     "text": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "properties": {
+       "format": {
+        "type": [
+         "object",
+         "null"
+        ]
+       }
+      }
+     },
+     "presence_penalty": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": -2,
+      "maximum": 2
+     },
+     "frequency_penalty": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": -2,
+      "maximum": 2
+     },
+     "logit_bias": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "additionalProperties": {
+       "type": "number",
+       "minimum": -100,
+       "maximum": 100
+      }
      },
      "max_output_tokens": {
       "type": [
@@ -1613,7 +1862,8 @@
       "type": [
        "integer",
        "null"
-      ]
+      ],
+      "minimum": 0
      },
      "reasoning": {
       "type": [
@@ -2252,7 +2502,13 @@
        "none",
        "tool"
       ],
-      "description": "auto, the default, lets the model decide. none removes the tools from the prompt. any and tool get 400, because the server cannot force a tool call."
+      "description": "auto lets the model decide. none removes the tools from the prompt. any and tool enforce grammar-constrained tool calling."
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
      },
      "disable_parallel_tool_use": {
       "type": [
@@ -2437,6 +2693,67 @@
       "minimum": 0,
       "description": "0 turns top-k off. The default is the value in generation_config.json of the serving model, else 0."
      },
+     "presence_penalty": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": -2,
+      "maximum": 2
+     },
+     "frequency_penalty": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": -2,
+      "maximum": 2
+     },
+     "logit_bias": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "additionalProperties": {
+       "type": "number",
+       "minimum": -100,
+       "maximum": 100
+      }
+     },
+     "seed": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0
+     },
+     "logprobs": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 5
+     },
+     "n": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 1,
+      "maximum": 8,
+      "default": 1
+     },
+     "stream_options": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/StreamOptions"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "stop": {
       "description": "One string or an array of strings, matched on the decoded text. The stop text is not part of the reply.",
       "oneOf": [
@@ -2460,7 +2777,7 @@
       "description": "Server extension. A named session binds to the engine that serves its first request and returns to it afterwards."
      }
     },
-    "description": "n must be 1 or absent; any other value gets 400. echo true, and a suffix, logprobs, or best_of that is not null, get 400. seed, presence_penalty, frequency_penalty, logit_bias, stream_options and user are accepted and ignored. A stream always ends with the usage chunk, whatever stream_options says."
+    "description": "n accepts 1..=8 (default 1). echo true and non-null suffix or best_of get 400. logprobs (0..=5), seed, presence_penalty, frequency_penalty, logit_bias, and stream_options are validated and honored."
    },
    "Completion": {
     "type": "object",
@@ -2493,8 +2810,8 @@
      "choices": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 1,
-      "description": "One choice is generated for each request.",
+      "maxItems": 8,
+      "description": "Generated choices (1..=8).",
       "items": {
        "type": "object",
        "required": [
@@ -2512,8 +2829,14 @@
          "description": "The generated text as it is: no think block, tool call, or whitespace is cut out."
         },
         "logprobs": {
-         "type": "null",
-         "description": "Always null."
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/CompletionLogprobs"
+          },
+          {
+           "type": "null"
+          }
+         ]
         },
         "finish_reason": {
          "type": [
@@ -2710,6 +3033,9 @@
      },
      "tool_choice": {
       "$ref": "#/components/schemas/ToolChoice"
+     },
+     "response_format": {
+      "$ref": "#/components/schemas/ResponseFormat"
      },
      "x-thinking": {
       "type": "string",

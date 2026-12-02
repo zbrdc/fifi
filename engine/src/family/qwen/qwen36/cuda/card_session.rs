@@ -823,7 +823,7 @@ impl TokenStepper for CardSession {
         vocab: usize,
     ) -> Result<u32, EngError> {
         if self.compact_greedy
-            && sampler.is_greedy()
+            && sampler.allows_device_greedy()
             && sampler.first_top2_margin().is_some()
             && (1..=self.vocab).contains(&vocab)
             && u32::try_from(vocab).is_ok()

@@ -699,6 +699,39 @@ components:
           description: >-
             0 turns top-k off. The default is the value in
             generation_config.json of the serving model, else 0.
+        presence_penalty:
+          type: [number, "null"]
+          minimum: -2
+          maximum: 2
+        frequency_penalty:
+          type: [number, "null"]
+          minimum: -2
+          maximum: 2
+        logit_bias:
+          type: [object, "null"]
+          additionalProperties:
+            type: number
+            minimum: -100
+            maximum: 100
+        seed:
+          type: [integer, "null"]
+          minimum: 0
+        logprobs:
+          type: [boolean, "null"]
+          default: false
+        top_logprobs:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 20
+        n:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 8
+          default: 1
+        stream_options:
+          oneOf:
+            - $ref: "#/components/schemas/StreamOptions"
+            - type: "null"
         max_tokens:
           type: integer
           default: 2048
@@ -780,9 +813,9 @@ components:
             output in all cases.
     ResponseFormat:
       description: >-
-        Output format. text is the default and applies no constraint.
-        json_object and json_schema get 400 bad_request, because the server
-        has no constrained decoding.
+        Output format. text applies no constraint. json_object and
+        json_schema enforce grammar-constrained JSON output matching the
+        schema when specified.
       oneOf:
         - type: object
           required: [type]
@@ -804,7 +837,7 @@ components:
               const: json_schema
             json_schema:
               type: object
-              required: [name]
+              required: [name, schema]
               properties:
                 name:
                   type: string
@@ -826,9 +859,8 @@ components:
           $ref: "#/components/schemas/ToolFunction"
     ToolChoice:
       description: >-
-        none removes the tools from the prompt. auto, the default, lets the
-        model decide. required and a named function get 400 bad_request,
-        because the server cannot force a tool call.
+        none removes the tools from the prompt. auto lets the model decide.
+        required and a named function enforce grammar-constrained tool calls.
       oneOf:
         - type: string
           enum: [none, auto, required]
@@ -1018,6 +1050,71 @@ components:
             server generates the id of each call.
           items:
             $ref: "#/components/schemas/ToolCall"
+    StreamOptions:
+      type: [object, "null"]
+      additionalProperties: false
+      properties:
+        include_usage:
+          type: [boolean, "null"]
+          default: true
+    TopLogprobItem:
+      type: object
+      required: [token, logprob, bytes]
+      properties:
+        token:
+          type: string
+        logprob:
+          type: number
+        bytes:
+          type: array
+          items:
+            type: integer
+    ContentLogprob:
+      type: object
+      required: [token, logprob, bytes, top_logprobs]
+      properties:
+        token:
+          type: string
+        logprob:
+          type: number
+        bytes:
+          type: array
+          items:
+            type: integer
+        top_logprobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/TopLogprobItem"
+    ChatLogprobs:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: array
+          items:
+            $ref: "#/components/schemas/ContentLogprob"
+    CompletionLogprobs:
+      type: object
+      required: [text_offset, token_logprobs, top_logprobs, tokens]
+      properties:
+        text_offset:
+          type: array
+          items:
+            type: integer
+        token_logprobs:
+          type: array
+          items:
+            type: number
+        top_logprobs:
+          type: array
+          items:
+            type: object
+            additionalProperties:
+              type: number
+        tokens:
+          type: array
+          items:
+            type: string
     Choice:
       type: object
       required: [index, message, finish_reason]
@@ -1026,6 +1123,10 @@ components:
           type: integer
         message:
           $ref: "#/components/schemas/ResponseMessage"
+        logprobs:
+          oneOf:
+            - $ref: "#/components/schemas/ChatLogprobs"
+            - type: "null"
         finish_reason:
           type: string
           enum: [stop, length, tool_calls]
@@ -1092,11 +1193,15 @@ components:
           type: integer
         delta:
           $ref: "#/components/schemas/ChoiceDelta"
+        logprobs:
+          oneOf:
+            - $ref: "#/components/schemas/ChatLogprobs"
+            - type: "null"
         finish_reason:
           type: string
           enum: [stop, length, tool_calls]
           description: >-
-            Present on the final chunk only. The values are those of
+            Present on the final chunk of each choice. The values are those of
             Choice.finish_reason.
     ChatCompletionChunk:
       type: object
@@ -1173,7 +1278,27 @@ components:
             Tool definitions of type function, custom, or namespace.
         tool_choice:
           description: >-
-            none disables tools, auto allows tool calls.
+            none disables tools, auto allows tool calls, required or a
+            function object forces grammar-constrained tool calling.
+        text:
+          type: [object, "null"]
+          properties:
+            format:
+              type: [object, "null"]
+        presence_penalty:
+          type: [number, "null"]
+          minimum: -2
+          maximum: 2
+        frequency_penalty:
+          type: [number, "null"]
+          minimum: -2
+          maximum: 2
+        logit_bias:
+          type: [object, "null"]
+          additionalProperties:
+            type: number
+            minimum: -100
+            maximum: 100
         max_output_tokens:
           type: [integer, "null"]
           minimum: 1
@@ -1194,6 +1319,7 @@ components:
           default: false
         seed:
           type: [integer, "null"]
+          minimum: 0
         reasoning:
           type: [object, "null"]
           properties:
@@ -1577,9 +1703,10 @@ components:
           type: string
           enum: [auto, any, none, tool]
           description: >-
-            auto, the default, lets the model decide. none removes the tools
-            from the prompt. any and tool get 400, because the server cannot
-            force a tool call.
+            auto lets the model decide. none removes the tools from the
+            prompt. any and tool enforce grammar-constrained tool calling.
+        name:
+          type: [string, "null"]
         disable_parallel_tool_use:
           type: [boolean, "null"]
           description: Accepted and ignored.
@@ -1720,6 +1847,36 @@ components:
           description: >-
             0 turns top-k off. The default is the value in
             generation_config.json of the serving model, else 0.
+        presence_penalty:
+          type: [number, "null"]
+          minimum: -2
+          maximum: 2
+        frequency_penalty:
+          type: [number, "null"]
+          minimum: -2
+          maximum: 2
+        logit_bias:
+          type: [object, "null"]
+          additionalProperties:
+            type: number
+            minimum: -100
+            maximum: 100
+        seed:
+          type: [integer, "null"]
+          minimum: 0
+        logprobs:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 5
+        n:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 8
+          default: 1
+        stream_options:
+          oneOf:
+            - $ref: "#/components/schemas/StreamOptions"
+            - type: "null"
         stop:
           description: >-
             One string or an array of strings, matched on the decoded
@@ -1740,11 +1897,9 @@ components:
             Server extension. A named session binds to the engine that serves
             its first request and returns to it afterwards.
       description: >-
-        n must be 1 or absent; any other value gets 400. echo true, and a
-        suffix, logprobs, or best_of that is not null, get 400. seed,
-        presence_penalty, frequency_penalty, logit_bias, stream_options
-        and user are accepted and ignored. A stream always ends with the
-        usage chunk, whatever stream_options says.
+        n accepts 1..=8 (default 1). echo true and non-null suffix or best_of
+        get 400. logprobs (0..=5), seed, presence_penalty, frequency_penalty,
+        logit_bias, and stream_options are validated and honored.
     Completion:
       type: object
       required: [id, object, created, model, engine, choices]
@@ -1765,8 +1920,8 @@ components:
         choices:
           type: array
           minItems: 1
-          maxItems: 1
-          description: One choice is generated for each request.
+          maxItems: 8
+          description: Generated choices (1..=8).
           items:
             type: object
             required: [index, text, logprobs, finish_reason]
@@ -1779,8 +1934,9 @@ components:
                   The generated text as it is: no think block, tool call,
                   or whitespace is cut out.
               logprobs:
-                type: "null"
-                description: Always null.
+                oneOf:
+                  - $ref: "#/components/schemas/CompletionLogprobs"
+                  - type: "null"
               finish_reason:
                 type:
                   - string
@@ -1927,6 +2083,8 @@ components:
             $ref: "#/components/schemas/Tool"
         tool_choice:
           $ref: "#/components/schemas/ToolChoice"
+        response_format:
+          $ref: "#/components/schemas/ResponseFormat"
         x-thinking:
           type: string
           enum: [default, "on", "off"]

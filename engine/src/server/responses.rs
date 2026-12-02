@@ -7,16 +7,20 @@
 
 use super::chat;
 use super::error::ServerError;
-use super::messages::{bad, optional_string, required_string};
+use super::messages::{ParsedToolChoice, bad, optional_string, required_string};
 use super::pieces::Piece;
 use super::reply::{RunningJob, Step, collect_pieces};
 use super::state::AppState;
-use super::validate::{ChatInput, RequestedSampling, json_object};
+use super::validate::{
+    ChatInput, RequestedSampling, build_tool_constraint, json_object, logit_bias_field,
+    penalty_field, seed_field,
+};
 use super::wire::{FinishReason, ReplyHead, Usage, cache_fields_on};
 use crate::EngError;
 use crate::family::sampler::{SamplingDefaults, SamplingParams};
 use crate::tokenizer::{
-    PromptMessage, ReasoningEffort, Role, ThinkingControl, ToolCallSpec, ToolSpec,
+    OutputConstraintKind, PromptMessage, ReasoningEffort, Role, ThinkingControl, ToolCallSpec,
+    ToolSpec, validate_output_constraint,
 };
 use axum::Json;
 use axum::body::Body;
@@ -96,23 +100,49 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
     }
 
     let mut tools = parse_response_tools(object.get("tools"))?;
-    if parse_response_tool_choice(object.get("tool_choice"))? {
+    let tool_choice = parse_response_tool_choice(object.get("tool_choice"))?;
+    if tool_choice == ParsedToolChoice::None {
         tools.clear();
     }
+    let tool_constraint = build_tool_constraint(&tool_choice, &tools)?;
+    let text_constraint = parse_response_text_format(object.get("text"))?;
+    let constraint = match (text_constraint, tool_constraint) {
+        (Some(_), Some(_)) => {
+            return Err(bad(
+                "text.format json constraints cannot be combined with forced tool_choice",
+            ));
+        }
+        (Some(c), None) | (None, Some(c)) => {
+            validate_output_constraint(&c).map_err(|err| bad(err.0))?;
+            Some(c)
+        }
+        (None, None) => None,
+    };
 
+    let seed = seed_field(object.get("seed"))?;
+    let presence_penalty = penalty_field(object, "presence_penalty")?;
+    let frequency_penalty = penalty_field(object, "frequency_penalty")?;
+    let logit_bias = logit_bias_field(object)?;
     let sampling = RequestedSampling {
         temperature: nullable_number(object, "temperature")?,
         top_p: nullable_number(object, "top_p")?,
         top_k: nullable_count(object, "top_k", 0)?,
+        presence_penalty,
+        frequency_penalty,
+        logit_bias,
+        seed,
+        logprobs_top_k: None,
     };
     SamplingParams::from_request(
         sampling.temperature,
         sampling.top_p,
         sampling.top_k,
         &SamplingDefaults::CONTRACT,
+    )?
+    .with_penalties(
+        sampling.presence_penalty.unwrap_or(0.0),
+        sampling.frequency_penalty.unwrap_or(0.0),
     )?;
-
-    validate_seed(object.get("seed"))?;
     let thinking = parse_reasoning(object.get("reasoning"))?;
 
     let (max_tokens, max_tokens_source) = match nullable_count(object, "max_output_tokens", 1)? {
@@ -138,6 +168,9 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
         max_tokens,
         max_tokens_source,
         stream,
+        stream_include_usage: true,
+        n: 1,
+        constraint,
         sample_trace: false,
     })
 }
@@ -186,17 +219,6 @@ fn nullable_flag(object: &Map<String, Value>, field: &str) -> Result<bool, Serve
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(v)) => Ok(*v),
         Some(_) => Err(bad(format!("{field} must be a boolean"))),
-    }
-}
-
-fn validate_seed(value: Option<&Value>) -> Result<Option<i64>, ServerError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(num)) => num
-            .as_i64()
-            .ok_or_else(|| bad("seed must be an integer"))
-            .map(Some),
-        Some(_) => Err(bad("seed must be an integer")),
     }
 }
 
@@ -697,24 +719,70 @@ fn build_function_tool_spec(
     }))
 }
 
-fn parse_response_tool_choice(value: Option<&Value>) -> Result<bool, ServerError> {
+fn parse_response_tool_choice(value: Option<&Value>) -> Result<ParsedToolChoice, ServerError> {
     match value {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(ParsedToolChoice::Auto),
         Some(Value::String(choice)) => match choice.as_str() {
-            "none" => Ok(true),
-            "auto" => Ok(false),
-            "required" => Err(bad(
-                "tool_choice required needs grammar-constrained decoding, which is not enabled on this route",
-            )),
+            "none" => Ok(ParsedToolChoice::None),
+            "auto" => Ok(ParsedToolChoice::Auto),
+            "required" => Ok(ParsedToolChoice::Required),
             _ => Err(bad(
                 "tool_choice must be none, auto, required, or a function object",
             )),
         },
-        Some(Value::Object(_)) => Err(bad(
-            "a named tool_choice needs grammar-constrained decoding, which is not enabled on this route",
-        )),
+        Some(Value::Object(obj)) => {
+            if required_string(obj, "type", "tool_choice.")? != "function" {
+                return Err(bad("tool_choice.type must be function"));
+            }
+            if let Some(func) = obj.get("function") {
+                let func_obj = func
+                    .as_object()
+                    .ok_or_else(|| bad("tool_choice.function must be an object"))?;
+                let name = required_string(func_obj, "name", "tool_choice.function.")?;
+                return Ok(ParsedToolChoice::Named(name));
+            }
+            let name = required_string(obj, "name", "tool_choice.")?;
+            Ok(ParsedToolChoice::Named(name))
+        }
         Some(_) => Err(bad(
             "tool_choice must be none, auto, required, or a function object",
+        )),
+    }
+}
+
+fn parse_response_text_format(
+    value: Option<&Value>,
+) -> Result<Option<OutputConstraintKind>, ServerError> {
+    let Some(text) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text_obj = text
+        .as_object()
+        .ok_or_else(|| bad("text must be an object"))?;
+    let Some(fmt_val) = text_obj.get("format").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let fmt = fmt_val
+        .as_object()
+        .ok_or_else(|| bad("text.format must be an object"))?;
+    match optional_string(fmt, "type", "text.format.")?.as_deref() {
+        None => Err(bad("text.format.type is required")),
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(OutputConstraintKind::JsonObject)),
+        Some("json_schema") => {
+            let name = required_string(fmt, "name", "text.format.")?;
+            let schema = fmt
+                .get("schema")
+                .and_then(Value::as_object)
+                .map(|_| fmt.get("schema").unwrap().clone())
+                .ok_or_else(|| bad("text.format.schema must be an object"))?;
+            Ok(Some(OutputConstraintKind::JsonSchema {
+                name: Some(name),
+                schema,
+            }))
+        }
+        Some(_) => Err(bad(
+            "text.format.type must be text, json_object, or json_schema",
         )),
     }
 }
@@ -1567,5 +1635,95 @@ mod tests {
         );
         let (status, _headers, _bytes) = testkit::send(&app, wrong).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn responses_honors_seed_and_constrained_json_and_tool_choice() {
+        let target_json = br#"{"x":9}"#;
+        let target_call = b"<tool_call>\n<function=add>\n<parameter=a>\n9\n</parameter>\n</function>\n</tool_call>";
+        let engine = testkit::logit_engine(258, |_pos, hist| {
+            let mut logits = vec![-20.0f32; 258];
+            logits[b'Z' as usize] = 30.0;
+            logits[b'a' as usize] = 2.0;
+            logits[b'b' as usize] = 1.9;
+            let emitted: Vec<u8> = hist.iter().filter_map(|&t| u8::try_from(t).ok()).collect();
+            for seq in [&target_json[..], &target_call[..]] {
+                if let Some(k) = (1..=seq.len())
+                    .rev()
+                    .find(|&k| emitted.ends_with(&seq[..k]))
+                {
+                    if let Some(&nb) = seq.get(k) {
+                        logits[nb as usize] = 40.0;
+                    } else {
+                        logits[testkit::EOS as usize] = 40.0;
+                    }
+                }
+            }
+            logits[b'{' as usize] = 5.0;
+            logits[b'<' as usize] = 5.0;
+            logits
+        });
+        let router = app(&engine, 4_096);
+
+        let seeded = json!({
+            "model": "model-a",
+            "input": "hi",
+            "temperature": 0.8,
+            "max_output_tokens": 4,
+            "seed": 777
+        });
+        let (s1, r1) = post(&router, &seeded).await;
+        let (s2, r2) = post(&router, &seeded).await;
+        assert_eq!(s1, StatusCode::OK, "{r1}");
+        assert_eq!(s2, StatusCode::OK, "{r2}");
+        assert_eq!(
+            r1["output"][0]["content"][0]["text"],
+            r2["output"][0]["content"][0]["text"]
+        );
+
+        let fmt_req = json!({
+            "model": "model-a",
+            "input": "hi",
+            "temperature": 0.0,
+            "max_output_tokens": 16,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "out",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "x": { "const": 9 } },
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        });
+        let (sf, rf) = post(&router, &fmt_req).await;
+        assert_eq!(sf, StatusCode::OK, "{rf}");
+        assert_eq!(rf["output"][0]["content"][0]["text"], r#"{"x":9}"#);
+
+        let tool_req = json!({
+            "model": "model-a",
+            "input": "hi",
+            "temperature": 0.0,
+            "max_output_tokens": 96,
+            "tools": [{
+                "type": "function",
+                "name": "add",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }],
+            "tool_choice": "required"
+        });
+        let (st, rt) = post(&router, &tool_req).await;
+        assert_eq!(st, StatusCode::OK, "{rt}");
+        assert_eq!(rt["output"][0]["type"], "function_call");
+        assert_eq!(rt["output"][0]["name"], "add");
+        assert_eq!(rt["output"][0]["arguments"], r#"{"a":9}"#);
     }
 }

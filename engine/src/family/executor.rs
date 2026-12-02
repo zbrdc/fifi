@@ -2,7 +2,7 @@
 
 use crate::EngError;
 use crate::family::kv_disk::{PUMP_EMIT_BYTES, PUMP_IDLE_BYTES};
-use crate::family::sampler::Sampler;
+use crate::family::sampler::{Sampler, TokenLogprob};
 use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
     TokenStepper,
@@ -58,6 +58,7 @@ pub(crate) struct GenerationState {
     pub(crate) draft_budget: DraftBudget,
     max_tokens: Option<u32>,
     generated: u32,
+    logprobs_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<TokenLogprob>>>,
 }
 
 impl GenerationState {
@@ -73,6 +74,25 @@ impl GenerationState {
             draft_budget: DraftBudget::default(),
             max_tokens: None,
             generated: 0,
+            logprobs_tx: None,
+        }
+    }
+
+    /// Attaches an unbounded logprob batch sender wired by `Job::new` when `logprobs` is armed.
+    pub(crate) fn set_logprobs_sender(
+        &mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<TokenLogprob>>,
+    ) {
+        self.logprobs_tx = Some(tx);
+    }
+
+    /// Flushes newly sampled `TokenLogprob` records to `JobHandle` before sending `JobEvent::Batch`.
+    pub(crate) fn flush_logprobs(&mut self) {
+        if let Some(tx) = &self.logprobs_tx {
+            let batch = self.sampler.take_logprobs();
+            if !batch.is_empty() {
+                let _ = tx.send(batch);
+            }
         }
     }
 

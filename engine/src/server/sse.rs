@@ -12,13 +12,22 @@
 use super::error::ServerError;
 use super::pieces::Piece;
 use super::reply::{RunningJob, Step};
-use super::wire::{ChatCompletionChunk, Completion, FinishReason, ReplyHead, Usage};
+use super::wire::{
+    ChatCompletionChunk, ChatLogprobs, Completion, CompletionLogprobs, FinishReason, ReplyHead,
+    Usage, format_chat_logprobs, format_completion_logprobs,
+};
 use crate::EngError;
+use crate::family::sampler::TokenLogprob;
+use crate::tokenizer::TokenizerBundle;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use serde::Serialize;
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,42 +46,104 @@ enum Shape {
     Text,
 }
 
+type ChoiceFuture =
+    Pin<Box<dyn Future<Output = (u32, Result<Step, ServerError>, RunningJob)> + Send>>;
+
+struct ChoiceMeta {
+    calls: u32,
+    text_offset: usize,
+}
+
 /// The state of one stream between two events.
 struct Streaming {
     head: ReplyHead,
-    running: RunningJob,
+    single: Option<RunningJob>,
+    pending: FuturesUnordered<ChoiceFuture>,
+    choice_count: u32,
+    metas: Vec<ChoiceMeta>,
+    prompt_tokens: u32,
+    total_completion_tokens: u32,
+    reused_tokens: u32,
+    bundle: Option<Arc<TokenizerBundle>>,
+    logprobs_enabled: bool,
+    include_usage: bool,
     shape: Shape,
     phase: Phase,
-    calls: u32,
 }
 
-/// Dropping the response drops the job, which cancels it.
-pub(crate) fn respond(head: ReplyHead, running: RunningJob, keep_alive: Duration) -> Response {
-    start_stream(Shape::Chat, head, running, keep_alive)
+pub(crate) struct SseStreamOptions {
+    pub(crate) bundle: Option<Arc<TokenizerBundle>>,
+    pub(crate) logprobs: bool,
+    pub(crate) include_usage: bool,
 }
 
-/// Like `respond`, for a text completion: the chunks have the `text_completion` shape and there
-/// is no role chunk. The stream still ends with the usage chunk and `[DONE]`.
-pub(crate) fn respond_text(head: ReplyHead, running: RunningJob, keep_alive: Duration) -> Response {
-    start_stream(Shape::Text, head, running, keep_alive)
+pub(crate) fn respond_many(
+    head: ReplyHead,
+    choices: Vec<RunningJob>,
+    opts: SseStreamOptions,
+    keep_alive: Duration,
+) -> Response {
+    start_stream(Shape::Chat, head, choices, opts, keep_alive)
+}
+
+pub(crate) fn respond_text_many(
+    head: ReplyHead,
+    choices: Vec<RunningJob>,
+    opts: SseStreamOptions,
+    keep_alive: Duration,
+) -> Response {
+    start_stream(Shape::Text, head, choices, opts, keep_alive)
+}
+
+fn next_choice_fut(index: u32, mut job: RunningJob) -> ChoiceFuture {
+    Box::pin(async move {
+        let res = job.next().await;
+        (index, res, job)
+    })
 }
 
 fn start_stream(
     shape: Shape,
     head: ReplyHead,
-    running: RunningJob,
+    mut choices: Vec<RunningJob>,
+    opts: SseStreamOptions,
     keep_alive: Duration,
 ) -> Response {
     let phase = match shape {
         Shape::Chat => Phase::Role,
         Shape::Text => Phase::Running,
     };
+    let choice_count = u32::try_from(choices.len()).unwrap_or(1);
+    let metas = (0..choice_count)
+        .map(|_| ChoiceMeta {
+            calls: 0,
+            text_offset: 0,
+        })
+        .collect();
+    let prompt_tokens = choices.first().map_or(0, RunningJob::prompt_tokens);
+    let (single, pending) = if choices.len() == 1 {
+        (choices.pop(), FuturesUnordered::new())
+    } else {
+        let queue = FuturesUnordered::new();
+        for (idx, job) in choices.into_iter().enumerate() {
+            queue.push(next_choice_fut(idx as u32, job));
+        }
+        (None, queue)
+    };
     let state = Streaming {
         head,
-        running,
+        single,
+        pending,
+        choice_count,
+        metas,
+        prompt_tokens,
+        total_completion_tokens: 0,
+        reused_tokens: 0,
+        bundle: opts.bundle,
+        logprobs_enabled: opts.logprobs,
+        include_usage: opts.include_usage,
         shape,
         phase,
-        calls: 0,
     };
     let events = futures::stream::unfold(state, advance)
         .flat_map(|events| futures::stream::iter(events.into_iter().map(Ok::<Event, Infallible>)));
@@ -86,73 +157,319 @@ async fn advance(mut state: Streaming) -> Option<(Vec<Event>, Streaming)> {
         Phase::Finished => return None,
         Phase::Role => {
             state.phase = Phase::Running;
-            vec![chunk_event(&ChatCompletionChunk::role(&state.head))]
+            (0..state.choice_count)
+                .map(|i| chunk_event(&ChatCompletionChunk::role_at(&state.head, i)))
+                .collect()
         }
-        Phase::Running => match state.running.next().await {
-            Ok(Step::Pieces(pieces)) => piece_events(&mut state, pieces),
-            Ok(Step::Done {
-                pieces,
-                finish,
-                usage,
-            }) => {
-                state.phase = Phase::Finished;
-                let mut events = piece_events(&mut state, pieces);
-                events.push(last_event(&state, finish, usage));
-                events.push(Event::default().data("[DONE]"));
-                events
+        Phase::Running => {
+            if let Some(ref mut running) = state.single {
+                match running.next().await {
+                    Ok(Step::Pieces(pieces)) => {
+                        let raw_lps = running.take_logprobs();
+                        piece_events(&mut state, 0, pieces, raw_lps)
+                    }
+                    Ok(Step::Done {
+                        pieces,
+                        finish,
+                        usage,
+                    }) => {
+                        state.phase = Phase::Finished;
+                        let raw_lps = running.take_logprobs();
+                        let (mut events, rem_lps) =
+                            piece_events_with_tail(&mut state, 0, pieces, raw_lps);
+                        events.push(last_single_event(&state, finish, usage, rem_lps));
+                        events.push(Event::default().data("[DONE]"));
+                        events
+                    }
+                    Ok(Step::Aborted) => {
+                        state.phase = Phase::Finished;
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        state.phase = Phase::Finished;
+                        vec![error_event(&error, Some(running.partial_usage()))]
+                    }
+                }
+            } else {
+                match state.pending.next().await {
+                    Some((idx, Ok(Step::Pieces(pieces)), mut job)) => {
+                        let raw_lps = job.take_logprobs();
+                        let events = piece_events(&mut state, idx, pieces, raw_lps);
+                        state.pending.push(next_choice_fut(idx, job));
+                        events
+                    }
+                    Some((
+                        idx,
+                        Ok(Step::Done {
+                            pieces,
+                            finish,
+                            usage,
+                        }),
+                        mut job,
+                    )) => {
+                        let raw_lps = job.take_logprobs();
+                        state.total_completion_tokens = state
+                            .total_completion_tokens
+                            .saturating_add(usage.completion_tokens());
+                        if idx == 0 {
+                            state.reused_tokens = usage.reused_tokens();
+                        }
+                        let (mut events, rem_lps) =
+                            piece_events_with_tail(&mut state, idx, pieces, raw_lps);
+                        let is_last = state.pending.is_empty();
+                        let total_usage = Usage::new(
+                            state.prompt_tokens,
+                            state.total_completion_tokens,
+                            state.reused_tokens,
+                        );
+                        match state.shape {
+                            Shape::Chat => {
+                                events.push(chunk_event(&ChatCompletionChunk::last_with(
+                                    &state.head,
+                                    idx,
+                                    finish,
+                                    None,
+                                    rem_lps.into_chat(),
+                                )));
+                                if is_last {
+                                    state.phase = Phase::Finished;
+                                    if state.include_usage {
+                                        events.push(chunk_event(
+                                            &ChatCompletionChunk::usage_chunk(
+                                                &state.head,
+                                                total_usage,
+                                            ),
+                                        ));
+                                    }
+                                    events.push(Event::default().data("[DONE]"));
+                                }
+                            }
+                            Shape::Text => {
+                                let final_usage =
+                                    (is_last && state.include_usage).then_some(total_usage);
+                                events.push(chunk_event(&Completion::last_with(
+                                    &state.head,
+                                    idx,
+                                    finish,
+                                    final_usage,
+                                    rem_lps.into_text(),
+                                )));
+                                if is_last {
+                                    state.phase = Phase::Finished;
+                                    events.push(Event::default().data("[DONE]"));
+                                }
+                            }
+                        }
+                        events
+                    }
+                    Some((_, Ok(Step::Aborted), _)) => {
+                        if state.pending.is_empty() {
+                            state.phase = Phase::Finished;
+                            vec![Event::default().data("[DONE]")]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Some((_, Err(error), job)) => {
+                        state.phase = Phase::Finished;
+                        state.pending.clear();
+                        let mut partial = job.partial_usage();
+                        let agg = Usage::new(
+                            state.prompt_tokens,
+                            state
+                                .total_completion_tokens
+                                .saturating_add(partial.completion_tokens()),
+                            partial.reused_tokens(),
+                        );
+                        let _ = &mut partial;
+                        vec![error_event(&error, Some(agg))]
+                    }
+                    None => {
+                        state.phase = Phase::Finished;
+                        vec![Event::default().data("[DONE]")]
+                    }
+                }
             }
-            Ok(Step::Aborted) => {
-                state.phase = Phase::Finished;
-                Vec::new()
-            }
-            Err(error) => {
-                state.phase = Phase::Finished;
-                // A failed stream reports the work the job had done in the same event, so
-                // a client can account for the compute a failed request consumed.
-                vec![error_event(&error, Some(state.running.partial_usage()))]
-            }
-        },
+        }
     };
     Some((events, state))
 }
 
-fn piece_events(state: &mut Streaming, pieces: Vec<Piece>) -> Vec<Event> {
+enum FormattedStepLogprobs {
+    None,
+    Chat(ChatLogprobs),
+    Text(CompletionLogprobs),
+}
+
+impl FormattedStepLogprobs {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Chat(c) => c.content.is_empty(),
+            Self::Text(t) => t.tokens.is_empty(),
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::None)
+    }
+
+    fn into_chat(self) -> Option<ChatLogprobs> {
+        match self {
+            Self::Chat(c) if !c.content.is_empty() => Some(c),
+            _ => None,
+        }
+    }
+
+    fn into_text(self) -> Option<CompletionLogprobs> {
+        match self {
+            Self::Text(t) if !t.tokens.is_empty() => Some(t),
+            _ => None,
+        }
+    }
+}
+
+fn format_step_logprobs(
+    state: &mut Streaming,
+    choice_idx: u32,
+    raw: &[TokenLogprob],
+) -> FormattedStepLogprobs {
+    if !state.logprobs_enabled || raw.is_empty() {
+        return FormattedStepLogprobs::None;
+    }
+    let Some(ref bundle) = state.bundle else {
+        return FormattedStepLogprobs::None;
+    };
+    match state.shape {
+        Shape::Chat => {
+            let lp = format_chat_logprobs(bundle.tokenizer(), bundle.eos_token_ids(), raw);
+            if lp.content.is_empty() {
+                FormattedStepLogprobs::None
+            } else {
+                FormattedStepLogprobs::Chat(lp)
+            }
+        }
+        Shape::Text => {
+            let meta = &mut state.metas[choice_idx as usize];
+            let lp = format_completion_logprobs(
+                bundle.tokenizer(),
+                bundle.eos_token_ids(),
+                raw,
+                &mut meta.text_offset,
+            );
+            if lp.tokens.is_empty() {
+                FormattedStepLogprobs::None
+            } else {
+                FormattedStepLogprobs::Text(lp)
+            }
+        }
+    }
+}
+
+fn piece_events(
+    state: &mut Streaming,
+    choice_idx: u32,
+    pieces: Vec<Piece>,
+    raw_lps: Vec<TokenLogprob>,
+) -> Vec<Event> {
+    piece_events_with_tail(state, choice_idx, pieces, raw_lps).0
+}
+
+fn piece_events_with_tail(
+    state: &mut Streaming,
+    choice_idx: u32,
+    pieces: Vec<Piece>,
+    raw_lps: Vec<TokenLogprob>,
+) -> (Vec<Event>, FormattedStepLogprobs) {
+    let mut step_lps = format_step_logprobs(state, choice_idx, &raw_lps);
     let mut events = Vec::new();
     for piece in pieces {
         match piece {
-            Piece::Content(text) => events.push(content_event(state, text)),
+            Piece::Content(text) => {
+                let lps = step_lps.take();
+                events.push(content_event(state, choice_idx, text, lps));
+            }
             Piece::Reasoning(text) => {
-                events.push(chunk_event(&ChatCompletionChunk::reasoning(
+                let lps = step_lps.take().into_chat();
+                events.push(chunk_event(&ChatCompletionChunk::reasoning_with(
                     &state.head,
+                    choice_idx,
                     text,
+                    lps,
                 )));
             }
             Piece::Call(call) => {
-                let index = state.calls;
-                state.calls += 1;
-                let start =
-                    ChatCompletionChunk::tool_call_start(&state.head, index, call.id, call.name);
-                let arguments =
-                    ChatCompletionChunk::tool_call_arguments(&state.head, index, call.arguments);
+                let meta = &mut state.metas[choice_idx as usize];
+                let call_idx = meta.calls;
+                meta.calls += 1;
+                let start = ChatCompletionChunk::tool_call_start_at(
+                    &state.head,
+                    choice_idx,
+                    call_idx,
+                    call.id,
+                    call.name,
+                );
+                let lps = step_lps.take().into_chat();
+                let arguments = ChatCompletionChunk::tool_call_arguments_at(
+                    &state.head,
+                    choice_idx,
+                    call_idx,
+                    call.arguments,
+                    lps,
+                );
                 events.push(chunk_event(&start));
                 events.push(chunk_event(&arguments));
             }
         }
     }
-    events
+    (events, step_lps)
 }
 
-fn content_event(state: &Streaming, text: String) -> Event {
+fn content_event(
+    state: &Streaming,
+    choice_idx: u32,
+    text: String,
+    lps: FormattedStepLogprobs,
+) -> Event {
     match state.shape {
-        Shape::Chat => chunk_event(&ChatCompletionChunk::content(&state.head, text)),
-        Shape::Text => chunk_event(&Completion::chunk(&state.head, text)),
+        Shape::Chat => chunk_event(&ChatCompletionChunk::content_with(
+            &state.head,
+            choice_idx,
+            text,
+            lps.into_chat(),
+        )),
+        Shape::Text => chunk_event(&Completion::chunk_with(
+            &state.head,
+            choice_idx,
+            text,
+            lps.into_text(),
+        )),
     }
 }
 
-fn last_event(state: &Streaming, finish: FinishReason, usage: Usage) -> Event {
+fn last_single_event(
+    state: &Streaming,
+    finish: FinishReason,
+    usage: Usage,
+    rem_lps: FormattedStepLogprobs,
+) -> Event {
+    let final_usage = state.include_usage.then_some(usage);
+    let _ = rem_lps.is_empty();
     match state.shape {
-        Shape::Chat => chunk_event(&ChatCompletionChunk::last(&state.head, finish, usage)),
-        Shape::Text => chunk_event(&Completion::last(&state.head, finish, usage)),
+        Shape::Chat => chunk_event(&ChatCompletionChunk::last_with(
+            &state.head,
+            0,
+            finish,
+            final_usage,
+            rem_lps.into_chat(),
+        )),
+        Shape::Text => chunk_event(&Completion::last_with(
+            &state.head,
+            0,
+            finish,
+            final_usage,
+            rem_lps.into_text(),
+        )),
     }
 }
 
@@ -863,5 +1180,71 @@ mod tests {
         assert_eq!(ok_ct, "text/event-stream");
         assert!(ok_evs.iter().all(|e| e.name.as_deref() != Some("error")));
         assert_eq!(ok_evs.last().map(|e| e.data.as_str()), Some("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_honors_stream_options_n_and_logprobs() {
+        let engine = testkit::logit_engine(258, |_pos, _hist| {
+            let mut logits = vec![-20.0f32; 258];
+            logits[b'x' as usize] = 3.0;
+            logits[b'y' as usize] = 2.0;
+            logits
+        });
+        let router = app(&engine);
+
+        // include_usage: false omits final usage object while keeping [DONE].
+        let (st, _ct, evs) = stream(
+            &router,
+            &stream_request(json!({
+                "max_tokens": 2,
+                "temperature": 0.0,
+                "stream_options": {"include_usage": false}
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(evs.last().unwrap().data, "[DONE]");
+        for ev in &evs[..evs.len() - 1] {
+            let v = chunk(ev);
+            assert_schema("ChatCompletionChunk", &v);
+            assert!(v.get("usage").is_none(), "expected no usage chunk: {v}");
+        }
+
+        // n: 2 + logprobs: true + top_logprobs: 2 + include_usage: true
+        let (st2, _ct2, evs2) = stream(
+            &router,
+            &stream_request(json!({
+                "max_tokens": 2,
+                "temperature": 0.8,
+                "seed": 11,
+                "n": 2,
+                "logprobs": true,
+                "top_logprobs": 2,
+                "stream_options": {"include_usage": true}
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(evs2.last().unwrap().data, "[DONE]");
+        let mut saw_idx_0 = false;
+        let mut saw_idx_1 = false;
+        let mut saw_lp = false;
+        for ev in &evs2[..evs2.len() - 1] {
+            let v = chunk(ev);
+            assert_schema("ChatCompletionChunk", &v);
+            if let Some(c0) = v["choices"].as_array().and_then(|a| a.first()) {
+                if c0["index"] == 0 {
+                    saw_idx_0 = true;
+                } else if c0["index"] == 1 {
+                    saw_idx_1 = true;
+                }
+                if c0.get("logprobs").is_some() {
+                    saw_lp = true;
+                }
+            }
+        }
+        assert!(saw_idx_0 && saw_idx_1 && saw_lp);
+        let usage_chunk = chunk(&evs2[evs2.len() - 2]);
+        assert_eq!(usage_chunk["usage"]["completion_tokens"], 4);
     }
 }

@@ -12,16 +12,18 @@
 
 use super::chat::{self, MAX_BODY_BYTES};
 use super::error::{BACKEND_MESSAGE, ServerError};
-use super::messages::{bad, optional_string, required_string};
+use super::messages::{ParsedToolChoice, bad, optional_string, required_string};
 use super::pieces::Piece;
 use super::reply::{RunningJob, Step, collect_pieces};
 use super::reqlog::{RequestLog, default_clock};
 use super::state::AppState;
-use super::validate::{ChatInput, RequestedSampling};
+use super::validate::{ChatInput, RequestedSampling, build_tool_constraint};
 use super::wire::{FinishReason, ReplyHead, Usage, cache_fields_on};
 use crate::EngError;
 use crate::family::sampler::{SamplingDefaults, SamplingParams};
-use crate::tokenizer::{PromptMessage, Role, ThinkingControl, ToolCallSpec, ToolSpec};
+use crate::tokenizer::{
+    OutputConstraintKind, PromptMessage, Role, ThinkingControl, ToolCallSpec, ToolSpec,
+};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -368,11 +370,12 @@ fn parse_body(body: &[u8], mode: ParseMode) -> Result<AnthropicRequest, ServerEr
         );
     }
     let mut tools = anthropic_tools(object.get("tools"))?;
-    anthropic_tool_choice(object.get("tool_choice"), &mut tools)?;
+    let constraint = anthropic_tool_choice(object.get("tool_choice"), &mut tools)?;
     let sampling = RequestedSampling {
         temperature: number(object, "temperature")?,
         top_p: number(object, "top_p")?,
         top_k: count(object, "top_k", 0)?,
+        ..RequestedSampling::default()
     };
     SamplingParams::from_request(
         sampling.temperature,
@@ -398,6 +401,9 @@ fn parse_body(body: &[u8], mode: ParseMode) -> Result<AnthropicRequest, ServerEr
                 (ParseMode::Messages, stream) => stream,
                 (ParseMode::CountTokens, _) => false,
             },
+            stream_include_usage: true,
+            n: 1,
+            constraint,
             // The Anthropic route has no capture field; the GUI arms
             // capture on the chat route.
             sample_trace: false,
@@ -800,10 +806,10 @@ fn anthropic_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, ServerError> 
 fn anthropic_tool_choice(
     value: Option<&Value>,
     tools: &mut Vec<ToolSpec>,
-) -> Result<(), ServerError> {
+) -> Result<Option<OutputConstraintKind>, ServerError> {
     let value = value.filter(|value| !value.is_null());
     let Some(choice) = value else {
-        return Ok(());
+        return Ok(None);
     };
     let object = choice
         .as_object()
@@ -818,14 +824,16 @@ fn anthropic_tool_choice(
         ));
     }
     match optional_string(object, "type", "tool_choice.")?.as_deref() {
-        Some("auto") => Ok(()),
+        Some("auto") => Ok(None),
         Some("none") => {
             tools.clear();
-            Ok(())
+            Ok(None)
         }
-        Some("any" | "tool") => Err(bad(
-            "tool_choice any and tool need forced tool calls, which are not available",
-        )),
+        Some("any") => build_tool_constraint(&ParsedToolChoice::Required, tools),
+        Some("tool") => {
+            let name = required_string(object, "name", "tool_choice.")?;
+            build_tool_constraint(&ParsedToolChoice::Named(name), tools)
+        }
         Some(other) => Err(bad(format!(
             "tool_choice.type must be auto, none, any, or tool, not {other}"
         ))),
@@ -2017,14 +2025,32 @@ mod tests {
             "tools": tools, "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
         })));
         assert_eq!(parallel.input.tools.len(), 1);
-        for choice in [
-            json!({"type": "any"}),
-            json!({"type": "tool", "name": "get_weather"}),
+        let any_req = parsed(&request(
+            json!({"tools": tools, "tool_choice": {"type": "any"}}),
+        ));
+        assert!(matches!(
+            any_req.input.constraint,
+            Some(crate::tokenizer::OutputConstraintKind::ToolChoiceRequired { .. })
+        ));
+        let tool_req = parsed(&request(
+            json!({"tools": tools, "tool_choice": {"type": "tool", "name": "get_weather"}}),
+        ));
+        assert!(matches!(
+            tool_req.input.constraint,
+            Some(crate::tokenizer::OutputConstraintKind::ToolChoiceNamed { .. })
+        ));
+        for bad_choice in [
+            json!({"type": "tool"}),
+            json!({"type": "tool", "name": "unknown"}),
+            json!({"type": "sometimes"}),
         ] {
-            let error = parse_error(&request(json!({"tools": tools, "tool_choice": choice})));
+            let error = parse_error(&request(json!({"tools": tools, "tool_choice": bad_choice})));
             bad_request(&error);
             assert!(error.message().contains("tool_choice"));
         }
+        let no_tools_any = parse_error(&request(json!({"tool_choice": {"type": "any"}})));
+        bad_request(&no_tools_any);
+        assert!(no_tools_any.message().contains("tool_choice"));
     }
 
     // ── parse: thinking and unknown fields ─────────────────────────────────
@@ -3940,5 +3966,48 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error_type(&testkit::json_of(&bytes)), "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn messages_forced_tool_choice_any_and_tool_produce_tool_use() {
+        let target_call = b"<tool_call>\n<function=add>\n<parameter=a>\n5\n</parameter>\n</function>\n</tool_call>";
+        let engine = testkit::logit_engine(258, |_pos, hist| {
+            let mut logits = vec![-20.0f32; 258];
+            logits[b'Z' as usize] = 30.0;
+            let emitted: Vec<u8> = hist.iter().filter_map(|&t| u8::try_from(t).ok()).collect();
+            if let Some(k) = (1..=target_call.len())
+                .rev()
+                .find(|&k| emitted.ends_with(&target_call[..k]))
+            {
+                if let Some(&nb) = target_call.get(k) {
+                    logits[nb as usize] = 40.0;
+                } else {
+                    logits[testkit::EOS as usize] = 40.0;
+                }
+            }
+            logits[b'<' as usize] = 5.0;
+            logits
+        });
+        let router = app(&engine, 4_096);
+        let body = request(json!({
+            "temperature": 0.0,
+            "max_tokens": 96,
+            "tools": [{
+                "name": "add",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }],
+            "tool_choice": {"type": "tool", "name": "add"}
+        }));
+        let (status, reply) = post(&router, &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["stop_reason"], "tool_use");
+        assert_eq!(reply["content"][0]["type"], "tool_use");
+        assert_eq!(reply["content"][0]["name"], "add");
+        assert_eq!(reply["content"][0]["input"], json!({"a": 5}));
     }
 }

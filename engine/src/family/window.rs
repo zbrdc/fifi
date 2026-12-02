@@ -230,7 +230,7 @@ fn step_window<F: WindowRows>(
     let drawn_on_device = family.draws_on_device()
         && !admitted
             .iter()
-            .any(|&slot| generations[slot].sampler.capture_armed());
+            .any(|&slot| generations[slot].sampler.blocks_device_draw());
     let mut drawn: Result<Vec<u32>> = Ok(Vec::new());
     let stepped = {
         let mut rows: Vec<&mut F::Session> = sessions

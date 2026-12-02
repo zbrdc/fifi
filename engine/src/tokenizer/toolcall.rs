@@ -89,7 +89,7 @@ impl ToolSchemas {
         Self { string_params }
     }
 
-    fn is_string(&self, tool: &str, parameter: &str) -> bool {
+    pub(crate) fn is_string(&self, tool: &str, parameter: &str) -> bool {
         self.string_params
             .get(tool)
             .is_some_and(|params| params.contains(parameter))
