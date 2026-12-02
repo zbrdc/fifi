@@ -22,6 +22,7 @@
 
 mod config;
 pub(crate) mod cost;
+pub(crate) mod cost_model;
 mod host_store;
 #[cfg(any(
     test,
@@ -623,10 +624,27 @@ pub(crate) struct KvDisk {
     /// Calibrated verified read+landing throughput (bytes/sec) loaded from the persisted device
     /// profile on open, if fresh and device-matched.
     calibrated_read_bps: Option<f64>,
+    /// Persisted EWMA mean absolute deviation of verified read throughput (bytes/sec).
+    calibrated_read_dev_bps: Option<f64>,
+    /// Persisted empirical P95 slow-tail read throughput (bytes/sec).
+    calibrated_read_p95_bps: Option<f64>,
+    /// Persisted verified read sample count loaded at open.
+    calibrated_read_samples: u32,
+    /// Age (seconds) of the persisted read calibration loaded at open.
+    calibrated_read_age_secs: u64,
+    /// Largest payload size (bytes) observed during persisted read calibration.
+    calibrated_read_max_bytes: u64,
     /// Calibrated sustained KV save write throughput (bytes/sec) loaded from the persisted device
     /// profile on open, if fresh and device-matched.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by unit tests and upcoming F3d scheduler integration"))]
     calibrated_write_bps: Option<f64>,
+    /// Persisted EWMA mean absolute deviation of sustained write throughput (bytes/sec).
+    calibrated_write_dev_bps: Option<f64>,
+    /// Persisted sustained write sample count loaded at open.
+    calibrated_write_samples: u32,
+    /// Latest single-sector O_DIRECT verification latency (ms) measured at open.
+    sector_verify_ms: Option<f64>,
+    /// Persisted healthy single-sector verification latency baseline EWMA (ms) loaded at open.
+    sector_baseline_ms: Option<f64>,
     /// Persisted consecutive degraded-read streak loaded across short-lived workers.
     initial_degraded_streak: u32,
     /// True when `TEST_PROBE_RATE` bypassed live probing in tests (skips mutating profile file).
@@ -732,7 +750,14 @@ fn probe_direct_io_cached(dir: &Path) -> Result<ProbeOutcome, String> {
         slow_reprobe: false,
         contention_reason: None,
         calibrated_read_bps: None,
+        calibrated_read_dev_bps: None,
+        calibrated_read_p95_bps: None,
+        calibrated_read_samples: 0,
+        calibrated_read_age_secs: 0,
+        calibrated_read_max_bytes: 0,
         calibrated_write_bps: None,
+        calibrated_write_dev_bps: None,
+        calibrated_write_samples: 0,
         degraded_streak: 0,
     })
 }
@@ -752,13 +777,25 @@ struct DirectProbeCache {
     /// Persisted observed verified read+landing throughput EWMA (bytes/sec).
     #[serde(default)]
     read_bps: Option<f64>,
+    /// Persisted EWMA mean absolute deviation of observed read throughput (bytes/sec).
+    #[serde(default)]
+    read_dev_bps: Option<f64>,
+    /// Persisted empirical P95 slow-tail read throughput (5th percentile throughput, bytes/sec).
+    #[serde(default)]
+    read_p95_bps: Option<f64>,
     #[serde(default)]
     read_samples: u32,
     #[serde(default)]
     read_ts: u64,
+    /// Largest verified read payload (bytes) observed so far, for extrapolation confidence.
+    #[serde(default)]
+    read_max_bytes: u64,
     /// Persisted observed sustained KV save write throughput EWMA (bytes/sec).
     #[serde(default)]
     write_bps: Option<f64>,
+    /// Persisted EWMA mean absolute deviation of observed sustained write throughput (bytes/sec).
+    #[serde(default)]
+    write_dev_bps: Option<f64>,
     #[serde(default)]
     write_samples: u32,
     #[serde(default)]
@@ -787,7 +824,14 @@ struct ProbeOutcome {
     slow_reprobe: bool,
     contention_reason: Option<&'static str>,
     calibrated_read_bps: Option<f64>,
+    calibrated_read_dev_bps: Option<f64>,
+    calibrated_read_p95_bps: Option<f64>,
+    calibrated_read_samples: u32,
+    calibrated_read_age_secs: u64,
+    calibrated_read_max_bytes: u64,
     calibrated_write_bps: Option<f64>,
+    calibrated_write_dev_bps: Option<f64>,
+    calibrated_write_samples: u32,
     degraded_streak: u32,
 }
 
@@ -969,9 +1013,13 @@ fn write_probe_cache(
     // device+inode across probe refreshes so a fresh write probe never erases learned behavior.
     let (
         read_bps,
+        read_dev_bps,
+        read_p95_bps,
         read_samples,
         read_ts,
+        read_max_bytes,
         write_bps,
+        write_dev_bps,
         write_samples,
         write_ts,
         degraded_streak,
@@ -989,12 +1037,33 @@ fn write_probe_cache(
             (
                 fresh_read,
                 if fresh_read.is_some() {
+                    p.read_dev_bps.filter(|d| d.is_finite() && *d >= 0.0)
+                } else {
+                    None
+                },
+                if fresh_read.is_some() {
+                    p.read_p95_bps
+                        .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR)
+                } else {
+                    None
+                },
+                if fresh_read.is_some() {
                     p.read_samples
                 } else {
                     0
                 },
                 p.read_ts,
+                if fresh_read.is_some() {
+                    p.read_max_bytes
+                } else {
+                    0
+                },
                 fresh_write,
+                if fresh_write.is_some() {
+                    p.write_dev_bps.filter(|d| d.is_finite() && *d >= 0.0)
+                } else {
+                    None
+                },
                 if fresh_write.is_some() {
                     p.write_samples
                 } else {
@@ -1010,7 +1079,7 @@ fn write_probe_cache(
                 },
             )
         }
-        _ => (None, 0, 0, None, 0, 0, 0, None, 0),
+        _ => (None, None, None, 0, 0, 0, None, None, 0, 0, 0, None, 0),
     };
     let payload = DirectProbeCache {
         v: PROBE_CACHE_VERSION,
@@ -1020,9 +1089,13 @@ fn write_probe_cache(
         healthy,
         ts: now_secs,
         read_bps,
+        read_dev_bps,
+        read_p95_bps,
         read_samples,
         read_ts,
+        read_max_bytes,
         write_bps,
+        write_dev_bps,
         write_samples,
         write_ts,
         degraded_streak,
@@ -1257,7 +1330,36 @@ fn probe_direct_io_core(
                         slow_reprobe: false,
                         contention_reason,
                         calibrated_read_bps,
+                        calibrated_read_dev_bps: calibrated_read_bps
+                            .and(cached.read_dev_bps.filter(|d| d.is_finite() && *d >= 0.0)),
+                        calibrated_read_p95_bps: calibrated_read_bps.and(
+                            cached
+                                .read_p95_bps
+                                .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR),
+                        ),
+                        calibrated_read_samples: if calibrated_read_bps.is_some() {
+                            cached.read_samples
+                        } else {
+                            0
+                        },
+                        calibrated_read_age_secs: if calibrated_read_bps.is_some() {
+                            now_secs.saturating_sub(cached.read_ts)
+                        } else {
+                            0
+                        },
+                        calibrated_read_max_bytes: if calibrated_read_bps.is_some() {
+                            cached.read_max_bytes
+                        } else {
+                            0
+                        },
                         calibrated_write_bps,
+                        calibrated_write_dev_bps: calibrated_write_bps
+                            .and(cached.write_dev_bps.filter(|d| d.is_finite() && *d >= 0.0)),
+                        calibrated_write_samples: if calibrated_write_bps.is_some() {
+                            cached.write_samples
+                        } else {
+                            0
+                        },
                         degraded_streak: cached.degraded_streak,
                     });
                 }
@@ -1279,6 +1381,43 @@ fn probe_direct_io_core(
     let calibrated_write_bps = prior_raw.as_ref().and_then(|p| {
         fresh_calibrated_rate(p.write_bps, p.write_samples, p.write_ts, now_secs, ttl_secs)
     });
+    let calibrated_read_dev_bps = calibrated_read_bps.and_then(|_| {
+        prior_raw
+            .as_ref()
+            .and_then(|p| p.read_dev_bps.filter(|d| d.is_finite() && *d >= 0.0))
+    });
+    let calibrated_read_p95_bps = calibrated_read_bps.and_then(|_| {
+        prior_raw
+            .as_ref()
+            .and_then(|p| p.read_p95_bps.filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR))
+    });
+    let calibrated_read_samples = if calibrated_read_bps.is_some() {
+        prior_raw.as_ref().map_or(0, |p| p.read_samples)
+    } else {
+        0
+    };
+    let calibrated_read_age_secs = if calibrated_read_bps.is_some() {
+        prior_raw
+            .as_ref()
+            .map_or(0, |p| now_secs.saturating_sub(p.read_ts))
+    } else {
+        0
+    };
+    let calibrated_read_max_bytes = if calibrated_read_bps.is_some() {
+        prior_raw.as_ref().map_or(0, |p| p.read_max_bytes)
+    } else {
+        0
+    };
+    let calibrated_write_dev_bps = calibrated_write_bps.and_then(|_| {
+        prior_raw
+            .as_ref()
+            .and_then(|p| p.write_dev_bps.filter(|d| d.is_finite() && *d >= 0.0))
+    });
+    let calibrated_write_samples = if calibrated_write_bps.is_some() {
+        prior_raw.as_ref().map_or(0, |p| p.write_samples)
+    } else {
+        0
+    };
     let sector_baseline_ms = prior_raw
         .as_ref()
         .and_then(|p| p.sector_baseline_ms.filter(|b| b.is_finite() && *b > 0.0 && p.sector_samples > 0));
@@ -1326,7 +1465,14 @@ fn probe_direct_io_core(
         slow_reprobe,
         contention_reason,
         calibrated_read_bps,
+        calibrated_read_dev_bps,
+        calibrated_read_p95_bps,
+        calibrated_read_samples,
+        calibrated_read_age_secs,
+        calibrated_read_max_bytes,
         calibrated_write_bps,
+        calibrated_write_dev_bps,
+        calibrated_write_samples,
         degraded_streak,
     })
 }
@@ -1408,7 +1554,14 @@ impl KvDisk {
                         slow_reprobe: false,
                         contention_reason: None,
                         calibrated_read_bps: None,
+                        calibrated_read_dev_bps: None,
+                        calibrated_read_p95_bps: None,
+                        calibrated_read_samples: 0,
+                        calibrated_read_age_secs: 0,
+                        calibrated_read_max_bytes: 0,
                         calibrated_write_bps: None,
+                        calibrated_write_dev_bps: None,
+                        calibrated_write_samples: 0,
                         degraded_streak: 0,
                     },
                     true,
@@ -1560,7 +1713,16 @@ impl KvDisk {
                 saved_total: std::sync::atomic::AtomicU64::new(0),
                 probe_rate,
                 calibrated_read_bps: probe_outcome.calibrated_read_bps,
+                calibrated_read_dev_bps: probe_outcome.calibrated_read_dev_bps,
+                calibrated_read_p95_bps: probe_outcome.calibrated_read_p95_bps,
+                calibrated_read_samples: probe_outcome.calibrated_read_samples,
+                calibrated_read_age_secs: probe_outcome.calibrated_read_age_secs,
+                calibrated_read_max_bytes: probe_outcome.calibrated_read_max_bytes,
                 calibrated_write_bps: probe_outcome.calibrated_write_bps,
+                calibrated_write_dev_bps: probe_outcome.calibrated_write_dev_bps,
+                calibrated_write_samples: probe_outcome.calibrated_write_samples,
+                sector_verify_ms: probe_outcome.sector_verify_ms,
+                sector_baseline_ms: probe_outcome.sector_baseline_ms,
                 initial_degraded_streak: probe_outcome.degraded_streak,
                 synthetic_probe,
                 last_profile_write: std::sync::Mutex::new(None),
@@ -1588,10 +1750,50 @@ impl KvDisk {
         self.calibrated_read_bps
     }
 
+    /// Persisted EWMA mean absolute deviation of observed read throughput (bytes/sec).
+    pub(crate) fn calibrated_read_dev_bps(&self) -> Option<f64> {
+        self.calibrated_read_dev_bps
+    }
+
+    /// Persisted empirical P95 slow-tail read throughput (bytes/sec).
+    pub(crate) fn calibrated_read_p95_bps(&self) -> Option<f64> {
+        self.calibrated_read_p95_bps
+    }
+
+    /// Persisted verified read sample count loaded at open.
+    pub(crate) fn calibrated_read_samples(&self) -> u32 {
+        self.calibrated_read_samples
+    }
+
+    /// Largest verified read payload (bytes) observed in persisted calibration.
+    pub(crate) fn calibrated_read_max_bytes(&self) -> u64 {
+        self.calibrated_read_max_bytes
+    }
+
     /// Persisted observed sustained KV write throughput (bytes/sec) loaded at open, if fresh.
     #[cfg(test)]
     pub(crate) fn calibrated_write_bps(&self) -> Option<f64> {
         self.calibrated_write_bps
+    }
+
+    /// Constructs a [`cost_model::StorageDeviceProfile`] reflecting this handle's startup probe,
+    /// persisted read/write calibration, sector latency baseline, and live degradation state.
+    pub(crate) fn device_profile(&self) -> cost_model::StorageDeviceProfile {
+        cost_model::StorageDeviceProfile::from_calibration(
+            self.probe_rate,
+            self.calibrated_read_bps,
+            self.calibrated_read_dev_bps,
+            self.calibrated_read_p95_bps,
+            self.calibrated_read_samples,
+            self.calibrated_read_age_secs,
+            self.calibrated_read_max_bytes,
+            self.calibrated_write_bps,
+            self.calibrated_write_dev_bps,
+            self.calibrated_write_samples,
+            self.sector_verify_ms,
+            self.sector_baseline_ms,
+            self.is_runtime_degraded(),
+        )
     }
 
     /// Persisted consecutive degraded-read streak carried across short-lived workers.
@@ -1642,9 +1844,17 @@ impl KvDisk {
         let _ = std::fs::remove_file(self.dir.join(PROBE_CACHE_FILE));
     }
 
-    /// Persists an observed verified read+landing throughput EWMA (`bytes/sec`) and degradation
-    /// streak into the device-scoped profile (debounced to avoid write amplification).
-    pub(crate) fn record_observed_read_bps(&self, read_bps: f64, degraded_streak: u32) {
+    /// Persists an observed verified read+landing throughput EWMA (`bytes/sec`), deviation EWMA,
+    /// empirical P95 slow-tail rate, max observed payload size, and degradation streak into the
+    /// device-scoped profile (debounced to avoid write amplification).
+    pub(crate) fn record_observed_read_bps(
+        &self,
+        read_bps: f64,
+        read_dev_bps: Option<f64>,
+        read_p95_bps: Option<f64>,
+        read_max_bytes: u64,
+        degraded_streak: u32,
+    ) {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             if self.synthetic_probe || !read_bps.is_finite() || read_bps < WRITE_RATE_FLOOR {
@@ -1695,9 +1905,13 @@ impl KvDisk {
                     && self.probe_rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
                 ts: now,
                 read_bps: None,
+                read_dev_bps: None,
+                read_p95_bps: None,
                 read_samples: 0,
                 read_ts: 0,
+                read_max_bytes: 0,
                 write_bps: None,
+                write_dev_bps: None,
                 write_samples: 0,
                 write_ts: 0,
                 degraded_streak: 0,
@@ -1706,6 +1920,13 @@ impl KvDisk {
                 sector_samples: 0,
             });
             record.read_bps = Some(read_bps);
+            if let Some(dev) = read_dev_bps.filter(|d| d.is_finite() && *d >= 0.0) {
+                record.read_dev_bps = Some(dev);
+            }
+            if let Some(p95) = read_p95_bps.filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR) {
+                record.read_p95_bps = Some(p95);
+            }
+            record.read_max_bytes = record.read_max_bytes.max(read_max_bytes);
             record.read_samples = record.read_samples.saturating_add(1);
             record.read_ts = now;
             record.degraded_streak = degraded_streak;
@@ -1716,7 +1937,7 @@ impl KvDisk {
             write_probe_cache_record(&self.dir, &record);
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        let _ = (read_bps, degraded_streak);
+        let _ = (read_bps, read_dev_bps, read_p95_bps, read_max_bytes, degraded_streak);
     }
 
     /// Persists an observed sustained KV save throughput sample (`bytes/sec`) into the device
@@ -1772,9 +1993,13 @@ impl KvDisk {
                     && self.probe_rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
                 ts: now,
                 read_bps: None,
+                read_dev_bps: None,
+                read_p95_bps: None,
                 read_samples: 0,
                 read_ts: 0,
+                read_max_bytes: 0,
                 write_bps: None,
+                write_dev_bps: None,
                 write_samples: 0,
                 write_ts: 0,
                 degraded_streak: 0,
@@ -1782,12 +2007,21 @@ impl KvDisk {
                 sector_baseline_ms: None,
                 sector_samples: 0,
             });
-            record.write_bps = Some(match record.write_bps {
+            let prev_write = record.write_bps;
+            let updated_write = match prev_write {
                 Some(prev) => {
                     PROFILE_WRITE_EWMA_ALPHA * sample_bps + (1.0 - PROFILE_WRITE_EWMA_ALPHA) * prev
                 }
                 None => sample_bps,
-            });
+            };
+            if let Some(prev) = prev_write {
+                let abs_err = (sample_bps - prev).abs();
+                record.write_dev_bps = Some(match record.write_dev_bps {
+                    Some(prev_dev) => 0.25 * abs_err + 0.75 * prev_dev,
+                    None => abs_err,
+                });
+            }
+            record.write_bps = Some(updated_write);
             record.write_samples = record.write_samples.saturating_add(1);
             record.write_ts = now;
             write_probe_cache_record(&self.dir, &record);
@@ -1799,22 +2033,20 @@ impl KvDisk {
     /// Maximum concurrent background NVMe readers permitted for this drive (`1` on slow/degraded
     /// drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2) on healthy NVMe,
     /// or `1..=READ_WORKERS` when explicitly overridden via `FIFI_ASYNC_DISK_MAX_READERS`).
-    /// Prefers persisted observed read calibration over the synthetic startup write probe so an
-    /// SLC write-cached drive with slow reads does not oversubscribe concurrent readers.
+    /// Delegates to [`cost_model::StorageDeviceProfile::recommended_read_concurrency`], preserving
+    /// the conservative NAND-GC clamp by default while allowing controlled opt-in evaluation via
+    /// `FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS=1`.
     pub(crate) fn max_concurrent_async_reads(&self) -> usize {
         if let Ok(raw) = std::env::var(ASYNC_DISK_MAX_READERS_VAR)
             && let Ok(n) = raw.trim().parse::<usize>()
         {
             return n.clamp(1, READ_WORKERS);
         }
-        let effective_rate = self
-            .calibrated_read_bps
-            .map_or(self.probe_rate, |cal| cal.min(self.probe_rate));
-        if !self.is_runtime_degraded() && effective_rate >= CONCURRENT_READ_RATE_FLOOR {
-            DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS)
-        } else {
-            1
-        }
+        self.device_profile()
+            .recommended_read_concurrency(
+                DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS),
+                cost_model::gc_allow_concurrent_reads_from_env(),
+            )
     }
 
     /// Longest persisted key of this load that is a prefix of (or equal to) `key`.

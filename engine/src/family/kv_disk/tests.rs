@@ -1257,9 +1257,13 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         healthy: true,
         ts: 2_500,
         read_bps: None,
+        read_dev_bps: None,
+        read_p95_bps: None,
         read_samples: 0,
         read_ts: 0,
+        read_max_bytes: 0,
         write_bps: None,
+        write_dev_bps: None,
         write_samples: 0,
         write_ts: 0,
         degraded_streak: 0,
@@ -1285,9 +1289,13 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         healthy: true,
         ts: 2_700,
         read_bps: None,
+        read_dev_bps: None,
+        read_p95_bps: None,
         read_samples: 0,
         read_ts: 0,
+        read_max_bytes: 0,
         write_bps: None,
+        write_dev_bps: None,
         write_samples: 0,
         write_ts: 0,
         degraded_streak: 0,
@@ -1436,9 +1444,13 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
         healthy: true,
         ts: now_unix_secs(),
         read_bps: None,
+        read_dev_bps: None,
+        read_p95_bps: None,
         read_samples: 0,
         read_ts: 0,
+        read_max_bytes: 0,
         write_bps: None,
+        write_dev_bps: None,
         write_samples: 0,
         write_ts: 0,
         degraded_streak: 0,
@@ -1538,9 +1550,13 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         healthy: true,
         ts: now_unix_secs(),
         read_bps: None,
+        read_dev_bps: None,
+        read_p95_bps: None,
         read_samples: 0,
         read_ts: 0,
+        read_max_bytes: 0,
         write_bps: None,
+        write_dev_bps: None,
         write_samples: 0,
         write_ts: 0,
         degraded_streak: 0,
@@ -1601,6 +1617,55 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         1,
         "degraded startup write probe must clamp concurrent readers to 1 even when prior read_bps was high"
     );
+    let gc_profile = disk3.device_profile();
+    assert!(
+        gc_profile.gc_write_degraded(),
+        "degraded write probe + healthy calibrated reads must classify as gc_write_degraded"
+    );
+    let gc_est = disk3.estimate_restore_cost(
+        bytes,
+        cost_model::StorageAccessPattern::Sequential,
+        cost_model::RestorePipelineMode::Serialized,
+        cost_model::StorageWorkloadLoad::default(),
+        true,
+    );
+    assert!(
+        gc_est.conservative_ms > gc_est.expected_ms,
+        "conservative estimate must strictly exceed expected latency: {gc_est:?}"
+    );
+    drop(disk3);
+
+    // Backwards-compatible v3 deserialization: an older F3b/F3c profile JSON omitting F3d.1
+    // variance/tail/scale fields must deserialize cleanly and still seed calibrated read_bps.
+    let legacy_v3 = serde_json::json!({
+        "v": PROBE_CACHE_VERSION,
+        "dev": dev,
+        "ino": ino,
+        "rate_bps": 500.0 * 1024.0 * 1024.0,
+        "healthy": true,
+        "ts": now_unix_secs(),
+        "read_bps": 620_000_000.0,
+        "read_samples": 3,
+        "read_ts": now_unix_secs(),
+        "write_bps": 300_000_000.0,
+        "write_samples": 2,
+        "write_ts": now_unix_secs(),
+        "degraded_streak": 0,
+        "degraded_ts": 0,
+        "sector_baseline_ms": 0.25,
+        "sector_samples": 4
+    });
+    std::fs::write(
+        cache_dir.join(PROBE_CACHE_FILE),
+        serde_json::to_vec(&legacy_v3).unwrap(),
+    )
+    .unwrap();
+    let disk4 = HostStoreDisk::open("f3d-compat", &resolved, "test", &load("w"), 4).unwrap();
+    let p4 = disk4.device_profile();
+    assert!((p4.seq_read_bps - 620_000_000.0).abs() < 1.0);
+    assert_eq!(p4.seq_read_samples, 3);
+    assert!(p4.seq_read_p95_bps.is_none());
+    assert_eq!(p4.max_calibrated_read_bytes, 0);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]

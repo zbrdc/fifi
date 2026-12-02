@@ -344,6 +344,14 @@ pub(crate) struct HostStoreDisk {
     cost: super::cost::RestoreCostModel,
     /// Number of disk promotion lookups skipped because recomputation was estimated faster.
     cost_skipped: u64,
+    /// Observed EWMA mean absolute deviation of NVMe promotion throughput (bytes/ms), for
+    /// confidence-aware conservative upper-bound restore estimates (F3d).
+    ewma_read_dev_bytes_per_ms: Option<f64>,
+    /// Rolling empirical read distribution (P50/P95/P99 slow-tail throughput, payload scale,
+    /// trend, and learned pipeline overlap).
+    read_dist: super::cost_model::ReadDistributionTracker,
+    /// Total calibrated verified read samples observed (loaded + live).
+    observed_read_samples: u32,
     /// Consecutive slow reads observed below `DEGRADED_READ_BYTES_PER_MS` (hysteresis).
     degraded_read_streak: u32,
     /// Consecutive healthy reads observed at or above `DEGRADED_READ_BYTES_PER_MS`.
@@ -399,6 +407,13 @@ impl HostStoreDisk {
                     ),
                 };
                 let degraded_read_streak = cache.initial_degraded_streak();
+                let ewma_read_dev_bytes_per_ms =
+                    cache.calibrated_read_dev_bps().map(|d| d / 1_000.0);
+                let observed_read_samples = cache.calibrated_read_samples();
+                let read_dist = super::cost_model::ReadDistributionTracker::with_persisted(
+                    cache.calibrated_read_max_bytes(),
+                    cache.calibrated_read_p95_bps(),
+                );
                 let mut disk = Self {
                     tier: DiskTier::new(label, cache, retained),
                     label,
@@ -407,6 +422,9 @@ impl HostStoreDisk {
                     ewma_read_bytes_per_ms: None,
                     cost: super::cost::RestoreCostModel::default(),
                     cost_skipped: 0,
+                    ewma_read_dev_bytes_per_ms,
+                    read_dist,
+                    observed_read_samples,
                     degraded_read_streak,
                     healthy_read_streak: 0,
                     async_promotes: Vec::new(),
@@ -440,6 +458,77 @@ impl HostStoreDisk {
         self.tier.cache.verified_catalog_entries(max_positions)
     }
 
+    /// Builds a live [`super::cost_model::StorageDeviceProfile`] combining persisted startup
+    /// calibration with live observed read throughput EWMA, deviation, empirical tail quantiles,
+    /// payload scale, recovery trend, and learned pipeline overlap.
+    pub(crate) fn device_profile(&self) -> super::cost_model::StorageDeviceProfile {
+        let mut profile = self.tier.cache.device_profile();
+        if let Some(ewma) = self.ewma_read_bytes_per_ms {
+            profile.seq_read_bps = ewma * 1_000.0;
+            profile.read_age_secs = 0;
+        } else if self.tier.cache.is_runtime_degraded() {
+            profile.seq_read_bps =
+                self.warmup_read_bytes_per_ms.min(DEGRADED_READ_BYTES_PER_MS) * 1_000.0;
+        }
+        if let Some(dev) = self.ewma_read_dev_bytes_per_ms {
+            profile.seq_read_dev_bps = dev * 1_000.0;
+        }
+        let quantiles = self.read_dist.quantiles();
+        if quantiles.p95_tail_bps.is_some() {
+            profile.seq_read_p95_bps = quantiles.p95_tail_bps;
+        }
+        if quantiles.p99_tail_bps.is_some() {
+            profile.seq_read_p99_bps = quantiles.p99_tail_bps;
+        }
+        profile.max_calibrated_read_bytes = profile
+            .max_calibrated_read_bytes
+            .max(self.read_dist.max_observed_bytes());
+        profile.recovery_trend = self.read_dist.recovery_trend();
+        profile.seq_read_samples = self.observed_read_samples.max(profile.seq_read_samples);
+        profile
+    }
+
+    /// Confidence-aware restoration cost estimate (expected + conservative upper bound + stage
+    /// overlap breakdown) for `bytes`.
+    pub(crate) fn estimate_restore_cost(
+        &self,
+        bytes: u64,
+        access: super::cost_model::StorageAccessPattern,
+        pipeline: super::cost_model::RestorePipelineMode,
+        load: super::cost_model::StorageWorkloadLoad,
+        include_h2d: bool,
+    ) -> super::cost_model::RestoreCostEstimate {
+        let mut profile = self.device_profile();
+        let ctx = super::cost_model::OverlapContext {
+            backend: if include_h2d {
+                #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+                {
+                    super::cost_model::OverlapBackend::Mlx
+                }
+                #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
+                {
+                    super::cost_model::OverlapBackend::Cuda
+                }
+            } else {
+                super::cost_model::OverlapBackend::Host
+            },
+            size_bucket: super::cost_model::PayloadSizeBucket::of_bytes(bytes),
+            contended: load.active_restores > 0
+                || load.active_spills > 0
+                || load.expert_stream_bps > 0.0
+                || profile.runtime_degraded,
+        };
+        profile.learned_overlap_ratio = self.read_dist.learned_overlap_for(ctx);
+        super::cost_model::estimate_restore_cost(
+            bytes,
+            &profile,
+            access,
+            pipeline,
+            load,
+            include_h2d,
+        )
+    }
+
     /// Estimates end-to-end NVMe promotion latency (ms, including landing allocation and
     /// verified read) for an entry of `bytes`, using observed wall throughput when calibrated
     /// or the startup probe-seeded prior beforehand (capped conservatively if runtime write
@@ -465,6 +554,18 @@ impl HostStoreDisk {
             return;
         }
         let predicted_ms = self.estimate_read_ms(bytes);
+        let pre_cost = self.estimate_restore_cost(
+            bytes,
+            super::cost_model::StorageAccessPattern::Sequential,
+            super::cost_model::RestorePipelineMode::Serialized,
+            super::cost_model::StorageWorkloadLoad {
+                active_restores: self.async_promotes.len(),
+                active_spills: usize::from(self.tier.pending()),
+                expert_stream_bps: 0.0,
+                pcie_competing_bps: 0.0,
+            },
+            false,
+        );
         let sample =
             ((bytes as f64) / ms).clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
         let mut invalidated = false;
@@ -488,14 +589,31 @@ impl HostStoreDisk {
             }
             DISK_READ_EWMA_ALPHA
         };
+        let prior_rate = self
+            .ewma_read_bytes_per_ms
+            .unwrap_or(self.warmup_read_bytes_per_ms);
+        let abs_err = (sample - prior_rate).abs();
+        let updated_dev = match self.ewma_read_dev_bytes_per_ms {
+            Some(prev_dev) => 0.25 * abs_err + 0.75 * prev_dev,
+            None => abs_err,
+        };
         let updated = match self.ewma_read_bytes_per_ms {
             Some(prev) => alpha * sample + (1.0 - alpha) * prev,
             None => sample,
         };
         self.ewma_read_bytes_per_ms = Some(updated);
-        self.tier
-            .cache
-            .record_observed_read_bps(updated * 1_000.0, self.degraded_read_streak);
+        self.ewma_read_dev_bytes_per_ms = Some(updated_dev);
+        self.read_dist
+            .record_read(bytes, sample * 1_000.0, prior_rate * 1_000.0);
+        self.observed_read_samples = self.observed_read_samples.saturating_add(1);
+        let p95_bps = self.read_dist.quantiles().p95_tail_bps;
+        self.tier.cache.record_observed_read_bps(
+            updated * 1_000.0,
+            Some(updated_dev * 1_000.0),
+            p95_bps,
+            self.read_dist.max_observed_bytes(),
+            self.degraded_read_streak,
+        );
         if invalidated {
             self.tier.cache.invalidate_probe_cache();
         }
@@ -507,10 +625,13 @@ impl HostStoreDisk {
                     "label": self.label,
                     "bytes": bytes,
                     "predicted_ms": r(predicted_ms),
+                    "conservative_ms": r(pre_cost.conservative_ms),
+                    "confidence": r(pre_cost.confidence),
                     "actual_ms": r(ms),
                     "error_ms": r(ms - predicted_ms),
                     "sample_mb_s": r(sample / 1_000.0),
                     "ewma_mb_s": r(updated / 1_000.0),
+                    "dev_mb_s": r(updated_dev / 1_000.0),
                     "runtime_degraded": self.tier.cache.is_runtime_degraded(),
                     "cache_invalidated": invalidated,
                 })
