@@ -1139,8 +1139,10 @@ mod tests {
             prefill_tok_s: 28.34,
             decode_tok_s: 5.33,
         };
-        let mut cfg = PhaseResidencyConfig::default();
-        cfg.enabled = true;
+        let cfg = PhaseResidencyConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let cost = TransitionCostModel::default();
         let mut ctrl = PhaseResidencyController::new(
             geom,
@@ -1288,8 +1290,10 @@ mod tests {
             prefill_tok_s: 40.0,
             decode_tok_s: 5.0,
         };
-        let mut cfg = PhaseResidencyConfig::default();
-        cfg.enabled = true;
+        let cfg = PhaseResidencyConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let ctrl = PhaseResidencyController::new(
             full_geom,
             cfg,
@@ -1365,8 +1369,10 @@ mod tests {
             min_dwell_turns: 2,
             ..Default::default()
         };
-        let mut cost = TransitionCostModel::default();
-        cost.temp_headroom_bytes = 256 * 1024 * 1024;
+        let cost = TransitionCostModel {
+            temp_headroom_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        };
 
         let mut ctrl = PhaseResidencyController::new(
             geom.clone(),
