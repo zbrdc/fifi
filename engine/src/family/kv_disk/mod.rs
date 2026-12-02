@@ -113,7 +113,15 @@ const PROBE_SECTOR_WARN_MS_VAR: &str = "FIFI_KV_CACHE_SECTOR_WARN_MS";
 /// invalidating a healthy cached probe and re-measuring live storage. Override with
 /// `FIFI_KV_CACHE_SECTOR_WARN_MS` (`0` disables latency-triggered re-probing).
 const DEFAULT_PROBE_SECTOR_WARN_MS: f64 = 50.0;
-const PROBE_CACHE_VERSION: u32 = 2;
+const PROBE_CACHE_VERSION: u32 = 3;
+/// Minimum sustained save payload (4 MiB) before persisting observed write throughput into the
+/// device profile, so tiny metadata/test saves do not skew sustained write calibration.
+const PROFILE_WRITE_MIN_BYTES: u64 = 4 << 20;
+/// EWMA smoothing factor for persisted observed sustained write throughput.
+const PROFILE_WRITE_EWMA_ALPHA: f64 = 0.30;
+/// Minimum interval (seconds) between routine profile re-writes unless throughput shifts >= 10%
+/// or degradation state changes.
+const PROFILE_PERSIST_MIN_INTERVAL_SECS: u64 = 10;
 /// Minimum startup probe throughput (100 MiB/s) required to report a drive healthy for default-on
 /// and to persist a healthy startup seed in `.direct-probe-cache.json`.
 pub(super) const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
@@ -563,6 +571,13 @@ struct ActiveAsyncRead {
     handle: Option<JoinHandle<()>>,
 }
 
+struct LastProfileWrite {
+    at: Instant,
+    read_bps: Option<f64>,
+    write_bps: Option<f64>,
+    degraded_streak: u32,
+}
+
 /// The cache of one directory.
 pub(crate) struct KvDisk {
     shared: Arc<Shared>,
@@ -580,6 +595,19 @@ pub(crate) struct KvDisk {
     saved_total: std::sync::atomic::AtomicU64,
     /// The write rate the start-up probe measured, in bytes per second.
     probe_rate: f64,
+    /// Calibrated verified read+landing throughput (bytes/sec) loaded from the persisted device
+    /// profile on open, if fresh and device-matched.
+    calibrated_read_bps: Option<f64>,
+    /// Calibrated sustained KV save write throughput (bytes/sec) loaded from the persisted device
+    /// profile on open, if fresh and device-matched.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by unit tests and upcoming F3d scheduler integration"))]
+    calibrated_write_bps: Option<f64>,
+    /// Persisted consecutive degraded-read streak loaded across short-lived workers.
+    initial_degraded_streak: u32,
+    /// True when `TEST_PROBE_RATE` bypassed live probing in tests (skips mutating profile file).
+    synthetic_probe: bool,
+    /// Last profile persist timestamp + `(read_bps, write_bps, degraded_streak)` for write debouncing.
+    last_profile_write: std::sync::Mutex<Option<LastProfileWrite>>,
     /// Set when runtime write failures or sustained read degradation are observed on this handle,
     /// tightening live admission/concurrency without waiting for a restart.
     runtime_degraded: AtomicBool,
@@ -668,12 +696,22 @@ fn probe_direct_io(_dir: &Path) -> Result<f64, String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn probe_direct_io_cached(dir: &Path) -> Result<f64, String> {
-    probe_direct_io(dir)
+fn probe_direct_io_cached(dir: &Path) -> Result<ProbeOutcome, String> {
+    let rate = probe_direct_io(dir)?;
+    Ok(ProbeOutcome {
+        rate_bps: rate,
+        from_cache: false,
+        healthy: rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
+        sector_verify_ms: None,
+        slow_reprobe: false,
+        calibrated_read_bps: None,
+        calibrated_write_bps: None,
+        degraded_streak: 0,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct DirectProbeCache {
     v: u32,
     dev: u64,
@@ -684,9 +722,28 @@ struct DirectProbeCache {
     /// re-probe cooldown to prevent probe storms under sustained contention.
     healthy: bool,
     ts: u64,
+    /// Persisted observed verified read+landing throughput EWMA (bytes/sec).
+    #[serde(default)]
+    read_bps: Option<f64>,
+    #[serde(default)]
+    read_samples: u32,
+    #[serde(default)]
+    read_ts: u64,
+    /// Persisted observed sustained KV save write throughput EWMA (bytes/sec).
+    #[serde(default)]
+    write_bps: Option<f64>,
+    #[serde(default)]
+    write_samples: u32,
+    #[serde(default)]
+    write_ts: u64,
+    /// Consecutive degraded reads carried across short-lived residency workers.
+    #[serde(default)]
+    degraded_streak: u32,
+    /// Unix timestamp (seconds) of the latest degradation event (0 = none).
+    #[serde(default)]
+    degraded_ts: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 #[derive(Clone, Copy, Debug)]
 struct ProbeOutcome {
     rate_bps: f64,
@@ -694,6 +751,9 @@ struct ProbeOutcome {
     healthy: bool,
     sector_verify_ms: Option<f64>,
     slow_reprobe: bool,
+    calibrated_read_bps: Option<f64>,
+    calibrated_write_bps: Option<f64>,
+    degraded_streak: u32,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -736,15 +796,7 @@ fn dir_dev_ino(dir: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn read_probe_cache(
-    dir: &Path,
-    now_secs: u64,
-    ttl_secs: u64,
-    degraded_cooldown_secs: u64,
-) -> Option<(f64, bool)> {
-    if ttl_secs == 0 {
-        return None;
-    }
+fn read_probe_cache_raw(dir: &Path) -> Option<DirectProbeCache> {
     let path = dir.join(PROBE_CACHE_FILE);
     let meta = std::fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > 4096 {
@@ -759,6 +811,38 @@ fn read_probe_cache(
     if cached.dev != dev || cached.ino != ino {
         return None;
     }
+    Some(cached)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn fresh_calibrated_rate(
+    rate: Option<f64>,
+    samples: u32,
+    ts: u64,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> Option<f64> {
+    if samples == 0 || ttl_secs == 0 {
+        return None;
+    }
+    let age = now_secs.checked_sub(ts)?;
+    if age > ttl_secs {
+        return None;
+    }
+    rate.filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn read_probe_cache(
+    dir: &Path,
+    now_secs: u64,
+    ttl_secs: u64,
+    degraded_cooldown_secs: u64,
+) -> Option<DirectProbeCache> {
+    if ttl_secs == 0 {
+        return None;
+    }
+    let cached = read_probe_cache_raw(dir)?;
     let age = now_secs.checked_sub(cached.ts)?;
     if !cached.rate_bps.is_finite() || cached.rate_bps < WRITE_RATE_FLOOR {
         return None;
@@ -770,25 +854,14 @@ fn read_probe_cache(
     } else if degraded_cooldown_secs == 0 || age > degraded_cooldown_secs {
         return None;
     }
-    Some((cached.rate_bps, cached.healthy))
+    Some(cached)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn write_probe_cache(dir: &Path, rate_bps: f64, healthy: bool, now_secs: u64) {
+fn write_probe_cache_record(dir: &Path, payload: &DirectProbeCache) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let Some((dev, ino)) = dir_dev_ino(dir) else {
-        return;
-    };
-    let payload = DirectProbeCache {
-        v: PROBE_CACHE_VERSION,
-        dev,
-        ino,
-        rate_bps,
-        healthy,
-        ts: now_secs,
-    };
-    let Ok(bytes) = serde_json::to_vec(&payload) else {
+    let Ok(bytes) = serde_json::to_vec(payload) else {
         return;
     };
     let tmp = dir.join(format!(".direct-probe-cache.tmp-{}", std::process::id()));
@@ -807,6 +880,70 @@ fn write_probe_cache(dir: &Path, rate_bps: f64, healthy: bool, now_secs: u64) {
     if wrote.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn write_probe_cache(
+    dir: &Path,
+    rate_bps: f64,
+    healthy: bool,
+    now_secs: u64,
+    ttl_secs: u64,
+    prior: Option<&DirectProbeCache>,
+) {
+    let Some((dev, ino)) = dir_dev_ino(dir) else {
+        return;
+    };
+    // Preserve fresh observed read/write calibration from the same device+inode across probe
+    // refreshes so a fresh synthetic write probe never erases learned real-workload throughput.
+    let (read_bps, read_samples, read_ts, write_bps, write_samples, write_ts, degraded_streak) =
+        match prior {
+            Some(p) if p.dev == dev && p.ino == ino => (
+                fresh_calibrated_rate(p.read_bps, p.read_samples, p.read_ts, now_secs, ttl_secs),
+                if fresh_calibrated_rate(p.read_bps, p.read_samples, p.read_ts, now_secs, ttl_secs)
+                    .is_some()
+                {
+                    p.read_samples
+                } else {
+                    0
+                },
+                p.read_ts,
+                fresh_calibrated_rate(p.write_bps, p.write_samples, p.write_ts, now_secs, ttl_secs),
+                if fresh_calibrated_rate(
+                    p.write_bps,
+                    p.write_samples,
+                    p.write_ts,
+                    now_secs,
+                    ttl_secs,
+                )
+                .is_some()
+                {
+                    p.write_samples
+                } else {
+                    0
+                },
+                p.write_ts,
+                if healthy { 0 } else { p.degraded_streak },
+            ),
+            _ => (None, 0, 0, None, 0, 0, 0),
+        };
+    let payload = DirectProbeCache {
+        v: PROBE_CACHE_VERSION,
+        dev,
+        ino,
+        rate_bps,
+        healthy,
+        ts: now_secs,
+        read_bps,
+        read_samples,
+        read_ts,
+        write_bps,
+        write_samples,
+        write_ts,
+        degraded_streak,
+        degraded_ts: if healthy { 0 } else { now_secs },
+    };
+    write_probe_cache_record(dir, &payload);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -901,7 +1038,7 @@ fn probe_direct_io(dir: &Path) -> Result<f64, String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn probe_direct_io_cached(dir: &Path) -> Result<f64, String> {
+fn probe_direct_io_cached(dir: &Path) -> Result<ProbeOutcome, String> {
     let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     let began = profile.then(Instant::now);
     let outcome = probe_direct_io_with(
@@ -920,13 +1057,15 @@ fn probe_direct_io_cached(dir: &Path) -> Result<f64, String> {
                 "from_cache": outcome.from_cache,
                 "healthy": outcome.healthy,
                 "probe_mib_s": r(outcome.rate_bps / (1024.0 * 1024.0)),
+                "calibrated_read_mb_s": outcome.calibrated_read_bps.map(|b| r(b / 1e6)),
+                "calibrated_write_mb_s": outcome.calibrated_write_bps.map(|b| r(b / 1e6)),
                 "sector_verify_ms": outcome.sector_verify_ms.map(r),
                 "slow_reprobe": outcome.slow_reprobe,
                 "elapsed_ms": r(began.elapsed().as_secs_f64() * 1000.0),
             })
         );
     }
-    Ok(outcome.rate_bps)
+    Ok(outcome)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -958,27 +1097,42 @@ fn probe_direct_io_core(
     sector_check: impl Fn(&Path) -> Result<f64, String>,
     full_probe: impl Fn(&Path) -> Result<f64, String>,
 ) -> Result<ProbeOutcome, String> {
+    let prior_raw = (ttl_secs > 0).then(|| read_probe_cache_raw(dir)).flatten();
     let mut sector_verify_ms = None;
     let mut slow_reprobe = false;
-    if let Some((cached_rate, cached_healthy)) =
-        read_probe_cache(dir, now_secs, ttl_secs, degraded_cooldown_secs)
-    {
+    if let Some(cached) = read_probe_cache(dir, now_secs, ttl_secs, degraded_cooldown_secs) {
         match sector_check(dir) {
             Ok(ms) => {
                 sector_verify_ms = Some(ms);
-                if cached_healthy && sector_warn_ms > 0.0 && ms >= sector_warn_ms {
-                    // Healthy seed showed unexpectedly high sector latency: invalidate and
-                    // re-measure live storage. Degraded entries stay on their bounded cooldown
-                    // to avoid probe storms under sustained contention.
-                    let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
+                if cached.healthy && sector_warn_ms > 0.0 && ms >= sector_warn_ms {
+                    // Healthy seed showed unexpectedly high sector latency: re-measure live
+                    // storage. Degraded entries stay on their bounded cooldown to avoid probe
+                    // storms under sustained contention.
                     slow_reprobe = true;
                 } else {
+                    let calibrated_read_bps = fresh_calibrated_rate(
+                        cached.read_bps,
+                        cached.read_samples,
+                        cached.read_ts,
+                        now_secs,
+                        ttl_secs,
+                    );
+                    let calibrated_write_bps = fresh_calibrated_rate(
+                        cached.write_bps,
+                        cached.write_samples,
+                        cached.write_ts,
+                        now_secs,
+                        ttl_secs,
+                    );
                     return Ok(ProbeOutcome {
-                        rate_bps: cached_rate,
+                        rate_bps: cached.rate_bps,
                         from_cache: true,
-                        healthy: cached_healthy,
+                        healthy: cached.healthy,
                         sector_verify_ms: Some(ms),
                         slow_reprobe: false,
+                        calibrated_read_bps,
+                        calibrated_write_bps,
+                        degraded_streak: cached.degraded_streak,
                     });
                 }
             }
@@ -993,11 +1147,22 @@ fn probe_direct_io_core(
     }
     let rate = full_probe(dir)?;
     let healthy = rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS;
+    let calibrated_read_bps = prior_raw.as_ref().and_then(|p| {
+        fresh_calibrated_rate(p.read_bps, p.read_samples, p.read_ts, now_secs, ttl_secs)
+    });
+    let calibrated_write_bps = prior_raw.as_ref().and_then(|p| {
+        fresh_calibrated_rate(p.write_bps, p.write_samples, p.write_ts, now_secs, ttl_secs)
+    });
+    let degraded_streak = if healthy {
+        0
+    } else {
+        prior_raw.as_ref().map_or(0, |p| p.degraded_streak)
+    };
     if ttl_secs > 0 {
         if healthy {
-            write_probe_cache(dir, rate, true, now_secs);
+            write_probe_cache(dir, rate, true, now_secs, ttl_secs, prior_raw.as_ref());
         } else if degraded_cooldown_secs > 0 {
-            write_probe_cache(dir, rate, false, now_secs);
+            write_probe_cache(dir, rate, false, now_secs, ttl_secs, prior_raw.as_ref());
         } else {
             let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
         }
@@ -1008,6 +1173,9 @@ fn probe_direct_io_core(
         healthy,
         sector_verify_ms,
         slow_reprobe,
+        calibrated_read_bps,
+        calibrated_write_bps,
+        degraded_streak,
     })
 }
 
@@ -1072,16 +1240,29 @@ impl KvDisk {
         let lock = lock_dir(dir)?;
         let dir =
             std::fs::canonicalize(dir).map_err(|e| io_err("resolving the cache directory", e))?;
-        let probe_rate = {
+        let (probe_outcome, synthetic_probe) = {
             #[cfg(test)]
             let fake = TEST_PROBE_RATE.with(|cell| cell.get());
             #[cfg(not(test))]
             let fake: Option<f64> = None;
             match fake {
-                Some(rate) => rate,
-                None => probe_direct_io_cached(&dir)?,
+                Some(rate) => (
+                    ProbeOutcome {
+                        rate_bps: rate,
+                        from_cache: false,
+                        healthy: rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
+                        sector_verify_ms: None,
+                        slow_reprobe: false,
+                        calibrated_read_bps: None,
+                        calibrated_write_bps: None,
+                        degraded_streak: 0,
+                    },
+                    true,
+                ),
+                None => (probe_direct_io_cached(&dir)?, false),
             }
         };
+        let probe_rate = probe_outcome.rate_bps;
         let root = DiskRoot::open_or_create(&dir, credential_scope(), billing_engine())
             .map_err(|e| format!("opening the cache root: {e}"))?;
         let identity = load.record();
@@ -1224,6 +1405,11 @@ impl KvDisk {
                 recent_saves: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 saved_total: std::sync::atomic::AtomicU64::new(0),
                 probe_rate,
+                calibrated_read_bps: probe_outcome.calibrated_read_bps,
+                calibrated_write_bps: probe_outcome.calibrated_write_bps,
+                initial_degraded_streak: probe_outcome.degraded_streak,
+                synthetic_probe,
+                last_profile_write: std::sync::Mutex::new(None),
                 runtime_degraded: AtomicBool::new(false),
                 min_free: MIN_FREE_RESERVE,
                 dir,
@@ -1242,6 +1428,23 @@ impl KvDisk {
         self.probe_rate
     }
 
+    /// Persisted observed verified read+landing throughput (bytes/sec) loaded at open, if fresh
+    /// and matched to this cache directory's `(st_dev, st_ino)`.
+    pub(crate) fn calibrated_read_bps(&self) -> Option<f64> {
+        self.calibrated_read_bps
+    }
+
+    /// Persisted observed sustained KV write throughput (bytes/sec) loaded at open, if fresh.
+    #[cfg(test)]
+    pub(crate) fn calibrated_write_bps(&self) -> Option<f64> {
+        self.calibrated_write_bps
+    }
+
+    /// Persisted consecutive degraded-read streak carried across short-lived workers.
+    pub(crate) fn initial_degraded_streak(&self) -> u32 {
+        self.initial_degraded_streak
+    }
+
     /// Records or clears runtime storage degradation observed on this open handle (write failures
     /// or sustained slow reads), immediately tightening live concurrency and health reporting.
     pub(crate) fn set_runtime_degraded(&self, degraded: bool) {
@@ -1253,22 +1456,201 @@ impl KvDisk {
         self.runtime_degraded.load(Ordering::Relaxed)
     }
 
-    /// Removes the persisted `.direct-probe-cache.json` so the next open re-measures live storage
-    /// throughput rather than trusting a stale cached estimate.
+    /// Marks the persisted device profile unhealthy (or removes it when uncalibrated) so future
+    /// starts re-probe live storage rather than trusting a stale optimistic startup seed, while
+    /// preserving any learned real-workload read calibration on the same device.
     pub(crate) fn invalidate_probe_cache(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            if self.synthetic_probe {
+                return;
+            }
+            let ttl = probe_cache_ttl_secs();
+            let now = now_unix_secs();
+            if ttl > 0
+                && let Some(mut record) = read_probe_cache_raw(&self.dir)
+                && fresh_calibrated_rate(
+                    record.read_bps,
+                    record.read_samples,
+                    record.read_ts,
+                    now,
+                    ttl,
+                )
+                .is_some()
+            {
+                record.healthy = false;
+                record.ts = 0;
+                record.degraded_ts = now;
+                write_probe_cache_record(&self.dir, &record);
+                return;
+            }
+        }
         let _ = std::fs::remove_file(self.dir.join(PROBE_CACHE_FILE));
+    }
+
+    /// Persists an observed verified read+landing throughput EWMA (`bytes/sec`) and degradation
+    /// streak into the device-scoped profile (debounced to avoid write amplification).
+    pub(crate) fn record_observed_read_bps(&self, read_bps: f64, degraded_streak: u32) {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            if self.synthetic_probe || !read_bps.is_finite() || read_bps < WRITE_RATE_FLOOR {
+                return;
+            }
+            let ttl = probe_cache_ttl_secs();
+            if ttl == 0 {
+                return;
+            }
+            let now_inst = Instant::now();
+            {
+                let mut guard = self
+                    .last_profile_write
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let should_write = match &*guard {
+                    None => true,
+                    Some(prev) => {
+                        let streak_changed = prev.degraded_streak != degraded_streak;
+                        let shifted = prev
+                            .read_bps
+                            .is_none_or(|p| ((read_bps - p).abs() / p) >= 0.10);
+                        let aged = prev.at.elapsed().as_secs() >= PROFILE_PERSIST_MIN_INTERVAL_SECS;
+                        streak_changed || shifted || aged
+                    }
+                };
+                if !should_write {
+                    return;
+                }
+                let prev_write = guard.as_ref().and_then(|p| p.write_bps);
+                *guard = Some(LastProfileWrite {
+                    at: now_inst,
+                    read_bps: Some(read_bps),
+                    write_bps: prev_write,
+                    degraded_streak,
+                });
+            }
+            let now = now_unix_secs();
+            let Some((dev, ino)) = dir_dev_ino(&self.dir) else {
+                return;
+            };
+            let mut record = read_probe_cache_raw(&self.dir).unwrap_or(DirectProbeCache {
+                v: PROBE_CACHE_VERSION,
+                dev,
+                ino,
+                rate_bps: self.probe_rate,
+                healthy: !self.is_runtime_degraded()
+                    && self.probe_rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
+                ts: now,
+                read_bps: None,
+                read_samples: 0,
+                read_ts: 0,
+                write_bps: None,
+                write_samples: 0,
+                write_ts: 0,
+                degraded_streak: 0,
+                degraded_ts: 0,
+            });
+            record.read_bps = Some(read_bps);
+            record.read_samples = record.read_samples.saturating_add(1);
+            record.read_ts = now;
+            record.degraded_streak = degraded_streak;
+            if self.is_runtime_degraded() {
+                record.healthy = false;
+                record.degraded_ts = now;
+            }
+            write_probe_cache_record(&self.dir, &record);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        let _ = (read_bps, degraded_streak);
+    }
+
+    /// Persists an observed sustained KV save throughput sample (`bytes/sec`) into the device
+    /// profile (debounced).
+    fn record_observed_write_bps(&self, sample_bps: f64) {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            if self.synthetic_probe || !sample_bps.is_finite() || sample_bps < WRITE_RATE_FLOOR {
+                return;
+            }
+            let ttl = probe_cache_ttl_secs();
+            if ttl == 0 {
+                return;
+            }
+            let now_inst = Instant::now();
+            {
+                let mut guard = self
+                    .last_profile_write
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let should_write = match &*guard {
+                    None => true,
+                    Some(prev) => {
+                        let shifted = prev
+                            .write_bps
+                            .is_none_or(|p| ((sample_bps - p).abs() / p) >= 0.10);
+                        let aged = prev.at.elapsed().as_secs() >= PROFILE_PERSIST_MIN_INTERVAL_SECS;
+                        shifted || aged
+                    }
+                };
+                if !should_write {
+                    return;
+                }
+                let prev_read = guard.as_ref().and_then(|p| p.read_bps);
+                let prev_streak = guard.as_ref().map_or(0, |p| p.degraded_streak);
+                *guard = Some(LastProfileWrite {
+                    at: now_inst,
+                    read_bps: prev_read,
+                    write_bps: Some(sample_bps),
+                    degraded_streak: prev_streak,
+                });
+            }
+            let now = now_unix_secs();
+            let Some((dev, ino)) = dir_dev_ino(&self.dir) else {
+                return;
+            };
+            let mut record = read_probe_cache_raw(&self.dir).unwrap_or(DirectProbeCache {
+                v: PROBE_CACHE_VERSION,
+                dev,
+                ino,
+                rate_bps: self.probe_rate,
+                healthy: !self.is_runtime_degraded()
+                    && self.probe_rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
+                ts: now,
+                read_bps: None,
+                read_samples: 0,
+                read_ts: 0,
+                write_bps: None,
+                write_samples: 0,
+                write_ts: 0,
+                degraded_streak: 0,
+                degraded_ts: 0,
+            });
+            record.write_bps = Some(match record.write_bps {
+                Some(prev) => {
+                    PROFILE_WRITE_EWMA_ALPHA * sample_bps + (1.0 - PROFILE_WRITE_EWMA_ALPHA) * prev
+                }
+                None => sample_bps,
+            });
+            record.write_samples = record.write_samples.saturating_add(1);
+            record.write_ts = now;
+            write_probe_cache_record(&self.dir, &record);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        let _ = sample_bps;
     }
 
     /// Maximum concurrent background NVMe readers permitted for this drive (`1` on slow/degraded
     /// drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2) on healthy NVMe,
     /// or `1..=READ_WORKERS` when explicitly overridden via `FIFI_ASYNC_DISK_MAX_READERS`).
+    /// Prefers persisted observed read calibration over the synthetic startup write probe so an
+    /// SLC write-cached drive with slow reads does not oversubscribe concurrent readers.
     pub(crate) fn max_concurrent_async_reads(&self) -> usize {
         if let Ok(raw) = std::env::var(ASYNC_DISK_MAX_READERS_VAR)
             && let Ok(n) = raw.trim().parse::<usize>()
         {
             return n.clamp(1, READ_WORKERS);
         }
-        if !self.is_runtime_degraded() && self.probe_rate >= CONCURRENT_READ_RATE_FLOOR {
+        let effective_rate = self.calibrated_read_bps.unwrap_or(self.probe_rate);
+        if !self.is_runtime_degraded() && effective_rate >= CONCURRENT_READ_RATE_FLOOR {
             DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS)
         } else {
             1
@@ -2145,6 +2527,11 @@ impl KvDisk {
         recent.push_back((bytes, ms));
         while recent.len() > RECENT_SAVES {
             recent.pop_front();
+        }
+        drop(recent);
+        if bytes >= PROFILE_WRITE_MIN_BYTES && ms > 0 {
+            let sample_bps = (bytes as f64 / (ms as f64 / 1000.0)).max(WRITE_RATE_FLOOR);
+            self.record_observed_write_bps(sample_bps);
         }
     }
 

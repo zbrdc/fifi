@@ -382,8 +382,19 @@ impl HostStoreDisk {
                         super::HOST_BYTES_ENV
                     );
                 }
-                let warmup_read_bytes_per_ms = ((cache.probe_rate() / 1_000.0) * 2.2)
-                    .clamp(MIN_DISK_READ_BYTES_PER_MS, 1_800_000.0);
+                let (warmup_read_bytes_per_ms, warmup_source) = match cache.calibrated_read_bps() {
+                    Some(read_bps) => (
+                        (read_bps / 1_000.0)
+                            .clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS),
+                        "calibrated",
+                    ),
+                    None => (
+                        ((cache.probe_rate() / 1_000.0) * 2.2)
+                            .clamp(MIN_DISK_READ_BYTES_PER_MS, 1_800_000.0),
+                        "probe",
+                    ),
+                };
+                let degraded_read_streak = cache.initial_degraded_streak();
                 let mut disk = Self {
                     tier: DiskTier::new(label, cache, retained),
                     label,
@@ -392,7 +403,7 @@ impl HostStoreDisk {
                     ewma_read_bytes_per_ms: None,
                     cost: super::cost::RestoreCostModel::default(),
                     cost_skipped: 0,
-                    degraded_read_streak: 0,
+                    degraded_read_streak,
                     healthy_read_streak: 0,
                     async_promotes: Vec::new(),
                     next_promote_id: 1,
@@ -400,8 +411,9 @@ impl HostStoreDisk {
                 let healthy = disk.is_healthy_for_default_enable();
                 let max_readers = disk.tier.cache.max_concurrent_async_reads();
                 eprintln!(
-                    "{label}: kv disk policy: default_enable_healthy={healthy}, max_concurrent_async_reads={max_readers}, probe_mib_s={:.1}",
-                    disk.tier.cache.probe_rate() / (1024.0 * 1024.0)
+                    "{label}: kv disk policy: default_enable_healthy={healthy}, max_concurrent_async_reads={max_readers}, probe_mib_s={:.1}, warmup_read_mb_s={:.1} ({warmup_source})",
+                    disk.tier.cache.probe_rate() / (1024.0 * 1024.0),
+                    warmup_read_bytes_per_ms / 1_000.0
                 );
                 Some(disk)
             }
@@ -454,7 +466,6 @@ impl HostStoreDisk {
             self.healthy_read_streak = 0;
             if self.degraded_read_streak >= DEGRADED_READ_STREAK_TRIGGER {
                 self.tier.cache.set_runtime_degraded(true);
-                self.tier.cache.invalidate_probe_cache();
                 invalidated = true;
                 DEGRADED_READ_EWMA_ALPHA
             } else {
@@ -475,6 +486,12 @@ impl HostStoreDisk {
             None => sample,
         };
         self.ewma_read_bytes_per_ms = Some(updated);
+        self.tier
+            .cache
+            .record_observed_read_bps(updated * 1_000.0, self.degraded_read_streak);
+        if invalidated {
+            self.tier.cache.invalidate_probe_cache();
+        }
         if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
             let r = |v: f64| (v * 100.0).round() / 100.0;
             eprintln!(

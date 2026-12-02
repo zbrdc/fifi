@@ -1251,6 +1251,14 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         rate_bps: 300.0 * 1024.0 * 1024.0,
         healthy: true,
         ts: 2_500,
+        read_bps: None,
+        read_samples: 0,
+        read_ts: 0,
+        write_bps: None,
+        write_samples: 0,
+        write_ts: 0,
+        degraded_streak: 0,
+        degraded_ts: 0,
     })
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
@@ -1269,6 +1277,14 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         rate_bps: WRITE_RATE_FLOOR * 0.5,
         healthy: true,
         ts: 2_700,
+        read_bps: None,
+        read_samples: 0,
+        read_ts: 0,
+        write_bps: None,
+        write_samples: 0,
+        write_ts: 0,
+        degraded_streak: 0,
+        degraded_ts: 0,
     })
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &low_rate).unwrap();
@@ -1406,6 +1422,14 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
         rate_bps: 400.0 * 1024.0 * 1024.0,
         healthy: true,
         ts: now_unix_secs(),
+        read_bps: None,
+        read_samples: 0,
+        read_ts: 0,
+        write_bps: None,
+        write_samples: 0,
+        write_ts: 0,
+        degraded_streak: 0,
+        degraded_ts: 0,
     })
     .unwrap();
     std::fs::write(cache_dir.join(PROBE_CACHE_FILE), &healthy_seed).unwrap();
@@ -1417,10 +1441,13 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
     let healthy_est = disk.estimate_read_ms(sample_bytes);
     assert!(healthy_est < 130.0, "expected ~112 ms, got {healthy_est}");
     assert!(!disk.tier.cache.is_runtime_degraded());
-    assert!(cache_dir.join(PROBE_CACHE_FILE).is_file());
+    assert!(
+        read_probe_cache_raw(&cache_dir).is_some_and(|p| p.healthy && p.read_samples >= 1),
+        "healthy calibrated read must persist while keeping healthy=true"
+    );
 
     // 1. Single brief transient slow read (100 MB in 1,000 ms = 100 MB/s) nudges live EWMA
-    //    without tripping runtime_degraded or nuking the persisted healthy cache.
+    //    without tripping runtime_degraded or marking the persisted healthy seed unhealthy.
     disk.record_read_sample(sample_bytes, 1_000.0);
     let blip_est = disk.estimate_read_ms(sample_bytes);
     assert!(blip_est > healthy_est, "live estimator must react to slow read");
@@ -1429,12 +1456,13 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
         "single blip must not trip sustained degradation"
     );
     assert!(
-        cache_dir.join(PROBE_CACHE_FILE).is_file(),
-        "single blip must not invalidate healthy probe cache"
+        read_probe_cache_raw(&cache_dir).is_some_and(|p| p.healthy),
+        "single blip must not invalidate healthy probe seed"
     );
 
     // 2. Second consecutive slow read = sustained degradation: faster EWMA drop,
-    //    runtime_degraded=true (concurrency steps down to 1), and persisted cache invalidated.
+    //    runtime_degraded=true (concurrency steps down to 1), and persisted healthy seed
+    //    invalidated (healthy=false, ts=0) while preserving learned read_bps!
     disk.record_read_sample(sample_bytes, 1_000.0);
     let degraded_est = disk.estimate_read_ms(sample_bytes);
     assert!(
@@ -1444,9 +1472,10 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
     assert!(disk.tier.cache.is_runtime_degraded());
     assert_eq!(disk.tier.cache.max_concurrent_async_reads(), 1);
     assert!(!disk.is_healthy_for_default_enable());
+    let after_deg = read_probe_cache_raw(&cache_dir).expect("calibrated profile preserved");
     assert!(
-        !cache_dir.join(PROBE_CACHE_FILE).exists(),
-        "sustained read degradation must invalidate persisted probe cache"
+        !after_deg.healthy && after_deg.ts == 0 && after_deg.read_bps.is_some(),
+        "sustained degradation must invalidate healthy seed while retaining calibrated read_bps: {after_deg:?}"
     );
 
     // 3. Two consecutive healthy reads clear runtime_degraded on the running engine.
@@ -1458,12 +1487,81 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
     disk.record_read_sample(sample_bytes, 100.0);
     assert!(!disk.tier.cache.is_runtime_degraded());
 
-    // 4. Runtime write failure invalidates probe cache and marks handle runtime_degraded.
+    // 4. Runtime write failure invalidates an uncalibrated healthy probe cache completely.
     std::fs::write(cache_dir.join(PROBE_CACHE_FILE), &healthy_seed).unwrap();
     disk.tier.note_failure(Instant::now());
     assert!(disk.tier.cache.is_runtime_degraded());
     assert!(
         !cache_dir.join(PROBE_CACHE_FILE).exists(),
-        "write failure must invalidate persisted probe cache"
+        "write failure on uncalibrated profile must remove persisted probe cache"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("kv_slc_calib");
+    let resolved = Resolved {
+        dir: cache_dir.clone(),
+        quota_bytes: 1 << 30,
+        host_bytes: None,
+    };
+
+    // Simulate a Kingston-like SLC-cached drive: fast synthetic write probe (1,076 MiB/s),
+    // slow actual verified reads (174 MB/s for 110 MB -> 632 ms).
+    let (dev, ino) = {
+        let disk = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+        drop(disk);
+        dir_dev_ino(&cache_dir).unwrap()
+    };
+    let slc_seed = DirectProbeCache {
+        v: PROBE_CACHE_VERSION,
+        dev,
+        ino,
+        rate_bps: 1_076.0 * 1024.0 * 1024.0,
+        healthy: true,
+        ts: now_unix_secs(),
+        read_bps: None,
+        read_samples: 0,
+        read_ts: 0,
+        write_bps: None,
+        write_samples: 0,
+        write_ts: 0,
+        degraded_streak: 0,
+        degraded_ts: 0,
+    };
+    write_probe_cache_record(&cache_dir, &slc_seed);
+
+    // Worker 1 opens uncalibrated -> provisional prediction is ~73 ms; observes 110 MB in 632 ms.
+    let bytes = 110_000_000u64;
+    {
+        let mut disk1 = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+        let provisional = disk1.estimate_read_ms(bytes);
+        assert!(
+            provisional < 100.0,
+            "uncalibrated SLC probe predicts <100 ms, got {provisional}"
+        );
+        disk1.record_read_sample(bytes, 632.0);
+        // Also record a sustained 16 MiB write save at 60 MB/s.
+        disk1.tier.cache.record_save(16 << 20, 280);
+    }
+
+    // Worker 2 opens after model switch -> loads persisted calibrated read_bps (~174 MB/s)
+    // and predicts ~644 ms instead of reverting to the 73 ms SLC-probe illusion!
+    let disk2 = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+    let calibrated = disk2.estimate_read_ms(bytes);
+    assert!(
+        (calibrated - 644.0).abs() < 25.0,
+        "reopened worker must seed from persisted read calibration (~644 ms), got {calibrated}"
+    );
+    assert_eq!(
+        disk2.tier.cache.max_concurrent_async_reads(),
+        1,
+        "calibrated slow read speed (<250 MiB/s) must clamp concurrent readers to 1 despite optimistic SLC write probe"
+    );
+    assert!(
+        disk2.tier.cache.calibrated_write_bps().is_some(),
+        "sustained write save must persist calibrated_write_bps"
     );
 }
