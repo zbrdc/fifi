@@ -1353,6 +1353,26 @@ impl GgufCuda {
             .map(|part| part.bytes.len() as u64)
             .sum();
         let dense_and_scratch_ms = t_dense.elapsed().as_secs_f64() * 1e3;
+        // When partial expert residency is expected and opt-in decoupled attention is armed,
+        // admit GPU relative-attention KV rings ahead of partial expert placement so
+        // capacity-aware headroom fills the remaining VRAM with resident experts and cache.
+        let partial_resident_attention = Switch::PartialResidentAttention.on();
+        let mut resident_attention_plan = resident_attention;
+        let t_pre_attn = std::time::Instant::now();
+        let mut pre_admitted_attention = None;
+        if !full_expert_fit && partial_resident_attention {
+            if let Some(plan) = resident_attention_plan.take() {
+                let charge_reserve = Switch::ResidentAttentionReserve.on();
+                if let Ok(attn) = plan.try_load(&context, charge_reserve)? {
+                    pre_admitted_attention = Some(attn);
+                }
+            }
+        }
+        let pre_attn_ms = if pre_admitted_attention.is_some() {
+            t_pre_attn.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
         let t_experts = std::time::Instant::now();
         let mut resident = if packed {
             ResidentExperts::load_packed(
@@ -1371,8 +1391,21 @@ impl GgufCuda {
         let expert_upload_ms = t_experts.elapsed().as_secs_f64() * 1e3;
         let t_attn = std::time::Instant::now();
         let mut evicted_layers: Vec<u32> = Vec::new();
-        let resident_attention = match resident_attention {
-            Some(plan) if resident.placement().full_layers().len() == spec.stored_layers() => {
+        let all_experts_at_attn = resident.placement().full_layers().len() == spec.stored_layers();
+        let resident_attention = if let Some(attn) = pre_admitted_attention {
+            let full = resident.placement().full_layers().len();
+            let free = context.memory_info()?.free;
+            eprintln!(
+                "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
+                spec.stored_layers(),
+            );
+            Some(attn)
+        } else {
+            match (
+                resident_attention_plan,
+                resident_attention_admission(all_experts_at_attn, partial_resident_attention),
+            ) {
+                (Some(plan), ResidentAttentionAdmission::Immediate) => {
                 let charge_reserve = Switch::ResidentAttentionReserve.on();
                 match plan.try_load(&context, charge_reserve)? {
                     Ok(attn) => Some(attn),
@@ -1486,13 +1519,29 @@ impl GgufCuda {
                     }
                 }
             }
-            Some(_) => {
+            (Some(plan), ResidentAttentionAdmission::Partial) => {
+                let charge_reserve = Switch::ResidentAttentionReserve.on();
+                match plan.try_load(&context, charge_reserve)? {
+                    Ok(attn) => {
+                        let full = resident.placement().full_layers().len();
+                        let free = context.memory_info()?.free;
+                        eprintln!(
+                            "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
+                            spec.stored_layers(),
+                        );
+                        Some(attn)
+                    }
+                    Err(_plan) => None,
+                }
+            }
+            (Some(_), ResidentAttentionAdmission::Rejected) => {
                 eprintln!("Inkling CUDA relative attention requires resident expert weights");
                 None
             }
-            None => None,
+            (None, _) => None,
+        }
         };
-        let resident_attn_ms = t_attn.elapsed().as_secs_f64() * 1e3;
+        let resident_attn_ms = pre_attn_ms + t_attn.elapsed().as_secs_f64() * 1e3;
         let t_opt = std::time::Instant::now();
         let all_experts_resident = resident.placement().full_layers().len() == spec.stored_layers();
         // Admit optional dense projections after persistent state and resident experts.
@@ -2596,6 +2645,26 @@ mod moe_evict_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidentAttentionAdmission {
+    Immediate,
+    Partial,
+    Rejected,
+}
+
+fn resident_attention_admission(
+    all_experts_resident: bool,
+    partial_resident_attention: bool,
+) -> ResidentAttentionAdmission {
+    if all_experts_resident {
+        ResidentAttentionAdmission::Immediate
+    } else if partial_resident_attention {
+        ResidentAttentionAdmission::Partial
+    } else {
+        ResidentAttentionAdmission::Rejected
+    }
+}
+
 /// Resolves whether `stream_banks` upgrades to batched `gguf_moe` staging (`batch_streamed`).
 /// Auto-arms when the effective eviction policy (`evict_active`) is engaged (either explicit
 /// `FIFI_MOE_EVICT=1` or conditional-default `ResidentAttention` fallback), while always honoring
@@ -2662,5 +2731,15 @@ mod left_groups_tests {
         let (of, left) = left_groups(&pair, |name| name != "blk.0.attn_rel_bias.bias");
         assert_eq!((of, left.len()), (2, 1));
         assert_eq!(left[0].len(), 2);
+    }
+
+    #[test]
+    fn resident_attention_admission_decouples_only_when_opt_in_switch_enabled() {
+        use super::{ResidentAttentionAdmission as A, resident_attention_admission};
+
+        assert_eq!(resident_attention_admission(true, false), A::Immediate);
+        assert_eq!(resident_attention_admission(true, true), A::Immediate);
+        assert_eq!(resident_attention_admission(false, false), A::Rejected);
+        assert_eq!(resident_attention_admission(false, true), A::Partial);
     }
 }

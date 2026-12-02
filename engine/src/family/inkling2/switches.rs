@@ -39,6 +39,7 @@ crate::family::switch_table::switch_table! {
         Iq2Gate = "FIFI_INKLING_CUDA_IQ2_GATE", false;
         MultirowControllers = "FIFI_INKLING_CUDA_MULTIROW_CONTROLLERS", true;
         PackedGguf = "FIFI_INKLING_CUDA_PACKED_GGUF", true;
+        PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", false;
         PrefillAttentionSide = "FIFI_INKLING_CUDA_PREFILL_ATTENTION_SIDE", true;
         PrefillTensorCoreProjections = "FIFI_INKLING_CUDA_PREFILL_TENSOR_CORE_PROJECTIONS", true;
         PrefillTensorCoreExperts = "FIFI_INKLING_CUDA_PREFILL_TENSOR_CORE_EXPERTS", true;
@@ -100,7 +101,11 @@ mod tests {
 
     #[test]
     fn the_diagnostic_paths_are_off_by_default() {
-        for switch in [Switch::Profile, Switch::PrefillQ8RowReuseReport] {
+        for switch in [
+            Switch::Profile,
+            Switch::PrefillQ8RowReuseReport,
+            Switch::PartialResidentAttention,
+        ] {
             assert!(!TABLE[switch as usize].2, "{switch:?}");
         }
     }

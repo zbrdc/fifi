@@ -496,12 +496,16 @@ impl CpuForward {
         } else {
             None
         };
-        let batched_attention = batch_router
-            && !self.draft_window_enabled()
-            && rows.len() > 1
-            && !verify
-            && crate::family::inkling2::cuda_projection::gguf::attention::prefill::enabled()
-            && weights.resident_attention().is_some();
+        let batched_attention = batched_attention_allowed(
+            batch_router,
+            Switch::PartialResidentAttention.on(),
+            !self.draft_window_enabled()
+                && rows.len() > 1
+                && !verify
+                && rows.iter().all(|row| row.journal.is_none())
+                && crate::family::inkling2::cuda_projection::gguf::attention::prefill::enabled()
+                && weights.resident_attention().is_some(),
+        );
         let chained = if batched_attention {
             self.grouped_chained_attention(
                 visit,
@@ -637,9 +641,13 @@ impl CpuForward {
                 self.prompt_experts(weights, physical, &prefix, &mlp, (retained, destination))?
             }
         } else {
-            let mlp = inputs
+            let mlp_inputs = match batched {
+                Some(inputs) => inputs,
+                None => inputs.collect::<Result<Vec<_>, _>>()?,
+            };
+            let mlp = mlp_inputs
+                .into_iter()
                 .map(|input| {
-                    let input = input?;
                     let route = self.moe_route(physical, &prefix, &input)?;
                     Ok(MlpRow { route, input })
                 })
@@ -1070,6 +1078,24 @@ impl CpuForward {
 
 fn prefill_projection_batch_enabled() -> bool {
     Switch::BatchAttentionProjections.on()
+}
+
+fn batched_attention_allowed(
+    batch_router: bool,
+    partial_resident_attention: bool,
+    eligible: bool,
+) -> bool {
+    eligible && (batch_router || partial_resident_attention)
+}
+
+#[test]
+fn batched_attention_requires_partial_switch_on_cold_layers() {
+    assert!(!batched_attention_allowed(false, false, true));
+    assert!(batched_attention_allowed(false, true, true));
+    assert!(batched_attention_allowed(true, false, true));
+    assert!(batched_attention_allowed(true, true, true));
+    assert!(!batched_attention_allowed(false, true, false));
+    assert!(!batched_attention_allowed(true, true, false));
 }
 
 #[test]
