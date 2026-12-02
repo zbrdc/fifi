@@ -298,6 +298,10 @@ const DEGRADED_READ_BYTES_PER_MS: f64 = 220_000.0;
 const DEGRADED_READ_STREAK_TRIGGER: u32 = 2;
 /// Consecutive healthy reads required to clear runtime storage degradation on a running engine.
 const HEALTHY_READ_STREAK_RECOVERY: u32 = 2;
+/// Minimum verified restore payload (4 MiB) before classifying a read as sustained storage
+/// degradation or persisting calibrated read throughput into the device profile, so tiny reads
+/// dominated by open/verify overhead do not skew sustained NVMe throughput calibration.
+const PROFILE_READ_MIN_BYTES: u64 = 4 << 20;
 const MIN_DISK_READ_BYTES_PER_MS: f64 = 50_000.0;
 const MAX_DISK_READ_BYTES_PER_MS: f64 = 20_000_000.0;
 
@@ -455,6 +459,9 @@ impl HostStoreDisk {
     pub(super) fn record_read_sample(&mut self, bytes: u64, ms: f64) {
         self.cost.record_restore_sample(bytes, ms);
         if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        if bytes < PROFILE_READ_MIN_BYTES {
             return;
         }
         let predicted_ms = self.estimate_read_ms(bytes);

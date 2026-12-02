@@ -1581,6 +1581,26 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         disk2.tier.cache.calibrated_write_bps().is_some(),
         "sustained write save must persist calibrated_write_bps"
     );
+    drop(disk2);
+
+    // Conversely, if write probe is degraded (e.g. NAND GC at 10 MiB/s) while read calibration
+    // was healthy (400 MB/s), concurrent readers must still clamp to 1.
+    let gc_seed = DirectProbeCache {
+        rate_bps: 10.0 * 1024.0 * 1024.0,
+        healthy: false,
+        ts: now_unix_secs(),
+        read_bps: Some(400_000_000.0),
+        read_samples: 2,
+        read_ts: now_unix_secs(),
+        ..slc_seed
+    };
+    write_probe_cache_record(&cache_dir, &gc_seed);
+    let disk3 = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+    assert_eq!(
+        disk3.tier.cache.max_concurrent_async_reads(),
+        1,
+        "degraded startup write probe must clamp concurrent readers to 1 even when prior read_bps was high"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]

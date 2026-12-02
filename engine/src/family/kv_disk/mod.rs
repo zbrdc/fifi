@@ -1794,7 +1794,9 @@ impl KvDisk {
         {
             return n.clamp(1, READ_WORKERS);
         }
-        let effective_rate = self.calibrated_read_bps.unwrap_or(self.probe_rate);
+        let effective_rate = self
+            .calibrated_read_bps
+            .map_or(self.probe_rate, |cal| cal.min(self.probe_rate));
         if !self.is_runtime_degraded() && effective_rate >= CONCURRENT_READ_RATE_FLOOR {
             DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS)
         } else {
