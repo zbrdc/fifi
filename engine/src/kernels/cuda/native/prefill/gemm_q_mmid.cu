@@ -576,3 +576,52 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+extern "C" int inference_cuda_gemm_q_codebook_mmid_tile(
+        int type, int rows, int n_experts, int total_cols, int m, int device) {
+    try {
+        if (rows <= 0 || n_experts <= 0 || total_cols <= 0 || m <= 0) {
+            return INFERENCE_CUDA_GEMM_Q_CB_TILE_INVALID;
+        }
+        if (device < 0 && cudaGetDevice(&device) != cudaSuccess) {
+            return INFERENCE_CUDA_GEMM_Q_CB_TILE_INVALID;
+        }
+        const bool compact = gemm_q_ampere::gemm_q_codebook_compact_enabled(device);
+        switch (type) {
+        case gguf::kIq2Xxs:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq2Xxs>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq2Xs:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq2Xs>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq3Xxs:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq3Xxs>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq3S:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq3S>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq2S:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq2S>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq4Xs:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq4Xs>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq4Nl:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq4Nl>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kQ2_0:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Q2_0>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq1S:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq1S>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kIq1M:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq1M>(
+                rows, n_experts, total_cols, m, compact));
+        default:
+            return INFERENCE_CUDA_GEMM_Q_CB_TILE_INVALID;
+        }
+    } catch (...) {
+        return INFERENCE_CUDA_GEMM_Q_CB_TILE_INVALID;
+    }
+}

@@ -210,6 +210,19 @@ int inference_cuda_gemm_q_quantize_gather(
 int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args *args,
                                void *stream, int *out_stage);
 
+/* Read-only effective tile query for grouped codebook MMID dispatch tests.
+ * Returns one of INFERENCE_CUDA_GEMM_Q_CB_TILE_* (0 if type is not a codebook format). */
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_INVALID 0
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_64X16 1
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_64X32 2
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_64X64 3
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_128X128 4
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_128X32_COMPACT 5
+#define INFERENCE_CUDA_GEMM_Q_CB_TILE_128X64_COMPACT 6
+
+int inference_cuda_gemm_q_codebook_mmid_tile(int type, int rows, int n_experts,
+                                             int total_cols, int m, int device);
+
 #ifdef __cplusplus
 }
 

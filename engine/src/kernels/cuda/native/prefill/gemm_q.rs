@@ -216,6 +216,16 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg(test)]
+    #[link_name = "inference_cuda_gemm_q_codebook_mmid_tile"]
+    fn gemm_q_codebook_mmid_tile_raw(
+        ty: c_int,
+        rows: c_int,
+        n_experts: c_int,
+        total_cols: c_int,
+        m: c_int,
+        device: c_int,
+    ) -> c_int;
 }
 
 /// Converted integers of one quantize call, checked by the safe wrapper.
@@ -730,4 +740,26 @@ pub(in crate::kernels::cuda) fn gemm_q_mmid_launch(
     // checks before enqueueing any kernel. `args` and `stream` stay live across the call.
     let status = unsafe { gemm_q_mmid_raw(&args, stream.as_ptr(), &mut stage) };
     checked(status, stage)
+}
+
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn gemm_q_codebook_mmid_tile(
+    ty: GemmQType,
+    rows: usize,
+    n_experts: usize,
+    total_cols: usize,
+    m: usize,
+) -> c_int {
+    // SAFETY: pure read-only dispatch query against the active CUDA device (`device = -1`);
+    // takes only integer arguments and never touches device memory or launches kernels.
+    unsafe {
+        gemm_q_codebook_mmid_tile_raw(
+            ty.ggml(),
+            rows as c_int,
+            n_experts as c_int,
+            total_cols as c_int,
+            m as c_int,
+            -1,
+        )
+    }
 }

@@ -2758,3 +2758,663 @@ fn gemm_q_q5k_scales_high_bits_tails_and_gemm_dq_parity() {
         );
     }
 }
+
+struct CompactDigest {
+    ty: GemmQType,
+    k: usize,
+    n: usize,
+    m: usize,
+    ne: usize,
+    hash: u64,
+}
+
+fn compute_codebook_compact_digests(verify_fp64: bool) -> Option<Vec<CompactDigest>> {
+    let (ctx, stream, _, _, _) =
+        open_ampere("gemm_q_codebook_mmid_compact_matches_rollback_bitwise_and_fp64")?;
+    const CANARY: usize = 256;
+    const POISON: u8 = 0xFF;
+
+    // Cover all four compact dispatch regimes plus fallback and edge cases:
+    //   - Regime 1 (m <= 16 / tc <= 8*ne -> 64x16)
+    //   - rows < 128 fallback guard (n = 96 -> legacy 64x16)
+    //   - Regime 2 (tc = 16*ne -> 128x32 1raw_2x) at n_steps = 1 (k = 256) and multi-step (k = 512)
+    //   - Regime 3 (tc = 32*ne -> 128x64 1raw_1x/1raw_2x) at n_steps = 1 (k = 256) and
+    //     n_steps = 3 (k = 768, back-to-back need_raw / cp_async_wait<1>() cycles) with
+    //     non-multiple-of-128 rows (n = 197) exercising both safe_bulk=true and safe_bulk=false
+    //   - Regime 4 (tc = 100*ne > 96*ne -> selective 128x64 vs 128x128)
+    //   - K=128 extras: n_steps = 1 (k = 128) on 128x32 and 128x64, plus odd n_steps = 3 (k = 384)
+    let k256_cases: &[(usize, usize, usize, usize, usize, usize, usize)] = &[
+        (16, 8, 2, 133, 256, 144, 4),
+        (64, 8, 2, 96, 256, 104, 4),
+        (64, 8, 2, 133, 256, 144, 4),
+        (64, 8, 2, 133, 512, 144, 4),
+        (128, 8, 2, 197, 256, 208, 4),
+        (128, 8, 2, 197, 768, 208, 4),
+        (200, 4, 2, 192, 512, 200, 4),
+    ];
+    let k128_extra: &[(usize, usize, usize, usize, usize, usize, usize)] = &[
+        (64, 8, 2, 140, 128, 148, 4),
+        (128, 8, 2, 140, 128, 148, 4),
+        (64, 4, 2, 140, 384, 148, 4),
+    ];
+    let all_types = [
+        GemmQType::Iq4Nl,
+        GemmQType::Q20,
+        GemmQType::Iq4Xs,
+        GemmQType::Iq3Xxs,
+        GemmQType::Iq3S,
+        GemmQType::Iq2Xxs,
+        GemmQType::Iq2Xs,
+        GemmQType::Iq2S,
+        GemmQType::Iq1S,
+        GemmQType::Iq1M,
+    ];
+
+    let mut digests = Vec::new();
+    for &ty in &all_types {
+        let is_k128 = matches!(ty, GemmQType::Iq4Nl | GemmQType::Q20);
+        let cases: Vec<_> = if is_k128 {
+            k256_cases
+                .iter()
+                .chain(k128_extra.iter())
+                .copied()
+                .collect()
+        } else {
+            k256_cases.to_vec()
+        };
+        for (ci, &(m, ne, top_k, n, k, ld, col_off)) in cases.iter().enumerate() {
+            let shape = GemmQIdsShape {
+                n_experts: ne,
+                m,
+                top_k,
+            };
+            let tc = shape.total_cols();
+            let row_stride = k + 16;
+            let seed_base = 0x7A00_0001u64 + (ty.ggml() as u64) * 1009 + (ci as u64) * 97;
+            let raw_ids = make_skewed_router_ids(shape, seed_base);
+            let (guarded_ids, _, _, _, _) = host_guard_and_sort(shape, &raw_ids);
+            let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&raw_ids));
+            let ids_g_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+            let ids_src1_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+            let ids_dst_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+            let bounds_buf = testkit::upload_filled(&ctx, 0xA5, (ne + 1) * 4);
+            let built = ctx
+                .gemm_q_build_ids(
+                    &stream,
+                    GemmQBuildIdsCall {
+                        shape,
+                        ids: ids_buf.range(0, tc * 4).expect("ids"),
+                        ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                        ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                        ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                        expert_bounds: bounds_buf.range(0, (ne + 1) * 4).expect("bounds"),
+                        status: None,
+                    },
+                )
+                .expect("build_ids");
+
+            let x = make_activations(m, k, row_stride, seed_base + 11);
+            let x_buf = testkit::upload_f32(&ctx, &x);
+            let y_need = gemm_q_grouped_act_bytes(k, tc).expect("grouped act bytes");
+            let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+            ctx.gemm_q_quantize_gather(
+                &stream,
+                &built,
+                GemmQQuantizeGatherCall {
+                    k,
+                    row_stride,
+                    x_div: top_k,
+                    src_rows: m,
+                    x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                    y: y_buf.range(0, y_need).expect("y"),
+                },
+            )
+            .expect("quantize_gather");
+
+            let one_e = ty.weight_bytes(n, k).expect("one expert bytes");
+            let expert_stride = one_e.next_multiple_of(16);
+            let mut w_stack = vec![0u8; (ne - 1) * expert_stride + one_e];
+            for e in 0..ne {
+                let w_e = make_weights(ty, n, k, seed_base + 31 + e as u64 * 17);
+                let off = e * expert_stride;
+                w_stack[off..off + one_e].copy_from_slice(&w_e);
+            }
+            let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+            let dst_total = tc * ld * 4;
+            let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+
+            ctx.gemm_q_mmid(
+                &stream,
+                &built,
+                GemmQMmidCall {
+                    ty,
+                    k,
+                    n,
+                    expert_stride,
+                    ld,
+                    col_off,
+                    w: w_buf.range(0, w_stack.len()).expect("w"),
+                    y: y_buf.range(0, y_need).expect("y"),
+                    dst: dst_buf.range(0, dst_total).expect("dst"),
+                    y_scale: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("compact mmid {ty:?} case {ci} failed: {e:?}"));
+            stream.synchronize().expect("sync");
+
+            let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+            assert!(
+                dst_bytes[dst_total..].iter().all(|&b| b == POISON),
+                "compact mmid {ty:?} case {ci}: dst canary corrupted"
+            );
+            let y_tail = testkit::read_bytes(&ctx, &y_buf, y_need + CANARY).split_off(y_need);
+            assert!(
+                y_tail.iter().all(|&b| b == POISON),
+                "compact mmid {ty:?} case {ci}: y canary corrupted"
+            );
+
+            let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut got = if verify_fp64 {
+                Vec::with_capacity(tc * n)
+            } else {
+                Vec::new()
+            };
+            for slot in 0..tc {
+                for i in 0..ld {
+                    let v = dst_f32[slot * ld + i];
+                    if (col_off..col_off + n).contains(&i) {
+                        assert!(
+                            v.is_finite(),
+                            "compact mmid {ty:?} case {ci}: non-finite dst[{slot}][{i}]={v}"
+                        );
+                        for b in v.to_bits().to_le_bytes() {
+                            hash ^= u64::from(b);
+                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                        if verify_fp64 {
+                            got.push(f64::from(v));
+                        }
+                    } else {
+                        assert_eq!(
+                            v.to_bits(),
+                            0xffff_ffff,
+                            "compact mmid {ty:?} case {ci}: wrote outside slice at dst[{slot}][{i}]"
+                        );
+                    }
+                }
+            }
+
+            if verify_fp64 {
+                let want = reference_mmid_fp64(
+                    ty,
+                    &w_stack,
+                    expert_stride,
+                    &x,
+                    row_stride,
+                    top_k,
+                    &guarded_ids,
+                    n,
+                    k,
+                    ne,
+                    None,
+                );
+                let err = energy_nmse(&got, &want);
+                assert!(
+                    err < 5e-4,
+                    "compact mmid {ty:?} case {ci} (k={k}, n={n}, m={m}, ne={ne}): FP64 NMSE {err:.3e} >= 5e-4"
+                );
+            }
+            digests.push(CompactDigest {
+                ty,
+                k,
+                n,
+                m,
+                ne,
+                hash,
+            });
+        }
+    }
+    Some(digests)
+}
+
+#[test]
+fn gemm_q_codebook_mmid_compact_matches_rollback_bitwise_and_fp64() {
+    const CHILD_FLAG: &str = "GEMM_Q_CB_COMPACT_ROLLBACK_CHILD";
+    const ROLLBACK_ENV: &str = "FIFI_CUDA_GEMM_Q_CODEBOOK_COMPACT";
+
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        let Some(digests) = compute_codebook_compact_digests(false) else {
+            return;
+        };
+        for d in digests {
+            println!(
+                "CB_COMPACT_DIGEST:{}:{}:{}:{}:{}:{:016x}",
+                d.ty.ggml(),
+                d.k,
+                d.n,
+                d.m,
+                d.ne,
+                d.hash
+            );
+        }
+        return;
+    }
+
+    let Some(parent_digests) = compute_codebook_compact_digests(true) else {
+        return;
+    };
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let test_path = format!(
+        "{}::gemm_q_codebook_mmid_compact_matches_rollback_bitwise_and_fp64",
+        module_path!()
+            .split_once("::")
+            .expect("crate-qualified module path")
+            .1
+    );
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([&test_path, "--exact", "--nocapture", "--test-threads=1"]);
+    cmd.env(CHILD_FLAG, "1");
+    // Always compare explicit compact (=1) against explicit legacy rollback (=0) regardless of
+    // whether the host card defaults compact on (sm_86) or off (sm_89 / other sm_80+).
+    if std::env::var(ROLLBACK_ENV).ok().as_deref() == Some("1") {
+        cmd.env(ROLLBACK_ENV, "0");
+    } else if std::env::var(ROLLBACK_ENV).ok().as_deref() == Some("0") {
+        cmd.env(ROLLBACK_ENV, "1");
+    } else {
+        let cc = CudaContext::new()
+            .expect("cuda context")
+            .device_attributes()
+            .expect("device attributes")
+            .compute_capability;
+        if cc == (8, 6) {
+            cmd.env(ROLLBACK_ENV, "0");
+        } else {
+            cmd.env(ROLLBACK_ENV, "1");
+        }
+    }
+    let output = cmd.output().expect("spawn compact rollback child");
+    assert!(
+        output.status.success(),
+        "compact rollback child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let child_digests: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with("CB_COMPACT_DIGEST:"))
+        .collect();
+    assert_eq!(
+        child_digests.len(),
+        parent_digests.len(),
+        "expected {} digests from compact rollback child, got {}:\n{stdout}",
+        parent_digests.len(),
+        child_digests.len()
+    );
+    for (d, &got_line) in parent_digests.iter().zip(&child_digests) {
+        let want_line = format!(
+            "CB_COMPACT_DIGEST:{}:{}:{}:{}:{}:{:016x}",
+            d.ty.ggml(),
+            d.k,
+            d.n,
+            d.m,
+            d.ne,
+            d.hash
+        );
+        assert_eq!(
+            got_line, want_line,
+            "codebook compact vs rollback=0 bitwise mismatch for {:?} k={} n={} m={} ne={}",
+            d.ty, d.k, d.n, d.m, d.ne
+        );
+    }
+}
+
+fn verify_effective_cb_dispatch_in_current_env(expect_compact: bool) {
+    use crate::kernels::cuda::native::prefill::gemm_q::gemm_q_codebook_mmid_tile;
+
+    const TILE_64X16: i32 = 1;
+    const TILE_64X32: i32 = 2;
+    const TILE_64X64: i32 = 3;
+    const TILE_128X128: i32 = 4;
+    const TILE_128X32_COMPACT: i32 = 5;
+    const TILE_128X64_COMPACT: i32 = 6;
+
+    let Some((ctx, stream, _fixup, _fixup_bytes, _sm)) =
+        open_ampere("gemm_q_codebook_compact_effective_dispatch_under_zero_overrides")
+    else {
+        return;
+    };
+    let cc = ctx
+        .device_attributes()
+        .expect("device attributes")
+        .compute_capability;
+
+    let promoted_all = [
+        GemmQType::Iq4Nl,
+        GemmQType::Q20,
+        GemmQType::Iq4Xs,
+        GemmQType::Iq3Xxs,
+        GemmQType::Iq3S,
+        GemmQType::Iq2Xxs,
+        GemmQType::Iq2Xs,
+    ];
+    let promoted_large_tc = [
+        GemmQType::Iq4Nl,
+        GemmQType::Q20,
+        GemmQType::Iq3Xxs,
+        GemmQType::Iq2Xxs,
+    ];
+    let large_lut_legacy = [GemmQType::Iq2S, GemmQType::Iq1S, GemmQType::Iq1M];
+
+    // 1. Quantization and matrix-geometry eligibility across all 10 codebook formats.
+    for &ty in &promoted_all {
+        // rows < 128 guard always retains legacy 64x64 (tc=48*ne > 32*ne, <= 96*ne).
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 96, 8, 384, 64),
+            TILE_64X64,
+            "{ty:?} rows<128 must keep legacy 64x64 (cc={cc:?}, compact={expect_compact})"
+        );
+        // m <= 16 small-token regime always uses 64x16.
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 32, 16),
+            TILE_64X16,
+            "{ty:?} m<=16 must use 64x16"
+        );
+        // Medium-small regime (m=32, tc=20*ne in (16*ne, 24*ne]): 128x32 compact vs legacy 64x32.
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 160, 32),
+            if expect_compact {
+                TILE_128X32_COMPACT
+            } else {
+                TILE_64X32
+            },
+            "{ty:?} m=32 tc=20*ne dispatch mismatch (cc={cc:?}, compact={expect_compact})"
+        );
+        // Exact crossover boundary tc == 24*ne (m=64, tc=192): compact selects 128x32,
+        // while legacy stays on 64x32 (tc <= 32*ne).
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 192, 64),
+            if expect_compact {
+                TILE_128X32_COMPACT
+            } else {
+                TILE_64X32
+            },
+            "{ty:?} exact tc==24*ne boundary dispatch mismatch (cc={cc:?}, compact={expect_compact})"
+        );
+        // Exact crossover boundary tc == 32*ne (m=64, tc=256): compact upgrades to 128x64
+        // (tc > 24*ne), while legacy and rows<128 stay on 64x32 (tc <= 32*ne).
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 96, 8, 256, 64),
+            TILE_64X32,
+            "{ty:?} rows<128 at exact tc==32*ne boundary must stay on legacy 64x32"
+        );
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 256, 64),
+            if expect_compact {
+                TILE_128X64_COMPACT
+            } else {
+                TILE_64X32
+            },
+            "{ty:?} exact tc==32*ne crossover dispatch mismatch (cc={cc:?}, compact={expect_compact})"
+        );
+        // Medium interior regime (m=64, tc=48*ne in (32*ne, 96*ne]): 128x64 compact vs legacy 64x64.
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 384, 64),
+            if expect_compact {
+                TILE_128X64_COMPACT
+            } else {
+                TILE_64X64
+            },
+            "{ty:?} m=64 tc=48*ne dispatch mismatch (cc={cc:?}, compact={expect_compact})"
+        );
+        // Large-tc regime (m=200, tc=100*ne > 96*ne): selective 128x64 vs 128x128.
+        let want_large = if expect_compact && promoted_large_tc.contains(&ty) {
+            TILE_128X64_COMPACT
+        } else {
+            TILE_128X128
+        };
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 4, 400, 200),
+            want_large,
+            "{ty:?} large-tc dispatch mismatch (cc={cc:?}, compact={expect_compact})"
+        );
+    }
+
+    // Large-LUT types (>= 8 KiB) must ALWAYS stay on legacy tiles even when compact is enabled.
+    for &ty in &large_lut_legacy {
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 160, 32),
+            TILE_64X32,
+            "{ty:?} large-LUT must never enter 128x32 compact"
+        );
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 256, 64),
+            TILE_64X32,
+            "{ty:?} large-LUT at exact tc==32*ne crossover must keep legacy 64x32"
+        );
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 8, 384, 64),
+            TILE_64X64,
+            "{ty:?} large-LUT must never enter 128x64 compact"
+        );
+        assert_eq!(
+            gemm_q_codebook_mmid_tile(ty, 192, 4, 400, 200),
+            TILE_128X128,
+            "{ty:?} large-LUT must keep 128x128 at large tc"
+        );
+    }
+
+    // Non-codebook type must report invalid (0).
+    assert_eq!(
+        gemm_q_codebook_mmid_tile(GemmQType::Q5K, 192, 8, 256, 64),
+        0
+    );
+
+    // 2. Under zero overrides, verify combined qualified defaults stay active with no silent
+    //    fallback and execute live grouped MMID across compact codebook, large-LUT fallback,
+    //    Q5_K, and NVFP4 on the same stream.
+    if std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK").is_none()
+        && std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK_COMPACT").is_none()
+    {
+        assert!(super::codebook_prefill_enabled());
+        assert!(super::q5k_prefill_enabled());
+        assert_eq!(super::sub256_prefill_enabled(&ctx), cc == (8, 6));
+
+        let (m, ne, top_k, n, k, ld) = (64usize, 4usize, 2usize, 144usize, 256usize, 152usize);
+        let shape = GemmQIdsShape {
+            n_experts: ne,
+            m,
+            top_k,
+        };
+        let tc = shape.total_cols();
+        let row_stride = k + 16;
+        let seed_base = 0x0D15_EA5Eu64;
+        let raw_ids = make_skewed_router_ids(shape, seed_base);
+        let (guarded_ids, _, _, _, _) = host_guard_and_sort(shape, &raw_ids);
+        let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&raw_ids));
+        let ids_g_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+        let ids_src1_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+        let ids_dst_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+        let bounds_buf = testkit::upload_filled(&ctx, 0xA5, (ne + 1) * 4);
+        let built = ctx
+            .gemm_q_build_ids(
+                &stream,
+                GemmQBuildIdsCall {
+                    shape,
+                    ids: ids_buf.range(0, tc * 4).expect("ids"),
+                    ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                    ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                    ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                    expert_bounds: bounds_buf.range(0, (ne + 1) * 4).expect("bounds"),
+                    status: None,
+                },
+            )
+            .expect("build_ids");
+
+        let x = make_activations(m, k, row_stride, seed_base + 11);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_grouped_act_bytes(k, tc).expect("grouped act bytes");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize_gather(
+            &stream,
+            &built,
+            GemmQQuantizeGatherCall {
+                k,
+                row_stride,
+                x_div: top_k,
+                src_rows: m,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .expect("quantize_gather");
+
+        for &ty in &[
+            GemmQType::Iq4Xs,
+            GemmQType::Iq3Xxs,
+            GemmQType::Iq2S,
+            GemmQType::Q5K,
+            GemmQType::Nvfp4,
+        ] {
+            let one_e = ty.weight_bytes(n, k).expect("one expert bytes");
+            let expert_stride = one_e.next_multiple_of(16);
+            let mut w_stack = vec![0u8; (ne - 1) * expert_stride + one_e];
+            for e in 0..ne {
+                let w_e = make_weights(
+                    ty,
+                    n,
+                    k,
+                    seed_base + 31 + (ty.ggml() as u64) * 97 + e as u64,
+                );
+                let off = e * expert_stride;
+                w_stack[off..off + one_e].copy_from_slice(&w_e);
+            }
+            let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+            let dst_total = tc * ld * 4;
+            let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+            ctx.gemm_q_mmid(
+                &stream,
+                &built,
+                GemmQMmidCall {
+                    ty,
+                    k,
+                    n,
+                    expert_stride,
+                    ld,
+                    col_off: 0,
+                    w: w_buf.range(0, w_stack.len()).expect("w"),
+                    y: y_buf.range(0, y_need).expect("y"),
+                    dst: dst_buf.range(0, dst_total).expect("dst"),
+                    y_scale: None,
+                },
+            )
+            .expect("zero-override combined gemm_q_mmid");
+            stream.synchronize().expect("sync");
+
+            let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total);
+            let dst_f32 = testkit::floats(&dst_bytes);
+            let mut got = Vec::with_capacity(tc * n);
+            for slot in 0..tc {
+                for i in 0..n {
+                    got.push(f64::from(dst_f32[slot * ld + i]));
+                }
+            }
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "non-finite output under zero-override dispatch for {ty:?}"
+            );
+            let want = reference_mmid_fp64(
+                ty,
+                &w_stack,
+                expert_stride,
+                &x,
+                row_stride,
+                top_k,
+                &guarded_ids,
+                n,
+                k,
+                ne,
+                None,
+            );
+            let err = energy_nmse(&got, &want);
+            assert!(
+                err < 5e-4,
+                "zero-override combined {ty:?} FP64 NMSE {err:.3e} >= 5e-4"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemm_q_codebook_compact_effective_dispatch_under_zero_overrides() {
+    const MODE_ENV: &str = "GEMM_Q_CB_COMPACT_DISPATCH_CHILD";
+    const SWITCH_ENV: &str = "FIFI_CUDA_GEMM_Q_CODEBOOK_COMPACT";
+
+    if let Ok(mode) = std::env::var(MODE_ENV) {
+        let Some((ctx, _, _, _, _)) =
+            open_ampere("gemm_q_codebook_compact_effective_dispatch_under_zero_overrides")
+        else {
+            return;
+        };
+        let cc = ctx
+            .device_attributes()
+            .expect("device attributes")
+            .compute_capability;
+        let expect_compact = match mode.as_str() {
+            "unset" => cc == (8, 6),
+            "rollback" => false,
+            "optin" => cc >= (8, 0),
+            other => panic!("unexpected dispatch mode: {other}"),
+        };
+        verify_effective_cb_dispatch_in_current_env(expect_compact);
+        return;
+    }
+
+    if open_ampere("gemm_q_codebook_compact_effective_dispatch_under_zero_overrides").is_none() {
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let test_path = format!(
+        "{}::gemm_q_codebook_compact_effective_dispatch_under_zero_overrides",
+        module_path!()
+            .split_once("::")
+            .expect("crate-qualified module path")
+            .1
+    );
+
+    for mode in ["unset", "rollback", "optin"] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([&test_path, "--exact", "--nocapture", "--test-threads=1"]);
+        // Strip every FIFI_* optimization switch from the child process environment first.
+        for (k, _) in std::env::vars_os() {
+            if let Some(s) = k.to_str()
+                && s.starts_with("FIFI_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env(MODE_ENV, mode);
+        match mode {
+            "unset" => {}
+            "rollback" => {
+                cmd.env(SWITCH_ENV, "0");
+            }
+            "optin" => {
+                cmd.env(SWITCH_ENV, "1");
+            }
+            _ => unreachable!(),
+        }
+        let output = cmd.output().expect("spawn dispatch child");
+        assert!(
+            output.status.success(),
+            "effective dispatch child mode={mode} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}

@@ -19,6 +19,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <type_traits>
 
 #include "prefill/gemm_q_common.cuh"
@@ -69,7 +70,10 @@ __host__ __device__ constexpr int cb_raw_stride() {
 }
 
 template <class T>
-__host__ __device__ constexpr int cb_raw_bufs(int BN) {
+__host__ __device__ constexpr int cb_raw_bufs(int BN, int RAW_BUFS_OVR = 0) {
+    if (RAW_BUFS_OVR > 0) {
+        return RAW_BUFS_OVR;
+    }
     return (cb_is_k128<T>() || BN <= 32) ? 2 : 1;
 }
 
@@ -78,16 +82,157 @@ __host__ __device__ constexpr int cb_swsc_bytes(int BM) {
     return BM * (cb_k32_scale<T>() ? 16 : 32);
 }
 
-template <class T, int BM, int BN>
+template <class T, int BM, int BN, int X_BUFS = 2, int RAW_BUFS_OVR = 0>
 __host__ __device__ constexpr size_t cb_smem_bytes() {
-    constexpr int RAW_BUFS  = cb_raw_bufs<T>(BN);
+    static_assert(X_BUFS == 1 || X_BUFS == 2, "X_BUFS must be 1 or 2");
+    constexpr int RAW_BUFS  = cb_raw_bufs<T>(BN, RAW_BUFS_OVR);
     constexpr int RAW_STAGE = BM * cb_raw_stride<T>();
     constexpr int W_BYTES   = RAW_BUFS * RAW_STAGE + BM * 128 + cb_swsc_bytes<T>(BM);
-    constexpr int X_BYTES   = 2 * (BN * 128 + 4 * BN * static_cast<int>(sizeof(float)));
+    constexpr int X_BYTES   = X_BUFS * (BN * 128 + 4 * BN * static_cast<int>(sizeof(float)));
     constexpr int TAB_BYTES = T::kTabWords * 4;
     constexpr size_t main_b = static_cast<size_t>(W_BYTES + X_BYTES + TAB_BYTES);
     constexpr size_t epi_b  = static_cast<size_t>(BM) * static_cast<size_t>(BN) * sizeof(float);
     return (main_b > epi_b) ? main_b : epi_b;
+}
+
+/* Compact 2-CTA/SM grouped codebook tiles (<= 49,168 B dynamic + ~268 B static + 1,024 B CUDA
+ * reserved -> <= 50,560 B allocated <= 51,200 B = 100 KiB / 2, fitting 2 co-resident CTAs per SM
+ * on sm_86/sm_89/sm_120 and sm_80/sm_87/sm_90):
+ *   - K=128 types (IQ4_NL, Q2_0): 1 raw + 2 X buffers for both 128x64 and 128x32.
+ *   - K=256 types with <= 4 KiB LUT (IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS):
+ *     1 raw + 1 X buffer for 128x64, 1 raw + 2 X buffers for 128x32.
+ *   - Large-LUT types (IQ2_S 8 KiB, IQ1_S/IQ1_M 16 KiB) stay on legacy tiles (1 CTA/SM otherwise). */
+template <class T>
+__host__ __device__ constexpr int cb_compact_x_bufs_64() {
+    return cb_is_k128<T>() ? 2 : 1;
+}
+
+template <class T>
+__host__ __device__ constexpr bool cb_compact_fits_2cta() {
+    constexpr size_t kMaxCompactDynSmem = 49168u;
+    return cb_smem_bytes<T, 128, 64, cb_compact_x_bufs_64<T>(), 1>() <= kMaxCompactDynSmem &&
+           cb_smem_bytes<T, 128, 32, 2, 1>() <= kMaxCompactDynSmem;
+}
+
+/* At large tokens/expert (tc > 96 * ne, m > 64), 128x64 (2 CTAs/SM) beats 128x128 on
+ * IQ4_NL/Q2_0/IQ3_XXS/IQ2_XXS; IQ3_S/IQ2_XS/IQ4_XS keep legacy 128x128 to avoid regressions. */
+template <class T>
+__host__ __device__ constexpr bool cb_compact_wins_large_tc() {
+    return std::is_same_v<T, gguf::Iq4Nl> || std::is_same_v<T, gguf::Q2_0> ||
+           std::is_same_v<T, gguf::Iq3Xxs> || std::is_same_v<T, gguf::Iq2Xxs>;
+}
+
+static_assert(cb_compact_fits_2cta<gguf::Iq4Nl>() && cb_compact_fits_2cta<gguf::Q2_0>() &&
+              cb_compact_fits_2cta<gguf::Iq4Xs>() && cb_compact_fits_2cta<gguf::Iq3Xxs>() &&
+              cb_compact_fits_2cta<gguf::Iq3S>() && cb_compact_fits_2cta<gguf::Iq2Xxs>() &&
+              cb_compact_fits_2cta<gguf::Iq2Xs>(),
+              "compact 128x64/128x32 tiles must fit 2 CTAs/SM for <= 4 KiB LUT codebook types");
+static_assert(!cb_compact_fits_2cta<gguf::Iq2S>() && !cb_compact_fits_2cta<gguf::Iq1S>() &&
+              !cb_compact_fits_2cta<gguf::Iq1M>(),
+              "large-LUT codebook types (>= 8 KiB) must stay on legacy tiles");
+
+/* Effective grouped codebook MMID tile selector code (shared by launch_codebook_mmid and
+ * the test dispatch query inference_cuda_gemm_q_codebook_mmid_tile). */
+enum CbMmidTileCode : int {
+    kCbTileInvalid = 0,
+    kCbTile64x16 = 1,
+    kCbTile64x32 = 2,
+    kCbTile64x64 = 3,
+    kCbTile128x128 = 4,
+    kCbTile128x32Compact = 5,
+    kCbTile128x64Compact = 6,
+};
+
+/* Capability-aware tri-state policy for compact 2-CTA/SM grouped codebook tiles:
+ *   cc_major < 8 -> always false (explicit opt-in never bypasses architecture compatibility)
+ *   "0"          -> explicit rollback to legacy 64x16/64x32/64x64/128x128 tiles everywhere
+ *   "1"          -> explicit opt-in on any Ampere+ card (sm_80+)
+ *   unset/other  -> automatically enabled on qualified sm_86 hardware; other sm_80+ cards
+ *                   keep legacy tiles until live serving performance is qualified.
+ * Read once per process per device. Bitwise identical to legacy tiles. */
+constexpr bool gemm_q_codebook_compact_selected(const char *value, int cc_major, int cc_minor) {
+    if (cc_major < 8) return false;
+    if (value != nullptr && value[0] == '0' && value[1] == '\0') return false;
+    if (value != nullptr && value[0] == '1' && value[1] == '\0') return true;
+    return cc_major == 8 && cc_minor == 6;
+}
+
+static_assert(gemm_q_codebook_compact_selected(nullptr, 8, 6),
+              "compact codebook default on qualified sm_86");
+static_assert(gemm_q_codebook_compact_selected("", 8, 6),
+              "compact codebook empty string keeps sm_86 default");
+static_assert(gemm_q_codebook_compact_selected("bogus", 8, 6),
+              "compact codebook unknown string keeps sm_86 default");
+static_assert(!gemm_q_codebook_compact_selected("0", 8, 6),
+              "compact codebook explicit rollback on sm_86");
+static_assert(gemm_q_codebook_compact_selected("1", 8, 6),
+              "compact codebook explicit opt-in on sm_86");
+static_assert(!gemm_q_codebook_compact_selected(nullptr, 8, 9),
+              "compact codebook stays opt-in on sm_89 until live serving qualification");
+static_assert(gemm_q_codebook_compact_selected("1", 8, 9),
+              "compact codebook explicit opt-in on sm_89");
+static_assert(!gemm_q_codebook_compact_selected("0", 8, 9),
+              "compact codebook explicit rollback on sm_89");
+static_assert(!gemm_q_codebook_compact_selected(nullptr, 8, 0),
+              "compact codebook stays opt-in on sm_80");
+static_assert(gemm_q_codebook_compact_selected("1", 8, 0),
+              "compact codebook explicit opt-in on sm_80");
+static_assert(!gemm_q_codebook_compact_selected(nullptr, 9, 0),
+              "compact codebook stays opt-in on sm_90");
+static_assert(!gemm_q_codebook_compact_selected(nullptr, 7, 5),
+              "compact codebook stays off on sm_75");
+static_assert(!gemm_q_codebook_compact_selected("1", 7, 5),
+              "compact codebook explicit =1 never bypasses sm_80+ requirement");
+
+inline bool gemm_q_codebook_compact_enabled(int device) {
+    static std::atomic<int> cached[64]{};
+    const bool trackable = (device >= 0 && device < 64);
+    if (trackable) {
+        const int state = cached[device].load(std::memory_order_acquire);
+        if (state != 0) {
+            return state == 2;
+        }
+    }
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        return false;
+    }
+    const bool enabled = gemm_q_codebook_compact_selected(
+        std::getenv("FIFI_CUDA_GEMM_Q_CODEBOOK_COMPACT"), major, minor);
+    if (trackable) {
+        cached[device].store(enabled ? 2 : 1, std::memory_order_release);
+    }
+    return enabled;
+}
+
+template <class T>
+constexpr CbMmidTileCode cb_select_mmid_tile(
+        int rows, int n_experts, int total_cols, int m, bool compact_enabled) {
+    const int64_t tc = static_cast<int64_t>(total_cols);
+    const int64_t ne = static_cast<int64_t>(n_experts);
+    if constexpr (cb_compact_fits_2cta<T>()) {
+        if (rows >= 128 && compact_enabled) {
+            if (m <= 16 || tc <= 8LL * ne) {
+                return kCbTile64x16;
+            } else if (m <= 32 || tc <= 24LL * ne) {
+                return kCbTile128x32Compact;
+            } else if (m <= 64 || tc <= 96LL * ne || cb_compact_wins_large_tc<T>()) {
+                return kCbTile128x64Compact;
+            } else {
+                return kCbTile128x128;
+            }
+        }
+    }
+    if (m <= 16 || tc <= 16LL * ne) {
+        return kCbTile64x16;
+    } else if (m <= 32 || tc <= 32LL * ne) {
+        return kCbTile64x32;
+    } else if (m <= 64 || tc <= 96LL * ne) {
+        return kCbTile64x64;
+    } else {
+        return kCbTile128x128;
+    }
 }
 
 __device__ __forceinline__ int cb_swiz_word_idx(int row, int widx) {
@@ -221,7 +366,8 @@ __device__ __forceinline__ void unpack_w_cb_half(
     }
 }
 
-template <class T, int BM, int BN, int WARPS_M, int WARPS_N, bool GROUPED>
+template <class T, int BM, int BN, int WARPS_M, int WARPS_N, bool GROUPED,
+          int X_BUFS = 2, int RAW_BUFS_OVR = 0>
 __device__ __forceinline__ void process_codebook_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -235,27 +381,32 @@ __device__ __forceinline__ void process_codebook_tile(
         int n_steps_total,
         int tile_m, int tile_n,
         int step_start, int step_end) {
+    static_assert(X_BUFS == 1 || X_BUFS == 2, "X_BUFS must be 1 or 2");
     constexpr int WM        = BM / WARPS_M;
     constexpr int WN        = BN / WARPS_N;
     constexpr int M_TILES   = WM / 16;
     constexpr int N_TILES   = WN / 8;
-    constexpr int K32_N_GRP = (N_TILES >= 8) ? 4 : N_TILES;
-    constexpr int K16_N_GRP = (N_TILES >= 8) ? 2 : N_TILES;
+    constexpr bool COMPACT_TILE = (BM == 128 && BN <= 64);
+    constexpr int K32_N_GRP = COMPACT_TILE ? 1 : ((N_TILES >= 8) ? 4 : N_TILES);
+    constexpr int K16_N_GRP = COMPACT_TILE ? ((N_TILES >= 2) ? 2 : 1) : ((N_TILES >= 8) ? 2 : N_TILES);
+    static_assert(N_TILES % K32_N_GRP == 0 && N_TILES % K16_N_GRP == 0,
+                  "MMA N-group size must divide N_TILES evenly");
 
-    constexpr int RAW_BUFS    = cb_raw_bufs<T>(BN);
+    constexpr int RAW_BUFS    = cb_raw_bufs<T>(BN, RAW_BUFS_OVR);
+    static_assert(RAW_BUFS == 1 || RAW_BUFS == 2, "RAW_BUFS must be 1 or 2");
     constexpr int RAW_STAGE   = BM * cb_raw_stride<T>();
     constexpr int UNPACK_BASE = RAW_BUFS * RAW_STAGE;
     constexpr int XQ_STAGE    = BN * 128;
     constexpr int XD_STAGE    = 4 * BN * static_cast<int>(sizeof(float));
     constexpr int XQ_BASE     = UNPACK_BASE + BM * 128 + cb_swsc_bytes<T>(BM);
-    constexpr int XD_BASE     = XQ_BASE + 2 * XQ_STAGE;
-    constexpr int TAB_BASE    = XD_BASE + 2 * XD_STAGE;
+    constexpr int XD_BASE     = XQ_BASE + X_BUFS * XQ_STAGE;
+    constexpr int TAB_BASE    = XD_BASE + X_BUFS * XD_STAGE;
 
-    auto sraw_ptr = [&](int b) -> uint8_t * { return smem + b * RAW_STAGE; };
+    auto sraw_ptr = [&](int b) -> uint8_t * { return smem + (RAW_BUFS == 2 ? b * RAW_STAGE : 0); };
     uint8_t *swq  = smem + UNPACK_BASE;
     float   *swsc = reinterpret_cast<float *>(smem + UNPACK_BASE + BM * 128);
-    auto sxq_ptr  = [&](int b) -> uint8_t * { return smem + XQ_BASE + b * XQ_STAGE; };
-    auto sxd_ptr  = [&](int b) -> float *   { return reinterpret_cast<float *>(smem + XD_BASE + b * XD_STAGE); };
+    auto sxq_ptr  = [&](int b) -> uint8_t * { return smem + XQ_BASE + (X_BUFS == 2 ? b * XQ_STAGE : 0); };
+    auto sxd_ptr  = [&](int b) -> float *   { return reinterpret_cast<float *>(smem + XD_BASE + (X_BUFS == 2 ? b * XD_STAGE : 0)); };
     uint32_t *stab = reinterpret_cast<uint32_t *>(smem + TAB_BASE);
 
     const int tx = static_cast<int>(threadIdx.x);
@@ -404,7 +555,51 @@ __device__ __forceinline__ void process_codebook_tile(
 
     const uint32_t w_align = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w) & 15u);
 
-    if constexpr (cb_is_k128<T>()) {
+    if constexpr (X_BUFS == 1) {
+        static_assert(RAW_BUFS == 1, "single-buffered X path requires RAW_BUFS == 1");
+        const int kh_start = cb_is_k128<T>() ? step_start : (step_start * 2);
+        const int kh_end   = cb_is_k128<T>() ? step_end   : (step_end * 2);
+        issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, tx);
+        issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
+                                         kh_start, tile_n, col_end, x_cols, x_cols_pad, tx);
+        cp_async_commit();
+        cp_async_wait<0>();
+        __syncthreads();
+        unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                stab, w_align, step_start, 0, tile_m, rows, n_steps_total, tx);
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int kh = kh_start; kh < kh_end; ++kh) {
+            const int kh_n = kh + 1;
+            const bool has_next = kh_n < kh_end;
+            const bool need_raw = cb_is_k128<T>() || ((kh_n & 1) == 0);
+            if (has_next && need_raw) {
+                const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
+                issue_w_cb_raw<T, BM>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, tx);
+                cp_async_commit();
+            }
+            run_half(swq, swsc, sxq_ptr(0), sxd_ptr(0));
+            if (has_next) {
+                __syncthreads();
+                issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
+                                                 kh_n, tile_n, col_end, x_cols, x_cols_pad, tx);
+                cp_async_commit();
+                if (need_raw) {
+                    /* Wait for earlier raw-weight group while X async copy stays in flight. */
+                    cp_async_wait<1>();
+                    __syncthreads();
+                }
+                const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
+                const int w_half = cb_is_k128<T>() ? 0 : (kh_n & 1);
+                unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                        stab, w_align, w_step, w_half, tile_m, rows,
+                                        n_steps_total, tx);
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+        }
+    } else if constexpr (cb_is_k128<T>() && RAW_BUFS == 2) {
         issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, tx);
         issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
                                          step_start, tile_n, col_end, x_cols, x_cols_pad, tx);
@@ -436,7 +631,7 @@ __device__ __forceinline__ void process_codebook_tile(
                 __syncthreads();
             }
         }
-    } else if constexpr (BN <= 32) {
+    } else if constexpr (!cb_is_k128<T>() && BN <= 32 && RAW_BUFS == 2) {
         issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, tx);
         issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
                                          step_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
@@ -483,8 +678,8 @@ __device__ __forceinline__ void process_codebook_tile(
             }
         }
     } else {
-        const int kh_start = step_start * 2;
-        const int kh_end   = step_end * 2;
+        const int kh_start = cb_is_k128<T>() ? step_start : (step_start * 2);
+        const int kh_end   = cb_is_k128<T>() ? step_end   : (step_end * 2);
         issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, tx);
         issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
                                          kh_start, tile_n, col_end, x_cols, x_cols_pad, tx);
@@ -502,8 +697,9 @@ __device__ __forceinline__ void process_codebook_tile(
             const int kh_n = kh + 1;
             const bool has_next = kh_n < kh_end;
             if (has_next) {
-                if ((kh_n & 1) == 0) {
-                    issue_w_cb_raw<T, BM>(sraw_ptr(0), w, kh_n >> 1, tile_m, rows, n_steps_total, tx);
+                if (cb_is_k128<T>() || (kh_n & 1) == 0) {
+                    const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
+                    issue_w_cb_raw<T, BM>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, tx);
                 }
                 issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds,
                                                  kh_n, tile_n, col_end, x_cols, x_cols_pad, tx);
@@ -513,8 +709,10 @@ __device__ __forceinline__ void process_codebook_tile(
             if (has_next) {
                 cp_async_wait<0>();
                 __syncthreads();
+                const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
+                const int w_half = cb_is_k128<T>() ? 0 : (kh_n & 1);
                 unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
-                                        stab, w_align, kh_n >> 1, kh_n & 1, tile_m, rows,
+                                        stab, w_align, w_step, w_half, tile_m, rows,
                                         n_steps_total, tx);
                 __syncthreads();
             }
@@ -674,7 +872,8 @@ inline cudaError_t launch_codebook_dense(
 #endif  // GEMM_Q_DEFINE_DENSE_HELPERS
 
 #ifdef GEMM_Q_DEFINE_MMID_HELPERS
-template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          int X_BUFS = 2, int RAW_BUFS_OVR = 0>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_codebook_mmid_kernel(
         const uint8_t * __restrict__ w,
@@ -699,7 +898,7 @@ gemm_q_codebook_mmid_kernel(
 
     const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
     const int n_steps = cb_is_k128<T>() ? (k >> 7) : (k >> 8);
-    process_codebook_tile<T, BM, BN, WARPS_M, WARPS_N, true>(
+    process_codebook_tile<T, BM, BN, WARPS_M, WARPS_N, true, X_BUFS, RAW_BUFS_OVR>(
         smem, w_expert, x_qs, x_ds, dst, ids_dst, s_dst_col, tab,
         rows, grp[2], total_cols, total_cols_pad, ld, n_steps,
         tm * BM, grp[1], 0, n_steps);
@@ -710,17 +909,18 @@ gemm_q_codebook_mmid_kernel(
 #endif
 }
 
-template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          int X_BUFS = 2, int RAW_BUFS_OVR = 0>
 inline cudaError_t launch_cb_mmid_tile(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         const int *ids_dst, const int *expert_bounds, float *dst,
         const gguf::Tab<T::kTabWords> &tab,
         size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
         int device, cudaStream_t stream) {
-    constexpr size_t smem = cb_smem_bytes<T, BM, BN>();
+    constexpr size_t smem = cb_smem_bytes<T, BM, BN, X_BUFS, RAW_BUFS_OVR>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_codebook_mmid_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>,
+        gemm_q_codebook_mmid_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, X_BUFS, RAW_BUFS_OVR>,
         smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -730,7 +930,7 @@ inline cudaError_t launch_cb_mmid_tile(
     const int64_t active_experts = (total_cols < n_experts) ? total_cols : n_experts;
     const int64_t max_col_tiles = ceil_div_i64(total_cols, BN) + active_experts;
     const int64_t total_blocks = tiles_m * max_col_tiles;
-    gemm_q_codebook_mmid_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+    gemm_q_codebook_mmid_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, X_BUFS, RAW_BUFS_OVR>
         <<<static_cast<unsigned>(total_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
             rows, k, n_experts, total_cols, total_cols_pad, ld, static_cast<int>(tiles_m));
@@ -753,24 +953,42 @@ inline cudaError_t launch_codebook_mmid(
         return cudaErrorInvalidValue;
     }
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
-    const int64_t tc = static_cast<int64_t>(total_cols);
-    const int64_t ne = static_cast<int64_t>(n_experts);
-    if (m <= 16 || tc <= 16LL * ne) {
+    const CbMmidTileCode tile = cb_select_mmid_tile<T>(
+        rows, n_experts, total_cols, m, gemm_q_codebook_compact_enabled(device));
+    switch (tile) {
+    case kCbTile64x16:
         return launch_cb_mmid_tile<T, 64, 16, 4, 2, 2>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
-    } else if (m <= 32 || tc <= 32LL * ne) {
+    case kCbTile64x32:
         return launch_cb_mmid_tile<T, 64, 32, 4, 2, 2>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
-    } else if (m <= 64 || tc <= 96LL * ne) {
+    case kCbTile64x64:
         return launch_cb_mmid_tile<T, 64, 64, 4, 2, 2>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
-    } else {
+    case kCbTile128x128:
         return launch_cb_mmid_tile<T, 128, 128, 4, 2, 1>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
+    case kCbTile128x32Compact:
+        if constexpr (cb_compact_fits_2cta<T>()) {
+            return launch_cb_mmid_tile<T, 128, 32, 4, 2, 2, 2, 1>(
+                wb, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
+                rows, k, n_experts, total_cols, ld, device, stream);
+        }
+        return cudaErrorInvalidValue;
+    case kCbTile128x64Compact:
+        if constexpr (cb_compact_fits_2cta<T>()) {
+            constexpr int X64 = cb_compact_x_bufs_64<T>();
+            return launch_cb_mmid_tile<T, 128, 64, 4, 2, 2, X64, 1>(
+                wb, x_qs, x_ds, ids_dst, expert_bounds, dst, tab, expert_stride,
+                rows, k, n_experts, total_cols, ld, device, stream);
+        }
+        return cudaErrorInvalidValue;
+    default:
+        return cudaErrorInvalidValue;
     }
 }
 #endif  // GEMM_Q_DEFINE_MMID_HELPERS
