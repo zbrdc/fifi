@@ -111,8 +111,20 @@ const DEFAULT_PROBE_DEGRADED_COOLDOWN_SECS: u64 = 60;
 const PROBE_SECTOR_WARN_MS_VAR: &str = "FIFI_KV_CACHE_SECTOR_WARN_MS";
 /// Experimental starting threshold (ms) for single-sector O_DIRECT verification latency before
 /// invalidating a healthy cached probe and re-measuring live storage. Override with
-/// `FIFI_KV_CACHE_SECTOR_WARN_MS` (`0` disables latency-triggered re-probing).
+/// `FIFI_KV_CACHE_SECTOR_WARN_MS` (`0` disables absolute latency-triggered re-probing).
 const DEFAULT_PROBE_SECTOR_WARN_MS: f64 = 50.0;
+const PROBE_SECTOR_REL_MULT_VAR: &str = "FIFI_KV_CACHE_SECTOR_REL_MULT";
+/// Experimental multiplier above the drive's persisted healthy sector-verify baseline EWMA
+/// before flagging relative storage contention (`0` disables relative contention detection).
+const DEFAULT_PROBE_SECTOR_REL_MULT: f64 = 10.0;
+const PROBE_SECTOR_REL_FLOOR_MS_VAR: &str = "FIFI_KV_CACHE_SECTOR_REL_FLOOR_MS";
+/// Minimum latency floor (ms) for relative sector-verify contention detection so sub-millisecond
+/// NVMe jitter never causes false positives (`max(floor, baseline * mult)`).
+const DEFAULT_PROBE_SECTOR_REL_FLOOR_MS: f64 = 5.0;
+/// EWMA smoothing factor for the persisted healthy single-sector verification latency baseline.
+const SECTOR_BASELINE_EWMA_ALPHA: f64 = 0.25;
+/// Minimum healthy sector-verify samples required before relative contention detection arms.
+const SECTOR_BASELINE_MIN_SAMPLES: u32 = 2;
 const PROBE_CACHE_VERSION: u32 = 3;
 /// Minimum sustained save payload (4 MiB) before persisting observed write throughput into the
 /// device profile, so tiny metadata/test saves do not skew sustained write calibration.
@@ -703,7 +715,9 @@ fn probe_direct_io_cached(dir: &Path) -> Result<ProbeOutcome, String> {
         from_cache: false,
         healthy: rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
         sector_verify_ms: None,
+        sector_baseline_ms: None,
         slow_reprobe: false,
+        contention_reason: None,
         calibrated_read_bps: None,
         calibrated_write_bps: None,
         degraded_streak: 0,
@@ -739,9 +753,15 @@ struct DirectProbeCache {
     /// Consecutive degraded reads carried across short-lived residency workers.
     #[serde(default)]
     degraded_streak: u32,
-    /// Unix timestamp (seconds) of the latest degradation event (0 = none).
+    /// Unix timestamp (seconds) of the latest degradation/contention event (0 = none).
     #[serde(default)]
     degraded_ts: u64,
+    /// Persisted healthy single-sector O_DIRECT verification latency EWMA (ms).
+    #[serde(default)]
+    sector_baseline_ms: Option<f64>,
+    /// Number of healthy single-sector verification samples folded into `sector_baseline_ms`.
+    #[serde(default)]
+    sector_samples: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -750,10 +770,20 @@ struct ProbeOutcome {
     from_cache: bool,
     healthy: bool,
     sector_verify_ms: Option<f64>,
+    sector_baseline_ms: Option<f64>,
     slow_reprobe: bool,
+    contention_reason: Option<&'static str>,
     calibrated_read_bps: Option<f64>,
     calibrated_write_bps: Option<f64>,
     degraded_streak: u32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[derive(Clone, Copy, Debug)]
+struct SectorContentionConfig {
+    warn_ms: f64,
+    rel_mult: f64,
+    rel_floor_ms: f64,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -779,6 +809,33 @@ fn probe_sector_warn_ms() -> f64 {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(DEFAULT_PROBE_SECTOR_WARN_MS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_sector_rel_mult() -> f64 {
+    std::env::var(PROBE_SECTOR_REL_MULT_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_PROBE_SECTOR_REL_MULT)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_sector_rel_floor_ms() -> f64 {
+    std::env::var(PROBE_SECTOR_REL_FLOOR_MS_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_PROBE_SECTOR_REL_FLOOR_MS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn probe_sector_contention_config() -> SectorContentionConfig {
+    SectorContentionConfig {
+        warn_ms: probe_sector_warn_ms(),
+        rel_mult: probe_sector_rel_mult(),
+        rel_floor_ms: probe_sector_rel_floor_ms(),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -889,44 +946,59 @@ fn write_probe_cache(
     healthy: bool,
     now_secs: u64,
     ttl_secs: u64,
+    degraded_ts: u64,
     prior: Option<&DirectProbeCache>,
 ) {
     let Some((dev, ino)) = dir_dev_ino(dir) else {
         return;
     };
-    // Preserve fresh observed read/write calibration from the same device+inode across probe
-    // refreshes so a fresh synthetic write probe never erases learned real-workload throughput.
-    let (read_bps, read_samples, read_ts, write_bps, write_samples, write_ts, degraded_streak) =
-        match prior {
-            Some(p) if p.dev == dev && p.ino == ino => (
-                fresh_calibrated_rate(p.read_bps, p.read_samples, p.read_ts, now_secs, ttl_secs),
-                if fresh_calibrated_rate(p.read_bps, p.read_samples, p.read_ts, now_secs, ttl_secs)
-                    .is_some()
-                {
+    // Preserve fresh observed read/write calibration and healthy sector baseline from the same
+    // device+inode across probe refreshes so a fresh write probe never erases learned behavior.
+    let (
+        read_bps,
+        read_samples,
+        read_ts,
+        write_bps,
+        write_samples,
+        write_ts,
+        degraded_streak,
+        sector_baseline_ms,
+        sector_samples,
+    ) = match prior {
+        Some(p) if p.dev == dev && p.ino == ino => {
+            let fresh_read =
+                fresh_calibrated_rate(p.read_bps, p.read_samples, p.read_ts, now_secs, ttl_secs);
+            let fresh_write =
+                fresh_calibrated_rate(p.write_bps, p.write_samples, p.write_ts, now_secs, ttl_secs);
+            let baseline = p
+                .sector_baseline_ms
+                .filter(|b| b.is_finite() && *b > 0.0 && p.sector_samples > 0);
+            (
+                fresh_read,
+                if fresh_read.is_some() {
                     p.read_samples
                 } else {
                     0
                 },
                 p.read_ts,
-                fresh_calibrated_rate(p.write_bps, p.write_samples, p.write_ts, now_secs, ttl_secs),
-                if fresh_calibrated_rate(
-                    p.write_bps,
-                    p.write_samples,
-                    p.write_ts,
-                    now_secs,
-                    ttl_secs,
-                )
-                .is_some()
-                {
+                fresh_write,
+                if fresh_write.is_some() {
                     p.write_samples
                 } else {
                     0
                 },
                 p.write_ts,
                 if healthy { 0 } else { p.degraded_streak },
-            ),
-            _ => (None, 0, 0, None, 0, 0, 0),
-        };
+                baseline,
+                if baseline.is_some() {
+                    p.sector_samples
+                } else {
+                    0
+                },
+            )
+        }
+        _ => (None, 0, 0, None, 0, 0, 0, None, 0),
+    };
     let payload = DirectProbeCache {
         v: PROBE_CACHE_VERSION,
         dev,
@@ -941,7 +1013,9 @@ fn write_probe_cache(
         write_samples,
         write_ts,
         degraded_streak,
-        degraded_ts: if healthy { 0 } else { now_secs },
+        degraded_ts,
+        sector_baseline_ms,
+        sector_samples,
     };
     write_probe_cache_record(dir, &payload);
 }
@@ -1046,7 +1120,7 @@ fn probe_direct_io_cached(dir: &Path) -> Result<ProbeOutcome, String> {
         now_unix_secs(),
         probe_cache_ttl_secs(),
         probe_degraded_cooldown_secs(),
-        probe_sector_warn_ms(),
+        probe_sector_contention_config(),
     )?;
     if let Some(began) = began {
         let r = |v: f64| (v * 100.0).round() / 100.0;
@@ -1060,7 +1134,9 @@ fn probe_direct_io_cached(dir: &Path) -> Result<ProbeOutcome, String> {
                 "calibrated_read_mb_s": outcome.calibrated_read_bps.map(|b| r(b / 1e6)),
                 "calibrated_write_mb_s": outcome.calibrated_write_bps.map(|b| r(b / 1e6)),
                 "sector_verify_ms": outcome.sector_verify_ms.map(r),
+                "sector_baseline_ms": outcome.sector_baseline_ms.map(r),
                 "slow_reprobe": outcome.slow_reprobe,
+                "contention_reason": outcome.contention_reason,
                 "elapsed_ms": r(began.elapsed().as_secs_f64() * 1000.0),
             })
         );
@@ -1074,14 +1150,14 @@ fn probe_direct_io_with(
     now_secs: u64,
     ttl_secs: u64,
     degraded_cooldown_secs: u64,
-    sector_warn_ms: f64,
+    sector_cfg: SectorContentionConfig,
 ) -> Result<ProbeOutcome, String> {
     probe_direct_io_core(
         dir,
         now_secs,
         ttl_secs,
         degraded_cooldown_secs,
-        sector_warn_ms,
+        sector_cfg,
         verify_direct_io_sector,
         probe_direct_io,
     )
@@ -1093,23 +1169,58 @@ fn probe_direct_io_core(
     now_secs: u64,
     ttl_secs: u64,
     degraded_cooldown_secs: u64,
-    sector_warn_ms: f64,
+    sector_cfg: SectorContentionConfig,
     sector_check: impl Fn(&Path) -> Result<f64, String>,
     full_probe: impl Fn(&Path) -> Result<f64, String>,
 ) -> Result<ProbeOutcome, String> {
     let prior_raw = (ttl_secs > 0).then(|| read_probe_cache_raw(dir)).flatten();
     let mut sector_verify_ms = None;
     let mut slow_reprobe = false;
-    if let Some(cached) = read_probe_cache(dir, now_secs, ttl_secs, degraded_cooldown_secs) {
+    let mut contention_reason: Option<&'static str> = None;
+    if let Some(mut cached) = read_probe_cache(dir, now_secs, ttl_secs, degraded_cooldown_secs) {
         match sector_check(dir) {
             Ok(ms) => {
                 sector_verify_ms = Some(ms);
-                if cached.healthy && sector_warn_ms > 0.0 && ms >= sector_warn_ms {
-                    // Healthy seed showed unexpectedly high sector latency: re-measure live
-                    // storage. Degraded entries stay on their bounded cooldown to avoid probe
-                    // storms under sustained contention.
+                let abs_slow = sector_cfg.warn_ms > 0.0 && ms >= sector_cfg.warn_ms;
+                let rel_slow = !abs_slow
+                    && cached.sector_samples >= SECTOR_BASELINE_MIN_SAMPLES
+                    && sector_cfg.rel_mult > 0.0
+                    && cached.sector_baseline_ms.is_some_and(|b| {
+                        b.is_finite()
+                            && b > 0.0
+                            && ms >= sector_cfg.rel_floor_ms.max(b * sector_cfg.rel_mult)
+                    });
+                let in_contention_cooldown = degraded_cooldown_secs > 0
+                    && cached.degraded_ts > 0
+                    && now_secs.saturating_sub(cached.degraded_ts) < degraded_cooldown_secs;
+                if cached.healthy && (abs_slow || rel_slow) && !in_contention_cooldown {
+                    // Healthy seed showed absolute or relative sector-latency contention outside
+                    // cooldown: re-measure live storage.
                     slow_reprobe = true;
+                    contention_reason = Some(if abs_slow { "absolute" } else { "relative" });
                 } else {
+                    if cached.healthy && (abs_slow || rel_slow) && in_contention_cooldown {
+                        contention_reason = Some("cooldown_suppressed");
+                    } else if cached.healthy && ms.is_finite() && ms > 0.0 {
+                        // Healthy non-contended sector check: refine drive baseline EWMA.
+                        let prev_baseline = cached
+                            .sector_baseline_ms
+                            .filter(|b| b.is_finite() && *b > 0.0);
+                        let updated = match prev_baseline {
+                            Some(prev) => {
+                                SECTOR_BASELINE_EWMA_ALPHA * ms
+                                    + (1.0 - SECTOR_BASELINE_EWMA_ALPHA) * prev
+                            }
+                            None => ms,
+                        };
+                        cached.sector_baseline_ms = Some(updated);
+                        cached.sector_samples = cached.sector_samples.saturating_add(1);
+                        let shifted =
+                            prev_baseline.is_none_or(|p| ((updated - p).abs() / p) >= 0.15);
+                        if cached.sector_samples <= 4 || shifted {
+                            write_probe_cache_record(dir, &cached);
+                        }
+                    }
                     let calibrated_read_bps = fresh_calibrated_rate(
                         cached.read_bps,
                         cached.read_samples,
@@ -1129,7 +1240,9 @@ fn probe_direct_io_core(
                         from_cache: true,
                         healthy: cached.healthy,
                         sector_verify_ms: Some(ms),
+                        sector_baseline_ms: cached.sector_baseline_ms,
                         slow_reprobe: false,
+                        contention_reason,
                         calibrated_read_bps,
                         calibrated_write_bps,
                         degraded_streak: cached.degraded_streak,
@@ -1153,16 +1266,40 @@ fn probe_direct_io_core(
     let calibrated_write_bps = prior_raw.as_ref().and_then(|p| {
         fresh_calibrated_rate(p.write_bps, p.write_samples, p.write_ts, now_secs, ttl_secs)
     });
+    let sector_baseline_ms = prior_raw
+        .as_ref()
+        .and_then(|p| p.sector_baseline_ms.filter(|b| b.is_finite() && *b > 0.0 && p.sector_samples > 0));
     let degraded_streak = if healthy {
         0
     } else {
         prior_raw.as_ref().map_or(0, |p| p.degraded_streak)
     };
+    let degraded_ts = if !healthy || slow_reprobe {
+        now_secs
+    } else {
+        0
+    };
     if ttl_secs > 0 {
         if healthy {
-            write_probe_cache(dir, rate, true, now_secs, ttl_secs, prior_raw.as_ref());
+            write_probe_cache(
+                dir,
+                rate,
+                true,
+                now_secs,
+                ttl_secs,
+                degraded_ts,
+                prior_raw.as_ref(),
+            );
         } else if degraded_cooldown_secs > 0 {
-            write_probe_cache(dir, rate, false, now_secs, ttl_secs, prior_raw.as_ref());
+            write_probe_cache(
+                dir,
+                rate,
+                false,
+                now_secs,
+                ttl_secs,
+                degraded_ts,
+                prior_raw.as_ref(),
+            );
         } else {
             let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
         }
@@ -1172,7 +1309,9 @@ fn probe_direct_io_core(
         from_cache: false,
         healthy,
         sector_verify_ms,
+        sector_baseline_ms,
         slow_reprobe,
+        contention_reason,
         calibrated_read_bps,
         calibrated_write_bps,
         degraded_streak,
@@ -1252,7 +1391,9 @@ impl KvDisk {
                         from_cache: false,
                         healthy: rate >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS,
                         sector_verify_ms: None,
+                        sector_baseline_ms: None,
                         slow_reprobe: false,
+                        contention_reason: None,
                         calibrated_read_bps: None,
                         calibrated_write_bps: None,
                         degraded_streak: 0,
@@ -1548,6 +1689,8 @@ impl KvDisk {
                 write_ts: 0,
                 degraded_streak: 0,
                 degraded_ts: 0,
+                sector_baseline_ms: None,
+                sector_samples: 0,
             });
             record.read_bps = Some(read_bps);
             record.read_samples = record.read_samples.saturating_add(1);
@@ -1623,6 +1766,8 @@ impl KvDisk {
                 write_ts: 0,
                 degraded_streak: 0,
                 degraded_ts: 0,
+                sector_baseline_ms: None,
+                sector_samples: 0,
             });
             record.write_bps = Some(match record.write_bps {
                 Some(prev) => {

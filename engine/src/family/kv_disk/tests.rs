@@ -1219,27 +1219,32 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
     std::fs::create_dir_all(&root).unwrap();
 
     // Cold probe writes the cache file and reports a fresh measurement.
-    // Use sector_warn_ms=0 here so real-drive latency spikes don't confound TTL/mismatch checks.
-    let first = probe_direct_io_with(&root, 1_000, 900, 60, 0.0).unwrap();
+    // Disable latency thresholds here so real-drive latency spikes don't confound TTL/mismatch checks.
+    let no_latency_warn = SectorContentionConfig {
+        warn_ms: 0.0,
+        rel_mult: 0.0,
+        rel_floor_ms: 0.0,
+    };
+    let first = probe_direct_io_with(&root, 1_000, 900, 60, no_latency_warn).unwrap();
     assert!(!first.from_cache, "first probe must measure fresh");
     assert!(first.rate_bps >= WRITE_RATE_FLOOR);
     assert!(root.join(PROBE_CACHE_FILE).is_file());
 
     // Within TTL (and degraded cooldown if scratch disk is momentarily slow): reuses cached rate.
-    let second = probe_direct_io_with(&root, 1_030, 900, 60, 0.0).unwrap();
+    let second = probe_direct_io_with(&root, 1_030, 900, 60, no_latency_warn).unwrap();
     assert!(second.from_cache, "second probe inside window must hit cache");
     assert_eq!(second.rate_bps, first.rate_bps);
 
     // TTL=0 disables cache reuse and forces a fresh probe.
-    let zero_ttl = probe_direct_io_with(&root, 1_030, 0, 60, 0.0).unwrap();
+    let zero_ttl = probe_direct_io_with(&root, 1_030, 0, 60, no_latency_warn).unwrap();
     assert!(!zero_ttl.from_cache, "ttl=0 must bypass probe cache");
 
     // Expired TTL re-probes and refreshes the cache timestamp.
-    let expired = probe_direct_io_with(&root, 2_000, 900, 60, 0.0).unwrap();
+    let expired = probe_direct_io_with(&root, 2_000, 900, 60, no_latency_warn).unwrap();
     assert!(!expired.from_cache, "expired cache entry must re-probe");
 
     // Backward clock jump (now < ts) invalidates the cache entry.
-    let backwards = probe_direct_io_with(&root, 1_999, 900, 60, 0.0).unwrap();
+    let backwards = probe_direct_io_with(&root, 1_999, 900, 60, no_latency_warn).unwrap();
     assert!(!backwards.from_cache, "future cache timestamp must re-probe");
 
     // Mismatched dev/ino invalidates the cache entry.
@@ -1259,15 +1264,17 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         write_ts: 0,
         degraded_streak: 0,
         degraded_ts: 0,
+        sector_baseline_ms: None,
+        sector_samples: 0,
     })
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
-    let wrong_ino = probe_direct_io_with(&root, 2_501, 900, 60, 0.0).unwrap();
+    let wrong_ino = probe_direct_io_with(&root, 2_501, 900, 60, no_latency_warn).unwrap();
     assert!(!wrong_ino.from_cache, "mismatched inode must invalidate cache");
 
     // Corrupt JSON or below-floor rate falls back cleanly to a fresh probe.
     std::fs::write(root.join(PROBE_CACHE_FILE), b"{corrupt").unwrap();
-    let corrupt = probe_direct_io_with(&root, 2_600, 900, 60, 0.0).unwrap();
+    let corrupt = probe_direct_io_with(&root, 2_600, 900, 60, no_latency_warn).unwrap();
     assert!(!corrupt.from_cache, "corrupt probe cache must re-probe");
 
     let low_rate = serde_json::to_vec(&DirectProbeCache {
@@ -1285,10 +1292,12 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
         write_ts: 0,
         degraded_streak: 0,
         degraded_ts: 0,
+        sector_baseline_ms: None,
+        sector_samples: 0,
     })
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &low_rate).unwrap();
-    let low = probe_direct_io_with(&root, 2_701, 900, 60, 0.0).unwrap();
+    let low = probe_direct_io_with(&root, 2_701, 900, 60, no_latency_warn).unwrap();
     assert!(!low.from_cache, "below-floor cached rate must re-probe");
 
     // `KvDisk::open` + `purge` cleans up the probe cache file along with the rest of the dir.
@@ -1333,7 +1342,11 @@ fn probe_cache_adaptive_invalidation_cooldown_and_recovery_policy() {
             now,
             900,
             cooldown,
-            50.0,
+            SectorContentionConfig {
+                warn_ms: 50.0,
+                rel_mult: 10.0,
+                rel_floor_ms: 5.0,
+            },
             |_| {
                 if sector_fail.get() {
                     Err("simulated EIO".into())
@@ -1430,6 +1443,8 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
         write_ts: 0,
         degraded_streak: 0,
         degraded_ts: 0,
+        sector_baseline_ms: None,
+        sector_samples: 0,
     })
     .unwrap();
     std::fs::write(cache_dir.join(PROBE_CACHE_FILE), &healthy_seed).unwrap();
@@ -1530,6 +1545,8 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         write_ts: 0,
         degraded_streak: 0,
         degraded_ts: 0,
+        sector_baseline_ms: None,
+        sector_samples: 0,
     };
     write_probe_cache_record(&cache_dir, &slc_seed);
 
@@ -1564,4 +1581,80 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         disk2.tier.cache.calibrated_write_bps().is_some(),
         "sustained write save must persist calibrated_write_bps"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn adaptive_relative_sector_contention_detects_spikes_without_false_positives_or_storms() {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("kv_rel_contention");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mib = 1024.0 * 1024.0;
+    let probes = Cell::new(0usize);
+    let current_rate = Cell::new(1_050.0 * mib);
+    let sector_ms = Cell::new(0.14f64);
+    let cfg = SectorContentionConfig {
+        warn_ms: 50.0,
+        rel_mult: 10.0,
+        rel_floor_ms: 5.0,
+    };
+
+    let run = |now: u64| {
+        probe_direct_io_core(
+            &root,
+            now,
+            900,
+            60,
+            cfg,
+            |_| Ok(sector_ms.get()),
+            |_| {
+                probes.set(probes.get() + 1);
+                Ok(current_rate.get())
+            },
+        )
+    };
+
+    // 1. Cold probe + 2 idle opens establish baseline (~0.14 ms) with zero false positives.
+    let o0 = run(1_000).unwrap();
+    assert!(!o0.from_cache && o0.sector_baseline_ms.is_none());
+    let o1 = run(1_010).unwrap();
+    assert!(o1.from_cache && !o1.slow_reprobe);
+    sector_ms.set(0.16);
+    let o2 = run(1_020).unwrap();
+    assert!(o2.from_cache && !o2.slow_reprobe);
+    let baseline = o2.sector_baseline_ms.expect("baseline established");
+    assert!(baseline > 0.10 && baseline < 0.25, "baseline={baseline}");
+    assert_eq!(probes.get(), 1);
+
+    // 2. Modest healthy jitter (1.53 ms, below 5.0 ms floor) must NOT trigger relative contention.
+    sector_ms.set(1.53);
+    let o3 = run(1_030).unwrap();
+    assert!(o3.from_cache && !o3.slow_reprobe && o3.contention_reason.is_none());
+    assert_eq!(probes.get(), 1);
+
+    // 3. Sustained contention spike (7.03 ms >= max(5.0, baseline * 10), well below 50 ms)
+    //    triggers relative contention re-probe EVEN when SLC write probe still bursts healthy!
+    sector_ms.set(7.03);
+    let o4 = run(1_040).unwrap();
+    assert!(!o4.from_cache && o4.slow_reprobe);
+    assert_eq!(o4.contention_reason, Some("relative"));
+    assert_eq!(probes.get(), 2);
+
+    // 4. Subsequent rapid opens inside the 60s cooldown must NOT probe-storm even though the
+    //    SLC write probe stayed healthy and sector latency remains elevated at 6.8 ms.
+    sector_ms.set(6.80);
+    let o5 = run(1_050).unwrap();
+    assert!(o5.from_cache && !o5.slow_reprobe);
+    assert_eq!(o5.contention_reason, Some("cooldown_suppressed"));
+    assert_eq!(probes.get(), 2, "must suppress probe storms inside cooldown");
+
+    // 5. After cooldown expires (age >= 60s), recovered idle latency (0.14 ms) resumes normal
+    //    cache hits while preserving the learned sector baseline.
+    sector_ms.set(0.14);
+    let o6 = run(1_110).unwrap();
+    assert!(o6.from_cache && !o6.slow_reprobe && o6.contention_reason.is_none());
+    assert!(o6.sector_baseline_ms.is_some());
+    assert_eq!(probes.get(), 2);
 }
