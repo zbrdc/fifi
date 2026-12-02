@@ -379,6 +379,54 @@ impl GgufTextWeights {
         cuda.restore_experts_on_slack(&layers, &self.mapping, slack_bytes, prefill_active)
     }
 
+    pub(in crate::family::inkling2) fn prepare_prefill_residency(
+        &self,
+        spec: &super::TextSpec,
+        populated_tokens: usize,
+        needed_tokens: usize,
+        total_fresh_prefill_tokens: usize,
+    ) -> Result<bool, EngError> {
+        let Some(cuda) = self.cuda.as_ref() else {
+            return Ok(false);
+        };
+        let layers = self.expert_layers(spec, u64::MAX, false, true)?;
+        cuda.prepare_prefill_residency(
+            &layers,
+            &self.mapping,
+            populated_tokens,
+            needed_tokens,
+            total_fresh_prefill_tokens,
+        )
+    }
+
+    pub(in crate::family::inkling2) fn prepare_decode_residency(
+        &self,
+        expected_decode_tokens: usize,
+    ) -> Result<bool, EngError> {
+        let Some(cuda) = self.cuda.as_ref() else {
+            return Ok(false);
+        };
+        cuda.prepare_decode_residency(expected_decode_tokens)
+    }
+
+    pub(in crate::family::inkling2) fn reset_phase_residency(&self) -> Result<bool, EngError> {
+        let Some(cuda) = self.cuda.as_ref() else {
+            return Ok(false);
+        };
+        cuda.reset_phase_residency()
+    }
+
+    pub(in crate::family::inkling2) fn observe_phase_throughput(
+        &self,
+        is_prefill: bool,
+        tokens: usize,
+        elapsed_ms: f64,
+    ) {
+        if let Some(cuda) = self.cuda.as_ref() {
+            cuda.observe_phase_throughput(is_prefill, tokens, elapsed_ms);
+        }
+    }
+
     pub(in crate::family::inkling2) fn batched_experts(
         &self,
         names: [&str; 2],

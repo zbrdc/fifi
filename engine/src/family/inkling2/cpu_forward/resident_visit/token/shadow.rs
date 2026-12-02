@@ -281,6 +281,8 @@ impl CpuForward {
         if vocab == 0 || vocab > self.spec.unpadded_vocab_size as usize {
             return Ok(None);
         }
+        self.prepare_decode_residency()?;
+        self.ensure_progressive_kv_capacity(self.position + 1)?;
         if !self.admit_resident_token()? {
             return Ok(None);
         }

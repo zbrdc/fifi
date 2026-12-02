@@ -275,11 +275,21 @@ impl CpuForward {
             ));
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        self.ensure_progressive_kv_capacity(self.position + tokens.len())?;
+        self.prepare_prefill_residency(tokens.len())?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let prefill_t0 = std::time::Instant::now();
         self.window = None;
         self.failed = true;
         let mut state = std::mem::take(&mut self.state);
         let rows = self.run_grouped_rows(&mut state, tokens, false)?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let super::Weights::Gguf(w) = &self.weights {
+            w.observe_phase_throughput(
+                true,
+                tokens.len(),
+                prefill_t0.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         if !self.taps.is_empty() {
             // Complete every terminal tap before publishing the committed piece.
             let features = rows

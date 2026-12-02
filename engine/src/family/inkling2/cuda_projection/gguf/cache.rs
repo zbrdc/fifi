@@ -226,7 +226,7 @@ impl GgufCuda {
     }
 
     /// Rebuilds adaptive expert cache banks across cold layers down to the shared device headroom.
-    pub(super) fn refill_cache(&self) -> Result<(u64, usize), EngError> {
+    pub(in crate::family::inkling2) fn refill_cache(&self) -> Result<(u64, usize), EngError> {
         let plan_guard = self.cache_plan.borrow();
         let Some(ref plan) = *plan_guard else {
             return Ok((0, 0));

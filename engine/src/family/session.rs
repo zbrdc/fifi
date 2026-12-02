@@ -37,6 +37,10 @@ pub(crate) trait TokenStepper {
     const OPERATION: &'static str;
     /// Feeds one prompt token. No head runs and nothing is read back.
     fn feed(&mut self, token: u32) -> Result<()>;
+    /// Supplies the admitted request's total prompt length and optional decode token limit
+    /// before prefill begins so phase-aware residency and progressive KV planners can avoid
+    /// redundant intermediate transitions across chunked prefill pieces.
+    fn set_request_budget(&mut self, _prompt_tokens: usize, _completion_limit: Option<u32>) {}
     /// Feeds `tokens` in order as prompt rows. The default feeds them one by one. A model that
     /// feeds a prompt in chunks (the Flash-Next executor) overrides it.
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {

@@ -99,6 +99,7 @@ pub(in crate::family::inkling2) struct GgufCuda {
     prefill_report: Option<RefCell<PrefillBankReport>>,
     moe_heat: Option<StepMoeHeat>,
     moe_evict: Option<RefCell<MoeEvictController>>,
+    phase_residency: Option<RefCell<PhaseResidencyRuntime>>,
     /// True only when opt-in `FIFI_MOE_EVICT=1` enabled runtime per-expert compaction.
     /// Kept false for `FIFI_MOE_EVICT` unset (even if the conditional startup whole-layer
     /// `ResidentAttention` fallback fired) and for explicit `FIFI_MOE_EVICT=0` rollback.
@@ -120,6 +121,14 @@ pub(in crate::family::inkling2) struct GgufDenseUpload<'a> {
 type Projections = BTreeMap<String, (Resident, DenseDtype)>;
 
 type ControllerOutput = Option<[Vec<f32>; 2]>;
+
+/// Runtime state for opt-in Arm J phase-aware expert residency (`FIFI_PHASE_RESIDENCY=1`).
+/// Delegates breakeven, hysteresis, and bandwidth calibration to shared
+/// `family::mem::phase_residency::PhaseResidencyController`.
+struct PhaseResidencyRuntime {
+    controller: crate::family::mem::phase_residency::PhaseResidencyController,
+    promoted_layers: Vec<u32>,
+}
 
 /// Optional projection groups that are not on the device. Every prefill tile stages such a
 /// group from the host, so an engine keeps the slow path for its whole life.
@@ -1186,6 +1195,15 @@ impl GgufCuda {
         populated_tokens: usize,
         needed_tokens: usize,
     ) -> Result<bool, EngError> {
+        self.ensure_progressive_kv_inner(populated_tokens, needed_tokens, true)
+    }
+
+    fn ensure_progressive_kv_inner(
+        &self,
+        populated_tokens: usize,
+        needed_tokens: usize,
+        refill_after: bool,
+    ) -> Result<bool, EngError> {
         let Some(ref attn) = self.resident_attention else {
             return Ok(false);
         };
@@ -1226,6 +1244,14 @@ impl GgufCuda {
                 }
             }
         }
+        if !evicted_whole.is_empty()
+            && let Some(ref rt_cell) = self.phase_residency
+        {
+            rt_cell
+                .borrow_mut()
+                .promoted_layers
+                .retain(|l| !evicted_whole.contains(l));
+        }
 
         let receipt =
             match attn.resize_global_kv(&self.context, target_ctx, populated_tokens, swap_floor) {
@@ -1236,7 +1262,11 @@ impl GgufCuda {
                     return Err(err);
                 }
             };
-        let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
+        let (new_cache_bytes, new_cache_slots) = if refill_after {
+            self.refill_cache()?
+        } else {
+            (0, 0)
+        };
         let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
         eprintln!(
             "Inkling progressive KV grow {}",
@@ -1259,6 +1289,255 @@ impl GgufCuda {
             })
         );
         Ok(true)
+    }
+
+    /// Coordinates progressive KV growth and opt-in Arm J (`FIFI_PHASE_RESIDENCY=1`)
+    /// `Mode H -> Mode I` whole-layer promotion in one pass before prefill, avoiding redundant
+    /// cache refill/clear cycles when both fire on the same prompt.
+    pub(in crate::family::inkling2) fn prepare_prefill_residency(
+        &self,
+        layers: &[ExpertLayer<'_>],
+        file: &MappedFile,
+        populated_tokens: usize,
+        needed_tokens: usize,
+        total_fresh_prefill_tokens: usize,
+    ) -> Result<bool, EngError> {
+        use crate::family::mem::phase_residency::{ResidencyMode, WorkloadTurn};
+
+        let free_now = self.context.memory_info()?.free as u64;
+        let turn = WorkloadTurn {
+            fresh_prefill_tokens: total_fresh_prefill_tokens,
+            decode_tokens: 0,
+            cold_storage: false,
+        };
+        let want_promote = self.phase_residency.as_ref().is_some_and(|rt| {
+            let guard = rt.borrow();
+            guard.controller.current_mode() == ResidencyMode::DecodeAdaptiveCache
+                && guard.controller.evaluate_turn(turn, free_now).switched
+        });
+
+        let kv_resized =
+            self.ensure_progressive_kv_inner(populated_tokens, needed_tokens, !want_promote)?;
+        if !want_promote {
+            return Ok(kv_resized);
+        }
+
+        let Some(ref rt_cell) = self.phase_residency else {
+            return Ok(kv_resized);
+        };
+        let t0 = std::time::Instant::now();
+        let headroom = residency::device_headroom(&self.context)?;
+        crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+            operation: "inkling2_arm_j_prefill_sync",
+            message: format!("CUDA synchronize failed before Arm J promotion: {err:?}"),
+        })?;
+        let (cleared_bytes, cleared_slots) = self.clear_cache();
+
+        let mut candidates: Vec<&ExpertLayer<'_>> = {
+            let resident = self.resident.borrow();
+            layers
+                .iter()
+                .filter(|l| resident.placement().has_cold(l.layer))
+                .collect()
+        };
+        candidates.sort_by_key(|l| {
+            (
+                std::cmp::Reverse(
+                    self.layer_visit_counts
+                        .get(l.layer as usize)
+                        .copied()
+                        .unwrap_or(0),
+                ),
+                l.layer,
+            )
+        });
+
+        let mut promoted: Vec<u32> = Vec::new();
+        let mut bytes_migrated = 0u64;
+        let mut min_free_bytes = self.context.memory_info()?.free as u64;
+        {
+            let mut resident = self.resident.borrow_mut();
+            for layer_ref in candidates {
+                let need: u64 = layer_ref.parts.iter().map(|p| p.bytes.len() as u64).sum();
+                let free = self.context.memory_info()?.free as u64;
+                if free < need.saturating_add(headroom) {
+                    continue;
+                }
+                if resident
+                    .reload_whole_layer_with_cache_hint(
+                        &self.context,
+                        self.experts_per_layer,
+                        layer_ref,
+                        file,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    let after = self.context.memory_info()?.free as u64;
+                    if after < headroom {
+                        let _ = resident.evict_whole_layer(layer_ref.layer);
+                        break;
+                    }
+                    min_free_bytes = min_free_bytes.min(after);
+                    bytes_migrated = bytes_migrated.saturating_add(need);
+                    promoted.push(layer_ref.layer);
+                }
+            }
+        }
+
+        let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
+        if promoted.is_empty() {
+            return Ok(kv_resized);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let decision = {
+            let mut rt = rt_cell.borrow_mut();
+            let d = rt.controller.step_turn(turn, free_now);
+            if bytes_migrated > 0 {
+                rt.controller
+                    .observe_migration_bandwidth(bytes_migrated, elapsed_ms, false);
+            }
+            rt.promoted_layers.extend_from_slice(&promoted);
+            d
+        };
+        let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
+        eprintln!(
+            "Inkling Arm J transition {}",
+            serde_json::json!({
+                "from": "DecodeAdaptiveCache",
+                "to": "PrefillWholeLayer",
+                "fresh_prefill_tokens": total_fresh_prefill_tokens,
+                "expected_savings_ms": (decision.expected_savings_ms * 10.0).round() / 10.0,
+                "promoted_layers": promoted,
+                "total_whole_layers": self.resident.borrow().placement().full_layers().len(),
+                "bytes_migrated": bytes_migrated,
+                "cleared_cache_bytes": cleared_bytes,
+                "cleared_cache_slots": cleared_slots,
+                "new_cache_bytes": new_cache_bytes,
+                "new_cache_slots": new_cache_slots,
+                "min_free_bytes": min_free_bytes,
+                "free_after_bytes": free_after,
+                "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+            })
+        );
+        Ok(true)
+    }
+
+    /// Transitions opt-in Arm J from `Mode I` (`PrefillWholeLayer`) back to `Mode H`
+    /// (`DecodeAdaptiveCache`) at decode entry when breakeven approves, dropping promoted whole
+    /// layers (zero host writeback) and immediately refilling balanced adaptive cache slots.
+    pub(in crate::family::inkling2) fn prepare_decode_residency(
+        &self,
+        expected_decode_tokens: usize,
+    ) -> Result<bool, EngError> {
+        use crate::family::mem::phase_residency::{ResidencyMode, WorkloadTurn};
+
+        let Some(ref rt_cell) = self.phase_residency else {
+            return Ok(false);
+        };
+        let free_now = self.context.memory_info()?.free as u64;
+        let turn = WorkloadTurn {
+            fresh_prefill_tokens: 0,
+            decode_tokens: expected_decode_tokens.max(1),
+            cold_storage: false,
+        };
+        {
+            let rt = rt_cell.borrow();
+            if rt.controller.current_mode() != ResidencyMode::PrefillWholeLayer {
+                return Ok(false);
+            }
+            if !rt.controller.evaluate_turn(turn, free_now).switched {
+                return Ok(false);
+            }
+        }
+        let t0 = std::time::Instant::now();
+        crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+            operation: "inkling2_arm_j_decode_sync",
+            message: format!("CUDA synchronize failed before Arm J decode switch: {err:?}"),
+        })?;
+        let evicted: Vec<u32> = {
+            let mut rt = rt_cell.borrow_mut();
+            std::mem::take(&mut rt.promoted_layers)
+        };
+        let mut freed_bytes = 0u64;
+        {
+            let mut resident = self.resident.borrow_mut();
+            for &l in &evicted {
+                freed_bytes = freed_bytes.saturating_add(resident.evict_whole_layer(l));
+            }
+        }
+        let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let decision = rt_cell.borrow_mut().controller.step_turn(turn, free_now);
+        let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
+        eprintln!(
+            "Inkling Arm J transition {}",
+            serde_json::json!({
+                "from": "PrefillWholeLayer",
+                "to": "DecodeAdaptiveCache",
+                "expected_decode_tokens": expected_decode_tokens,
+                "expected_savings_ms": (decision.expected_savings_ms * 10.0).round() / 10.0,
+                "evicted_layers": evicted,
+                "total_whole_layers": self.resident.borrow().placement().full_layers().len(),
+                "freed_whole_bytes": freed_bytes,
+                "new_cache_bytes": new_cache_bytes,
+                "new_cache_slots": new_cache_slots,
+                "free_after_bytes": free_after,
+                "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+            })
+        );
+        Ok(true)
+    }
+
+    /// Returns Arm J cleanly to `DecodeAdaptiveCache` on session reset/cancellation before
+    /// progressive KV contraction so promoted layers never leak across requests.
+    pub(in crate::family::inkling2) fn reset_phase_residency(&self) -> Result<bool, EngError> {
+        use crate::family::mem::phase_residency::ResidencyMode;
+
+        let Some(ref rt_cell) = self.phase_residency else {
+            return Ok(false);
+        };
+        let evicted = {
+            let mut rt = rt_cell.borrow_mut();
+            if rt.promoted_layers.is_empty()
+                && rt.controller.current_mode() == ResidencyMode::DecodeAdaptiveCache
+            {
+                return Ok(false);
+            }
+            rt.controller.force_mode(ResidencyMode::DecodeAdaptiveCache);
+            std::mem::take(&mut rt.promoted_layers)
+        };
+        if !evicted.is_empty() {
+            let _ = crate::kernels::cuda::device_synchronize();
+            let mut resident = self.resident.borrow_mut();
+            for l in evicted {
+                let _ = resident.evict_whole_layer(l);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Feeds observed prefill or decode throughput back into the online Arm J EWMA model.
+    pub(in crate::family::inkling2) fn observe_phase_throughput(
+        &self,
+        is_prefill: bool,
+        tokens: usize,
+        elapsed_ms: f64,
+    ) {
+        if tokens == 0 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return;
+        }
+        let Some(ref rt_cell) = self.phase_residency else {
+            return;
+        };
+        let tok_s = (tokens as f64) / (elapsed_ms / 1_000.0);
+        let mut rt = rt_cell.borrow_mut();
+        let mode = rt.controller.current_mode();
+        if is_prefill {
+            rt.controller.observe_throughput(mode, Some(tok_s), None);
+        } else {
+            rt.controller.observe_throughput(mode, None, Some(tok_s));
+        }
     }
 
     /// Contracts progressive physical global KV rings back to the initial rung on an empty reset
@@ -1931,6 +2210,80 @@ impl GgufCuda {
             };
             (heat, evict)
         };
+        let phase_residency = {
+            use crate::family::mem::phase_residency::{
+                PhaseResidencyConfig, PhaseResidencyController, PhaseThroughput, ResidencyGeometry,
+                ResidencyMode, TransitionCostModel,
+            };
+            let phase_cfg = PhaseResidencyConfig::from_env()?;
+            if phase_cfg.enabled && packed && !full_expert_fit && routed_layers > 0 {
+                let mut per_layer_total = vec![0u64; routed_layers];
+                for layer in &layers {
+                    if let Some(slot) = per_layer_total.get_mut(layer.layer as usize) {
+                        *slot = layer.parts.iter().map(|p| p.bytes.len() as u64).sum();
+                    }
+                }
+                let fallback_layer = (total_file_expert_bytes / routed_layers as u64).max(1);
+                for b in &mut per_layer_total {
+                    if *b == 0 {
+                        *b = fallback_layer;
+                    }
+                }
+                let free_above_headroom =
+                    (context.memory_info()?.free as u64).saturating_sub(device_headroom);
+                let expert_budget_bytes = resident
+                    .bytes()
+                    .saturating_add(free_above_headroom)
+                    .min(budget);
+                let geom = ResidencyGeometry::new(
+                    per_layer_total,
+                    layer_visit_counts.clone(),
+                    experts as usize,
+                    expert_budget_bytes,
+                )?;
+                let cost_model = TransitionCostModel {
+                    // Mode H -> Mode I uploads full promoted layers from pageable mmap (~1.1 GB/s
+                    // initial estimate, refined online via EWMA). Mode I -> Mode H drops promoted
+                    // layers and rebuilds empty cache slots (~50 ms) with zero upfront upload.
+                    warm_pcie_gb_s: 1.1,
+                    cache_reuse_fraction: 0.0,
+                    decode_preseed_fraction: 0.0,
+                    slot_rebuild_ms: 50.0,
+                    temp_headroom_bytes: device_headroom.min(256 << 20),
+                    ..Default::default()
+                };
+                let ctrl = PhaseResidencyController::new(
+                    geom,
+                    phase_cfg,
+                    cost_model,
+                    PhaseThroughput {
+                        prefill_tok_s: 13.2,
+                        decode_tok_s: 8.5,
+                    },
+                    PhaseThroughput {
+                        prefill_tok_s: 27.5,
+                        decode_tok_s: 4.0,
+                    },
+                    ResidencyMode::DecodeAdaptiveCache,
+                );
+                eprintln!(
+                    "Inkling Arm J phase residency armed {}",
+                    serde_json::json!({
+                        "expert_budget_bytes": expert_budget_bytes,
+                        "breakeven_margin": phase_cfg.breakeven_margin,
+                        "min_net_gain_ms": phase_cfg.min_net_gain_ms,
+                        "min_dwell_turns": phase_cfg.min_dwell_turns,
+                        "initial_whole_layers": resident.placement().full_layers(),
+                    })
+                );
+                Some(RefCell::new(PhaseResidencyRuntime {
+                    controller: ctrl,
+                    promoted_layers: Vec::new(),
+                }))
+            } else {
+                None
+            }
+        };
         let unresident = settle_projections(&optional, &dense)?;
         Ok(Self {
             step,
@@ -1981,6 +2334,7 @@ impl GgufCuda {
             prefill_report: profile.then(RefCell::default),
             moe_heat,
             moe_evict,
+            phase_residency,
             runtime_per_expert_evict: evict_cfg.enabled,
             stream_banks: stream_banks.map(RefCell::new),
             expert_codes,

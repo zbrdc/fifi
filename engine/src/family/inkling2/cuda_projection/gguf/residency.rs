@@ -262,13 +262,29 @@ impl ResidentExperts {
         layer: &ExpertLayer<'_>,
         file: &MappedFile,
     ) -> Result<(), EngError> {
+        self.reload_whole_layer_with_cache_hint(ctx, experts, layer, file, true)
+    }
+
+    /// Re-uploads both packed expert stacks of `layer` from `file`, optionally retaining the
+    /// OS page cache (`drop_page_cache = false`) so repeated phase-residency promotions stream
+    /// from warm host RAM over PCIe instead of re-reading NVMe.
+    pub(super) fn reload_whole_layer_with_cache_hint(
+        &mut self,
+        ctx: &CudaContext,
+        experts: u32,
+        layer: &ExpertLayer<'_>,
+        file: &MappedFile,
+        drop_page_cache: bool,
+    ) -> Result<(), EngError> {
         let [gate, down] = &layer.parts;
         let w13 = ctx.allocate(gate.bytes.len())?;
         let w2 = ctx.allocate(down.bytes.len())?;
         ctx.upload_at(&w13, 0, gate.bytes)?;
         ctx.upload_at(&w2, 0, down.bytes)?;
-        file.drop_cache(gate.file_range.clone())?;
-        file.drop_cache(down.file_range.clone())?;
+        if drop_page_cache {
+            file.drop_cache(gate.file_range.clone())?;
+            file.drop_cache(down.file_range.clone())?;
+        }
         self.compacted_slots.remove(&layer.layer);
         self.banks.insert(
             layer.layer,

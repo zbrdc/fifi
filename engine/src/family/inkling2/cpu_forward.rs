@@ -154,6 +154,8 @@ pub(crate) struct CpuForward {
     pub(super) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
     pub(super) serve: Option<ServeState>,
+    request_prompt_tokens: Option<usize>,
+    request_decode_limit: Option<u32>,
     visits: Vec<LayerVisit>,
     state: Vec<VisitState>,
     position: usize,
@@ -656,6 +658,8 @@ impl CpuForward {
             draft_lineage: Arc::new(()),
             window: None,
             window_limit: 0,
+            request_prompt_tokens: None,
+            request_decode_limit: None,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             grouped_verify: false,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1547,6 +1551,15 @@ impl CpuForward {
         Ok(crate::weights::sha256_hex(&digest))
     }
 
+    pub(super) fn set_request_budget(
+        &mut self,
+        prompt_tokens: usize,
+        completion_limit: Option<u32>,
+    ) {
+        self.request_prompt_tokens = Some(prompt_tokens);
+        self.request_decode_limit = completion_limit;
+    }
+
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn ensure_progressive_kv_capacity(
         &mut self,
@@ -1565,19 +1578,69 @@ impl CpuForward {
         Ok(())
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn prepare_prefill_residency(
+        &mut self,
+        chunk_tokens: usize,
+    ) -> Result<(), EngError> {
+        let needed_tokens = self
+            .request_prompt_tokens
+            .unwrap_or(self.position + chunk_tokens)
+            .max(self.position + chunk_tokens)
+            .min(self.context);
+        let fresh_tokens = self
+            .request_prompt_tokens
+            .map_or(chunk_tokens, |total| total.saturating_sub(self.position))
+            .max(chunk_tokens);
+        let switched = if let Weights::Gguf(w) = &self.weights {
+            w.prepare_prefill_residency(&self.spec, self.position, needed_tokens, fresh_tokens)?
+        } else {
+            false
+        };
+        if switched && let Some(token) = self.resident_token.as_mut() {
+            token.invalidate_graphs();
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn prepare_decode_residency(&mut self) -> Result<(), EngError> {
+        let expected_decode = self.request_decode_limit.unwrap_or(128) as usize;
+        let switched = if let Weights::Gguf(w) = &self.weights {
+            w.prepare_decode_residency(expected_decode)?
+        } else {
+            false
+        };
+        if switched && let Some(token) = self.resident_token.as_mut() {
+            token.invalidate_graphs();
+        }
+        Ok(())
+    }
+
     pub(super) fn reset(&mut self) {
+        self.request_prompt_tokens = None;
+        self.request_decode_limit = None;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             self.invalidate_device_attention();
+            let phase_reset = if let Weights::Gguf(w) = &self.weights {
+                w.reset_phase_residency().unwrap_or(false)
+            } else {
+                false
+            };
             let contracted = if let Weights::Gguf(w) = &self.weights
                 && let Some(cuda) = w.cuda()
             {
-                cuda.contract_progressive_kv_on_reset().unwrap_or(false)
+                let c = cuda.contract_progressive_kv_on_reset().unwrap_or(false);
+                if phase_reset && !c {
+                    let _ = cuda.refill_cache();
+                }
+                c
             } else {
                 false
             };
             if let Some(token) = self.resident_token.as_mut() {
-                if contracted {
+                if contracted || phase_reset {
                     token.invalidate_graphs();
                 } else {
                     token.clear_warm();
@@ -1620,7 +1683,12 @@ impl CpuForward {
         }
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        self.ensure_progressive_kv_capacity(self.position + 1)?;
+        {
+            if collect_logits {
+                self.prepare_decode_residency()?;
+            }
+            self.ensure_progressive_kv_capacity(self.position + 1)?;
+        }
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if collect_logits && self.admit_resident_token()? {
@@ -1651,12 +1719,20 @@ impl CpuForward {
             .weights
             .cuda_projection()
             .and_then(|cuda| cuda.begin_token().map(|start| (cuda, start)));
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let decode_t0 = collect_logits.then(std::time::Instant::now);
         let row = self.forward_row(&mut state, id, collect_logits)?;
         let logits = row
             .head_input
             .as_deref()
             .map(|input| self.logits_for_head(input))
             .transpose()?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(t0) = decode_t0
+            && let Weights::Gguf(w) = &self.weights
+        {
+            w.observe_phase_throughput(false, 1, t0.elapsed().as_secs_f64() * 1e3);
+        }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let Some((cuda, start)) = profile {
             cuda.end_token(start, self.position, collect_logits);

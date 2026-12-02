@@ -749,6 +749,19 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         Ok(())
     }
 
+    fn reset_for_request(
+        &mut self,
+        st: &mut Self::Session,
+        prompt_tokens: usize,
+        completion_limit: Option<u32>,
+        _has_prefix_boundary: bool,
+    ) -> Result<()> {
+        self.reset(st)?;
+        self.step
+            .set_request_budget(prompt_tokens, completion_limit);
+        Ok(())
+    }
+
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
         let start = st.history().len();
         let fed_before = self.step.fed();
@@ -1587,6 +1600,23 @@ where
         match self {
             Self::Plain(a) => a.reset(st),
             Self::Spec(b) => b.reset(st),
+        }
+    }
+
+    fn reset_for_request(
+        &mut self,
+        st: &mut Self::Session,
+        prompt_tokens: usize,
+        completion_limit: Option<u32>,
+        has_prefix_boundary: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Plain(a) => {
+                a.reset_for_request(st, prompt_tokens, completion_limit, has_prefix_boundary)
+            }
+            Self::Spec(b) => {
+                b.reset_for_request(st, prompt_tokens, completion_limit, has_prefix_boundary)
+            }
         }
     }
 

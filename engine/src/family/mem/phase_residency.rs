@@ -736,6 +736,12 @@ impl PhaseResidencyController {
         }
         decision
     }
+    /// Resets the controller to `mode` without charging a transition (used when a cancelled or
+    /// reset session returns to its baseline decode residency).
+    pub(crate) fn force_mode(&mut self, mode: ResidencyMode) {
+        self.current_mode = mode;
+        self.turns_in_mode = self.config.min_dwell_turns;
+    }
 }
 
 /// Aggregated session benchmark summary for comparing Static H, Static I, Dynamic J, and Oracle.
@@ -1771,5 +1777,62 @@ mod tests {
             fine.next_rung_for(65_536, 66_000, 131_072).unwrap(),
             Some(81_920)
         );
+    }
+
+    #[test]
+    fn calibrated_breakeven_blocks_short_turn_and_force_mode_resets_state() {
+        let geom = inkling_constrained_iq1m_geometry();
+        let cost = TransitionCostModel {
+            warm_pcie_gb_s: 1.1,
+            cache_reuse_fraction: 0.0,
+            decode_preseed_fraction: 0.0,
+            slot_rebuild_ms: 50.0,
+            temp_headroom_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut ctrl = PhaseResidencyController::new(
+            geom,
+            PhaseResidencyConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            cost,
+            PhaseThroughput {
+                prefill_tok_s: 13.2,
+                decode_tok_s: 8.5,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 27.5,
+                decode_tok_s: 4.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        );
+        // Short 39-token turn must NOT trigger Mode H -> Mode I (~2.5s upload > ~1.5s savings).
+        let short = ctrl.evaluate_turn(
+            WorkloadTurn {
+                fresh_prefill_tokens: 39,
+                decode_tokens: 0,
+                cold_storage: false,
+            },
+            724 * 1024 * 1024,
+        );
+        assert!(!short.switched, "39-token turn must stay in Mode H");
+        assert_eq!(short.chosen_mode, ResidencyMode::DecodeAdaptiveCache);
+
+        // Medium 782-token fresh prefill turn DOES clear breakeven (~30s savings >> ~2.5s upload).
+        let medium = ctrl.step_turn(
+            WorkloadTurn {
+                fresh_prefill_tokens: 782,
+                decode_tokens: 0,
+                cold_storage: false,
+            },
+            724 * 1024 * 1024,
+        );
+        assert!(medium.switched);
+        assert_eq!(medium.chosen_mode, ResidencyMode::PrefillWholeLayer);
+
+        // force_mode restores Mode H on session reset cleanly.
+        ctrl.force_mode(ResidencyMode::DecodeAdaptiveCache);
+        assert_eq!(ctrl.current_mode(), ResidencyMode::DecodeAdaptiveCache);
     }
 }

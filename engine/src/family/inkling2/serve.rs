@@ -403,6 +403,10 @@ impl TokenStepper for CpuForward {
         self.token(token, false).map(|_| ())
     }
 
+    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+        Self::set_request_budget(self, prompt_tokens, completion_limit);
+    }
+
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
         let step = self
             .phase_profile
