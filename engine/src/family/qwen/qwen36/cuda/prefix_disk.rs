@@ -139,17 +139,14 @@ fn load_identity_of(
         .kv
         .prefix_ranges(0, 1)
         .map_or(0, |ranges| ranges.iter().map(|range| range.bytes).sum());
-    LoadIdentity {
-        weights: identity.weights.to_string(),
-        tokenizer: identity.tokenizer.to_string(),
-        template: identity.template.to_string(),
-        numeric_path: format!(
+    LoadIdentity::from_prefix(
+        identity,
+        format!(
             "{:?}; {}",
             CudaPrefillPath::Steps(layout.kv.mode),
             crate::kernels::cuda::numeric_switches()
         ),
-        family: CONTRACT,
-        layout: format!(
+        format!(
             "{LAYOUT_TAG}; delta {} layers rec {} conv {}; kv {} layers {:?} {per_token} B/token/layer",
             layout.delta.layers,
             layout.delta.rec_values,
@@ -157,7 +154,8 @@ fn load_identity_of(
             layout.kv.layers,
             layout.kv.mode,
         ),
-    }
+        CONTRACT,
+    )
 }
 
 impl<'s> DiskOwner for QwenResidentStep<'s> {
@@ -305,11 +303,7 @@ mod tests {
     };
 
     fn identity() -> PrefixIdentity {
-        PrefixIdentity {
-            weights: "weights".into(),
-            tokenizer: "tokenizer".into(),
-            template: "template".into(),
-        }
+        PrefixIdentity::pinned("weights", "tokenizer", "template")
     }
 
     fn namespace_under(mode: KvMode, context: u32) -> [u8; 32] {

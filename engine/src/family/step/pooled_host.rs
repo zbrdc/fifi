@@ -386,6 +386,15 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         self.prefix.limits()
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        crate::family::step::state_disk::bind_step_tenant_scope(
+            &mut self.prefix,
+            self.disk.as_mut(),
+            self.park.as_mut(),
+            scope,
+        );
+    }
+
     fn prefix_report(&self) -> Option<PrefixReport> {
         self.has_prefix().then(|| PrefixReport {
             entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())

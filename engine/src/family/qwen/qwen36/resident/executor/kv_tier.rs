@@ -301,24 +301,19 @@ pub(super) fn load_identity(
             ),
             None => format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
         };
-        return Ok(LoadIdentity {
-            weights: identity.weights.to_string(),
-            tokenizer: identity.tokenizer.to_string(),
-            template: identity.template.to_string(),
+        return Ok(LoadIdentity::from_prefix(
+            identity,
             numeric_path,
-            family,
             layout,
-        });
+            family,
+        ));
     }
     let d = &weights.shape.delta;
     let a = &weights.shape.attn;
-    Ok(LoadIdentity {
-        weights: identity.weights.to_string(),
-        tokenizer: identity.tokenizer.to_string(),
-        template: identity.template.to_string(),
+    Ok(LoadIdentity::from_prefix(
+        identity,
         numeric_path,
-        family: CONTRACT,
-        layout: format!(
+        format!(
             "{LAYOUT_TAG}; {} layers; delta heads {} value {} key {} conv {} kernel {}; \
              attention kv heads {} head dim {}",
             weights.layers.len(),
@@ -330,21 +325,21 @@ pub(super) fn load_identity(
             a.heads_kv,
             a.head_dim,
         ),
-    })
+        CONTRACT,
+    ))
 }
 
 /// What names this load's weights, tokenizer and template to an entry kept outside the process.
 fn prefix_identity(settings: &Q36Settings) -> Result<PrefixIdentity> {
     let pin = tokenizer_pin_for_spec(&settings.spec)?;
-    Ok(PrefixIdentity {
-        weights: sha256_hex(&crate::weights::pack_digest(
+    Ok(PrefixIdentity::pinned(
+        sha256_hex(&crate::weights::pack_digest(
             &settings.artifact,
             crate::weights::Hidden::Skipped,
-        )?)
-        .into(),
-        tokenizer: sha256_hex(&pin.tokenizer_json).into(),
-        template: sha256_hex(&pin.chat_template_jinja).into(),
-    })
+        )?),
+        sha256_hex(&pin.tokenizer_json),
+        sha256_hex(&pin.chat_template_jinja),
+    ))
 }
 
 impl Q36Executor {

@@ -52,9 +52,7 @@ pub(crate) async fn chat(
     tenant: Option<Extension<TenantId>>,
     body: Body,
 ) -> Response {
-    let tenant = tenant
-        .map(|Extension(id)| id)
-        .unwrap_or_else(TenantId::default_tenant);
+    let tenant = TenantId::from_extension(tenant);
     match reply(&state, tenant, body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
@@ -123,14 +121,14 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
 }
 
 /// The Anthropic and Responses routes share this path: their request became a `ChatInput` before reaching here.
-pub(crate) async fn submit(
+pub(crate) async fn submit_for_tenant(
     state: &AppState,
     input: ChatInput,
     method: &'static str,
     endpoint: &'static str,
+    tenant: &TenantId,
 ) -> Result<Submitted, ServerError> {
-    let mut batch =
-        submit_many_for_tenant(state, input, method, endpoint, &TenantId::default_tenant()).await?;
+    let mut batch = submit_many_for_tenant(state, input, method, endpoint, tenant).await?;
     Ok(Submitted {
         head: batch.head,
         running: batch.choices.remove(0),
@@ -166,6 +164,7 @@ async fn submit_many_for_tenant(
     let template_tools = input.tools.clone();
     let prefix_reuse = entry.prefix_reuse && entry.handle.keeps_prefix_store();
     let warm = std::sync::Arc::clone(&entry.warm);
+    let tenant_scope = state.resolve_tenant_scope(tenant);
     let (prompt, boundaries, start) = tokio::task::spawn_blocking(move || {
         // Without the flag the handler marks no boundary, so the engine neither saves nor restores.
         // The derived boundary skips only the head RE-TOKENIZE: the full
@@ -189,8 +188,9 @@ async fn submit_many_for_tenant(
                 .take()
                 .unwrap_or_else(crate::tokenizer::WarmTurnCache::new);
             let fallbacks_before = cache.fallbacks();
-            let result = bundle.encode_prompt_warm_with_start(
+            let result = bundle.encode_prompt_warm_with_start_in_scope(
                 &mut cache,
+                &tenant_scope,
                 &messages,
                 &template_tools,
                 thinking,
@@ -320,15 +320,7 @@ pub(super) struct Admission {
 }
 
 /// Checks the prompt against the context limit and queues `n` sibling jobs on the engine of `entry`.
-pub(super) fn admit_many(
-    state: &AppState,
-    entry: &EngineEntry,
-    admission: Admission,
-) -> Result<SubmittedBatch, ServerError> {
-    admit_many_for_tenant(state, entry, admission, &TenantId::default_tenant())
-}
-
-fn admit_many_for_tenant(
+pub(super) fn admit_many_for_tenant(
     state: &AppState,
     entry: &EngineEntry,
     admission: Admission,
@@ -380,7 +372,9 @@ fn admit_many_for_tenant(
     if let Some(id) = &session {
         log.set_session(id);
     }
-    let lcp = state.note_prompt(&entry.model, &prompt);
+    // The prompt digests and the LCP with this tenant/model's previous request: the
+    // server's own view of render stability, independent of the engine store.
+    let lcp = state.note_prompt_for_tenant(tenant, &entry.model, &prompt);
     log.set_prompt_digests(&prompt, lcp);
     if prompt_tokens >= entry.context_limit {
         return Err(failed(
@@ -419,6 +413,9 @@ fn admit_many_for_tenant(
         ));
     }
     let prompt_len = prompt.len();
+    // Inkling's publisher chat template emits no separate `add_generation_prompt` suffix; every
+    // message ends directly at `<|end_message|>`, so the prefix through `prompt_len - 1` is an
+    // exact append-only boundary while leaving the final token to produce logits.
     let tip = boundaries.tip.or_else(|| {
         (entry.prefix_reuse
             && entry.handle.keeps_prefix_store()
@@ -536,7 +533,9 @@ fn admit_many_for_tenant(
                 return Err(error.into());
             }
         };
-        job = job.with_arrived_at(arrived_at);
+        job = job
+            .with_arrived_at(arrived_at)
+            .with_tenant_scope(state.resolve_tenant_scope(tenant));
         if let Some(boundary) = tip {
             job = match job.with_prefix_boundary(boundary) {
                 Ok(j) => j,
@@ -1929,5 +1928,75 @@ mod tests {
             r_tool["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             r#"{"a":7}"#
         );
+    }
+
+    #[tokio::test]
+    async fn bearer_api_keys_isolate_tenant_prefix_and_warm_reuse_and_share_trusted_namespace() {
+        let engine = testkit::engine_with_prefix_limits(
+            [
+                testkit::script("a"),
+                testkit::script("b"),
+                testkit::script("c"),
+                testkit::script("d"),
+            ]
+            .concat(),
+            2,
+            6,
+        );
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        entry.prefix_reuse = true;
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_tenant_keys(vec![
+                    ("alpha".into(), "sk-alpha".into()),
+                    ("beta".into(), "sk-beta".into()),
+                    ("gamma".into(), "sk-gamma".into()),
+                ])
+                .with_tenant_namespaces([("alpha", "team"), ("gamma", "team")]),
+        );
+        // Verify prompt_memory isolation & trusted sharing at AppState level too.
+        assert_eq!(
+            state.note_prompt_for_tenant(&super::TenantId::new("alpha"), "model-a", &[1, 2, 3]),
+            0
+        );
+        assert_eq!(
+            state.note_prompt_for_tenant(&super::TenantId::new("beta"), "model-a", &[1, 2, 3]),
+            0
+        );
+        assert_eq!(
+            state.note_prompt_for_tenant(&super::TenantId::new("gamma"), "model-a", &[1, 2, 3]),
+            3
+        );
+
+        let app = router(state);
+        async fn post_bearer(app: &Router, key: &str, body: &Value) -> (StatusCode, Value) {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("request");
+            let (status, _, bytes) = testkit::send(app, req).await;
+            (status, testkit::json_of(&bytes))
+        }
+
+        let turn1 = conversation(&[("user", "hi")]);
+        let turn2 = conversation(&[("user", "hi"), ("assistant", "a"), ("user", "more")]);
+
+        let (s1, r1) = post_bearer(&app, "sk-alpha", &turn1).await;
+        assert_eq!(s1, StatusCode::OK, "{r1}");
+        assert_eq!(r1["usage"]["reused_tokens"], 0);
+
+        // Tenant Beta sends an extending follow-up -> must NOT reuse Alpha/team prefix or warm turn.
+        let (s2, r2) = post_bearer(&app, "sk-beta", &turn2).await;
+        assert_eq!(s2, StatusCode::OK, "{r2}");
+        assert_eq!(r2["usage"]["reused_tokens"], 0);
+
+        // Tenant Gamma shares trusted namespace "team" with Alpha -> reuses Alpha's saved 10-token key.
+        let (s3, r3) = post_bearer(&app, "sk-gamma", &turn2).await;
+        assert_eq!(s3, StatusCode::OK, "{r3}");
+        assert_eq!(r3["usage"]["reused_tokens"], 10);
     }
 }

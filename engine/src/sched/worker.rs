@@ -1148,6 +1148,7 @@ fn work_loaded<E: ExecutorOps>(
             arrived_at: _,
             prefix_boundary,
             root_boundary,
+            tenant_scope,
         } = job;
         // Register the cancel flag first and read `stop` second. `shutdown` sets `stop` first
         // and reads the flag second, so one of the two sees the other.
@@ -1160,6 +1161,7 @@ fn work_loaded<E: ExecutorOps>(
         shared.admission.record_admitted();
         send_data(&events, JobEvent::Started);
         let events = current.insert(events);
+        executor.set_tenant_scope(tenant_scope.as_deref());
         let plan = PromptPlan {
             tokens: &prompt,
             boundary: prefix_boundary,
@@ -2380,6 +2382,10 @@ mod tests {
         fn boundary(&mut self, st: &mut Self::Session) {
             self.note("boundary".to_string());
             self.inner.boundary(st);
+        }
+
+        fn set_tenant_scope(&mut self, scope: Option<&str>) {
+            self.inner.set_tenant_scope(scope);
         }
 
         fn save_prefix(

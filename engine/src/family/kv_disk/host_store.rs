@@ -212,6 +212,7 @@ pub(crate) fn held_of<F: HostFamily>(
     kind: SaveKind,
     snapshot: &F::Snapshot,
     reason: Reason,
+    tenant_scope: Option<&str>,
 ) -> Option<Held> {
     let prepared = match family.prepare(snapshot) {
         Ok(prepared) => prepared,
@@ -235,6 +236,9 @@ pub(crate) fn held_of<F: HostFamily>(
         positions: view.positions,
         bytes: view.bytes,
         reused_objects: Vec::new(),
+        tenant_scope: tenant_scope
+            .filter(|s| !s.is_empty())
+            .map(std::sync::Arc::from),
     })
 }
 
@@ -504,6 +508,11 @@ impl HostStoreDisk {
                 None
             }
         }
+    }
+
+    /// Updates the active tenant/namespace scope on the underlying disk cache.
+    pub(crate) fn set_tenant_scope(&mut self, tenant_scope: Option<&str>) {
+        self.tier.cache.set_tenant_scope(tenant_scope);
     }
 
     /// Validated disk-resident catalog entries for this load's namespace whose manifest and
@@ -875,16 +884,20 @@ impl HostStoreDisk {
         kind: SaveKind,
         snapshot: &F::Snapshot,
         reason: Reason,
+        tenant_scope: Option<&str>,
     ) -> Option<Held> {
         if key.len() < MIN_POSITIONS + 1 {
             return None;
         }
         let capture = capture_of(kind);
-        if self.tier.has(key) {
+        if self.tier.has_scoped(key, tenant_scope) {
             return None;
         }
         if reason != Reason::Stop {
-            if self.tier.would_throttle_spill(key, capture, reason) {
+            if self
+                .tier
+                .would_throttle_spill(key, tenant_scope, capture, reason)
+            {
                 return None;
             }
             if family.serializes_device_prepare() && self.tier.pending() {
@@ -899,7 +912,10 @@ impl HostStoreDisk {
                     .iter()
                     .any(|role| matches!(role, ObjectRole::PageChunk { .. })) =>
             {
-                let reusable = self.tier.cache.reusable_page_chunks(key);
+                let reusable = self
+                    .tier
+                    .cache
+                    .reusable_page_chunks_in_scope(key, tenant_scope);
                 if reusable.is_empty() {
                     (Vec::new(), 0)
                 } else {
@@ -960,6 +976,9 @@ impl HostStoreDisk {
             positions: view.positions,
             bytes: view.bytes,
             reused_objects,
+            tenant_scope: tenant_scope
+                .filter(|s| !s.is_empty())
+                .map(std::sync::Arc::from),
         })
     }
 
@@ -977,17 +996,24 @@ impl HostStoreDisk {
         if want == 0 || !short {
             return;
         }
-        let entries: Vec<_> = store.entries_lru().collect();
+        let entries: Vec<_> = store.entries_lru_with_tenant().collect();
         let view: Vec<Stored<'_>> = entries
             .iter()
-            .map(|&(key, kind, _)| Stored {
+            .map(|&(key, kind, _, _)| Stored {
                 key,
                 tip: kind == SaveKind::Tip,
             })
             .collect();
         for at in spill_picks(&view, want) {
-            let (key, kind, snapshot) = entries[at];
-            if let Some(held) = self.prepare_held(family, key, kind, snapshot, Reason::Watermark) {
+            let (key, kind, snapshot, tenant_scope) = entries[at];
+            if let Some(held) = self.prepare_held(
+                family,
+                key,
+                kind,
+                snapshot,
+                Reason::Watermark,
+                tenant_scope,
+            ) {
                 self.tier.enqueue(held);
             }
         }
@@ -1003,15 +1029,17 @@ impl HostStoreDisk {
         let Some(budget) = self.host_bytes.or_else(|| family.host_budget()) else {
             return;
         };
-        let mut entries: Vec<_> = store.entries_lru().collect();
-        entries.sort_by_key(|&(_, kind, _)| kind == SaveKind::Root);
+        let mut entries: Vec<_> = store.entries_lru_with_tenant().collect();
+        entries.sort_by_key(|&(_, kind, _, _)| kind == SaveKind::Root);
         let sizes: Vec<u64> = entries
             .iter()
-            .map(|&(_, _, snapshot)| family.view(snapshot).map_or(0, |view| view.bytes))
+            .map(|&(_, _, snapshot, _)| family.view(snapshot).map_or(0, |view| view.bytes))
             .collect();
         for at in over_budget_picks(&sizes, budget) {
-            let (key, kind, snapshot) = entries[at];
-            if let Some(held) = self.prepare_held(family, key, kind, snapshot, Reason::Budget) {
+            let (key, kind, snapshot, tenant_scope) = entries[at];
+            if let Some(held) =
+                self.prepare_held(family, key, kind, snapshot, Reason::Budget, tenant_scope)
+            {
                 self.tier.enqueue(held);
             }
         }
@@ -1066,10 +1094,10 @@ impl HostStoreDisk {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        let entries: Vec<_> = store.entries_lru().collect();
+        let entries: Vec<_> = store.entries_lru_with_tenant().collect();
         let view: Vec<Stored<'_>> = entries
             .iter()
-            .map(|&(key, kind, _)| Stored {
+            .map(|&(key, kind, _, _)| Stored {
                 key,
                 tip: kind == SaveKind::Tip,
             })
@@ -1077,8 +1105,8 @@ impl HostStoreDisk {
         let tips: Vec<Held> = stop_picks(&view)
             .into_iter()
             .filter_map(|at| {
-                let (key, kind, snapshot) = entries[at];
-                self.prepare_held(family, key, kind, snapshot, Reason::Stop)
+                let (key, kind, snapshot, tenant_scope) = entries[at];
+                self.prepare_held(family, key, kind, snapshot, Reason::Stop, tenant_scope)
             })
             .collect();
         let left_in_memory = entries.len().saturating_sub(tips.len());
@@ -2107,12 +2135,13 @@ mod async_promote_tests {
     }
 
     fn load_id() -> LoadIdentity {
-        LoadIdentity {
-            weights: "w-async".into(),
-            tokenizer: "tok-async".into(),
-            template: "tpl-async".into(),
-            numeric_path: "q8".into(),
-            family: FamilyContract {
+        LoadIdentity::unscoped(
+            "w-async",
+            "tok-async",
+            "tpl-async",
+            "q8",
+            "test-layout",
+            FamilyContract {
                 adapter: "test.async",
                 backend: "cpu",
                 snapshot_schema: "vec.v1",
@@ -2120,8 +2149,7 @@ mod async_promote_tests {
                 position_policy: "abs",
                 render_mode: "chat",
             },
-            layout: "test-layout".into(),
-        }
+        )
     }
 
     fn key(len: usize, seed: u32) -> Vec<u32> {

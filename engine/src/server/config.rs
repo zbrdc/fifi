@@ -109,6 +109,11 @@ pub(crate) struct Config {
     /// under the default tenant identity.
     #[serde(default)]
     pub(crate) tenant_keys_env: BTreeMap<String, String>,
+    /// Optional explicit trusted shared-namespace mapping (`tenant_id -> namespace_label`).
+    /// When omitted, every tenant uses its own isolated namespace scope. Two tenants explicitly
+    /// mapped to the same non-empty label share warm-turn, prefix, and KV cache namespaces.
+    #[serde(default)]
+    pub(crate) tenant_namespaces: BTreeMap<String, String>,
     /// True when the chat handler marks the last message boundary of each prompt, so that an
     /// engine can save and restore a prefix state. Unset resolves per family at engine
     /// construction: on for the two qualified reuse paths (the Flash-Next CUDA resume and
@@ -553,6 +558,16 @@ impl Config {
             }
             if env_var.is_empty() {
                 errors.push(format!("tenant_keys_env[{tenant}] must name a variable"));
+            }
+        }
+        for (tenant, namespace) in &self.tenant_namespaces {
+            if tenant.is_empty() {
+                errors.push("tenant_namespaces tenant id must not be empty".to_string());
+            }
+            if namespace.is_empty() {
+                errors.push(format!(
+                    "tenant_namespaces[{tenant}] namespace label must not be empty"
+                ));
             }
         }
         if self
@@ -2099,5 +2114,25 @@ mod tests {
         .to_string();
         let sn = load(&sn_text).expect("sensenova omitted tokenizer_dir");
         assert_eq!(sn.engines[0].tokenizer_dir, lone);
+    }
+
+    #[test]
+    fn tenant_namespaces_accepts_non_empty_mappings_and_refuses_empty_keys_or_labels() {
+        let mut ok_val: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        ok_val["tenant_namespaces"] = serde_json::json!({
+            "alpha": "team-shared",
+            "gamma": "team-shared"
+        });
+        let cfg = load(&ok_val.to_string()).expect("valid tenant_namespaces");
+        assert_eq!(cfg.tenant_namespaces.get("alpha").map(String::as_str), Some("team-shared"));
+        assert_eq!(cfg.tenant_namespaces.get("gamma").map(String::as_str), Some("team-shared"));
+
+        let mut empty_label: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        empty_label["tenant_namespaces"] = serde_json::json!({"alpha": ""});
+        assert!(message(load(&empty_label.to_string())).contains("tenant_namespaces"));
+
+        let mut empty_tenant: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        empty_tenant["tenant_namespaces"] = serde_json::json!({"": "team-shared"});
+        assert!(message(load(&empty_tenant.to_string())).contains("tenant_namespaces"));
     }
 }

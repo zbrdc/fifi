@@ -80,6 +80,8 @@ impl EngineEntry {
     }
 }
 
+type PromptMemoryMap = Arc<Mutex<HashMap<(String, String), Vec<u32>>>>;
+
 pub(crate) struct AppState {
     keys: KeyTable,
     /// The engines this process serves, as one immutable snapshot:
@@ -134,8 +136,8 @@ pub(crate) struct AppState {
     /// The sampler-trace ring, fed by submit when a request arms capture
     /// and read by `GET /v1/sampler-trace`.
     traces: SamplerTraceRing,
-    /// The previous prompt ids per model, for the request log's LCP row.
-    prompt_memory: Arc<Mutex<HashMap<String, Vec<u32>>>>,
+    /// The previous prompt ids per `(tenant_scope, model)`, for the request log's LCP row.
+    prompt_memory: PromptMemoryMap,
     /// The built frontend directory served at `/`, when configured.
     web_dir: Option<std::path::PathBuf>,
     /// True when the listening socket is bound to a loopback address.
@@ -275,6 +277,22 @@ impl AppState {
         self
     }
 
+    /// Builder: maps configured tenants to explicit trusted shared cache namespaces.
+    pub(crate) fn with_tenant_namespaces<I, K, V>(mut self, mapping: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.keys = self.keys.with_trusted_namespaces(mapping);
+        self
+    }
+
+    /// Resolves `tenant` into its canonical cache namespace label.
+    pub(crate) fn resolve_tenant_scope(&self, tenant: &TenantId) -> Arc<str> {
+        Arc::from(self.keys.resolve_namespace(tenant))
+    }
+
     /// Builder: run.rs applies the config's `sample_trace` setting.
     pub(crate) fn with_sample_trace(mut self, on: bool) -> Self {
         self.sample_trace = on;
@@ -329,13 +347,15 @@ impl AppState {
         &self.web_sessions
     }
 
-    pub(crate) fn note_prompt(&self, model: &str, ids: &[u32]) -> u32 {
+    pub(crate) fn note_prompt_for_tenant(&self, tenant: &TenantId, model: &str, ids: &[u32]) -> u32 {
+        let scope = self.keys.resolve_namespace(tenant);
+        let key = (scope, model.to_string());
         let mut memory = self.prompt_memory.lock().unwrap_or_else(|e| e.into_inner());
         let lcp = memory
-            .get(model)
+            .get(&key)
             .map(|prev| prev.iter().zip(ids).take_while(|(a, b)| a == b).count())
             .unwrap_or(0) as u32;
-        memory.insert(model.to_string(), ids.to_vec());
+        memory.insert(key, ids.to_vec());
         lcp
     }
 

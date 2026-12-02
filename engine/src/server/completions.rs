@@ -4,7 +4,8 @@
 //! token. The job, the stop strings, the usage, and the stream go through the same admission and
 //! reply pump as a chat completion; only the request fields and the reply shape differ.
 
-use super::chat::{Admission, ReplyMode, SubmittedBatch, admit_many, read_body};
+use super::auth::TenantId;
+use super::chat::{Admission, ReplyMode, SubmittedBatch, admit_many_for_tenant, read_body};
 use super::error::ServerError;
 use super::messages::{bad, optional_string};
 use super::reply::{RunningJob, collect_with_logprobs};
@@ -18,6 +19,7 @@ use super::validate::{
 use super::wire::{Completion, TextChoiceSpec, Usage, format_completion_logprobs};
 use crate::family::sampler::SamplingParams;
 use crate::tokenizer::PromptBoundaries;
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -45,17 +47,22 @@ struct CompletionInput {
 }
 
 /// The route handler. Every failure before the reply is a JSON error.
-pub(crate) async fn completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    match reply(&state, body).await {
+pub(crate) async fn completions(
+    State(state): State<Arc<AppState>>,
+    tenant: Option<Extension<TenantId>>,
+    body: Body,
+) -> Response {
+    let tenant = TenantId::from_extension(tenant);
+    match reply(&state, &tenant, body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
+async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Response, ServerError> {
     let input = parse_completion(&read_body(body).await?)?;
     let stream = input.stream;
-    let mut submitted = submit(state, input).await?;
+    let mut submitted = submit(state, tenant, input).await?;
     if stream {
         let keep_alive = state.keep_alive();
         return Ok(sse::respond_text_many(
@@ -165,7 +172,11 @@ fn check_supported(object: &Map<String, Value>) -> Result<(), ServerError> {
 }
 
 /// Resolves the engine, tokenizes the prompt as written, and queues `n` jobs.
-async fn submit(state: &AppState, input: CompletionInput) -> Result<SubmittedBatch, ServerError> {
+async fn submit(
+    state: &AppState,
+    tenant: &TenantId,
+    input: CompletionInput,
+) -> Result<SubmittedBatch, ServerError> {
     let entry = state.resolve(
         input.session.as_deref(),
         input.engine.as_deref(),
@@ -209,7 +220,7 @@ async fn submit(state: &AppState, input: CompletionInput) -> Result<SubmittedBat
         endpoint: "/v1/completions",
         session: input.session.clone(),
     };
-    admit_many(state, &entry, admission)
+    admit_many_for_tenant(state, &entry, admission, tenant)
 }
 
 #[cfg(test)]

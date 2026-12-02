@@ -885,11 +885,11 @@ mod device {
                     ),
                     bolt::attn_split_wanted()?.then(|| model.attn_splits()),
                 );
-                let identity = PrefixIdentity {
-                    weights: load.weights.as_str().into(),
-                    tokenizer: load.tokenizer.as_str().into(),
-                    template: load.template.as_str().into(),
-                };
+                let identity = PrefixIdentity::pinned(
+                    load.weights.as_str(),
+                    load.tokenizer.as_str(),
+                    load.template.as_str(),
+                );
                 let (prefix, store) = prefix_store(
                     prefix_reuse,
                     || kv_cache::default_host_budget(crate::family::mem::process_resident_bytes()),

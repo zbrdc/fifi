@@ -787,6 +787,120 @@ pub(crate) struct NvmeSpillFile {
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
+const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
+
+#[cfg(unix)]
+fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = dir.join(SLAB_SWEEP_LOCK_FILE);
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| {
+            EngError::Checkpoint(format!(
+                "{what}: failed to open slab sweep lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+    loop {
+        match rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(lock_file),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                return Err(EngError::Checkpoint(format!(
+                    "{what}: failed to lock slab sweep lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Sweeps crash-leftover `.slab` orphan files whose filename starts with any prefix in
+/// `sweep_prefixes` and whose advisory `flock` can be acquired, then creates and exclusively locks
+/// the new live `.slab` file — all under a per-directory advisory sweep lock so concurrent initializers
+/// cannot unlink each other's newly created slabs.
+///
+/// Persistent `kv_disk` / Honeycomb catalog state (`CACHE.json`, `entries/`, `objects/`, `LOCK`)
+/// and `.fifi-slab-sweep.lock` never match `<prefix>*.slab` and are left untouched.
+#[cfg(unix)]
+pub(crate) fn open_locked_slab(
+    dir: &Path,
+    sweep_prefixes: &[&str],
+    mut next_name: impl FnMut() -> String,
+    what: &str,
+) -> Result<(File, PathBuf), EngError> {
+    crate::storage_guard::require_local(dir, what)?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        EngError::Checkpoint(format!(
+            "{what}: failed to create directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    crate::storage_guard::require_local(dir, what)?;
+    let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".slab") || !sweep_prefixes.iter().any(|p| name.starts_with(p)) {
+                continue;
+            }
+            let candidate = entry.path();
+            let Ok(cand_file) = OpenOptions::new().read(true).open(&candidate) else {
+                continue;
+            };
+            if rustix::fs::flock(
+                &cand_file,
+                rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            )
+            .is_ok()
+            {
+                let _ = std::fs::remove_file(&candidate);
+            }
+        }
+    }
+    for attempt in 0..64 {
+        let path = dir.join(next_name());
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 63 => continue,
+            Err(e) => {
+                return Err(EngError::Checkpoint(format!(
+                    "{what}: failed to open slab file {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        if let Err(e) =
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        {
+            let _ = std::fs::remove_file(&path);
+            return Err(EngError::Checkpoint(format!(
+                "{what}: failed to acquire flock on {}: {e}",
+                path.display()
+            )));
+        }
+        return Ok((file, path));
+    }
+    Err(EngError::Checkpoint(format!(
+        "{what}: exhausted slab name retries in {}",
+        dir.display()
+    )))
+}
+
+#[cfg(unix)]
 fn write_exact_at(file: &File, mut offset: u64, mut bytes: &[u8]) -> std::io::Result<()> {
     while !bytes.is_empty() {
         let n = file.write_at(bytes, offset)?;
@@ -859,28 +973,16 @@ impl NvmeSpillFile {
                 Some(usize::try_from(b / stride_u64).unwrap_or(usize::MAX))
             }
         };
-        crate::storage_guard::require_local(dir, "dormant NVMe spill directory")?;
-        std::fs::create_dir_all(dir).map_err(|e| {
-            EngError::Checkpoint(format!(
-                "dormant_stage: failed to create NVMe spill dir {}: {e}",
-                dir.display()
-            ))
-        })?;
-        crate::storage_guard::require_local(dir, "dormant NVMe spill directory")?;
-        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = dir.join(format!("fifi-dormant-{pid}-{entry_id}-{seq}.slab"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| {
-                EngError::Checkpoint(format!(
-                    "dormant_stage: failed to open NVMe spill file {}: {e}",
-                    path.display()
-                ))
-            })?;
+        let (file, path) = open_locked_slab(
+            dir,
+            &["fifi-dormant-"],
+            || {
+                let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("fifi-dormant-{pid}-{entry_id}-{seq}.slab")
+            },
+            "dormant NVMe spill directory",
+        )?;
         Ok(Self {
             file,
             path,
@@ -3549,6 +3651,43 @@ mod tests {
         assert_eq!(plan.demotions.len(), 2);
         assert_eq!(plan.hot_blocks, 4);
         assert_eq!(plan.capped_blocks, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_file_sweeps_unlocked_orphans_and_preserves_locked_live_and_kv_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir.path().join("fifi-dormant-999999-1-0.slab");
+        let locked_other = dir.path().join("fifi-dormant-888888-2-0.slab");
+        let kv_meta = dir.path().join("CACHE.json");
+        std::fs::write(&orphan, b"orphan-dormant").unwrap();
+        std::fs::write(&kv_meta, b"{}").unwrap();
+
+        let held_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&locked_other)
+            .unwrap();
+        rustix::fs::flock(&held_file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("lock simulated live sibling dormant slab");
+
+        let spill_1 = NvmeSpillFile::open(dir.path(), 1, 4_096).unwrap();
+        assert!(!orphan.exists(), "unlocked dormant orphan .slab must be swept");
+        assert!(locked_other.exists(), "flock-held dormant sibling .slab must survive");
+        assert!(kv_meta.exists(), "persistent CACHE.json must survive");
+        assert!(spill_1.path().exists());
+
+        let spill_2 = NvmeSpillFile::open(dir.path(), 2, 4_096).unwrap();
+        assert!(spill_1.path().exists(), "first live dormant slab must remain");
+        assert!(spill_2.path().exists(), "second live dormant slab must remain");
+        let path_1 = spill_1.path().to_path_buf();
+        let path_2 = spill_2.path().to_path_buf();
+        drop(spill_2);
+        drop(spill_1);
+        drop(held_file);
+        assert!(!path_1.exists());
+        assert!(!path_2.exists());
     }
 }
 

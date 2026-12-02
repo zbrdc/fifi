@@ -211,6 +211,8 @@ pub(crate) struct LoadIdentity {
     /// its payload bytes and its rule for token positions. Each names a contract: an entry is
     /// read only by a load that names the same one.
     pub(crate) family: FamilyContract,
+    /// Optional canonical tenant or trusted shared-namespace scope (empty when unscoped).
+    pub(crate) tenant_scope: String,
 }
 
 /// The parts of an entry's identity that a family fixes by its code, not by the checkpoint.
@@ -226,6 +228,53 @@ pub(crate) struct FamilyContract {
 }
 
 impl LoadIdentity {
+    /// Constructs a load identity from explicit model/text/contract fields with no tenant scope.
+    pub(crate) fn unscoped(
+        weights: impl Into<String>,
+        tokenizer: impl Into<String>,
+        template: impl Into<String>,
+        numeric_path: impl Into<String>,
+        layout: impl Into<String>,
+        family: FamilyContract,
+    ) -> Self {
+        Self {
+            weights: weights.into(),
+            tokenizer: tokenizer.into(),
+            template: template.into(),
+            numeric_path: numeric_path.into(),
+            layout: layout.into(),
+            family,
+            tenant_scope: String::new(),
+        }
+    }
+
+    /// Constructs a load identity bound to a [`crate::family::session::PrefixIdentity`],
+    /// preserving any canonical tenant/namespace carried in `identity.tenant`.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn from_prefix(
+        identity: &crate::family::session::PrefixIdentity,
+        numeric_path: impl Into<String>,
+        layout: impl Into<String>,
+        family: FamilyContract,
+    ) -> Self {
+        Self {
+            weights: identity.weights.to_string(),
+            tokenizer: identity.tokenizer.to_string(),
+            template: identity.template.to_string(),
+            numeric_path: numeric_path.into(),
+            layout: layout.into(),
+            family,
+            tenant_scope: identity.tenant.to_string(),
+        }
+    }
+
+    /// Returns a copy bound to explicit canonical `tenant_scope` (empty unscopes).
+    pub(crate) fn with_tenant_scope(&self, tenant_scope: impl Into<String>) -> Self {
+        let mut copy = self.clone();
+        copy.tenant_scope = tenant_scope.into();
+        copy
+    }
+
     /// False when any digest is missing: such a load must not read or write the cache.
     pub(crate) fn is_complete(&self) -> bool {
         [&self.weights, &self.tokenizer, &self.template]
@@ -243,6 +292,17 @@ impl LoadIdentity {
     fn record(&self) -> Identity {
         let digest =
             |tag: &str, text: &str| H64::from_digest(sha256(&[tag.as_bytes(), text.as_bytes()]));
+        let position_policy_digest = if self.tenant_scope.is_empty() {
+            digest("position", self.family.position_policy)
+        } else {
+            H64::from_digest(sha256(&[
+                b"position",
+                b"\0fifi-tenant-scope-v1\0",
+                self.tenant_scope.as_bytes(),
+                b"\0",
+                self.family.position_policy.as_bytes(),
+            ]))
+        };
         Identity {
             model_digest: digest("model", &self.weights),
             weight_layout_digest: digest("layout", &self.layout),
@@ -256,7 +316,7 @@ impl LoadIdentity {
                 "numeric",
                 &format!("recipe-v{NUMERIC_RECIPE_VERSION}; {}", self.numeric_path),
             ),
-            position_policy_digest: digest("position", self.family.position_policy),
+            position_policy_digest,
             render_mode: self.family.render_mode.to_owned(),
             kv_layout_digest: digest("kv-layout", &self.layout),
         }
@@ -365,6 +425,8 @@ enum Command {
         id: u64,
         spec: WriteSpec,
         need: u64,
+        namespace: [u8; 32],
+        identity: Box<Identity>,
         reused_pinned: Vec<H64>,
     },
     Data {
@@ -406,6 +468,11 @@ struct State {
     quota: u64,
     /// Entries removed to stay inside the quota since open.
     evicted: u64,
+    /// Active query/write namespace, optional legacy migration namespace, and serialized identity
+    /// (mutable per request tenant scope).
+    namespace: [u8; 32],
+    legacy_namespace: Option<[u8; 32]>,
+    identity: Identity,
     /// Objects the save in flight has installed, with how many saves hold each. An installed
     /// object may be one an older entry already names (identical bytes are stored once); eviction
     /// must not remove it from under the manifest that is about to name it.
@@ -440,10 +507,9 @@ impl State {
 
 struct Shared {
     root: DiskRoot,
-    namespace: [u8; 32],
-    /// Optional compatible legacy schema namespace admitted for lossless read-time migration.
-    legacy_namespace: Option<[u8; 32]>,
-    identity: Identity,
+    base_load: LoadIdentity,
+    /// Optional compatible legacy schema load identity admitted for lossless read-time migration.
+    legacy_base_load: Option<LoadIdentity>,
     state: Mutex<State>,
 }
 
@@ -452,6 +518,18 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn scope_pair(&self, state: &State, tenant_scope: Option<&str>) -> ([u8; 32], Identity) {
+        match tenant_scope.filter(|s| !s.is_empty()) {
+            Some(scope) => {
+                let scoped = self.base_load.with_tenant_scope(scope);
+                let identity = scoped.record();
+                let namespace = identity.namespace();
+                (namespace, identity)
+            }
+            None => (state.namespace, state.identity.clone()),
+        }
     }
 
     /// Removes one entry and every object no other entry names.
@@ -558,9 +636,10 @@ pub(crate) struct Candidate {
     /// The key length: positions + 1, the tokens a restore covers.
     pub(crate) key_len: usize,
     pub(crate) capture: Capture,
-    /// True when this candidate belongs to `Shared::legacy_namespace` and must be migrated
+    /// True when this candidate belongs to `legacy_base_load` and must be migrated
     /// losslessly into the current canonical representation before restoring.
     pub(crate) legacy: bool,
+    namespace: [u8; 32],
 }
 
 /// What a verified read cost.
@@ -717,11 +796,22 @@ fn aligned_buffer(bytes: usize) -> &'static mut [u8] {
 }
 
 fn credential_scope() -> H32 {
+    credential_scope_for(None)
+}
+
+/// Derives the `DiskRoot` credential scope from Linux `effective_uid` and an optional explicit
+/// tenant/namespace scope. Shared multi-tenant cache roots under one OS user use `None` at
+/// `DiskRoot::open_or_create` while isolating entries per tenant via `LoadIdentity::namespace()`.
+pub(crate) fn credential_scope_for(tenant_scope: Option<&str>) -> H32 {
     #[cfg(target_os = "linux")]
     let uid = disk_store::effective_uid();
     #[cfg(not(target_os = "linux"))]
     let uid = 0u32;
-    let digest = sha256(&[SCOPE_SEED, &uid.to_le_bytes()]);
+    let uid_le = uid.to_le_bytes();
+    let digest = match tenant_scope.filter(|s| !s.is_empty()) {
+        Some(scope) => sha256(&[SCOPE_SEED, &uid_le, b"\0", scope.as_bytes()]),
+        None => sha256(&[SCOPE_SEED, &uid_le]),
+    };
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     H32::from_digest(id)
@@ -1690,14 +1780,16 @@ impl KvDisk {
             reading: std::collections::HashMap::new(),
             quota: quota_bytes,
             evicted: 0,
+            namespace,
+            legacy_namespace,
+            identity,
             pinned: std::collections::HashMap::new(),
             deferred_corrupt_objects: Vec::new(),
         };
         let shared = Arc::new(Shared {
             root,
-            namespace,
-            legacy_namespace,
-            identity,
+            base_load: load.clone(),
+            legacy_base_load: legacy.cloned(),
             state: Mutex::new(state),
         });
         // A quota below what the directory already holds (the disk filled up since, or the
@@ -2181,14 +2273,42 @@ impl KvDisk {
         }
     }
 
+    /// Switches the active tenant/namespace scope for subsequent lookups and writes while leaving
+    /// already-queued background writes and reads pinned to the namespace they started under.
+    pub(crate) fn set_tenant_scope(&self, tenant_scope: Option<&str>) {
+        let scope = tenant_scope.unwrap_or_default();
+        let scoped = self.shared.base_load.with_tenant_scope(scope);
+        let identity = scoped.record();
+        let namespace = identity.namespace();
+        let legacy_namespace = self
+            .shared
+            .legacy_base_load
+            .as_ref()
+            .map(|legacy| legacy.with_tenant_scope(scope).record().namespace())
+            .filter(|ns| *ns != namespace);
+        let mut state = self.shared.lock();
+        state.namespace = namespace;
+        state.legacy_namespace = legacy_namespace;
+        state.identity = identity;
+    }
+
     /// Longest persisted key of this load that is a prefix of (or equal to) `key`.
     pub(crate) fn longest_stored_prefix_len(&self, key: &[u32]) -> usize {
+        self.longest_stored_prefix_len_in_scope(key, None)
+    }
+
+    pub(crate) fn longest_stored_prefix_len_in_scope(
+        &self,
+        key: &[u32],
+        tenant_scope: Option<&str>,
+    ) -> usize {
         let state = self.shared.lock();
+        let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
         state
             .records
             .iter()
             .filter(|record| {
-                record.namespace == self.shared.namespace
+                record.namespace == namespace
                     && record.tokens.len() <= key.len()
                     && key.starts_with(&record.tokens)
             })
@@ -2208,9 +2328,13 @@ impl KvDisk {
 
     /// Whether an entry of this load holds exactly these tokens.
     pub(crate) fn has_exact(&self, tokens: &[u32]) -> bool {
-        let namespace = self.shared.namespace;
-        self.shared
-            .lock()
+        self.has_exact_in_scope(tokens, None)
+    }
+
+    pub(crate) fn has_exact_in_scope(&self, tokens: &[u32], tenant_scope: Option<&str>) -> bool {
+        let state = self.shared.lock();
+        let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
+        state
             .records
             .iter()
             .any(|record| record.namespace == namespace && record.tokens.as_ref() == tokens)
@@ -2218,9 +2342,9 @@ impl KvDisk {
 
     /// Entries of this load.
     pub(crate) fn entry_count(&self) -> usize {
-        let namespace = self.shared.namespace;
-        self.shared
-            .lock()
+        let state = self.shared.lock();
+        let namespace = state.namespace;
+        state
             .records
             .iter()
             .filter(|record| record.namespace == namespace)
@@ -2231,26 +2355,23 @@ impl KvDisk {
     /// configured legacy entries exist at equal length, canonical always wins.
     pub(crate) fn lookup(&self, prompt: &[u32]) -> Option<Candidate> {
         let state = self.shared.lock();
+        let namespace = state.namespace;
+        let legacy_namespace = state.legacy_namespace;
         state
             .records
             .iter()
             .filter(|record| {
-                (record.namespace == self.shared.namespace
-                    || self.shared.legacy_namespace == Some(record.namespace))
+                (record.namespace == namespace || legacy_namespace == Some(record.namespace))
                     && record.tokens.len() < prompt.len()
                     && prompt.starts_with(&record.tokens)
             })
-            .max_by_key(|record| {
-                (
-                    record.tokens.len(),
-                    record.namespace == self.shared.namespace,
-                )
-            })
+            .max_by_key(|record| (record.tokens.len(), record.namespace == namespace))
             .map(|record| Candidate {
                 sha: record.sha,
                 key_len: record.tokens.len(),
                 capture: record.capture,
-                legacy: record.namespace != self.shared.namespace,
+                legacy: record.namespace != namespace,
+                namespace: record.namespace,
             })
     }
 
@@ -2259,12 +2380,13 @@ impl KvDisk {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lookup_all(&self, prompt: &[u32]) -> Vec<Candidate> {
         let state = self.shared.lock();
+        let namespace = state.namespace;
+        let legacy_namespace = state.legacy_namespace;
         let mut found: Vec<Candidate> = state
             .records
             .iter()
             .filter(|record| {
-                (record.namespace == self.shared.namespace
-                    || self.shared.legacy_namespace == Some(record.namespace))
+                (record.namespace == namespace || legacy_namespace == Some(record.namespace))
                     && record.tokens.len() < prompt.len()
                     && prompt.starts_with(&record.tokens)
             })
@@ -2272,7 +2394,8 @@ impl KvDisk {
                 sha: record.sha,
                 key_len: record.tokens.len(),
                 capture: record.capture,
-                legacy: record.namespace != self.shared.namespace,
+                legacy: record.namespace != namespace,
+                namespace: record.namespace,
             })
             .collect();
         found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
@@ -2287,9 +2410,10 @@ impl KvDisk {
         max_positions: usize,
     ) -> Vec<(std::sync::Arc<[u32]>, u64)> {
         let state = self.shared.lock();
+        let namespace = state.namespace;
         let mut entries = Vec::new();
         for record in &state.records {
-            if record.namespace != self.shared.namespace {
+            if record.namespace != namespace {
                 continue;
             }
             if record.tokens.len() <= 1 || record.tokens.len() - 1 > max_positions {
@@ -2521,6 +2645,7 @@ impl KvDisk {
                             key_len: 0,
                             capture: Capture::Periodic,
                             legacy: false,
+                            namespace: [0u8; 32],
                         },
                         Err(DiskMiss::Refused(
                             "kv-disk-reader thread exited unexpectedly".into(),
@@ -2661,14 +2786,12 @@ fn read_inner_on(
         return Err(DiskMiss::Refused("the read was cancelled".into()));
     }
     let manifest = shared.root.read_entry(&candidate.sha)?;
-    let expected_namespace = if candidate.legacy {
-        shared.legacy_namespace.ok_or_else(|| {
-            DiskMiss::Incompatible("the legacy entry has no configured migration source".into())
-        })?
-    } else {
-        shared.namespace
-    };
-    if manifest.namespace.0 != expected_namespace {
+    if candidate.legacy && shared.legacy_base_load.is_none() {
+        return Err(DiskMiss::Incompatible(
+            "the legacy entry has no configured migration source".into(),
+        ));
+    }
+    if manifest.namespace.0 != candidate.namespace {
         return Err(DiskMiss::Incompatible(
             "the entry belongs to another load".into(),
         ));
@@ -2783,28 +2906,36 @@ fn read_inner_on(
 
 impl KvDisk {
     /// Returns verified on-disk [`Dependency`] objects for full, block-aligned `PageChunk` frames
-    /// already persisted by the stored entry of this load sharing the longest common fed prefix
-    /// with `tokens` (including growing turns whose previous tip ended with a short divergent
-    /// suffix and forked branches sharing an immutable prefix). Reusing these dependencies avoids
-    /// device readback, staging, hashing, and NVMe writes for immutable prefix frames. Any missing
-    /// or size-mismatched object is omitted fail-closed.
+    /// already persisted by the stored entry of this load (or tenant scope) sharing the longest
+    /// common fed prefix with `tokens` (including growing turns whose previous tip ended with a
+    /// short divergent suffix and forked branches sharing an immutable prefix). Reusing these
+    /// dependencies avoids device readback, staging, hashing, and NVMe writes for immutable prefix
+    /// frames. Any missing or size-mismatched object is omitted fail-closed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reusable_page_chunks(
         &self,
         tokens: &[u32],
+    ) -> std::collections::HashMap<(u32, u64, u64), Dependency> {
+        self.reusable_page_chunks_in_scope(tokens, None)
+    }
+
+    pub(crate) fn reusable_page_chunks_in_scope(
+        &self,
+        tokens: &[u32],
+        tenant_scope: Option<&str>,
     ) -> std::collections::HashMap<(u32, u64, u64), Dependency> {
         let mut out = std::collections::HashMap::new();
         if tokens.len() < 2 {
             return out;
         }
         let target_positions = tokens.len() - 1;
-        let found = {
+        let (namespace, found) = {
             let state = self.shared.lock();
-            state
+            let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
+            let found = state
                 .records
                 .iter()
-                .filter(|record| {
-                    record.namespace == self.shared.namespace && record.tokens.len() >= 2
-                })
+                .filter(|record| record.namespace == namespace && record.tokens.len() >= 2)
                 .filter_map(|record| {
                     let record_positions = record.tokens.len() - 1;
                     let lcp = tokens
@@ -2819,7 +2950,8 @@ impl KvDisk {
                         record.sha,
                     ))
                 })
-                .max_by_key(|&(shared_positions, key_len, _)| (shared_positions, key_len))
+                .max_by_key(|&(shared_positions, key_len, _)| (shared_positions, key_len));
+            (namespace, found)
         };
         let Some((shared_positions, _, sha)) = found else {
             return out;
@@ -2827,7 +2959,7 @@ impl KvDisk {
         let Ok(manifest) = self.shared.root.read_entry(&sha) else {
             return out;
         };
-        if manifest.namespace.0 != self.shared.namespace
+        if manifest.namespace.0 != namespace
             || !manifest.tokens_prefix_equal(&tokens[..shared_positions])
         {
             return out;
@@ -2867,6 +2999,14 @@ impl KvDisk {
     /// Starts a save, or says why it is not worth one. The entry's bytes are reserved against the
     /// quota first, evicting the least recently used entries to make room.
     pub(crate) fn begin_write(&mut self, spec: WriteSpec) -> Result<WriteJob, WriteSkip> {
+        self.begin_write_for_tenant(spec, None)
+    }
+
+    pub(crate) fn begin_write_for_tenant(
+        &mut self,
+        spec: WriteSpec,
+        tenant_scope: Option<&str>,
+    ) -> Result<WriteJob, WriteSkip> {
         if spec.tokens.len() < 2
             || spec.object_bytes.is_empty()
             || spec.object_bytes.contains(&0)
@@ -2931,9 +3071,9 @@ impl KvDisk {
             return Err(WriteSkip::Short);
         }
         let need = spec.new_payload_bytes() + 4_096 + 12 * spec.tokens.len() as u64;
-        {
+        let (namespace, identity) = {
             let mut state = self.shared.lock();
-            let namespace = self.shared.namespace;
+            let (namespace, identity) = self.shared.scope_pair(&state, tenant_scope);
             let stamp = state.tick();
             if let Some(record) = state.records.iter_mut().find(|record| {
                 record.namespace == namespace && record.tokens.as_ref() == spec.tokens.as_slice()
@@ -2982,7 +3122,8 @@ impl KvDisk {
                 return Err(WriteSkip::DiskLow { free, need });
             }
             state.reserved += need;
-        }
+            (namespace, identity)
+        };
         self.next_id += 1;
         let id = self.next_id;
         let positions = spec.positions();
@@ -2992,6 +3133,8 @@ impl KvDisk {
                 id,
                 spec,
                 need,
+                namespace,
+                identity: Box::new(identity),
                 reused_pinned: reused_pinned.clone(),
             })
             .is_err()
@@ -3206,6 +3349,8 @@ struct Current {
     id: u64,
     spec: WriteSpec,
     need: u64,
+    namespace: [u8; 32],
+    identity: Identity,
     installed: Vec<disk_store::Dependency>,
     /// Pre-existing dependencies pinned by `begin_write`.
     reused_pinned: Vec<H64>,
@@ -3236,6 +3381,8 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
                 id,
                 spec,
                 need,
+                namespace,
+                identity,
                 reused_pinned,
             } => {
                 if let Some(old) = current.take() {
@@ -3245,6 +3392,8 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
                     id,
                     spec,
                     need,
+                    namespace,
+                    identity: *identity,
                     installed: Vec::new(),
                     reused_pinned,
                     newly_pinned: Vec::new(),
@@ -3384,7 +3533,7 @@ fn feed(
             .iter()
             .enumerate()
             .filter(|(_, record)| {
-                record.namespace == shared.namespace
+                record.namespace == job.namespace
                     && record.capture == Capture::Tip
                     && record.tokens.len() < job.spec.tokens.len()
                     && job.spec.tokens.starts_with(&record.tokens)
@@ -3395,7 +3544,7 @@ fn feed(
         // Records are indexed before removal shifts them: remove from the back.
         state.records.push(Record {
             sha,
-            namespace: shared.namespace,
+            namespace: job.namespace,
             tokens: job.spec.tokens.clone().into(),
             capture: job.spec.capture,
             objects,
@@ -3408,7 +3557,7 @@ fn feed(
     } else {
         state.records.push(Record {
             sha,
-            namespace: shared.namespace,
+            namespace: job.namespace,
             tokens: job.spec.tokens.clone().into(),
             capture: job.spec.capture,
             objects,
@@ -3446,8 +3595,8 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
         entry_id: disk_store::fresh_entry_id(),
         engine_id: billing_engine(),
         credential_scope: shared.root.credential_scope(),
-        namespace: H64::from_digest(shared.namespace),
-        identity: shared.identity.clone(),
+        namespace: H64::from_digest(job.namespace),
+        identity: job.identity.clone(),
         created_unix_ms: unix_ms,
         p,
         q,
@@ -3457,7 +3606,7 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
         block_hashes: Vec::new(),
         provenance: Provenance {
             capture_kind: spec.capture.name().to_owned(),
-            numeric_recipe_digest: shared.identity.numeric_recipe_digest,
+            numeric_recipe_digest: job.identity.numeric_recipe_digest,
             actual_fed_cuts: vec![p],
             save_lattice: SaveLattice {
                 origin_q: q,
@@ -3490,7 +3639,7 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
                     byte_offset: 0,
                     byte_length: dep.file_bytes,
                     at_p: p,
-                    schema: shared.identity.snapshot_schema.clone(),
+                    schema: job.identity.snapshot_schema.clone(),
                 });
                 fixed += 1;
             }
@@ -4024,13 +4173,13 @@ mod frame_dedup_tests {
     use crate::EngError;
 
     fn test_load() -> LoadIdentity {
-        LoadIdentity {
-            weights: "w-frame-dedup".to_owned(),
-            tokenizer: "tok".to_owned(),
-            template: "tpl".to_owned(),
-            numeric_path: "steps-fp16".to_owned(),
-            layout: "attn-frame-test".to_owned(),
-            family: FamilyContract {
+        LoadIdentity::unscoped(
+            "w-frame-dedup",
+            "tok",
+            "tpl",
+            "steps-fp16",
+            "attn-frame-test",
+            FamilyContract {
                 adapter: "test.adapter",
                 backend: "test.backend",
                 snapshot_schema: "test.state.v1",
@@ -4038,7 +4187,7 @@ mod frame_dedup_tests {
                 position_policy: "absolute",
                 render_mode: "chat",
             },
-        }
+        )
     }
 
     fn make_tokens(len: usize, seed: u32) -> Vec<u32> {

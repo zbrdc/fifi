@@ -6452,11 +6452,11 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         "branch prompt must diverge immediately after root boundary"
     );
 
-    let identity = PrefixIdentity {
-        weights: Arc::from(format!("sensenova-loop-9b-persist-{ctx_tokens}")),
-        tokenizer: "sensenova-gguf-tok-v1".into(),
-        template: "sensenova-chat-v1".into(),
-    };
+    let identity = PrefixIdentity::pinned(
+        format!("sensenova-loop-9b-persist-{ctx_tokens}"),
+        "sensenova-gguf-tok-v1",
+        "sensenova-chat-v1",
+    );
     let store_limits = StoreLimits {
         roots: 2,
         entries: 4,

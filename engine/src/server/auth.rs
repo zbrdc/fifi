@@ -26,6 +26,22 @@ impl TenantId {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub(crate) fn from_extension(ext: Option<axum::extract::Extension<Self>>) -> Self {
+        ext.map_or_else(Self::default_tenant, |axum::extract::Extension(id)| id)
+    }
+}
+
+/// Canonical cache namespace string for an isolated, unmapped tenant id.
+/// Prefixed distinctly from [`canonical_shared_scope`] so an unmapped tenant id can never collide
+/// with an explicitly configured trusted shared-namespace label.
+pub(crate) fn canonical_tenant_scope(tenant_id: &str) -> String {
+    format!("tenant:{tenant_id}")
+}
+
+/// Canonical cache namespace string for an explicitly configured trusted shared namespace.
+pub(crate) fn canonical_shared_scope(namespace: &str) -> String {
+    format!("shared:{namespace}")
 }
 
 #[derive(Clone)]
@@ -34,10 +50,12 @@ struct TenantKey {
     secret: Vec<u8>,
 }
 
-/// Constant-time API key table mapping bearer/API credentials to [`TenantId`].
+/// Constant-time API key table mapping bearer/API credentials to [`TenantId`] and resolving each
+/// tenant to an isolated or explicitly configured trusted shared namespace scope.
 #[derive(Clone)]
 pub(crate) struct KeyTable {
     entries: Vec<TenantKey>,
+    trusted_namespaces: std::collections::HashMap<String, String>,
 }
 
 impl KeyTable {
@@ -48,6 +66,7 @@ impl KeyTable {
                 tenant: TenantId::default_tenant(),
                 secret: primary_key.to_vec(),
             }],
+            trusted_namespaces: std::collections::HashMap::new(),
         }
     }
 
@@ -60,6 +79,34 @@ impl KeyTable {
             });
         }
         self
+    }
+
+    /// Attaches explicit `tenant_id -> shared_namespace` mappings.
+    /// Empty tenant ids or empty namespace labels are ignored cleanly here (validated at config
+    /// load time by `Config::collect_check_errors`).
+    pub(crate) fn with_trusted_namespaces<I, K, V>(mut self, mapping: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (tenant, namespace) in mapping {
+            let tenant = tenant.into();
+            let namespace = namespace.into();
+            if !tenant.is_empty() && !namespace.is_empty() {
+                self.trusted_namespaces.insert(tenant, namespace);
+            }
+        }
+        self
+    }
+
+    /// Resolves `tenant` into its canonical cache namespace label (`shared:<ns>` when mapped to an
+    /// explicit trusted namespace, otherwise `tenant:<id>`).
+    pub(crate) fn resolve_namespace(&self, tenant: &TenantId) -> String {
+        match self.trusted_namespaces.get(tenant.as_str()) {
+            Some(ns) if !ns.is_empty() => canonical_shared_scope(ns),
+            _ => canonical_tenant_scope(tenant.as_str()),
+        }
     }
 
     /// Evaluates every configured key in constant time without short-circuiting.
@@ -354,5 +401,33 @@ mod tests {
             authenticate_messages(&msg, &keys),
             Ok(TenantId::new("beta"))
         );
+    }
+
+    #[test]
+    fn trusted_namespace_mapping_shares_explicit_team_and_isolates_unmapped() {
+        use super::{KeyTable, TenantId};
+        let keys = KeyTable::single(b"sk-primary")
+            .with_tenants(vec![
+                ("alpha".to_owned(), "sk-alpha".to_owned()),
+                ("beta".to_owned(), "sk-beta".to_owned()),
+                ("gamma".to_owned(), "sk-gamma".to_owned()),
+                ("team".to_owned(), "sk-team".to_owned()),
+                ("shared:team".to_owned(), "sk-literal".to_owned()),
+            ])
+            .with_trusted_namespaces([("alpha", "team"), ("gamma", "team")]);
+        let ns_default = keys.resolve_namespace(&TenantId::default_tenant());
+        let ns_alpha = keys.resolve_namespace(&TenantId::new("alpha"));
+        let ns_beta = keys.resolve_namespace(&TenantId::new("beta"));
+        let ns_gamma = keys.resolve_namespace(&TenantId::new("gamma"));
+        let ns_team = keys.resolve_namespace(&TenantId::new("team"));
+        let ns_literal = keys.resolve_namespace(&TenantId::new("shared:team"));
+
+        assert_eq!(ns_alpha, ns_gamma);
+        assert_ne!(ns_alpha, ns_beta);
+        assert_ne!(ns_alpha, ns_default);
+        assert_ne!(ns_beta, ns_default);
+        // Unmapped tenants named "team" or "shared:team" must never alias the trusted namespace.
+        assert_ne!(ns_team, ns_alpha);
+        assert_ne!(ns_literal, ns_alpha);
     }
 }

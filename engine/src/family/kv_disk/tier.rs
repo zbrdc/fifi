@@ -315,6 +315,8 @@ pub(crate) struct Held {
     pub(crate) bytes: u64,
     /// Optional pre-resolved on-disk `PageChunk` dependencies matching `SlabLayout::objects`.
     pub(crate) reused_objects: Vec<Option<Dependency>>,
+    /// Optional owning tenant/namespace label captured from [`crate::family::session::PrefixStore`].
+    pub(crate) tenant_scope: Option<std::sync::Arc<str>>,
 }
 
 /// The copy in progress: which run, and how far into it.
@@ -644,7 +646,10 @@ impl DiskTier {
                     reused_objects,
                 };
                 let evicted_before = self.cache.evicted();
-                match self.cache.begin_write(spec) {
+                match self
+                    .cache
+                    .begin_write_for_tenant(spec, held.tenant_scope.as_deref())
+                {
                     Ok(job) => {
                         self.inflight.push((job.id(), held.reason));
                         let evicted = self.cache.evicted() - evicted_before;
@@ -743,7 +748,7 @@ impl DiskTier {
             self.emit_drain_outcome(false, unwritten, 0, true, false, false, 0);
             return;
         }
-        tips.retain(|held| !self.has(&held.key));
+        tips.retain(|held| !self.has_scoped(&held.key, held.tenant_scope.as_deref()));
         let mut dropped = 0usize;
         // A waiting spill that is a tip stays (behind the new ones); anything else goes.
         for held in std::mem::take(&mut self.queued) {
@@ -989,9 +994,18 @@ impl DiskTier {
 
     /// Whether `key` is already on disk, waiting for the writer or being copied.
     pub(crate) fn has(&self, key: &[u32]) -> bool {
-        self.queued.iter().any(|held| held.key == key)
-            || self.copying.as_ref().is_some_and(|c| c.held.key == key)
-            || self.cache.has_exact(key)
+        self.has_scoped(key, None)
+    }
+
+    pub(crate) fn has_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
+        self.queued
+            .iter()
+            .any(|held| held.key == key && held.tenant_scope.as_deref() == tenant_scope)
+            || self
+                .copying
+                .as_ref()
+                .is_some_and(|c| c.held.key == key && c.held.tenant_scope.as_deref() == tenant_scope)
+            || self.cache.has_exact_in_scope(key, tenant_scope)
     }
 
     /// Evaluates and records anti-thrash admission rules for background (`Watermark`/`Budget`)
@@ -1000,15 +1014,17 @@ impl DiskTier {
     pub(crate) fn would_throttle_spill(
         &mut self,
         key: &[u32],
+        tenant_scope: Option<&str>,
         capture: Capture,
         reason: Reason,
     ) -> bool {
-        self.record_spill_throttle(key, capture, reason, Instant::now())
+        self.record_spill_throttle(key, tenant_scope, capture, reason, Instant::now())
     }
 
     fn record_spill_throttle(
         &mut self,
         key: &[u32],
+        tenant_scope: Option<&str>,
         capture: Capture,
         reason: Reason,
         now: Instant,
@@ -1017,7 +1033,7 @@ impl DiskTier {
             self.counters.skipped += 1;
             return true;
         }
-        if self.should_throttle_background_spill_fields(key, capture, reason, now) {
+        if self.should_throttle_background_spill_fields(key, tenant_scope, capture, reason, now) {
             self.counters.throttled += 1;
             return true;
         }
@@ -1027,6 +1043,7 @@ impl DiskTier {
     fn should_throttle_background_spill_fields(
         &mut self,
         key: &[u32],
+        tenant_scope: Option<&str>,
         capture: Capture,
         reason: Reason,
         now: Instant,
@@ -1052,7 +1069,9 @@ impl DiskTier {
             }
             // 4. >= 90% prefix overlap deduplication: skip redundant periodic writes when an
             //    already-persisted prefix covers at least 90% of this snapshot's tokens.
-            let covered = self.cache.longest_stored_prefix_len(key);
+            let covered = self
+                .cache
+                .longest_stored_prefix_len_in_scope(key, tenant_scope);
             if covered > 0 && covered.saturating_mul(10) >= key.len().saturating_mul(9) {
                 return true;
             }
@@ -1062,7 +1081,9 @@ impl DiskTier {
             //    disk already covers >= 95% of the tokens and leaves fewer than 512 uncovered tokens
             //    (re-prefilling < 512 tokens costs < 80 ms vs > 1 s and full-entry SSD wear).
             //    Graceful stop (`Reason::Stop`) is never throttled and always persists the latest Tip.
-            let covered = self.cache.longest_stored_prefix_len(key);
+            let covered = self
+                .cache
+                .longest_stored_prefix_len_in_scope(key, tenant_scope);
             let delta = key.len().saturating_sub(covered);
             if covered > 0
                 && delta < 512
@@ -1078,16 +1099,23 @@ impl DiskTier {
     /// a full queue drops its least valuable entry (a periodic one before a tip, oldest first),
     /// or the offer itself when it is a periodic entry and every waiter is a tip.
     pub(crate) fn enqueue(&mut self, offer: Held) {
-        if self.has(&offer.key) {
+        if self.has_scoped(&offer.key, offer.tenant_scope.as_deref()) {
             return;
         }
-        if self.record_spill_throttle(&offer.key, offer.capture, offer.reason, Instant::now()) {
+        if self.record_spill_throttle(
+            &offer.key,
+            offer.tenant_scope.as_deref(),
+            offer.capture,
+            offer.reason,
+            Instant::now(),
+        ) {
             return;
         }
         if offer.capture == Capture::Tip {
             let before = self.queued.len();
             self.queued.retain(|held| {
                 !(held.capture == Capture::Tip
+                    && held.tenant_scope == offer.tenant_scope
                     && held.key.len() < offer.key.len()
                     && offer.key.starts_with(&held.key))
             });

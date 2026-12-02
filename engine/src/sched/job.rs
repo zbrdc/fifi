@@ -372,6 +372,8 @@ pub(crate) struct Job {
     /// The number of leading prompt tokens that end at the first system message, when the job
     /// carries one. It is set only beside a prefix boundary, and it lies inside it.
     pub(super) root_boundary: Option<usize>,
+    /// Canonical tenant or trusted shared-namespace cache scope resolved at request auth.
+    pub(super) tenant_scope: Option<Arc<str>>,
 }
 
 pub(crate) struct JobHandle {
@@ -405,6 +407,7 @@ impl Job {
                 arrived_at: Instant::now(),
                 prefix_boundary: None,
                 root_boundary: None,
+                tenant_scope: None,
             },
             JobHandle {
                 events: receiver,
@@ -452,6 +455,13 @@ impl Job {
     /// Overrides the arrival timestamp (recorded at HTTP request entry or in tests).
     pub(crate) fn with_arrived_at(mut self, arrived_at: Instant) -> Self {
         self.arrived_at = arrived_at;
+        self
+    }
+
+    /// Binds the canonical tenant/namespace scope onto this job for executor cache isolation.
+    pub(crate) fn with_tenant_scope(mut self, scope: impl Into<Arc<str>>) -> Self {
+        let scope: Arc<str> = scope.into();
+        self.tenant_scope = (!scope.is_empty()).then_some(scope);
         self
     }
 }

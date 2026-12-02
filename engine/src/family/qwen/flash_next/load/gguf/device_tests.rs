@@ -532,11 +532,7 @@ fn flash_next_cuda_nvme_soak_restart_corrupt_cancel_sizes_and_graph_safety() {
         eos: Arc::from(vec![7u32]),
         sampler_vocab: 8,
     };
-    let id = || PrefixIdentity {
-        weights: "flash-soak-weights".into(),
-        tokenizer: "flash-soak-tok".into(),
-        template: "flash-soak-tmpl".into(),
-    };
+    let id = || PrefixIdentity::pinned("flash-soak-weights", "flash-soak-tok", "flash-soak-tmpl");
     let kv_tmp = tempfile::tempdir().expect("kv tempdir");
     let kv_dir = kv_tmp.path().join("kv");
     let kv_cfg = KvCacheSettings {
@@ -902,11 +898,7 @@ fn flash_next_measure_nvme_cost_gate_short_medium_long() {
         eos: Arc::from(vec![7u32]),
         sampler_vocab: 8,
     };
-    let id = PrefixIdentity {
-        weights: "flash-cost-weights".into(),
-        tokenizer: "flash-cost-tok".into(),
-        template: "flash-cost-tmpl".into(),
-    };
+    let id = PrefixIdentity::pinned("flash-cost-weights", "flash-cost-tok", "flash-cost-tmpl");
     let kv_tmp = tempfile::tempdir().expect("kv tempdir");
     let kv_dir = kv_tmp.path().join("kv");
     let kv_cfg = KvCacheSettings {

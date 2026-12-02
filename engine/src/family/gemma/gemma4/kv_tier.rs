@@ -78,21 +78,21 @@ pub(super) fn load_identity(
     layer_bytes: &[usize],
     attention_splits: Option<usize>,
 ) -> LoadIdentity {
-    LoadIdentity {
-        weights: weights.to_owned(),
-        tokenizer: crate::weights::sha256_hex(&text.tokenizer_json),
-        template: crate::weights::sha256_hex(&text.chat_template_jinja),
-        numeric_path: crate::capability::tuning::split_path_name(
+    LoadIdentity::unscoped(
+        weights,
+        crate::weights::sha256_hex(&text.tokenizer_json),
+        crate::weights::sha256_hex(&text.chat_template_jinja),
+        crate::capability::tuning::split_path_name(
             "bolt-kv8",
             attention_splits,
             super::resident::bolt::ATTN_SPLIT_MAX,
         ),
-        family: CONTRACT,
-        layout: format!(
+        format!(
             "{LAYOUT_TAG}; {} physical layers; bytes per cell by layer {layer_bytes:?}",
             layer_bytes.len()
         ),
-    }
+        CONTRACT,
+    )
 }
 
 #[cfg(test)]

@@ -1619,11 +1619,11 @@ fn header_prefix_identity(
     let digest = crate::weights::gguf_identity_digest(header, gguf, pinned_sha256)
         .map_err(|error| EngError::Checkpoint(format!("prefix identity: {error}")))?;
     let pin = tokenizer_pin()?;
-    Ok(crate::family::session::PrefixIdentity {
-        weights: crate::weights::sha256_hex(&digest).into(),
-        tokenizer: crate::weights::sha256_hex(&pin.tokenizer_json).into(),
-        template: crate::weights::sha256_hex(&pin.chat_template_jinja).into(),
-    })
+    Ok(crate::family::session::PrefixIdentity::pinned(
+        crate::weights::sha256_hex(&digest),
+        crate::weights::sha256_hex(&pin.tokenizer_json),
+        crate::weights::sha256_hex(&pin.chat_template_jinja),
+    ))
 }
 
 /// The device bytes the load's own admission asks for beside the weights at a cache form and

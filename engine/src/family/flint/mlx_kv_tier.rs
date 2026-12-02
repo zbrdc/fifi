@@ -196,14 +196,14 @@ pub(super) fn load_identity(
         ),
         None => format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
     };
-    Ok(LoadIdentity {
-        weights: weights_sha,
-        tokenizer: sha256_hex(&pin.tokenizer_json),
-        template: sha256_hex(template_sha),
-        numeric_path: format!("mlx {path:?}"),
-        family,
+    Ok(LoadIdentity::unscoped(
+        weights_sha,
+        sha256_hex(&pin.tokenizer_json),
+        sha256_hex(template_sha),
+        format!("mlx {path:?}"),
         layout,
-    })
+        family,
+    ))
 }
 
 impl FlintExecutor {

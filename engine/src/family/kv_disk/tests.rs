@@ -2,13 +2,13 @@ use super::*;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 fn load(weights: &str) -> LoadIdentity {
-    LoadIdentity {
-        weights: weights.to_owned(),
-        tokenizer: "tok".to_owned(),
-        template: "tpl".to_owned(),
-        numeric_path: "steps-fp16".to_owned(),
-        layout: "delta-2x-kv-3".to_owned(),
-        family: FamilyContract {
+    LoadIdentity::unscoped(
+        weights,
+        "tok",
+        "tpl",
+        "steps-fp16",
+        "delta-2x-kv-3",
+        FamilyContract {
             adapter: "test.adapter",
             backend: "test.backend",
             snapshot_schema: "test.state.v1",
@@ -16,7 +16,7 @@ fn load(weights: &str) -> LoadIdentity {
             position_policy: "absolute",
             render_mode: "chat",
         },
-    }
+    )
 }
 
 #[test]
@@ -1742,4 +1742,75 @@ fn adaptive_relative_sector_contention_detects_spikes_without_false_positives_or
     assert!(o6.from_cache && !o6.slow_reprobe && o6.contention_reason.is_none());
     assert!(o6.sector_baseline_ms.is_some());
     assert_eq!(probes.get(), 2);
+}
+
+#[test]
+fn tenant_scope_isolates_disk_namespaces_in_shared_dir_and_shares_trusted_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("shared_kv");
+    let key_a = tokens(1_500, 5);
+    let parts_a = objects(3);
+    let shape_a = shape(&parts_a);
+    let key_shared = tokens(1_600, 9);
+    let parts_shared = objects(11);
+    let shape_shared = shape(&parts_shared);
+
+    assert_ne!(
+        credential_scope_for(Some("tenant:alpha")),
+        credential_scope_for(Some("tenant:beta"))
+    );
+    assert_eq!(
+        credential_scope_for(Some("shared:team")),
+        credential_scope_for(Some("shared:team"))
+    );
+
+    let id_alpha = load("w").with_tenant_scope("tenant:alpha");
+    let id_beta = load("w").with_tenant_scope("tenant:beta");
+    let id_team = load("w").with_tenant_scope("shared:team");
+    assert_ne!(id_alpha.record().namespace(), id_beta.record().namespace());
+    assert_ne!(id_alpha.record().namespace(), id_team.record().namespace());
+
+    // 1. Tenant Alpha writes into the shared directory under the same Linux effective_uid.
+    {
+        let (mut cache_a, _) = KvDisk::open(&root, 1 << 30, &id_alpha).unwrap();
+        store(&mut cache_a, &key_a, Capture::Tip, &parts_a).unwrap();
+        assert_eq!(
+            fetch(&mut cache_a, &extended(&key_a, 8), &shape_a)
+                .unwrap()
+                .unwrap(),
+            parts_a
+        );
+    }
+
+    // 2. Tenant Beta opens the exact same cache directory and gets an isolated namespace miss.
+    {
+        let (mut cache_b, report_b) = KvDisk::open(&root, 1 << 30, &id_beta).unwrap();
+        assert_eq!(report_b.entries, 0, "beta must not inherit alpha's entries");
+        assert!(cache_b.lookup(&extended(&key_a, 8)).is_none());
+
+        // 3. Switching to explicit shared trusted namespace "shared:team" isolates from Alpha/Beta,
+        //    while another handle in the same trusted namespace hits intentionally.
+        cache_b.set_tenant_scope(Some("shared:team"));
+        assert!(cache_b.lookup(&extended(&key_a, 8)).is_none());
+        store(&mut cache_b, &key_shared, Capture::Tip, &parts_shared).unwrap();
+
+        cache_b.set_tenant_scope(Some("tenant:beta"));
+        assert!(cache_b.lookup(&extended(&key_shared, 8)).is_none());
+
+        cache_b.set_tenant_scope(Some("tenant:alpha"));
+        assert_eq!(
+            fetch(&mut cache_b, &extended(&key_a, 8), &shape_a)
+                .unwrap()
+                .unwrap(),
+            parts_a
+        );
+    }
+
+    let (mut cache_gamma, _) = KvDisk::open(&root, 1 << 30, &id_team).unwrap();
+    assert_eq!(
+        fetch(&mut cache_gamma, &extended(&key_shared, 8), &shape_shared)
+            .unwrap()
+            .unwrap(),
+        parts_shared
+    );
 }

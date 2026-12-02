@@ -226,11 +226,11 @@ fn gguf_identity(model: &GgufModel, pin: &TokenizerPin) -> Result<PrefixIdentity
         hasher.update(shard_identity(path)?);
     }
     let weights: [u8; 32] = hasher.finalize().into();
-    Ok(PrefixIdentity {
-        weights: sha256_hex(&weights).into(),
-        tokenizer: sha256_hex(&pin.tokenizer_json).into(),
-        template: sha256_hex(&pin.chat_template_jinja).into(),
-    })
+    Ok(PrefixIdentity::pinned(
+        sha256_hex(&weights),
+        sha256_hex(&pin.tokenizer_json),
+        sha256_hex(&pin.chat_template_jinja),
+    ))
 }
 
 /// The identity digest of one shard: its own header, read again with the loader's bounds.

@@ -568,7 +568,7 @@ impl DecodeSession {
                 .roots
                 .iter()
                 .chain(&store.lru)
-                .any(|entry| entry.saved.path == path && entry.saved.key == key);
+                .any(|entry| store.matches_scope(entry, &path) && entry.saved.key == key);
             if !duplicate && !admit()? {
                 store.save_refusals += 1;
                 return Ok(false);
@@ -670,8 +670,12 @@ impl DecodeSession {
         for (id, is_root, _len) in store.candidates(prompt, &path) {
             if let Some((key, pending)) = store.restore_entry(id, is_root, &mut restore)? {
                 if store.protect_recent_longer {
+                    let active_tenant = store.active_tenant;
                     for stored in store.roots.iter_mut().chain(&mut store.lru) {
-                        if stored.saved.path == path && key.starts_with(&stored.saved.key) {
+                        if stored.saved.path == path
+                            && stored.saved.tenant == active_tenant
+                            && key.starts_with(&stored.saved.key)
+                        {
                             stored.requests_since_use = 0;
                         }
                     }
@@ -705,7 +709,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let mut not_shorter = false;
         let mut comparisons = 0u64;
         for stored in self.roots.iter().chain(&self.lru) {
-            if &stored.saved.path != path {
+            if !self.matches_scope(stored, path) {
                 continue;
             }
             same_path = true;
@@ -774,9 +778,32 @@ pub(crate) struct PrefixIdentity {
     /// changes the prompt tokens for the same messages changes the tokens a key holds, but a
     /// persisted entry also names the template its tokens came from.
     pub(crate) template: std::sync::Arc<str>,
+    /// Canonical tenant or trusted shared-namespace scope (empty when unscoped).
+    pub(crate) tenant: std::sync::Arc<str>,
 }
 
 impl PrefixIdentity {
+    /// Constructs a pinned model identity with unscoped tenant (default).
+    pub(crate) fn pinned(
+        weights: impl Into<std::sync::Arc<str>>,
+        tokenizer: impl Into<std::sync::Arc<str>>,
+        template: impl Into<std::sync::Arc<str>>,
+    ) -> Self {
+        Self {
+            weights: weights.into(),
+            tokenizer: tokenizer.into(),
+            template: template.into(),
+            tenant: std::sync::Arc::default(),
+        }
+    }
+
+    /// Returns a copy of this identity scoped to canonical `tenant` namespace.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn with_tenant(mut self, tenant: impl Into<std::sync::Arc<str>>) -> Self {
+        self.tenant = tenant.into();
+        self
+    }
+
     /// Both halves are pinned. Two unpinned loads compare equal, so a
     /// persisted store must refuse to write or restore an entry when this
     /// is false rather than trust an empty identity's equality.
@@ -1044,6 +1071,10 @@ pub(crate) struct PrefixStore<S, P> {
     duplicate_uses: u64,
     block_rolls: u64,
     restored_replaces: u64,
+    /// Active canonical tenant-scope digest (`[0u8; 32]` when unscoped).
+    active_tenant: [u8; 32],
+    /// Optional canonical tenant-scope label for disk spill namespace attribution.
+    active_tenant_label: Option<std::sync::Arc<str>>,
 }
 
 /// The old name of `PrefixStore`, kept for the executors' field declarations.
@@ -1119,7 +1150,18 @@ impl<S, P> PrefixStore<S, P> {
             duplicate_uses: 0,
             block_rolls: 0,
             restored_replaces: 0,
+            active_tenant: [0u8; 32],
+            active_tenant_label: None,
         }
+    }
+
+    /// Sets the active canonical tenant/namespace scope used by subsequent prefix saves, lookups,
+    /// shadow LCP reports, and catalog queries on this store.
+    pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        let normalized = scope.filter(|s| !s.is_empty());
+        self.active_tenant =
+            crate::family::step::chunk_identity::optional_tenant_scope_digest(normalized);
+        self.active_tenant_label = normalized.map(std::sync::Arc::from);
     }
 
     /// Preserves a longer entry through one subsequent request.
@@ -1230,7 +1272,7 @@ impl<S, P> PrefixStore<S, P> {
         self.roots
             .iter()
             .chain(&self.lru)
-            .find(|stored| stored.saved.key.as_slice() == key && &stored.saved.path == path)
+            .find(|stored| stored.saved.key.as_slice() == key && self.matches_scope(stored, path))
             .map(|stored| &stored.saved.state)
     }
 
@@ -1244,6 +1286,9 @@ impl<S, P> PrefixStore<S, P> {
         // `restored` is the floor: the count saturates at 0 when every key shares less.
         let mut longest = restored;
         for stored in self.roots.iter().chain(&self.lru) {
+            if stored.saved.tenant != self.active_tenant {
+                continue;
+            }
             let shared = stored
                 .saved
                 .key
@@ -1269,6 +1314,20 @@ impl<S, P> PrefixStore<S, P> {
         })
     }
 
+    /// Every stored entry together with its owning canonical tenant label (when scoped).
+    pub(crate) fn entries_lru_with_tenant(
+        &self,
+    ) -> impl Iterator<Item = (&[u32], SaveKind, &S, Option<&str>)> {
+        self.roots.iter().chain(&self.lru).map(|stored| {
+            (
+                stored.saved.key.as_slice(),
+                stored.kind,
+                &stored.saved.state,
+                stored.saved.tenant_label.as_deref(),
+            )
+        })
+    }
+
     /// The key length and `is_root` of every stored entry, roots first, each list from the least
     /// to the most recently used. For tests and logs.
     pub(crate) fn keys(&self) -> Vec<(usize, bool)> {
@@ -1281,6 +1340,11 @@ impl<S, P> PrefixStore<S, P> {
 }
 
 impl<S, P: PartialEq> PrefixStore<S, P> {
+    #[inline]
+    fn matches_scope(&self, stored: &Stored<S, P>, path: &P) -> bool {
+        &stored.saved.path == path && stored.saved.tenant == self.active_tenant
+    }
+
     /// Live catalog of entries matching `path`, with optional per-entry restoration latency
     /// hints (ms), for prefix-aware SLO admission.
     pub(crate) fn catalog_for_path(
@@ -1301,7 +1365,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         self.roots
             .iter()
             .chain(&self.lru)
-            .filter(|stored| &stored.saved.path == path)
+            .filter(|stored| self.matches_scope(stored, path))
             .map(|stored| {
                 let (restore_ms_hint, restore_bytes) = describe(&stored.saved.state);
                 crate::sched::slo::PrefixCatalogEntry {
@@ -1319,7 +1383,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let index = self
             .lru
             .iter()
-            .position(|stored| stored.saved.path == *path && stored.saved.key == key)?;
+            .position(|stored| self.matches_scope(stored, path) && stored.saved.key == key)?;
         Some(self.lru.remove(index).saved.state)
     }
 
@@ -1336,7 +1400,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         }
         let index = self.lru.iter().position(|stored| {
             stored.kind == SaveKind::Tip
-                && stored.saved.path == *path
+                && self.matches_scope(stored, path)
                 && stored.saved.key.len() < key.len()
                 && key.starts_with(&stored.saved.key)
                 && eligible(&stored.saved.state)
@@ -1372,10 +1436,12 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         budget: Option<&SnapshotBudget<'_, S>>,
     ) -> bool {
         let per_lineage = self.blocks_per_lineage;
+        let active_tenant = self.active_tenant;
         let rolls = |entry: &Stored<S, P>| {
             kind == SaveKind::Block
                 && entry.kind == SaveKind::Block
-                && &entry.saved.path == path
+                && entry.saved.path == *path
+                && entry.saved.tenant == active_tenant
                 && (!per_lineage
                     || (entry.saved.key.len() < key.len() && key.starts_with(&entry.saved.key)))
         };
@@ -1392,8 +1458,11 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             return false;
         }
         // A duplicate returned before room planning. An equal key still here belongs
-        // to a different path and will be replaced, whether it is a root or an LRU entry.
-        let replaced = |entry: &Stored<S, P>| entry.saved.key == key || rolls(entry);
+        // to a different path within the same tenant and will be replaced, whether it is a root
+        // or an LRU entry.
+        let replaced = |entry: &Stored<S, P>| {
+            (entry.saved.key == key && entry.saved.tenant == active_tenant) || rolls(entry)
+        };
         let victim = if list.len() >= limit && !list.iter().any(replaced) {
             let index = if kind == SaveKind::Root {
                 self.first_unprotected_root(key.len())
@@ -1472,8 +1541,12 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         // entries it would have evicted to make room. Tips keep the staged
         // path; the reserve above already made their room.
         if kind == SaveKind::Tip {
-            let other_path =
-                |stored: &Stored<S, P>| stored.saved.key == key && stored.saved.path != path;
+            let active_tenant = self.active_tenant;
+            let other_path = |stored: &Stored<S, P>| {
+                stored.saved.key == key
+                    && stored.saved.tenant == active_tenant
+                    && stored.saved.path != path
+            };
             self.roots.retain(|stored| !other_path(stored));
             self.lru.retain(|stored| !other_path(stored));
             if self.limits.entries == 0 {
@@ -1520,6 +1593,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                             key: key.to_vec(),
                             pending,
                             path,
+                            tenant: self.active_tenant,
+                            tenant_label: self.active_tenant_label.clone(),
                             state,
                         },
                     };
@@ -1590,7 +1665,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// A promotion that finds no root to drop leaves the entry in the LRU list as a use and
     /// returns `Some(false)`.
     fn use_duplicate(&mut self, key: &[u32], path: &P, kind: SaveKind) -> Option<bool> {
-        let same = |stored: &Stored<S, P>| stored.saved.key == key && &stored.saved.path == path;
+        let same = |stored: &Stored<S, P>| stored.saved.key == key && self.matches_scope(stored, path);
         if let Some(pos) = self.roots.iter().position(same) {
             let mut stored = self.roots.remove(pos);
             stored.requests_since_use = 0;
@@ -1765,8 +1840,11 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let ancestor_id = ancestor.map(|pos| self.lru[pos].id);
         // A same-key entry here has another path (duplicate uses already returned), so
         // the normal path replacement will free its slot before the snapshot.
+        let active_tenant = self.active_tenant;
+        let same_tenant_key =
+            |stored: &Stored<S, P>| stored.saved.key == key && stored.saved.tenant == active_tenant;
         let needs_slot = self.lru.len() >= self.limits.entries
-            && !self.lru.iter().any(|stored| stored.saved.key == key);
+            && !self.lru.iter().any(same_tenant_key);
         let primary_victim = if needs_slot {
             // The ancestor is spent first even without protect_recent_longer: spending the
             // superseded tip is the only choice that can never evict a warm conversation to
@@ -1786,7 +1864,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 .roots
                 .iter()
                 .chain(&self.lru)
-                .filter(|stored| !planned.contains(&stored.id) && stored.saved.key != key)
+                .filter(|stored| !planned.contains(&stored.id) && !same_tenant_key(stored))
                 .map(|stored| &stored.saved.state);
             budget.remaining_after(survivors).is_some()
         };
@@ -1803,10 +1881,11 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             // Same-lineage shorter Block/Periodic checkpoints superseded by this Tip go first.
             if !fits_with(&planned) {
                 for stored in &self.lru {
-                    if planned.contains(&stored.id) || stored.saved.key == key {
+                    if planned.contains(&stored.id) || same_tenant_key(stored) {
                         continue;
                     }
                     if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
+                        && stored.saved.tenant == active_tenant
                         && stored.saved.key.len() < key.len()
                         && key.starts_with(&stored.saved.key)
                     {
@@ -1820,7 +1899,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             // Any remaining unprotected Block/Periodic checkpoints go oldest first.
             if !fits_with(&planned) {
                 for stored in &self.lru {
-                    if planned.contains(&stored.id) || stored.saved.key == key {
+                    if planned.contains(&stored.id) || same_tenant_key(stored) {
                         continue;
                     }
                     if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
@@ -1855,7 +1934,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let mut found: Vec<(u64, bool, usize)> = Vec::new();
         for (is_root, list) in [(true, &self.roots), (false, &self.lru)] {
             for stored in list {
-                if &stored.saved.path == path
+                if self.matches_scope(stored, path)
                     && stored.saved.key.len() < prompt.len()
                     && prompt.starts_with(&stored.saved.key)
                 {
@@ -2027,6 +2106,10 @@ struct SavedPrefix<S, P> {
     pending: u32,
     /// The numeric path that built the state.
     path: P,
+    /// Canonical tenant-scope digest isolating entries within shared stores.
+    tenant: [u8; 32],
+    /// Optional canonical tenant-scope label for disk spill namespace attribution.
+    tenant_label: Option<std::sync::Arc<str>>,
     state: S,
 }
 
@@ -4497,6 +4580,8 @@ mod tests {
                         key: key.to_vec(),
                         pending: 0,
                         path: 1,
+                        tenant: [0u8; 32],
+                        tenant_label: None,
                         state: Vec::new(),
                     },
                 });
@@ -4531,6 +4616,8 @@ mod tests {
                     key: key.to_vec(),
                     pending: 0,
                     path: 1,
+                    tenant: [0u8; 32],
+                    tenant_label: None,
                     state: Vec::new(),
                 },
             });
@@ -7843,5 +7930,59 @@ mod tests {
         }
         assert_eq!(got_a, solo_toks);
         assert_eq!(got_b, expected_b);
+    }
+
+    #[test]
+    fn tenant_namespace_isolates_prefix_store_across_tenants_and_shares_mapped_namespace() {
+        let mut slot = PrefixStore::with_limits(StoreLimits {
+            roots: 2,
+            entries: 4,
+        });
+        let root = vec![0, 1, 2];
+        let tip = vec![0, 1, 2, 3, 4];
+        let followup = vec![0, 1, 2, 3, 4, 5];
+
+        // Tenant A populates both a root and a tip under scope "tenant:alpha".
+        slot.set_tenant_scope(Some("tenant:alpha"));
+        let (step_root, session_root) = held(&root);
+        assert!(save_as(&session_root, &mut slot, &step_root, &root, 0, SaveKind::Root).unwrap());
+        let (step_tip, session_tip) = held(&tip);
+        assert!(save(&session_tip, &mut slot, &step_tip, &tip, 0).unwrap());
+
+        // Tenant B with identical tokens and path MUST miss completely.
+        slot.set_tenant_scope(Some("tenant:beta"));
+        assert_eq!(slot.uncached_shared(&followup, 0), 0);
+        let (mut step_b, mut session_b) = (Fake::new(), DecodeSession::default());
+        assert_eq!(
+            restore(&mut session_b, &mut slot, &mut step_b, &followup, 0).unwrap(),
+            0
+        );
+        // Tenant B saving the identical tokens keeps its own isolated entry without colliding.
+        let (step_b_save, session_b_save) = held(&root);
+        assert!(save_as(&session_b_save, &mut slot, &step_b_save, &root, 0, SaveKind::Root).unwrap());
+        assert_eq!(slot.roots_len(), 2);
+
+        // Tenant A & C mapped into trusted shared namespace "shared:team" share entries cleanly.
+        slot.set_tenant_scope(Some("shared:team"));
+        assert_eq!(
+            restore(&mut session_b, &mut slot, &mut step_b, &followup, 0).unwrap(),
+            0
+        );
+        let (step_shared, session_shared) = held(&tip);
+        assert!(save(&session_shared, &mut slot, &step_shared, &tip, 0).unwrap());
+
+        let (mut step_c, mut session_c) = (Fake::new(), DecodeSession::default());
+        slot.set_tenant_scope(Some("shared:team"));
+        assert_eq!(
+            restore(&mut session_c, &mut slot, &mut step_c, &followup, 0).unwrap(),
+            tip.len()
+        );
+
+        // Explicit pinned PrefixIdentity helpers produce distinct identities per tenant.
+        let id_alpha = PrefixIdentity::pinned("w", "tok", "tpl").with_tenant("alpha");
+        let id_beta = PrefixIdentity::pinned("w", "tok", "tpl").with_tenant("beta");
+        let id_alpha_dup = PrefixIdentity::pinned("w", "tok", "tpl").with_tenant("alpha");
+        assert_ne!(id_alpha, id_beta);
+        assert_eq!(id_alpha, id_alpha_dup);
     }
 }

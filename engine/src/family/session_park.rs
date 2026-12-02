@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -42,10 +42,11 @@ use crate::family::mem::resource_cost::{
 use crate::family::parking::{PARK_FORMAT_VERSION, ParkProfile};
 use crate::family::parking::{ParkIdentity, ParkKey, ParkStore, ParkedPayload};
 use crate::family::step::chunk_identity::{
-    CausalChunkNamespace, RollingPrefixChain, SequenceAtom, advance_recurrent_basis, gdn_zero_basis,
+    CausalChunkNamespace, CausalNamespaceSpec, RollingPrefixChain, SequenceAtom,
+    advance_recurrent_basis, gdn_zero_basis,
 };
 #[cfg(any(feature = "native-cuda", test))]
-use crate::family::step::chunk_identity::{CausalNamespaceSpec, RopeAndLayoutSpec};
+use crate::family::step::chunk_identity::RopeAndLayoutSpec;
 use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId};
 use crate::family::step::peer_tier::PeerTierConfig;
 
@@ -520,6 +521,29 @@ pub(crate) struct AnchorSlotMeta {
     pub(crate) key: Arc<[u32]>,
     pub(crate) full_blocks: usize,
     pub(crate) vram_owner_slot: Option<u64>,
+    pub(crate) namespace: CausalChunkNamespace,
+}
+
+impl AnchorSlotMeta {
+    #[cfg(test)]
+    pub(crate) fn untagged(
+        key: Arc<[u32]>,
+        full_blocks: usize,
+        vram_owner_slot: Option<u64>,
+    ) -> Self {
+        Self {
+            key,
+            full_blocks,
+            vram_owner_slot,
+            namespace: CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                model_digest: [0u8; 32],
+                tokenizer_digest: [0u8; 32],
+                adapter_digest: [0u8; 32],
+                rope_and_layout_digest: [0u8; 32],
+                tenant_scope: [0u8; 32],
+            }),
+        }
+    }
 }
 
 /// Configuration for idle-session parking and budgeted semantic GDN anchors.
@@ -1108,9 +1132,16 @@ pub(crate) struct SessionParkTelemetry {
     restore_skip_blocks: Mutex<Option<usize>>,
     anchor_meta: Mutex<Vec<AnchorSlotMeta>>,
     last_restore_stages: Mutex<RestoreStageBreakdown>,
+    active_namespace: Mutex<Option<CausalChunkNamespace>>,
 }
 
 impl SessionParkTelemetry {
+    pub(crate) fn set_active_namespace(&self, namespace: Option<CausalChunkNamespace>) {
+        *self
+            .active_namespace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = namespace;
+    }
     pub(crate) fn attach_cell_pool(&self, pool: &Arc<crate::family::cell_pool::CellPool>) {
         let _ = self.cell_pool.set(Arc::clone(pool));
     }
@@ -1173,10 +1204,18 @@ impl SessionParkTelemetry {
             return None;
         }
         let max_len = limit.min(prompt.len() - 1);
+        let active_ns = *self
+            .active_namespace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .filter(|a| a.key.len() <= max_len && prompt.starts_with(&a.key))
+            .filter(|a| {
+                active_ns.is_none_or(|ns| a.namespace == ns)
+                    && a.key.len() <= max_len
+                    && prompt.starts_with(&a.key)
+            })
             .max_by_key(|a| a.key.len())
             .cloned()
     }
@@ -2023,28 +2062,16 @@ impl FreelistSpillStore {
         };
         #[cfg(unix)]
         let (file, path, writer_tx, writer_join, shared) = {
-            crate::storage_guard::require_local(dir, "session park NVMe spill directory")?;
-            std::fs::create_dir_all(dir).map_err(|e| {
-                EngError::Checkpoint(format!(
-                    "session_park: failed to create NVMe spill dir {}: {e}",
-                    dir.display()
-                ))
-            })?;
-            crate::storage_guard::require_local(dir, "session park NVMe spill directory")?;
-            let seq = PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
-            let path = dir.join(format!("fifi-session-park-{pid}-{seq}.slab"));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| {
-                    EngError::Checkpoint(format!(
-                        "session_park: failed to open NVMe spill file {}: {e}",
-                        path.display()
-                    ))
-                })?;
+            let (file, path) = crate::family::step::dormant_stage::open_locked_slab(
+                dir,
+                &["fifi-session-park-"],
+                || {
+                    let seq = PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    format!("fifi-session-park-{pid}-{seq}.slab")
+                },
+                "session park NVMe spill directory",
+            )?;
             #[cfg(target_os = "linux")]
             try_set_nocow(&path);
             let worker_file = file.try_clone().map_err(|e| {
@@ -2717,6 +2744,11 @@ impl FreelistSpillStore {
     pub(crate) fn set_inject_write_failure(&mut self, fail: bool) {
         self.inject_write_failure = fail;
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 #[cfg(unix)]
@@ -2849,6 +2881,7 @@ impl GdnSnapshot {
 /// visits), and exact byte-for-byte recurrent/conv state.
 #[derive(Clone, Debug)]
 pub(crate) struct SemanticGdnAnchor {
+    pub(crate) namespace: CausalChunkNamespace,
     pub(crate) key: Arc<[u32]>,
     pub(crate) kind: AnchorKind,
     pub(crate) full_blocks: usize,
@@ -3201,6 +3234,8 @@ fn recycle_gdn_snapshot(pool: &mut Vec<Vec<u8>>, gdn: GdnSnapshot) {
 pub(crate) struct SessionParkStore {
     config: SessionParkConfig,
     instance_id: u64,
+    base_namespace: CausalChunkNamespace,
+    base_spec: Option<CausalNamespaceSpec>,
     namespace: CausalChunkNamespace,
     park_identity: ParkIdentity,
     attend_slots: usize,
@@ -3360,6 +3395,7 @@ impl SessionParkStore {
         let telemetry = Arc::new(SessionParkTelemetry::default());
         telemetry.set_armed(config.any_armed());
         telemetry.set_policy(config.policy());
+        telemetry.set_active_namespace(Some(namespace));
         let ram_budget = if config.any_armed() {
             config.park_budget_bytes
         } else {
@@ -3368,6 +3404,8 @@ impl SessionParkStore {
         Ok(Self {
             config,
             instance_id: NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            base_namespace: namespace,
+            base_spec: None,
             namespace,
             park_identity,
             attend_slots,
@@ -3561,8 +3599,45 @@ impl SessionParkStore {
     }
 
     pub(crate) fn set_identity(&mut self, namespace: CausalChunkNamespace, identity: ParkIdentity) {
+        self.base_namespace = namespace;
         self.namespace = namespace;
         self.park_identity = identity;
+        self.telemetry.set_active_namespace(Some(self.namespace));
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn with_namespace_spec(mut self, spec: CausalNamespaceSpec) -> Self {
+        let ns = CausalChunkNamespace::from_spec(&spec);
+        self.base_spec = Some(spec);
+        self.base_namespace = ns;
+        self.namespace = ns;
+        self.telemetry.set_active_namespace(Some(ns));
+        self
+    }
+
+    /// Binds active authenticated tenant/namespace scope into this store's
+    /// `CausalChunkNamespace` (rebuilding `CausalNamespaceSpec.tenant_scope` cleanly when known).
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.namespace = match scope.filter(|s| !s.is_empty()) {
+            Some(s) => match &self.base_spec {
+                Some(spec) => CausalChunkNamespace::from_spec(&(*spec).with_tenant_scope(s)),
+                None => CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                    model_digest: *self.base_namespace.as_bytes(),
+                    tokenizer_digest: [0u8; 32],
+                    adapter_digest: [0u8; 32],
+                    rope_and_layout_digest: [0u8; 32],
+                    tenant_scope: crate::family::step::chunk_identity::tenant_scope_digest(s),
+                }),
+            },
+            None => self.base_namespace,
+        };
+        self.telemetry.set_active_namespace(Some(self.namespace));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_namespace(&self) -> CausalChunkNamespace {
+        self.namespace
     }
 
     #[cfg(test)]
@@ -3593,7 +3668,9 @@ impl SessionParkStore {
         let max_len = limit.min(prompt.len() - 1);
         self.anchors
             .iter()
-            .filter(|a| a.key.len() <= max_len && prompt.starts_with(&a.key))
+            .filter(|a| {
+                a.namespace == self.namespace && a.key.len() <= max_len && prompt.starts_with(&a.key)
+            })
             .map(|a| a.key.len())
             .max()
             .unwrap_or(0)
@@ -3690,6 +3767,7 @@ impl SessionParkStore {
                 key: Arc::clone(&a.key),
                 full_blocks: a.full_blocks,
                 vram_owner_slot: a.vram_owner_slot,
+                namespace: a.namespace,
             })
             .collect();
         self.telemetry.set_anchor_meta(meta);
@@ -3879,7 +3957,8 @@ impl SessionParkStore {
             .anchors
             .iter()
             .filter(|a| {
-                matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode)
+                a.namespace == self.namespace
+                    && matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode)
                     && same_conversation_chain(&a.key, key)
             })
             .count();
@@ -3894,7 +3973,8 @@ impl SessionParkStore {
     fn promote_fork_ancestor_for_key(&mut self, incoming_key: &[u32]) -> bool {
         let mut promote_indices = Vec::new();
         for other in &self.anchors {
-            if !matches!(other.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
+            if other.namespace != self.namespace
+                || !matches!(other.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
                 || same_conversation_chain(&other.key, incoming_key)
             {
                 continue;
@@ -3907,7 +3987,11 @@ impl SessionParkStore {
                 .anchors
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.key.len() <= lcp && incoming_key.starts_with(&a.key))
+                .filter(|(_, a)| {
+                    a.namespace == self.namespace
+                        && a.key.len() <= lcp
+                        && incoming_key.starts_with(&a.key)
+                })
                 .max_by_key(|(_, a)| a.key.len());
             if let Some((idx, anc)) = best_ancestor
                 && anc.kind == AnchorKind::TurnPreThink
@@ -3989,7 +4073,7 @@ impl SessionParkStore {
         if let Some(pos) = self
             .anchors
             .iter()
-            .position(|a| a.key.as_ref() == anchor.key.as_ref())
+            .position(|a| a.namespace == anchor.namespace && a.key.as_ref() == anchor.key.as_ref())
         {
             if self.anchors[pos].kind == AnchorKind::Root {
                 anchor.kind = AnchorKind::Root;
@@ -4256,6 +4340,7 @@ impl SessionParkStore {
         }
 
         let anchor = SemanticGdnAnchor {
+            namespace: self.namespace,
             key: Arc::from(key),
             kind,
             full_blocks,
@@ -4392,7 +4477,8 @@ impl SessionParkStore {
         loop {
             let mut best: Option<(usize, usize)> = None;
             for (idx, anchor) in self.anchors.iter().enumerate() {
-                if anchor.key.len() <= max_len
+                if anchor.namespace == self.namespace
+                    && anchor.key.len() <= max_len
                     && prompt.starts_with(&anchor.key)
                     && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
                 {
@@ -4569,6 +4655,7 @@ impl SessionParkStore {
     pub(crate) fn catalog_hints(&self) -> Vec<(Arc<[u32]>, bool, f64, u64)> {
         self.anchors
             .iter()
+            .filter(|a| a.namespace == self.namespace)
             .map(|a| {
                 (
                     Arc::clone(&a.key),
@@ -4595,6 +4682,44 @@ pub(crate) fn merge_park_catalog(
             });
         }
     }
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_loop_card_disk(
+    limits: crate::family::session::StoreLimits,
+    identity: &crate::family::session::PrefixIdentity,
+    dormant: bool,
+    shape: &crate::family::step::state::SnapshotShape,
+    resolved: &crate::family::kv_disk::Resolved,
+    origin: &'static str,
+    step_numeric_path: &str,
+    batched_window: bool,
+    rope_dims: usize,
+    freq_base: f32,
+    rope_factor: f32,
+    original_context: usize,
+    sections: [u32; 3],
+) -> Option<crate::family::kv_disk::HostStoreDisk> {
+    let pos = crate::family::step::layout::PositionEncoding::rotary(
+        rope_dims,
+        freq_base,
+        rope_factor,
+        original_context,
+        sections,
+        None,
+    );
+    open_card_disk(
+        limits,
+        identity,
+        dormant,
+        shape,
+        resolved,
+        origin,
+        step_numeric_path,
+        batched_window,
+        &pos,
+    )
 }
 
 #[cfg(feature = "native-cuda")]
@@ -4996,8 +5121,8 @@ impl SessionParkStore {
         q8_kv: bool,
         cfg: SessionParkConfig,
     ) -> Result<Self, EngError> {
-        let (ns, ident) = namespace_for_loop_step(spec, q8_kv, cfg.block_tokens);
-        Self::new_cuda(
+        let (ns_spec, ns, ident) = namespace_for_loop_step(spec, q8_kv, cfg.block_tokens);
+        let store = Self::new_cuda(
             ctx,
             cfg,
             ns,
@@ -5007,7 +5132,8 @@ impl SessionParkStore {
             spec.heads_kv,
             spec.head_dim,
             q8_kv,
-        )
+        )?;
+        Ok(store.with_namespace_spec(ns_spec))
     }
 
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] when explicitly opted into via
@@ -5110,7 +5236,7 @@ impl SessionParkStore {
             (single, hkv, hd, q8)
         };
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let (ns, ident) = namespace_for_step_state(
+        let (ns_spec, ns, ident) = namespace_for_step_state(
             header,
             text_identity,
             position_encoding,
@@ -5130,7 +5256,8 @@ impl SessionParkStore {
             head_dim,
             q8_kv,
             single_plane,
-        )?;
+        )?
+        .with_namespace_spec(ns_spec);
         store.instance_id = instance_id;
         Ok(store)
     }
@@ -5160,7 +5287,7 @@ impl SessionParkStore {
     ) -> Result<Self, EngError> {
         let q8_kv = layout.kv.mode == KvMode::Int8G32;
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let (ns, ident) = namespace_for_qwen36(
+        let (ns_spec, ns, ident) = namespace_for_qwen36(
             layout,
             rotary_dim,
             theta,
@@ -5178,7 +5305,8 @@ impl SessionParkStore {
             layout.kv.kv_heads,
             layout.kv.head_dim,
             q8_kv,
-        )?;
+        )?
+        .with_namespace_spec(ns_spec);
         store.instance_id = instance_id;
         Ok(store)
     }
@@ -5190,7 +5318,7 @@ impl SessionParkStore {
         theta: f32,
         identity: &PrefixIdentity,
     ) {
-        let (ns, ident) = namespace_for_qwen36(
+        let (ns_spec, ns, ident) = namespace_for_qwen36(
             layout,
             rotary_dim,
             theta,
@@ -5198,6 +5326,7 @@ impl SessionParkStore {
             self.config.block_tokens,
             self.instance_id,
         );
+        self.base_spec = Some(ns_spec);
         self.set_identity(ns, ident);
     }
 
@@ -6756,7 +6885,7 @@ fn namespace_for_step_state(
     flags: (bool, bool),
     block_tokens: usize,
     instance_id: u64,
-) -> (CausalChunkNamespace, ParkIdentity) {
+) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
     let (attend_slots, delta_slots, heads_kv, head_dim) = geometry;
     let (q8_kv, single_plane) = flags;
     let fmt = if q8_kv {
@@ -6825,13 +6954,14 @@ fn namespace_for_step_state(
     scope_h.update(instance_id.to_le_bytes());
     let tenant_scope: [u8; 32] = scope_h.finalize().into();
 
-    let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+    let spec = CausalNamespaceSpec {
         model_digest,
         tokenizer_digest,
         adapter_digest,
         rope_and_layout_digest: layout_digest,
         tenant_scope,
-    });
+    };
+    let ns = CausalChunkNamespace::from_spec(&spec);
     let ident = ParkIdentity {
         model: model_digest,
         template: tokenizer_digest,
@@ -6844,7 +6974,7 @@ fn namespace_for_step_state(
         },
         images: Vec::new(),
     };
-    (ns, ident)
+    (spec, ns, ident)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -6862,7 +6992,7 @@ fn namespace_for_loop_step(
     spec: &StepPlanSpec,
     q8_kv: bool,
     block_tokens: usize,
-) -> (CausalChunkNamespace, ParkIdentity) {
+) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
     let fmt = if q8_kv {
         KvFormat::Int8 {
             group: 32,
@@ -6887,13 +7017,14 @@ fn namespace_for_loop_step(
         original_context,
     }
     .digest();
-    let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+    let ns_spec = CausalNamespaceSpec {
         model_digest: spec.model_digest,
         tokenizer_digest: spec.tokenizer_digest,
         adapter_digest: spec.adapter_digest,
         rope_and_layout_digest: layout_digest,
         tenant_scope: spec.tenant_scope,
-    });
+    };
+    let ns = CausalChunkNamespace::from_spec(&ns_spec);
     let ident = ParkIdentity {
         model: spec.model_digest,
         template: spec.tokenizer_digest,
@@ -6906,7 +7037,7 @@ fn namespace_for_loop_step(
         },
         images: Vec::new(),
     };
-    (ns, ident)
+    (ns_spec, ns, ident)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -6917,7 +7048,7 @@ fn namespace_for_qwen36(
     identity: &PrefixIdentity,
     block_tokens: usize,
     instance_id: u64,
-) -> (CausalChunkNamespace, ParkIdentity) {
+) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
     let fmt = layout.kv.mode.format();
     let layout_digest = RopeAndLayoutSpec {
         k_format: fmt,
@@ -6934,21 +7065,26 @@ fn namespace_for_qwen36(
         original_context: 0,
     }
     .digest();
-    let mut scope_hasher = Sha256::new();
-    scope_hasher.update(b"fifi-qwen36-tenant-v1");
-    scope_hasher.update(instance_id.to_le_bytes());
-    let tenant_scope: [u8; 32] = scope_hasher.finalize().into();
+    let tenant_scope: [u8; 32] = if identity.tenant.is_empty() {
+        let mut scope_hasher = Sha256::new();
+        scope_hasher.update(b"fifi-qwen36-tenant-v1");
+        scope_hasher.update(instance_id.to_le_bytes());
+        scope_hasher.finalize().into()
+    } else {
+        crate::family::step::chunk_identity::tenant_scope_digest(&identity.tenant)
+    };
     let hash_str = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
     let weights_digest = hash_str(&identity.weights);
     let tokenizer_digest = hash_str(&identity.tokenizer);
     let template_digest = hash_str(&identity.template);
-    let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+    let ns_spec = CausalNamespaceSpec {
         model_digest: weights_digest,
         tokenizer_digest,
         adapter_digest: template_digest,
         rope_and_layout_digest: layout_digest,
         tenant_scope,
-    });
+    };
+    let ns = CausalChunkNamespace::from_spec(&ns_spec);
     let ident = ParkIdentity {
         model: weights_digest,
         template: tokenizer_digest,
@@ -6961,7 +7097,7 @@ fn namespace_for_qwen36(
         },
         images: Vec::new(),
     };
-    (ns, ident)
+    (ns_spec, ns, ident)
 }
 
 #[cfg(test)]
@@ -11035,5 +11171,177 @@ mod tests {
             assert!(store.chunk_refcount.is_empty());
             let _ = std::fs::remove_dir_all(&spill_dir);
         }
+    }
+
+    #[test]
+    fn causal_namespace_and_session_park_isolate_tenants_and_share_mapped_namespace() {
+        let (_base_ns, ident) = test_ns_and_ident();
+        let base_spec = CausalNamespaceSpec {
+            model_digest: [1u8; 32],
+            tokenizer_digest: [2u8; 32],
+            adapter_digest: [3u8; 32],
+            rope_and_layout_digest: ident.cache_config,
+            tenant_scope: [0u8; 32],
+        };
+        let ns_alpha = CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("tenant:alpha"));
+        let ns_beta = CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("tenant:beta"));
+        let ns_shared_a =
+            CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("shared:team"));
+        let ns_shared_c =
+            CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("shared:team"));
+        assert_ne!(ns_alpha, ns_beta);
+        assert_eq!(ns_shared_a, ns_shared_c);
+
+        let blk_bytes = 256usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 8 * 1024,
+            park_budget_bytes: 8 * (blk_bytes as u64 + 64),
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns_alpha, ident, 1, 1, 2, 32, true)
+            .expect("store")
+            .with_namespace_spec(base_spec);
+        let cancel = AtomicBool::new(false);
+        let k1: Vec<u32> = (1..=129).collect();
+        let followup: Vec<u32> = (1..=135).collect();
+
+        // 1. Tenant Alpha saves an anchor + block bytes.
+        store.set_tenant_scope(Some("tenant:alpha"));
+        assert_eq!(store.active_namespace(), ns_alpha);
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![0x11u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x12u8; 256]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(store.longest_match_len(&followup, followup.len()), k1.len());
+
+        // 2. Tenant Beta must get a complete miss across longest_match_len, telemetry, and restore.
+        store.set_tenant_scope(Some("tenant:beta"));
+        assert_eq!(store.active_namespace(), ns_beta);
+        assert_eq!(store.longest_match_len(&followup, followup.len()), 0);
+        assert!(
+            store
+                .telemetry_arc()
+                .best_anchor_meta(&followup, followup.len())
+                .is_none()
+        );
+        assert!(
+            store
+                .find_and_load_longest(&followup, followup.len())
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Shared trusted namespace ("shared:team") isolates from Alpha/Beta while allowing two
+        //    logically mapped tenants sharing "shared:team" to restore each other's anchors.
+        store.set_tenant_scope(Some("shared:team"));
+        assert_eq!(store.longest_match_len(&followup, followup.len()), 0);
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![0x33u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x34u8; 256]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+
+        // Tenant C mapped to "shared:team" sees and restores the shared anchor + GDN snapshot.
+        store.set_tenant_scope(Some("shared:team"));
+        assert!(
+            store
+                .telemetry_arc()
+                .best_anchor_meta(&followup, followup.len())
+                .is_some()
+        );
+        let (_, anchor, blocks) = store
+            .find_and_load_longest(&followup, followup.len())
+            .unwrap()
+            .expect("shared trusted namespace anchor hit");
+        assert_eq!(anchor.gdn.buffers, vec![vec![0x34u8; 256]]);
+        let payloads: Vec<Vec<u8>> = blocks.into_iter().map(|(_, data, _)| data).collect();
+        assert_eq!(payloads, vec![vec![0x33u8; blk_bytes]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freelist_spill_store_sweeps_unlocked_orphans_and_preserves_locked_live_and_kv_files() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = temp_nvme_dir("orphan-sweep");
+        let orphan = dir.join("fifi-session-park-999999-0.slab");
+        let locked_other = dir.join("fifi-session-park-888888-0.slab");
+        let kv_meta = dir.join("CACHE.json");
+        let kv_lock = dir.join("LOCK");
+        std::fs::write(&orphan, b"orphan-crash-data").unwrap();
+        std::fs::write(&kv_meta, b"{}").unwrap();
+        std::fs::write(&kv_lock, b"").unwrap();
+
+        let held_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&locked_other)
+            .unwrap();
+        rustix::fs::flock(&held_file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("lock simulated live sibling slab");
+
+        let live_1 = FreelistSpillStore::open(&dir, 4_096, None).unwrap();
+        assert!(!orphan.exists(), "unlocked crash orphan .slab must be swept");
+        assert!(locked_other.exists(), "flock-held live sibling .slab must survive");
+        assert!(kv_meta.exists(), "persistent CACHE.json must survive");
+        assert!(kv_lock.exists(), "persistent LOCK must survive");
+        assert!(live_1.path().exists());
+
+        // A second concurrent live engine instance initializing in the same directory must not
+        // unlink the first instance's live slab.
+        let live_2 = FreelistSpillStore::open(&dir, 4_096, None).unwrap();
+        assert!(live_1.path().exists(), "first live slab must remain");
+        assert!(live_2.path().exists(), "second live slab must remain");
+
+        // Concurrent threads racing open() in one directory must preserve every sibling's slab.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let concurrent: Vec<_> = (0..4)
+            .map(|_| {
+                let d = dir.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    FreelistSpillStore::open(&d, 4_096, None).unwrap()
+                })
+            })
+            .collect();
+        let stores: Vec<_> = concurrent.into_iter().map(|h| h.join().unwrap()).collect();
+        for s in &stores {
+            assert!(s.path().exists(), "concurrent live slab {} was deleted", s.path().display());
+        }
+        drop(stores);
+        drop(live_2);
+        drop(live_1);
+        drop(held_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

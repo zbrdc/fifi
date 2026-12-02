@@ -84,13 +84,13 @@ impl HostFamily for Fake {
 }
 
 fn load() -> LoadIdentity {
-    LoadIdentity {
-        weights: "w".into(),
-        tokenizer: "t".into(),
-        template: "p".into(),
-        numeric_path: "steps".into(),
-        layout: "l".into(),
-        family: FamilyContract {
+    LoadIdentity::unscoped(
+        "w",
+        "t",
+        "p",
+        "steps",
+        "l",
+        FamilyContract {
             adapter: "test",
             backend: "host",
             snapshot_schema: "test.state.v1",
@@ -98,7 +98,7 @@ fn load() -> LoadIdentity {
             position_policy: "absolute",
             render_mode: "chat",
         },
-    }
+    )
 }
 
 fn key(len: usize, seed: u32) -> Vec<u32> {
@@ -322,10 +322,10 @@ fn store_empty() -> PrefixStore<Snap, u8> {
 #[test]
 fn a_short_snapshot_or_a_key_of_the_wrong_length_is_not_offered() {
     let short = snap(10, 1);
-    assert!(held_of(&Fake, &key(11, 1), SaveKind::Tip, &short, Reason::Stop).is_none());
+    assert!(held_of(&Fake, &key(11, 1), SaveKind::Tip, &short, Reason::Stop, None).is_none());
     let long = snap(1_500, 1);
-    assert!(held_of(&Fake, &key(1_500, 1), SaveKind::Tip, &long, Reason::Stop).is_none());
-    let held = held_of(&Fake, &key(1_501, 1), SaveKind::Tip, &long, Reason::Stop).unwrap();
+    assert!(held_of(&Fake, &key(1_500, 1), SaveKind::Tip, &long, Reason::Stop, None).is_none());
+    let held = held_of(&Fake, &key(1_501, 1), SaveKind::Tip, &long, Reason::Stop, None).unwrap();
     assert_eq!((held.positions, held.capture), (1_500, Capture::Tip));
     assert_eq!(held.bytes, Fake::bytes_of(1_500) as u64);
 }

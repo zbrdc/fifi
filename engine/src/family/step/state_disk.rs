@@ -466,13 +466,29 @@ pub(crate) fn load_identity(
     family: FamilyContract,
     numeric_path: String,
 ) -> LoadIdentity {
-    LoadIdentity {
-        weights: identity.weights.to_string(),
-        tokenizer: identity.tokenizer.to_string(),
-        template: identity.template.to_string(),
+    LoadIdentity::from_prefix(
+        identity,
         numeric_path,
+        format!("{LAYOUT_TAG}; {}", shape.describe_canonical()),
         family,
-        layout: format!("{LAYOUT_TAG}; {}", shape.describe_canonical()),
+    )
+}
+
+/// Shared tenant/namespace binding helper for executors carrying prefix, KV-disk, and
+/// session-park state across requests.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn bind_step_tenant_scope<S, P>(
+    prefix: &mut PrefixStore<S, P>,
+    disk: Option<&mut HostStoreDisk>,
+    park: Option<&mut crate::family::session_park::SessionParkStore>,
+    scope: Option<&str>,
+) {
+    prefix.set_tenant_scope(scope);
+    if let Some(disk) = disk {
+        disk.set_tenant_scope(scope);
+    }
+    if let Some(park) = park {
+        park.set_tenant_scope(scope);
     }
 }
 
@@ -564,6 +580,7 @@ pub(crate) struct StepDiskTier {
     max_enqueued_positions: Option<usize>,
     failed_before_drain: u64,
     cost: RestoreCostModel,
+    active_tenant: Option<std::sync::Arc<str>>,
 }
 
 impl StepDiskTier {
@@ -614,6 +631,7 @@ impl StepDiskTier {
             max_enqueued_positions: None,
             failed_before_drain,
             cost: RestoreCostModel::default(),
+            active_tenant: None,
         }
     }
 
@@ -682,12 +700,20 @@ impl StepDiskTier {
         if positions < MIN_POSITIONS || positions > self.longest || snapshot.fed() != positions {
             return false;
         }
-        if self.disk.tier.has(key) {
+        let tenant_scope = self.active_tenant.as_deref();
+        if self.disk.tier.has_scoped(key, tenant_scope) {
             return false;
         }
         let offer = {
             let family = self.family();
-            let Some(offer) = held_of(&family, key, kind, &snapshot, Reason::Watermark) else {
+            let Some(offer) = held_of(
+                &family,
+                key,
+                kind,
+                &snapshot,
+                Reason::Watermark,
+                tenant_scope,
+            ) else {
                 return false;
             };
             offer
@@ -699,7 +725,8 @@ impl StepDiskTier {
                 .map_or(positions, |prev| prev.max(positions)),
         );
         self.pump_background(PUMP_EMIT_BYTES);
-        if self.disk.tier.cache.has_exact(key) {
+        let tenant_scope = self.active_tenant.as_deref();
+        if self.disk.tier.cache.has_exact_in_scope(key, tenant_scope) {
             self.last_durable_positions = Some(
                 self.last_durable_positions
                     .map_or(positions, |prev| prev.max(positions)),
@@ -1105,6 +1132,12 @@ impl StepDiskTier {
         self.disk.tier.hit = None;
         self.last_tier = restore_tier(Some(&mut self.disk), restored_len, None);
     }
+
+    /// Binds active tenant/namespace scope on the backing [`HostStoreDisk`].
+    pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.active_tenant = scope.filter(|s| !s.is_empty()).map(std::sync::Arc::from);
+        self.disk.set_tenant_scope(scope);
+    }
 }
 
 /// Plans and opens the raw [`HostStoreDisk`] for any family using the shared versioned
@@ -1139,11 +1172,11 @@ pub(crate) fn open_host_store_disk(
     let Some((resolved, origin)) = planned else {
         return Ok(None);
     };
-    let identity = PrefixIdentity {
-        weights: weights_hex.into(),
-        tokenizer: crate::weights::sha256_hex(&text_identity.tokenizer_json).into(),
-        template: crate::weights::sha256_hex(&text_identity.chat_template_jinja).into(),
-    };
+    let identity = PrefixIdentity::pinned(
+        weights_hex,
+        crate::weights::sha256_hex(&text_identity.tokenizer_json),
+        crate::weights::sha256_hex(&text_identity.chat_template_jinja),
+    );
     let contract = family_contract(adapter, backend_tag, shape, position_encoding, "chat");
     let load = load_identity(&identity, shape, contract, numeric_path);
     Ok(HostStoreDisk::open(
@@ -1423,11 +1456,7 @@ mod tests {
     }
 
     fn identity() -> PrefixIdentity {
-        PrefixIdentity {
-            weights: "w".into(),
-            tokenizer: "t".into(),
-            template: "p".into(),
-        }
+        PrefixIdentity::pinned("w", "t", "p")
     }
 
     const NUMERIC: &str = "card-step kv int8-g32; rope test";
@@ -1622,12 +1651,13 @@ mod tests {
         let fed = 1_500usize;
 
         // Write an entry using the retired v1 contract and layout tag.
-        let v1_load = LoadIdentity {
-            weights: identity().weights.to_string(),
-            tokenizer: identity().tokenizer.to_string(),
-            template: identity().template.to_string(),
-            numeric_path: NUMERIC.to_owned(),
-            family: FamilyContract {
+        let v1_load = LoadIdentity::unscoped(
+            identity().weights.to_string(),
+            identity().tokenizer.to_string(),
+            identity().template.to_string(),
+            NUMERIC,
+            format!("card-step-state-v1; {}", sh.describe()),
+            FamilyContract {
                 adapter: "step.card",
                 backend: "cuda.single-card",
                 snapshot_schema: "step.state-snapshot.v1",
@@ -1635,8 +1665,7 @@ mod tests {
                 position_policy: "absolute-rope-from-zero",
                 render_mode: "chat",
             },
-            layout: format!("card-step-state-v1; {}", sh.describe()),
-        };
+        );
         let tip = {
             let family = StateFamily::<u8>::new(&sh, 1 << 20);
             let mut disk = open_with_load(dir.path(), &v1_load).expect("open v1 cache");
@@ -2457,11 +2486,7 @@ mod tests {
         let shape = shape(false)
             .with_extra_fixed_tail(host_ple_tail_bytes(8).unwrap())
             .expect("shape with tail");
-        let id = PrefixIdentity {
-            weights: "flash-weights".into(),
-            tokenizer: "flash-tok".into(),
-            template: "flash-tmpl".into(),
-        };
+        let id = PrefixIdentity::pinned("flash-weights", "flash-tok", "flash-tmpl");
         let off = open_prefix_identity_disk_tier(
             "flash-next",
             "flash_next",

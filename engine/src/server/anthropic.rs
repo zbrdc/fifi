@@ -10,6 +10,7 @@
 //!
 //! The module covers the non-streaming reply and the SSE event stream.
 
+use super::auth::TenantId;
 use super::chat::{self, MAX_BODY_BYTES};
 use super::error::{BACKEND_MESSAGE, ServerError};
 use super::messages::{ParsedToolChoice, bad, optional_string, required_string};
@@ -24,6 +25,7 @@ use crate::family::sampler::{SamplingDefaults, SamplingParams};
 use crate::tokenizer::{
     OutputConstraintKind, PromptMessage, Role, ThinkingControl, ToolCallSpec, ToolSpec,
 };
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -39,21 +41,35 @@ use std::time::Duration;
 
 /// The route handler. Every pre-header failure is an Anthropic JSON error;
 /// after the headers, the stream sends `event: error`.
-pub(crate) async fn messages(state: State<Arc<AppState>>, body: Body) -> Response {
-    match reply(&state, body).await {
+pub(crate) async fn messages(
+    state: State<Arc<AppState>>,
+    tenant: Option<Extension<TenantId>>,
+    body: Body,
+) -> Response {
+    let tenant = TenantId::from_extension(tenant);
+    match reply(&state, &tenant, body).await {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
 }
 
-pub(crate) async fn count_tokens(state: State<Arc<AppState>>, body: Body) -> Response {
-    match count_reply(&state, body).await {
+pub(crate) async fn count_tokens(
+    state: State<Arc<AppState>>,
+    tenant: Option<Extension<TenantId>>,
+    body: Body,
+) -> Response {
+    let tenant = TenantId::from_extension(tenant);
+    match count_reply(&state, &tenant, body).await {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
 }
 
-async fn count_reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
+async fn count_reply(
+    state: &AppState,
+    tenant: &TenantId,
+    body: Body,
+) -> Result<Response, ServerError> {
     let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) if is_length_limit(&error) => return Ok(too_large_response()),
@@ -91,7 +107,7 @@ async fn count_reply(state: &AppState, body: Body) -> Result<Response, ServerErr
         "POST",
         "/v1/messages/count_tokens",
     );
-    let lcp = state.note_prompt(&entry.model, &prompt);
+    let lcp = state.note_prompt_for_tenant(tenant, &entry.model, &prompt);
     log.set_prompt_digests(&prompt, lcp);
     log.set_id(&state.next_completion_id());
     log.counted();
@@ -129,7 +145,7 @@ fn gate_resent_reasoning(
     }
 }
 
-async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
+async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Response, ServerError> {
     let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         // A body over the cap is its own status in the Messages contract (§5.3),
@@ -143,7 +159,7 @@ async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
     let stream = input.stream;
     let entry = state.resolve(None, input.engine.as_deref(), input.model.as_deref())?;
     gate_resent_reasoning(&entry.bundle, &mut input.messages);
-    let mut submitted = chat::submit(state, input, "POST", "/v1/messages").await?;
+    let mut submitted = chat::submit_for_tenant(state, input, "POST", "/v1/messages", tenant).await?;
     if stream {
         return Ok(sse_respond(
             submitted.head,
@@ -4009,5 +4025,87 @@ mod tests {
         assert_eq!(reply["content"][0]["type"], "tool_use");
         assert_eq!(reply["content"][0]["name"], "add");
         assert_eq!(reply["content"][0]["input"], json!({"a": 5}));
+    }
+
+    #[tokio::test]
+    async fn api_keys_isolate_tenant_prefix_reuse_on_messages_and_share_trusted_namespace() {
+        let engine = testkit::engine_with_prefix_limits(
+            [
+                testkit::script("a"),
+                testkit::script("b"),
+                testkit::script("c"),
+                testkit::script("d"),
+            ]
+            .concat(),
+            2,
+            6,
+        );
+        testkit::wait_for_state(&engine.handle(), crate::sched::worker::EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        entry.prefix_reuse = true;
+        entry.bundle = testkit::bundle_with_pinned_template();
+        let app = router(Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_tenant_keys(vec![
+                    ("alpha".into(), "sk-alpha".into()),
+                    ("beta".into(), "sk-beta".into()),
+                    ("gamma".into(), "sk-gamma".into()),
+                ])
+                .with_tenant_namespaces([("alpha", "team"), ("gamma", "team")]),
+        ));
+
+        let system = "a".repeat(2_100);
+        let mut first = request(json!({"system": system.clone(), "max_tokens": 1}));
+        first["messages"][0]["content"] = "hi".into();
+        let mut second = request(json!({"system": system, "max_tokens": 1}));
+        second["messages"][0]["content"] = "yo".into();
+
+        async fn send_msg(
+            app: &Router,
+            uri: &str,
+            hdr: (&str, &str),
+            body: &Value,
+        ) -> (StatusCode, Value) {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(hdr.0, hdr.1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let (status, _, bytes) = testkit::send(app, req).await;
+            (status, testkit::json_of(&bytes))
+        }
+
+        let (s1, cold) = send_msg(&app, "/v1/messages", ("x-api-key", "sk-alpha"), &first).await;
+        assert_eq!(s1, StatusCode::OK, "{cold}");
+        assert_eq!(cold["usage"]["cache_read_input_tokens"], 0);
+
+        // Tenant Beta sends identical long system prompt -> MUST NOT reuse Alpha's root prefix.
+        let (s2, isolated) = send_msg(&app, "/v1/messages", ("x-api-key", "sk-beta"), &second).await;
+        assert_eq!(s2, StatusCode::OK, "{isolated}");
+        assert_eq!(isolated["usage"]["cache_read_input_tokens"], 0);
+
+        // Tenant Gamma in same trusted namespace "team" authenticates via Bearer and hits Alpha's root.
+        let (s3, shared) = send_msg(
+            &app,
+            "/v1/messages",
+            (header::AUTHORIZATION.as_str(), "Bearer sk-gamma"),
+            &second,
+        )
+        .await;
+        assert_eq!(s3, StatusCode::OK, "{shared}");
+        assert_eq!(shared["usage"]["cache_read_input_tokens"], 2_110);
+
+        // /v1/messages/count_tokens accepts valid tenant key and refuses unknown key.
+        let count_body = json!({"model": "model-a", "messages": [{"role": "user", "content": "hi"}]});
+        let (sc_ok, _) =
+            send_msg(&app, "/v1/messages/count_tokens", ("x-api-key", "sk-beta"), &count_body)
+                .await;
+        assert_eq!(sc_ok, StatusCode::OK);
+        let (sc_err, _) =
+            send_msg(&app, "/v1/messages/count_tokens", ("x-api-key", "sk-unknown"), &count_body)
+                .await;
+        assert_eq!(sc_err, StatusCode::UNAUTHORIZED);
     }
 }

@@ -183,6 +183,10 @@ struct WarmKey {
     /// miss on any bundle change, content-based — a reloaded identical
     /// pin re-folds to the same value and keeps serving).
     identity: u64,
+    /// Cryptographic digest of the canonical tenant or trusted shared-namespace scope
+    /// (`[0u8; 32]` for unscoped unit callers). Ensures distinct tenants/namespaces never hit or
+    /// displace-hit one another's active or displaced warm turn slots.
+    tenant_scope: [u8; 32],
 }
 
 impl Default for WarmTurnCache {
@@ -900,7 +904,20 @@ impl TokenizerBundle {
         thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
         let (ids, bounds, _start) =
-            self.encode_prompt_warm_control(cache, msgs, tools, thinking.into())?;
+            self.encode_prompt_warm_control(cache, "", msgs, tools, thinking.into())?;
+        Ok((ids, bounds))
+    }
+
+    pub fn encode_prompt_warm_in_scope(
+        &self,
+        cache: &mut WarmTurnCache,
+        tenant_scope: &str,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        thinking: impl Into<ThinkingControl>,
+    ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
+        let (ids, bounds, _start) =
+            self.encode_prompt_warm_control(cache, tenant_scope, msgs, tools, thinking.into())?;
         Ok((ids, bounds))
     }
 
@@ -911,12 +928,24 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
-        self.encode_prompt_warm_control(cache, msgs, tools, thinking.into())
+        self.encode_prompt_warm_control(cache, "", msgs, tools, thinking.into())
+    }
+
+    pub fn encode_prompt_warm_with_start_in_scope(
+        &self,
+        cache: &mut WarmTurnCache,
+        tenant_scope: &str,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        thinking: impl Into<ThinkingControl>,
+    ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
+        self.encode_prompt_warm_control(cache, tenant_scope, msgs, tools, thinking.into())
     }
 
     fn encode_prompt_warm_control(
         &self,
         cache: &mut WarmTurnCache,
+        tenant_scope: &str,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
         thinking: ThinkingControl,
@@ -928,7 +957,15 @@ impl TokenizerBundle {
         // (two whole-conversation passes cost 1.5-3 ms at 108K tokens
         // against a 3.3 ms measured warm turn).
         let tools_json = serde_json::to_string(tools).unwrap_or_default();
-        let key = warm_key(msgs, thinking, self.identity_fold(), &tools_json);
+        let key = warm_key(
+            msgs,
+            thinking,
+            self.identity_fold(),
+            &tools_json,
+            crate::family::step::chunk_identity::optional_tenant_scope_digest(
+                (!tenant_scope.is_empty()).then_some(tenant_scope),
+            ),
+        );
         // Only a matching, deterministic slot can serve its stored result. A
         // newly seeded slot optionally computes its digest after the head proof.
         let active_key = cache.key.as_ref() == Some(&key);
@@ -1438,6 +1475,7 @@ fn warm_key(
     thinking: ThinkingControl,
     identity: u64,
     tools_json: &str,
+    tenant_scope: [u8; 32],
 ) -> WarmKey {
     let system = msgs.first().and_then(|m| match m.role {
         Role::System | Role::Developer => m.content.clone(),
@@ -1448,6 +1486,7 @@ fn warm_key(
         tools: tools_json.to_string(),
         thinking: thinking.encode_pair(),
         identity,
+        tenant_scope,
     }
 }
 
@@ -1649,5 +1688,117 @@ mod tests {
         for (what, msgs, expected) in cases {
             assert_eq!(&first_message_end(msgs), expected, "{what}");
         }
+    }
+
+    #[test]
+    fn warm_turn_cache_isolates_active_and_displaced_tenants_and_shares_trusted_namespace() {
+        use super::super::boundary_derive_tests::{fixture_bundle, msgs};
+        use crate::tokenizer::Thinking;
+
+        const TURN_TEMPLATE: &str = concat!(
+            r#"{% for m in messages %}<|end|>{{ m.role }}:{{ m.content }}{% endfor %}"#,
+            r#"{% if add_generation_prompt %}<|end|>hello{% endif %}"#,
+        );
+        let (_dir, bundle) = fixture_bundle(TURN_TEMPLATE);
+        let mut cache = WarmTurnCache::new();
+        cache.seed_resends = true;
+        cache.resend_extra_bytes = usize::MAX;
+
+        let turn1 = msgs(&[("user", "hello")]);
+        let turn2 = msgs(&[("user", "hello"), ("assistant", "a"), ("user", "b")]);
+        let other = msgs(&[("user", "world")]);
+        let turn1_expected = bundle
+            .encode_prompt_with_boundary(&turn1, &[], Thinking::Off)
+            .unwrap();
+        let turn2_expected = bundle
+            .encode_prompt_with_boundary(&turn2, &[], Thinking::Off)
+            .unwrap();
+        let other_expected = bundle
+            .encode_prompt_with_boundary(&other, &[], Thinking::Off)
+            .unwrap();
+
+        // 1. Tenant Alpha turn 1: cold seed.
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(
+                    &mut cache,
+                    "tenant:alpha",
+                    &turn1,
+                    &[],
+                    Thinking::Off,
+                )
+                .unwrap(),
+            turn1_expected
+        );
+        assert_eq!(cache.reuses(), 0);
+
+        // 2. Tenant Alpha turn 2: warm incremental append hits active slot.
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(
+                    &mut cache,
+                    "tenant:alpha",
+                    &turn2,
+                    &[],
+                    Thinking::Off,
+                )
+                .unwrap(),
+            turn2_expected
+        );
+        assert_eq!(cache.reuses(), 1);
+
+        // 3. Tenant Beta sends an unrelated prompt: misses and moves Alpha's turn 2 into
+        //    `previous_turn` (`DisplacedTurn`).
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(
+                    &mut cache,
+                    "tenant:beta",
+                    &other,
+                    &[],
+                    Thinking::Off,
+                )
+                .unwrap(),
+            other_expected
+        );
+        assert_eq!(cache.reuses(), 1);
+        assert_eq!(cache.last_fallback_reason(), Some("key"));
+
+        // 4. Tenant Beta resends Alpha's exact `turn2` while it sits in `previous_turn`:
+        //    MUST miss on displaced slot (`reuses` remains 1).
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(&mut cache, "tenant:beta", &turn2, &[], Thinking::Off)
+                .unwrap(),
+            turn2_expected
+        );
+        assert_eq!(cache.reuses(), 1);
+
+        // 5. Shared trusted namespace ("shared:team"): two logical requests mapped to "shared:team"
+        //    hit both incremental append and displaced resend cleanly.
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(&mut cache, "shared:team", &turn1, &[], Thinking::Off)
+                .unwrap(),
+            turn1_expected
+        );
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(&mut cache, "shared:team", &turn2, &[], Thinking::Off)
+                .unwrap(),
+            turn2_expected
+        );
+        assert_eq!(cache.reuses(), 2);
+        // Move shared:team turn2 into displaced slot via Beta, then verify shared:team hits displaced slot.
+        let _ = bundle
+            .encode_prompt_warm_in_scope(&mut cache, "tenant:beta", &other, &[], Thinking::Off)
+            .unwrap();
+        assert_eq!(
+            bundle
+                .encode_prompt_warm_in_scope(&mut cache, "shared:team", &turn2, &[], Thinking::Off)
+                .unwrap(),
+            turn2_expected
+        );
+        assert_eq!(cache.reuses(), 3);
     }
 }

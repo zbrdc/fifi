@@ -20,6 +20,23 @@ const GDN_ZERO_BASIS_DOMAIN: &[u8] = b"fifi-gdn-zero-basis-v1";
 const GDN_STEP_BASIS_DOMAIN: &[u8] = b"fifi-gdn-step-basis-v1";
 const GGUF_MODEL_DOMAIN: &[u8] = b"fifi-gguf-model-v1";
 const GGUF_TOKENIZER_DOMAIN: &[u8] = b"fifi-gguf-tokenizer-v1";
+const TENANT_SCOPE_DOMAIN: &[u8] = b"fifi-tenant-scope-v1\0";
+
+/// Domain-separated 32-byte digest for a canonical tenant or trusted shared-namespace label.
+pub(crate) fn tenant_scope_digest(scope: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(TENANT_SCOPE_DOMAIN);
+    h.update(scope.as_bytes());
+    h.finalize().into()
+}
+
+/// Returns `[0u8; 32]` when unscoped (`None` or empty), or [`tenant_scope_digest`] otherwise.
+pub(crate) fn optional_tenant_scope_digest(scope: Option<&str>) -> [u8; 32] {
+    scope
+        .filter(|s| !s.is_empty())
+        .map(tenant_scope_digest)
+        .unwrap_or([0u8; 32])
+}
 
 /// One sequence element in [`RollingPrefixChain`]. Real token IDs and raw-embedding digests live
 /// in separate domain-tagged channels so raw-embedding rows can never collide with `u32` token IDs.
@@ -234,6 +251,14 @@ pub(crate) struct CausalNamespaceSpec {
     pub(crate) adapter_digest: [u8; 32],
     pub(crate) rope_and_layout_digest: [u8; 32],
     pub(crate) tenant_scope: [u8; 32],
+}
+
+impl CausalNamespaceSpec {
+    /// Returns a copy of this namespace spec bound to canonical tenant/namespace `scope`.
+    pub(crate) fn with_tenant_scope(mut self, scope: &str) -> Self {
+        self.tenant_scope = tenant_scope_digest(scope);
+        self
+    }
 }
 
 /// Domain-separated SHA-256 namespace binding causal KV chunks to model, tokenizer, adapter,

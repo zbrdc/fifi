@@ -69,6 +69,7 @@ struct WarmIdleEntry<P> {
     lease: CellLease,
     exact_history: Option<Arc<[u32]>>,
     valid_prefix: Arc<[u32]>,
+    tenant_scope: [u8; 32],
     idle_since: Instant,
 }
 
@@ -322,6 +323,7 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// watermark or an eviction commits so restoration requires sustained calm, never thrashing.
     moe_calm_since: std::cell::Cell<Option<Instant>>,
     moe_restore_cooldown: Duration,
+    current_tenant_scope: [u8; 32],
     step: E,
 }
 
@@ -409,6 +411,7 @@ impl<E: PartHost> PooledSessions<E> {
                 last_restore_semantic: false,
                 moe_calm_since: std::cell::Cell::new(None),
                 moe_restore_cooldown: Duration::from_secs(15),
+                current_tenant_scope: [0u8; 32],
                 step,
             };
             this.sync_allocated_cells();
@@ -469,6 +472,7 @@ impl<E: PartHost> PooledSessions<E> {
             last_restore_semantic: false,
             moe_calm_since: std::cell::Cell::new(None),
             moe_restore_cooldown: Duration::from_secs(15),
+            current_tenant_scope: [0u8; 32],
             step,
         };
         let mut seed = PooledSession {
@@ -1836,6 +1840,7 @@ impl<E: PartHost> PooledSessions<E> {
             lease,
             exact_history,
             valid_prefix,
+            tenant_scope: self.current_tenant_scope,
             idle_since: Instant::now(),
         });
         self.sync_allocated_cells();
@@ -1930,6 +1935,9 @@ impl<E: PartHost> PooledSessions<E> {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, e)| {
+                    if e.tenant_scope != self.current_tenant_scope {
+                        return None;
+                    }
                     let h = e.exact_history.as_deref()?;
                     (h.len() <= limit && prompt.starts_with(h)).then_some((i, h.len()))
                 })
@@ -1965,11 +1973,15 @@ impl<E: PartHost> PooledSessions<E> {
                 let warm_match = self
                     .warm_idle
                     .iter()
-                    .position(|e| Some(e.part_id) == anchor.vram_owner_slot)
+                    .position(|e| {
+                        e.tenant_scope == self.current_tenant_scope
+                            && Some(e.part_id) == anchor.vram_owner_slot
+                    })
                     .or_else(|| {
                         (blk_prefix_len > 0).then(|| {
                             self.warm_idle.iter().position(|e| {
-                                E::part_fed(&e.part) >= blk_prefix_len
+                                e.tenant_scope == self.current_tenant_scope
+                                    && E::part_fed(&e.part) >= blk_prefix_len
                                     && e.valid_prefix.len() >= blk_prefix_len
                                     && e.valid_prefix[..blk_prefix_len]
                                         == anchor.key[..blk_prefix_len]
@@ -2256,6 +2268,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
 
     fn max_seqs(&self) -> usize {
         self.max_seqs
+    }
+
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.current_tenant_scope =
+            crate::family::step::chunk_identity::optional_tenant_scope_digest(scope);
+        ExecutorOps::set_tenant_scope(&mut self.step, scope);
     }
 
     /// The pool must hold a first lease, and the device must hold the planes with room to spare.
@@ -2682,6 +2700,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 self.warm_idle
                     .iter()
                     .filter_map(|e| {
+                        if e.tenant_scope != self.current_tenant_scope {
+                            return None;
+                        }
                         let h = e.exact_history.as_deref()?;
                         (h.len() <= limit && prompt.starts_with(h)).then_some(h.len())
                     })
@@ -2744,6 +2765,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                     .warm_idle
                     .iter()
                     .filter_map(|e| {
+                        if e.tenant_scope != self.current_tenant_scope {
+                            return None;
+                        }
                         let h = e.exact_history.as_deref()?;
                         (h.len() <= limit && prompt.starts_with(h)).then_some(h.len())
                     })
@@ -3433,10 +3457,12 @@ mod tests {
                     let meta = self
                         .anchors
                         .iter()
-                        .map(|(k, _)| crate::family::session_park::AnchorSlotMeta {
-                            key: Arc::from(k.as_slice()),
-                            full_blocks: (k.len() - 1) / BLOCK_TOKENS,
-                            vram_owner_slot: None,
+                        .map(|(k, _)| {
+                            crate::family::session_park::AnchorSlotMeta::untagged(
+                                Arc::from(k.as_slice()),
+                                (k.len() - 1) / BLOCK_TOKENS,
+                                None,
+                            )
                         })
                         .collect();
                     tel.set_anchor_meta(meta);
@@ -3454,10 +3480,12 @@ mod tests {
                 let meta = self
                     .anchors
                     .iter()
-                    .map(|(k, _)| crate::family::session_park::AnchorSlotMeta {
-                        key: Arc::from(k.as_slice()),
-                        full_blocks: (k.len() - 1) / BLOCK_TOKENS,
-                        vram_owner_slot: if k.as_slice() == key { owner } else { None },
+                    .map(|(k, _)| {
+                        crate::family::session_park::AnchorSlotMeta::untagged(
+                            Arc::from(k.as_slice()),
+                            (k.len() - 1) / BLOCK_TOKENS,
+                            if k.as_slice() == key { owner } else { None },
+                        )
                     })
                     .collect();
                 tel.set_anchor_meta(meta);

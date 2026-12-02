@@ -5,6 +5,7 @@
 //! Requests are normalized into [`ChatInput`] and dispatched through the shared `chat::submit`
 //! pipeline so tokenization, prefix reuse, scheduling, and sampling stay unified across routes.
 
+use super::auth::TenantId;
 use super::chat;
 use super::error::ServerError;
 use super::messages::{ParsedToolChoice, bad, optional_string, required_string};
@@ -22,6 +23,7 @@ use crate::tokenizer::{
     OutputConstraintKind, PromptMessage, ReasoningEffort, Role, ThinkingControl, ToolCallSpec,
     ToolSpec, validate_output_constraint,
 };
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -36,18 +38,24 @@ use std::time::Duration;
 /// Default output cap when `max_output_tokens` is omitted.
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 2_048;
 
-pub(crate) async fn responses(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    match reply(&state, body).await {
+pub(crate) async fn responses(
+    State(state): State<Arc<AppState>>,
+    tenant: Option<Extension<TenantId>>,
+    body: Body,
+) -> Response {
+    let tenant = TenantId::from_extension(tenant);
+    match reply(&state, &tenant, body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
+async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Response, ServerError> {
     let bytes = chat::read_body(body).await?;
     let input = parse_responses(&bytes)?;
     let stream = input.stream;
-    let mut submitted = chat::submit(state, input, "POST", "/v1/responses").await?;
+    let mut submitted =
+        chat::submit_for_tenant(state, input, "POST", "/v1/responses", tenant).await?;
     if stream {
         return Ok(sse_respond(
             submitted.head,

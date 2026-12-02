@@ -38,13 +38,13 @@ fn shape_of(_positions: usize) -> Result<SlabLayout, EngError> {
 }
 
 fn load() -> LoadIdentity {
-    LoadIdentity {
-        weights: "w".into(),
-        tokenizer: "t".into(),
-        template: "p".into(),
-        numeric_path: "steps".into(),
-        layout: "l".into(),
-        family: FamilyContract {
+    LoadIdentity::unscoped(
+        "w",
+        "t",
+        "p",
+        "steps",
+        "l",
+        FamilyContract {
             adapter: "test",
             backend: "host",
             snapshot_schema: "test.state.v1",
@@ -52,7 +52,7 @@ fn load() -> LoadIdentity {
             position_policy: "absolute",
             render_mode: "chat",
         },
-    }
+    )
 }
 
 fn tier(dir: &std::path::Path) -> DiskTier {
@@ -87,6 +87,7 @@ fn held(key: Vec<u32>, capture: Capture, reason: Reason, seed: u8) -> Held {
         capture,
         bytes: (3 * OBJECT) as u64,
         reused_objects: Vec::new(),
+        tenant_scope: None,
     }
 }
 

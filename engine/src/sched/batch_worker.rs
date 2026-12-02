@@ -486,7 +486,9 @@ fn park_and_give<E: ExecutorOps>(
     mut session: E::Session,
     reason: ParkReason,
     cancel: &AtomicBool,
+    tenant_scope: Option<&str>,
 ) {
+    executor.set_tenant_scope(tenant_scope);
     let _ = executor.park_idle_session(&mut session, reason, cancel);
     pool.give(session);
 }
@@ -510,6 +512,7 @@ fn remove_cancelled<E: ExecutorOps>(
         slot.session,
         ParkReason::Cancelled,
         &slot.job.generation.cancel,
+        slot.job.tenant_scope.as_deref(),
     );
     true
 }
@@ -610,6 +613,7 @@ fn setup_slot_inner<E: ExecutorOps>(
     allow_async_h2d: bool,
 ) -> Result<Option<(usize, Instant)>, EngError> {
     let restore_started = Instant::now();
+    executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
     executor.reset_for_request(
         &mut slot.session,
         slot.job.prompt.len(),
@@ -872,6 +876,7 @@ fn prefill<E: ExecutorOps>(
             return Ok((pf_elapsed, None));
         }
         let span_toks = span(&slot.job.prompt, 0, at)?;
+        executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
         let saved = super::run_save_point(
             executor,
             &slot.session,
@@ -887,6 +892,7 @@ fn prefill<E: ExecutorOps>(
     if slot.cursor == slot.job.prompt.len() {
         if executor.semantic_anchors_armed() && !slot.retried && slot.job.prefix_boundary.is_none()
         {
+            executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
             let _ = executor.save_semantic_anchor(
                 &slot.session,
                 &slot.job.prompt,
@@ -1056,6 +1062,7 @@ fn work_loop<E: ExecutorOps>(
                     h2d.slot.session,
                     ParkReason::Cancelled,
                     &h2d.slot.job.generation.cancel,
+                    h2d.slot.job.tenant_scope.as_deref(),
                 );
                 drop(h2d.ticket);
                 drop(h2d.reserve);
@@ -1067,6 +1074,7 @@ fn work_loop<E: ExecutorOps>(
                     CONCURRENT_H2D_CHUNKS_PER_TICK
                 };
                 let step_t0 = Instant::now();
+                executor.set_tenant_scope(h2d.slot.job.tenant_scope.as_deref());
                 match executor.step_async_h2d_restore(&mut h2d.slot.session, max_chunks, solo) {
                     Ok(true) => {
                         let prefix = h2d.slot.usage.prefix.take();
@@ -1609,9 +1617,11 @@ fn work_loop<E: ExecutorOps>(
                         pending_save_at: slot.pending_save.map(|(at, _)| at),
                         retried: slot.retried,
                         cancelled: slot.job.generation.cancel.load(Ordering::SeqCst),
+                        tenant_scope: slot.job.tenant_scope.as_deref(),
                     })
                     .collect();
                 if !leaders.is_empty() {
+                    executor.set_tenant_scope(job.tenant_scope.as_deref());
                     let warm = crate::sched::coalesce::best_warm_prefix_len(
                         &executor.prefix_catalog(),
                         &job.prompt,
@@ -1621,6 +1631,7 @@ fn work_loop<E: ExecutorOps>(
                         &leaders,
                         &job.prompt,
                         Some(tip),
+                        job.tenant_scope.as_deref(),
                         warm,
                         executor.prefix_limits().entries,
                         coalesce_cfg,
@@ -1648,6 +1659,7 @@ fn work_loop<E: ExecutorOps>(
             // Offload NVMe read + SHA-256 verification onto the bounded background reader pool
             // before touching GPU sessions or blocking active decode ticks.
             if !already_promoted && job.prefix_boundary.is_some() {
+                executor.set_tenant_scope(job.tenant_scope.as_deref());
                 match executor.start_async_disk_promote(
                     &job.prompt,
                     job.prefix_boundary,
@@ -1728,6 +1740,7 @@ fn work_loop<E: ExecutorOps>(
                     } else {
                         CONCURRENT_H2D_CHUNKS_PER_TICK
                     };
+                    executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
                     match executor.step_async_h2d_restore(&mut slot.session, max_chunks, burst) {
                         Ok(true) => {
                             tick_admit_wall += admit_t0.elapsed();
@@ -1970,6 +1983,7 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let (at, kind) = slots[save_idx].pending_save.take().expect("pending_save");
                 let called = Instant::now();
+                executor.set_tenant_scope(slots[save_idx].job.tenant_scope.as_deref());
                 let save_res = span(&slots[save_idx].job.prompt, 0, at).and_then(|span_toks| {
                     super::run_save_point(
                         executor,
@@ -2012,6 +2026,7 @@ fn work_loop<E: ExecutorOps>(
                             slot.session,
                             ParkReason::Cancelled,
                             &slot.job.generation.cancel,
+                            slot.job.tenant_scope.as_deref(),
                         );
                         continue;
                     }
@@ -2231,6 +2246,7 @@ fn work_loop<E: ExecutorOps>(
                                     slot.session,
                                     ParkReason::Cancelled,
                                     &slot.job.generation.cancel,
+                                    slot.job.tenant_scope.as_deref(),
                                 );
                                 continue;
                             }
@@ -2290,6 +2306,7 @@ fn work_loop<E: ExecutorOps>(
                                     slot.session,
                                     ParkReason::Cancelled,
                                     &slot.job.generation.cancel,
+                                    slot.job.tenant_scope.as_deref(),
                                 );
                                 continue;
                             }
@@ -2303,6 +2320,7 @@ fn work_loop<E: ExecutorOps>(
                                     slot.session,
                                     ParkReason::Cancelled,
                                     &slot.job.generation.cancel,
+                                    slot.job.tenant_scope.as_deref(),
                                 );
                                 continue;
                             }
@@ -2321,6 +2339,7 @@ fn work_loop<E: ExecutorOps>(
                             slot.session,
                             ParkReason::Cancelled,
                             &slot.job.generation.cancel,
+                            slot.job.tenant_scope.as_deref(),
                         );
                         continue;
                     }
@@ -2467,6 +2486,7 @@ fn work_loop<E: ExecutorOps>(
                 slot.session,
                 ParkReason::Cancelled,
                 &slot.job.generation.cancel,
+                slot.job.tenant_scope.as_deref(),
             );
         }
         if !emitted {
@@ -2488,6 +2508,7 @@ fn work_loop<E: ExecutorOps>(
             .extract_if(.., |slot| slot.slow || slot.finished)
             .collect();
         for mut slot in done {
+            executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
             if !slot.slow {
                 slot.usage.dormant = dormant_snapshot.map(Box::new);
                 if let Err(error) = executor.park_idle_session(

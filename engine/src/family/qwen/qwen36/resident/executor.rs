@@ -6566,11 +6566,7 @@ mod tests {
         let (a, b) = (prompt(1, 0), prompt(3, 2));
         let want = run_job(&mut executor, &mut session, &a, 6);
         let dir = tempfile::tempdir().unwrap();
-        let identity = crate::family::session::PrefixIdentity {
-            weights: "w".into(),
-            tokenizer: "t".into(),
-            template: "p".into(),
-        };
+        let identity = crate::family::session::PrefixIdentity::pinned("w", "t", "p");
         let load = super::kv_tier::load_identity(
             &identity,
             &executor.decoder.weights,

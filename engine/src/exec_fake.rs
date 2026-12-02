@@ -334,6 +334,10 @@ impl ExecutorOps for FakeExecutor {
         self.expert_placement.as_ref()
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        lock_store(&self.prefix).set_tenant_scope(scope);
+    }
+
     type Session = FakeSession;
 
     fn max_seqs(&self) -> usize {

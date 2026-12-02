@@ -243,6 +243,9 @@ pub(crate) trait ExecutorOps {
     ) -> Result<()> {
         self.reset(st)
     }
+    /// Binds the active request's canonical tenant/namespace scope onto this executor before
+    /// prefix restore, prefill, and prefix/anchor saves run.
+    fn set_tenant_scope(&mut self, _scope: Option<&str>) {}
     /// Consumes one non-empty prompt chunk.
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()>;
     /// Consumes the final piece for a request that will decode next. The worker has finished
@@ -909,6 +912,15 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         }
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.store.set_tenant_scope(scope);
+            if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+                disk_tier.set_tenant_scope(scope);
+            }
+        }
+    }
+
     fn prefix_block_spacing(&self) -> Option<usize> {
         if let Some(spacing) = self.reuse.as_ref().and_then(|r| r.block_spacing) {
             Some(spacing)
@@ -1407,6 +1419,15 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         }
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.store.set_tenant_scope(scope);
+            if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+                disk_tier.set_tenant_scope(scope);
+            }
+        }
+    }
+
     fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
         let (Some(reuse), Some(kept_bytes)) = (self.reuse.as_mut(), self.model.kept_bytes()) else {
             return Ok(false);
@@ -1868,6 +1889,13 @@ where
         match self {
             Self::Plain(a) => a.session_capacity_bounds(),
             Self::Spec(b) => b.session_capacity_bounds(),
+        }
+    }
+
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        match self {
+            Self::Plain(a) => a.set_tenant_scope(scope),
+            Self::Spec(b) => b.set_tenant_scope(scope),
         }
     }
 }
@@ -2701,11 +2729,11 @@ mod tests {
         let shape = SnapshotShape::from_layout(layout, 0).expect("shape");
         let pos = PositionEncoding::None;
         let contract = family_contract("step.host", "host", &shape, &pos, "chat");
-        let prefix_id = PrefixIdentity {
-            weights: format!("weights-{tag}").into(),
-            tokenizer: format!("tok-{tag}").into(),
-            template: format!("tpl-{tag}").into(),
-        };
+        let prefix_id = PrefixIdentity::pinned(
+            format!("weights-{tag}"),
+            format!("tok-{tag}"),
+            format!("tpl-{tag}"),
+        );
         let identity = load_identity(&prefix_id, &shape, contract, format!("step-{tag}"));
         let mut disk = crate::family::kv_disk::with_test_probe_rate(
             crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,

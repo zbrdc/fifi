@@ -1389,13 +1389,13 @@ mod tests {
                 before.iter().map(|o| o.len() as u64).collect::<Vec<_>>(),
                 shape.object_bytes()
             );
-            let load = LoadIdentity {
-                weights: "w".into(),
-                tokenizer: "t".into(),
-                template: "p".into(),
-                numeric_path: format!("{mode:?}"),
-                layout: "device-test".into(),
-                family: FamilyContract {
+            let load = LoadIdentity::unscoped(
+                "w",
+                "t",
+                "p",
+                format!("{mode:?}"),
+                "device-test",
+                FamilyContract {
                     adapter: "qwen36.cuda",
                     backend: "cuda.single-card",
                     snapshot_schema: "qwen36.compact-state.v1",
@@ -1403,7 +1403,7 @@ mod tests {
                     position_policy: "absolute-rope-from-zero",
                     render_mode: "chat",
                 },
-            };
+            );
             let (mut cache, _) =
                 KvDisk::open(&dir.path().join(format!("{mode:?}")), 1 << 30, &load).unwrap();
             let key: Vec<u32> = (0..=positions as u32).collect();

@@ -76,6 +76,7 @@ pub(crate) struct LeaderView<'a> {
     pub(crate) pending_save_at: Option<usize>,
     pub(crate) retried: bool,
     pub(crate) cancelled: bool,
+    pub(crate) tenant_scope: Option<&'a str>,
 }
 
 /// Selected leader and exact checkpoint token length for a coalesced follower.
@@ -126,6 +127,7 @@ pub(crate) fn pick_leader(
     leaders: &[LeaderView<'_>],
     follower_prompt: &[u32],
     follower_boundary: Option<usize>,
+    follower_tenant_scope: Option<&str>,
     warm_covered: usize,
     prefix_store_entries: usize,
     cfg: CoalesceConfig,
@@ -141,7 +143,7 @@ pub(crate) fn pick_leader(
     let min_needed = warm_covered.saturating_add(cfg.min_tokens);
     let mut best: Option<(CoalesceMatch, usize)> = None;
     for leader in leaders {
-        if leader.retried || leader.cancelled {
+        if leader.retried || leader.cancelled || leader.tenant_scope != follower_tenant_scope {
             continue;
         }
         let Some(leader_tip) = leader.prefix_boundary else {
@@ -215,6 +217,7 @@ mod tests {
             pending_save_at: None,
             retried: false,
             cancelled: false,
+            tenant_scope: None,
         }
     }
 
@@ -248,7 +251,7 @@ mod tests {
         let leaders = [leader(7, &p1, 130, 32)];
         // Partial match: LCP is 100, strictly inside both prompts and both prefix_boundaries.
         assert_eq!(
-            pick_leader(&leaders, &p2, Some(130), 0, 4, cfg_on(32)),
+            pick_leader(&leaders, &p2, Some(130), None, 0, 4, cfg_on(32)),
             Some(CoalesceMatch {
                 leader_id: 7,
                 shared_len: 100,
@@ -256,20 +259,31 @@ mod tests {
         );
         // Warm prefix already covers 80 tokens -> delta is 20 < min_tokens(32) -> admit directly.
         assert_eq!(
-            pick_leader(&leaders, &p2, Some(130), 80, 4, cfg_on(32)),
+            pick_leader(&leaders, &p2, Some(130), None, 80, 4, cfg_on(32)),
             None
         );
         // Disabled config or zero store capacity never coalesces.
         assert_eq!(
-            pick_leader(&leaders, &p2, Some(130), 0, 4, CoalesceConfig::default()),
+            pick_leader(
+                &leaders,
+                &p2,
+                Some(130),
+                None,
+                0,
+                4,
+                CoalesceConfig::default()
+            ),
             None
         );
         assert_eq!(
-            pick_leader(&leaders, &p2, Some(130), 0, 0, cfg_on(32)),
+            pick_leader(&leaders, &p2, Some(130), None, 0, 0, cfg_on(32)),
             None
         );
         // No prefix_boundary on follower disables coalescing.
-        assert_eq!(pick_leader(&leaders, &p2, None, 0, 4, cfg_on(32)), None);
+        assert_eq!(
+            pick_leader(&leaders, &p2, None, None, 0, 4, cfg_on(32)),
+            None
+        );
     }
 
     #[test]
@@ -284,17 +298,66 @@ mod tests {
         cancelled.cancelled = true;
         let past = leader(3, &p1, 110, 100);
         assert_eq!(
-            pick_leader(&[retried, cancelled, past], &p2, Some(110), 0, 4, cfg_on(32)),
+            pick_leader(
+                &[retried, cancelled, past],
+                &p2,
+                Some(110),
+                None,
+                0,
+                4,
+                cfg_on(32)
+            ),
             None
         );
 
         let mut pending_exact = leader(4, &p1, 110, 100);
         pending_exact.pending_save_at = Some(100);
         assert_eq!(
-            pick_leader(&[pending_exact], &p2, Some(110), 0, 4, cfg_on(32)),
+            pick_leader(&[pending_exact], &p2, Some(110), None, 0, 4, cfg_on(32)),
             Some(CoalesceMatch {
                 leader_id: 4,
                 shared_len: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn skips_leaders_from_different_tenant_scope() {
+        let p1: Vec<u32> = (0..100).collect();
+        let mut alpha = leader(1, &p1, 90, 10);
+        alpha.tenant_scope = Some("tenant:alpha");
+        let mut shared = leader(2, &p1, 90, 20);
+        shared.tenant_scope = Some("shared:team");
+
+        assert_eq!(
+            pick_leader(&[alpha, shared], &p1, Some(90), None, 0, 4, cfg_on(32)),
+            None
+        );
+        assert_eq!(
+            pick_leader(
+                &[alpha, shared],
+                &p1,
+                Some(90),
+                Some("tenant:beta"),
+                0,
+                4,
+                cfg_on(32)
+            ),
+            None
+        );
+        assert_eq!(
+            pick_leader(
+                &[alpha, shared],
+                &p1,
+                Some(90),
+                Some("shared:team"),
+                0,
+                4,
+                cfg_on(32)
+            ),
+            Some(CoalesceMatch {
+                leader_id: 2,
+                shared_len: 90,
             })
         );
     }
@@ -312,7 +375,7 @@ mod tests {
         ];
         // Leader 3 has both longest shared_len (100) and smallest remaining (30 < 90).
         assert_eq!(
-            pick_leader(&leaders, &follower, Some(110), 0, 4, cfg_on(32)),
+            pick_leader(&leaders, &follower, Some(110), None, 0, 4, cfg_on(32)),
             Some(CoalesceMatch {
                 leader_id: 3,
                 shared_len: 100,

@@ -55,11 +55,11 @@ pub(crate) fn tokenizer_pin(manifest: &[u8], vocab_size: u32) -> Result<Tokenize
 /// another load wrote.
 pub(crate) fn pack_identity(pack: &Path, pin: &TokenizerPin) -> Result<PrefixIdentity, EngError> {
     let weights = crate::weights::pack_digest(pack, crate::weights::Hidden::Counted)?;
-    Ok(PrefixIdentity {
-        weights: sha256_hex(&weights).into(),
-        tokenizer: sha256_hex(&pin.tokenizer_json).into(),
-        template: sha256_hex(&pin.chat_template_jinja).into(),
-    })
+    Ok(PrefixIdentity::pinned(
+        sha256_hex(&weights),
+        sha256_hex(&pin.tokenizer_json),
+        sha256_hex(&pin.chat_template_jinja),
+    ))
 }
 
 #[cfg(test)]
