@@ -178,6 +178,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/cert_head_screen.cu",
     "src/kernels/cuda/native/resident/logit_mask.cu",
     "src/kernels/cuda/native/resident/dflash2_ops.cu",
+    "src/kernels/cuda/native/resident/kv8_block_table.cu",
 ];
 
 /// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
@@ -252,6 +253,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/graph.h",
     "src/kernels/cuda/native/resident/head_tile.h",
     "src/kernels/cuda/native/resident/kv8_append.h",
+    "src/kernels/cuda/native/resident/kv8_block_table.h",
     "src/kernels/cuda/native/resident/kv_f16_append.h",
     "src/kernels/cuda/native/resident/logit_mask.h",
     "src/kernels/cuda/native/resident/mailbox.h",

@@ -1,0 +1,531 @@
+//! Raw FFI to the Honeycomb block-table KV8 kernels of `native/resident/kv8_block_table.cu`
+//! (declared in `native/resident/kv8_block_table.h`). Child module of `native/resident.rs`, so it
+//! inherits the `allow(unsafe_code)` of `native.rs`.
+//!
+//! Safety invariants this file relies on:
+//! - Every launch entry is called only through `CudaContext::launch_on`, on the owning thread and
+//!   under the dispatch guard. Every entry is launch-only and never synchronizes.
+//! - Every `RawRange` is proved inside a live allocation. Extents, alignment and disjointness
+//!   (`super::Span`) are proved here before each call; the C entries repeat pointer, alignment
+//!   and scalar checks before any launch.
+//! - Device row tables (`Kv8BtRowRaw`) are populated exclusively by the safe wrapper
+//!   (`resident::kv8_block_table`), which proves every referenced `block_table` and `StepParams`
+//!   range live, sized, aligned, and disjoint where written (`StepParams.status`).
+//! - Allocations outlive queued work because `inference_cuda_free` synchronizes the device first.
+//! - No raw pointer or unsafe function leaves this module.
+
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for Honeycomb GPU CoW KV integration")
+)]
+
+use std::ffi::{c_int, c_void};
+use std::mem::{offset_of, size_of};
+
+use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
+
+/// Fixed physical block size in tokens (`INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS`).
+pub(in crate::kernels::cuda) const BLOCK_TOKENS: usize = 128;
+/// Maximum batched rows in a multi-row launch (`INFERENCE_CUDA_KV8_BT_MAX_ROWS`).
+pub(in crate::kernels::cuda) const MAX_ROWS: usize = 256;
+/// Bytes per `inference_cuda_kv8_bt_row` descriptor.
+pub(in crate::kernels::cuda) const BT_ROW_BYTES: usize = 24;
+/// Bytes per `StepParams` block.
+pub(in crate::kernels::cuda) const STEP_BYTES: usize = 32;
+
+/// Mirror of `inference_cuda_kv8_bt_row`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(in crate::kernels::cuda) struct Kv8BtRowRaw {
+    pub(in crate::kernels::cuda) block_table: u64,
+    pub(in crate::kernels::cuda) step: u64,
+    pub(in crate::kernels::cuda) max_blocks: c_int,
+    pub(in crate::kernels::cuda) reserved: c_int,
+}
+
+#[repr(C)]
+struct ChunkArgsRaw {
+    k: *const c_void,
+    v: *const c_void,
+    k_codes: *mut c_void,
+    k_scales: *mut c_void,
+    v_codes: *mut c_void,
+    v_scales: *mut c_void,
+    block_table: *const c_void,
+    status: *mut c_void,
+    pos0: c_int,
+    t: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    total_blocks: c_int,
+    max_blocks: c_int,
+    code_scale: c_int,
+    reserved: c_int,
+}
+
+#[repr(C)]
+struct AppendMultiArgsRaw {
+    k: *const c_void,
+    v: *const c_void,
+    k_codes: *mut c_void,
+    k_scales: *mut c_void,
+    v_codes: *mut c_void,
+    v_scales: *mut c_void,
+    rows: *const c_void,
+    n: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    total_blocks: c_int,
+    code_scale: c_int,
+    reserved: c_int,
+}
+
+#[repr(C)]
+struct DecodeMultiArgsRaw {
+    q: *const c_void,
+    proj: *const c_void,
+    k_codes: *const c_void,
+    k_scales: *const c_void,
+    v_codes: *const c_void,
+    v_scales: *const c_void,
+    rows: *const c_void,
+    part: *mut c_void,
+    out: *mut c_void,
+    n: c_int,
+    ld: c_int,
+    n_head: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    total_blocks: c_int,
+    max_splits: c_int,
+    min_keys: c_int,
+    window: c_int,
+    scale: f32,
+}
+
+#[repr(C)]
+struct CopyBlockArgsRaw {
+    k_codes: *mut c_void,
+    k_scales: *mut c_void,
+    v_codes: *mut c_void,
+    v_scales: *mut c_void,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    total_blocks: c_int,
+    src_block: c_int,
+    dst_block: c_int,
+    valid_tokens: c_int,
+}
+
+const _: () = assert!(
+    size_of::<Kv8BtRowRaw>() == BT_ROW_BYTES
+        && offset_of!(Kv8BtRowRaw, step) == 8
+        && offset_of!(Kv8BtRowRaw, max_blocks) == 16
+        && size_of::<ChunkArgsRaw>() == 96
+        && offset_of!(ChunkArgsRaw, block_table) == 48
+        && offset_of!(ChunkArgsRaw, pos0) == 64
+        && size_of::<AppendMultiArgsRaw>() == 80
+        && offset_of!(AppendMultiArgsRaw, rows) == 48
+        && offset_of!(AppendMultiArgsRaw, n) == 56
+        && size_of::<DecodeMultiArgsRaw>() == 112
+        && offset_of!(DecodeMultiArgsRaw, rows) == 48
+        && offset_of!(DecodeMultiArgsRaw, n) == 72
+        && offset_of!(DecodeMultiArgsRaw, scale) == 108
+        && size_of::<CopyBlockArgsRaw>() == 56
+        && offset_of!(CopyBlockArgsRaw, n_kv_head) == 32
+        && offset_of!(CopyBlockArgsRaw, valid_tokens) == 52
+);
+
+unsafe extern "C" {
+    #[link_name = "inference_cuda_kv8_bt_chunk_launch"]
+    fn chunk_raw(args: *const ChunkArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_kv8_bt_append_multi_launch"]
+    fn append_multi_raw(
+        args: *const AppendMultiArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_kv8_bt_decode_multi_launch"]
+    fn decode_multi_raw(
+        args: *const DecodeMultiArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_kv8_bt_copy_block_launch"]
+    fn copy_block_raw(
+        args: *const CopyBlockArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
+    range.bytes() >= need && range.offset().is_multiple_of(align)
+}
+
+fn int(value: usize) -> Result<c_int, DeviceFailure> {
+    c_int::try_from(value).map_err(|_| invalid_argument())
+}
+
+fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
+    factors
+        .iter()
+        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
+        .ok_or_else(invalid_argument)
+}
+
+fn slab_bytes(
+    n_kv_head: usize,
+    head_dim: usize,
+    total_blocks: usize,
+) -> Result<(usize, usize), DeviceFailure> {
+    let cells = product(&[total_blocks, BLOCK_TOKENS])?;
+    let codes = product(&[n_kv_head, cells, head_dim])?;
+    let scales = product(&[n_kv_head, cells, head_dim / 32, 2])?;
+    Ok((codes, scales))
+}
+
+fn check_slab_apart(
+    k_codes: &RawRange<'_>,
+    k_scales: &RawRange<'_>,
+    v_codes: &RawRange<'_>,
+    v_scales: &RawRange<'_>,
+    codes: usize,
+    scales: usize,
+) -> Result<[Span<'static>; 0], DeviceFailure> {
+    let spans = [
+        Span::of(k_codes, codes),
+        Span::of(k_scales, scales),
+        Span::of(v_codes, codes),
+        Span::of(v_scales, scales),
+    ];
+    for (i, a) in spans.iter().enumerate() {
+        for b in &spans[i + 1..] {
+            if !a.apart(b) {
+                return Err(invalid_argument());
+            }
+        }
+    }
+    Ok([])
+}
+
+pub(in crate::kernels::cuda) struct Kv8BtChunkRaw<'a> {
+    pub(in crate::kernels::cuda) k: RawRange<'a>,
+    pub(in crate::kernels::cuda) v: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) block_table: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) pos0: usize,
+    pub(in crate::kernels::cuda) t: usize,
+    pub(in crate::kernels::cuda) n_kv_head: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) total_blocks: usize,
+    pub(in crate::kernels::cuda) max_blocks: usize,
+    pub(in crate::kernels::cuda) code_scale: u32,
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_chunk_launch(
+    stream: &RawStream,
+    call: Kv8BtChunkRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let row_bytes = product(&[call.t, call.n_kv_head, call.head_dim, 4])?;
+    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let bt_bytes = product(&[call.max_blocks, 4])?;
+    if !(fits(&call.k, row_bytes, 4)
+        && fits(&call.v, row_bytes, 4)
+        && fits(&call.k_codes, codes, 4)
+        && fits(&call.k_scales, scales, 4)
+        && fits(&call.v_codes, codes, 4)
+        && fits(&call.v_scales, scales, 4)
+        && fits(&call.block_table, bt_bytes, 4)
+        && fits(&call.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    check_slab_apart(
+        &call.k_codes,
+        &call.k_scales,
+        &call.v_codes,
+        &call.v_scales,
+        codes,
+        scales,
+    )?;
+    let writes = [
+        Span::of(&call.k_codes, codes),
+        Span::of(&call.k_scales, scales),
+        Span::of(&call.v_codes, codes),
+        Span::of(&call.v_scales, scales),
+        Span::of(&call.status, 4),
+    ];
+    let reads = [
+        Span::of(&call.k, row_bytes),
+        Span::of(&call.v, row_bytes),
+        Span::of(&call.block_table, bt_bytes),
+    ];
+    for (i, w) in writes.iter().enumerate() {
+        if !reads.iter().all(|r| w.apart(r)) || !writes[i + 1..].iter().all(|o| w.apart(o)) {
+            return Err(invalid_argument());
+        }
+    }
+    let args = ChunkArgsRaw {
+        k: call.k.address().cast_const(),
+        v: call.v.address().cast_const(),
+        k_codes: call.k_codes.address(),
+        k_scales: call.k_scales.address(),
+        v_codes: call.v_codes.address(),
+        v_scales: call.v_scales.address(),
+        block_table: call.block_table.address().cast_const(),
+        status: call.status.address(),
+        pos0: int(call.pos0)?,
+        t: int(call.t)?,
+        n_kv_head: int(call.n_kv_head)?,
+        head_dim: int(call.head_dim)?,
+        total_blocks: int(call.total_blocks)?,
+        max_blocks: int(call.max_blocks)?,
+        code_scale: c_int::try_from(call.code_scale).map_err(|_| invalid_argument())?,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: all ranges proved live, sized, aligned, and written ranges pairwise disjoint and
+    // disjoint from reads; C entry repeats pointer/alignment/shape checks; allocations stay live
+    // until queued work completes (`inference_cuda_free` synchronizes first).
+    let status = unsafe { chunk_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct Kv8BtAppendMultiRaw<'a> {
+    pub(in crate::kernels::cuda) k: RawRange<'a>,
+    pub(in crate::kernels::cuda) v: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) rows: RawRange<'a>,
+    pub(in crate::kernels::cuda) n: usize,
+    pub(in crate::kernels::cuda) n_kv_head: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) total_blocks: usize,
+    pub(in crate::kernels::cuda) code_scale: u32,
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_append_multi_launch(
+    stream: &RawStream,
+    call: Kv8BtAppendMultiRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if !(1..=MAX_ROWS).contains(&call.n) {
+        return Err(invalid_argument());
+    }
+    let row_bytes = product(&[call.n, call.n_kv_head, call.head_dim, 4])?;
+    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let table_bytes = product(&[call.n, BT_ROW_BYTES])?;
+    if !(fits(&call.k, row_bytes, 4)
+        && fits(&call.v, row_bytes, 4)
+        && fits(&call.k_codes, codes, 4)
+        && fits(&call.k_scales, scales, 4)
+        && fits(&call.v_codes, codes, 4)
+        && fits(&call.v_scales, scales, 4)
+        && fits(&call.rows, table_bytes, 8))
+    {
+        return Err(invalid_argument());
+    }
+    check_slab_apart(
+        &call.k_codes,
+        &call.k_scales,
+        &call.v_codes,
+        &call.v_scales,
+        codes,
+        scales,
+    )?;
+    let writes = [
+        Span::of(&call.k_codes, codes),
+        Span::of(&call.k_scales, scales),
+        Span::of(&call.v_codes, codes),
+        Span::of(&call.v_scales, scales),
+    ];
+    let reads = [
+        Span::of(&call.k, row_bytes),
+        Span::of(&call.v, row_bytes),
+        Span::of(&call.rows, table_bytes),
+    ];
+    for w in &writes {
+        if !reads.iter().all(|r| w.apart(r)) {
+            return Err(invalid_argument());
+        }
+    }
+    let args = AppendMultiArgsRaw {
+        k: call.k.address().cast_const(),
+        v: call.v.address().cast_const(),
+        k_codes: call.k_codes.address(),
+        k_scales: call.k_scales.address(),
+        v_codes: call.v_codes.address(),
+        v_scales: call.v_scales.address(),
+        rows: call.rows.address().cast_const(),
+        n: int(call.n)?,
+        n_kv_head: int(call.n_kv_head)?,
+        head_dim: int(call.head_dim)?,
+        total_blocks: int(call.total_blocks)?,
+        code_scale: c_int::try_from(call.code_scale).map_err(|_| invalid_argument())?,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: slab planes, k/v inputs, and row descriptor table are proved live, sized, aligned,
+    // and non-overlapping above; per-row block_table and step addresses in `rows` were proved by
+    // the safe wrapper.
+    let status = unsafe { append_multi_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct Kv8BtDecodeMultiRaw<'a> {
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) proj: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) rows: RawRange<'a>,
+    pub(in crate::kernels::cuda) part: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) n: usize,
+    pub(in crate::kernels::cuda) ld: usize,
+    pub(in crate::kernels::cuda) n_head: usize,
+    pub(in crate::kernels::cuda) n_kv_head: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) total_blocks: usize,
+    pub(in crate::kernels::cuda) max_splits: usize,
+    pub(in crate::kernels::cuda) min_keys: usize,
+    pub(in crate::kernels::cuda) window: usize,
+    pub(in crate::kernels::cuda) scale: f32,
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
+    stream: &RawStream,
+    call: Kv8BtDecodeMultiRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if !(1..=MAX_ROWS).contains(&call.n) {
+        return Err(invalid_argument());
+    }
+    let q_need = product(&[call.n, call.n_head, call.head_dim, 4])?;
+    let part_need = product(&[call.n, call.n_head, call.max_splits, 2 + call.head_dim, 4])?;
+    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let table_need = product(&[call.n, BT_ROW_BYTES])?;
+    let proj_need = if call.proj.is_some() {
+        let last = product(&[call.n - 1, call.ld, 4])?;
+        last.checked_add(product(&[call.n_head, 2, call.head_dim, 4])?)
+            .ok_or_else(invalid_argument)?
+    } else {
+        0
+    };
+    if !(fits(&call.q, q_need, 16)
+        && fits(&call.part, part_need, 16)
+        && fits(&call.out, q_need, 4)
+        && fits(&call.k_codes, codes, 4)
+        && fits(&call.k_scales, scales, 4)
+        && fits(&call.v_codes, codes, 4)
+        && fits(&call.v_scales, scales, 4)
+        && fits(&call.rows, table_need, 8)
+        && call.proj.as_ref().is_none_or(|p| fits(p, proj_need, 4)))
+    {
+        return Err(invalid_argument());
+    }
+    let out = Span::of(&call.out, q_need);
+    let part = Span::of(&call.part, part_need);
+    let mut reads = vec![
+        Span::of(&call.q, q_need),
+        Span::of(&call.k_codes, codes),
+        Span::of(&call.k_scales, scales),
+        Span::of(&call.v_codes, codes),
+        Span::of(&call.v_scales, scales),
+        Span::of(&call.rows, table_need),
+    ];
+    if let Some(proj) = &call.proj {
+        reads.push(Span::of(proj, proj_need));
+    }
+    if !out.apart(&part) || !reads.iter().all(|r| out.apart(r) && part.apart(r)) {
+        return Err(invalid_argument());
+    }
+    let args = DecodeMultiArgsRaw {
+        q: call.q.address().cast_const(),
+        proj: call
+            .proj
+            .as_ref()
+            .map_or(std::ptr::null(), |p| p.address().cast_const()),
+        k_codes: call.k_codes.address().cast_const(),
+        k_scales: call.k_scales.address().cast_const(),
+        v_codes: call.v_codes.address().cast_const(),
+        v_scales: call.v_scales.address().cast_const(),
+        rows: call.rows.address().cast_const(),
+        part: call.part.address(),
+        out: call.out.address(),
+        n: int(call.n)?,
+        ld: if call.proj.is_some() { int(call.ld)? } else { 0 },
+        n_head: int(call.n_head)?,
+        n_kv_head: int(call.n_kv_head)?,
+        head_dim: int(call.head_dim)?,
+        total_blocks: int(call.total_blocks)?,
+        max_splits: int(call.max_splits)?,
+        min_keys: int(call.min_keys)?,
+        window: int(call.window)?,
+        scale: call.scale,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: all input/output/scratch/table ranges proved live, sized, aligned, and `out`/`part`
+    // disjoint from each other and every read; row descriptor pointers proved by safe wrapper.
+    let status = unsafe { decode_multi_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct Kv8BtCopyBlockRaw<'a> {
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) n_kv_head: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) total_blocks: usize,
+    pub(in crate::kernels::cuda) src_block: u32,
+    pub(in crate::kernels::cuda) dst_block: u32,
+    pub(in crate::kernels::cuda) valid_tokens: usize,
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_copy_block_launch(
+    stream: &RawStream,
+    call: Kv8BtCopyBlockRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    if !(fits(&call.k_codes, codes, 4)
+        && fits(&call.k_scales, scales, 4)
+        && fits(&call.v_codes, codes, 4)
+        && fits(&call.v_scales, scales, 4))
+    {
+        return Err(invalid_argument());
+    }
+    check_slab_apart(
+        &call.k_codes,
+        &call.k_scales,
+        &call.v_codes,
+        &call.v_scales,
+        codes,
+        scales,
+    )?;
+    let args = CopyBlockArgsRaw {
+        k_codes: call.k_codes.address(),
+        k_scales: call.k_scales.address(),
+        v_codes: call.v_codes.address(),
+        v_scales: call.v_scales.address(),
+        n_kv_head: int(call.n_kv_head)?,
+        head_dim: int(call.head_dim)?,
+        total_blocks: int(call.total_blocks)?,
+        src_block: int(call.src_block as usize)?,
+        dst_block: int(call.dst_block as usize)?,
+        valid_tokens: int(call.valid_tokens)?,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: all 4 slab planes are proved live, sized, 4-aligned, and pairwise disjoint; C entry
+    // enforces `1 <= src_block, dst_block < total_blocks` and `src_block != dst_block` so source
+    // and destination block cells never alias.
+    let status = unsafe { copy_block_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}

@@ -1,0 +1,708 @@
+/*
+ * Honeycomb block-table KV8 kernels: prefill chunk append, batched multi-row decode append,
+ * batched multi-row split-KV decode attention (G=4/8, D=128/256, plus G=4 D=512 for Bolt),
+ * and single-launch D2D CoW tail-block copy across all KV heads and planes.
+ *
+ * Uses the exact frozen KV8 quantization and split-KV reduction order of kv8_append.cu and
+ * attn_decode_q8.cu so block-table indirection preserves bit-exact parity while enabling
+ * physical prefix sharing, CoW forks, and zero-recapture CUDA Graph replay.
+ */
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "abi.h"
+#include "device.h"
+#include "resident/attn_split_reduce.cuh"
+#include "resident/kv8_block_table.h"
+#include "resident/multi_row.h"
+
+namespace {
+
+constexpr int kBlockTokens = INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS;  // 128
+constexpr int kBlockShift = 7;                                     // log2(128)
+constexpr int kBlockMask = kBlockTokens - 1;                       // 127
+constexpr uint32_t kNullBlock = INFERENCE_CUDA_KV8_BT_NULL_BLOCK;  // 0
+constexpr int kStoredHalf = 1;
+constexpr int kUnroundedF32 = 2;
+constexpr int kQuant = 32;
+constexpr int kTile = 64;
+constexpr int kMaxChunk = 65535;
+constexpr int kMaxKvHeads = 64;
+constexpr int kMinHead = 32;
+constexpr int kMaxHead = 1024;
+constexpr int kMaxBlocks = (1 << 23) - 1;  // total_blocks * 128 < 2^30
+constexpr int kMaxSplits = 128;
+constexpr int kStatusInvalidStepState = 4;
+
+__device__ inline float fmax_nan(float a, float b) {
+    const float m = fmaxf(a, b);
+    const float n = (b != b) ? b : m;
+    return (a != a) ? a : n;
+}
+
+__device__ inline float warp_max_nan(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmax_nan(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ inline float warp_max_a(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ inline float warp_sum_a(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ inline float h2f(unsigned short bits) { return __half2float(__ushort_as_half(bits)); }
+
+__device__ inline unsigned short quant_scale(float d) {
+    return __half_as_ushort(__float2half_rn(d));
+}
+
+__device__ inline int quant_code(float x, float s) {
+    if (s == 0.f) {
+        return 0;
+    }
+    return max(-127, min(127, __float2int_rn(__fdiv_rn(x, s))));
+}
+
+__device__ inline float nan_f32() { return __int_as_float(0x7fc00000); }
+
+__device__ inline void split_plan(int n_keys, int max_splits, int min_keys, int &chunk,
+                                  int &n_active) {
+    const int want = (n_keys + min_keys - 1) / min_keys;
+    const int n_split = min(max(want, 1), max_splits);
+    chunk = (((n_keys + n_split - 1) / n_split) + kTile - 1) / kTile * kTile;
+    n_active = (n_keys + chunk - 1) / chunk;
+}
+
+__device__ inline float reduce8(const float (&a)[8], int lane, int &head) {
+    const unsigned full = 0xffffffffu;
+    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4;
+    float b[4], c[2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float keep = h16 ? a[i + 4] : a[i], give = h16 ? a[i] : a[i + 4];
+        b[i] = keep + __shfl_xor_sync(full, give, 16);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = h8 ? b[i + 2] : b[i], give = h8 ? b[i] : b[i + 2];
+        c[i] = keep + __shfl_xor_sync(full, give, 8);
+    }
+    const float keep = h4 ? c[1] : c[0], give = h4 ? c[0] : c[1];
+    float d = keep + __shfl_xor_sync(full, give, 4);
+    d += __shfl_xor_sync(full, d, 2);
+    d += __shfl_xor_sync(full, d, 1);
+    head = (h16 ? 4 : 0) + (h8 ? 2 : 0) + (h4 ? 1 : 0);
+    return d;
+}
+
+__device__ inline float reduce4(const float (&a)[4], int lane, int &head) {
+    const unsigned full = 0xffffffffu;
+    const bool h16 = lane & 16, h8 = lane & 8;
+    float b[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = h16 ? a[i + 2] : a[i], give = h16 ? a[i] : a[i + 2];
+        b[i] = keep + __shfl_xor_sync(full, give, 16);
+    }
+    const float keep = h8 ? b[1] : b[0], give = h8 ? b[0] : b[1];
+    float d = keep + __shfl_xor_sync(full, give, 8);
+    d += __shfl_xor_sync(full, d, 4);
+    d += __shfl_xor_sync(full, d, 2);
+    d += __shfl_xor_sync(full, d, 1);
+    head = (h16 ? 2 : 0) + (h8 ? 1 : 0);
+    return d;
+}
+
+// ---- Quantize + append kernels --------------------------------------------------------------
+
+struct ChunkArgs {
+    const float *k;
+    const float *v;
+    signed char *k_codes;
+    unsigned short *k_scales;
+    signed char *v_codes;
+    unsigned short *v_scales;
+    const uint32_t *block_table;
+    int *status;
+    int pos0, t, n_kv_head, head_dim, total_blocks, max_blocks, code_scale;
+};
+
+__global__ void kv8_bt_chunk_k(ChunkArgs a) {
+    const int kvh = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+    const long long pos = (long long)a.pos0 + row;
+    const long long lb = pos >> kBlockShift;
+    const uint32_t pb =
+        (pos >= 0 && lb < (long long)a.max_blocks) ? a.block_table[lb] : kNullBlock;
+    if (pos < 0 || lb >= (long long)a.max_blocks || pb == kNullBlock ||
+        pb >= (uint32_t)a.total_blocks) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            atomicOr(a.status, kStatusInvalidStepState);
+        }
+        return;
+    }
+    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
+    const size_t cell = ((size_t)pb << kBlockShift) | (size_t)(pos & kBlockMask);
+    const int groups = a.head_dim / kQuant;
+    const size_t in_at = ((size_t)row * a.n_kv_head + kvh) * a.head_dim + d;
+    const size_t code_at = (size_t)kvh * cells * a.head_dim + cell * a.head_dim + d;
+    const size_t scale_at = (size_t)kvh * cells * groups + cell * groups + d / kQuant;
+    const float kx = a.k[in_at], vx = a.v[in_at];
+    const float kmax = warp_max_nan(fabsf(kx));
+    const float vmax = warp_max_nan(fabsf(vx));
+    const float kd = __fdiv_rn(kmax, 127.f);
+    const float vd = __fdiv_rn(vmax, 127.f);
+    const unsigned short ks = quant_scale(kd);
+    const unsigned short vs = quant_scale(vd);
+    const float kden = a.code_scale == kStoredHalf ? h2f(ks) : kd;
+    const float vden = a.code_scale == kStoredHalf ? h2f(vs) : vd;
+    a.k_codes[code_at] = (signed char)(ks == 0 ? 0 : quant_code(kx, kden));
+    a.v_codes[code_at] = (signed char)(vs == 0 ? 0 : quant_code(vx, vden));
+    if ((d & (kQuant - 1)) == 0) {
+        a.k_scales[scale_at] = ks;
+        a.v_scales[scale_at] = vs;
+    }
+}
+
+struct AppendMultiArgs {
+    const float *k;
+    const float *v;
+    signed char *k_codes;
+    unsigned short *k_scales;
+    signed char *v_codes;
+    unsigned short *v_scales;
+    const inference_cuda_kv8_bt_row *rows;
+    int n, n_kv_head, head_dim, total_blocks, code_scale;
+};
+
+__global__ void kv8_bt_append_multi_k(AppendMultiArgs a) {
+    const int kvh = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+    const inference_cuda_kv8_bt_row &row = a.rows[r];
+    int *status = (int *)((char *)row.step + INFERENCE_CUDA_STEP_STATUS_OFFSET);
+    const long long pos = *(const int *)((const char *)row.step + INFERENCE_CUDA_STEP_POS_OFFSET);
+    const long long lb = pos >> kBlockShift;
+    const uint32_t *bt = (const uint32_t *)row.block_table;
+    const uint32_t pb =
+        (pos >= 0 && row.max_blocks > 0 && lb < (long long)row.max_blocks && bt != nullptr)
+            ? bt[lb]
+            : kNullBlock;
+    if (pos < 0 || row.max_blocks <= 0 || lb >= (long long)row.max_blocks || pb == kNullBlock ||
+        pb >= (uint32_t)a.total_blocks) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            atomicOr(status, kStatusInvalidStepState);
+        }
+        return;
+    }
+    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
+    const size_t cell = ((size_t)pb << kBlockShift) | (size_t)(pos & kBlockMask);
+    const int groups = a.head_dim / kQuant;
+    const size_t in_at = ((size_t)r * a.n_kv_head + kvh) * a.head_dim + d;
+    const size_t code_at = (size_t)kvh * cells * a.head_dim + cell * a.head_dim + d;
+    const size_t scale_at = (size_t)kvh * cells * groups + cell * groups + d / kQuant;
+    const float kx = a.k[in_at], vx = a.v[in_at];
+    const float kmax = warp_max_nan(fabsf(kx));
+    const float vmax = warp_max_nan(fabsf(vx));
+    const float kd = __fdiv_rn(kmax, 127.f);
+    const float vd = __fdiv_rn(vmax, 127.f);
+    const unsigned short ks = quant_scale(kd);
+    const unsigned short vs = quant_scale(vd);
+    const float kden = a.code_scale == kStoredHalf ? h2f(ks) : kd;
+    const float vden = a.code_scale == kStoredHalf ? h2f(vs) : vd;
+    a.k_codes[code_at] = (signed char)(ks == 0 ? 0 : quant_code(kx, kden));
+    a.v_codes[code_at] = (signed char)(vs == 0 ? 0 : quant_code(vx, vden));
+    if ((d & (kQuant - 1)) == 0) {
+        a.k_scales[scale_at] = ks;
+        a.v_scales[scale_at] = vs;
+    }
+}
+
+// ---- CoW D2D block copy kernel --------------------------------------------------------------
+
+struct CopyBlockArgs {
+    signed char *k_codes;
+    unsigned short *k_scales;
+    signed char *v_codes;
+    unsigned short *v_scales;
+    int n_kv_head, head_dim, total_blocks, src_block, dst_block, valid_tokens;
+};
+
+__global__ void kv8_bt_copy_block_k(CopyBlockArgs a) {
+    const int kvh = blockIdx.x, tok = blockIdx.y, d = threadIdx.x;
+    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
+    const size_t src_cell = ((size_t)a.src_block << kBlockShift) + tok;
+    const size_t dst_cell = ((size_t)a.dst_block << kBlockShift) + tok;
+    const size_t code_base = (size_t)kvh * cells * a.head_dim + d;
+    a.k_codes[code_base + dst_cell * a.head_dim] = a.k_codes[code_base + src_cell * a.head_dim];
+    a.v_codes[code_base + dst_cell * a.head_dim] = a.v_codes[code_base + src_cell * a.head_dim];
+    if ((d & (kQuant - 1)) == 0) {
+        const int groups = a.head_dim / kQuant;
+        const size_t scale_base = (size_t)kvh * cells * groups + (d / kQuant);
+        a.k_scales[scale_base + dst_cell * groups] = a.k_scales[scale_base + src_cell * groups];
+        a.v_scales[scale_base + dst_cell * groups] = a.v_scales[scale_base + src_cell * groups];
+    }
+}
+
+// ---- Multi-row split-KV block-table decode attention ----------------------------------------
+
+struct DecodeMultiArgs {
+    const float *q;
+    const float *proj;
+    const signed char *k_codes;
+    const unsigned short *k_scales;
+    const signed char *v_codes;
+    const unsigned short *v_scales;
+    const inference_cuda_kv8_bt_row *rows;
+    float *part;
+    float *out;
+    int n, ld, n_head, n_kv_head, total_blocks, max_splits, min_keys, window;
+    float scale;
+};
+
+template <int D, int G>
+__global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
+    constexpr int NCH = D / 128;              // 1 (D=128), 2 (D=256), 4 (D=512)
+    constexpr int VDIMS = (D + 255) / 256;    // 1 (D=128,256), 2 (D=512)
+    static_assert((G == 8 && (D == 128 || D == 256)) ||
+                      (G == 4 && (D == 128 || D == 256 || D == 512)),
+                  "unsupported (D, G) specialization");
+    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) float s_p[kTile][G];
+    __shared__ float s_corr[G];
+
+    const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const inference_cuda_kv8_bt_row &rw = a.rows[t];
+    const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
+    const uint32_t *bt = (const uint32_t *)rw.block_table;
+    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    if (kv_len < 1 || rw.max_blocks <= 0 || bt == nullptr || (long long)kv_len > max_tokens) {
+        return;
+    }
+    const int count = a.window > 0 ? min(kv_len, a.window) : kv_len;
+    const int first = kv_len - count;
+    int chunk, n_active;
+    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    if (s >= n_active) {
+        return;
+    }
+    const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
+    const int groups = D / kQuant;
+    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
+    const size_t code_stride = cells * D;
+    const size_t scale_stride = cells * groups;
+
+    float4 qv[G][NCH];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+            qv[g][c].x *= a.scale;
+            qv[g][c].y *= a.scale;
+            qv[g][c].z *= a.scale;
+            qv[g][c].w *= a.scale;
+        }
+    }
+
+    float acc[VDIMS][G];
+#pragma unroll
+    for (int vd = 0; vd < VDIMS; ++vd) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            acc[vd][g] = 0.f;
+        }
+    }
+    float m_run = -INFINITY, l_run = 0.f;
+    bool poisoned = false;
+
+    for (int base = k_begin; base < k_end; base += kTile) {
+        const int nvalid = min(kTile, k_end - base);
+        const int pos0 = first + base;
+        const int lb0 = pos0 >> kBlockShift;
+        const int off0 = pos0 & kBlockMask;
+        // Fast path: 64-key tile lies inside one 128-token physical block (100% of linear tiles).
+        const bool single_block = (off0 + nvalid) <= kBlockTokens;
+        const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
+        const uint32_t pb1 =
+            single_block ? pb0 : ((lb0 + 1 < rw.max_blocks) ? bt[lb0 + 1] : kNullBlock);
+        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.total_blocks || pb1 == kNullBlock ||
+            pb1 >= (uint32_t)a.total_blocks) {
+            poisoned = true;
+            break;
+        }
+        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
+        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const int split_j = kBlockTokens - off0;
+
+        // Phase 1: scores. Each warp scores 8 keys of the tile.
+#pragma unroll
+        for (int i = 0; i < kTile / 8; ++i) {
+            const int j = warp + 8 * i;
+            if (j < nvalid) {
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                const signed char *kc = a.k_codes + (size_t)kvh * code_stride + phys_cell * D;
+                const unsigned short *ks =
+                    a.k_scales + (size_t)kvh * scale_stride + phys_cell * groups;
+                float dots[G];
+#pragma unroll
+                for (int c = 0; c < NCH; ++c) {
+                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                    const float k0 = sv * (float)(signed char)(word & 0xff);
+                    const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+                    const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+                    const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        float p = (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
+                        p = fmaf(qv[g][c].y, k1, p);
+                        p = fmaf(qv[g][c].z, k2, p);
+                        p = fmaf(qv[g][c].w, k3, p);
+                        dots[g] = p;
+                    }
+                }
+                int head;
+                if constexpr (G == 8) {
+                    const float sum = reduce8(dots, lane, head);
+                    if ((lane & 3) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                } else {
+                    const float sum = reduce4(dots, lane, head);
+                    if ((lane & 7) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: online softmax over the 64-key tile (warps 0..G-1 own heads 0..G-1).
+        if (warp < G) {
+            float m_new = m_run;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                m_new = fmaxf(m_new, warp_max_a(sc));
+            }
+            const float corr = expf(m_run - m_new);
+            float psum = 0.f;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                psum += p;
+                s_p[j][warp] = p;
+            }
+            l_run = l_run * corr + warp_sum_a(psum);
+            m_run = m_new;
+            if (lane == 0) {
+                s_corr[warp] = corr;
+            }
+        }
+        __syncthreads();
+
+        // Phase 3: accumulate p[g][j] * V[phys_cell][d].
+#pragma unroll
+        for (int vd = 0; vd < VDIMS; ++vd) {
+            const int d = tid + 256 * vd;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[vd][g] *= s_corr[g];
+            }
+            if (d < D) {
+                const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + d;
+                const unsigned short *vrow =
+                    a.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
+#pragma unroll 4
+                for (int j = 0; j < nvalid; ++j) {
+                    const size_t phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                    const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
+                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                    acc[vd][0] = fmaf(pa.x, v, acc[vd][0]);
+                    acc[vd][1] = fmaf(pa.y, v, acc[vd][1]);
+                    acc[vd][2] = fmaf(pa.z, v, acc[vd][2]);
+                    acc[vd][3] = fmaf(pa.w, v, acc[vd][3]);
+                    if constexpr (G == 8) {
+                        const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                        acc[vd][4] = fmaf(pb.x, v, acc[vd][4]);
+                        acc[vd][5] = fmaf(pb.y, v, acc[vd][5]);
+                        acc[vd][6] = fmaf(pb.z, v, acc[vd][6]);
+                        acc[vd][7] = fmaf(pb.w, v, acc[vd][7]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + s;
+    const size_t n_cells = (size_t)a.n * a.n_kv_head * a.max_splits;
+    float *ml = a.part + cell * G * 2;
+    float *ac = a.part + n_cells * G * 2 + cell * G * D;
+    if (warp < G && lane == 0) {
+        ml[warp * 2] = poisoned ? nan_f32() : m_run;
+        ml[warp * 2 + 1] = poisoned ? nan_f32() : l_run;
+    }
+#pragma unroll
+    for (int vd = 0; vd < VDIMS; ++vd) {
+        const int d = tid + 256 * vd;
+        if (d < D) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                ac[(size_t)g * D + d] = poisoned ? nan_f32() : acc[vd][g];
+            }
+        }
+    }
+}
+
+template <int D, int G>
+__global__ void __launch_bounds__(D) kv8_bt_decode_combine_k(DecodeMultiArgs a) {
+    __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const int kvh = h / G, g = h % G;
+    float *o = a.out + ((size_t)t * a.n_head + h) * D + d;
+    const inference_cuda_kv8_bt_row &rw = a.rows[t];
+    const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
+    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    if (kv_len < 1 || rw.max_blocks <= 0 || rw.block_table == nullptr ||
+        (long long)kv_len > max_tokens) {
+        *o = nan_f32();
+        return;
+    }
+    const int count = a.window > 0 ? min(kv_len, a.window) : kv_len;
+    int chunk, n_active;
+    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    const size_t n_cells = (size_t)a.n * a.n_kv_head * a.max_splits;
+    const size_t cell0 = ((size_t)t * a.n_kv_head + kvh) * a.max_splits;
+    const float *ml = a.part + (cell0 * G + g) * 2;
+    const float *ac = a.part + n_cells * G * 2 + (cell0 * G + g) * D + d;
+    const size_t ml_step = (size_t)G * 2, ac_step = (size_t)G * D;
+    const float M = inference::attn_split_max<D>(d, n_active, ml, ml_step, s_l, s_red);
+    if (d < n_active) {
+        s_w[d] = expf(ml[d * ml_step] - M);
+    }
+    __syncthreads();
+    float L, A;
+    inference::attn_split_sum(n_active, 0.f, s_w, s_l, ac, ac_step, L, A);
+    const float sig =
+        a.proj == nullptr
+            ? 1.f
+            : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
+    *o = (A / L) * sig;
+}
+
+bool aligned_to(const void *p, size_t n) { return ((uintptr_t)p % n) == 0; }
+
+bool valid_planes(const void *kc, const void *ks, const void *vc, const void *vs) {
+    return kc != nullptr && ks != nullptr && vc != nullptr && vs != nullptr &&
+           aligned_to(kc, 4) && aligned_to(ks, 4) && aligned_to(vc, 4) && aligned_to(vs, 4);
+}
+
+bool valid_append_geom(int n_kv_head, int head_dim, int total_blocks, int code_scale) {
+    return n_kv_head >= 1 && n_kv_head <= kMaxKvHeads && head_dim >= kMinHead &&
+           head_dim <= kMaxHead && head_dim % kQuant == 0 && total_blocks >= 2 &&
+           total_blocks <= kMaxBlocks &&
+           (code_scale == kStoredHalf || code_scale == kUnroundedF32);
+}
+
+template <int D, int G>
+Failure launch_decode_spec(const DecodeMultiArgs &a, cudaStream_t s) {
+    Failure failure;
+    kv8_bt_decode_part_k<D, G><<<dim3(a.max_splits, a.n_kv_head, a.n), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        kv8_bt_decode_combine_k<D, G><<<dim3(a.n_head, a.n), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_chunk_args *in,
+                                                  void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == nullptr || stream == nullptr || in->k == nullptr || in->v == nullptr ||
+            in->block_table == nullptr || in->status == nullptr || !aligned_to(in->k, 4) ||
+            !aligned_to(in->v, 4) || !aligned_to(in->block_table, 4) ||
+            !aligned_to(in->status, 4) ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
+            in->pos0 < 0 || in->t < 1 || in->t > kMaxChunk || in->max_blocks < 1 ||
+            in->reserved != 0 ||
+            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        ChunkArgs a = {};
+        a.k = (const float *)in->k;
+        a.v = (const float *)in->v;
+        a.k_codes = (signed char *)in->k_codes;
+        a.k_scales = (unsigned short *)in->k_scales;
+        a.v_codes = (signed char *)in->v_codes;
+        a.v_scales = (unsigned short *)in->v_scales;
+        a.block_table = (const uint32_t *)in->block_table;
+        a.status = (int *)in->status;
+        a.pos0 = in->pos0;
+        a.t = in->t;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.total_blocks = in->total_blocks;
+        a.max_blocks = in->max_blocks;
+        a.code_scale = in->code_scale;
+        Failure failure;
+        kv8_bt_chunk_k<<<dim3(a.n_kv_head, a.t), a.head_dim, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_bt_append_multi_launch(
+    const inference_cuda_kv8_bt_append_multi_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == nullptr || stream == nullptr || in->k == nullptr || in->v == nullptr ||
+            in->rows == nullptr || !aligned_to(in->k, 4) || !aligned_to(in->v, 4) ||
+            !aligned_to(in->rows, 8) ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) || in->n < 1 ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->reserved != 0 ||
+            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        AppendMultiArgs a = {};
+        a.k = (const float *)in->k;
+        a.v = (const float *)in->v;
+        a.k_codes = (signed char *)in->k_codes;
+        a.k_scales = (unsigned short *)in->k_scales;
+        a.v_codes = (signed char *)in->v_codes;
+        a.v_scales = (unsigned short *)in->v_scales;
+        a.rows = in->rows;
+        a.n = in->n;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.total_blocks = in->total_blocks;
+        a.code_scale = in->code_scale;
+        Failure failure;
+        kv8_bt_append_multi_k<<<dim3(a.n_kv_head, a.n), a.head_dim, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
+    const inference_cuda_kv8_bt_decode_multi_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == nullptr || stream == nullptr || in->q == nullptr || in->rows == nullptr ||
+            in->part == nullptr || in->out == nullptr || !aligned_to(in->q, 16) ||
+            !aligned_to(in->rows, 8) || !aligned_to(in->part, 16) || !aligned_to(in->out, 4) ||
+            (in->proj != nullptr && !aligned_to(in->proj, 4)) ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const bool g8 = in->n_head == 8 * in->n_kv_head;
+        const bool g4 = in->n_head == 4 * in->n_kv_head;
+        const bool dim_ok =
+            (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
+            (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
+        const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
+        const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
+        if (!dim_ok || !gate_ok || !scale_ok || in->n < 1 ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->n_kv_head < 1 ||
+            in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 || in->total_blocks > kMaxBlocks ||
+            in->max_splits < 1 || in->max_splits > kMaxSplits || in->min_keys < kTile ||
+            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window < 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        DecodeMultiArgs a = {};
+        a.q = (const float *)in->q;
+        a.proj = (const float *)in->proj;
+        a.k_codes = (const signed char *)in->k_codes;
+        a.k_scales = (const unsigned short *)in->k_scales;
+        a.v_codes = (const signed char *)in->v_codes;
+        a.v_scales = (const unsigned short *)in->v_scales;
+        a.rows = in->rows;
+        a.part = (float *)in->part;
+        a.out = (float *)in->out;
+        a.n = in->n;
+        a.ld = in->ld;
+        a.n_head = in->n_head;
+        a.n_kv_head = in->n_kv_head;
+        a.total_blocks = in->total_blocks;
+        a.max_splits = in->max_splits;
+        a.min_keys = in->min_keys;
+        a.window = in->window;
+        a.scale = in->scale;
+
+        const cudaStream_t s = (cudaStream_t)stream;
+        Failure failure;
+        if (g8) {
+            failure = in->head_dim == 128 ? launch_decode_spec<128, 8>(a, s)
+                                          : launch_decode_spec<256, 8>(a, s);
+        } else if (in->head_dim == 128) {
+            failure = launch_decode_spec<128, 4>(a, s);
+        } else if (in->head_dim == 256) {
+            failure = launch_decode_spec<256, 4>(a, s);
+        } else {
+            failure = launch_decode_spec<512, 4>(a, s);
+        }
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_bt_copy_block_launch(
+    const inference_cuda_kv8_bt_copy_block_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == nullptr || stream == nullptr ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
+            in->n_kv_head < 1 || in->n_kv_head > kMaxKvHeads || in->head_dim < kMinHead ||
+            in->head_dim > kMaxHead || in->head_dim % kQuant != 0 || in->total_blocks < 3 ||
+            in->total_blocks > kMaxBlocks || in->src_block < 1 ||
+            in->src_block >= in->total_blocks || in->dst_block < 1 ||
+            in->dst_block >= in->total_blocks || in->src_block == in->dst_block ||
+            in->valid_tokens < 1 || in->valid_tokens > kBlockTokens) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        CopyBlockArgs a = {};
+        a.k_codes = (signed char *)in->k_codes;
+        a.k_scales = (unsigned short *)in->k_scales;
+        a.v_codes = (signed char *)in->v_codes;
+        a.v_scales = (unsigned short *)in->v_scales;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.total_blocks = in->total_blocks;
+        a.src_block = in->src_block;
+        a.dst_block = in->dst_block;
+        a.valid_tokens = in->valid_tokens;
+        Failure failure;
+        kv8_bt_copy_block_k<<<dim3(a.n_kv_head, a.valid_tokens), a.head_dim, 0,
+                              (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}

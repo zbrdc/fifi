@@ -1,0 +1,539 @@
+//! Safe launch wrappers for Honeycomb block-table KV8 kernels:
+//! - [`CudaContext::kv8_bt_chunk`]: prefill chunk append into a shared physical block pool.
+//! - [`CudaContext::kv8_bt_append_multi`]: batched multi-row decode append across sequences.
+//! - [`CudaContext::kv8_bt_decode_multi`]: batched multi-row split-KV decode attention (G=4/8,
+//!   D=128/256 and G=4, D=512).
+//! - [`CudaContext::kv8_bt_copy_block`]: single-launch D2D block copy for CoW partial-tail forks.
+//!
+//! All multi-row entries read `StepParams` (`pos`/`kv_len`/`status`) and `block_table` entries on
+//! the device, so a single captured CUDA Graph stays valid across decode steps and in-place
+//! `block_table` updates without recapture.
+
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for Honeycomb GPU CoW KV integration")
+)]
+
+use crate::EngError;
+use crate::kernels::cuda::context::{
+    Claim, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, require_apart, require_fit,
+};
+use crate::kernels::cuda::native::resident::kv8_block_table::{
+    BLOCK_TOKENS, BT_ROW_BYTES, Kv8BtAppendMultiRaw, Kv8BtChunkRaw, Kv8BtCopyBlockRaw,
+    Kv8BtDecodeMultiRaw, Kv8BtRowRaw, MAX_ROWS, STEP_BYTES, kv8_bt_append_multi_launch,
+    kv8_bt_chunk_launch, kv8_bt_copy_block_launch, kv8_bt_decode_multi_launch,
+};
+use crate::kernels::cuda::resident::attn_decode::AttnSplit;
+use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
+use crate::kernels::cuda::resident::kv8_append::{
+    GROUP as QUANT_GROUP, Kv8CodeScale, MAX_CHUNK_ROWS, MAX_HEAD_DIM, MAX_N_KV_HEAD, MIN_HEAD_DIM,
+};
+
+/// Tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
+pub(crate) const KV8_BT_BLOCK_TOKENS: usize = BLOCK_TOKENS;
+/// Maximum physical blocks per slab (`total_blocks * 128 < 2^30`).
+pub(crate) const KV8_BT_MAX_BLOCKS: usize = (1 << 23) - 1;
+/// Bytes of one device row descriptor (`inference_cuda_kv8_bt_row`).
+pub(crate) const KV8_BT_ROW_BYTES: usize = BT_ROW_BYTES;
+
+fn rule(tag: &str, detail: &str) -> EngError {
+    EngError::BadRequest(format!("kv8_block_table: {tag}: {detail}"))
+}
+
+/// Geometry of a shared physical KV8 layer slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Kv8BtSlabShape {
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    /// Total physical blocks including permanently reserved `NULL_BLOCK = 0` (`>= 2`).
+    pub(crate) total_blocks: usize,
+}
+
+impl Kv8BtSlabShape {
+    pub(crate) fn cells(&self) -> usize {
+        self.total_blocks.saturating_mul(KV8_BT_BLOCK_TOKENS)
+    }
+
+    pub(crate) fn code_bytes(&self) -> usize {
+        self.n_kv_head
+            .saturating_mul(self.cells())
+            .saturating_mul(self.head_dim)
+    }
+
+    pub(crate) fn scale_bytes(&self) -> usize {
+        self.n_kv_head
+            .saturating_mul(self.cells())
+            .saturating_mul(self.head_dim / QUANT_GROUP)
+            .saturating_mul(2)
+    }
+
+    pub(crate) fn total_slab_bytes(&self) -> usize {
+        self.code_bytes()
+            .saturating_mul(2)
+            .saturating_add(self.scale_bytes().saturating_mul(2))
+    }
+
+    fn validate(&self, tag: &str) -> Result<(), EngError> {
+        if !(1..=MAX_N_KV_HEAD).contains(&self.n_kv_head) {
+            return Err(rule(tag, "n_kv_head outside 1..=64"));
+        }
+        if !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&self.head_dim)
+            || !self.head_dim.is_multiple_of(QUANT_GROUP)
+        {
+            return Err(rule(tag, "head_dim must be a multiple of 32 in 32..=1024"));
+        }
+        if !(2..=KV8_BT_MAX_BLOCKS).contains(&self.total_blocks) {
+            return Err(rule(tag, "total_blocks outside 2..=KV8_BT_MAX_BLOCKS"));
+        }
+        Ok(())
+    }
+}
+
+/// The four shared physical KV8 planes of one layer.
+#[derive(Clone, Copy)]
+pub(crate) struct Kv8BtSlab<'b> {
+    pub(crate) shape: Kv8BtSlabShape,
+    pub(crate) k_codes: DeviceRange<'b>,
+    pub(crate) k_scales: DeviceRange<'b>,
+    pub(crate) v_codes: DeviceRange<'b>,
+    pub(crate) v_scales: DeviceRange<'b>,
+}
+
+impl<'b> Kv8BtSlab<'b> {
+    fn check_fit(&self) -> Result<(), EngError> {
+        let codes = self.shape.code_bytes();
+        let scales = self.shape.scale_bytes();
+        require_fit("k_codes", &self.k_codes, codes, 4)?;
+        require_fit("k_scales", &self.k_scales, scales, 4)?;
+        require_fit("v_codes", &self.v_codes, codes, 4)?;
+        require_fit("v_scales", &self.v_scales, scales, 4)
+    }
+
+    fn claims(&self) -> [Claim<'b>; 4] {
+        let codes = self.shape.code_bytes();
+        let scales = self.shape.scale_bytes();
+        [
+            Claim::of("k_codes", &self.k_codes, codes),
+            Claim::of("k_scales", &self.k_scales, scales),
+            Claim::of("v_codes", &self.v_codes, codes),
+            Claim::of("v_scales", &self.v_scales, scales),
+        ]
+    }
+
+    fn check_planes_apart(&self) -> Result<(), EngError> {
+        let claims = self.claims();
+        for (i, a) in claims.iter().enumerate() {
+            for b in &claims[i + 1..] {
+                require_apart(a, b)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One sequence's device block table and `StepParams` block for a batched launch.
+#[derive(Clone, Copy)]
+pub(crate) struct Kv8BtRow<'b> {
+    /// Device `u32[max_blocks]` buffer, 4-byte aligned.
+    pub(crate) block_table: DeviceRange<'b>,
+    /// 32-byte `StepParams` block (`pos` @ 4, `kv_len` @ 8, `status` @ 16).
+    pub(crate) step: DeviceRange<'b>,
+    pub(crate) max_blocks: usize,
+}
+
+enum BtRowTable<'b> {
+    Owned(DeviceBuffer),
+    Placed(DeviceRange<'b>),
+}
+
+/// Device-resident table of `n` [`Kv8BtRow`] descriptors.
+pub(crate) struct Kv8BtRows<'b> {
+    table: BtRowTable<'b>,
+    rows: Vec<Kv8BtRow<'b>>,
+}
+
+impl Kv8BtRows<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn range(&self) -> Result<DeviceRange<'_>, EngError> {
+        match &self.table {
+            BtRowTable::Owned(buf) => buf.range(0, self.rows.len() * BT_ROW_BYTES),
+            BtRowTable::Placed(range) => Ok(*range),
+        }
+    }
+
+    fn check_apart_from(&self, claims: &[Claim<'_>]) -> Result<(), EngError> {
+        for row in &self.rows {
+            let step = Claim::of("step", &row.step, STEP_BYTES);
+            let bt = Claim::of("block_table", &row.block_table, row.max_blocks * 4);
+            for other in claims {
+                require_apart(&step, other)?;
+                require_apart(&bt, other)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Kv8BtChunkCall<'b> {
+    pub(crate) slab: Kv8BtSlab<'b>,
+    pub(crate) k: DeviceRange<'b>,
+    pub(crate) v: DeviceRange<'b>,
+    pub(crate) block_table: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) pos0: usize,
+    pub(crate) rows: usize,
+    pub(crate) max_blocks: usize,
+    pub(crate) code_scale: Kv8CodeScale,
+}
+
+pub(crate) struct Kv8BtAppendMultiCall<'b> {
+    pub(crate) slab: Kv8BtSlab<'b>,
+    pub(crate) k: DeviceRange<'b>,
+    pub(crate) v: DeviceRange<'b>,
+    pub(crate) rows: &'b Kv8BtRows<'b>,
+    pub(crate) code_scale: Kv8CodeScale,
+}
+
+pub(crate) struct Kv8BtDecodeMultiCall<'b> {
+    pub(crate) slab: Kv8BtSlab<'b>,
+    pub(crate) n_head: usize,
+    pub(crate) ld: usize,
+    pub(crate) split: AttnSplit,
+    pub(crate) window: usize,
+    pub(crate) scale: f32,
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
+    pub(crate) rows: &'b Kv8BtRows<'b>,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+pub(crate) struct Kv8BtCopyBlockCall<'b> {
+    pub(crate) slab: Kv8BtSlab<'b>,
+    pub(crate) src_block: u32,
+    pub(crate) dst_block: u32,
+    pub(crate) valid_tokens: usize,
+}
+
+impl CudaContext {
+    fn encode_bt_rows(&self, rows: &[Kv8BtRow<'_>]) -> Result<Vec<u8>, EngError> {
+        if !(1..=MAX_ROWS).contains(&rows.len()) {
+            return Err(rule("rows", "expected 1 to 256 rows"));
+        }
+        let mut bytes = Vec::with_capacity(rows.len() * BT_ROW_BYTES);
+        let mut step_claims = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.max_blocks == 0 || row.max_blocks > KV8_BT_MAX_BLOCKS {
+                return Err(rule("max_blocks", "max_blocks must be in 1..=KV8_BT_MAX_BLOCKS"));
+            }
+            require_fit("block_table", &row.block_table, row.max_blocks * 4, 4)?;
+            require_fit("step", &row.step, STEP_BYTES, 4)?;
+            let step_claim = Claim::of("step", &row.step, STEP_BYTES);
+            let bt_claim = Claim::of("block_table", &row.block_table, row.max_blocks * 4);
+            require_apart(&step_claim, &bt_claim)?;
+            for prev in &step_claims {
+                require_apart(&step_claim, prev)?;
+            }
+            step_claims.push(step_claim);
+            let raw = Kv8BtRowRaw {
+                block_table: self.raw_range(&row.block_table)?.address().addr() as u64,
+                step: self.raw_range(&row.step)?.address().addr() as u64,
+                max_blocks: i32::try_from(row.max_blocks)
+                    .map_err(|_| rule("max_blocks", "max_blocks overflows i32"))?,
+                reserved: 0,
+            };
+            bytes.extend_from_slice(&raw.block_table.to_le_bytes());
+            bytes.extend_from_slice(&raw.step.to_le_bytes());
+            bytes.extend_from_slice(&raw.max_blocks.to_le_bytes());
+            bytes.extend_from_slice(&raw.reserved.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    /// Allocates and uploads a device table of [`Kv8BtRow`] descriptors.
+    pub(crate) fn kv8_bt_rows<'b>(
+        &self,
+        rows: &[Kv8BtRow<'b>],
+    ) -> Result<Kv8BtRows<'b>, EngError> {
+        self.ensure_usable()?;
+        let bytes = self.encode_bt_rows(rows)?;
+        Ok(Kv8BtRows {
+            table: BtRowTable::Owned(self.upload(&bytes)?),
+            rows: rows.to_vec(),
+        })
+    }
+
+    /// Writes [`Kv8BtRow`] descriptors into a pre-allocated buffer via stream-ordered H2D copy
+    /// (zero allocations, zero host sync, CUDA Graph friendly).
+    pub(crate) fn kv8_bt_rows_in<'b>(
+        &self,
+        stream: &DeviceStream,
+        table: &'b DeviceBuffer,
+        rows: &[Kv8BtRow<'b>],
+    ) -> Result<Kv8BtRows<'b>, EngError> {
+        self.ensure_usable()?;
+        let bytes = self.encode_bt_rows(rows)?;
+        if table.bytes() < bytes.len() {
+            return Err(rule("rows", "target table buffer is too small"));
+        }
+        table.write_at_enqueue(stream, 0, &bytes)?;
+        Ok(Kv8BtRows {
+            table: BtRowTable::Placed(table.range(0, bytes.len())?),
+            rows: rows.to_vec(),
+        })
+    }
+
+    /// Queues a prefill chunk KV8 append into a shared physical block pool via `block_table`.
+    pub(crate) fn kv8_bt_chunk(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtChunkCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("chunk")?;
+        if !(1..=MAX_CHUNK_ROWS).contains(&call.rows) {
+            return Err(rule("chunk", "rows must be in 1..=65535"));
+        }
+        if call.max_blocks == 0 || call.max_blocks > KV8_BT_MAX_BLOCKS {
+            return Err(rule("chunk", "max_blocks out of range"));
+        }
+        call.slab.check_fit()?;
+        call.slab.check_planes_apart()?;
+        let row_bytes = call
+            .rows
+            .checked_mul(call.slab.shape.n_kv_head)
+            .and_then(|v| v.checked_mul(call.slab.shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("chunk", "row byte size overflow"))?;
+        require_fit("k", &call.k, row_bytes, 4)?;
+        require_fit("v", &call.v, row_bytes, 4)?;
+        require_fit("block_table", &call.block_table, call.max_blocks * 4, 4)?;
+        require_fit("status", &call.status, 4, 4)?;
+        let slab_claims = call.slab.claims();
+        let status_claim = Claim::of("status", &call.status, 4);
+        let read_claims = [
+            Claim::of("k", &call.k, row_bytes),
+            Claim::of("v", &call.v, row_bytes),
+            Claim::of("block_table", &call.block_table, call.max_blocks * 4),
+        ];
+        for w in slab_claims.iter().chain(std::iter::once(&status_claim)) {
+            for r in &read_claims {
+                require_apart(w, r)?;
+            }
+        }
+        for s in &slab_claims {
+            require_apart(&status_claim, s)?;
+        }
+        let raw = Kv8BtChunkRaw {
+            k: self.raw_range(&call.k)?,
+            v: self.raw_range(&call.v)?,
+            k_codes: self.raw_range(&call.slab.k_codes)?,
+            k_scales: self.raw_range(&call.slab.k_scales)?,
+            v_codes: self.raw_range(&call.slab.v_codes)?,
+            v_scales: self.raw_range(&call.slab.v_scales)?,
+            block_table: self.raw_range(&call.block_table)?,
+            status: self.raw_range(&call.status)?,
+            pos0: call.pos0,
+            t: call.rows,
+            n_kv_head: call.slab.shape.n_kv_head,
+            head_dim: call.slab.shape.head_dim,
+            total_blocks: call.slab.shape.total_blocks,
+            max_blocks: call.max_blocks,
+            code_scale: call.code_scale as u32,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_chunk_launch(raw_stream, raw)
+        })
+    }
+
+    /// Queues a batched multi-row KV8 decode append into a shared physical block pool.
+    pub(crate) fn kv8_bt_append_multi(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtAppendMultiCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("append_multi")?;
+        call.slab.check_fit()?;
+        call.slab.check_planes_apart()?;
+        let n = call.rows.len();
+        let row_bytes = n
+            .checked_mul(call.slab.shape.n_kv_head)
+            .and_then(|v| v.checked_mul(call.slab.shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("append_multi", "row byte size overflow"))?;
+        require_fit("k", &call.k, row_bytes, 4)?;
+        require_fit("v", &call.v, row_bytes, 4)?;
+        let table = call.rows.range()?;
+        let slab_claims = call.slab.claims();
+        let read_claims = [
+            Claim::of("k", &call.k, row_bytes),
+            Claim::of("v", &call.v, row_bytes),
+            Claim::of("rows", &table, n * BT_ROW_BYTES),
+        ];
+        for w in &slab_claims {
+            for r in &read_claims {
+                require_apart(w, r)?;
+            }
+        }
+        call.rows.check_apart_from(&slab_claims)?;
+        let raw = Kv8BtAppendMultiRaw {
+            k: self.raw_range(&call.k)?,
+            v: self.raw_range(&call.v)?,
+            k_codes: self.raw_range(&call.slab.k_codes)?,
+            k_scales: self.raw_range(&call.slab.k_scales)?,
+            v_codes: self.raw_range(&call.slab.v_codes)?,
+            v_scales: self.raw_range(&call.slab.v_scales)?,
+            rows: self.raw_range(&table)?,
+            n,
+            n_kv_head: call.slab.shape.n_kv_head,
+            head_dim: call.slab.shape.head_dim,
+            total_blocks: call.slab.shape.total_blocks,
+            code_scale: call.code_scale as u32,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_append_multi_launch(raw_stream, raw)
+        })
+    }
+
+    /// Queues batched multi-row split-KV decode attention over a shared physical block pool.
+    pub(crate) fn kv8_bt_decode_multi(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtDecodeMultiCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("decode_multi")?;
+        call.slab.check_fit()?;
+        let shape = call.slab.shape;
+        let n = call.rows.len();
+        let g8 = call.n_head == 8 * shape.n_kv_head;
+        let g4 = call.n_head == 4 * shape.n_kv_head;
+        let dim_ok = (g8 && matches!(shape.head_dim, 128 | 256))
+            || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
+        if !dim_ok {
+            return Err(rule(
+                "decode_multi",
+                "requires (G=8, D in {128, 256}) or (G=4, D in {128, 256, 512})",
+            ));
+        }
+        if !(1..=128).contains(&call.split.max_splits)
+            || call.split.min_keys < 64
+            || !call.split.min_keys.is_multiple_of(64)
+            || call.split.min_keys > (1 << 20)
+            || !(call.scale.is_finite() && call.scale > 0.0 && call.scale < 1e30)
+        {
+            return Err(rule("decode_multi", "invalid split plan or scale"));
+        }
+        if call.proj.is_some() && call.ld < call.n_head * 2 * shape.head_dim {
+            return Err(rule("decode_multi", "ld below n_head * 2 * head_dim"));
+        }
+        let q_bytes = n * call.n_head * shape.head_dim * 4;
+        let part_bytes =
+            attn_q8_part_bytes_for(n, call.n_head, shape.head_dim, call.split.max_splits)?;
+        require_fit("q", &call.q, q_bytes, 16)?;
+        require_fit("part", &call.part, part_bytes, 16)?;
+        require_fit("out", &call.out, q_bytes, 4)?;
+        let proj_bytes = if let Some(proj) = &call.proj {
+            let need = ((n - 1) * call.ld + call.n_head * 2 * shape.head_dim) * 4;
+            require_fit("proj", proj, need, 4)?;
+            need
+        } else {
+            0
+        };
+        let table = call.rows.range()?;
+        let out_claim = Claim::of("out", &call.out, q_bytes);
+        let part_claim = Claim::of("part", &call.part, part_bytes);
+        require_apart(&out_claim, &part_claim)?;
+        let mut reads = vec![
+            Claim::of("q", &call.q, q_bytes),
+            Claim::of("rows", &table, n * BT_ROW_BYTES),
+        ];
+        reads.extend(call.slab.claims());
+        if let Some(proj) = &call.proj {
+            reads.push(Claim::of("proj", proj, proj_bytes));
+        }
+        for r in &reads {
+            require_apart(&out_claim, r)?;
+            require_apart(&part_claim, r)?;
+        }
+        call.rows.check_apart_from(&[out_claim, part_claim])?;
+        let raw = Kv8BtDecodeMultiRaw {
+            q: self.raw_range(&call.q)?,
+            proj: call
+                .proj
+                .as_ref()
+                .map(|p| self.raw_range(p))
+                .transpose()?,
+            k_codes: self.raw_range(&call.slab.k_codes)?,
+            k_scales: self.raw_range(&call.slab.k_scales)?,
+            v_codes: self.raw_range(&call.slab.v_codes)?,
+            v_scales: self.raw_range(&call.slab.v_scales)?,
+            rows: self.raw_range(&table)?,
+            part: self.raw_range(&call.part)?,
+            out: self.raw_range(&call.out)?,
+            n,
+            ld: if call.proj.is_some() { call.ld } else { 0 },
+            n_head: call.n_head,
+            n_kv_head: shape.n_kv_head,
+            head_dim: shape.head_dim,
+            total_blocks: shape.total_blocks,
+            max_splits: call.split.max_splits,
+            min_keys: call.split.min_keys,
+            window: call.window,
+            scale: call.scale,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_decode_multi_launch(raw_stream, raw)
+        })
+    }
+
+    /// Queues a single-launch D2D block copy (`src_block -> dst_block`, `valid_tokens` in `1..=128`)
+    /// across all KV heads and all four KV8 planes for CoW partial-tail sequence forks.
+    pub(crate) fn kv8_bt_copy_block(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtCopyBlockCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("copy_block")?;
+        if call.slab.shape.total_blocks < 3 {
+            return Err(rule("copy_block", "total_blocks must be >= 3"));
+        }
+        let tb = call.slab.shape.total_blocks as u32;
+        if call.src_block == 0
+            || call.src_block >= tb
+            || call.dst_block == 0
+            || call.dst_block >= tb
+            || call.src_block == call.dst_block
+        {
+            return Err(rule("copy_block", "invalid or aliasing src_block/dst_block"));
+        }
+        if !(1..=KV8_BT_BLOCK_TOKENS).contains(&call.valid_tokens) {
+            return Err(rule("copy_block", "valid_tokens must be in 1..=128"));
+        }
+        call.slab.check_fit()?;
+        call.slab.check_planes_apart()?;
+        let raw = Kv8BtCopyBlockRaw {
+            k_codes: self.raw_range(&call.slab.k_codes)?,
+            k_scales: self.raw_range(&call.slab.k_scales)?,
+            v_codes: self.raw_range(&call.slab.v_codes)?,
+            v_scales: self.raw_range(&call.slab.v_scales)?,
+            n_kv_head: call.slab.shape.n_kv_head,
+            head_dim: call.slab.shape.head_dim,
+            total_blocks: call.slab.shape.total_blocks,
+            src_block: call.src_block,
+            dst_block: call.dst_block,
+            valid_tokens: call.valid_tokens,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_copy_block_launch(raw_stream, raw)
+        })
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests;

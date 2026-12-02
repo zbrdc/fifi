@@ -1,0 +1,178 @@
+/*
+ * Honeycomb block-table KV8 kernels (native/resident/kv8_block_table.h).
+ *
+ * Separate translation unit from attn_decode_q8.cu and kv8_append.cu so resident
+ * contiguous kernels keep their exact register allocation and ABI untouched.
+ *
+ * Physical KV8 slab layout (shared across all sequences for one layer):
+ *   k_codes, v_codes     int8 [n_kv_head][total_blocks * 128][head_dim]
+ *   k_scales, v_scales   fp16 [n_kv_head][total_blocks * 128][head_dim / 32]
+ *
+ * Block size is fixed at INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS = 128 (aligned with
+ * SessionParkStore::BLOCK_TOKENS and an exact multiple of the 64-key decode tile).
+ * Block 0 (INFERENCE_CUDA_KV8_BT_NULL_BLOCK) is permanently reserved as unmapped;
+ * any read or write resolving block 0 or block >= total_blocks is refused on device:
+ *   - append/chunk writes nothing for that row and ORs mask 4 into its status word
+ *   - decode poisons that row's output with NaN without affecting other rows.
+ *
+ * Every entry enqueues on stream (never NULL), never synchronizes, and returns
+ * INFERENCE_CUDA_INVALID_ARGUMENT before any CUDA call on malformed host arguments.
+ * All multi-row entries read pos / kv_len / block_table entries on device, so a
+ * single captured CUDA Graph serves across steps and in-place block_table updates.
+ */
+#ifndef INFERENCE_CUDA_RESIDENT_KV8_BLOCK_TABLE_H
+#define INFERENCE_CUDA_RESIDENT_KV8_BLOCK_TABLE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS 128
+#define INFERENCE_CUDA_KV8_BT_NULL_BLOCK 0u
+#define INFERENCE_CUDA_KV8_BT_MAX_ROWS 256
+
+/* Per-sequence descriptor for batched block-table operations (32 bytes, 8-aligned). */
+typedef struct inference_cuda_kv8_bt_row {
+    const void *block_table; /* device uint32_t[max_blocks], 4-aligned */
+    void *step;              /* 32-byte StepParams (pos @ 4, kv_len @ 8, status @ 16) */
+    int max_blocks;          /* entries in block_table (>= 1) */
+    int reserved;            /* must be 0 */
+} inference_cuda_kv8_bt_row;
+
+/* Prefill chunk append: t rows at host base logical position pos0 via device block_table. */
+typedef struct inference_cuda_kv8_bt_chunk_args {
+    const void *k;           /* f32 [t][n_kv_head][head_dim] */
+    const void *v;           /* f32 [t][n_kv_head][head_dim] */
+    void *k_codes;           /* int8 [n_kv_head][total_blocks * 128][head_dim] */
+    void *k_scales;          /* fp16 [n_kv_head][total_blocks * 128][head_dim / 32] */
+    void *v_codes;
+    void *v_scales;
+    const void *block_table; /* device uint32_t[max_blocks], 4-aligned */
+    void *status;            /* device i32: receives mask 4 on unmapped/OOB block */
+    int pos0;                /* logical position of token 0 (>= 0) */
+    int t;                   /* rows, 1..65535 */
+    int n_kv_head;           /* 1..64 */
+    int head_dim;            /* multiple of 32, 32..1024 */
+    int total_blocks;        /* physical pool blocks including reserved block 0 (>= 2) */
+    int max_blocks;          /* entries in block_table (>= 1) */
+    int code_scale;          /* 1 = stored half, 2 = unrounded f32 */
+    int reserved;            /* must be 0 */
+} inference_cuda_kv8_bt_chunk_args;
+
+/* Batched multi-row decode append: n sequences sharing one physical layer slab. */
+typedef struct inference_cuda_kv8_bt_append_multi_args {
+    const void *k;           /* f32 [n][n_kv_head][head_dim] */
+    const void *v;           /* f32 [n][n_kv_head][head_dim] */
+    void *k_codes;           /* int8 [n_kv_head][total_blocks * 128][head_dim] */
+    void *k_scales;          /* fp16 [n_kv_head][total_blocks * 128][head_dim / 32] */
+    void *v_codes;
+    void *v_scales;
+    const inference_cuda_kv8_bt_row *rows; /* device [n], 8-aligned */
+    int n;                   /* sequences, 1..256 */
+    int n_kv_head;           /* 1..64 */
+    int head_dim;            /* multiple of 32, 32..1024 */
+    int total_blocks;        /* physical pool blocks including reserved block 0 (>= 2) */
+    int code_scale;          /* 1 = stored half, 2 = unrounded f32 */
+    int reserved;            /* must be 0 */
+} inference_cuda_kv8_bt_append_multi_args;
+
+/* Batched multi-row split-KV decode attention over a shared physical layer slab. */
+typedef struct inference_cuda_kv8_bt_decode_multi_args {
+    const void *q;           /* f32 [n][n_head][head_dim], 16-aligned */
+    const void *proj;        /* NULL or f32 [n][ld], 4-aligned */
+    const void *k_codes;     /* int8 [n_kv_head][total_blocks * 128][head_dim] */
+    const void *k_scales;    /* fp16 [n_kv_head][total_blocks * 128][head_dim / 32] */
+    const void *v_codes;
+    const void *v_scales;
+    const inference_cuda_kv8_bt_row *rows; /* device [n], 8-aligned */
+    void *part;              /* f32 scratch: n * n_head * max_splits * (2 + head_dim), 16-aligned */
+    void *out;               /* f32 [n][n_head * head_dim], 4-aligned */
+    int n;                   /* sequences, 1..256 */
+    int ld;                  /* proj row stride (>= n_head * 2 * head_dim when proj != NULL) */
+    int n_head;              /* 4 * n_kv_head or 8 * n_kv_head */
+    int n_kv_head;           /* 1..64 */
+    int head_dim;            /* 128 or 256 (G=4,8); 512 (G=4) */
+    int total_blocks;        /* physical pool blocks including reserved block 0 (>= 2) */
+    int max_splits;          /* 1..128 */
+    int min_keys;            /* multiple of 64, 64..2^20 */
+    int window;              /* 0 = full linear prefix, >0 = last window keys */
+    float scale;             /* finite, (0, 1e30) */
+} inference_cuda_kv8_bt_decode_multi_args;
+
+/* Device-to-device copy of a partial or full physical block across all heads and 4 planes. */
+typedef struct inference_cuda_kv8_bt_copy_block_args {
+    void *k_codes;
+    void *k_scales;
+    void *v_codes;
+    void *v_scales;
+    int n_kv_head;           /* 1..64 */
+    int head_dim;            /* multiple of 32, 32..1024 */
+    int total_blocks;        /* physical pool blocks including reserved block 0 (>= 3) */
+    int src_block;           /* 1..total_blocks - 1 */
+    int dst_block;           /* 1..total_blocks - 1, != src_block */
+    int valid_tokens;        /* 1..128 */
+} inference_cuda_kv8_bt_copy_block_args;
+
+#ifdef __cplusplus
+static_assert(sizeof(inference_cuda_kv8_bt_row) == 24 &&
+                  offsetof(inference_cuda_kv8_bt_row, step) == 8 &&
+                  offsetof(inference_cuda_kv8_bt_row, max_blocks) == 16,
+              "inference_cuda_kv8_bt_row layout");
+static_assert(sizeof(inference_cuda_kv8_bt_chunk_args) == 96 &&
+                  offsetof(inference_cuda_kv8_bt_chunk_args, block_table) == 48 &&
+                  offsetof(inference_cuda_kv8_bt_chunk_args, pos0) == 64,
+              "inference_cuda_kv8_bt_chunk_args layout");
+static_assert(sizeof(inference_cuda_kv8_bt_append_multi_args) == 80 &&
+                  offsetof(inference_cuda_kv8_bt_append_multi_args, rows) == 48 &&
+                  offsetof(inference_cuda_kv8_bt_append_multi_args, n) == 56,
+              "inference_cuda_kv8_bt_append_multi_args layout");
+static_assert(sizeof(inference_cuda_kv8_bt_decode_multi_args) == 112 &&
+                  offsetof(inference_cuda_kv8_bt_decode_multi_args, rows) == 48 &&
+                  offsetof(inference_cuda_kv8_bt_decode_multi_args, n) == 72 &&
+                  offsetof(inference_cuda_kv8_bt_decode_multi_args, scale) == 108,
+              "inference_cuda_kv8_bt_decode_multi_args layout");
+static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 56 &&
+                  offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
+                  offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52,
+              "inference_cuda_kv8_bt_copy_block_args layout");
+#else
+_Static_assert(sizeof(inference_cuda_kv8_bt_row) == 24 &&
+                   offsetof(inference_cuda_kv8_bt_row, step) == 8 &&
+                   offsetof(inference_cuda_kv8_bt_row, max_blocks) == 16,
+               "inference_cuda_kv8_bt_row layout");
+_Static_assert(sizeof(inference_cuda_kv8_bt_chunk_args) == 96 &&
+                   offsetof(inference_cuda_kv8_bt_chunk_args, block_table) == 48 &&
+                   offsetof(inference_cuda_kv8_bt_chunk_args, pos0) == 64,
+               "inference_cuda_kv8_bt_chunk_args layout");
+_Static_assert(sizeof(inference_cuda_kv8_bt_append_multi_args) == 80 &&
+                   offsetof(inference_cuda_kv8_bt_append_multi_args, rows) == 48 &&
+                   offsetof(inference_cuda_kv8_bt_append_multi_args, n) == 56,
+               "inference_cuda_kv8_bt_append_multi_args layout");
+_Static_assert(sizeof(inference_cuda_kv8_bt_decode_multi_args) == 112 &&
+                   offsetof(inference_cuda_kv8_bt_decode_multi_args, rows) == 48 &&
+                   offsetof(inference_cuda_kv8_bt_decode_multi_args, n) == 72 &&
+                   offsetof(inference_cuda_kv8_bt_decode_multi_args, scale) == 108,
+               "inference_cuda_kv8_bt_decode_multi_args layout");
+_Static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 56 &&
+                   offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
+                   offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52,
+               "inference_cuda_kv8_bt_copy_block_args layout");
+#endif
+
+int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_chunk_args *args,
+                                       void *stream, int *out_stage);
+int inference_cuda_kv8_bt_append_multi_launch(
+    const inference_cuda_kv8_bt_append_multi_args *args, void *stream, int *out_stage);
+int inference_cuda_kv8_bt_decode_multi_launch(
+    const inference_cuda_kv8_bt_decode_multi_args *args, void *stream, int *out_stage);
+int inference_cuda_kv8_bt_copy_block_launch(
+    const inference_cuda_kv8_bt_copy_block_args *args, void *stream, int *out_stage);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* INFERENCE_CUDA_RESIDENT_KV8_BLOCK_TABLE_H */
