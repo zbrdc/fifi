@@ -326,14 +326,14 @@ impl ColdStageBank {
                 }
                 started += 1;
             }
-            if pack_row && let Some((row_dst, _)) = trailing_slot_row {
-                if let Err(err) =
+            if pack_row
+                && let Some((row_dst, _)) = trailing_slot_row
+                && let Err(err) =
                     ctx.copy_from_pinned(copy_stream, &mut slot.buf, expert_total, row_dst)
-                {
-                    slot.pending = true;
-                    let _ = copy_stream.record(&slot.event);
-                    return Err((started, err));
-                }
+            {
+                slot.pending = true;
+                let _ = copy_stream.record(&slot.event);
+                return Err((started, err));
             }
             slot.pending = true;
             if let Err(err) = copy_stream.record(&slot.event) {
@@ -343,12 +343,13 @@ impl ColdStageBank {
         }
         // Fallback if a single expert's combined 3 slices ever exceed one ring slot.
         let [d0, d1, d2] = dsts;
-        let mut started = 0usize;
-        for (dst, bytes) in [(d0, slices[0]), (d1, slices[1]), (d2, slices[2])] {
+        for (started, (dst, bytes)) in [(d0, slices[0]), (d1, slices[1]), (d2, slices[2])]
+            .into_iter()
+            .enumerate()
+        {
             if let Err(err) = self.enqueue_from_host_slice(ctx, copy_stream, dst, bytes) {
                 return Err((started, err));
             }
-            started += 1;
         }
         Ok(false)
     }
@@ -1485,13 +1486,12 @@ impl CompactedExpertStore {
                 }
             }
 
-            if started_timing {
-                if copy_stream.record_timing(&swap_calib.t_end).is_ok()
-                    && copy_stream.record(&swap_calib.done).is_ok()
-                {
-                    swap_calib.bytes = total_enqueued_bytes;
-                    swap_calib.active = true;
-                }
+            if started_timing
+                && copy_stream.record_timing(&swap_calib.t_end).is_ok()
+                && copy_stream.record(&swap_calib.done).is_ok()
+            {
+                swap_calib.bytes = total_enqueued_bytes;
+                swap_calib.active = true;
             }
             if total_enqueued_bytes > 0 {
                 // RAW fence: future compute on `stream` waits on GPU for `copy_stream` swaps +
@@ -1564,9 +1564,12 @@ impl CompactedExpertStore {
                     };
                     let started = Instant::now();
                     let mut copied = 0u64;
-                    let mut started_slices = 0usize;
                     let mut swap_ok = true;
-                    for (which, dst) in [(0usize, d0), (1usize, d1), (2usize, d2)] {
+                    for (started_slices, (which, dst)) in
+                        [(0usize, d0), (1usize, d1), (2usize, d2)]
+                            .into_iter()
+                            .enumerate()
+                    {
                         let n = layer.slice_bytes[which];
                         let off = item.host_offsets[which];
                         let copy_res = pinned
@@ -1585,7 +1588,6 @@ impl CompactedExpertStore {
                             swap_ok = false;
                             break;
                         }
-                        started_slices += 1;
                         copied = copied.saturating_add(n as u64);
                     }
                     if !swap_ok {
