@@ -1,105 +1,36 @@
 # Current status
 
-The project goal is 128K to 256K tokens of context for every model, with GGUF as the weight format on CUDA.
-RTX 3090 Qwen3.6, Bolt E4B, and M4 Max native Metal figures below reflect 29 Nov 2026 measurements on `main`.
-Flash-Next, Apple Silicon MLX, Flint, and AGX Xavier tables retain the 20 Nov 2026 baseline campaign (greedy sampling, 256 generated tokens, fresh server boots, three runs per prompt size; ranges list all three).
+As of 2 December 2026, `fifi` tracks four distinct engineering states for every model and optimization path: **merged** (in tree), **measured** (benchmarked on target hardware), **qualified** (passed accuracy, concurrency, cancellation, and memory-drift gates), and **enabled by default** (active without environment flags on qualified hardware, with `=0` rollback).
 
-- **Default arm**: server started with only engine and model files configured.
-- **Tuned arm**: shipped profile for that host with paths and listen address swapped.
-- **Units**: GB is 10^9 bytes. MiB and GiB are binary (2^20 and 2^30 bytes).
-- For graphs, reference-engine comparisons (`llama.cpp`, `MLX-LM`), and energy measurements, see [Benchmarks](benchmarks.md).
+For throughput charts, reference-engine head-to-heads (`llama.cpp`, `MLX-LM`), and tradeoff analysis, see [Benchmarks](benchmarks.md). For Apple Silicon hardware power and parity gates, see the [M4 Max Metal vs MLX qualification matrix](metal-mlx-qualification-matrix.md).
 
-## Qwen3.6-35B-A3B, GGUF, on an RTX 3090 (24 GB, CUDA)
+## Per-family qualification matrix
 
-As of 29 Nov 2026, Qwen3.6 CUDA defaults to the shared `LoopStep` path with `Int8G32` Q8 KV cache (`0953c0121`), Ampere Tensor Core codebook prefill (`a4fdf3076`), and qualified disk prefix persistence for disk-on configurations (`eb753b2b8`, async copy-stream H2D promotion in `b188fa2d0`).
+| Family (`config` id) | Model | Backend & format | Status | Default-on scope | Max verified context | Key operational notes & limits |
+| --- | --- | --- | --- | --- | --- | --- |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | **CUDA** GGUF | **Qualified** | **Default-on** (`LoopStep` + `Int8G32` Q8 KV + NVMe `kv_cache` + Ampere+ session parking) | **262,144** (24 GB RTX 3090) | `Q4_K_M` fits 237.8K on 24 GB (`UD-IQ4_XS` / `UD-IQ3_XXS` fit full 262.1K). Refuses `exl3` weight format. |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | **Apple Metal** GGUF | **Qualified** (M4 Max) | **Default-on** on M4 Max (`>= 28 GiB` working set, `<= 262,144` ctx); `FIFI_Q36_METAL=0` -> MLX | **262,144** default-on (**512K** opt-in YaRN) | Single active decode sequence (`SerialDecode`). Smaller Apple Silicon Macs default to MLX unless `FIFI_Q36_METAL=1`. |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | **Apple MLX** 4-bit | **Qualified** | **Default-on** where Metal does not auto-select | **262,144** (36 GB Mac) | Supports compiled `max_seqs` up to 4 and incremental `step-state-v2` NVMe disk cache. |
+| `inkling2_mini` | Inkling 2 Mini | **Apple Metal** safetensors | **Qualified** (M4 Max) | **Default-on** on M4 Max (`>= 28 GiB`, `<= 262,144` F16 ctx, including warm prefix reuse) | **262,144** default-on (**512K** opt-in Int8 KV) | Single-frame decode + GPU-resident prefill. GGUF checkpoints stay on MLX unless opted in. |
+| `inkling2_mini` | Inkling 2 Mini | **Apple MLX** safetensors / GGUF | Measured | **Default-on** fallback when Metal is off or unselected | 32,768+ (admission-bounded) | Functional fallback; ~10x slower decode and ~16x higher RAM footprint than native Metal on M4 Max. |
+| `inkling2_loop` | Inkling 2 Mini | **CUDA** GGUF / safetensors | **Qualified** (1-GPU) | **Default-on** on `native-cuda` Linux (progressive KV default-on for partial-fit cards) | **128K–256K** (auto-planned up to 1M model limit) | Requires `--config` JSON (no `enginesrv serve` shortcut yet). In-memory `prefix_reuse` holds 4 host copies; prefer NVMe `kv_cache` at long context. |
+| `raon1` | Raon-1-mini (28B MLA) | **CUDA** GGUF | **Qualified** (Ampere+) | **Default-on** (`Pooled + Auto + semantic anchors` auto-enabled on `>= 20 GiB` Ampere+ GPUs) | **262,144** (24 GB RTX 3090) | Reads embedded tokenizer and chat template from GGUF. CUDA only. |
+| `gemma4` | Nemotron Bolt E4B | **CUDA** GGUF | **Qualified** | **Default-on** (`Int8G32` KV8 + host/NVMe prefix reuse) | **65,536–131,072** (auto-admitted) | Serves Bolt E4B `Q8_0` and K-quant conversions only; other Gemma 4 checkpoints do not serve yet. Shared-prefix GPU CoW (`FIFI_HONEYCOMB_GPU_COW=1`) is opt-in. |
+| `mellum2_1` | Mellum 2.1 (12B-A2.5B) | **Apple Metal** GGUF | **Qualified** (M4 Max) | **Default-on** on M4 Max (`>= 28 GiB`, `<= 32,768` ctx) | **32,768** default-on (`131,072` max with `=1`) | Requires `--features native-metal` and `--config` JSON. Zero-byte recurrent overhead on prefix reuse. |
+| `flint` | Flint (39.8B-A2.5B) | **Apple MLX** `int4` | **Qualified** (32K) | **Default-on** on Apple Silicon MLX (`prefix_reuse` still opt-in via `FIFI_FLINT_PREFIX_REUSE=1`) | **32,768** (`8,192` rollback) | Apple Silicon only; refuses CUDA builds. Incremental `PageChunk` NVMe persistence wired when prefix reuse is opted in. |
+| `nemotron35` | Nemotron 3.5 Super (120B-A12B) | **CUDA** / **CPU** NVFP4 safetensors | Measured (greedy) | Explicit `nemotron.backend` in `--config` | Configurable (trained 262,144; tested 8K–32K) | Host+GPU hybrid execution; **greedy (`temperature: 0`) only** on CUDA; no prefix reuse; refuses GGUF. |
+| `qwen3_8_flash_next` | Qwen3.8 Flash-Next (80B-A3B) | **CUDA** EXL3 / **Apple MLX** | Experimental | EXL3 CUDA & MLX active when configured; CUDA GGUF opt-in (`FIFI_FLASH_NEXT_GGUF=1`) | **262,144** ceiling (tested 4K–32K) | Needs >= 14.2 GiB VRAM for EXL3 banks; cold prefill is PCIe-stream bound (`~66 tok/s`). |
+| `sensenova` | SenseNova-Loop-9B | **CPU** / opt-in **CUDA** GGUF | Experimental | CPU default (`<= 4,096` ctx); CUDA opt-in (`FIFI_SENSENOVA_CUDA=1`, up to 262K) | 4,096 (CPU) / 8K+ measured (CUDA) | Pass `--family sensenova` on CLI startup. |
+| `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | **Apple MLX** safetensors | In source tree | MLX only (`max_seqs: 1`) | 262,144 | Not device-qualified end to end; refused on CUDA. |
 
-29 Nov 2026 shared `LoopStep` scorecard (`8b2340333`, Q8 KV default, cold prefill, greedy, 8/8 multi-needle pass at every admitted depth):
+---
 
-| Quant | Weights (GiB) | Max admitted ctx (Q8 KV) | Prefill 4K / 32K / 128K / 256K (tok/s) | Decode 4K / 32K (tok/s) | Conditions |
-| --- | ---: | ---: | --- | --- | --- |
-| `Q4_K_M` (default) | 19.02 | 237,778 | 6,146 / 5,054 / 2,960 / N/A | 168.2 / 154.9 | qualified checkpoint; 362 MiB VRAM headroom |
-| `UD-IQ4_XS` | 16.51 | 262,144 | 3,008 / 2,864 / 2,060 / 1,494 | 152.6 / 140.5 | 2,698 MiB VRAM headroom; 8/8 needles at 256K |
-| `Q3_K_M` | 15.61 | 262,144 | 1,739 / 1,730 / 1,383 / 1,106 | 131.2 / 111.0 | 3,097 MiB VRAM headroom; 8/8 needles at 256K |
-| `UD-IQ3_XXS` | 12.30 | 262,144 | 2,943 / 2,754 / 1,971 / 1,369 | 156.6 / 143.3 | 7,095 MiB VRAM headroom; 8/8 needles at 256K |
+## Operational guardrails and explicit refusals
 
-- **256K decode sweep (29 Nov, `Q4_K_M`, Q8 KV)**: 170.95 tok/s at 32K, 158.71 tok/s at 64K, 137.34 tok/s at 128K, and 108.17 tok/s at 256K (23,763 MiB VRAM, exact needle pass).
-- **NVMe disk prefix restore (29 Nov)**: 33K cold 8.31 s to 0.82 s restore; 67K cold 20.31 s to 1.36 s restore (OS page cache evicted); 128K cold 47.2 s to 1.31 s restore (2.1 GB peak RSS), all with exact greedy parity.
-- **Memory caps (20 Nov baseline)**: 6, 8, 12, and 20 GiB container caps all serve (warm prefill 144–148 ms, decode ~174 tok/s).
-- **Small card refusal**: With 5,836 MiB VRAM free, startup refuses (`cuda admission: need 22153406976 bytes ..., device has 5805441024 free`). Weights do not spill to host RAM.
+`fifi` fails closed at startup or request admission rather than silently degrading quality or swapping:
 
-Earlier 20 Nov 2026 baseline (`Q4_K_M`, tuned arm `engine/config/qwen36-cuda-3090-kv8-prefix.json`, context 180,224, `kv_dtype` q8, capture on):
-
-| Prompt tokens | Prefill ms | Decode tok/s | Conditions |
-| ---: | --- | --- | --- |
-| 510 | 164.7 / 150.6 / 145.8 | 153.58 / 158.87 / 161.01 | three fresh boots |
-| 4,010 | 943.9 / 941.1 / 945.0 | 161.07 / 161.17 / 161.06 | same |
-| 32,010 | 8,697.6 / 9,073.4 / 9,116.9 | 136.23 / 131.83 / 129.37 | same |
-| 128,010 | 54,824.9 / 54,598.0 / 55,390.3 | 85.42 / 86.39 / 83.50 | ~2,330 tok/s prefill |
-
-## Nemotron Bolt E4B, GGUF, on an RTX 3090 (24 GB, CUDA)
-
-Measured 29 Nov 2026 (65,536 admitted context, 325 W steady-state cap):
-
-| Quant | Weights (GiB) | 4K prefill (tok/s) | 4K decode (tok/s) | 32K decode (tok/s) | Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `Q4_K_pure` | 3.94 | 2,761 | 89.4 | 43.4 | 0.278 tok/J at 4K |
-| `Q4_K_M` | 4.91 | 2,455 (2,767 after `f38b6aaf6`) | 85.1 | 42.9 | +13.4% 4K / +10.7% 32K prefill with mixed-quant TC |
-| `Q8_0` | 7.40 | 2,696 | 73.8 | 40.1 | 0.229 tok/J at 4K |
-
-## Qwen3.8 Flash-Next, EXL3 3.05 bpw, on an RTX 3090
-
-Default arm (context 4,096, `FLASH_NEXT_ARTIFACT_MANIFEST` set):
-
-| Prompt tokens | Prefill ms | Decode tok/s | Conditions |
-| ---: | --- | --- | --- |
-| 572 | 8,858.0 / 8,207.0 / 8,621.3 | 28.48 / 29.16 / 29.94 | three fresh boots |
-| 4,071 / 4,072 | 61,769.1 / 61,094.8 / 61,136.3 | 23.74 / 22.73 / 23.36 | 4,064-of-4,096 decodes at 26.57 tok/s |
-
-- **Tuned arm** (ring budget 1,155,302,400, EXL3 rows max 2,048): 571/572 prefill 7,539.9–7,838.5 ms (decode 27.57–28.49 tok/s). 4,072 prefill takes 56,516.5–56,986.2 ms (decode 22.48–24.91 tok/s).
-- **Prefix reuse**: A 3,216-token second turn reuses 2,895 tokens. TTFT drops from 44.0 s to 5.1 s (default) and from 39.6 s to 4.7 s (tuned).
-- **Memory caps (default arm)**: 6, 8, and 12 GiB refuse (EXL3 banks need 14.18 GiB). 20 GiB serves on the disk tier (ready in 20.1 s, warm decode 20.9–22.9 tok/s).
-
-## Qwen3.6-35B-A3B on Apple Silicon (MLX 4-bit and opt-in native Metal)
-
-- **Default MLX arm (36 GB, 20 Nov)**: refused at startup (`cache_limit_bytes is missing and Q36_CACHE_LIMIT is not set`).
-- **Tuned MLX arm (36 GB, 20 Nov)** (`engine/config/qwen36-mac-studio-36gb.json`, peak RSS 16.8 GiB):
-
-| Prompt tokens | Prefill ms (median) | Decode tok/s | Conditions |
-| ---: | ---: | --- | --- |
-| 526 | 479.5 (478.8 / 479.5 / 782.2) | 86.72 / 86.83 / 86.80 | first hit pays compile tracing |
-| 4,022 | 3,230.3 (3,224.7 / 3,230.3 / 3,234.3) | 78.59 / 78.67 / 78.68 | greedy, 256 tokens |
-| 32,028 | 34,539.3 (34,493.2 / 34,539.3 / 34,625.8) | 66.58 / 66.79 / 66.83 | same |
-
-- **Opt-in native Metal arm (`FIFI_Q36_METAL=1`, default-off, M4 Max, 29 Nov, `Q4_K_M` GGUF)**: 4K prefill 1,146 tok/s live / 1,218 tok/s burst at 39.44 mJ/tok (automatic 1,024-token chunks up to 262,144 context), 4K decode 77.7 tok/s with ITL P50/P95/P99 of 12.92/12.99/13.00 ms, CPU encode 0.46 ms/token, and 192/192 greedy parity (`1f6d70795`). See [Benchmarks](benchmarks.md#apple-silicon-native-metal-backend-gains-and-mlx-comparison).
-
-Dense Qwen3.8-27B had no MLX pack available on this host.
-
-## Flint, MLX int4 21 GB fixture, on Apple Silicon (36 GB)
-
-Default arm equals tuned arm (context ceiling 32,768, peak RSS 14.1 GiB, ready in ~1 min):
-
-| Prompt tokens | Prefill ms (median) | Decode tok/s | Conditions |
-| ---: | ---: | --- | --- |
-| 526 | 424 (415.4 / 424.0, with first 2,262 cold) | 52.34 / 52.73 / 52.75 | greedy, 256 tokens |
-| 4,022 | 2,944 (2,899.0 / 2,943.7 / 3,240.4) | 48.41 / 48.52 / 48.54 | same |
-| 32,028 | 46,986 (46,853 / 46,986 / 46,990) | 26.04 / 26.07 / 26.11 | 128K prompt refuses |
-
-## Qwen3.6-35B-A3B, GGUF Q4_K_M, on an AGX Xavier board
-
-Thermal guard aborts prefill runs at 88 °C.
-
-| Arm | Prompt tokens | Prefill ms | Decode tok/s | Peak temp / notes |
-| --- | ---: | --- | --- | --- |
-| Default | 486 | 2,911.8–4,296.4 | 20.57–20.69 | 54.5 °C (two runs) |
-| Default | 3,993 | 35,755–37,128 | 19.92–19.96 | 60.5–67.0 °C (three runs) |
-| Default | 31,650 | 1,681,370 / 1,767,007 | 14.48 / 15.38 | pre-guard (91 °C). Later runs hit 88 °C guard |
-| Tuned (KV q8, 16K) | 486 | 2,788.3–3,242.0 | 20.65–20.75 | three runs |
-| Tuned (KV q8, 16K) | 3,993 | 36,864.9–43,020.3 | 19.94–20.04 | three runs |
-| Tuned (KV q8, 16K) | 15,283 (max) | 401,369.9 | 18.29 | 87.0 °C (two later runs hit 88.0 °C guard) |
-
-## Refused or unserved configurations
-
-- **Qwen3.6 EXL3 on CUDA**: refuses `"weight_format": "exl3"`. CUDA serves GGUF only.
-- **Flint on CUDA**: refuses. Flint serves on Apple Silicon only.
-- **Bolt e4b on RTX 3090**: refused because the directory held 4 `.gguf` files instead of one.
-- **Nemotron 3.5 Super on RTX 3090**: refused because the store held GGUF instead of safetensors.
+- **Insufficient VRAM refusal**: When free GPU memory after loading weights cannot hold the requested KV cache and prefill workspace (for example, Qwen3.6 `Q4_K_M` with only 5.8 GiB free VRAM), startup exits immediately naming the required and available byte counts. Weights do not spill silently to host RAM unless `tiered` or `kv_offload_host_bytes` is explicitly configured.
+- **Container and cgroup memory caps**: Host memory admission reads Linux cgroup v2 limits alongside `/proc/meminfo`. Tested under 6, 8, 12, and 20 GiB container caps on RTX 3090: resident-VRAM Qwen3.6 continues serving cleanly while sizing host prefix pools down to zero if needed; Flash-Next EXL3 refuses caps below 14.2 GiB and serves on the disk ring at 20 GiB.
+- **Network filesystem refusal**: `model_dir` on NFS, SMB, AFP, sshfs, WebDAV, or Ceph is refused at startup so memory-mapped checkpoints cannot stall GPU execution threads on network faults.
+- **Jetson AGX Xavier thermal cutoff**: On Jetson AGX Xavier (32 GB unified memory), `fifi` serves Qwen3.6 `Q4_K_M` at `~20 tok/s` decode up to 16K context (`kv_dtype: q8`), and aborts prefill runs cleanly if GPU temperature reaches the `88 °C` thermal guard.
+- **Unqualified experimental switches kept off by default**: Features that did not clear quality or latency gates remain off by default even when merged — for example, sparse dormant KV recall (`FIFI_KV_DORMANT_RECALL`, which hurt 256K needle retrieval and decode speed compared to dense `Int8G32` Q8 KV) and Raon-1 cold-boot embedding eviction (`FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED`, where miss cost exceeded CUDA Graph savings).

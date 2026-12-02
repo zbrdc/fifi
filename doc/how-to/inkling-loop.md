@@ -1,38 +1,62 @@
 # Run Inkling 2 Mini on CPU or CUDA
 
-The `inkling2_loop` family runs Inkling 2 Mini on one CUDA device or on the CPU.
-It serves raw completions, chat, and tool calls with one active sequence, using the unmodified publisher chat template with thinking default-off (`Thinking effort level: 0`) and optional explicit thinking (`x-thinking: on` or `reasoning_effort`).
-For Apple Silicon, see [Run Inkling 2 Mini on a Mac](inkling.md).
+The `inkling2_loop` family runs Inkling 2 Mini on one NVIDIA CUDA GPU or on a 64-bit CPU.
+It serves raw completions, chat, and tool calls with one active sequence, using the publisher chat template with thinking default-off (`Thinking effort level: 0`) and optional explicit thinking (`x-thinking: on` or `reasoning_effort`).
+For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
 
-## Start
+## Start with a configuration file
 
-1. Download the pinned checkpoint (`thinkingmachines/Inkling-2-Mini`, revision `ed40e7da625f594fc9c4990f5f66be24873c22d7`) or a published fixed-loop text GGUF.
-2. Point `model_dir` to the safetensors directory, a GGUF file, or a directory with one text GGUF. Point `tokenizer_dir` to the pinned release tokenizer files.
-3. Configure an engine with `"family": "inkling2_loop"`, or run `enginesrv serve`:
+`inkling2_loop` requires a `--config` JSON file (`enginesrv serve` does not yet synthesize a bare startup for `inkling2_loop`).
 
-```sh
-export ENGINESRV_API_KEY=my-secret-key
-target/release/enginesrv serve --model ~/models/inkling2-mini --family inkling2_loop
-```
+1. Download the pinned safetensors checkpoint (`thinkingmachines/Inkling-2-Mini`, revision `ed40e7da625f594fc9c4990f5f66be24873c22d7`) or a published fixed-loop text GGUF alongside the pinned tokenizer files.
+2. Build `enginesrv` (add `--features native-cuda` on Linux for GPU execution):
 
-With no backend variable set, a 64-bit Linux build with `native-cuda` runs on the first visible CUDA device.
-Any other 64-bit build runs on the CPU.
-Set `CUDA_VISIBLE_DEVICES` to pick a card.
+   ```sh
+   cd fifi/engine
+   cargo build --release --locked --bin enginesrv --features native-cuda
+   ```
 
-For `enginesrv check` on a GGUF directory, pass `--tokenizer-dir` separately.
+3. Create `inkling-loop.json` with full local paths:
+
+   ```json
+   {
+     "listen": "127.0.0.1:18791",
+     "api_key_env": "ENGINESRV_API_KEY",
+     "engines": [
+       {
+         "id": "inkling2",
+         "family": "inkling2_loop",
+         "model": "inkling2",
+         "model_dir": "/home/you/models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+         "tokenizer_dir": "/home/you/models/inkling2-mini-tokenizer"
+       }
+     ]
+   }
+   ```
+
+   Omit `context_limit` on CUDA to let startup plan the largest context that fits free device and host memory (up to the `1,048,576` model limit). On partial-fit GPUs (such as 6 GB laptop cards), progressive physical KV allocation (`FIFI_PROGRESSIVE_KV`, default-on) starts physical KV buffers at `16,384` tokens under the planned ceiling and doubles them on demand as conversations grow.
+
+4. Start the server:
+
+   ```sh
+   export ENGINESRV_API_KEY=my-secret-key
+   target/release/enginesrv --config inkling-loop.json
+   ```
+
+With no backend override set, a 64-bit Linux build with `native-cuda` runs on the first visible CUDA device (`CUDA_VISIBLE_DEVICES` selects a card); any other 64-bit build runs on the CPU.
+For `enginesrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 
 ## Common options
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FIFI_INKLING_CONTEXT_TOKENS` | `8192` | Context limit in tokens (maximum 8,192). |
-| `FIFI_INKLING_CPU_REFERENCE` | off | `1` forces CPU execution. Setting both CPU and CUDA flags fails startup. |
+| `FIFI_INKLING_CONTEXT_TOKENS` | auto-planned on CUDA (`8192` on CPU / DSpark) | Context limit override (`1` to `1,048,576`; `context_limit` in the engine JSON entry sets the same bound). |
+| `FIFI_INKLING_CPU_REFERENCE` | off | `1` forces CPU execution (`1` on both CPU and CUDA flags fails startup). |
 | `FIFI_INKLING_CUDA_REFERENCE` | off | `1` forces CUDA execution. |
 | `FIFI_INKLING_CUDA_RESIDENT_EXPERT_MIB` | unlimited | Caps VRAM budget for resident packed expert banks (`0` streams all experts). |
-| `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | unset | `auto` or positive MiB warms mapped expert pages in host RAM. `0` uses demand paging. |
-| `FIFI_INKLING_CUDA_PREFILL_ROWS` | `512` | Prompt tokens grouped per prefill request (`1` uses single-token prefill). |
+| `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | unset | `auto` or positive MiB warms mapped expert pages in host RAM (`0` uses demand paging). |
+| `FIFI_INKLING_CUDA_PREFILL_ROWS` | auto (`512`–`2048`) | Prompt tokens grouped per prefill chunk (`1` runs single-token prefill). |
 | `FIFI_INKLING_DSPARK_GGUF` | unset | Path to the Inkling 2 Mini DSpark sidecar GGUF for speculative decoding. |
 
-Set `"prefix_reuse": true` in the server configuration to reuse saved chat prefixes.
-
-For internal CUDA kernel, DSpark, and profiling flags, see [Internal and experimental environment variables](../reference/internal-environment.md#inkling-2-mini-diagnostics-and-kernel-flags).
+To reuse conversation prefixes without holding four full sliding-window copies in host RAM at long context, configure an on-disk `kv_cache` directory alongside `"prefix_reuse": true` (or see [single-GPU residency](single-gpu-residency.md) for multi-model NVMe rotation).
+For internal CUDA kernel, progressive KV, and DSpark flags, see [Internal and experimental environment variables](../reference/internal-environment.md#inkling-2-mini-diagnostics-and-kernel-flags).

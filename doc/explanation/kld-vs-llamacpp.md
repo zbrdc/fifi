@@ -1,52 +1,51 @@
 # fifi and llama.cpp next-token divergence
 
-This report compares next-token distributions between `fifi` and `llama.cpp` on identical weights and tokens.
-The full record is [kld-vs-llamacpp-20261125.json](../../scripts/benchmarks/kld-vs-llamacpp-20261125.json), and the harness scripts live in [scripts/kld_vs_llamacpp](../../scripts/kld_vs_llamacpp/README.md).
+This report compares next-token probability distributions between `fifi` and `llama.cpp` on identical weights and token sequences.
 
 ## Setup
 
-- **Weights**: `Qwen3.6-35B-A3B-Q4_K_M.gguf` (RTX 3090).
-- **Corpus**: 12 documents from `qualification/flash-next-quality-corpus` (2,402 to 32,768 tokens each, 768 scored positions per window, 9,216 positions total).
-- **Builds**: `fifi` (`5ad3798aa`, `native-cuda`) vs `llama.cpp` (`acecd5603`, CUDA).
-- **Metric**: `KL(a || b)` over the top 256 probabilities per position in `f64` (covering ~98.6% of mass), plus true-token NLL and top-1 argmax agreement.
+- **Weights**: `Qwen3.6-35B-A3B-Q4_K_M.gguf` on an RTX 3090 (24 GB).
+- **Corpus**: 12 long-context documents (`2,402` to `32,768` tokens each, `768` scored positions per window, `9,216` scored positions total).
+- **Builds**: `fifi` (`native-cuda`) vs `llama.cpp` (`acecd5603` for the 5-arm cache/batch matrix; `55b2238be` for the `Q8_0` oracle check).
+- **Metric**: `KL(A || B)` over the top 256 probabilities per position in `f64` (covering ~98.6% of probability mass), plus true-token negative log-likelihood (NLL) and top-1 argmax agreement.
 
 | Arm | Description |
 | --- | --- |
-| `engine-q8` | `fifi` with int8 (`Int8G32`) KV cache (shipped 3090 profile default). |
-| `engine-f16` | `fifi` with fp16 KV cache (`kv_dtype: f32` on CUDA). |
-| `llama-ub1` | `llama.cpp` with f16 KV cache, 512-token prefix batches, and 1-token decode steps. |
+| `engine-q8` | `fifi` with 8-bit (`Int8G32`) KV cache (default CUDA Qwen3.6 format). |
+| `engine-f16` | `fifi` with 16-bit FP16 KV cache (`kv_dtype: f32` on CUDA). |
+| `llama-ub1` | `llama.cpp` with `f16` KV cache, 512-token prefix batches, and 1-token decode steps. |
 | `llama-ub512` | `llama.cpp` scoring inside 512-token batches. |
 | `llama-q8` | `llama.cpp` with `q8_0` KV cache and 1-token decode steps. |
 
 ## Results
 
-Cross-engine comparisons (matched cache formats):
+Cross-engine comparisons (matched and mixed cache formats):
 
 | Pair | KL (A \|\| B) | KL (B \|\| A) | Same argmax | NLL diff (A - B) | True-token hits |
 | --- | ---: | ---: | ---: | ---: | --- |
-| engine int8 vs llama.cpp q8_0 | 0.0345 | 0.0337 | 96.77% | +0.0093 | 66.96% vs 67.08% |
-| engine fp16 vs llama.cpp f16 | 0.0366 | 0.0351 | 96.80% | +0.0108 | 67.12% vs 67.24% |
-| engine int8 vs llama.cpp f16 | 0.0363 | 0.0364 | 96.65% | +0.0090 | 66.96% vs 67.24% |
+| `fifi` int8 vs `llama.cpp` `q8_0` | 0.0345 | 0.0337 | 96.77% | +0.0093 | 66.96% vs 67.08% |
+| `fifi` fp16 vs `llama.cpp` `f16` | 0.0366 | 0.0351 | 96.80% | +0.0108 | 67.12% vs 67.24% |
+| `fifi` int8 vs `llama.cpp` `f16` | 0.0363 | 0.0364 | 96.65% | +0.0090 | 66.96% vs 67.24% |
 
-Self-comparisons (cache format or batching path):
+Self-comparisons (cache format or batching path within one engine):
 
 | Pair | KL (A \|\| B) | KL (B \|\| A) | Same argmax | NLL diff (A - B) | True-token hits |
 | --- | ---: | ---: | ---: | ---: | --- |
-| llama.cpp 512-batch vs 1-token | 0.0330 | | 96.88% | +0.0033 | 67.05% vs 67.24% |
-| engine int8 vs engine fp16 | | 0.0377 | 96.69% | -0.0019 | 66.96% vs 67.12% |
-| llama.cpp q8_0 vs f16 | 0.0232 | 0.0233 | 96.70% | -0.0003 | 67.08% vs 67.24% |
+| `llama.cpp` 512-batch vs 1-token | 0.0330 | — | 96.88% | +0.0033 | 67.05% vs 67.24% |
+| `fifi` int8 vs `fifi` fp16 | — | 0.0377 | 96.69% | -0.0019 | 66.96% vs 67.12% |
+| `llama.cpp` `q8_0` vs `f16` | 0.0232 | 0.0233 | 96.70% | -0.0003 | 67.08% vs 67.24% |
 
-Mean NLL across all positions: `fifi` 1.5105 (int8) and 1.5124 (fp16), and `llama.cpp` 1.5016 (f16) and 1.5012 (q8_0).
+Mean NLL across all 9,216 positions: `fifi` `1.5105` (`Int8G32`) and `1.5124` (FP16); `llama.cpp` `1.5016` (`f16`) and `1.5012` (`q8_0`).
+
+In a separate full-vocabulary comparison of `Q4_K_M` against a higher-precision `Q8_0` GGUF oracle checkpoint, `fifi` recorded `0.01595 nats` mean KL (`92.76%` top-1 agreement with `Q8_0`) vs `0.01604 nats` (`92.55%` top-1 agreement) for `llama.cpp`.
 
 ## Findings
 
-- **Engine distance matches internal numerical noise.** `fifi` vs `llama.cpp` (0.034–0.037 nats, 96.8% argmax agreement) matches `llama.cpp` against itself across batching paths (0.033 nats, 96.9%) and `fifi` across caches (0.038 nats).
-- **A few outlier positions drive the mean.** Median KL is 0.0006 to 0.001 nats. Less than 0.55% of positions exceed 1 nat, carrying 73% to 83% of the total KL. Without those outliers, mean KL is 0.006 to 0.007 nats and NLL gaps drop to 0.0009–0.0025 nats.
-- **MoE router flips amplify small residuals.** Tracing 45 outlier positions shows initial layer-3 residual error is uniform (0.2% norm). Because the 8th and 9th routed experts often differ by only 0.02–0.05 logits, small perturbations swap experts downstream. Divergence grows 354x at outliers vs 36x elsewhere.
-- **Both 8-bit KV formats use the same block scheme.** `fifi` `Int8G32` and `llama.cpp` `q8_0` both pack 32 signed int8 values per fp16 scale (`max(abs) / 127`). Only rounding ties and scale division order differ (~1/16 step).
+- **Cross-engine distance matches internal batching noise.** `fifi` vs `llama.cpp` (`0.034–0.037 nats`, `96.8%` argmax agreement) is the same magnitude as `llama.cpp` against itself across batching sizes (`0.033 nats`, `96.9%`) and `fifi` across FP16 vs Q8 KV caches (`0.038 nats`).
+- **Sparse MoE router boundary flips drive the mean.** Median KL across positions is `0.0006–0.001 nats`. Fewer than `0.55%` of positions exceed `1 nat`, accounting for `73%–83%` of total KL; excluding those positions drops mean KL to `0.006–0.007 nats` and NLL deltas to `0.0009–0.0025 nats`. Layer-by-layer traces on 45 outlier positions show uniform `0.2%` initial residual norm differences at layer 3 that swap the 8th and 9th routed experts when router logits sit within `0.02–0.05` of each other.
+- **Identical 8-bit KV block layout.** Both `fifi` `Int8G32` and `llama.cpp` `q8_0` pack 32 signed `int8` values per FP16 scale (`max(abs) / 127`), differing only in tie-rounding and scale division order (`~1/16` quantization step).
 
 ## Limits
 
-- Only `Q4_K_M` weights ran (no full-precision baseline).
-- Runs used plain chunked prefill and 1-token decode up to 32,768 tokens without graph capture or prefix reuse.
-- We did not measure throughput in this harness.
+- Only `Q4_K_M` (and the `Q8_0` oracle reference) were scored; no BF16 master checkpoint fits a single 24 GB GPU.
+- Scoring runs used chunked prefill and 1-token decode up to 32,768 tokens without prefix reuse; see [Benchmarks](benchmarks.md) for 32K–256K Q8 perplexity and throughput sweeps.

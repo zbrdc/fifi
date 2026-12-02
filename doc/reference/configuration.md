@@ -2,6 +2,7 @@
 
 `enginesrv --config <file>` reads one JSON file.
 Startup refuses unknown keys, out-of-range values, and models that do not fit in memory.
+Use `enginesrv config validate <file>`, `enginesrv --check-config <file>`, or `enginesrv config effective <file>` to check a configuration without loading weights.
 
 Example files live in [`engine/config`](../../engine/config/README.md).
 
@@ -9,93 +10,98 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `listen` | yes | | Loopback address and port, for example `127.0.0.1:18791` (`127.0.0.1` or `::1` only). Startup refuses port 8788. |
-| `api_key_env` | yes | | Name of the environment variable holding the API key. Startup fails if unset or empty. |
-| `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset turns on for Flash-Next, Qwen3.6, and Bolt on CUDA, and for Qwen3.6 on Apple Silicon when host memory fits. Off elsewhere. `true` or `false` sets every engine that has no `prefix_reuse` of its own. See [How conversation reuse works](../explanation/prefix-reuse.md). |
+| `listen` | yes | | Loopback address and port, for example `127.0.0.1:18791` (`127.0.0.1` or `::1` only). Startup refuses port `8788`. |
+| `api_key_env` | yes | | Name of the environment variable holding the primary operator API key. Startup fails if unset or empty. |
+| `tenant_keys_env` | no | `{}` | Map of `tenant_id` (`[A-Za-z0-9_-]{1,64}`, `"default"` reserved) to environment variable names holding per-tenant bearer keys. Isolates `/v1/sampler-trace` rings per tenant and restricts `/v1/slo*` to the primary operator key. |
+| `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset turns on for `qwen3_6_35b_a3b`, `qwen3_8_flash_next`, and `gemma4` on CUDA, and for `qwen3_6_35b_a3b` on Apple Silicon MLX when host memory fits; off elsewhere. `true` or `false` sets every engine that omits its own `prefix_reuse`. See [How conversation reuse works](../explanation/prefix-reuse.md). |
+| `sample_trace` | no | `false` | Permits requests on `/v1/chat/completions` to arm candidate-probability capture via `"x-sample-trace": true`. |
+| `supervised_engines` | no | `false` | Enables dynamic engine start/stop (`POST /v1/engines` and `DELETE /v1/engines/{id}`), spawning supervised worker processes for families whose device allocations persist for the process lifetime. |
 | `residency` | no | off | Opt-in single-GPU dynamic model residency. Swaps supervised worker processes on demand while persisting each model's prefixes on disk. See [`residency`](#residency) and [Share one GPU across multiple models](../how-to/single-gpu-residency.md). |
-| `web_dir` | no | | Path to built web frontend (`web/dist`). Serves `GET /` (`index.html`) and `GET /assets/...`. Requires `index.html`. |
-| `engines` | yes | | Array of engine objects to serve. |
+| `web_dir` | no | | Path to built web frontend (`web/dist`). Serves public `GET /` (`index.html`) and `GET /assets/...` plus loopback `/v1/web-session`. Requires `index.html`. |
+| `engines` | yes | | Non-empty array of engine objects to serve. |
 
 ## Engine entry
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `id` | yes | Unique engine name. Clients select it with `x-engine`. |
+| `id` | yes | Unique engine identifier. Clients can target it directly with `"x-engine"`. |
 | `family` | yes | Model family name. See [Models](models.md). |
 | `model_dir` | yes | Checkpoint directory or `.gguf` file on local storage. See [Local storage](#local-storage). |
-| `tokenizer_dir` | no (for embedded GGUF) | Directory holding `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, and `generation_config.json`, or a `.gguf` file with an embedded vocabulary. May be omitted when `model_dir` is a `.gguf` file or a directory holding a GGUF with an embedded tokenizer (resolves to `model_dir` or its first shard); required otherwise. An explicit `""` is always refused. |
-| `model` | no | Public model name in `/v1/models` and requests. Defaults to `family`. |
-| `qwen36` | no | [Qwen3.6 options](#qwen36). |
-| `nemotron` | `nemotron35` only | [Nemotron options](#nemotron). |
-| `fake` | no | [Test engine options](#fake). |
-| `context_limit` | no | `fake` only: context limit in tokens (default 4,096). |
+| `tokenizer_dir` | no (for embedded GGUF) | Directory holding `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, and `generation_config.json`, or a `.gguf` file with an embedded vocabulary. May be omitted when `model_dir` is a `.gguf` file or a directory holding a GGUF with an embedded tokenizer; required otherwise. An explicit `""` is always refused. |
+| `model` | no | Public model name in `/v1/models` and API requests. Defaults to `family`. |
+| `context_limit` | no | Engine-level context limit in tokens for `fake` (default `4,096`), `inkling2_mini` (default `1,024`, up to `1,048,576`), `inkling2_loop` (auto-planned on CUDA up to `1,048,576`; `8,192` on CPU), `raon1` (`2,048` to `262,144`), `sensenova`, and `mellum2_1` (default `32,768`, up to `131,072`). Use `qwen36.context_limit`, `flash_next.context`, or `nemotron.context_limit` for those families. |
+| `qwen36` | no | [Qwen3.6 and Qwen3.8-27B options](#qwen36). |
+| `gemma4` | no | [Bolt (`gemma4`) options](#gemma4). |
 | `flash_next` | no | [Flash-Next options](#flash_next), including [MLX prefill](#flash-next-mlx-prefill). |
-| `think_replay` | no | `false` drops prior assistant reasoning from the prompt for this engine. `true` fails startup. |
-| `notice_toolwrap` | no | `false` renders system messages after assistant turns as plain system text. `true` fails startup. |
-| `prefix_reuse` | no | `true` or `false` for this engine only, in place of the file's [`prefix_reuse`](#top-level) and the family default. Unset takes the file value, else the family default. |
+| `nemotron` | `nemotron35` only | [Nemotron 3.5 Super options](#nemotron). |
+| `fake` | no | [Test engine options](#fake). |
+| `kv_cache` | no | On-disk prefix cache options (`dir`, `quota_bytes`, `enabled`). Cannot be combined with `qwen36.kv_cache` or `gemma4.kv_cache` on the same entry. See [Prefix cache on disk](#prefix-cache-on-disk). |
+| `slo` | no | Per-engine latency SLO observation, admission, and adaptive prefill chunking. See [`slo`](#slo). |
+| `think_replay` | no | `false` drops prior assistant reasoning from rendered prompts for this engine (`true` is rejected; omit for the default). |
+| `notice_toolwrap` | no | `false` renders system messages after assistant turns as plain system text (`true` is rejected; omit for the default). |
+| `prefix_reuse` | no | `true` or `false` for this engine only, overriding top-level `prefix_reuse` and the family default. |
 
 ### Local storage
 
 Model weights must reside on local storage.
 Startup refuses any `model_dir` on a network filesystem (NFS, SMB, AFP, WebDAV, sshfs, Ceph), an empty automount, or a symlink pointing to one.
 If startup cannot prove local storage, the engine fails to load.
-Startup skips this check for the tokenizer directory because it holds only small text files.
+Startup skips this check for `tokenizer_dir` because it holds only small text files.
 
 ### CUDA FP16 prefill attention
 
 FP16 prefill attention uses the default PTX path.
-Set [`FIFI_CUDA_ATTN_PREFILL_ADAPT=1`](internal-environment.md#build-and-cuda-diagnostics) to pick tensor-core or compact SIMT kernels from device shared-memory and thread limits.
-Requires compatible PTX via [`INFERENCE_CUDA_ARCHS`](environment.md#build). Tested on RTX 2080 Ti and RTX 3080 only.
+Set [`FIFI_CUDA_ATTN_PREFILL_ADAPT=1`](internal-environment.md#build-and-cuda-diagnostics) to pick tensor-core or compact SIMT kernels from device shared-memory and thread limits (requires compatible PTX via [`INFERENCE_CUDA_ARCHS`](environment.md#build)).
 
 ## Flash-Next MLX prefill
 
 Set `flash_next.prefill_budget_bytes` to enable chunked prompt processing on MLX (omitting it processes one token at a time).
-Startup chooses the largest fitting chunk up to `flash_next.prefill_chunk` (default 16, range 1–2,048).
+Startup chooses the largest fitting chunk up to `flash_next.prefill_chunk` (default `16`, range `1`–`2,048`).
 For wave-cap, prefix-budget, and decode-cache tuning flags (`FIFI_FLASH_NEXT_MLX_*`), see [Internal and experimental environment variables](internal-environment.md).
 
 ## `qwen36`
 
-Options for `qwen3_6_35b_a3b`. "MLX" means Apple Silicon.
+Options for `qwen3_6_35b_a3b` and `qwen3_8_27b_dense`.
 
 | Key | Backend | Default | Meaning |
 | --- | --- | --- | --- |
-| `context_limit` | both | MLX 262,144, or CUDA GGUF auto up to 262,144 | Context limit in tokens (minimum 2). Single-card CUDA GGUF auto-sizes to the largest multiple of 1,024 that fits free VRAM. Explicit values stay fixed. |
-| `kv_dtype` | both | MLX `q8`, or CUDA GGUF auto | KV cache format: `q8`, `f32` (stored as FP16 on CUDA), or `bf16` (MLX only). Unset on CUDA GGUF picks `f32` when context >= 131,072, else `q8`. |
+| `context_limit` | Metal, MLX, CUDA | Metal `32,768`, MLX `262,144`, CUDA GGUF auto up to `262,144` | Context limit in tokens (minimum `2`). Single-card CUDA GGUF auto-sizes to the largest multiple of `1,024` that fits free VRAM; MLX shrinks to host budget when probed. Explicit values stay fixed. |
+| `kv_dtype` | Metal, MLX, CUDA | CUDA `LoopStep` & Metal `q8`; MLX `f32` (or `q8` in shipped profile); CUDA specialist auto | KV cache format: `q8` (`Int8G32`), `f32` (stored as FP16 on CUDA), or `bf16` (MLX only). Explicit `"f32"` on CUDA selects FP16 KV on `QwenResidentStep` (`FIFI_STEP_KV_FORMAT=f16` selects FP16 on `LoopStep` / Metal). |
 | `activation_dtype` | MLX | `bf16` | Decode activations: `bf16` or `f32`. Ignored on CUDA. |
-| `cache_limit_bytes` | MLX | none | MLX allocator cache limit in bytes. Falls back to `Q36_CACHE_LIMIT`. MLX requires one of the two. |
-| `session_cap_bytes` | MLX | 4 GiB | Memory cap for live session and saved prefixes. |
-| `prefill_budget_bytes` | MLX | off | Memory budget for chunked prefill. Without it, prefill runs one token per step. |
+| `cache_limit_bytes` | MLX | host-derived (`memory / 9`, `1` to `8 GiB`) or `Q36_CACHE_LIMIT` | MLX allocator cache limit in bytes. |
+| `session_cap_bytes` | MLX | `4 GiB` | Memory cap for live session and saved prefixes. |
+| `prefill_budget_bytes` | MLX | host-derived (`memory - OS floor`) or off | Memory budget for chunked prefill. Without it, prefill runs one token per step. |
 | `prefill_session_reserve_bytes` | MLX | derived | Free memory reserved during prefill. Requires `prefill_budget_bytes`. |
-| `prefill_chunk` | MLX | 256 | Maximum prompt chunk size, 1 to 2,048 rows. |
-| `compile` | MLX | `false` | Compile the decode step with `mlx_compile`. |
-| `compile_program_limit` | MLX | 8 | Compiled program key budget per adapter (minimum 1). Refused on CUDA. |
-| `max_seqs` | MLX | 4 (MoE compiled) or 1 | Concurrent decode sequences, 1 to 8. Values above 1 require `compile: true`, `prefill_chunk` >= 4, and funded budgets. |
-| `prefix_store_entries` | both | MLX 6, CUDA 6 or 2 | Saved prefixes kept when `prefix_reuse` is on (1 to 4,096). On CUDA, the shared step honors it (default 6 with concurrent sessions, 2 with one); the resident path ignores it. |
-| `weight_format` | CUDA | `gguf` | Checkpoint format (`gguf` only). Startup refuses `exl3` and all other values. |
+| `prefill_chunk` | MLX | `256` | Maximum prompt chunk size, `1` to `2,048` rows. |
+| `compile` | MLX | `true` (probed MoE without speculation), else `false` | Compile the decode step with `mlx_compile`. Ignored on CUDA. |
+| `compile_program_limit` | MLX | `8` | Compiled program key budget per adapter (minimum `1`). Refused on CUDA. |
+| `max_seqs` | MLX, CUDA | CUDA plain GGUF up to `8`; MLX compiled MoE `4`; else `1` | Concurrent decode sequences (`1` to `8`). Explicit `1` selects single-session execution; values above `1` require MoE routing without speculation (and `compile: true`, `prefill_chunk >= 4`, and funded budgets on MLX). |
+| `prefix_store_entries` | MLX, CUDA | MLX `6`, CUDA `6` (pooled) or `2` (single) | Saved prefixes kept when `prefix_reuse` is on (`1` to `4,096`). Honored by MLX and shared `LoopStep`; ignored by specialist `QwenResidentStep`. |
+| `weight_format` | CUDA | `gguf` | Checkpoint format (`gguf` only; `exl3` and other values are refused). |
 | `gguf_sha256` | CUDA GGUF | off | Expected 64-hex-digit SHA-256 of the GGUF file. Refused on MLX. See [content pinning](#gguf-content-pinning-cuda). |
-| `capture` | CUDA | `false` | Run each decode step as a CUDA graph. |
-| `cuda_devices` | CUDA | `[0]` | Ascending CUDA device indices (at most 4). Multi-card requires identical compute capability and peer access, and disables `tiered`, `kv_offload_host_bytes`, `capture`, and speculation. |
+| `capture` | CUDA | `true` (`false` on tiered/banked) | Run each single-row decode step as a CUDA graph (`false` forces eager launches). Ignored on MLX. |
+| `cuda_devices` | CUDA | `[0]` | Ascending CUDA device indices (at most `4`). Multi-card requires identical compute capability and peer access, and disables `tiered`, `kv_offload_host_bytes`, `capture`, and speculation. |
 | `kv_offload_host_bytes` | CUDA | off | Keep the KV cache in host RAM up to this byte cap. See [Host-memory KV cache](#host-memory-kv-cache-cuda). |
-| `kv_cache` | CUDA | on (user cache dir) | Disk prefix cache config (`dir`, `quota_bytes`, `enabled`). See [Prefix cache on disk](#prefix-cache-on-disk-cuda). |
+| `kv_cache` | CUDA, MLX | on for CUDA (`$XDG_CACHE_HOME/fifi/kv`) | Disk prefix cache config (`dir`, `quota_bytes`, `enabled`). See [Prefix cache on disk](#prefix-cache-on-disk). |
 | `tiered` | CUDA | off | Keep selected expert slots in VRAM and run remaining experts on CPU. See [Tiered experts](#tiered-experts-cuda). |
 | `draft_mode` | MLX | `disabled` | Speculative draft source on MLX GGUF: `disabled`, `ngram`, or `mtp` (not usable yet). Refused on CUDA. |
-| `num_draft_tokens` | MLX | 2 | Maximum draft tokens per check window (1 to 16). |
+| `num_draft_tokens` | MLX | `2` | Maximum draft tokens per check window (`1` to `16`). |
 | `dynamic_draft_tokens` | MLX | `false` | Shorten check windows dynamically from MTP confidence (`ngram` ignores it). |
-| `draft_confidence` | MLX | 0.4 | Minimum cumulative confidence product (between 0 and 1) when `dynamic_draft_tokens` is true. |
-| `draft_max_rows` | MLX | 8 | Maximum rows per check window, including pending token (2 to 64, max 8 when `draft_mode` is active). |
-| `hybrid_draft_tokens` | MLX | 0 | Draft tokens copied from repeated context passages (`0`, or `ngram_match_min` to 256). |
-| `ngram_match_min` | MLX | 2 | Minimum repeated tail length for n-gram drafting (1 to 64). |
+| `draft_confidence` | MLX | `0.4` | Minimum cumulative confidence product (`0` to `1`) when `dynamic_draft_tokens` is `true`. |
+| `draft_max_rows` | MLX | `8` | Maximum rows per check window, including pending token (`2` to `64`, max `8` when `draft_mode` is active). |
+| `hybrid_draft_tokens` | MLX | `0` | Draft tokens copied from repeated context passages (`0`, or `ngram_match_min` to `256`). |
+| `ngram_match_min` | MLX | `2` | Minimum repeated tail length for n-gram drafting (`1` to `64`). |
 | `mtp_model_dir` | MLX | none | Pack directory holding `mtp.*` tensors. Required when `draft_mode` is `mtp`, refused otherwise. |
 | `draft_rollback` | MLX | `host` | Rollback method (`host` only). |
 | `draft_verify` | MLX | `eager` | Draft check mode (`eager` only). |
 
-CUDA refuses `prefill_budget_bytes`, `prefill_session_reserve_bytes`, and all `draft_*` / `num_draft_tokens` / `hybrid_draft_tokens` / `ngram_match_min` / `mtp_model_dir` keys.
-MLX ignores `capture` and refuses `tiered`.
+CUDA refuses `prefill_budget_bytes`, `prefill_session_reserve_bytes`, `compile_program_limit`, and all `draft_*` / `num_draft_tokens` / `hybrid_draft_tokens` / `ngram_match_min` / `mtp_model_dir` keys.
+MLX ignores `capture` and refuses `tiered` and `gguf_sha256`.
 
-### Prefix cache on disk (CUDA)
+### Prefix cache on disk
 
-`kv_cache` persists saved prefixes to local disk for single-card Qwen3.6 GGUF, Bolt, Inkling 2 Mini, and Raon-1 engines.
-You can also set `qwen36.kv_cache` or `gemma4.kv_cache`, but not both.
+`kv_cache` persists saved prefixes to local disk for single-card Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, Raon-1 CUDA, Inkling 2 Loop CUDA, Flash-Next CUDA, SenseNova CUDA, Qwen3.6 MLX, and Flint MLX.
+Set `kv_cache` on the engine entry (or `qwen36.kv_cache` / `gemma4.kv_cache`, never both).
 
 ```json
 "kv_cache": { "dir": "/var/cache/fifi/kv", "quota_bytes": 21474836480 }
@@ -103,57 +109,75 @@ You can also set `qwen36.kv_cache` or `gemma4.kv_cache`, but not both.
 
 | Member | Default | Meaning |
 | --- | --- | --- |
-| `dir` | `$XDG_CACHE_HOME/fifi/kv/<family>` | Absolute owner-only (`0700`) directory supporting `O_DIRECT`. Startup creates it if missing and tests direct I/O. |
-| `quota_bytes` | 25% of free space (4 GiB min, 64 GiB max) | Maximum disk usage, at least 1 GiB. Startup evicts oldest entries if usage exceeds `quota_bytes`. |
+| `dir` | `$XDG_CACHE_HOME/fifi/kv/<family>` | Absolute owner-only (`0700`) directory on local storage supporting `O_DIRECT` (Linux). Startup creates it if missing and probes I/O rates. |
+| `quota_bytes` | 25% of free space (`4 GiB` min, `64 GiB` max) | Maximum disk usage, at least `1 GiB`. Startup evicts oldest entries if usage exceeds `quota_bytes`. |
 | `enabled` | `true` | `false` disables disk writes unless `FIFI_KV_CACHE=1` overrides it. |
 
-Environment overrides: `FIFI_KV_CACHE` (`0`/`1`), `FIFI_KV_CACHE_DIR`, `FIFI_KV_CACHE_QUOTA_BYTES`, and `FIFI_KV_CACHE_HOST_BYTES` (host-memory spill threshold).
-Legacy `Q36_KV_CACHE_*` names also work.
-Run `enginesrv --config <file> --purge-kv-cache` to clear existing cache directories before starting.
+Environment overrides: `FIFI_KV_CACHE` (`0`/`1`), `FIFI_KV_CACHE_DIR`, `FIFI_KV_CACHE_QUOTA_BYTES`, and `FIFI_KV_CACHE_HOST_BYTES` (legacy `Q36_KV_CACHE_*` names also work).
+Pass `--purge-kv-cache` before `--config` or `serve` to delete existing `kv-*.fifikv` snapshots at startup.
 
-While the cache is effectively on (by default, with prefix reuse on), a Qwen3.6 start that takes the shared step serves from its pooled sessions, whose prefix store writes to the cache. A start that would run the shared step with one session (`"max_seqs": 1`) keeps no disk tier there, so it starts on the resident CUDA path, which writes the cache. Starts with options only the resident path serves start there too; [`FIFI_Q36_SHARED_STEP`](internal-environment.md#build-and-cuda-diagnostics) lists them. The startup log names the path that serves and why. `FIFI_KV_CACHE=0` or `"enabled": false` turns the cache off; the shared step then reuses prefixes from host memory only.
-
-Entries hold exact tokens and state, verified on read with CRC32C, SHA-256, and load-identity digests.
-Writes occur only under host memory pressure or on graceful shutdown (`SIGINT`/`SIGTERM`), skipping entries under 1,024 positions and keeping 512 MiB free on disk.
-The shared step reads an entry back into host memory only when a save of the same entry would be admitted. Inside a memory-limited container, file cache counts as free. A read that does not fit is logged, and the prompt is prefilled in full.
+Entries hold exact tokens and state, verified on read with CRC32C, SHA-256, and load-identity digests, skipping saves under `1,024` positions and keeping `512 MiB` free on disk.
 
 ### GGUF content pinning (CUDA)
 
 Set `qwen36.gguf_sha256` to a 64-hex-digit SHA-256 digest to bind startup to exact GGUF file bytes.
-Startup verifies the digest before loading weights and refuses mismatches.
-This overrides `Q36_VERIFY_GGUF_SHA256`.
+Startup verifies the digest before loading weights and refuses mismatches (overriding `Q36_VERIFY_GGUF_SHA256`).
 
 ### Host-memory KV cache (CUDA)
 
 `kv_offload_host_bytes` keeps the KV cache in host RAM for contexts exceeding VRAM.
-Requires `"kv_dtype": "q8"`, `"capture": false`, `"prefix_reuse": false`, and `Q36_CUDA_CHUNK_PREFILL=0`.
-Set `Q36_CUDA_PAGED_DEVICE_FIRST=1` to keep as much KV cache in VRAM as fits after a 1 GiB reserve.
+Requires `"kv_dtype": "q8"`, `"capture": false`, `"prefix_reuse": false`, and `Q36_CUDA_CHUNK_PREFILL=0` (routes to `QwenResidentStep`).
+Set `Q36_CUDA_PAGED_DEVICE_FIRST=1` to keep as much KV cache in VRAM as fits after a `1 GiB` reserve.
 
 ### Tiered experts (CUDA)
 
-`tiered` keeps a fixed number of expert slots per layer in VRAM and runs other experts on CPU from the memory-mapped model file.
-Do not change or replace the model file while running.
-Tiered mode refuses `capture: true` and `kv_dtype: q8`, processes prompts one token per step, and keeps no saved prefixes by default.
+`tiered` keeps a fixed number of expert slots per layer in VRAM and runs other experts on CPU from the memory-mapped model file (`QwenResidentStep`).
+Tiered mode refuses `capture: true` and `kv_dtype: q8`, processes prompts one token per step unless `Q36_TIERED_CHUNK=1`, and keeps no saved prefixes by default.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `slots` | required | Exact count (`8` to `256`) or `"auto"` (largest count leaving 1 GiB free VRAM). |
-| `threads` | 6 | CPU worker threads, 1 to 8. |
-| `timeout_ms` | 10,000 | Maximum wait per layer's CPU experts in milliseconds (1 to 600,000). |
-| `preload` | `true` | `true` fills slots before the first token. `false` starts empty and fills on demand. |
-| `swaps_milli` | 250 | Bank swaps per token in thousandths (0 to 8,000). |
+| `slots` | required | Exact count (`8` to `256`) or `"auto"` (largest count leaving `1 GiB` free VRAM). |
+| `threads` | `6` | CPU worker threads, `1` to `8`. |
+| `timeout_ms` | `10,000` | Maximum wait per layer's CPU experts in milliseconds (`1` to `600,000`). |
+| `preload` | `true` | `true` fills slots before the first token; `false` fills on demand. |
+| `swaps_milli` | `250` | Bank swaps per token in thousandths (`0` to `8,000`). |
+
+## `gemma4`
+
+Options for Nemotron Bolt E4B (`family: "gemma4"`).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_seqs` | `"auto"` (up to `4`) | Concurrent decode sequences (`1` to `8`, or `"auto"`). Values above `1` disable single-token CUDA graph capture. |
+| `prompt_rows` | device-derived | Prompt tokens processed per prefill chunk (`8` to `4,096`). |
+| `kv_cache` | on (`$XDG_CACHE_HOME/fifi/kv`) | Disk prefix cache options (`dir`, `quota_bytes`, `enabled`). |
+
+## `slo`
+
+Per-engine latency SLO observation, admission control, and adaptive prefill chunking (`engines[].slo`). Runtime updates are also available via `PUT` / `PATCH /v1/engines/{id}/slo`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"enforce"` when `ttft_ms`/`tpot_ms` set, `"observe"` when `adaptive_chunk` set, else `"off"` | `"off"`, `"observe"`, `"enforce"`, or `"auto"`. |
+| `ttft_ms` | unset | Target time-to-first-token threshold in milliseconds (`> 0`). |
+| `tpot_ms` | unset | Target time-per-output-token threshold in milliseconds (`> 0`). |
+| `prefill_chunk` | unset | Explicit prefill chunk bound in tokens (`>= 1`) to bound decode head-of-line stalls. |
+| `adaptive_chunk` | `false` (`true` when `itl_target_ms` is set) | Adjust prefill chunk size dynamically from observed inter-token latency. |
+| `itl_target_ms` | unset | Target decode inter-token latency in milliseconds (`> 0`) for adaptive chunking. |
 
 ## `flash_next`
 
-Options for `qwen3_8_flash_next` (not checked end to end).
+Options for `qwen3_8_flash_next` (experimental).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `cuda_decode` | `true` on `native-cuda` Linux unless MLX keys exist, else `false` | Serves the model on CUDA (experimental). |
-| `prefill_chunk` | 16 | Rows per chunked-prefill piece, 1 to 2,048. |
-| `prefill_rows` | 256 | Rows per device prefill step, 1 to 2,048 (`1` selects per-token prefill). |
-| `context` | auto | K/V positions, a multiple of 4 from 4 to 262,144. |
-| `kv_format` | `f16` | K/V storage on card (`f16` only, as `int8` fails). |
+| `cuda_decode` | `true` on `native-cuda` Linux unless MLX keys exist, else `false` | Serves the model on CUDA. |
+| `prefill_chunk` | `16` | Rows per chunked-prefill piece, `1` to `2,048`. |
+| `prefill_rows` | `256` | Rows per device prefill step, `1` to `2,048` (`1` selects per-token prefill). |
+| `ring_rows` | `32` | Shared prefill expert-ring row threshold on CUDA (`1` to `2,048`). |
+| `expert_stats` | unset | Optional path to a popularity-profile JSON file for pre-warming hot experts. |
+| `context` | auto-planned (`>= 4,096`) | KV positions on CUDA, a multiple of `4` from `4` to `262,144`. |
+| `kv_format` | `f16` | KV storage on card (`f16` only; `int8` is refused). |
 
 ## `nemotron`
 
@@ -161,23 +185,23 @@ Options for `qwen3_8_flash_next` (not checked end to end).
 
 | Key | Values | Meaning |
 | --- | --- | --- |
-| `backend` | `"cuda"`, `"cpu_reference"` | `cuda` requires `--features native-cuda` on Linux and accepts greedy decoding only. `cpu_reference` runs on CPU. |
-| `context_limit` | 1 or more | Context limit in tokens. |
-| `cache_entries` | 1 or more, or omitted | Decoded expert tensors in host RAM. Omitting it auto-sizes to 85% of available host budget and trims the 12 GiB CUDA cache request to fit VRAM. |
-| `prefill_chunk` | 1 to `context_limit` | Prompt tokens per step. |
+| `backend` | `"cuda"`, `"cpu_reference"` | `cuda` requires `--features native-cuda` on Linux and accepts greedy decoding (`temperature: 0`) only. `cpu_reference` runs on CPU. |
+| `context_limit` | `1` or more | Context limit in tokens. |
+| `cache_entries` | `1` or more, or omitted | Decoded expert tensors in host RAM. Omitting it auto-sizes to 85% of available host budget and trims the `12 GiB` CUDA cache request to fit VRAM. |
+| `prefill_chunk` | `1` to `context_limit` | Prompt tokens per step. |
 
 ## `residency`
 
 Opt-in single-GPU dynamic model-residency manager. Omitting `residency` leaves automatic model swapping off.
 See [Share one GPU across multiple models](../how-to/single-gpu-residency.md) for an end-to-end three-model example.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `max_resident` | `1` | Maximum concurrently loaded workers (currently `1` only). |
-| `initial_engine` | unset | Optional engine `id` to preload at coordinator startup; when unset, all engines start dormant until requested. |
-| `drain_timeout_secs` | `120` | Maximum seconds to wait for a graceful worker shutdown and disk-cache durability drain before escalating to `SIGKILL` (`1` to `600`). |
-| `load_timeout_secs` | `300` | Maximum seconds to wait for a newly spawned worker to report `/ready` (`5` to `1,800`). |
-| `vram_tolerance_mib` | `256` | Allowed post-unload VRAM delta above the startup baseline in MiB (`0` to `4,096`). |
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `max_resident` | yes | | Maximum concurrently loaded workers (must be `1`). |
+| `initial_engine` | no | unset | Optional engine `id` to preload at coordinator startup; when unset, all engines start dormant until requested. |
+| `drain_timeout_secs` | no | `120` | Maximum seconds to wait for a graceful worker shutdown and disk-cache durability drain before `SIGKILL` (`1` to `600`). |
+| `load_timeout_secs` | no | `300` | Maximum seconds to wait for a newly spawned worker to report `/ready` (`5` to `900`). |
+| `vram_tolerance_mib` | no | `256` | Allowed post-unload VRAM delta above the startup baseline in MiB (`0` to `16,384`). |
 
 ## `fake`
 
@@ -186,4 +210,4 @@ Test engine that replies with fixed text and loads no weights.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `reply` | `Hello from the fake engine.` | Text returned in every reply. |
-| `token_delay_ms` | 0 | Delay before each token, in milliseconds. |
+| `token_delay_ms` | `0` | Delay before each token, in milliseconds. |

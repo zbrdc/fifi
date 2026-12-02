@@ -2,98 +2,76 @@
 
 fifi computes how much memory a model needs before loading it.
 If the plan does not fit, the engine refuses to load, and the server log names the part that failed.
-fifi never lowers the context limit or changes the cache format to make a model fit. You choose those in the [configuration file](../reference/configuration.md).
+When you set an explicit `context_limit` or `kv_dtype` in the [configuration file](../reference/configuration.md), fifi never lowers it behind your back; when you omit those fields on auto-sizing paths (such as single-GPU Qwen3.6, Bolt, Raon-1, or Inkling 2 on CUDA), startup calculates and announces the largest context that fits available memory.
 
-The server starts listening before the engines load, but a refused load does not leave it waiting.
-If every engine fails to load, the process exits with a non-zero code and prints the refusal on standard error.
-The authenticated `/v1/models` error details are then no longer reachable, because the server is gone.
-With several engines, the server keeps running while at least one engine is ready or busy, and `/v1/models` reports the failed engine's error.
+The server starts listening before engines finish loading, and exits with a non-zero code if every configured engine fails to load.
+With several engines configured, the server stays up while at least one engine is ready or busy (or managed under dynamic `residency`), and `/v1/models` reports any failed engine's error.
 
 ## What takes memory
 
 An engine needs room for:
 
-- **Weights.** Roughly the size of the checkpoint on disk.
-- **The KV cache.** Attention keys and values for every position up to the context limit. This is what grows with the context.
-- **Recurrent state.** Qwen3.6 mixes attention layers with recurrent (DeltaNet) layers, whose state has a fixed size: 65,863,680 bytes per session, whatever the context.
-- **Working buffers** for processing prompts in chunks and for decoding.
-- **Saved prefixes** when [prefix reuse](prefix-reuse.md) is on.
+- **Weights.** Roughly the size of the checkpoint on disk (or zero-copy file-backed `mmap` pages on Apple Silicon native Metal, counted inside Metal's working set rather than anonymous RSS).
+- **The KV cache.** Attention keys and values up to the context limit (or sliding-window width on local attention layers, and compressed 576-value latent rows on MLA models such as Raon-1).
+- **Recurrent and convolutional state.** Qwen3.6 mixes full attention with recurrent DeltaNet layers (`65,863,680` bytes per session regardless of context length). Raon-1, Nemotron 3.5, and Inkling 2 carry fixed-size DeltaNet, Mamba, or 4-tap short-convolution states.
+- **Working buffers** for chunked prompt processing and token decoding.
+- **Saved prefixes and parked sessions** when [prefix reuse](prefix-reuse.md) or pressure-aware session parking is active.
 
 ## Qwen3.6 KV cache
 
 | Backend | `kv_dtype` | Bytes per position |
 | --- | --- | ---: |
-| Apple Silicon | `f32` | 40,960 |
-| Apple Silicon | `q8`, `bf16` activations | 10,880 |
-| Apple Silicon | `q8`, `f32` activations | 11,520 |
+| Apple Silicon (MLX) | `f32` | 40,960 |
+| Apple Silicon (MLX / Metal) | `q8` (`Int8G32`), `bf16`/`f16` activations | 10,880 |
+| Apple Silicon (MLX) | `q8`, `f32` activations | 11,520 |
 | CUDA | `f32` (stored as FP16) | 20,480 |
-| CUDA | `q8` | 10,880 |
+| CUDA | `q8` (`Int8G32`, default on `LoopStep`) | 10,880 |
 
-At 262,144 positions with the 8-bit cache, the KV cache takes 2,852,126,720 bytes (2.66 GiB).
+At `262,144` positions with the 8-bit cache, the Qwen3.6 KV cache takes `2,852,126,720` bytes (`2.66 GiB`).
 
-### On Apple Silicon
+### On Apple Silicon (Metal and MLX)
 
-Unified memory holds everything, so the plan is a budget split:
+Unified memory holds weights, KV caches, and scratch buffers:
 
-- `session_cap_bytes` (default 4 GiB) holds the live session: its KV cache and recurrent state. With prefix reuse on, it also holds one saved prefix, so it must be at least twice the KV cache plus the recurrent state. At 262,144 positions that is 5,770,117,120 bytes.
-- `prefill_budget_bytes` is the memory prompt processing may use. The engine picks the largest chunk (up to `prefill_chunk` rows) whose buffers fit the budget after the weights and `prefill_session_reserve_bytes`.
-
-The shipped Mac file sets a 30 GiB budget and a reserve of 8,286,699,520 bytes. That reserve covers the 262,144-token KV cache, recurrent state, 4 GiB allocator cache, and a 1 GiB margin.
-An explicit reserve stays yours: recompute it if you change `context_limit`, `kv_dtype`, `activation_dtype`, or `cache_limit_bytes`. Omitting the member derives this exact sum from the resolved settings, so the shipped file resolves to the same bytes either way.
+- **Native Metal (`--features native-metal`, default-on on M4 Max `>= 28 GiB` working set)**: Checks the total resident working set (`metal_live_mib`: zero-copy `mmap` weights + KV rings + prefill/decode scratch) against `MTLDevice.recommendedMaxWorkingSetSize` before starting. Because clean `mmap` weight pages stay file-backed, process `phys_footprint` stays small (`1.0–6.4 GiB` on 35B–40B checkpoints). Warm prefix reuse budgets host snapshot memory from remaining working-set headroom (`metal_prefix_reuse_budget`).
+- **MLX (`--features native-mlx`)**: Uses a budget split across `session_cap_bytes` (default `4 GiB`; with prefix reuse at `262,144` tokens, raise to at least `5,770,117,120` bytes so live state plus one saved prefix fit) and `prefill_budget_bytes` (sizing the largest chunk up to `prefill_chunk` rows after weights and `prefill_session_reserve_bytes`). Omitting `prefill_session_reserve_bytes` derives it automatically from the resolved cache limit, KV format, and DeltaNet state.
 
 ### On NVIDIA CUDA
 
 Startup measures free GPU memory after loading weights and refuses the KV cache and prompt buffers if they do not fit.
-Other programs count: the desktop alone often takes several hundred MiB.
-On a 24 GB RTX 3090, the 180,224-token profile fits with up to 1,536 MiB in use by other programs. The 262,144-token profile fits with up to 744 MiB.
+Other programs count: a desktop GUI session typically uses `400–900 MiB` of VRAM.
+On a 24 GB RTX 3090 with Qwen3.6 `Q4_K_M`, the `180,224`-token profile fits with up to `1,536 MiB` used by other programs; full `262,144` context fits on `UD-IQ4_XS` (`2.6 GiB` free) or `UD-IQ3_XXS` (`6.9 GiB` free), or up to `237,778` on `Q4_K_M` on a headless card.
 
-Saved prefixes live in pinned host memory. The pool holds up to nine slots (eight saved prefixes and one staging slot), each matching the full KV cache plus recurrent state. By default it takes at most half of available host memory. `Q36_CUDA_PINNED_PREFIX_BYTES` sets its size.
-At 180,224 positions with the 8-bit cache, one slot takes about 2.03 GB, so nine slots take about 18.2 GB.
-The engine also needs 1 GiB of free host memory beyond the pool. When that runs short, it keeps fewer saved prefixes, down to none.
+On discrete Ampere+ GPUs (`sm_80+`), pooled `LoopStep` Qwen3.6 and auto-pooled Raon-1 (`>= 20 GiB` VRAM) also enable **pressure-aware session parking** (`FIFI_HONEYCOMB_SESSION_PARK=auto`) with semantic DeltaNet anchors: idle sessions evict their GPU KV cells to host RAM (and optionally NVMe) when pool usage crosses the high watermark (`85%`), reclaiming gigabytes of live VRAM across multi-agent sessions and restoring waves asynchronously when the session resumes.
+
+Saved prefixes on the resident CUDA path live in pinned host memory (up to nine slots or half of available host RAM, capped by `Q36_CUDA_PINNED_PREFIX_BYTES`, leaving at least `1 GiB` of free host RAM). When host prefix memory fills and `kv_cache` is enabled (on by default when `prefix_reuse` is active), older snapshots spill asynchronously to local NVMe.
+
+### Progressive physical KV on constrained GPUs (Inkling 2 CUDA)
+
+On smaller GPUs where weights plus a full long-context KV allocation cannot fit simultaneously (for example, Inkling 2 Mini GGUF on a 6 GB laptop GPU), `fifi` enables **progressive physical KV allocation** (`FIFI_PROGRESSIVE_KV`, default-on for qualified partial-fit Inkling 2 loads): physical KV buffers start at `16,384` tokens under a `131,072` logical ceiling, preserving `> 1.8 GiB` of VRAM for resident layers and expert cache slots on short turns, then double on demand (`16K -> 32K -> 64K -> 128K`) as a conversation grows.
 
 ### On NVIDIA Jetson / Tegra unified memory (`nvmap_page_pool`)
 
 On Jetson/Tegra systems (such as AGX Xavier 32 GB), GPU and CPU share unified physical RAM and the Tegra kernel keeps freed CUDA allocations inside `nvmap_page_pool` rather than returning them immediately to Linux `MemFree` or `MemAvailable`.
 
-- **Symptom:** After running heavy CUDA workloads or device test suites, `/proc/meminfo` can report depressed `MemAvailable` (for example, `5.95 GB` free on a 32 GB Xavier) even when no GPU processes are running. Because fifi's shared host memory planner admits prefix saves against `MemAvailable` minus the OS floor (`8.12 GB` on a 32 GB host), prefix saves may be skipped or refused even though gigabytes of reclaimable memory sit inside `nvmap_page_pool`.
-- **Diagnosis:** Compare `/proc/meminfo` (`MemAvailable`), `tegrastats`, and `/sys/kernel/nvmap/nvmap_page_pool/pool_size` (reported in 4 KiB pages; e.g. `991,701` pages = `3.78 GiB` hidden from `MemAvailable`):
+- **Symptom:** After heavy CUDA workloads or device test suites, `/proc/meminfo` can report depressed `MemAvailable` (for example, `5.95 GB` free on a 32 GB Xavier) even with no GPU processes running, causing host-memory admission to skip prefix saves.
+- **Diagnosis:** Compare `/proc/meminfo` (`MemAvailable`) and `/sys/kernel/nvmap/nvmap_page_pool/pool_size` (4 KiB pages):
 
   ```bash
   grep -E 'MemTotal|MemFree|MemAvailable|Buffers|Cached' /proc/meminfo
   cat /sys/kernel/nvmap/nvmap_page_pool/pool_size
   ```
 
-- **Operational recovery:** `nvmap_page_pool` registers a standard Linux kernel shrinker, so normal page-cache allocation pressure causes `kswapd` to reclaim pooled `nvmap` pages back into `MemAvailable` without rebooting or root privileges. Reading the model checkpoint or another large file through the page cache (for example, `dd if=<model.gguf> of=/dev/null bs=4M status=none`) drains `nvmap_page_pool` and restores normal `MemAvailable` headroom (on Xavier 32 GB, this reclaimed ~`3.8 GiB`, bringing `tegrastats` RAM from `5,063 MB` to `1,176 MB` and post-load `MemAvailable` to `8.73 GB`). Do not bypass the shared host memory floor; drain `nvmap_page_pool` instead before starting long-context serving after heavy CUDA test runs.
+- **Operational recovery:** Because `nvmap_page_pool` registers a Linux kernel shrinker, normal page-cache reads trigger `kswapd` to reclaim pooled `nvmap` pages without root privileges or a reboot. Reading the checkpoint file (`dd if=<model.gguf> of=/dev/null bs=4M status=none`) drains `nvmap_page_pool` and restores normal `MemAvailable` headroom.
 
-## Bolt
+## Bolt (`gemma4`)
 
-Bolt keeps saved prefixes in host memory. A saved prefix copies one session's cache below its position. Four full-attention layers keep every position (8,704 bytes each), and twenty sliding layers keep their last 512 positions (10.6 MiB total). A 32,768-position prefix takes about 283 MiB, and a 4,000-token prefix takes about 46 MB. Restoring one writes it back into whichever session serves the next request.
+Bolt keeps saved prefixes in host memory (and spills evicted entries to NVMe when `kv_cache` is active). Four global-attention layers retain every position (`8,704` bytes each), while twenty sliding-window layers keep only their last `512` positions (`10.6 MiB` total): a `32,768`-token prefix takes ~`283 MiB` and a `4,000`-token prefix takes ~`46 MB`. Every save re-checks free host memory (respecting Linux cgroup limits), waiting when memory is tight and resuming once headroom returns.
 
-Startup keeps one saved prefix per concurrent session, up to the host's byte budget. The budget equals machine memory minus the OS floor and process memory. The disk tier writes the oldest prefixes to disk when the store grows past it. Every save checks free memory again (respecting cgroup limits on Linux). If space is short, the engine skips the save and processes the next turn whole. Busy hosts start saving once memory frees up, and hosts that tighten later stop saving.
+## Flint (Apple Silicon MLX)
 
-The startup line reports the decision:
-
-- `prefix reuse is on: ... N kept; the host may hold X MiB of them; each save checks the free memory again`.
-- `prefix reuse is on but saving waits: the host budget of X MiB cannot fund a saved prefix of up to Z MiB; ...`, when the budget is under one entry. Saves start once the host can fund one.
-- `prefix reuse is on: ... the host memory could not be read, so the saves are not sized against it`, when machine memory is unknown. The store then keeps one entry.
-- `prefix reuse is off (the configuration sets prefix_reuse to false)`, when the configuration turned it off.
-
-## Flint
-
-On Apple Silicon, the full-attention KV cache grows with use. A request allocates its prompt length rounded up to 4,096 rows, and buffers double as the conversation grows, up to 32,768 tokens.
-Sliding-window layers keep a 513-token window.
-
-On CUDA, the plan fixes sizes at startup:
-
-| Item | Size |
-| --- | --- |
-| KV cache, per layer and position | 2,048 bytes (`f16`), 1,088 bytes (`q8`) |
-| Workspace | 512 MiB, plus 16 MiB per prompt row beyond the first (624 MiB at 8 rows) |
-| Allocation cache | 16 MiB |
-| Output health checks | 2,394,612 bytes |
+Flint runs on Apple Silicon MLX (`--features native-mlx`). Full-attention KV planes grow dynamically with use (starting from prompt length rounded up, doubling as the conversation grows up to `32,768` tokens), while sliding-window layers clamp to a `513`-token ring.
 
 ## Nemotron 3.5 Super
 
-The checkpoint stays on disk, and the loader reads it as needed.
-Startup plans host memory for dense weights, session state, `cache_entries` decoded expert tensors, and working buffers. It also checks GPU memory for CUDA buffers.
-When you omit `cache_entries`, the loader fits the count to measured available host memory (using the cgroup-aware budget on Linux, falling back to machine memory). One log line states the chosen count.
+The NVFP4 safetensors checkpoint stays on local disk and streams on demand. Startup plans host memory for dense weights, Mamba/attention session state, `cache_entries` decoded expert tensors, and working buffers, alongside GPU memory for CUDA buffers. When `cache_entries` is omitted, the loader sizes the host expert cache to 85% of the cgroup-aware host budget and trims the `12 GiB` device cache request to fit free VRAM.

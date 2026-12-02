@@ -1,47 +1,56 @@
 # Serve a model without a config file
 
-`enginesrv serve` starts one model from a path or a name. It builds the same configuration a file would hold and takes the same startup checks, so nothing experimental is switched on this way.
+`enginesrv serve` starts a single model from a local path, a model name, or a Hugging Face repository. It runs the same startup validation and memory admission checks as `--config`.
 
 ```sh
 export ENGINESRV_API_KEY=my-secret-key
 enginesrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
 
-The server listens on `127.0.0.1:18791` and reads the API key from `ENGINESRV_API_KEY`. It refuses to start without the key.
+The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. When `ENGINESRV_API_KEY` is unset or empty on `enginesrv serve`, the server creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error (`--config` starts still require the configured environment variable to be set).
+
+Note that `enginesrv serve` sets `prefix_reuse: false` in its synthesized configuration. To run with conversation prefix reuse or multi-engine settings, print the generated configuration with `--print-config`, set `"prefix_reuse": true`, and launch with `--config`.
 
 ## What `--model` accepts
 
 | Argument | What the server loads |
 | --- | --- |
-| A directory | The checkpoint in it. The family comes from `config.json`, or from the GGUF file's `general.architecture` when `config.json` is absent. |
-| A `.gguf` file | That file. The server reads the tokenizer and the chat template from the file's header. |
-| A plain name, such as `qwen3.6` | The local model of that name. Search order: the models directory (`~/models`, or `FIFI_MODELS_DIR`), the Ollama store (`~/.ollama/models`, or `OLLAMA_MODELS`, where a tag uses `name:tag`), and the Hugging Face hub cache. The server refuses multiple matches in one store and prints their paths. |
-| `org/repo` or `org/repo:QUANT` | A GGUF repository of the Hugging Face hub. The server downloads one quantization into the hub cache and serves it. Without `:QUANT`, it picks the largest quantization that fits the card at the default context, otherwise the smallest. It prints the choice and the reason. |
-| Nothing | The most recent local model that this build can serve. The command prints which model it picked and which newer ones it skipped. |
+| A directory | The checkpoint inside it (`qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `flint`, or a single-architecture GGUF directory). |
+| A `.gguf` file | That file, reading embedded tokenizer and chat-template metadata from its header unless `--tokenizer-dir` overrides it. |
+| A plain name, such as `qwen3.6` | A matching local model searched in order across `$FIFI_MODELS_DIR` (`~/models`), `$OLLAMA_MODELS` (`~/.ollama/models`, supporting `name:tag`), and the Hugging Face hub cache. Multiple matches in one store fail closed and list their paths. |
+| `org/repo` or `org/repo:QUANT` | A GGUF repository on Hugging Face. Downloads one quantization into the hub cache and serves it; without `:QUANT`, picks the largest quantization that fits the GPU at the default context (otherwise the smallest) and logs the reason. |
+| Omitted (`enginesrv serve`) | The most recently modified local model that this build can serve, logging which model was chosen and any newer ones skipped. |
 
-A bare GGUF file selects its family from its architecture: `qwen35moe` is Qwen3.6, `gemma4` is Bolt E4B and `raon1` is Raon-1-mini. SenseNova-Loop needs `--family sensenova`. See [Models](../reference/models.md) for what each family serves on.
+GGUF auto-detection maps `qwen35moe` to `qwen3_6_35b_a3b`, `gemma4` to `gemma4` (Bolt E4B), `raon1` to `raon1`, `flint` to `flint`, and Inkling text GGUFs (`inkling2` / `inkling2_loop`) to `inkling2_mini` on Apple Silicon. SenseNova-Loop requires `--family sensenova`. Families that require multi-field configuration (`inkling2_loop`, `mellum2_1`, `nemotron35`, `qwen3_8_flash_next`) use `--config`; see [Models](../reference/models.md).
 
 ## Options
 
 | Option | Meaning |
 | --- | --- |
-| `--tokenizer-dir <dir>` | Read the tokenizer files from this directory instead of the model path. |
-| `--family <name>` | Name the family instead of detecting it. |
-| `--context <n>` | Context limit in tokens, for the families that take one. |
-| `--kv f32\|q8\|bf16` | KV cache format, for the families that take one. |
-| `--listen <addr>` | Listen address. It must be on this machine. |
-| `--web` | Serve the built web UI from `web/dist` at `/` (auto-discovered relative to cwd or binary). See [Use the web UI](web-ui.md). |
+| `--tokenizer-dir <dir>` | Read tokenizer files from `<dir>` instead of the model path or embedded GGUF header. |
+| `--family <name>` | Override family detection (`qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `sensenova`, `gemma4`, `raon1`, `flint`). |
+| `--context <n>` | Context limit in tokens (supported on `qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `raon1`, `sensenova`, and `flint`; rejected on `gemma4`). |
+| `--kv f32\|q8\|bf16` | KV cache format (`qwen3_6_35b_a3b` and `qwen3_8_27b_dense` only). |
+| `--listen <addr>` | Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`). |
+| `--web` | Serve the built web UI from `web/dist` at `/` (auto-discovered relative to the binary or working directory). See [Use the web UI](web-ui.md). |
 | `--web-dir <dir>` | Serve the built web UI from `<dir>` at `/`. |
-| `--print-config` | Print the configuration file that this start is equal to, and exit. |
+| `--purge-kv-cache` | Remove existing `kv-*.fifikv` snapshots in configured disk-cache directories before starting (accepted before `serve` or `--config`). |
+| `--slo-mode <off\|observe\|enforce\|auto>` | Enable per-engine latency SLO observation or admission control. |
+| `--slo-ttft-ms <ms>` | Target time-to-first-token SLO bound in milliseconds (`> 0`). |
+| `--slo-tpot-ms <ms>` | Target time-per-output-token SLO bound in milliseconds (`> 0`). |
+| `--slo-prefill-chunk <tokens>` | Bound prefill chunk size in tokens (`>= 1`) for SLO interleaving. |
+| `--slo-adaptive-chunk` | Adjust prefill chunk size dynamically from observed decode inter-token latency. |
+| `--slo-itl-target-ms <ms>` | Target inter-token latency in milliseconds (`> 0`) for adaptive chunking. |
+| `--print-config` | Print the equivalent JSON configuration file to standard output and exit `0`. |
 
-To change anything else, print the configuration with `--print-config`, edit it, and start with `--config`. See the [configuration reference](../reference/configuration.md).
+See the [configuration reference](../reference/configuration.md) for all JSON keys.
 
 ## Downloads
 
-A download by `org/repo` uses the Hugging Face hub cache, so other tools that read that cache find the files too.
+Downloads via `org/repo` share the local Hugging Face hub cache:
 
 | Variable | Meaning |
 | --- | --- |
-| `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` | Access token for gated or private repositories. |
-| `FIFI_HF_ENDPOINT` or `HF_ENDPOINT` | Hub address, for a mirror. The first one wins when both are set. |
-| `FIFI_HF_HUB`, `HF_HUB_CACHE` or `HF_HOME` | Location of the hub cache, in that order of precedence (`HF_HOME` holds it in its `hub` directory). |
+| `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` | Access token for gated or private repositories (`HF_TOKEN` takes precedence). |
+| `FIFI_HF_ENDPOINT` or `HF_ENDPOINT` | Hub endpoint URL for mirrors (`FIFI_HF_ENDPOINT` takes precedence). |
+| `FIFI_HF_HUB`, `HF_HUB_CACHE`, or `HF_HOME` | Hub cache directory, in that order of precedence (`HF_HOME` uses `HF_HOME/hub`). |

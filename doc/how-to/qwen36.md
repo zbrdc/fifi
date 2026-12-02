@@ -1,59 +1,72 @@
 # Run Qwen3.6
 
-Run `Qwen3.6-35B-A3B` on a Mac with Apple Silicon or on a PC with an NVIDIA RTX 3090.
-If you have not built fifi before, do the [tutorial](../getting-started.md) first.
+Run `Qwen3.6-35B-A3B` on Apple Silicon (native Metal GGUF or MLX 4-bit) or on Linux with an NVIDIA GPU (CUDA GGUF).
+If you have not built fifi before, complete the [getting-started tutorial](../getting-started.md) first.
 
-## On a Mac
+## On a Mac (Apple Silicon)
 
-The resident profile below uses Apple Silicon with at least 36 GB of memory. The experimental disk-backed profile served the same checkpoint on a 16 GB M4 mini with a 4,096-token context.
+fifi supports two Apple Silicon execution paths for `Qwen3.6-35B-A3B`:
 
-The Mac build also needs the following.
+- **Native Metal (`--features native-metal`, GGUF)**: **Enabled by default on Apple M4 Max** (`>= 28 GiB` recommended Metal working set) up to `262,144` context (`FIFI_Q36_METAL=0` rolls back to MLX; `FIFI_Q36_METAL=1` opts in on other Apple Silicon SKUs or with `FIFI_STEP_YARN_FACTOR=2.0` up to 512K). Uses zero-copy `mmap` GGUF weights, `Int8G32` Q8 KV cache, and single-sequence `SerialDecode`.
+- **MLX (`--features native-mlx`, 4-bit safetensors)**: Default on 16–24 GB or non-M4-Max Apple Silicon Macs (and whenever loading an MLX-only safetensors pack). Supports compiled multi-sequence decoding (`max_seqs` up to 4) and `step-state-v2` NVMe disk prefix caching; an experimental disk-streamed expert profile also serves on 16 GB Macs at 4,096 context.
 
-- Xcode (from the App Store), then `xcode-select --install` for the command-line tools.
-- CMake: `brew install cmake`.
-- Network access during the first build, which downloads the MLX sources.
-- The Hugging Face CLI: `pip install -U huggingface_hub`.
+Prerequisites on macOS:
 
-1. Download the model. It is 20.4 GB.
+- Xcode and command-line tools (`xcode-select --install`), plus `brew install cmake` when building `native-mlx`.
+- Network access on the first `native-mlx` build (fetches MLX sources) and `pip install -U huggingface_hub` for model downloads.
+
+### Option A: Native Metal with GGUF (M4 Max 36 GB+)
+
+1. Download the GGUF checkpoint (`Q4_K_M` or another quantization from `ggml-org/Qwen3.6-35B-A3B-GGUF`):
+
+   ```sh
+   hf download ggml-org/Qwen3.6-35B-A3B-GGUF Qwen3.6-35B-A3B-Q4_K_M.gguf --local-dir ~/models/qwen3.6-gguf
+   ```
+
+2. Build with `native-metal` (or `native-metal,native-mlx` to include MLX fallback) and serve:
+
+   ```sh
+   cd fifi/engine
+   cargo build --release --bin enginesrv --features native-metal,native-mlx
+   export ENGINESRV_API_KEY=my-secret-key
+   target/release/enginesrv serve --model ~/models/qwen3.6-gguf/Qwen3.6-35B-A3B-Q4_K_M.gguf --context 32768
+   ```
+
+   When `context_limit` is omitted on native Metal, Qwen3.6 defaults to `32,768` tokens and supports up to `262,144` by default on M4 Max.
+
+### Option B: MLX 4-bit with the shipped 36 GB config
+
+1. Download the 20.4 GB MLX pack:
 
    ```sh
    hf download mlx-community/Qwen3.6-35B-A3B-4bit --local-dir ~/models/qwen3.6-mlx-4bit
    ```
 
-2. Build with the MLX backend:
+2. Build with `native-mlx`, set `model_dir` and `tokenizer_dir` in `config/qwen36-mac-studio-36gb.json`, and start:
 
    ```sh
    cd fifi/engine
    cargo build --release --bin enginesrv --features native-mlx
-   ```
-
-3. Open `config/qwen36-mac-studio-36gb.json` and set `model_dir` and `tokenizer_dir` to the download directory.
-
-4. Start the server:
-
-   ```sh
    export ENGINESRV_API_KEY=my-secret-key
    target/release/enginesrv --config config/qwen36-mac-studio-36gb.json
    ```
 
-5. Wait until `curl http://127.0.0.1:18791/ready` returns `{"status":"ready"}`.
+3. Wait until `curl http://127.0.0.1:18791/ready` returns `{"status":"ready"}`. Requests use `"model": "fifi-q36"`.
 
-The model name for requests is `fifi-q36`, set by the `model` key of the config.
+## On an NVIDIA GPU (RTX 3090 24 GB example)
 
-## On an RTX 3090
+Prerequisites on Linux:
 
-You need Linux with an NVIDIA driver, and:
+- NVIDIA driver and CUDA 12 toolkit (`nvcc --version` reporting release 12.x; CUDA 12.8+ for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series).
+- Hugging Face CLI (`pip install -U huggingface_hub`), or let `enginesrv serve --model ggml-org/Qwen3.6-35B-A3B-GGUF` download into the hub cache.
 
-- The CUDA 12 toolkit (`nvcc --version` must report release 12.x).
-- The Hugging Face CLI: `pip install -U huggingface_hub`.
-
-1. Download the model file. fifi accepts only this exact file (20,419,565,568 bytes):
+1. Download a GGUF checkpoint. `Q4_K_M` (`20,419,565,568` bytes) is the pinned default qualified checkpoint, while `Q36_ALLOW_UNPINNED_GGUF=1` (on by default) also serves other Qwen3.6 GGUF quantizations such as `UD-IQ4_XS` and `UD-IQ3_XXS`:
 
    ```sh
    hf download ggml-org/Qwen3.6-35B-A3B-GGUF Qwen3.6-35B-A3B-Q4_K_M.gguf --local-dir ~/models/qwen3.6
    ```
 
-2. Download the tokenizer files. fifi checks them against fixed hashes. These copies match:
+2. When using a `--config` file with an explicit `tokenizer_dir`, download the pinned tokenizer files (if `tokenizer_dir` is omitted on a GGUF path, `fifi` reads the embedded tokenizer from the GGUF header):
 
    ```sh
    hf download mlx-community/Qwen3.6-35B-A3B-4bit \
@@ -68,54 +81,40 @@ You need Linux with an NVIDIA driver, and:
    cargo build --release --bin enginesrv --features native-cuda
    ```
 
-   The build targets RTX 30-series GPUs (`sm_86`). For another GPU, set `INFERENCE_CUDA_ARCHS`, for example `INFERENCE_CUDA_ARCHS=89`.
+   For faster single-architecture builds, set `INFERENCE_CUDA_ARCHS` (for example `INFERENCE_CUDA_ARCHS=86` for RTX 30 series or `89` for RTX 40 series).
 
-4. Choose a profile from `config/`:
+4. Choose a shipped profile from `config/` (or run `enginesrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf` for automatic VRAM context sizing):
 
    | Profile | Context | Use it when |
    | --- | ---: | --- |
-   | `qwen36-cuda-3090-kv8-prefix.json` | 180,224 | Default. Other programs use up to 1.5 GiB of GPU memory. |
-   | `qwen36-cuda-3090-kv8-prefix-131k.json` | 131,072 | You want the fastest first reply on long prompts. |
-   | `qwen36-cuda-3090-kv8-prefix-262k.json` | 262,144 | You need the longest context and other programs use under 744 MiB of GPU memory. Use a headless card, because a desktop session alone usually uses more. |
-   | `qwen36-rtx3090-24gb-fp16kv.json` | 98,304 | You want a 16-bit KV cache. |
+   | `qwen36-cuda-3090-kv8-prefix.json` | 180,224 | Default desktop 24 GB profile (`Int8G32` Q8 KV; tolerates up to `1.5 GiB` used by other GPU apps). |
+   | `qwen36-cuda-3090-kv8-prefix-131k.json` | 131,072 | Fastest long-prompt startup with extra VRAM margin. |
+   | `qwen36-cuda-3090-kv8-prefix-262k.json` | 262,144 | Full 256K ceiling (use `UD-IQ4_XS` / `UD-IQ3_XXS` alongside a desktop GUI, or a headless 24 GB card). |
+   | `qwen36-rtx3090-24gb-fp16kv.json` | 98,304 | 16-bit FP16 KV cache on specialist `QwenResidentStep` (port `18795`). |
 
-   On 2026-11-25 and 2026-11-26, we compared the int8 cache of the kv8 profiles against the 16-bit cache and llama.cpp: [the measured difference](../explanation/kld-vs-llamacpp.md).
+   See [next-token divergence vs llama.cpp](../explanation/kld-vs-llamacpp.md) and [Benchmarks](../explanation/benchmarks.md#choosing-a-qwen36-quantization-on-24-gb) for Q8 vs FP16 and quantization comparisons.
 
-   Check current GPU use with `nvidia-smi`. A desktop session alone often uses several hundred MiB.
-
-5. Set `model_dir` and `tokenizer_dir` in the profile to `~/models/qwen3.6` (written out in full), then start the server:
+5. Update `model_dir` and `tokenizer_dir` in your chosen profile, then start the server:
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
    target/release/enginesrv --config config/qwen36-cuda-3090-kv8-prefix.json
    ```
 
-6. Wait for `curl http://127.0.0.1:18791/ready` to return `{"status":"ready"}`. The 16-bit profile listens on port 18795 instead.
+To verify the GGUF SHA-256 digest at load, set `Q36_VERIFY_GGUF_SHA256=1` or `qwen36.gguf_sha256`. One `enginesrv` process runs at most one in-process Qwen3.6 CUDA engine (use [dynamic single-GPU residency](single-gpu-residency.md) to rotate multiple models).
 
-To check the model file's SHA-256 while it loads, set `Q36_VERIFY_GGUF_SHA256=1` before starting.
+## Conversation prefix reuse
 
-A server process runs one Qwen3.6 CUDA engine.
+All shipped CUDA profiles enable `"prefix_reuse": true` (and default-on NVMe `kv_cache` spill plus Ampere+ idle-session parking).
+On Apple Silicon MLX, omitting `prefix_reuse` auto-enables reuse when host memory fits; the shipped `qwen36-mac-studio-36gb.json` sets `"prefix_reuse": false` explicitly to keep `session_cap_bytes` at `4 GiB`. To enable reuse at `262,144` tokens on MLX, set `"prefix_reuse": true` and raise `session_cap_bytes` to at least `5770117120`. On native Metal, `"prefix_reuse": true` checkpoints Q8 KV and DeltaNet state within Metal's remaining working-set budget. See [How conversation reuse works](../explanation/prefix-reuse.md).
 
-## Keep long conversations fast
+## Troubleshooting startup refusals
 
-All shipped CUDA profiles set `"prefix_reuse": true`. When a conversation continues, the server processes only the new messages.
-The Mac profile sets `"prefix_reuse": false`. The Qwen3.6 MLX arm is not qualified for reuse. An omitted key already defaults to off for it, and the explicit value pins that. To turn it on there, set `"prefix_reuse": true` at the top level and raise `session_cap_bytes` in `qwen36` to at least `5770117120`. Startup refuses a smaller cap.
-[How conversation reuse works](../explanation/prefix-reuse.md) explains the memory this takes.
-
-## If the engine does not load
-
-The server starts listening before the model loads.
-If every engine fails to load, the server stops by itself within a second or so.
-The process exits with a non-zero code and prints the cause on standard error.
-Standard error carries two lines: `engine q36 failed: ...` from the engine thread when the load fails, and `enginesrv: engine q36 ended in state error: ...` from the main program as it exits.
-Scripts that wait for `/ready` should also watch the process: it exits when loading fails.
-With more than one engine, the server keeps running while at least one engine is ready or busy. `/ready` stays `200`, and `/v1/models` shows the failed engine with its error.
+If every configured engine fails to load, `enginesrv` prints the refusal on standard error and exits with a non-zero code instead of staying up unready.
 
 | Log message mentions | Cause | Fix |
 | --- | --- | --- |
-| the GGUF file name or size | `model_dir` does not hold the exact Q4_K_M file | Download it again with the command above. |
-| a tokenizer file or its hash | The tokenizer files are missing or differ | Download them from `mlx-community/Qwen3.6-35B-A3B-4bit`. |
-| free GPU memory | The profile does not fit next to other GPU use | Close other GPU programs or pick a smaller profile. |
-| `session_cap_bytes` | Prefix reuse needs a larger session cap on the Mac | Raise it as described above. |
-
-To change prefill or caching behaviour, see the [environment variables](../reference/environment.md#nvidia-cuda-qwen36-flash-next-bolt).
+| GGUF architecture or tensor set | File is truncated, not a Qwen3.6 GGUF, or `Q36_ALLOW_UNPINNED_GGUF=0` rejected a non-pinned quant | Check the file with `enginesrv check <path>` or re-download from `ggml-org/Qwen3.6-35B-A3B-GGUF`. |
+| tokenizer file or SHA-256 | `tokenizer_dir` files are missing or do not match the pinned release | Download the four tokenizer files from `mlx-community/Qwen3.6-35B-A3B-4bit`, or omit `tokenizer_dir` to use the embedded GGUF tokenizer. |
+| free GPU memory / cuda admission | Requested context + workspace exceed free VRAM | Close other GPU processes (`nvidia-smi`), pick a smaller context profile, or use `UD-IQ4_XS` / `UD-IQ3_XXS`. |
+| `session_cap_bytes` | MLX prefix reuse needs room for live state plus one saved prefix | Raise `session_cap_bytes` (for example `5770117120` at 262K Q8) or set `"prefix_reuse": false`. |

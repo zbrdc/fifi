@@ -1,7 +1,7 @@
 # Connect a client
 
-`enginesrv` speaks the OpenAI chat completions API and the Anthropic Messages API, so most SDKs and tools work once you change their base URL and key.
-The examples use the address and model name of the shipped Qwen3.6 configs: `http://127.0.0.1:18791` and `fifi-q36`.
+`enginesrv` speaks the OpenAI Chat Completions API (`/v1/chat/completions`), the stateless OpenAI Responses API (`/v1/responses`), and the Anthropic Messages API (`/v1/messages`), so standard SDKs and coding agents connect once you point their base URL and API key at the server.
+The examples below use `http://127.0.0.1:18791` and `fifi-q36`.
 
 ## Find the model name
 
@@ -9,9 +9,9 @@ The examples use the address and model name of the shipped Qwen3.6 configs: `htt
 curl http://127.0.0.1:18791/v1/models -H "Authorization: Bearer $ENGINESRV_API_KEY"
 ```
 
-Each entry's `id` is a name you can send as `model`. It is the engine's `model` key, or the family name when the key is not set.
+Each entry's `id` is a valid `model` name (`engines[].model`, or `engines[].family` when `model` is omitted).
 
-## OpenAI SDK
+## OpenAI SDK (Chat Completions and Responses)
 
 ```python
 from openai import OpenAI
@@ -23,11 +23,15 @@ reply = client.chat.completions.create(
     messages=[{"role": "user", "content": "Write a haiku about cats."}],
 )
 print(reply.choices[0].message.content)
+
+resp = client.responses.create(
+    model="fifi-q36",
+    input="Summarize why integer KV quantization saves memory bandwidth.",
+)
+print(resp.output_text)
 ```
 
-Add `stream=True` to receive the reply as the server generates it.
-
-Tools that use the OpenAI SDK usually read `OPENAI_BASE_URL` and `OPENAI_API_KEY`:
+Add `stream=True` on either route to stream server-sent events. CLI tools built on the OpenAI SDK read `OPENAI_BASE_URL` and `OPENAI_API_KEY`:
 
 ```sh
 export OPENAI_BASE_URL=http://127.0.0.1:18791/v1
@@ -49,31 +53,30 @@ message = client.messages.create(
 print(message.content[0].text)
 ```
 
-The SDK sends the key in the `x-api-key` header, which the `/v1/messages` routes accept.
-Tools built on it usually read `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`.
+The `/v1/messages` routes accept `x-api-key` or `Authorization: Bearer`. Tools built on the Anthropic SDK usually read `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`.
 
-## Turn thinking on or off
+## Control thinking and reasoning effort
 
-Qwen3.6 can think before it answers. The chat template decides by default.
+Models with reasoning support expose their exact capabilities under `engines[].capabilities.thinking` on `GET /v1/system`:
 
-- OpenAI API: send `"chat_template_kwargs": {"enable_thinking": false}`, or the server's own field `"x-thinking": "off"` (`"on"` and `"default"` also work). With the Python SDK, pass them in `extra_body`.
-- Anthropic API: send `"thinking": {"type": "disabled"}`, or `"enabled"`.
-
-The thinking text comes back separately: in `reasoning_content` on the OpenAI API, and in `thinking` blocks on the Anthropic API.
+- **OpenAI Chat Completions**: send `"reasoning_effort"` (for example `"none"` or `"high"`), `"chat_template_kwargs": {"enable_thinking": false}`, or `"x-thinking": "off"` (`"on"` and `"default"` also work; pass extensions via `extra_body` in Python). Reasoning text returns in `reasoning_content`.
+- **OpenAI Responses**: send `"reasoning": {"effort": "high"}` (or `"none"`). Reasoning items return as `type: "reasoning"`.
+- **Anthropic Messages**: send `"thinking": {"type": "enabled"}` (or `"adaptive"` / `"disabled"`). Reasoning returns in `thinking` content blocks.
 
 ## Use tools
 
-Send tools in the usual format of each API. The model decides when to call them.
-`tool_choice` accepts `auto` and `none` on both APIs. The server cannot force a call, so `required`, a named function, `any` and `tool` return `400`.
+Send function tools in the standard format of each API. `tool_choice` accepts `"auto"` and `"none"`.
 
-## Pick an engine
+## Route to a specific engine or stick a session
 
-When several engines serve the same model name, the server uses the first one in the config.
-To pick one by its `id`, add `"x-engine": "q36"` to the request body (in `extra_body` with the OpenAI SDK).
+When multiple engines share a `model` name, the server picks the first matching entry.
+- Send `"x-engine": "q36"` in the request body to target an engine by `id`.
+- Send `"x-session": "my-session-id"` (`1` to `128` ASCII graphic characters) to bind that session ID to the chosen engine in an in-memory LRU map (256 entries) so subsequent requests with the same `x-session` stick to that engine. Sending an unbound `x-session` without `model` or `x-engine` returns `404`.
 
-## What the server does not support
+## Current API limitations
 
-- `response_format` of `json_object` or `json_schema` returns `400`. The server has no constrained decoding.
-- `x-session` returns `404`. The server keeps no named sessions.
+- **No constrained JSON / grammar decoding**: `response_format` of `json_object` or `json_schema` (and `text.format` schemas on `/v1/responses`) returns `400`.
+- **No forced tool calls**: `tool_choice` values of `"required"`, `"any"`, `"tool"`, or a named function return `400`.
+- **Stateless Responses API only**: `/v1/responses` requires `store` to be `false` or omitted; `previous_response_id`, `conversation`, `background: true`, and hosted built-in tools return `400`.
 
-See the [HTTP API reference](../reference/http-api.md) for every field.
+See the [HTTP API reference](../reference/http-api.md) for every route and field.

@@ -4,8 +4,9 @@ info:
   version: 0.1.0
   description: |-
     The HTTP API of `enginesrv`, the fifi server: an LLM inference server for
-    Apple Silicon (MLX/Metal) and NVIDIA CUDA with an OpenAI-compatible chat
-    completions API and an Anthropic-compatible Messages API.
+    Apple Silicon (MLX/Metal) and NVIDIA CUDA with OpenAI-compatible Chat
+    Completions, Completions, and stateless Responses APIs and an
+    Anthropic-compatible Messages API.
 
     One server process runs the engines listed in its configuration file.
     Each engine holds one model and has its own context limit.
@@ -28,9 +29,8 @@ info:
 servers:
   - url: http://127.0.0.1:18791
     description: >-
-      Example address. The server listens on the loopback address and port
-      that the `listen` key of its configuration file sets. There is no
-      default address.
+      Default `enginesrv serve` address. With `--config`, the server listens on
+      the loopback address and port that the `listen` key sets.
 security:
   - apiKey: []
 components:
@@ -39,11 +39,13 @@ components:
       type: http
       scheme: bearer
       description: >-
-        Send `Authorization: Bearer <key>`. Every path except /health and
-        /ready requires the key. The server reads the key at startup from the
-        environment variable that the `api_key_env` configuration key names,
-        and it does not start without a key. A request with more than one
-        Authorization header gets 401.
+        Send `Authorization: Bearer <key>`. Every path except /health, /ready,
+        and static / and /assets/* (when web_dir is enabled) requires an API
+        key or a loopback fifi_session cookie. With `--config`, the server
+        reads keys from `api_key_env` (and optional `tenant_keys_env`) and
+        refuses to start if unset; on `enginesrv serve` with ENGINESRV_API_KEY
+        unset, it creates or reuses `~/.config/fifi/loopback-key`. A request
+        with more than one Authorization header gets 401.
     apiKeyHeader:
       type: apiKey
       in: header
@@ -77,7 +79,8 @@ components:
     NotFound:
       description: >-
         Code not_found: no engine serves the requested model, no engine has
-        the x-engine id, or the request sets x-session.
+        the x-engine id, or the request sends an unbound x-session with neither
+        model nor x-engine.
       content:
         application/json:
           schema:

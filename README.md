@@ -7,95 +7,147 @@
 
 # fifi
 
-fifi is a local LLM inference engine and model server written in Rust. It runs
-supported models on Apple Silicon using MLX/Metal and on NVIDIA GPUs using CUDA.
-It provides OpenAI-style and Anthropic-style HTTP APIs, with streaming and tool
-calls.
+fifi is a local LLM inference engine and HTTP model server written in Rust. It
+runs supported checkpoints on Apple Silicon (native Metal and MLX) and on NVIDIA
+GPUs (in-house CUDA kernels), serving OpenAI-style (`/v1/chat/completions`,
+`/v1/completions`, `/v1/responses`) and Anthropic-style (`/v1/messages`) APIs
+with streaming, tool calls, Prometheus `/metrics`, and an optional browser UI.
 
-Read the [getting-started guide](doc/getting-started.md) to build fifi and run
-the server. With a build in hand, `enginesrv serve --model <path or name>`
-starts a model without a config file. See
-[Serve a model without a config file](doc/how-to/serve-a-model.md). To connect
-an application, see [Connect a client](doc/how-to/clients.md).
+Read the [getting-started guide](doc/getting-started.md) to build `enginesrv`
+and send a first request. With a build in hand,
+`enginesrv serve --model <path or org/repo>` starts a model without writing a
+configuration file; see
+[Serve a model without a config file](doc/how-to/serve-a-model.md) and
+[Connect a client](doc/how-to/clients.md).
+
+## Strengths and current limits
+
+### Where fifi is strong
+
+- **128K–256K context on single-card consumer hardware**: Default `Int8G32` Q8
+  KV cache fits 256K Qwen3.6-35B-A3B (`108.2 tok/s` decode) and 256K
+  Raon-1-mini (`73 tok/s` decode) on one 24 GB GPU with `<= +0.011` perplexity
+  delta and 8/8 multi-needle retrieval where FP16 KV runs out of memory. On
+  36 GB Apple M4 Max, native Metal serves Qwen3.6 and Inkling 2 Mini up to 256K
+  by default (512K opt-in).
+- **Stateful prefix reuse and sub-second NVMe restore**: Checkpoints attention
+  KV together with recurrent and hybrid state (DeltaNet, Mamba, short
+  convolutions, sliding-window rings, and MLA latent caches) across turns and
+  server restarts. Follow-up 32K–144K turns start in `0.08–1.75 s` (`30x–335x`
+  faster than cold prefill), and cold-restart NVMe restore recovers a 128K
+  Qwen3.6 context in `1.31 s` (`47.2 s` cold) with exact greedy parity.
+- **Hybrid and looped MoE execution**: Dedicated CUDA and Metal paths run
+  architectures where generic graph executors hit host-sync or memory-copy
+  bottlenecks. On M4 Max, default-on native Metal runs Inkling 2 Mini's 48-visit
+  looped MoE roughly `70x` faster on cold prefill (`~255` vs `3.5 tok/s`) and
+  `10.4x` faster on decode (`31.1` vs `3.0 tok/s`) than the MLX fallback while
+  using `1.03 GiB` of process RAM instead of `16.84 GiB`.
+- **Upfront memory admission and deterministic concurrency**: Startup computes
+  exact device and host memory budgets before loading weights and refuses cleanly
+  rather than spilling into swap or unmeasured PCIe thrash. Concurrent greedy
+  requests produce 100% solo-identical outputs (`16/16` streams matching `c=1`).
+
+### Where fifi trails or has hard limits
+
+- **Multi-stream batched decode throughput**: `fifi` steps 1 to 8 concurrent
+  sequences without grouped-expert decode GEMM, trading peak batch throughput
+  for lower median TTFT (`1.64 s` vs `3.45 s` at `c=8`) and bit-exact solo
+  parity. At 8 concurrent streams on an RTX 3090, `llama.cpp` continuous
+  batching reaches `231 tok/s` aggregate decode vs `131 tok/s` on `fifi`.
+- **Single-turn Qwen3.6 speed vs in-process `MLX-LM` on Mac**: Running 4-bit
+  Qwen3.6 directly in-process without HTTP framing, `MLX-LM` remains `21%–33%`
+  faster on cold 4K prefill (`1,661` vs `1,308 tok/s`) and decode (`115.3` vs
+  `76.7–79.5 tok/s`). Native Metal auto-selection currently targets M4 Max
+  (`>= 28 GiB` working set); smaller Apple Silicon Macs use MLX unless opted in.
+- **Curated model matrix**: Support is implemented per architecture, checkpoint
+  layout, and chat/thinking protocol rather than arbitrary Hugging Face `AutoModel`
+  code. See the [model reference](doc/reference/models.md) for what runs.
+- **Missing API constraints and multi-GPU limits**: Grammar-constrained JSON
+  output (`response_format` of `json_object` or `json_schema`) and forced tool
+  selection (`tool_choice: "required"`) are not wired and return `400`.
+  Nemotron 3.5 Super on CUDA accepts greedy decoding (`temperature: 0`) only,
+  and multi-GPU P2P execution remains experimental.
 
 ## Models
 
-fifi runs supported checkpoints downloaded from Hugging Face: GGUF files on
-CUDA, MLX packs on Apple Silicon, and NVFP4 safetensors for Nemotron and
-Inkling. Download the files to local storage before loading them.
+fifi loads checkpoints from local disk (or downloads GGUF repositories through
+the Hugging Face cache on `enginesrv serve`): GGUF and safetensors on CUDA and
+Apple Silicon Metal, MLX packs on Apple Silicon, and NVFP4 safetensors for
+Nemotron 3.5 Super and Inkling 2 Mini.
 
-Support depends on the model architecture, checkpoint, tokenizer, and backend.
-Not every model or quantization in these formats works. See the
-[model reference](doc/reference/models.md) for checkpoint sources and context
-limits, and the [current status](doc/explanation/status.md) for qualification
-and known limitations.
-
-The model guides cover [Qwen3.6](doc/how-to/qwen36.md),
-[Flint](doc/how-to/flint.md), [Nemotron 3.5 Super](doc/how-to/nemotron.md) and
-Inkling 2 Mini ([Mac](doc/how-to/inkling.md),
-[CUDA or CPU](doc/how-to/inkling-loop.md)). The
-[model reference](doc/reference/models.md) covers the other families.
+Model guides cover [Qwen3.6](doc/how-to/qwen36.md), [Flint](doc/how-to/flint.md),
+[Nemotron 3.5 Super](doc/how-to/nemotron.md),
+[Inkling 2 Mini on Apple Silicon](doc/how-to/inkling.md),
+[Inkling 2 Mini on CUDA or CPU](doc/how-to/inkling-loop.md), and
+[single-GPU multi-model rotation](doc/how-to/single-gpu-residency.md). See the
+[model reference](doc/reference/models.md) for all 12 families (including Bolt
+E4B, Raon-1, Mellum 2.1, Flash-Next, and SenseNova-Loop) and
+[current status](doc/explanation/status.md) for qualification states.
 
 ## Performance
 
-Latest measurements (29 Nov 2026) on a single RTX 3090 (24 GB) with
-Qwen3.6-35B-A3B (`Q4_K_M` GGUF, default `Int8G32` Q8 KV cache):
+Measured through `enginesrv` as of 2 December 2026:
 
-- **Cold prefill**: 6,146 tok/s at 4K, 5,054 tok/s at 32K, and 2,960 tok/s at
-  128K (+27% to +45% over 20 Nov Q8 KV; 1.2x to 1.45x faster than `llama.cpp`
-  in 28 Nov comparisons).
-- **Long-context decode**: 171.0 tok/s at 32K, 137.3 tok/s at 128K (+42.5% over
-  F16 KV), and 108.2 tok/s at 256K on one 24 GB card with 8/8 multi-needle
-  retrieval.
-- **NVMe prefix restore**: 0.82 s at 33K (vs 8.31 s cold), 1.36 s at 67K (vs
-  20.31 s cold), and 1.31 s at 128K (vs 47.2 s cold) with exact greedy parity.
-- **Apple Silicon (M4 Max, opt-in `FIFI_Q36_METAL=1`)**: pointer-keyed shader
-  caching cut CPU encode time 25x (11.46 ms to 0.46 ms/token), cut decode CPU
-  power 82% (3.21 W to 0.58 W), flattened 4K decode ITL P50/P99 to
-  12.92/13.00 ms (77.7 tok/s), and raised 4K prefill to 1,146 tok/s live
-  (1,218 tok/s burst) with automatic 1,024-token chunks.
+- **RTX 3090 (24 GB), Qwen3.6-35B-A3B (`Q4_K_M`, default `Int8G32` Q8 KV)**:
+  Cold prefill hits `6,146 tok/s` at 4K (`+45%` vs `llama.cpp`), `5,054 tok/s`
+  at 32K (`+21%` vs `llama.cpp`), and `2,960 tok/s` at 128K. Codebook
+  `UD-IQ4_XS` and `UD-IQ3_XXS` reach `4,926–4,997 tok/s` at 8K and fit the full
+  262K ceiling with `2.6–6.9 GiB` of spare VRAM. Long-context Q8 decode sustains
+  `171.0 tok/s` at 32K, `137.3 tok/s` at 128K (`+42.5%` over F16 KV), and
+  `108.2 tok/s` at 256K.
+- **RTX 3090 (24 GB), Raon-1-mini (28B MLA + DeltaNet, `Q4_K_M`)**: Unabsorbed
+  Tensor Core MLA prefill reaches `4,857 tok/s` at 8K and `3,745 tok/s` at 35K,
+  scales to 256K context (`73 tok/s` decode at 250K), and restores a 144K turn
+  in `0.57 s` (`118x` over cold) with default-on pooled session parking.
+- **Apple M4 Max (36 GB), default-on native Metal**: Qwen3.6 `Q4_K_M` reaches
+  `1,308 tok/s` 4K prefill (`+12%` over `fifi` MLX), `76.7 tok/s` 4K decode
+  (`13.17 ms` P99 ITL), and `23.6 tok/s` 250K decode (`+41%` over `fifi` MLX),
+  with `1.10 s` warm 32K Turn-2 restore. Inkling 2 Mini (`<= 256K` default)
+  decodes at `31.1 tok/s` (`10.4x` over MLX) and restores 32K prefixes in
+  `1.75 s` (`335x` before resident prefill's additional `4.1x` warm speedup).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/charts/rtx3090-qwen36-speed-dark.svg">
-    <img alt="Qwen3.6-35B-A3B RTX 3090 prefill and long-context decode performance" src="assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
+    <img alt="Single RTX 3090 cold prefill vs llama.cpp and long-context decode scaling to 256K" src="assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
   </picture>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/charts/apple-silicon-metal-gains-dark.svg">
-    <img alt="Apple Silicon M4 Max native Metal prefill progression and shader-cache decode gains" src="assets/charts/apple-silicon-metal-gains-light.svg" width="880">
+    <img alt="Apple Silicon M4 Max native Metal vs fifi MLX and MLX-LM on Qwen3.6 and Inkling 2 Mini" src="assets/charts/apple-silicon-metal-gains-light.svg" width="880">
   </picture>
 </p>
 
-See [benchmarks](doc/explanation/benchmarks.md) for the full 4-quantization
-scorecard, NVMe prefix restore and GPU energy charts, and reference-engine
-comparisons. See [current status](doc/explanation/status.md) for per-family
-qualification and known limits.
+See [benchmarks](doc/explanation/benchmarks.md) for quantization selection,
+prefix-reuse and concurrency tradeoff charts, logit divergence vs `llama.cpp`,
+and per-family measurements.
 
-## Configuration
+## Configuration and diagnostics
 
-fifi checks memory requirements before loading a model. Supported backends can
-also reuse an exact token prefix across requests. See the
+fifi plans memory before loading weights and supports multi-tier conversation
+reuse across GPU, host RAM, and local NVMe storage. See the
 [configuration reference](doc/reference/configuration.md),
 [example configurations](engine/config/README.md),
 [memory planning](doc/explanation/memory.md), and
 [conversation reuse](doc/explanation/prefix-reuse.md).
 
-Use `enginesrv doctor`, `check`, and `config effective` to inspect a setup. See
-[diagnostics](doc/how-to/diagnostics.md) for commands and troubleshooting.
+Use `enginesrv doctor`, `enginesrv check`, `enginesrv --check-config`, and
+`enginesrv config effective` to inspect hardware and configuration state without
+loading weights. See [diagnostics](doc/how-to/diagnostics.md).
 
 ## Documentation
 
-The [HTTP API reference](doc/reference/http-api.md) describes supported request
-fields. The [OpenAPI specification](api/openapi.yaml) describes the endpoints.
-The [environment reference](doc/reference/environment.md) lists environment
-variables.
-
-See [benchmarks](doc/explanation/benchmarks.md) and
-[current status](doc/explanation/status.md) for measured configurations and
-results.
+- [HTTP API reference](doc/reference/http-api.md) and
+  [OpenAPI specification](api/openapi.yaml)
+- [Web UI guide](doc/how-to/web-ui.md)
+- [Environment variables](doc/reference/environment.md) and
+  [internal flags](doc/reference/internal-environment.md)
+- [Benchmarks](doc/explanation/benchmarks.md),
+  [next-token divergence vs llama.cpp](doc/explanation/kld-vs-llamacpp.md),
+  [M4 Max Metal vs MLX matrix](doc/explanation/metal-mlx-qualification-matrix.md),
+  and [current status](doc/explanation/status.md)
 
 ## Development
 
@@ -107,13 +159,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-These checks do not replace CUDA or Apple Silicon device qualification. Some
-tests require external fixtures. Set `FIFI_TEST_REQUIRE_DATA=1` when missing
-fixtures must be treated as failures.
+These checks do not replace CUDA or Apple Silicon device qualification. Set
+`FIFI_TEST_REQUIRE_DATA=1` when missing external fixtures must fail tests rather
+than skip.
 
-For a bug report, include the model, checkpoint, backend, configuration, build
-revision, and steps to reproduce it. A reviewed
-[diagnostic bundle](doc/how-to/diagnostics.md) can help with startup failures.
+For bug reports, include the model, checkpoint, backend, configuration, build
+revision, and reproduction steps, or attach a reviewed
+[diagnostic bundle](doc/how-to/diagnostics.md).
 
 ## Source code
 
@@ -121,8 +173,7 @@ revision, and steps to reproduce it. A reviewed
 git clone https://github.com/zbrdc/fifi.git
 ```
 
-The server executable name is `enginesrv`. The Rust crate name is
-`inference-engine`.
+The server executable is `enginesrv`. The Rust crate is `inference-engine`.
 
 ## Thanks to
 

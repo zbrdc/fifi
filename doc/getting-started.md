@@ -28,7 +28,7 @@ cd fifi/engine
 cargo build --release --bin enginesrv
 ```
 
-This builds without a GPU backend, which is all the `fake` engine needs.
+This builds without a GPU backend, which is all the `fake` engine needs. For real models later, rebuild with `--features native-cuda` on Linux or `--features native-metal,native-mlx` on Apple Silicon.
 When it finishes, the server is at `target/release/enginesrv`.
 
 ## 3. Write a config file
@@ -69,6 +69,7 @@ The server prints:
 ```text
 engine demo: sampling defaults temperature 0.7, top_p 1, top_k 0 from src/server/testdata/tokenizer/generation_config.json
 warm turns: ON (default; ENGINESRV_WARM_TURNS=0 disables)
+seeded retries: ON (default; ENGINESRV_SEED_RESENDS=0 disables)
 enginesrv listening on 127.0.0.1:18791
 ```
 
@@ -85,7 +86,7 @@ curl http://127.0.0.1:18791/ready
 {"status":"ready"}
 ```
 
-`/ready` answers once at least one engine loads. It is one of the two routes that need no API key. The other route is `/health`.
+`/ready` answers once at least one engine loads. Without `--web`, `/ready` and `/health` are the two routes that need no API key (when `--web` or `web_dir` is set, static `/` and `/assets/*` are also public).
 If every engine fails to load, the server exits with a non-zero code and prints the cause on standard error instead of waiting.
 
 ## 6. Send a chat request

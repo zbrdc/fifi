@@ -29,8 +29,9 @@ NVIDIA documents [GPU compute capabilities](https://developer.nvidia.com/cuda/gp
 | `ENGINESRV_PREFIX_BLOCK_MATCH` | on (switch) | With `prefix_reuse`, saves one block checkpoint at a multiple of `ENGINESRV_PREFIX_BLOCK_TOKENS` before the conversation end. |
 | `ENGINESRV_PREFIX_BLOCK_TOKENS` | 4,096 | Spacing of block cut points, in tokens. Values below 1 select the default. |
 | `ENGINESRV_CACHE_USAGE` | on | Report reused prompt tokens in API usage fields. Only `1`, `true`, and `on` keep it on when set. |
-| `ENGINESRV_THINK_REPLAY` | on (switch) | Qwen3.6 only: keep reasoning that clients resend with earlier assistant turns in the prompt. |
-| `ENGINESRV_NOTICE_TOOLWRAP` | on (switch) | Qwen3.6 only, with think replay on: render system messages after an assistant turn as tool responses. |
+| `ENGINESRV_THINK_REPLAY` | on (switch) | Keep reasoning that clients resend with earlier assistant turns across tool-calling loops on reasoning-capable families (`0` forces off). |
+| `ENGINESRV_NOTICE_TOOLWRAP` | on (switch) | With think replay on, render system messages after an assistant turn as tool responses so chat templates preserve prior reasoning. |
+| `FIFI_STEP_YARN_FACTOR` | unset | Opt-in RoPE YaRN scaling factor (for example `2.0` for 512K context) on shared-step Qwen3.6 CUDA/Metal and Flash-Next CUDA starts. |
 
 ## Model stores and the hub
 
@@ -63,14 +64,14 @@ Read by `enginesrv serve` when `--model` is a name, and by the model page of the
 
 ## NVIDIA CUDA (Qwen3.6, Flash-Next, Bolt)
 
-For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](configuration.md#prefix-cache-on-disk-cuda).
+For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](configuration.md#prefix-cache-on-disk).
 
 | Variable | Default | Accepted values | Meaning |
 | --- | --- | --- | --- |
 | `Q36_VERIFY_GGUF_SHA256` | `0` | `0`, `1` | `1` checks the built-in GGUF SHA-256 at load. Explicit `qwen36.gguf_sha256` overrides this. |
 | `Q36_ALLOW_UNPINNED_GGUF` | `1` | `0`, `1` | `0` serves only the pinned file. `1` or unset serves the directory's largest valid `.gguf` when the pinned file is absent. |
 | `Q36_CUDA_CHUNK_PREFILL` | `1` | `0`, `1` | `0` processes the prompt one token at a time instead of in chunks (specialist `QwenResidentStep`). The shared `LoopStep` route chunks every prefill and refuses an explicit `0` at start, naming `FIFI_Q36_SHARED_STEP=0`. |
-| `Q36_CUDA_CHUNK_ROWS` | `1024` | `16`, `128`, `512`, `1024`, `2048` | Largest prompt chunk for the `q8` cache when chunking is on (specialist `QwenResidentStep`). The shared `LoopStep` route takes pieces of 1024 rows: an explicit `1024` is accepted and every other value is refused at start. |
+| `Q36_CUDA_CHUNK_ROWS` | `1024` | `16`, `128`, `512`, `1024`, `2048` | Prompt chunk size in rows on both shared `LoopStep` and specialist `QwenResidentStep` (`piece_rows * hidden <= 4,194,304`). |
 | `Q36_CUDA_PINNED_PREFIX` | on | only `1` is on | Any other value keeps saved prefixes in pageable host memory and turns off the GPU copy. |
 | `Q36_CUDA_PINNED_PREFIX_BYTES` | smaller of 9 slots and half of available host memory | byte count | Size of the pinned host pool for saved prefixes (up to 8 retained prefixes). `0` keeps none. |
 | `Q36_CUDA_PAGED_DEVICE_FIRST` | `0` | `0`, `1` | With `kv_offload_host_bytes`: keep as much of the KV cache on the GPU as fits after a 1 GiB reserve. |

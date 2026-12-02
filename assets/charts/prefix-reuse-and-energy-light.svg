@@ -1,113 +1,102 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 415" width="920" height="415" role="img" aria-label="NVMe Prefix Persistence &amp; Steady-State GPU Energy Efficiency (RTX 3090)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Prefix Reuse, NVMe Restart, and Multi-Stream Concurrency Tradeoffs on RTX 3090">
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
-    .title { font-size: 17px; font-weight: 700; fill: #0F172A; }
-    .subtitle { font-size: 12px; fill: #64748B; }
-    .panel-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
-    .panel-sub { font-size: 11px; fill: #64748B; }
-    .axis { font-size: 11px; fill: #64748B; }
-    .cat { font-size: 11.5px; font-weight: 600; fill: #334155; }
+    .title { font-size: 16.5px; font-weight: 700; fill: #0F172A; }
+    .subtitle { font-size: 11.5px; fill: #475569; }
+    .panel-title { font-size: 13px; font-weight: 700; fill: #0F172A; }
+    .panel-sub { font-size: 10.8px; fill: #64748B; }
+    .axis { font-size: 10.5px; fill: #64748B; }
+    .cat { font-size: 11.5px; font-weight: 600; fill: #1E293B; }
     .val { font-size: 11px; font-weight: 700; fill: #0F172A; }
-    .val-muted { font-size: 10.5px; font-weight: 600; fill: #64748B; }
-    .badge { font-size: 10.5px; font-weight: 700; fill: #047857; }
-    .legend { font-size: 11px; fill: #334155; }
-    .foot { font-size: 10.5px; fill: #64748B; }
+    .val-muted { font-size: 10.5px; font-weight: 600; fill: #475569; }
+    .legend { font-size: 10.8px; fill: #1E293B; }
+    .foot { font-size: 10.3px; fill: #64748B; }
   </style>
-  <rect x="0.5" y="0.5" width="919" height="414" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
-  <text x="26" y="32" class="title">NVMe Prefix Persistence &amp; Steady-State GPU Energy Efficiency (RTX 3090)</text>
-  <text x="26" y="50" class="subtitle">Cold-restart NVMe restore TTFT vs cold prefill (left) and steady-state serving efficiency at 325 W cap (right)</text>
-  <rect x="20" y="66" width="430" height="309" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
-  <rect x="470" y="66" width="430" height="309" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
-  <text x="36" y="88" class="panel-title">Cold Prefill vs NVMe Prefix Restore (TTFT, s)</text>
-  <text x="36" y="103" class="panel-sub">Lower is better · Qwen3.6-35B-A3B Q4_K_M, exact greedy parity</text>
-  <rect x="36" y="114" width="10" height="10" rx="2" fill="#94A3B8"/>
-  <text x="50" y="123" class="legend">Cold prefill</text>
-  <rect x="140" y="114" width="10" height="10" rx="2" fill="#0F766E"/>
-  <text x="154" y="123" class="legend">NVMe restart restore</text>
-  <text x="36" y="159" class="cat">33K prompt</text>
-  <text x="36" y="173" class="axis">OS cache evicted</text>
-  <rect x="136" y="148" width="214" height="13" rx="3" fill="#EEF2F6"/>
-  <rect x="136" y="148" width="35.6" height="13" rx="3" fill="#94A3B8"/>
-  <text x="177.6" y="158.5" class="val-muted">8.31 s</text>
-  <rect x="136" y="166" width="214" height="14" rx="3" fill="#EEF2F6"/>
-  <rect x="136" y="166" width="5.0" height="14" rx="3" fill="#0F766E"/>
-  <text x="147.0" y="177" class="val">0.82 s</text>
-  <rect x="348.4" y="165.5" width="87.6" height="16" rx="8" fill="#D1FAE5"/><text x="392.2" y="177.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#047857">10.1x faster</text>
-  <text x="36" y="218" class="cat">67K prompt</text>
-  <text x="36" y="232" class="axis">OS cache evicted</text>
-  <rect x="136" y="207" width="214" height="13" rx="3" fill="#EEF2F6"/>
-  <rect x="136" y="207" width="86.9" height="13" rx="3" fill="#94A3B8"/>
-  <text x="228.9" y="217.5" class="val-muted">20.31 s</text>
-  <rect x="136" y="225" width="214" height="14" rx="3" fill="#EEF2F6"/>
-  <rect x="136" y="225" width="5.8" height="14" rx="3" fill="#0F766E"/>
-  <text x="147.8" y="236" class="val">1.36 s</text>
-  <rect x="348.4" y="224.5" width="87.6" height="16" rx="8" fill="#D1FAE5"/><text x="392.2" y="236.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#047857">14.9x faster</text>
-  <text x="36" y="277" class="cat">128K prompt</text>
-  <text x="36" y="291" class="axis">restart reuse</text>
-  <rect x="136" y="266" width="214" height="13" rx="3" fill="#EEF2F6"/>
-  <rect x="136" y="266" width="202.0" height="13" rx="3" fill="#94A3B8"/>
-  <text x="344.0" y="276.5" class="val-muted">47.20 s</text>
-  <rect x="136" y="284" width="214" height="14" rx="3" fill="#EEF2F6"/>
-  <rect x="136" y="284" width="5.6" height="14" rx="3" fill="#0F766E"/>
-  <text x="147.6" y="295" class="val">1.31 s</text>
-  <rect x="348.4" y="283.5" width="87.6" height="16" rx="8" fill="#D1FAE5"/><text x="392.2" y="295.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#047857">36.0x faster</text>
-  <rect x="34" y="330" width="402" height="34" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>
-  <text x="44" y="345" class="val">100-turn + 16-subagent coding session (29 Nov):</text>
-  <text x="44" y="358" class="foot">95.9% prefix reuse (950.6K / 991.1K tokens) · 0 errors · 18.6 GiB VRAM reclaimed</text>
-  <text x="486" y="88" class="panel-title">Steady-State Decode Efficiency (tok/J)</text>
-  <text x="486" y="103" class="panel-sub">Higher is better · RTX 3090 at 325 W cap (29 Nov)</text>
-  <rect x="486" y="114" width="10" height="10" rx="2" fill="#0F766E"/>
-  <text x="500" y="123" class="legend">4K depth</text>
-  <rect x="572" y="114" width="10" height="10" rx="2" fill="#2563EB"/>
-  <text x="586" y="123" class="legend">32K depth</text>
-  <text x="886" y="123" text-anchor="end" class="axis">4K decode tok/s</text>
-  <text x="486" y="154" class="cat">Qwen3.6 Q4_K_M</text>
-  <rect x="604" y="142" width="178" height="10" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="142" width="159.9" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="768.9" y="150.5" class="val">0.557</text>
-  <rect x="604" y="155" width="178" height="9" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="155" width="132.6" height="9" rx="2.5" fill="#2563EB"/>
-  <text x="741.6" y="163" class="val-muted">0.462</text>
-  <text x="886" y="156" text-anchor="end" class="axis">172.1 tok/s</text>
-  <text x="486" y="191" class="cat">Qwen3.6 IQ3_XXS</text>
-  <rect x="604" y="179" width="178" height="10" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="179" width="147.9" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="756.9" y="187.5" class="val">0.515</text>
-  <rect x="604" y="192" width="178" height="9" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="192" width="134.9" height="9" rx="2.5" fill="#2563EB"/>
-  <text x="743.9" y="200" class="val-muted">0.470</text>
-  <text x="886" y="193" text-anchor="end" class="axis">165.8 tok/s</text>
-  <text x="486" y="228" class="cat">Qwen3.6 IQ4_XS</text>
-  <rect x="604" y="216" width="178" height="10" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="216" width="135.2" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="744.2" y="224.5" class="val">0.471</text>
-  <rect x="604" y="229" width="178" height="9" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="229" width="122.3" height="9" rx="2.5" fill="#2563EB"/>
-  <text x="731.3" y="237" class="val-muted">0.426</text>
-  <text x="886" y="230" text-anchor="end" class="axis">149.1 tok/s</text>
-  <text x="486" y="265" class="cat">Bolt E4B Q4_K_pure</text>
-  <rect x="604" y="253" width="178" height="10" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="253" width="79.8" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="688.8" y="261.5" class="val">0.278</text>
-  <rect x="604" y="266" width="178" height="9" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="266" width="38.8" height="9" rx="2.5" fill="#2563EB"/>
-  <text x="647.8" y="274" class="val-muted">0.135</text>
-  <text x="886" y="267" text-anchor="end" class="axis">89.4 tok/s</text>
-  <text x="486" y="302" class="cat">Bolt E4B Q4_K_M</text>
-  <rect x="604" y="290" width="178" height="10" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="290" width="75.8" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="684.8" y="298.5" class="val">0.264</text>
-  <rect x="604" y="303" width="178" height="9" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="303" width="38.2" height="9" rx="2.5" fill="#2563EB"/>
-  <text x="647.2" y="311" class="val-muted">0.133</text>
-  <text x="886" y="304" text-anchor="end" class="axis">85.1 tok/s</text>
-  <text x="486" y="339" class="cat">Bolt E4B Q8_0</text>
-  <rect x="604" y="327" width="178" height="10" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="327" width="65.7" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="674.7" y="335.5" class="val">0.229</text>
-  <rect x="604" y="340" width="178" height="9" rx="2.5" fill="#EEF2F6"/>
-  <rect x="604" y="340" width="36.2" height="9" rx="2.5" fill="#2563EB"/>
-  <text x="645.2" y="348" class="val-muted">0.126</text>
-  <text x="886" y="341" text-anchor="end" class="axis">73.8 tok/s</text>
-  <text x="26" y="397" class="foot">Sources: 29 Nov RTX 3090. Left: async NVMe restore (33K/67K) and restart reuse (128K). Right: 325 W power sweep (4K Qwen3.6 Q4_K_M prefill: 43.9 mJ/tok).</text>
+  <rect x="0.5" y="0.5" width="919" height="429" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="26" y="31" class="title">Stateful Prefix Reuse, NVMe Restart &amp; Concurrency Tradeoffs (RTX 3090)</text>
+  <text x="26" y="49" class="subtitle">Sub-second stateful restore across turns &amp; restarts (left) vs 8-stream batching tradeoffs against llama.cpp (right)</text>
+  <rect x="20" y="64" width="430" height="326" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <rect x="470" y="64" width="430" height="326" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="36" y="86" class="panel-title">Follow-Up &amp; Restart Time to First Token (s)</text>
+  <text x="36" y="101" class="panel-sub">Lower is better · exact greedy parity with cold prefill</text>
+  <rect x="36" y="112" width="10" height="10" rx="2" fill="#64748B"/>
+  <text x="50" y="121" class="legend">Cold prefill</text>
+  <rect x="132" y="112" width="10" height="10" rx="2" fill="#D97706"/>
+  <text x="146" y="121" class="legend">llama.cpp warm</text>
+  <rect x="250" y="112" width="10" height="10" rx="2" fill="#2563EB"/>
+  <text x="264" y="121" class="legend">fifi NVMe</text>
+  <rect x="334" y="112" width="10" height="10" rx="2" fill="#0F766E"/>
+  <text x="348" y="121" class="legend">fifi warm RAM</text>
+  <text x="36" y="150" class="cat">Qwen3.6 32K</text>
+  <text x="36" y="164" class="axis">Turn 2 / restart</text>
+  <rect x="140.0" y="140.0" width="200.0" height="11" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="140.0" width="184.7" height="11" rx="2.5" fill="#64748B"/>
+  <text x="330.7" y="149.2" class="val-muted">8.31 s (cold)</text>
+  <rect x="140.0" y="155.0" width="200.0" height="11" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="155.0" width="87.8" height="11" rx="2.5" fill="#D97706"/>
+  <text x="233.8" y="164.2" class="val-muted">3.95 s (llama.cpp)</text>
+  <rect x="140.0" y="170.0" width="200.0" height="11" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="170.0" width="18.2" height="11" rx="2.5" fill="#2563EB"/>
+  <text x="164.2" y="179.2" class="val">0.82 s (NVMe cold)</text>
+  <rect x="140.0" y="185.0" width="200.0" height="11" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="185.0" width="3.0" height="11" rx="2.5" fill="#0F766E"/>
+  <text x="149.0" y="194.2" class="val">0.08 s (warm RAM)</text>
+  <text x="36" y="226" class="cat">Qwen3.6 128K</text>
+  <text x="36" y="240" class="axis">process restart</text>
+  <rect x="140.0" y="216.0" width="200.0" height="12" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="216.0" width="188.8" height="12" rx="2.5" fill="#64748B"/>
+  <text x="334.8" y="225.5" class="val-muted">47.20 s (cold)</text>
+  <rect x="140.0" y="232.0" width="200.0" height="12" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="232.0" width="5.2" height="12" rx="2.5" fill="#2563EB"/>
+  <text x="151.2" y="241.5" class="val">1.31 s (NVMe, 36x)</text>
+  <text x="36" y="284" class="cat">Raon-1 144K</text>
+  <text x="36" y="298" class="axis">MLA + DeltaNet</text>
+  <rect x="140.0" y="274.0" width="200.0" height="12" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="274.0" width="187.0" height="12" rx="2.5" fill="#64748B"/>
+  <text x="333.0" y="283.5" class="val-muted">67.31 s (cold)</text>
+  <rect x="140.0" y="290.0" width="200.0" height="12" rx="2.5" fill="#E2E8F0"/>
+  <rect x="140.0" y="290.0" width="4.0" height="12" rx="2.5" fill="#0F766E"/>
+  <text x="150.0" y="299.5" class="val">0.57 s (warm, 118x)</text>
+  <rect x="34" y="344" width="402" height="36" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="44" y="359" class="val">100-turn + 16-subagent coding session (Qwen3.6, RTX 3090):</text>
+  <text x="44" y="372" class="foot">95.9% tokens reused (950.6K / 991.1K) · 18.6 GiB VRAM reclaimed · 22x lower 32K Turn-2 J</text>
+  <text x="486" y="86" class="panel-title">8-Stream Concurrency Tradeoffs vs llama.cpp</text>
+  <text x="486" y="101" class="panel-sub">Qwen3.6 Q4_K_M · 8 concurrent 2K-token requests on RTX 3090</text>
+  <rect x="486" y="112" width="10" height="10" rx="2" fill="#0F766E"/>
+  <text x="500" y="121" class="legend">fifi (deterministic pooled step)</text>
+  <rect x="690" y="112" width="10" height="10" rx="2" fill="#D97706"/>
+  <text x="704" y="121" class="legend">llama.cpp (continuous batching)</text>
+  <text x="486" y="150" class="cat">1. Median Time to First Token at c=8 (lower is better)</text>
+  <rect x="801.0" y="137.5" width="86.0" height="16" rx="8" fill="#D1FAE5"/><text x="844.0" y="149.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#065F46">fifi 2.1x faster</text>
+  <text x="576.0" y="169.5" text-anchor="end" class="axis">fifi</text>
+  <rect x="584.0" y="160.0" width="176.0" height="12" rx="3" fill="#E2E8F0"/>
+  <rect x="584.0" y="160.0" width="76.0" height="12" rx="3" fill="#0F766E"/>
+  <text x="666.0" y="169.8" class="val">1.64 s</text>
+  <text x="576.0" y="188.5" text-anchor="end" class="axis">llama.cpp</text>
+  <rect x="584.0" y="179.0" width="176.0" height="12" rx="3" fill="#E2E8F0"/>
+  <rect x="584.0" y="179.0" width="159.8" height="12" rx="3" fill="#D97706"/>
+  <text x="749.8" y="188.8" class="val-muted">3.45 s</text>
+  <text x="486" y="220" class="cat">2. Bit-Identical Greedy Match vs Solo c=1</text>
+  <rect x="801.0" y="207.5" width="86.0" height="16" rx="8" fill="#D1FAE5"/><text x="844.0" y="219.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#065F46">100% exact</text>
+  <text x="576.0" y="239.5" text-anchor="end" class="axis">fifi</text>
+  <rect x="584.0" y="230.0" width="176.0" height="12" rx="3" fill="#E2E8F0"/>
+  <rect x="584.0" y="230.0" width="176.0" height="12" rx="3" fill="#0F766E"/>
+  <text x="766.0" y="239.8" class="val">16 / 16 streams</text>
+  <text x="576.0" y="258.5" text-anchor="end" class="axis">llama.cpp</text>
+  <rect x="584.0" y="249.0" width="176.0" height="12" rx="3" fill="#E2E8F0"/>
+  <text x="590.0" y="258.8" class="val-muted">0 / 16 (batch drift)</text>
+  <text x="486" y="290" class="cat">3. Aggregate Decode Throughput at c=8 (higher is better)</text>
+  <rect x="790.0" y="277.5" width="96.0" height="16" rx="8" fill="#FEF3C7"/><text x="838.0" y="289.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#92400E">llama.cpp 1.76x</text>
+  <text x="576.0" y="309.5" text-anchor="end" class="axis">llama.cpp</text>
+  <rect x="584.0" y="300.0" width="176.0" height="12" rx="3" fill="#E2E8F0"/>
+  <rect x="584.0" y="300.0" width="162.6" height="12" rx="3" fill="#D97706"/>
+  <text x="752.6" y="309.8" class="val">231 tok/s</text>
+  <text x="576.0" y="328.5" text-anchor="end" class="axis">fifi</text>
+  <rect x="584.0" y="319.0" width="176.0" height="12" rx="3" fill="#E2E8F0"/>
+  <rect x="584.0" y="319.0" width="92.2" height="12" rx="3" fill="#0F766E"/>
+  <text x="682.2" y="328.8" class="val-muted">131 tok/s</text>
+  <rect x="484" y="344" width="402" height="36" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="494" y="359" class="val">Why llama.cpp wins c=8 decode: grouped MoE batching</text>
+  <text x="494" y="372" class="foot">fifi steps 1–8 sequences without grouped expert GEMM, trading throughput for exact parity</text>
+  <text x="26" y="412" class="foot">Sources: RTX 3090 (24 GB). Left: 28 Nov–2 Dec warm RAM &amp; NVMe page-cache-evicted restores. Right: 28 Nov 2-pass concurrency suite (2,000-tok prompts).</text>
 </svg>

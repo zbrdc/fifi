@@ -4,23 +4,34 @@ Use these commands to diagnose why fifi will not run, before or after a failure.
 None loads model weights, starts a server, or touches the network.
 
 ```text
-enginesrv doctor [--config <path>] [--json] [--bundle <file>]
+enginesrv doctor [--config <path>] [--json | --bundle <file>]
 enginesrv check <model_dir-or-gguf> [--tokenizer-dir <dir>] [--family <name>]
                  [--context <tokens>] [--kv <f32|bf16|q8>] [--json]
+enginesrv config validate <path>
 enginesrv config effective <path> [--json]
+enginesrv --check-config [--config] <path>
 ```
 
 - `doctor` — what this build can serve on this machine: compiled backends,
   CUDA device and free VRAM, host RAM and threads. With `--config`, it also
-  checks that file.
+  checks that file (`--json` and `--bundle` are mutually exclusive).
 - `check` — a model directory or one `.gguf` file: compatibility verdict,
   the checks behind it, and a memory estimate where supported. An explicit
   file excludes other weight files in the directory. It takes its tokenizer
   and geometry from its own header. A directory reads side files only
   when `--tokenizer-dir` names it. For Qwen3.6 CUDA, the weight check names the
   selected GGUF and the estimate uses its byte count. Exit 0 when servable.
+- `config validate` — parses a JSON configuration file and checks that its
+  engine directories exist (without requiring the API key environment variable
+  to be set in the current shell).
 - `config effective` — the resolved configuration with the origin of every
-  value (config file, environment, family default, or compiled default).
+  value (`config file`, `environment`, `derived`, `default`, or
+  `ignored on this backend`).
+- `--check-config` — full startup preflight check: validates JSON syntax,
+  schema bounds, loopback listen address, `api_key_env` and `tenant_keys_env`
+  presence in the environment, `web_dir/index.html`, and filesystem paths,
+  printing a `PreflightSummary` JSON object and exiting `0` without touching
+  GPUs or binding a port.
 
 ## The support bundle
 
@@ -83,7 +94,7 @@ A trimmed sample (schema `fifi-diagnostic-bundle/1`, synthetic values):
       "family": "qwen3_6_35b_a3b",
       "model_dir": "~/models/qwen36",
       "preflight": {
-        "verdict": "qualified",
+        "verdict": "ready",
         "checks": [
           {"name": "gguf header", "status": "pass", "detail": "model.gguf: 32 B"},
           {"name": "backend", "status": "pass", "detail": "cuda"}
@@ -91,8 +102,8 @@ A trimmed sample (schema `fifi-diagnostic-bundle/1`, synthetic values):
         "next_step": "start the engine"
       },
       "effective_settings": [
-        {"key": "kv_dtype", "value": "q8", "origin": "config"},
-        {"key": "context_limit", "value": "32768", "origin": "family default"}
+        {"key": "kv_dtype", "value": "q8", "origin": "config file"},
+        {"key": "context_limit", "value": "32768", "origin": "default"}
       ]
     }
   ],

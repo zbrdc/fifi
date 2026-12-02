@@ -51,6 +51,7 @@ The checkpoint is 22.6 GB.
 
 Send requests with `"model": "flint"`.
 The context limit is 32,768 tokens. To use less memory, set `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192` before starting.
+Experimental conversation prefix reuse can be enabled with `"prefix_reuse": true` and `FIFI_FLINT_PREFIX_REUSE=1` (with optional `kv_cache` incremental `PageChunk` disk persistence).
 
 ## On an NVIDIA GPU
 

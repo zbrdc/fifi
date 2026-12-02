@@ -2,88 +2,73 @@
 
 | `family` | Model | Apple Silicon | NVIDIA CUDA | Checkpoint |
 | --- | --- | --- | --- | --- |
-| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | yes | yes | MLX: `mlx-community/Qwen3.6-35B-A3B-4bit`. CUDA: `Qwen3.6-35B-A3B-Q4_K_M.gguf` from `ggml-org/Qwen3.6-35B-A3B-GGUF`. CUDA serves only the GGUF format for this model. |
-| `flint` | Flint, 39.8B total, 2.5B active | yes | no | `RecursiveSI/flint-int4`. |
-| `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | no | yes, greedy only | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` at revision `8a115b9d`. |
-| `qwen3_8_flash_next` | Qwen3.8-Flash-Next | in the source tree | opt-in | Not validated end to end. A `native-cuda` Linux build serves it on the card unless `flash_next.cuda_decode` is false. |
-| `qwen3_8_27b_dense` | Qwen3.8-27B | in the source tree | no | Not validated end to end. |
-| `gemma4` | Nemotron Bolt E4B | no | Bolt E4B only | The Bolt E4B Q8_0 GGUF or a K-quant conversion of it. The loader detects a bare weights file from `general.architecture` = `gemma4`. Other Gemma4 checkpoints do not serve. |
-| `inkling2_mini` | Inkling 2 Mini | experimental, opt-in | no | [Official NVFP4 and MXFP8 safetensors](../how-to/inkling.md), or a text GGUF (mainline `inkling2_loop` or older `inkling2` layout) |
-| `inkling2_loop` | Inkling 2 Mini | CPU | yes | Native ModelOpt safetensors and tokenizer files from the [pinned release](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/ed40e7da625f594fc9c4990f5f66be24873c22d7). |
-| `sensenova` | SenseNova-Loop-9B (text) | CPU only | opt-in | Experimental host path for [SenseNova-Loop-9B GGUF](https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF). |
-| `raon1` | Raon-1-mini-preview, 28.8B total, 4.3B active | no | experimental | `raon-1-mini-preview-Q4_K_M.gguf` from `KRAFTON/Raon-1-mini-preview-gguf`. The loader reads the tokenizer and chat template from the GGUF file, so the directory needs no tokenizer files. |
-| `fake` | none | yes | yes | Test engine. Replies with fixed text. |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | **yes** (native Metal GGUF default-on on M4 Max; MLX 4-bit elsewhere) | **yes** (GGUF) | Metal / CUDA GGUF: `Qwen3.6-35B-A3B-Q4_K_M.gguf` (or `UD-IQ4_XS` / `UD-IQ3_XXS`) from `ggml-org/Qwen3.6-35B-A3B-GGUF`. MLX: `mlx-community/Qwen3.6-35B-A3B-4bit`. CUDA refuses `exl3` for this family. |
+| `inkling2_mini` | Inkling 2 Mini | **yes** (native Metal safetensors default-on on M4 Max `<= 256K`; MLX fallback & GGUF) | no (use `inkling2_loop`) | [Official mixed NVFP4/MXFP8 safetensors](../how-to/inkling.md) (`thinkingmachines/Inkling-2-Mini` rev `ed40e7da`), or text GGUF (`inkling2_loop` / `inkling2` layout on MLX). |
+| `inkling2_loop` | Inkling 2 Mini | CPU | **yes** | Pinned safetensors release (`ed40e7da`) or text GGUF with `--config` (see [Run Inkling 2 Mini on CPU or CUDA](../how-to/inkling-loop.md)). |
+| `raon1` | Raon-1-mini-preview, 28.8B total, 4.3B active (MLA + DeltaNet) | no | **yes** (qualified on Ampere+) | `raon-1-mini-preview-Q4_K_M.gguf` from `KRAFTON/Raon-1-mini-preview-gguf`. Reads embedded tokenizer and chat template from the GGUF header. |
+| `gemma4` | Nemotron Bolt E4B | no | **yes** (Bolt E4B only) | Bolt E4B `Q8_0` GGUF or a K-quant conversion of it (`general.architecture` = `gemma4`). Other Gemma 4 checkpoints do not serve yet. |
+| `mellum2_1` | JetBrains Mellum 2.1, 12B total, 2.5B active | **yes** (native Metal GGUF default-on on M4 Max `<= 32K`) | no | `Mellum-2.1-12B-A2.5B-Thinking-Q8_0.gguf` (`general.architecture` = `mellum`) via `--config` on `--features native-metal`. |
+| `flint` | Flint, 39.8B total, 2.5B active | **yes** (MLX) | no | `RecursiveSI/flint-int4` (revision `3b93f905`). |
+| `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | CPU reference | **yes, greedy only** | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (revision `8a115b9d`). |
+| `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (EXL3; GGUF opt-in) | EXL3 pack (`cuda_decode: true` default on Linux CUDA) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
+| `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
+| `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |
+| `fake` | Deterministic test fixture | yes | yes | Built-in echo engine; loads no weights. |
 
-"Pilot" means the model serves short contexts and its long-context quality is not measured. "Experimental" and "opt-in" paths are not validated end to end.
+See [Current status](../explanation/status.md) for qualification states (`merged`, `measured`, `qualified`, `enabled by default`) and [Serve a model without a config file](../how-to/serve-a-model.md) for CLI auto-detection rules.
 
-See [Serve a model without a config file](../how-to/serve-a-model.md) for starting a model from a path or a name.
-
-A model path that holds only the GGUF weights file starts from its `general.architecture` metadata: `qwen35moe` selects the Qwen3.6 family and `gemma4` selects Bolt E4B. Startup refuses other known architectures with a note: `sensenova_loop` (pass `--family sensenova`), `qwen4exp`, `nemotron_h_moe`, `dflash` and `clip`. A `raon1` weights file serves as the table above describes.
-
-On CUDA, any `.gguf` conversion of Qwen3.6-35B-A3B in `model_dir` serves. When there are several, the loader picks the largest (`Q36_ALLOW_UNPINNED_GGUF=0` serves only the pinned file). The strict open (architecture metadata and full tensor set) is the gate. The pinned Q4_K_M file stays the qualified checkpoint and wins whenever it is present.
-
-For CUDA GGUF, `qwen36.gguf_sha256` binds startup to an expected full-file digest, including an alternate checkpoint admitted by that switch.
-See [content pinning](configuration.md#gguf-content-pinning-cuda).
-A content pin does not qualify another quantization or checkpoint for quality.
+On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35B-A3B` in `model_dir` serves (`Q36_ALLOW_UNPINNED_GGUF=0` restricts startup to the pinned `Q4_K_M` file). When multiple `.gguf` files exist in a directory, the loader picks the pinned `Q4_K_M` file if present, else the largest valid file. To bind CUDA startup to an exact SHA-256 file digest, set [`qwen36.gguf_sha256`](configuration.md#gguf-content-pinning-cuda).
 
 ## SenseNova-Loop
 
-With `ENGINESRV_API_KEY` set, run:
+With `ENGINESRV_API_KEY` set (or using auto-generated `loopback-key`), run:
 
 ```sh
 enginesrv serve --model /path/to/SenseNova-Loop-9B-Q4_K_M.gguf --family sensenova
 ```
 
-The experimental CPU path serves text with a 4,096-token context. It uses the selected
-GGUF's embedded tokenizer and chat template. Leave `--tokenizer-dir` unset. In a JSON
-config, set it to the same path as `model_dir`. Set `"x-thinking": "off"` in a chat
-request to disable thinking. This path does not use a GPU, vision inputs, MTP draft
-decoding, or context and KV overrides.
-
-On a `native-cuda` Linux build, `FIFI_SENSENOVA_CUDA=1` serves the same checkpoint from the
-card instead. This path is opt-in and not validated end to end.
-
-## Inkling 2 Mini
-
-Inkling 2 Mini serves on Apple Silicon (`inkling2_mini`, see [Run Inkling 2 Mini on a Mac](../how-to/inkling.md)). It also serves on one CUDA device or the CPU (`inkling2_loop`, see [Run Inkling 2 Mini on CPU or CUDA](../how-to/inkling-loop.md)).
+Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text up to `4,096` tokens using the GGUF's embedded tokenizer and chat template. On a `native-cuda` Linux build, `FIFI_SENSENOVA_CUDA=1` serves from one GPU up to the checkpoint's trained context (admitted against free VRAM).
 
 ## Tokenizer files
 
-A `raon1` engine reads its tokenizer and chat template from the GGUF file instead.
-Every other engine reads `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` and `generation_config.json` from its `tokenizer_dir`.
-For Qwen3.6, Flint and Nemotron, startup compares the files with the SHA-256 hashes of the tested release and refuses others.
-For Qwen3.6 CUDA, use the tokenizer files from `mlx-community/Qwen3.6-35B-A3B-4bit` with the GGUF file. The other validated checkpoints listed above include matching files.
+- **Embedded GGUF tokenizers**: `raon1`, `sensenova`, `mellum2_1`, `gemma4`, and any GGUF engine entry whose `tokenizer_dir` is omitted read vocabulary and chat-template metadata directly from the `.gguf` header.
+- **Directory tokenizers**: When `tokenizer_dir` points to a directory, startup reads `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, and `generation_config.json`. For Qwen3.6, Flint, and Nemotron 3.5 Super, explicit directory tokenizers are verified against the SHA-256 digests of the tested release (`mlx-community/Qwen3.6-35B-A3B-4bit` matches Qwen3.6).
 
 ## Weight formats
 
 | Format | Used by |
 | --- | --- |
-| MLX affine-quantized safetensors (quantization in `config.json`) | Qwen3.6, Qwen3.8-27B and Flint on Apple Silicon |
-| GGUF with F16, Q4_K, Q5_0, Q6_K and Q8_0 tensors | Qwen3.6 on CUDA |
-| GGUF Q8_0, and K-quant conversions of it | Bolt E4B on CUDA |
-| GGUF, matrices dequantized on demand | SenseNova-Loop on CPU (the published Q4_K_M file) |
-| GGUF, mainline `inkling2_loop` or older `inkling2` layout | Inkling 2 Mini on Apple Silicon, and on CPU or CUDA with family `inkling2_loop` |
-| NVFP4 safetensors | Nemotron 3.5 Super |
-| Mixed NVFP4 and MXFP8 safetensors | Inkling 2 Mini on Apple Silicon |
+| GGUF (`F16`, `BF16`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1`–`IQ4`) | Qwen3.6 (CUDA & Apple Silicon Metal), Raon-1 (CUDA), Mellum 2.1 (Metal), SenseNova-Loop (CPU & CUDA), Inkling 2 Mini (CUDA, CPU, & MLX), Bolt E4B (`Q8_0` & K-quants on CUDA) |
+| MLX affine-quantized safetensors (`config.json` quantization) | Qwen3.6, Qwen3.8-27B, Qwen3.8-Flash-Next, and Flint on Apple Silicon MLX |
+| EXL3 safetensors | Qwen3.8-Flash-Next on CUDA |
+| NVFP4 safetensors | Nemotron 3.5 Super (CUDA & CPU) |
+| Mixed NVFP4 and MXFP8 safetensors | Inkling 2 Mini on Apple Silicon (Metal & MLX), CUDA, and CPU |
 
 ## Context limits
 
-| Model and backend | Default | Largest |
-| --- | ---: | ---: |
-| Qwen3.6, Apple Silicon | 262,144 | 262,144 tested on a 36 GB Mac |
-| Qwen3.6, CUDA | 32,768 | 262,144 tested on a 24 GB RTX 3090 |
-| Flint, Apple Silicon | 32,768 | 32,768 |
-| Nemotron 3.5 Super | set in config | |
-| SenseNova-Loop, CPU | the GGUF's declared context, capped at 4,096 | 4,096 |
-| Inkling 2 Mini, Apple Silicon | 1,024 | Configurable up to the model limit of 1,048,576, subject to admission |
+| Model and backend | Default when unset | Maximum supported |
+| --- | ---: | --- |
+| Qwen3.6, CUDA | Auto-sized from free VRAM (up to 262,144; fallback 32,768) | `262,144` (`524,288`–`1,048,576` opt-in with `FIFI_STEP_YARN_FACTOR`) |
+| Qwen3.6, Apple Silicon (Metal) | `32,768` | `262,144` default-on on M4 Max (`524,288`–`1,048,576` opt-in with `FIFI_STEP_YARN_FACTOR`) |
+| Qwen3.6, Apple Silicon (MLX) | `262,144` (shrunk to host budget) | `262,144` |
+| Inkling 2 Mini, Apple Silicon (`inkling2_mini`) | `1,024` | `262,144` default-on Metal ceiling on M4 Max; configurable up to `1,048,576` subject to admission (`512K` Metal uses opt-in Int8 global KV) |
+| Inkling 2 Mini, CUDA / CPU (`inkling2_loop`) | Auto-planned on CUDA; `8,192` on CPU / DSpark | `1,048,576` (memory-planned; progressive physical KV starts at `16,384` on partial-fit GPUs) |
+| Raon-1-mini, CUDA | Auto-sized from free VRAM | `262,144` (`524,288` opt-in via `FIFI_RAON_MAX_CONTEXT`) |
+| Bolt E4B (`gemma4`), CUDA | Auto-sized from free VRAM | `131,072` (`65,536` typical on 24 GB) |
+| Mellum 2.1 (`mellum2_1`), Apple Silicon (Metal) | `32,768` | `32,768` default-on on M4 Max (`131,072` max with `FIFI_MELLUM_METAL=1`) |
+| Flint, Apple Silicon (MLX) | `32,768` | `32,768` (`8,192` via `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192`) |
+| Qwen3.8-Flash-Next, CUDA / MLX | Auto-planned on CUDA (`>= 4,096`); `262,144` on MLX | `262,144` |
+| Nemotron 3.5 Super, CUDA / CPU | Required in `nemotron.context_limit` | `262,144` trained |
+| SenseNova-Loop, CPU / CUDA | `4,096` (CPU); auto-sized from VRAM (CUDA) | `4,096` (CPU); `262,144` trained (CUDA) |
 
 ## Thinking and reasoning effort
 
-Each engine advertises its exact thinking protocol on `GET /v1/system` under `engines[].capabilities.thinking`.
+Each engine advertises its thinking protocol on `GET /v1/system` under `engines[].capabilities.thinking`.
 
 | Family | Default | Toggleable (`x-thinking` / `enable_thinking`) | Supported `reasoning_effort` values |
 | --- | --- | --- | --- |
 | `qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `sensenova`, `raon1` | `on` | yes | `none`, `high` |
+| `mellum2_1` | `on` | yes | none (`x-thinking` / `enable_thinking` only) |
 | `qwen3_8_flash_next` | `on` | yes | `none`, `low`, `medium`, `high`, `xhigh` |
 | `nemotron35` | `on` | yes | `none`, `medium`, `high` |
 | `gemma4` | `off` | yes | `none`, `high` |
