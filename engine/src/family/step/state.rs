@@ -1464,6 +1464,161 @@ impl AsyncSnapshotImport {
     }
 }
 
+/// Owns the lazily allocated double-buffered pinned snapshot stage, dedicated copy stream, and
+/// handoff fence used by CUDA device steps (`LoopStep`, `Raon1Device`) to overlap snapshot DMA
+/// with compute while preventing concurrent stage aliasing.
+///
+/// Field drop order places GPU fences/streams alongside the pinned stage; callers must declare
+/// `AsyncStageOwner` before `ctx: Rc<CudaContext>` so resources tear down before the context.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct AsyncStageOwner {
+    stage: std::cell::RefCell<Option<SnapshotStage>>,
+    copy_stream: std::cell::RefCell<Option<crate::kernels::cuda::DeviceStream>>,
+    copy_handoff: std::cell::RefCell<Option<crate::kernels::cuda::DeviceEvent>>,
+    busy: std::cell::Cell<bool>,
+    enabled: bool,
+}
+
+#[cfg(feature = "native-cuda")]
+impl AsyncStageOwner {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            stage: std::cell::RefCell::new(None),
+            copy_stream: std::cell::RefCell::new(None),
+            copy_handoff: std::cell::RefCell::new(None),
+            busy: std::cell::Cell::new(false),
+            enabled,
+        }
+    }
+
+    pub(crate) fn with_stage<T>(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        f: impl FnOnce(&mut SnapshotStage) -> Result<T, EngError>,
+    ) -> Option<Result<T, EngError>> {
+        if !self.enabled || self.busy.get() {
+            return None;
+        }
+        let mut slot = self.stage.borrow_mut();
+        if slot.is_none() {
+            match SnapshotStage::new(ctx) {
+                Ok(stage) => *slot = Some(stage),
+                Err(_) => return None,
+            }
+        }
+        slot.as_mut().map(f)
+    }
+
+    pub(crate) fn ensure_ready(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        eligible: bool,
+    ) -> Result<bool, EngError> {
+        if !self.enabled || self.busy.get() || !eligible {
+            return Ok(false);
+        }
+        {
+            let mut stage_slot = self.stage.borrow_mut();
+            if stage_slot.is_none() {
+                match SnapshotStage::new(ctx) {
+                    Ok(stage) => *stage_slot = Some(stage),
+                    Err(_) => return Ok(false),
+                }
+            }
+        }
+        {
+            let mut cs = self.copy_stream.borrow_mut();
+            if cs.is_none() {
+                *cs = Some(ctx.stream()?);
+            }
+        }
+        {
+            let mut ev = self.copy_handoff.borrow_mut();
+            if ev.is_none() {
+                *ev = Some(ctx.event()?);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn begin_part_h2d_restore(
+        &self,
+        part_state: &State,
+        stream: &crate::kernels::cuda::DeviceStream,
+        snap: &StateSnapshot,
+    ) -> Result<AsyncSnapshotImport, EngError> {
+        let imp = part_state.begin_cuda_snapshot_import_async(snap)?;
+        if let (Some(copy_stream), Some(handoff)) = (
+            self.copy_stream.borrow().as_ref(),
+            self.copy_handoff.borrow().as_ref(),
+        ) {
+            stream.record(handoff)?;
+            copy_stream.wait(handoff)?;
+        }
+        self.busy.set(true);
+        Ok(imp)
+    }
+
+    pub(crate) fn step_part_h2d_restore(
+        &self,
+        (part_state, part_fed, part_failed): (&State, &mut usize, &mut bool),
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        imp: &mut AsyncSnapshotImport,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        let cs_ref = self.copy_stream.borrow();
+        let ev_ref = self.copy_handoff.borrow();
+        let mut stage_ref = self.stage.borrow_mut();
+        let (Some(copy_stream), Some(handoff), Some(stage)) =
+            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
+        else {
+            self.busy.set(false);
+            return Err(EngError::BadRequest(
+                "async H2D restore stepped without initialized copy stream or stage".into(),
+            ));
+        };
+        let done = match imp.step(part_state, ctx, copy_stream, stage, max_chunks, blocking) {
+            Ok(done) => done,
+            Err(err) => {
+                imp.abort(part_state, copy_stream, stream, handoff, stage);
+                *part_fed = 0;
+                *part_failed = false;
+                self.busy.set(false);
+                return Err(err);
+            }
+        };
+        if done {
+            copy_stream.record(handoff)?;
+            stream.wait(handoff)?;
+            *part_fed = imp.fed();
+            *part_failed = false;
+            self.busy.set(false);
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn abort_part_h2d_restore(
+        &self,
+        (part_state, part_fed, part_failed): (&State, &mut usize, &mut bool),
+        stream: &crate::kernels::cuda::DeviceStream,
+        imp: &mut AsyncSnapshotImport,
+    ) {
+        let cs_ref = self.copy_stream.borrow();
+        let ev_ref = self.copy_handoff.borrow();
+        let mut stage_ref = self.stage.borrow_mut();
+        if let (Some(copy_stream), Some(handoff), Some(stage)) =
+            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
+        {
+            imp.abort(part_state, copy_stream, stream, handoff, stage);
+        }
+        *part_fed = 0;
+        *part_failed = false;
+        self.busy.set(false);
+    }
+}
+
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 fn push_plane_spans(

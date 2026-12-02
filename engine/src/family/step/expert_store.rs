@@ -39,6 +39,7 @@ use crate::family::step::moe::{
     fused_swiglu_serves_weights, product_q8_bytes, run_router_cuda, run_shared_cuda,
     run_stacks_cuda, run_stacks_down_cuda,
 };
+use crate::family::step::moe_heat_gpu::StepMoeHeat;
 use crate::family::step::recipe::{Forward, Layer};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out, Rows, StepIo, q8};
 use crate::kernels::cuda::prefill::gemm_q::{
@@ -728,6 +729,123 @@ impl CompactedExpertStore {
         demand: MemoryPressureDemand,
     ) -> EvictPlan {
         self.controller.borrow().plan(heat, demand)
+    }
+
+    /// Evaluates `demand` against `store` and `heat`, returning a non-noop plan (and checking VRAM
+    /// feasibility against `fit_ctx` when restoring).
+    pub(crate) fn plan_demand(
+        store: Option<&Self>,
+        heat: Option<&StepMoeHeat>,
+        fit_ctx: Option<&CudaContext>,
+        demand: MemoryPressureDemand,
+    ) -> Option<EvictPlan> {
+        let (store, heat) = (store?, heat?);
+        heat.with_epoch_tracker(|tracker| {
+            let plan = store.plan(tracker, demand);
+            (!plan.is_noop() && fit_ctx.is_none_or(|c| store.can_fit_restore_plan_vram(c, &plan)))
+                .then_some(plan)
+        })
+        .flatten()
+    }
+
+    /// Commits a pre-validated eviction `plan` after caller-side graph invalidation and compute-
+    /// stream sync, returning `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)`.
+    pub(crate) fn apply_reclaim(
+        store: Option<&mut Self>,
+        heat: Option<&StepMoeHeat>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        plan: &EvictPlan,
+        family: &str,
+        pool_free_cells: usize,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        let (Some(store), Some(heat)) = (store, heat) else {
+            return Ok(((0, 0), None));
+        };
+        store.record_graph_invalidation();
+        let Some(applied) =
+            heat.with_epoch_tracker(|tracker| store.apply_plan(ctx, stream, tracker, plan))
+        else {
+            return Ok(((0, 0), None));
+        };
+        let (mig, partial_err) = applied?;
+        let raw_cells_delta = mig
+            .unlocked_cells_after
+            .saturating_sub(mig.unlocked_cells_before);
+        let net_delta = mig
+            .net_reclaimed_after
+            .saturating_sub(mig.net_reclaimed_before);
+        // Clamp unlocked KV cells against actual free VRAM above the runtime reserve floor AND
+        // unallocated cells already promised in `CellPool`, so `CellPool` never double-counts
+        // free VRAM or promises cells that physical VRAM cannot allocate.
+        let kv_per_cell = store.kv_bytes_per_cell().max(1);
+        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let pool_free_bytes = (pool_free_cells as u64).saturating_mul(kv_per_cell);
+        let vram_backed_cells = ctx
+            .memory_info()
+            .ok()
+            .map(|info| {
+                let avail = (info.free as u64)
+                    .saturating_sub(floor)
+                    .saturating_sub(pool_free_bytes);
+                usize::try_from(avail / kv_per_cell).unwrap_or(usize::MAX)
+            })
+            .unwrap_or(raw_cells_delta);
+        let unlocked_delta = raw_cells_delta.min(vram_backed_cells);
+        if mig.evicted_delta > 0 {
+            let rep = store.report();
+            eprintln!(
+                "{family} cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, pcie {:.1} GB/s)",
+                mig.evicted_delta,
+                mig.layers_changed,
+                rep.evicted_experts,
+                rep.total_experts,
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                rep.projected_decode_reload_us_per_tok / 1000.0,
+                rep.observed_pcie_gb_s,
+            );
+        }
+        Ok(((unlocked_delta, net_delta), partial_err))
+    }
+
+    /// Commits a pre-validated slack-restoration `plan` after caller-side graph invalidation and
+    /// compute-stream sync, returning `((cells_to_shrink, restored_bytes), partial_err)`.
+    pub(crate) fn apply_restore(
+        store: Option<&mut Self>,
+        heat: Option<&StepMoeHeat>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        plan: &EvictPlan,
+        family: &str,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        let (Some(store), Some(heat)) = (store, heat) else {
+            return Ok(((0, 0), None));
+        };
+        store.record_graph_invalidation();
+        let Some(applied) =
+            heat.with_epoch_tracker(|tracker| store.apply_plan(ctx, stream, tracker, plan))
+        else {
+            return Ok(((0, 0), None));
+        };
+        let (mig, partial_err) = applied?;
+        let shrink_cells = mig
+            .unlocked_cells_before
+            .saturating_sub(mig.unlocked_cells_after);
+        let restored_bytes = mig
+            .net_reclaimed_before
+            .saturating_sub(mig.net_reclaimed_after);
+        if mig.restored_delta > 0 {
+            let rep = store.report();
+            eprintln!(
+                "{family} cuda: moe_evict restored {} experts across {} layers (remaining {}/{}, net {:.1} MiB, -{shrink_cells} KV cells)",
+                mig.restored_delta,
+                mig.layers_changed,
+                rep.evicted_experts,
+                rep.total_experts,
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        Ok(((shrink_cells, restored_bytes), partial_err))
     }
 
     pub(crate) fn is_mailbox_armed(&self) -> bool {

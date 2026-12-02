@@ -38,7 +38,7 @@ use crate::family::step::recipe::{Forward, Mixer};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
 use crate::family::step::spec_host::VerifySpecState;
-use crate::family::step::state::State;
+use crate::family::step::state::{AsyncStageOwner, State};
 use crate::family::step::tail::Tail;
 use crate::family::step::{attend, delta, keep};
 use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -47,7 +47,7 @@ use crate::kernels::cuda::resident::step_params::{
     OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, ensure_rows,
 };
 use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, NativeWeight,
+    CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight,
 };
 
 use crate::family::qwen::recipe::{Blocks, Model};
@@ -137,18 +137,9 @@ pub(crate) struct LoopStep<'a> {
     window: Option<crate::family::decode_step::window::WindowScratch>,
     /// Scratch f32 k/v row buffers for F16 batched windows when `rows.kv_q8` is absent.
     window_kv_scratch: Option<(DeviceBuffer, DeviceBuffer)>,
-    /// Reusable bounded double-buffered pinned host stage (16 MiB total) for async snapshot DMA
-    /// (lazily allocated on first prefix save/restore unless `FIFI_STEP_PINNED_STAGE=0`).
-    snapshot_stage: std::cell::RefCell<Option<crate::family::step::state::SnapshotStage>>,
-    /// Dedicated CUDA copy stream + handoff event for non-blocking incremental H2D restores
-    /// (lazily created when async disk restoration runs so decode-only paths stay single-stream).
-    copy_stream: std::cell::RefCell<Option<DeviceStream>>,
-    copy_handoff: std::cell::RefCell<Option<DeviceEvent>>,
-    /// True while an incremental copy-stream H2D restore holds `snapshot_stage`, preventing
-    /// concurrent saves from aliasing its pinned slots.
-    snapshot_stage_busy: std::cell::Cell<bool>,
-    /// Whether pinned async staging is enabled (`FIFI_STEP_PINNED_STAGE`, default ON).
-    pinned_stage_enabled: bool,
+    /// Bounded double-buffered pinned host stage, dedicated copy stream, and handoff fence for
+    /// async snapshot DMA (`FIFI_STEP_PINNED_STAGE`, default ON).
+    stage_owner: AsyncStageOwner,
     /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
     dormant: Option<Rc<StepDormantExecutor>>,
     /// RAII session handle for whichever sequence is currently loaded in `self.state`.
@@ -651,11 +642,7 @@ impl<'a> LoopStep<'a> {
             batched_window: sessions::step_batched_window_from_env(),
             window: None,
             window_kv_scratch: None,
-            snapshot_stage: std::cell::RefCell::new(None),
-            copy_stream: std::cell::RefCell::new(None),
-            copy_handoff: std::cell::RefCell::new(None),
-            snapshot_stage_busy: std::cell::Cell::new(false),
-            pinned_stage_enabled: sessions::step_pinned_stage_from_env(),
+            stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),
             dormant,
             active_dormant_session,
             moe_heat,
@@ -1028,11 +1015,13 @@ impl<'a> LoopStep<'a> {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-            return false;
-        };
-        heat.with_epoch_tracker(|tracker| !store.plan(tracker, demand).is_noop())
-            .unwrap_or(false)
+        CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            None,
+            demand,
+        )
+        .is_some()
     }
 
     pub(crate) fn would_restore_on_slack(
@@ -1051,11 +1040,13 @@ impl<'a> LoopStep<'a> {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-            return false;
-        };
-        heat.with_epoch_tracker(|tracker| !store.plan(tracker, demand).is_noop())
-            .unwrap_or(false)
+        CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            None,
+            demand,
+        )
+        .is_some()
     }
 
     /// Drops recorded graphs on this step and advances the expert generation counter so every
@@ -1085,66 +1076,25 @@ impl<'a> LoopStep<'a> {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let plan = {
-            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-                return Ok(((0, 0), None));
-            };
-            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
-        };
-        let Some(plan) = plan.filter(|p| !p.is_noop()) else {
+        let Some(plan) = CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            None,
+            demand,
+        ) else {
             return Ok(((0, 0), None));
         };
         self.invalidate_expert_graphs();
         self.stream.synchronize()?;
-        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
-            return Ok(((0, 0), None));
-        };
-        store.record_graph_invalidation();
-        let Some(applied) =
-            heat.with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
-        else {
-            return Ok(((0, 0), None));
-        };
-        let (mig, partial_err) = applied?;
-        let raw_cells_delta = mig
-            .unlocked_cells_after
-            .saturating_sub(mig.unlocked_cells_before);
-        let net_delta = mig
-            .net_reclaimed_after
-            .saturating_sub(mig.net_reclaimed_before);
-        // Clamp unlocked KV cells against actual free VRAM above the runtime reserve floor AND
-        // unallocated cells already promised in `CellPool`, so `CellPool` never double-counts
-        // free VRAM or promises cells that physical VRAM cannot allocate.
-        let kv_per_cell = store.kv_bytes_per_cell().max(1);
-        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
-        let pool_free_bytes = (pool_free_cells as u64).saturating_mul(kv_per_cell);
-        let vram_backed_cells = self
-            .ctx
-            .memory_info()
-            .ok()
-            .map(|info| {
-                let avail = (info.free as u64)
-                    .saturating_sub(floor)
-                    .saturating_sub(pool_free_bytes);
-                usize::try_from(avail / kv_per_cell).unwrap_or(usize::MAX)
-            })
-            .unwrap_or(raw_cells_delta);
-        let unlocked_delta = raw_cells_delta.min(vram_backed_cells);
-        if mig.evicted_delta > 0 {
-            let rep = store.report();
-            eprintln!(
-                "{} cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, pcie {:.1} GB/s)",
-                self.family,
-                mig.evicted_delta,
-                mig.layers_changed,
-                rep.evicted_experts,
-                rep.total_experts,
-                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                rep.projected_decode_reload_us_per_tok / 1000.0,
-                rep.observed_pcie_gb_s,
-            );
-        }
-        Ok(((unlocked_delta, net_delta), partial_err))
+        CompactedExpertStore::apply_reclaim(
+            self.expert_store.as_mut(),
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &plan,
+            self.family,
+            pool_free_cells,
+        )
     }
 
     /// Runs hysteresis-guarded restoration when idle KV slack returns. Returns
@@ -1154,7 +1104,7 @@ impl<'a> LoopStep<'a> {
         slack_bytes: u64,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        if !self.has_evicted_experts() {
+        if !self.has_evicted_experts() || slack_bytes == 0 {
             return Ok(((0, 0), None));
         }
         let demand = MemoryPressureDemand {
@@ -1165,46 +1115,24 @@ impl<'a> LoopStep<'a> {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let plan = {
-            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-                return Ok(((0, 0), None));
-            };
-            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
-        };
-        let Some(plan) = plan.filter(|p| !p.is_noop()) else {
+        let Some(plan) = CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            None,
+            demand,
+        ) else {
             return Ok(((0, 0), None));
         };
         self.invalidate_expert_graphs();
         self.stream.synchronize()?;
-        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
-            return Ok(((0, 0), None));
-        };
-        store.record_graph_invalidation();
-        let Some(applied) =
-            heat.with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
-        else {
-            return Ok(((0, 0), None));
-        };
-        let (mig, partial_err) = applied?;
-        let shrink_cells = mig
-            .unlocked_cells_before
-            .saturating_sub(mig.unlocked_cells_after);
-        let restored_bytes = mig
-            .net_reclaimed_before
-            .saturating_sub(mig.net_reclaimed_after);
-        if mig.restored_delta > 0 {
-            let rep = store.report();
-            eprintln!(
-                "{} cuda: moe_evict restored {} experts across {} layers (remaining {}/{}, net {:.1} MiB, -{shrink_cells} KV cells)",
-                self.family,
-                mig.restored_delta,
-                mig.layers_changed,
-                rep.evicted_experts,
-                rep.total_experts,
-                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
-            );
-        }
-        Ok(((shrink_cells, restored_bytes), partial_err))
+        CompactedExpertStore::apply_restore(
+            self.expert_store.as_mut(),
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &plan,
+            self.family,
+        )
     }
 
     #[cfg(test)]

@@ -37,7 +37,7 @@ use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
 use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
-use crate::family::step::state::{AsyncSnapshotImport, SnapshotStage, State};
+use crate::family::step::state::{AsyncSnapshotImport, AsyncStageOwner, SnapshotStage, State};
 use crate::family::step::stepper::ShortlistIo;
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
@@ -45,7 +45,7 @@ use crate::family::step::{delta, ffn, head, keep, moe, site};
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP};
 use crate::kernels::cuda::resident::embed::EmbedTable;
 use crate::kernels::cuda::resident::step_params::{OFFSET_POS, STEP_PARAMS_BYTES, StepParams};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 use crate::weights::GgufType;
 use crate::weights::dequantize;
 
@@ -337,9 +337,8 @@ pub(crate) struct Raon1Device {
     expert_generation: u64,
     ctx: CudaContext,
     stream: DeviceStream,
-    /// Dedicated copy stream and handoff event for non-blocking background H2D snapshot restores.
-    copy_handoff: RefCell<Option<DeviceEvent>>,
-    copy_stream: RefCell<Option<DeviceStream>>,
+    /// Shared lazily allocated 16 MiB double-buffered pinned host stage, copy stream, and fence.
+    stage_owner: AsyncStageOwner,
     weights: CudaWeights,
     model: Raon1Model,
     spec: Raon1Spec,
@@ -351,10 +350,6 @@ pub(crate) struct Raon1Device {
     sc: Scratch,
     /// Delta-rule rings/records and `[mla layers]` single-plane `[cells][576]` f16 latent caches.
     state: State,
-    /// Lazily allocated 16 MiB double-buffered pinned host staging for snapshot export/import.
-    snapshot_stage: RefCell<Option<SnapshotStage>>,
-    /// True while an incremental copy-stream H2D restore exclusively owns `snapshot_stage`.
-    snapshot_stage_busy: Cell<bool>,
     params: DeviceBuffer,
     tail: Option<Tail>,
     cells: usize,
@@ -748,8 +743,7 @@ impl Raon1Device {
             expert_generation: 0,
             ctx,
             stream,
-            copy_handoff: RefCell::new(None),
-            copy_stream: RefCell::new(None),
+            stage_owner: AsyncStageOwner::new(true),
             weights,
             model,
             spec,
@@ -759,8 +753,6 @@ impl Raon1Device {
             derived,
             sc,
             state,
-            snapshot_stage: RefCell::new(None),
-            snapshot_stage_busy: Cell::new(false),
             params,
             tail,
             cells: initial_cells,
@@ -840,11 +832,13 @@ impl Raon1Device {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-            return false;
-        };
-        heat.with_epoch_tracker(|tracker| !store.plan(tracker, demand).is_noop())
-            .unwrap_or(false)
+        CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            None,
+            demand,
+        )
+        .is_some()
     }
 
     pub(crate) fn would_restore_on_slack(
@@ -864,14 +858,13 @@ impl Raon1Device {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-            return false;
-        };
-        heat.with_epoch_tracker(|tracker| {
-            let plan = store.plan(tracker, demand);
-            !plan.is_noop() && store.can_fit_restore_plan_vram(&self.ctx, &plan)
-        })
-        .unwrap_or(false)
+        CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            Some(&self.ctx),
+            demand,
+        )
+        .is_some()
     }
 
     /// Drops recorded CUDA graphs on this device and advances `expert_generation` so every
@@ -901,62 +894,25 @@ impl Raon1Device {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let plan = {
-            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-                return Ok(((0, 0), None));
-            };
-            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
-        };
-        let Some(plan) = plan.filter(|p| !p.is_noop()) else {
+        let Some(plan) = CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            None,
+            demand,
+        ) else {
             return Ok(((0, 0), None));
         };
         self.invalidate_expert_graphs();
         self.stream.synchronize()?;
-        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
-            return Ok(((0, 0), None));
-        };
-        store.record_graph_invalidation();
-        let Some(applied) = heat
-            .with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
-        else {
-            return Ok(((0, 0), None));
-        };
-        let (mig, partial_err) = applied?;
-        let raw_cells_delta = mig
-            .unlocked_cells_after
-            .saturating_sub(mig.unlocked_cells_before);
-        let net_delta = mig
-            .net_reclaimed_after
-            .saturating_sub(mig.net_reclaimed_before);
-        let kv_per_cell = store.kv_bytes_per_cell().max(1);
-        let floor = DEVICE.runtime_overhead_floor;
-        let pool_free_bytes = (pool_free_cells as u64).saturating_mul(kv_per_cell);
-        let vram_backed_cells = self
-            .ctx
-            .memory_info()
-            .ok()
-            .map(|info| {
-                let avail = (info.free as u64)
-                    .saturating_sub(floor)
-                    .saturating_sub(pool_free_bytes);
-                usize::try_from(avail / kv_per_cell).unwrap_or(usize::MAX)
-            })
-            .unwrap_or(raw_cells_delta);
-        let unlocked_delta = raw_cells_delta.min(vram_backed_cells);
-        if mig.evicted_delta > 0 {
-            let rep = store.report();
-            eprintln!(
-                "raon1 cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, pcie {:.1} GB/s)",
-                mig.evicted_delta,
-                mig.layers_changed,
-                rep.evicted_experts,
-                rep.total_experts,
-                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                rep.projected_decode_reload_us_per_tok / 1000.0,
-                rep.observed_pcie_gb_s,
-            );
-        }
-        Ok(((unlocked_delta, net_delta), partial_err))
+        CompactedExpertStore::apply_reclaim(
+            self.expert_store.as_mut(),
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &plan,
+            "raon1",
+            pool_free_cells,
+        )
     }
 
     /// Runs hysteresis-guarded restoration when idle KV slack returns.
@@ -977,51 +933,24 @@ impl Raon1Device {
             allow_cold_boot: false,
             force_restore_all: false,
         };
-        let plan = {
-            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
-                return Ok(((0, 0), None));
-            };
-            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
-        };
-        let Some(plan) = plan.filter(|p| {
-            !p.is_noop()
-                && self
-                    .expert_store
-                    .as_ref()
-                    .is_some_and(|s| s.can_fit_restore_plan_vram(&self.ctx, p))
-        }) else {
+        let Some(plan) = CompactedExpertStore::plan_demand(
+            self.expert_store.as_ref(),
+            self.moe_heat.as_ref(),
+            Some(&self.ctx),
+            demand,
+        ) else {
             return Ok(((0, 0), None));
         };
         self.invalidate_expert_graphs();
         self.stream.synchronize()?;
-        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
-            return Ok(((0, 0), None));
-        };
-        store.record_graph_invalidation();
-        let Some(applied) = heat
-            .with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
-        else {
-            return Ok(((0, 0), None));
-        };
-        let (mig, partial_err) = applied?;
-        let shrink_cells = mig
-            .unlocked_cells_before
-            .saturating_sub(mig.unlocked_cells_after);
-        let restored_bytes = mig
-            .net_reclaimed_before
-            .saturating_sub(mig.net_reclaimed_after);
-        if mig.restored_delta > 0 {
-            let rep = store.report();
-            eprintln!(
-                "raon1 cuda: moe_evict restored {} experts across {} layers (remaining {}/{}, net {:.1} MiB, -{shrink_cells} KV cells)",
-                mig.restored_delta,
-                mig.layers_changed,
-                rep.evicted_experts,
-                rep.total_experts,
-                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
-            );
-        }
-        Ok(((shrink_cells, restored_bytes), partial_err))
+        CompactedExpertStore::apply_restore(
+            self.expert_store.as_mut(),
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &plan,
+            "raon1",
+        )
     }
 
     /// Disarms the cold-expert mailbox server and validates device-side tiered status after a
@@ -1110,17 +1039,7 @@ impl Raon1Device {
         &self,
         f: impl FnOnce(&mut SnapshotStage) -> Result<T, EngError>,
     ) -> Option<Result<T, EngError>> {
-        if self.snapshot_stage_busy.get() {
-            return None;
-        }
-        let mut slot = self.snapshot_stage.borrow_mut();
-        if slot.is_none() {
-            match SnapshotStage::new(&self.ctx) {
-                Ok(stage) => *slot = Some(stage),
-                Err(_) => return None,
-            }
-        }
-        slot.as_mut().map(f)
+        self.stage_owner.with_stage(&self.ctx, f)
     }
 
     /// Exact device bytes required by one pooled [`Raon1Part`] holding `cells` MLA positions
@@ -1216,31 +1135,7 @@ impl Raon1Device {
     /// Lazily prepares the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event
     /// for incremental copy-stream H2D restoration into an inactive [`Raon1Part`].
     pub(crate) fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
-        if self.snapshot_stage_busy.get() {
-            return Ok(false);
-        }
-        {
-            let mut stage_slot = self.snapshot_stage.borrow_mut();
-            if stage_slot.is_none() {
-                match SnapshotStage::new(&self.ctx) {
-                    Ok(stage) => *stage_slot = Some(stage),
-                    Err(_) => return Ok(false),
-                }
-            }
-        }
-        {
-            let mut cs = self.copy_stream.borrow_mut();
-            if cs.is_none() {
-                *cs = Some(self.ctx.stream()?);
-            }
-        }
-        {
-            let mut ev = self.copy_handoff.borrow_mut();
-            if ev.is_none() {
-                *ev = Some(self.ctx.event()?);
-            }
-        }
-        Ok(true)
+        self.stage_owner.ensure_ready(&self.ctx, true)
     }
 
     /// Starts an incremental copy-stream H2D restore of `snap` directly into an inactive
@@ -1250,16 +1145,8 @@ impl Raon1Device {
         part: &Raon1Part,
         snap: &StateSnapshot,
     ) -> Result<AsyncSnapshotImport, EngError> {
-        let imp = part.state.begin_cuda_snapshot_import_async(snap)?;
-        if let (Some(copy_stream), Some(handoff)) = (
-            self.copy_stream.borrow().as_ref(),
-            self.copy_handoff.borrow().as_ref(),
-        ) {
-            self.stream.record(handoff)?;
-            copy_stream.wait(handoff)?;
-        }
-        self.snapshot_stage_busy.set(true);
-        Ok(imp)
+        self.stage_owner
+            .begin_part_h2d_restore(&part.state, &self.stream, snap)
     }
 
     /// Advances an active copy-stream H2D restore on an inactive [`Raon1Part`] by at most
@@ -1271,35 +1158,14 @@ impl Raon1Device {
         max_chunks: usize,
         blocking: bool,
     ) -> Result<bool, EngError> {
-        let cs_ref = self.copy_stream.borrow();
-        let ev_ref = self.copy_handoff.borrow();
-        let mut stage_ref = self.snapshot_stage.borrow_mut();
-        let (Some(copy_stream), Some(handoff), Some(stage)) =
-            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
-        else {
-            self.snapshot_stage_busy.set(false);
-            return Err(EngError::BadRequest(
-                "raon1: async H2D restore stepped without initialized copy stream or stage".into(),
-            ));
-        };
-        let done = match imp.step(&part.state, &self.ctx, copy_stream, stage, max_chunks, blocking) {
-            Ok(done) => done,
-            Err(err) => {
-                imp.abort(&part.state, copy_stream, &self.stream, handoff, stage);
-                part.fed = 0;
-                part.failed = false;
-                self.snapshot_stage_busy.set(false);
-                return Err(err);
-            }
-        };
-        if done {
-            copy_stream.record(handoff)?;
-            self.stream.wait(handoff)?;
-            part.fed = imp.fed();
-            part.failed = false;
-            self.snapshot_stage_busy.set(false);
-        }
-        Ok(done)
+        self.stage_owner.step_part_h2d_restore(
+            (&part.state, &mut part.fed, &mut part.failed),
+            &self.ctx,
+            &self.stream,
+            imp,
+            max_chunks,
+            blocking,
+        )
     }
 
     /// Cancels an active copy-stream H2D restore on an inactive [`Raon1Part`], draining pending
@@ -1309,17 +1175,11 @@ impl Raon1Device {
         part: &mut Raon1Part,
         imp: &mut AsyncSnapshotImport,
     ) {
-        let cs_ref = self.copy_stream.borrow();
-        let ev_ref = self.copy_handoff.borrow();
-        let mut stage_ref = self.snapshot_stage.borrow_mut();
-        if let (Some(copy_stream), Some(handoff), Some(stage)) =
-            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
-        {
-            imp.abort(&part.state, copy_stream, &self.stream, handoff, stage);
-        }
-        part.fed = 0;
-        part.failed = false;
-        self.snapshot_stage_busy.set(false);
+        self.stage_owner.abort_part_h2d_restore(
+            (&part.state, &mut part.fed, &mut part.failed),
+            &self.stream,
+            imp,
+        );
     }
 
     /// Exports the 18 DeltaNet recurrent buffers and first `fed` positions of all 7 MLA latent
