@@ -801,23 +801,34 @@ impl DiskTier {
             || self.cache.has_exact(key)
     }
 
-    /// Evaluates anti-thrash admission rules for background (`Watermark`/`Budget`) spills.
-    /// Graceful-stop (`Reason::Stop`) tip writes are never throttled.
+    /// Evaluates and records anti-thrash admission rules for background (`Watermark`/`Budget`)
+    /// spills before preparing host copies. Graceful-stop (`Reason::Stop`) tip writes are never
+    /// throttled here.
     pub(crate) fn would_throttle_spill(
         &mut self,
         key: &[u32],
         capture: Capture,
         reason: Reason,
     ) -> bool {
-        let now = Instant::now();
-        if self.paused(now) {
-            return true;
-        }
-        self.should_throttle_background_spill_fields(key, capture, reason, now)
+        self.record_spill_throttle(key, capture, reason, Instant::now())
     }
 
-    fn should_throttle_background_spill(&mut self, offer: &Held, now: Instant) -> bool {
-        self.should_throttle_background_spill_fields(&offer.key, offer.capture, offer.reason, now)
+    fn record_spill_throttle(
+        &mut self,
+        key: &[u32],
+        capture: Capture,
+        reason: Reason,
+        now: Instant,
+    ) -> bool {
+        if self.paused(now) {
+            self.counters.skipped += 1;
+            return true;
+        }
+        if self.should_throttle_background_spill_fields(key, capture, reason, now) {
+            self.counters.throttled += 1;
+            return true;
+        }
+        false
     }
 
     fn should_throttle_background_spill_fields(
@@ -877,13 +888,7 @@ impl DiskTier {
         if self.has(&offer.key) {
             return;
         }
-        let now = Instant::now();
-        if self.paused(now) {
-            self.counters.skipped += 1;
-            return;
-        }
-        if self.should_throttle_background_spill(&offer, now) {
-            self.counters.throttled += 1;
+        if self.record_spill_throttle(&offer.key, offer.capture, offer.reason, Instant::now()) {
             return;
         }
         if offer.capture == Capture::Tip {
