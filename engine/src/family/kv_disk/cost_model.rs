@@ -2051,6 +2051,7 @@ mod tests {
                     position_policy: "absolute",
                     render_mode: "chat",
                 },
+                tenant_scope: String::new(),
             }
         }
 

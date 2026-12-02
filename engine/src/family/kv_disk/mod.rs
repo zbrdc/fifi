@@ -2186,7 +2186,7 @@ impl KvDisk {
     /// drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2) on healthy NVMe,
     /// or `1..=READ_WORKERS` when explicitly overridden via `FIFI_ASYNC_DISK_MAX_READERS`).
     /// Delegates to [`cost_model::StorageDeviceProfile::recommended_read_concurrency`], preserving
-    /// the conservative NAND-GC clamp by default while allowing controlled opt-in evaluation via
+    /// the conservative NAND write-GC clamp by default while allowing controlled opt-in evaluation via
     /// `FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS=1`.
     pub(crate) fn max_concurrent_async_reads(&self) -> usize {
         if let Ok(raw) = std::env::var(ASYNC_DISK_MAX_READERS_VAR)
