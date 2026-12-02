@@ -1,7 +1,7 @@
 //! The scripted test fake for the `ExecutorOps` seam lives in `crate::exec_fake`.
 
 use crate::EngError;
-use crate::family::kv_disk::{PUMP_EMIT_BYTES, PUMP_IDLE_BYTES};
+use crate::family::kv_disk::PumpPhase;
 use crate::family::sampler::{Sampler, TokenLogprob};
 use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
@@ -859,7 +859,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             }
             if let Some(disk_tier) = reuse.disk_tier.as_mut() {
                 disk_tier.record_prefill_sample(fed_rows, elapsed_ms);
-                disk_tier.pump_background(crate::family::kv_disk::PUMP_PREFILL_BYTES);
+                disk_tier.pump_background_phase(PumpPhase::Prefill);
             }
         }
         Ok(())
@@ -896,7 +896,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             .as_mut()
             .and_then(|reuse| reuse.disk_tier.as_mut())
         {
-            disk_tier.pump_background(PUMP_EMIT_BYTES);
+            disk_tier.pump_background_phase(PumpPhase::Decode);
         }
         Ok(())
     }
@@ -937,7 +937,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             .as_mut()
             .and_then(|reuse| reuse.disk_tier.as_mut())
         {
-            disk_tier.pump_background(PUMP_IDLE_BYTES);
+            disk_tier.pump_background_phase(PumpPhase::Idle);
         }
         self.step.idle_work_step();
     }
@@ -945,7 +945,16 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn background_step_phase(&mut self, phase: BackgroundPhase) {
         match phase {
             BackgroundPhase::Decode => {}
-            BackgroundPhase::Prefill | BackgroundPhase::Idle => self.background_step(),
+            BackgroundPhase::Prefill => {
+                if let Some(disk_tier) = self
+                    .reuse
+                    .as_mut()
+                    .and_then(|reuse| reuse.disk_tier.as_mut())
+                {
+                    disk_tier.pump_background_phase(PumpPhase::Prefill);
+                }
+            }
+            BackgroundPhase::Idle => self.background_step(),
         }
     }
 
@@ -1442,7 +1451,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             }
             if let Some(disk_tier) = reuse.disk_tier.as_mut() {
                 disk_tier.record_prefill_sample(fed_rows, elapsed_ms);
-                disk_tier.pump_background(crate::family::kv_disk::PUMP_PREFILL_BYTES);
+                disk_tier.pump_background_phase(PumpPhase::Prefill);
             }
         }
         Ok(())
@@ -1480,7 +1489,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             .as_mut()
             .and_then(|reuse| reuse.disk_tier.as_mut())
         {
-            disk_tier.pump_background(PUMP_EMIT_BYTES);
+            disk_tier.pump_background_phase(PumpPhase::Decode);
         }
         Ok(())
     }
@@ -1532,9 +1541,25 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             .as_mut()
             .and_then(|reuse| reuse.disk_tier.as_mut())
         {
-            disk_tier.pump_background(PUMP_IDLE_BYTES);
+            disk_tier.pump_background_phase(PumpPhase::Idle);
         }
         self.model.idle_work_step();
+    }
+
+    fn background_step_phase(&mut self, phase: BackgroundPhase) {
+        match phase {
+            BackgroundPhase::Decode => {}
+            BackgroundPhase::Prefill => {
+                if let Some(disk_tier) = self
+                    .reuse
+                    .as_mut()
+                    .and_then(|reuse| reuse.disk_tier.as_mut())
+                {
+                    disk_tier.pump_background_phase(PumpPhase::Prefill);
+                }
+            }
+            BackgroundPhase::Idle => self.background_step(),
+        }
     }
 
     fn background_drain(&mut self) {

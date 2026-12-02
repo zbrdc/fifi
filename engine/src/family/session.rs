@@ -1492,6 +1492,25 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         Some(self.lru.remove(index).saved.state)
     }
 
+    /// Drops all non-root LRU snapshots from host RAM (for single-tip replacement or zero-COW
+    /// disk-backed continuation when a live session takes exclusive ownership of a restored tip).
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn clear_lru(&mut self) {
+        self.lru.clear();
+        if self.restored.is_some() && !self.roots.iter().any(|r| Some(r.id) == self.restored) {
+            self.restored = None;
+        }
+    }
+
     /// Transfers a replaceable Tip only after the executor proves exclusive live ownership.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn take_tip_if(

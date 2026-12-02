@@ -20,8 +20,7 @@ use crate::{
         decode_step::state_layout::{StateLayout, entry_slab},
         kv_disk::{
             DiskOwner, DiskParts, DiskTier, FamilyContract, HostFamily, HostStoreDisk,
-            LoadIdentity, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, Resolved,
-            SlabLayout, SlotBytes, SnapshotView,
+            LoadIdentity, PumpPhase, Resolved, SlabLayout, SlotBytes, SnapshotView,
         },
         session::PrefixIdentity,
     },
@@ -258,15 +257,15 @@ impl QwenResidentStep<'_> {
     }
 
     pub(crate) fn pump_disk_prefill(&mut self) {
-        self.pump_disk(PUMP_PREFILL_BYTES);
+        self.pump_disk_phase(PumpPhase::Prefill);
     }
 
     pub(crate) fn pump_disk_emit(&mut self) {
-        self.pump_disk(PUMP_EMIT_BYTES);
+        self.pump_disk_phase(PumpPhase::Decode);
     }
 
     pub(crate) fn pump_disk_idle(&mut self) {
-        self.pump_disk(PUMP_IDLE_BYTES);
+        self.pump_disk_phase(PumpPhase::Idle);
     }
 
     /// The tier facts of the restore that just covered `covered` tokens. A restore served from

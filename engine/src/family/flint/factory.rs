@@ -33,14 +33,14 @@ pub(crate) fn context_limit() -> u32 {
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(super) fn context_limit_with(setting: Option<&str>) -> u32 {
-    match setting.map(str::trim) {
-        None => 32768,
-        Some("32768") => 32768,
-        Some("8192") => 8192,
-        // Fail CLOSED to the old default: a mistyped limit must not silently
-        // grant 32K capacity (memory) the operator did not ask for.
-        Some(_) => 8192,
-    }
+    // Fail CLOSED to 8192 on unrecognized or out-of-ceiling values.
+    crate::family::mlx_budget::resolve_context_limit(
+        setting,
+        32768,
+        8192,
+        &[8192, 32768, 65536, 131072, 262144],
+        super::mlx_state::CONTEXT_CEILING,
+    )
 }
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -310,6 +310,10 @@ mod tests {
         assert_eq!(super::context_limit_with(None), 32768);
         assert_eq!(super::context_limit_with(Some("32768")), 32768);
         assert_eq!(super::context_limit_with(Some(" 8192 ")), 8192);
+        assert_eq!(super::context_limit_with(Some("65536")), 65536);
+        assert_eq!(super::context_limit_with(Some("131072")), 131072);
+        assert_eq!(super::context_limit_with(Some("262144")), 262144);
+        assert_eq!(super::context_limit_with(Some("524288")), 8192);
         assert_eq!(super::context_limit_with(Some("16384")), 8192);
         assert_eq!(super::context_limit_with(Some("invalid")), 8192);
         assert_eq!(super::context_limit_with(Some("")), 8192);

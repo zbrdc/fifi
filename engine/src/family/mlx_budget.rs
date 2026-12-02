@@ -282,6 +282,135 @@ pub(crate) fn retention_admitted(new_charge: u64, retained: u64, cap: u64) -> bo
     new_charge.saturating_mul(2).saturating_add(retained) <= cap
 }
 
+/// Admission for a single-snapshot disk restore into a freshly reset session: the restored planes
+/// occupy `need` bytes alongside `retained` snapshots without a duplicate live COW buffer during
+/// loading (`need + retained <= cap`).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn disk_restore_admitted(need: u64, retained: u64, cap: u64) -> bool {
+    need.saturating_add(retained) <= cap
+}
+
+/// Shared unified-memory prefix retention outcome under `cap` once any displaced slot is accounted
+/// for (`retained_after_evict`).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetentionAdmission {
+    /// Full 2x COW headroom (`2 * charge + retained_after_evict <= cap`): keep the RAM `Rc`
+    /// clone across restores.
+    KeepInRam,
+    /// Single-copy headroom (`charge + retained_after_evict <= cap`) with an active NVMe disk
+    /// tier: persist incrementally to NVMe immediately and release the duplicate RAM `Rc` on
+    /// restore so MLX mutates in-place without 2x COW memory blowup.
+    DiskBackedZeroCow,
+    /// Neither full COW nor single-copy disk-backed retention fits under `cap`.
+    Refuse,
+}
+
+/// Evaluates whether an MLX prefix save of `new_charge` bytes fits `cap` with
+/// `retained_after_evict` surviving bytes, distinguishing full-COW RAM retention from
+/// disk-backed zero-COW retention for long-context unified-memory workloads.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn prefix_save_admission(
+    new_charge: u64,
+    retained_after_evict: u64,
+    cap: u64,
+    disk_backed: bool,
+) -> RetentionAdmission {
+    if retention_admitted(new_charge, retained_after_evict, cap) {
+        RetentionAdmission::KeepInRam
+    } else if disk_backed && disk_restore_admitted(new_charge, retained_after_evict, cap) {
+        RetentionAdmission::DiskBackedZeroCow
+    } else {
+        RetentionAdmission::Refuse
+    }
+}
+
+/// Evaluates prefix save admission for `store` under `cap`, automatically clearing the displaced
+/// tip of a single-tip (`roots == 0, entries == 1`) store when replacing it admits the new entry.
+/// Returns `(admission, retained_bytes_before_evict)`.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn admit_prefix_save_in_store<S, P: PartialEq>(
+    store: &mut crate::family::session::PrefixStore<S, P>,
+    new_charge: u64,
+    charge_of: impl Fn(&S) -> u64,
+    cap: u64,
+    disk_backed: bool,
+) -> (RetentionAdmission, u64) {
+    let retained: u64 = store.snapshots().map(charge_of).sum();
+    let admission = prefix_save_admission(new_charge, retained, cap, disk_backed);
+    if admission != RetentionAdmission::Refuse {
+        return (admission, retained);
+    }
+    let limits = store.limits();
+    if retained > 0 && limits.roots == 0 && limits.entries == 1 {
+        let after_evict = prefix_save_admission(new_charge, 0, cap, disk_backed);
+        if after_evict != RetentionAdmission::Refuse {
+            store.clear_lru();
+            return (after_evict, retained);
+        }
+    }
+    (RetentionAdmission::Refuse, retained)
+}
+
+/// Drops duplicate RAM `Rc` handles from `store` after restoring a `restored_charge`-byte
+/// snapshot when `disk_backed` is true and 2x COW does not fit `cap`, letting MLX mutate in-place
+/// with zero COW duplication.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn release_ram_if_disk_backed_zero_cow<S, P: PartialEq>(
+    store: &mut crate::family::session::PrefixStore<S, P>,
+    restored_charge: u64,
+    cap: u64,
+    disk_backed: bool,
+) {
+    if restored_charge > 0 && disk_backed && !retention_admitted(restored_charge, 0, cap) {
+        store.clear_lru();
+    }
+}
+
+/// Shared fail-closed context-limit resolver for Apple Silicon MLX families.
+///
+/// Unset returns `default.min(model_ceiling)`. Any explicitly set string must parse as a `u32`
+/// present in `allowed` and `<= model_ceiling`; unrecognized, malformed, or out-of-ceiling values
+/// fail closed to `fail_safe`.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn resolve_context_limit(
+    setting: Option<&str>,
+    default: u32,
+    fail_safe: u32,
+    allowed: &[u32],
+    model_ceiling: u32,
+) -> u32 {
+    let Some(raw) = setting else {
+        return default.min(model_ceiling);
+    };
+    let Ok(value) = raw.trim().parse::<u32>() else {
+        return fail_safe;
+    };
+    if value <= model_ceiling && allowed.contains(&value) {
+        value
+    } else {
+        fail_safe
+    }
+}
+
 /// Strict plain-byte-count parser for `var_name`: absent -> `Ok(None)`, malformed/non-UTF-8 -> `Err`.
 #[cfg(any(
     test,
@@ -484,6 +613,134 @@ mod tests {
             assert!(
                 parse_positive_byte_budget("FIFI_TEST_BUDGET", Some(OsStr::new(invalid))).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn shared_context_limit_and_disk_backed_zero_cow_admission() {
+        let allowed = [8192, 32768, 65536, 131072, 262144];
+        let ceiling = 262_144;
+        assert_eq!(
+            resolve_context_limit(None, 32768, 8192, &allowed, ceiling),
+            32768
+        );
+        assert_eq!(
+            resolve_context_limit(Some(" 65536 "), 32768, 8192, &allowed, ceiling),
+            65536
+        );
+        assert_eq!(
+            resolve_context_limit(Some("131072"), 32768, 8192, &allowed, ceiling),
+            131072
+        );
+        assert_eq!(
+            resolve_context_limit(Some("262144"), 32768, 8192, &allowed, ceiling),
+            262144
+        );
+        assert_eq!(
+            resolve_context_limit(Some("524288"), 32768, 8192, &allowed, ceiling),
+            8192
+        );
+        assert_eq!(
+            resolve_context_limit(Some("16384"), 32768, 8192, &allowed, ceiling),
+            8192
+        );
+        assert_eq!(
+            resolve_context_limit(Some("invalid"), 32768, 8192, &allowed, ceiling),
+            8192
+        );
+        // Ceiling overrides even a misconfigured allowed list entry.
+        assert_eq!(
+            resolve_context_limit(Some("262144"), 32768, 8192, &allowed, 131072),
+            8192
+        );
+
+        let cap = 9u64 << 30;
+        let kv_128k = 3600u64 << 20;
+        let kv_256k = 7200u64 << 20;
+        assert_eq!(
+            prefix_save_admission(kv_128k, 0, cap, false),
+            RetentionAdmission::KeepInRam
+        );
+        assert_eq!(
+            prefix_save_admission(kv_256k, 0, cap, false),
+            RetentionAdmission::Refuse
+        );
+        assert_eq!(
+            prefix_save_admission(kv_256k, 0, cap, true),
+            RetentionAdmission::DiskBackedZeroCow
+        );
+        assert_eq!(
+            prefix_save_admission(cap + 1, 0, cap, true),
+            RetentionAdmission::Refuse
+        );
+        assert!(disk_restore_admitted(kv_256k, 0, cap));
+        assert!(!disk_restore_admitted(cap + 1, 0, cap));
+
+        // Single-tip store replacement + zero-COW RAM release.
+        let mut store: crate::family::session::PrefixStore<u64, u8> =
+            crate::family::session::PrefixStore::with_limits(crate::family::session::StoreLimits {
+                roots: 0,
+                entries: 1,
+            });
+        let mut sess = crate::family::session::DecodeSession::default();
+        let mut fake = FakeChargeStepper(0);
+        sess.prefill(&mut fake, &[1, 2, 3, 4], 32).unwrap();
+        assert!(
+            sess.save_prefix(
+                &mut store,
+                &[1, 2, 3, 4],
+                0u8,
+                3,
+                crate::family::session::SaveKind::Tip,
+                || Ok(kv_128k),
+            )
+            .unwrap()
+        );
+        // With 128K already in the 1-tip store, 2*kv_128k + kv_128k > cap, so
+        // admit_prefix_save_in_store clears the displaced tip and admits KeepInRam.
+        let (adm_128k, retained) =
+            admit_prefix_save_in_store(&mut store, kv_128k, |&b| b, cap, false);
+        assert_eq!(retained, kv_128k);
+        assert_eq!(adm_128k, RetentionAdmission::KeepInRam);
+        assert_eq!(store.entries_len(), 0);
+        // Zero-COW release drops the RAM clone when 2*charge > cap on a disk-backed store,
+        // and keeps it when 2*charge <= cap or when disk_backed is false.
+        assert!(
+            sess.save_prefix(
+                &mut store,
+                &[1, 2, 3, 4],
+                0u8,
+                3,
+                crate::family::session::SaveKind::Tip,
+                || Ok(kv_256k),
+            )
+            .unwrap()
+        );
+        release_ram_if_disk_backed_zero_cow(&mut store, kv_128k, cap, true);
+        assert_eq!(store.entries_len(), 1);
+        release_ram_if_disk_backed_zero_cow(&mut store, kv_256k, cap, false);
+        assert_eq!(store.entries_len(), 1);
+        release_ram_if_disk_backed_zero_cow(&mut store, kv_256k, cap, true);
+        assert_eq!(store.entries_len(), 0);
+    }
+
+    struct FakeChargeStepper(usize);
+    impl crate::family::session::TokenStepper for FakeChargeStepper {
+        const OPERATION: &'static str = "fake";
+        fn feed(&mut self, _t: u32) -> Result<(), EngError> {
+            self.0 += 1;
+            Ok(())
+        }
+        fn logits(&mut self, _t: u32) -> Result<Vec<f32>, EngError> {
+            self.0 += 1;
+            Ok(vec![0.0])
+        }
+        fn fed(&self) -> usize {
+            self.0
+        }
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.0 = 0;
+            Ok(())
         }
     }
 }

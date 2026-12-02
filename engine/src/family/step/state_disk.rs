@@ -779,12 +779,13 @@ impl StepDiskTier {
 
     /// Builds a [`StepDiskTier`] from an explicit [`SnapshotShape`] and context ceiling.
     pub(crate) fn with_shape(
-        disk: HostStoreDisk,
+        mut disk: HostStoreDisk,
         shape: SnapshotShape,
         longest: usize,
         plan: CheckpointPlan,
         part_lengths: Vec<usize>,
     ) -> Self {
+        disk.set_single_session_mode(true);
         let failed_before_drain = disk.tier.counters.failed;
         Self {
             disk,
@@ -1484,6 +1485,15 @@ impl StepDiskTier {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
+    }
+
+    /// Advances pending background spill writes using the shared phase-aware adaptive byte budget.
+    pub(crate) fn pump_background_phase(&mut self, phase: crate::family::kv_disk::PumpPhase) {
+        let shape = self.shape.clone();
+        let family = StateFamily::<()>::new(&shape, self.longest)
+            .with_row_major_frames(self.row_major_frame_rows)
+            .with_available(self.available);
+        self.disk.pump_phase(&family, phase);
     }
 
     /// Whether any background disk write is still queued or running.

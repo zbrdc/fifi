@@ -1091,6 +1091,31 @@ impl HostStoreDisk {
         self.spill_over_watermark(family, store, short);
     }
 
+    /// Immediately prepares and enqueues a specific saved snapshot for background NVMe
+    /// persistence (used when unified-memory retention admits a single copy in disk-backed
+    /// zero-COW mode so the checkpoint becomes durable even before host RAM pressure triggers).
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn spill_entry_now<F: HostFamily>(
+        &mut self,
+        family: &F,
+        key: &[u32],
+        kind: SaveKind,
+        snapshot: &F::Snapshot,
+        tenant_scope: Option<&str>,
+    ) {
+        if let Some(held) =
+            self.prepare_held(family, key, kind, snapshot, Reason::Budget, tenant_scope)
+        {
+            self.tier.enqueue(held);
+        }
+    }
+
     /// The largest snapshot the store holds, for the host-memory check of a spill.
     pub(crate) fn largest<F: HostFamily>(family: &F, store: &Store<F>) -> u64 {
         store
@@ -1946,6 +1971,32 @@ pub(crate) trait DiskOwner {
     fn spill_after_save(&mut self) {
         if let Some(parts) = self.disk_parts(None) {
             parts.disk.spill_after_save(&parts.family, parts.store);
+        }
+    }
+
+    /// Spills entries past the byte bound / memory watermark, and when `force_entry` is true
+    /// (disk-backed zero-COW unified-memory retention) immediately queues `(key, kind)` from the
+    /// store for incremental NVMe persistence regardless of byte watermarks.
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    fn spill_after_save_or_now(&mut self, force_entry: bool, key: &[u32], kind: SaveKind) {
+        self.spill_after_save();
+        if force_entry
+            && let Some(parts) = self.disk_parts(None)
+            && let Some((_, _, snapshot, tenant_scope)) = parts
+                .store
+                .entries_lru_with_tenant()
+                .filter(|&(k, _, _, _)| k == key)
+                .last()
+        {
+            parts
+                .disk
+                .spill_entry_now(&parts.family, key, kind, snapshot, tenant_scope);
         }
     }
 

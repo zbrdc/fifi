@@ -13,6 +13,7 @@ use crate::{
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
         kv_disk::{DiskOwner, HostStoreDisk, PumpPhase},
+        mlx_budget::{self, RetentionAdmission},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
@@ -898,16 +899,14 @@ impl ExecutorOps for FlintExecutor {
         // entry. The refusal is counted in save_refusals and logged once
         // per refused save (at most one per job).
         let charge = st.state.snapshot_prefix().charged_bytes();
-        let retained: u64 = self
-            .prefix
-            .snapshots()
-            .map(|snapshot| snapshot.charged_bytes())
-            .sum();
-        if !crate::family::mlx_budget::retention_admitted(
+        let (admission, retained) = mlx_budget::admit_prefix_save_in_store(
+            &mut self.prefix,
             charge,
-            retained,
+            PrefixSnapshot::charged_bytes,
             self.prefix_retention_cap,
-        ) {
+            self.disk.is_some(),
+        );
+        if admission == RetentionAdmission::Refuse {
             self.prefix_budget_refusals += 1;
             eprintln!(
                 "flint prefix save refused: charge {charge} + retained {retained} exceeds the retention cap {}",
@@ -915,15 +914,20 @@ impl ExecutorOps for FlintExecutor {
             );
             return Ok(false);
         }
-        let path = FlintPath::now(&self.root, self.prefill_piece);
-        let fed = st.state.pos as usize;
-        let saved = st
-            .core
-            .save_prefix(&mut self.prefix, key, path, fed, kind, || {
-                Ok(st.state.snapshot_prefix())
-            })?;
+        let saved = st.core.save_prefix(
+            &mut self.prefix,
+            key,
+            FlintPath::now(&self.root, self.prefill_piece),
+            st.state.pos as usize,
+            kind,
+            || Ok(st.state.snapshot_prefix()),
+        )?;
         if saved {
-            self.spill_after_save();
+            self.spill_after_save_or_now(
+                admission == RetentionAdmission::DiskBackedZeroCow,
+                key,
+                kind,
+            );
         }
         Ok(saved)
     }
@@ -954,6 +958,12 @@ impl ExecutorOps for FlintExecutor {
             } else {
                 PrefixTier::default()
             };
+            mlx_budget::release_ram_if_disk_backed_zero_cow(
+                &mut self.prefix,
+                st.state.snapshot_prefix().charged_bytes(),
+                self.prefix_retention_cap,
+                self.disk.is_some(),
+            );
         }
         restored
     }
