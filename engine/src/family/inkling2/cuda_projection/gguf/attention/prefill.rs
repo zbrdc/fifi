@@ -245,7 +245,9 @@ impl PrefillConv {
         external_out: &'a DeviceBuffer,
     ) -> Result<ResidentOutput<'a>, EngError> {
         if external_weights.bytes() != PrepShape::TAPS * self.stride {
-            return Err(bad("incorrect external CUDA prefill convolution weights extent"));
+            return Err(bad(
+                "incorrect external CUDA prefill convolution weights extent",
+            ));
         }
         self.destination_with(count, false, external_weights, Some(external_out))
     }
@@ -272,8 +274,7 @@ impl PrefillConv {
                     self.raw
                         .range(self.written * self.stride, Self::PAST * self.stride)?,
                     weights,
-                    convolved_buf
-                        .range(self.written * self.stride, count * self.stride)?,
+                    convolved_buf.range(self.written * self.stride, count * self.stride)?,
                 ],
                 read_convolved,
             }),
@@ -742,7 +743,9 @@ impl ResidentAttention {
             return Ok(None);
         };
         if prior.bytes() != 4 * past {
-            return Err(bad("invalid device CUDA prefill convolution history extent"));
+            return Err(bad(
+                "invalid device CUDA prefill convolution history extent",
+            ));
         }
         let sizes = [4 * (plane + past), 4, 4, 4];
         let Some([raw, convolved, kernel, status]) =
@@ -880,7 +883,7 @@ impl ResidentAttention {
         tile_in: DeferredAttnTile<'_>,
         conv: &mut PrefillConv,
     ) -> Result<(), EngError> {
-        let visit = self.visits[slot];
+        let visit = self.visit_at(slot);
         let keep = projection_side(true, true);
         let layout = Layout::new(visit.shape, Some(tile_in.projection.rows), keep)
             .ok_or_else(|| bad("invalid CUDA relative attention batch layout"))?;
@@ -965,6 +968,8 @@ impl ResidentAttention {
             .map_or(0, |c| kv.weights.bytes() + c.bytes());
         let attention_at = (prep_at + dynamic_taps_bytes).next_multiple_of(PROJECTION_ALIGN);
         let device = &work.device;
+        let prog = self.progressive.borrow();
+        let (live_visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
         let score_row = |i: usize, bytes: [usize; 12]| {
             let [out, _, _, status, q, k, v, rel, _, sinks, gates, pos] = bytes;
             Ok::<_, EngError>(relative::ScoreRow {
@@ -984,7 +989,7 @@ impl ResidentAttention {
         let mut state = self.state.borrow_mut();
         let cursor = state.next_position[slot].take();
         self.restore_rows(
-            visit,
+            slot,
             &tile_in.history,
             cursor.filter(|&cursor| cursor == position),
             &mut state.encoded,
@@ -1071,14 +1076,11 @@ impl ResidentAttention {
                     kv.history.slice(count * kv_bytes, keep_bytes)?,
                     k_scratch,
                 )?;
+                context.copy_device(&self.stream, k_scratch, kv.history.slice(0, keep_bytes)?)?;
                 context.copy_device(
                     &self.stream,
-                    k_scratch,
-                    kv.history.slice(0, keep_bytes)?,
-                )?;
-                context.copy_device(
-                    &self.stream,
-                    kv.history.slice((past_rows + count) * kv_bytes, keep_bytes)?,
+                    kv.history
+                        .slice((past_rows + count) * kv_bytes, keep_bytes)?,
                     v_scratch,
                 )?;
                 context.copy_device(
@@ -1113,7 +1115,7 @@ impl ResidentAttention {
                     relative::ScoredRows::PerRow(calls)
                 }
             };
-            let rings = visit.rings(&self.arena, None)?;
+            let rings = live_visit.rings(&self.arena, kv_buf, None)?;
             relative::attend_rows(
                 context,
                 &self.stream,
@@ -1221,7 +1223,9 @@ impl ResidentAttention {
         sticky_status: DeviceRange<'_>,
     ) -> Result<(), EngError> {
         if sticky_status.bytes() != conv.rows * 4 {
-            return Err(bad("incorrect CUDA expert convolution sticky status extent"));
+            return Err(bad(
+                "incorrect CUDA expert convolution sticky status extent",
+            ));
         }
         let destination = conv.destination_device(conv.rows, conv_weights, external_out)?;
         let convolution = destination
@@ -1263,7 +1267,9 @@ impl ResidentAttention {
             let attn_bytes = PrefillConv::PAST * attn_conv.stride;
             let mlp_bytes = PrefillConv::PAST * mlp_conv.stride;
             if attn_dst.bytes() != attn_bytes || mlp_dst.bytes() != mlp_bytes {
-                return Err(bad("incorrect device CUDA prefill convolution tail destination"));
+                return Err(bad(
+                    "incorrect device CUDA prefill convolution tail destination",
+                ));
             }
             // `raw[0..PAST]` held the right-aligned oldest-first initial history; slicing
             // `raw[written..written + PAST]` always yields the exact updated right-aligned tail.
@@ -1341,7 +1347,12 @@ impl ResidentAttention {
             let mlp_range = mlp_conv.raw.range(mlp_first * mlp_conv.stride, mlp_bytes)?;
             let queued = (|| -> Result<(), EngError> {
                 context.copy_to_pinned(&self.stream, status_range, &mut work.transfer, 0)?;
-                context.copy_to_pinned(&self.stream, attn_range, &mut work.transfer, status_bytes)?;
+                context.copy_to_pinned(
+                    &self.stream,
+                    attn_range,
+                    &mut work.transfer,
+                    status_bytes,
+                )?;
                 context.copy_to_pinned(
                     &self.stream,
                     mlp_range,
@@ -1514,7 +1525,7 @@ impl ResidentAttention {
         projection: Option<&OutputProjection<'_>>,
         (query_tiles, destination): (bool, Option<ResidentOutput<'_>>),
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        let visit = self.visits[slot];
+        let visit = self.visit_at(slot);
         let keep = side.as_ref().map_or(&[][..], |s| {
             projection_side(s.query.is_some(), s.kv.is_some())
         });
@@ -1614,14 +1625,14 @@ impl ResidentAttention {
         // state. Within this lineage an equal cursor is certified; never pass a
         // mismatched one to restore_rows's incremental rewind path here.
         self.restore_rows(
-            visit,
+            slot,
             &history,
             cursor.filter(|&cursor| cursor == position),
             &mut state.encoded,
         )?;
         let result = self.execute_prefill(
             context,
-            visit,
+            (slot, visit),
             layout,
             work,
             (
@@ -1649,7 +1660,7 @@ impl ResidentAttention {
     fn execute_prefill(
         &self,
         context: &CudaContext,
-        visit: Visit,
+        (slot, visit): (usize, Visit),
         layout: Layout,
         work: &mut Workspace,
         (offsets, side, kv, first, position): (
@@ -1687,6 +1698,8 @@ impl ResidentAttention {
         work.encoded.resize(out_at - uploaded, 0);
         work.transfer.write(0, &work.encoded)?;
         let device = &work.device;
+        let prog = self.progressive.borrow();
+        let (live_visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
         let score_row = |i: usize, bytes: [usize; 12]| {
             let [out, _, _, status, q, k, v, rel, _, sinks, gates, pos] = bytes;
             Ok::<_, EngError>(relative::ScoreRow {
@@ -1781,7 +1794,7 @@ impl ResidentAttention {
                     relative::ScoredRows::PerRow(calls)
                 }
             };
-            let rings = visit.rings(&self.arena, None)?;
+            let rings = live_visit.rings(&self.arena, kv_buf, None)?;
             relative::attend_rows(
                 context,
                 &self.stream,

@@ -342,6 +342,57 @@ impl RelativeKvFormat {
         Ok(())
     }
 
+    /// Copies the leading `populated_rows` of an unwrapped K or V ring plane (`0..populated_rows`)
+    /// directly device-to-device from `src` (capacity `old_capacity`) into `dst` (capacity
+    /// `new_capacity`), preserving bit-exact `F32`, `F16`, or split-plane `Int8` codes and scales
+    /// without host bounce or re-quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_ring_plane_d2d(
+        self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        src: &DeviceBuffer,
+        src_base: usize,
+        old_capacity: usize,
+        dst: &DeviceBuffer,
+        dst_base: usize,
+        new_capacity: usize,
+        kv_heads: usize,
+        populated_rows: usize,
+    ) -> Result<(), EngError> {
+        if populated_rows == 0 {
+            return Ok(());
+        }
+        if populated_rows > old_capacity || populated_rows > new_capacity {
+            return Err(EngError::BadRequest(format!(
+                "copy_ring_plane_d2d: populated_rows {populated_rows} exceeds capacity ({old_capacity} -> {new_capacity})"
+            )));
+        }
+        if self == Self::Int8 {
+            let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+            let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+            let codes_len = populated_rows * codes_row;
+            let scales_len = populated_rows * scales_row;
+            ctx.copy_device(
+                stream,
+                src.range(src_base, codes_len)?,
+                dst.range(dst_base, codes_len)?,
+            )?;
+            let src_scales = src_base + old_capacity * codes_row;
+            let dst_scales = dst_base + new_capacity * codes_row;
+            ctx.copy_device(
+                stream,
+                src.range(src_scales, scales_len)?,
+                dst.range(dst_scales, scales_len)?,
+            )?;
+        } else {
+            let row_bytes = self.row_bytes(kv_heads);
+            let len = populated_rows * row_bytes;
+            ctx.copy_device(stream, src.range(src_base, len)?, dst.range(dst_base, len)?)?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn plane_bytes_matches_shared(self, kv_heads: usize) -> bool {
         let shape = KvRowShape {

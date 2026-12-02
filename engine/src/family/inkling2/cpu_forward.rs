@@ -1547,12 +1547,41 @@ impl CpuForward {
         Ok(crate::weights::sha256_hex(&digest))
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn ensure_progressive_kv_capacity(
+        &mut self,
+        needed_tokens: usize,
+    ) -> Result<(), EngError> {
+        let resized = if let Weights::Gguf(w) = &self.weights
+            && let Some(cuda) = w.cuda()
+        {
+            cuda.ensure_progressive_kv(self.position, needed_tokens)?
+        } else {
+            false
+        };
+        if resized && let Some(token) = self.resident_token.as_mut() {
+            token.invalidate_graphs();
+        }
+        Ok(())
+    }
+
     pub(super) fn reset(&mut self) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             self.invalidate_device_attention();
+            let contracted = if let Weights::Gguf(w) = &self.weights
+                && let Some(cuda) = w.cuda()
+            {
+                cuda.contract_progressive_kv_on_reset().unwrap_or(false)
+            } else {
+                false
+            };
             if let Some(token) = self.resident_token.as_mut() {
-                token.clear_warm();
+                if contracted {
+                    token.invalidate_graphs();
+                } else {
+                    token.clear_warm();
+                }
             }
             self.release_prefill_pool_if_tight(true);
         }
@@ -1589,6 +1618,9 @@ impl CpuForward {
         if self.position >= self.context || u64::from(id) >= self.spec.unpadded_vocab_size {
             return Err(bad("token or sequence is outside the Inkling text limits"));
         }
+
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        self.ensure_progressive_kv_capacity(self.position + 1)?;
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if collect_logits && self.admit_resident_token()? {

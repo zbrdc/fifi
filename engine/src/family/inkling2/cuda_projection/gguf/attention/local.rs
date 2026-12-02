@@ -730,7 +730,8 @@ impl ResidentAttention {
             attention_out,
             projected,
         } = rows;
-        let visit = self.visits[request.visit.state_slot];
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, request.visit.state_slot)?;
         let health = Health::split(
             request.status,
             local_status(shape, request.messages.is_some()),
@@ -740,7 +741,7 @@ impl ResidentAttention {
             stream,
             relative::AttendRow {
                 rows: relative::Scored::from_order([q, k, v, relative, sinks, gates]),
-                rings: visit.rings(&self.arena, self.split)?,
+                rings: visit.rings(&self.arena, kv_buf, self.split)?,
                 output: relative::Output {
                     weight: projection.weight,
                     dtype: projection.dtype,

@@ -28,18 +28,26 @@ pub(super) struct LayerCache {
     profile: bool,
 }
 
+pub(super) struct CachePlan {
+    layout: Vec<(u32, [usize; 2])>,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
+    expert_budget: u64,
+}
+
 impl LayerCache {
     fn new(
         ctx: &CudaContext,
-        spec: &TextSpec,
+        n_routed_experts: usize,
+        num_experts_per_tok: usize,
         slots: usize,
         bytes: [usize; 2],
         profile: bool,
     ) -> Result<Self, EngError> {
         let cfg = TieredConfig {
             layers: 1,
-            experts: spec.n_routed_experts as usize,
-            top_k: spec.num_experts_per_tok as usize,
+            experts: n_routed_experts,
+            top_k: num_experts_per_tok,
             bank_slots_per_layer: slots,
             mode: PolicyMode::Adaptive,
             swaps_per_token: 1.,
@@ -184,38 +192,80 @@ impl GgufCuda {
         spec: &TextSpec,
         expert_budget: u64,
     ) -> Result<(), EngError> {
+        *self.cache_plan.borrow_mut() = Some(CachePlan {
+            layout,
+            n_routed_experts: spec.n_routed_experts as usize,
+            num_experts_per_tok: spec.num_experts_per_tok as usize,
+            expert_budget,
+        });
+        let (bytes, count) = self.refill_cache()?;
         let headroom = super::residency::device_headroom(&self.context)?;
         let spare = (self.context.memory_info()?.free as u64).saturating_sub(headroom);
         let cap = spare.min(expert_budget.saturating_sub(self.resident.borrow().bytes()));
-        let slots = slot_counts(&layout, cap as usize, spec.n_routed_experts as usize);
-        let profile = Switch::Profile.on();
-        let cache = self.cache.get_mut();
-        for ((layer, parts), n) in layout.into_iter().zip(slots).filter(|(_, n)| *n > 0) {
-            let free = self.context.memory_info()?.free as u64;
-            let fit = free.saturating_sub(headroom) / (parts[0] + parts[1]) as u64;
-            // The driver may round an allocation above the GGUF payload size.
-            // Keep only banks whose measured allocation respects the shared floor.
-            for slots in (1..=n.min(fit as usize)).rev() {
-                let bank = LayerCache::new(&self.context, spec, slots, parts, profile)?;
-                if self.context.memory_info()?.free as u64 >= headroom {
-                    cache.insert(layer, bank);
-                    break;
-                }
-            }
-        }
-        let bytes: usize = cache.values().map(|c| c.arena.bytes()).sum();
-        let count: usize = cache.values().map(|c| c.slots.len()).sum();
         let info = self.context.memory_info()?;
         eprintln!(
             "Inkling GGUF expert cache {}",
             serde_json::json!({
-                "bytes":bytes,"slots":count,"layers":cache.len(),"budget_after_placement":cap,
+                "bytes":bytes,"slots":count,"layers":self.cache.borrow().len(),"budget_after_placement":cap,
                 "headroom_bytes": headroom,
                 "cuda_total_bytes": info.total,
                 "free_device_bytes": info.free
             })
         );
         Ok(())
+    }
+
+    /// Drops every adaptive expert cache bank immediately (zero host writeback), returning
+    /// `(reclaimed_bytes, reclaimed_slots)` so progressive KV growth can claim contiguous VRAM.
+    pub(super) fn clear_cache(&self) -> (u64, usize) {
+        let mut cache = self.cache.borrow_mut();
+        let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
+        let slots: usize = cache.values().map(|c| c.slots.len()).sum();
+        cache.clear();
+        (bytes, slots)
+    }
+
+    /// Rebuilds adaptive expert cache banks across cold layers down to the shared device headroom.
+    pub(super) fn refill_cache(&self) -> Result<(u64, usize), EngError> {
+        let plan_guard = self.cache_plan.borrow();
+        let Some(ref plan) = *plan_guard else {
+            return Ok((0, 0));
+        };
+        // Drop any existing cache banks BEFORE querying free VRAM so contraction/rebalance
+        // measures the full reclaimed budget instead of only the marginal delta.
+        self.cache.borrow_mut().clear();
+        let headroom = super::residency::device_headroom(&self.context)?;
+        let spare = (self.context.memory_info()?.free as u64).saturating_sub(headroom);
+        let cap = spare.min(
+            plan.expert_budget
+                .saturating_sub(self.resident.borrow().bytes()),
+        );
+        let slots = slot_counts(&plan.layout, cap as usize, plan.n_routed_experts);
+        let profile = Switch::Profile.on();
+        let mut cache = self.cache.borrow_mut();
+        for (&(layer, parts), n) in plan.layout.iter().zip(slots).filter(|(_, n)| *n > 0) {
+            let free = self.context.memory_info()?.free as u64;
+            let fit = free.saturating_sub(headroom) / (parts[0] + parts[1]) as u64;
+            // The driver may round an allocation above the GGUF payload size.
+            // Keep only banks whose measured allocation respects the shared floor.
+            for n_slots in (1..=n.min(fit as usize)).rev() {
+                let bank = LayerCache::new(
+                    &self.context,
+                    plan.n_routed_experts,
+                    plan.num_experts_per_tok,
+                    n_slots,
+                    parts,
+                    profile,
+                )?;
+                if self.context.memory_info()?.free as u64 >= headroom {
+                    cache.insert(layer, bank);
+                    break;
+                }
+            }
+        }
+        let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
+        let count: usize = cache.values().map(|c| c.slots.len()).sum();
+        Ok((bytes, count))
     }
 
     pub(in crate::family::inkling2) fn cached(&self, layer: usize, expert: usize) -> bool {

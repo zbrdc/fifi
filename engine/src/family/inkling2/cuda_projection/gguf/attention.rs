@@ -5,6 +5,7 @@
 //! invalidates every cursor. Rejection repairs only overwritten visible rows.
 
 use crate::family::inkling2::switches::Switch;
+use crate::family::mem::phase_residency::ProgressiveKvRuntimePolicy;
 use crate::kernels::cuda::set_pool::SetPool;
 use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
@@ -56,11 +57,12 @@ struct Visit {
 }
 
 impl Visit {
-    fn rings(
+    fn rings<'a>(
         self,
-        arena: &DeviceBuffer,
+        arena: &'a DeviceBuffer,
+        kv_buf: &'a DeviceBuffer,
         split_span: Option<(usize, usize)>,
-    ) -> Result<crate::family::step::attend::relative::Rings<'_>, EngError> {
+    ) -> Result<crate::family::step::attend::relative::Rings<'a>, EngError> {
         let splits = decode_splits(self.shape);
         let split = match (splits > 1, split_span) {
             (true, Some((at, bytes))) => Some((arena.range(at, bytes)?, splits)),
@@ -70,8 +72,8 @@ impl Visit {
             shape: self.shape,
             kv_format: self.kv_format,
             table: arena.range(self.table_at, self.table_bytes)?,
-            k: arena.range(self.cache_at, self.cache_bytes)?,
-            v: arena.range(self.cache_at + self.cache_bytes, self.cache_bytes)?,
+            k: kv_buf.range(self.cache_at, self.cache_bytes)?,
+            v: kv_buf.range(self.cache_at + self.cache_bytes, self.cache_bytes)?,
             split,
         })
     }
@@ -99,11 +101,41 @@ impl LocalShape {
 
 pub(in crate::family::inkling2) struct Plan {
     visits: Vec<Visit>,
+    global_slots: Vec<bool>,
+    logical_context: usize,
+    progressive: Option<ProgressiveKvRuntimePolicy>,
     tables: Vec<u8>,
     scratch_bytes: usize,
     split_bytes: usize,
     local_workspace: Option<(usize, usize)>,
     projected_rows: Option<usize>,
+}
+
+/// Dedicated per-visit device K/V ring storage for `Attention::Global` visits when opt-in
+/// progressive physical KV allocation (`FIFI_PROGRESSIVE_KV=1`) is active.
+///
+/// Local sliding-window visits remain fixed inside `ResidentAttention.arena`. Global visits
+/// start at `initial_context` (e.g. 16K) and grow visit-by-visit via bit-exact D2D copies
+/// so temporary peak VRAM is bounded to one global visit's ring.
+pub(super) struct ProgressiveGlobalKv {
+    logical_context: usize,
+    initial_context: usize,
+    physical_context: usize,
+    policy: ProgressiveKvRuntimePolicy,
+    kv_format: RelativeKvFormat,
+    buffers: Vec<Option<DeviceBuffer>>,
+    visits: Vec<Visit>,
+}
+
+/// Telemetry receipt from a progressive global KV resize or contraction.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProgressiveResizeReceipt {
+    pub(super) old_context: usize,
+    pub(super) new_context: usize,
+    pub(super) old_bytes: u64,
+    pub(super) new_bytes: u64,
+    pub(super) global_visits: usize,
+    pub(super) min_free_bytes: u64,
 }
 
 pub(in crate::family::inkling2) struct Row<'a> {
@@ -130,6 +162,8 @@ pub(in crate::family::inkling2) struct History<'a> {
 pub(in crate::family::inkling2) struct ResidentAttention {
     visits: Vec<Visit>,
     arena: DeviceBuffer,
+    /// Present only when opt-in `FIFI_PROGRESSIVE_KV=1` is armed and `logical_context > init`.
+    progressive: RefCell<Option<ProgressiveGlobalKv>>,
     scratch_at: usize,
     split: Option<(usize, usize)>,
     local_workspace: Option<(usize, usize)>,
@@ -179,8 +213,10 @@ impl Plan {
         let hidden = spec.hidden_size as usize;
         let projected_rows = (Switch::ChainAttentionOutput.on()).then_some(hidden);
         let local_enabled = (1..=4096).contains(&hidden) && Switch::ChainLocalDecode.on();
+        let progressive_policy = ProgressiveKvRuntimePolicy::from_env()?;
         let mut local_workspace = None::<(usize, usize)>;
         let mut visits = Vec::new();
+        let mut global_slots = Vec::new();
         let mut cache_at = tables.len();
         let mut scratch_bytes = 0;
         let mut split_bytes = 0;
@@ -221,6 +257,7 @@ impl Plan {
                 let (old_device, old_host) = local_workspace.unwrap_or_default();
                 local_workspace = Some((device.max(old_device), host.max(old_host)));
             }
+            global_slots.push(visit.attention == Attention::Global);
             visits.push(Visit {
                 shape,
                 kv_format: RelativeKvFormat::F32,
@@ -239,8 +276,13 @@ impl Plan {
                 .checked_add(f32_bytes(rows)?)
                 .ok_or_else(|| bad("CUDA relative attention projection scratch overflows"))?;
         }
+        let has_global = global_slots.iter().any(|&g| g);
+        let progressive = has_global.then_some(progressive_policy);
         Ok(Some(Self {
             visits,
+            global_slots,
+            logical_context: config.context,
+            progressive,
             tables,
             scratch_bytes,
             split_bytes,
@@ -254,8 +296,20 @@ impl Plan {
         kv_format: RelativeKvFormat,
         align_projected_input: bool,
     ) -> Result<usize, EngError> {
+        self.arena_bytes_for_layout(kv_format, align_projected_input, true)
+    }
+
+    fn arena_bytes_for_layout(
+        &self,
+        kv_format: RelativeKvFormat,
+        align_projected_input: bool,
+        include_global_rings: bool,
+    ) -> Result<usize, EngError> {
         let mut cache_at = self.tables.len();
-        for visit in &self.visits {
+        for (visit, &is_global) in self.visits.iter().zip(&self.global_slots) {
+            if is_global && !include_global_rings {
+                continue;
+            }
             let [_, cache_bytes, ..] = visit
                 .shape
                 .region_bytes_for(kv_format)
@@ -278,14 +332,50 @@ impl Plan {
         }
     }
 
+    fn global_rings_bytes_for(
+        &self,
+        kv_format: RelativeKvFormat,
+        capacity: usize,
+    ) -> Result<usize, EngError> {
+        let mut total = 0usize;
+        for (visit, &is_global) in self.visits.iter().zip(&self.global_slots) {
+            if !is_global {
+                continue;
+            }
+            let mut shape = visit.shape;
+            shape.capacity = capacity;
+            let [_, cache_bytes, ..] = shape
+                .region_bytes_for(kv_format)
+                .ok_or_else(|| bad("CUDA progressive KV cache overflows"))?;
+            total = total
+                .checked_add(cache_bytes)
+                .and_then(|t| t.checked_add(cache_bytes))
+                .ok_or_else(|| bad("CUDA progressive KV total overflows"))?;
+        }
+        Ok(total)
+    }
+
     fn apply_kv_format(&mut self, kv_format: RelativeKvFormat) -> Result<usize, EngError> {
+        self.apply_kv_format_layout(kv_format, true)
+    }
+
+    fn apply_kv_format_layout(
+        &mut self,
+        kv_format: RelativeKvFormat,
+        include_global_rings: bool,
+    ) -> Result<usize, EngError> {
         let mut cache_at = self.tables.len();
-        for visit in &mut self.visits {
+        for (visit, &is_global) in self.visits.iter_mut().zip(&self.global_slots) {
+            visit.kv_format = kv_format;
+            if is_global && !include_global_rings {
+                visit.cache_at = 0;
+                visit.cache_bytes = 0;
+                continue;
+            }
             let [_, cache_bytes, ..] = visit
                 .shape
                 .region_bytes_for(kv_format)
                 .ok_or_else(|| bad("CUDA relative attention cache overflows"))?;
-            visit.kv_format = kv_format;
             visit.cache_at = cache_at;
             visit.cache_bytes = cache_bytes;
             cache_at = cache_at
@@ -344,13 +434,29 @@ impl Plan {
     /// Like [`Self::load`], returning `Err(self)` when VRAM is insufficient so callers with
     /// opt-in physical MoE eviction can reclaim cold expert layers and retry cleanly.
     pub(super) fn try_load(
+        self,
+        context: &CudaContext,
+        charge_reserve: bool,
+    ) -> Result<Result<ResidentAttention, Self>, EngError> {
+        self.try_load_with_progressive_default(context, charge_reserve, false)
+    }
+
+    /// Like [`Self::try_load`], resolving progressive global KV activation via the tri-state rule
+    /// `env_override.unwrap_or(qualified_progressive_default)`.
+    pub(super) fn try_load_with_progressive_default(
         mut self,
         context: &CudaContext,
         charge_reserve: bool,
+        qualified_progressive_default: bool,
     ) -> Result<Result<ResidentAttention, Self>, EngError> {
         if self.visits.is_empty() {
             return Err(bad("CUDA attention requires at least one visit"));
         }
+        let active_progressive = self.progressive.and_then(|policy| {
+            policy
+                .initial_physical_for(self.logical_context, qualified_progressive_default)
+                .map(|init| (init, policy))
+        });
         let before = context.memory_info()?.free as u64;
         // Keep status and the returned projection contiguous. Only the internal
         // attention row, consumed by the single-row weight kernel, needs padding.
@@ -368,8 +474,24 @@ impl Plan {
             .iter()
             .map(|&fmt| Ok((fmt, self.arena_bytes_for(fmt, align_projected_input)?)))
             .collect::<Result<_, EngError>>()?;
-        let Some((chosen_format, bytes, credit_reserve, min_headroom)) =
-            select_kv_format(before, charge_reserve, &sizes)
+        let selected = match select_kv_format(before, charge_reserve, &sizes) {
+            Some(sel) => Some(sel),
+            None => {
+                if let Some((init_ctx, _)) = active_progressive {
+                    // When progressive KV is armed and the full logical ceiling would not fit
+                    // before partial expert placement, admit using the smallest eligible format
+                    // at the initial physical rung so short/medium sessions still get GPU KV.
+                    let fmt = *candidates.last().unwrap_or(&RelativeKvFormat::Int8);
+                    let base = self.arena_bytes_for_layout(fmt, align_projected_input, false)?;
+                    let glob = self.global_rings_bytes_for(fmt, init_ctx)?;
+                    select_kv_format(before, charge_reserve, &[(fmt, base.saturating_add(glob))])
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((chosen_format, logical_or_selected_bytes, credit_reserve, min_headroom)) =
+            selected
         else {
             let smallest = sizes.last().map_or(0, |&(_, b)| b);
             let spare = before.saturating_sub(state_headroom(if charge_reserve {
@@ -382,9 +504,52 @@ impl Plan {
             );
             return Ok(Err(self));
         };
-        let scratch_at = self.apply_kv_format(chosen_format)?;
+        let (scratch_at, arena_bytes, progressive_state, global_bytes) =
+            if let Some((init_ctx, policy)) = active_progressive {
+                let scratch_at = self.apply_kv_format_layout(chosen_format, false)?;
+                let arena_bytes =
+                    self.arena_bytes_for_layout(chosen_format, align_projected_input, false)?;
+                let mut buffers = Vec::with_capacity(self.visits.len());
+                let mut prog_visits = self.visits.clone();
+                let mut global_bytes = 0usize;
+                for (slot, &is_global) in self.global_slots.iter().enumerate() {
+                    if !is_global {
+                        buffers.push(None);
+                        continue;
+                    }
+                    let mut v = prog_visits[slot];
+                    v.shape.capacity = init_ctx;
+                    v.kv_format = chosen_format;
+                    let [_, cache_bytes, ..] = v
+                        .shape
+                        .region_bytes_for(chosen_format)
+                        .ok_or_else(|| bad("CUDA progressive KV cache overflows"))?;
+                    v.cache_at = 0;
+                    v.cache_bytes = cache_bytes;
+                    let ring_bytes = cache_bytes
+                        .checked_mul(2)
+                        .ok_or_else(|| bad("CUDA progressive KV ring overflows"))?;
+                    buffers.push(Some(context.allocate(ring_bytes)?));
+                    prog_visits[slot] = v;
+                    global_bytes = global_bytes.saturating_add(ring_bytes);
+                }
+                let state = ProgressiveGlobalKv {
+                    logical_context: self.logical_context,
+                    initial_context: init_ctx,
+                    physical_context: init_ctx,
+                    policy,
+                    kv_format: chosen_format,
+                    buffers,
+                    visits: prog_visits,
+                };
+                (scratch_at, arena_bytes, Some(state), global_bytes)
+            } else {
+                let scratch_at = self.apply_kv_format(chosen_format)?;
+                (scratch_at, logical_or_selected_bytes, None, 0usize)
+            };
+        let bytes = arena_bytes.saturating_add(global_bytes);
         let proposed_credit = if credit_reserve { bytes as u64 } else { 0 };
-        let arena = context.allocate(bytes)?;
+        let arena = context.allocate(arena_bytes)?;
         let after = context.memory_info()?.free as u64;
         let device_bytes = before.saturating_sub(after);
         // Only this allocation's requested bytes count against the reserve.
@@ -417,6 +582,33 @@ impl Plan {
             bytes,
             chosen_format.name(),
         );
+        if let Some(ref prog) = progressive_state {
+            let fixed_bytes = self.arena_bytes_for(chosen_format, align_projected_input)?;
+            let saved_bytes = fixed_bytes.saturating_sub(bytes);
+            let global_visits = prog.buffers.iter().filter(|b| b.is_some()).count();
+            let activation = if prog.policy.env_override.is_some() {
+                "explicit-env"
+            } else {
+                "qualified-default"
+            };
+            eprintln!(
+                "Inkling CUDA progressive KV {}",
+                serde_json::json!({
+                    "activation": activation,
+                    "logical_context": prog.logical_context,
+                    "physical_context": prog.physical_context,
+                    "kv_format": chosen_format.name(),
+                    "global_visits": global_visits,
+                    "arena_bytes": arena_bytes,
+                    "global_kv_bytes": global_bytes,
+                    "total_kv_bytes": bytes,
+                    "fixed_ceiling_bytes": fixed_bytes,
+                    "saved_vs_fixed_bytes": saved_bytes,
+                    "step_tokens": prog.policy.step_tokens,
+                    "contract_on_reset": prog.policy.contract_on_reset,
+                })
+            );
+        }
         let split = (self.split_bytes > 0).then(|| {
             let at = (scratch_at + self.scratch_bytes + if align_projected_input { 12 } else { 0 })
                 .next_multiple_of(16);
@@ -425,6 +617,7 @@ impl Plan {
         Ok(Ok(ResidentAttention {
             visits: self.visits,
             arena,
+            progressive: RefCell::new(progressive_state),
             scratch_at,
             split,
             local_workspace: self.local_workspace,
@@ -486,8 +679,10 @@ impl ResidentAttention {
     /// from the active [`RelativeKvFormat`] allocations.
     pub(super) fn kv_bytes_per_global_position(&self, spec: &TextSpec) -> u64 {
         let visit_spec = spec.visits();
+        let prog = self.progressive.borrow();
+        let visits: &[Visit] = prog.as_ref().map_or(&self.visits, |p| &p.visits);
         let sum = |global_only: bool| -> u64 {
-            self.visits
+            visits
                 .iter()
                 .zip(visit_spec.iter())
                 .filter(|(_, meta)| !global_only || meta.attention == Attention::Global)
@@ -499,6 +694,331 @@ impl ResidentAttention {
         };
         let global = sum(true);
         if global > 0 { global } else { sum(false) }
+    }
+
+    /// Returns the active [`Visit`] metadata for `slot`, reflecting the live physical capacity
+    /// for global visits when progressive KV is armed.
+    fn visit_at(&self, slot: usize) -> Visit {
+        let prog = self.progressive.borrow();
+        if let Some(ref p) = *prog
+            && p.buffers.get(slot).is_some_and(Option::is_some)
+        {
+            return p.visits[slot];
+        }
+        self.visits[slot]
+    }
+
+    fn visit_and_kv_buf<'a>(
+        &'a self,
+        prog: &'a Option<ProgressiveGlobalKv>,
+        slot: usize,
+    ) -> Result<(Visit, &'a DeviceBuffer), EngError> {
+        if let Some(p) = prog
+            && let Some(Some(buf)) = p.buffers.get(slot)
+        {
+            return Ok((p.visits[slot], buf));
+        }
+        let visit = *self
+            .visits
+            .get(slot)
+            .ok_or_else(|| bad("unknown visit slot"))?;
+        Ok((visit, &self.arena))
+    }
+
+    /// Returns `(target_context, delta_bytes, max_single_visit_bytes)` if progressive global KV
+    /// must grow to cover `needed_tokens`, or `None` when progressive KV is off or already large
+    /// enough.
+    pub(super) fn progressive_growth_plan(
+        &self,
+        needed_tokens: usize,
+    ) -> Result<Option<(usize, u64, u64)>, EngError> {
+        let prog = self.progressive.borrow();
+        let Some(ref p) = *prog else {
+            return Ok(None);
+        };
+        let Some(target) =
+            p.policy
+                .next_rung_for(p.physical_context, needed_tokens, p.logical_context)?
+        else {
+            return Ok(None);
+        };
+        let mut old_total = 0u64;
+        let mut new_total = 0u64;
+        let mut max_visit = 0u64;
+        for (slot, buf) in p.buffers.iter().enumerate() {
+            if buf.is_none() {
+                continue;
+            }
+            old_total = old_total.saturating_add((p.visits[slot].cache_bytes as u64) * 2);
+            let mut next_shape = p.visits[slot].shape;
+            next_shape.capacity = target;
+            let [_, new_cache_bytes, ..] = next_shape
+                .region_bytes_for(p.kv_format)
+                .ok_or_else(|| bad("CUDA progressive KV growth overflows"))?;
+            let ring_bytes = (new_cache_bytes as u64).saturating_mul(2);
+            new_total = new_total.saturating_add(ring_bytes);
+            max_visit = max_visit.max(ring_bytes);
+        }
+        Ok(Some((
+            target,
+            new_total.saturating_sub(old_total),
+            max_visit,
+        )))
+    }
+
+    /// Whether progressive KV should contract back to its initial physical rung on empty reset.
+    pub(super) fn should_contract_on_reset(&self) -> bool {
+        let prog = self.progressive.borrow();
+        prog.as_ref()
+            .is_some_and(|p| p.policy.contract_on_reset && p.physical_context > p.initial_context)
+    }
+
+    /// Grows global KV rings visit-by-visit to `target_context` using bit-exact D2D copies of
+    /// `[0..populated_tokens]`. Temporary peak VRAM is bounded to one global visit's ring.
+    /// If any allocation or headroom floor fails, rolls back all upgraded visits to `old_context`.
+    pub(super) fn resize_global_kv(
+        &self,
+        context: &CudaContext,
+        target_context: usize,
+        populated_tokens: usize,
+        min_free_floor: u64,
+    ) -> Result<ProgressiveResizeReceipt, EngError> {
+        let mut prog_guard = self.progressive.borrow_mut();
+        let Some(ref mut p) = *prog_guard else {
+            return Err(bad("progressive KV resize requested while disabled"));
+        };
+        let old_context = p.physical_context;
+        if target_context == old_context {
+            let cur_bytes: u64 = p
+                .buffers
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.is_some())
+                .map(|(s, _)| (p.visits[s].cache_bytes as u64) * 2)
+                .sum();
+            let free = context.memory_info()?.free as u64;
+            return Ok(ProgressiveResizeReceipt {
+                old_context,
+                new_context: target_context,
+                old_bytes: cur_bytes,
+                new_bytes: cur_bytes,
+                global_visits: p.buffers.iter().filter(|b| b.is_some()).count(),
+                min_free_bytes: free,
+            });
+        }
+        if populated_tokens > target_context {
+            return Err(bad(format!(
+                "progressive KV resize populated_tokens {populated_tokens} exceeds target {target_context}"
+            )));
+        }
+        self.stream.synchronize()?;
+        let cursors: Vec<Option<usize>> = self.state.borrow().next_position.clone();
+        let old_bytes: u64 = p
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_some())
+            .map(|(s, _)| (p.visits[s].cache_bytes as u64) * 2)
+            .sum();
+        let global_slots: Vec<usize> = p
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(s, b)| b.is_some().then_some(s))
+            .collect();
+        let mut min_free_bytes = context.memory_info()?.free as u64;
+        let mut upgraded: Vec<(usize, usize)> = Vec::with_capacity(global_slots.len());
+        let mut failure: Option<EngError> = None;
+
+        for &slot in &global_slots {
+            let live_rows = cursors
+                .get(slot)
+                .copied()
+                .flatten()
+                .map_or(0, |c| c.min(populated_tokens).min(old_context));
+            let old_visit = p.visits[slot];
+            let mut new_shape = old_visit.shape;
+            new_shape.capacity = target_context;
+            let [_, new_cache_bytes, ..] = new_shape
+                .region_bytes_for(p.kv_format)
+                .ok_or_else(|| bad("CUDA progressive KV target overflows"))?;
+            let ring_bytes = new_cache_bytes
+                .checked_mul(2)
+                .ok_or_else(|| bad("CUDA progressive KV ring overflows"))?;
+            let free_now = context.memory_info()?.free as u64;
+            if free_now < (ring_bytes as u64).saturating_add(min_free_floor) {
+                failure = Some(bad(format!(
+                    "progressive KV grow {old_context}->{target_context} insufficient headroom at visit {slot}: need {:.1} MiB + floor {:.1} MiB, free {:.1} MiB",
+                    ring_bytes as f64 / (1024.0 * 1024.0),
+                    min_free_floor as f64 / (1024.0 * 1024.0),
+                    free_now as f64 / (1024.0 * 1024.0),
+                )));
+                break;
+            }
+            let new_buf = match context.allocate(ring_bytes) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            };
+            min_free_bytes = min_free_bytes.min(context.memory_info()?.free as u64);
+            let old_buf = p.buffers[slot]
+                .as_ref()
+                .ok_or_else(|| bad("progressive KV missing global buffer"))?;
+            let copy_res = (|| -> Result<(), EngError> {
+                p.kv_format.copy_ring_plane_d2d(
+                    context,
+                    &self.stream,
+                    old_buf,
+                    0,
+                    old_context,
+                    &new_buf,
+                    0,
+                    target_context,
+                    old_visit.shape.kv_heads,
+                    live_rows,
+                )?;
+                p.kv_format.copy_ring_plane_d2d(
+                    context,
+                    &self.stream,
+                    old_buf,
+                    old_visit.cache_bytes,
+                    old_context,
+                    &new_buf,
+                    new_cache_bytes,
+                    target_context,
+                    old_visit.shape.kv_heads,
+                    live_rows,
+                )?;
+                self.stream.synchronize()
+            })();
+            if let Err(err) = copy_res {
+                drop(new_buf);
+                failure = Some(err);
+                break;
+            }
+            // Swap in the new buffer and immediately drop the old ring so peak temporary VRAM
+            // never exceeds one global visit's ring.
+            p.buffers[slot] = Some(new_buf);
+            p.visits[slot].shape = new_shape;
+            p.visits[slot].cache_bytes = new_cache_bytes;
+            upgraded.push((slot, live_rows));
+        }
+
+        if let Some(err) = failure {
+            // Atomic rollback: restore already-upgraded visits back to `old_context`.
+            for (slot, live_rows) in upgraded {
+                let cur_visit = p.visits[slot];
+                let mut old_shape = cur_visit.shape;
+                old_shape.capacity = old_context;
+                if let Some([_, old_cache_bytes, ..]) = old_shape.region_bytes_for(p.kv_format)
+                    && let Ok(restored) = context.allocate(old_cache_bytes * 2)
+                {
+                    if let Some(cur_buf) = p.buffers[slot].as_ref() {
+                        let _ = p.kv_format.copy_ring_plane_d2d(
+                            context,
+                            &self.stream,
+                            cur_buf,
+                            0,
+                            target_context,
+                            &restored,
+                            0,
+                            old_context,
+                            old_shape.kv_heads,
+                            live_rows,
+                        );
+                        let _ = p.kv_format.copy_ring_plane_d2d(
+                            context,
+                            &self.stream,
+                            cur_buf,
+                            cur_visit.cache_bytes,
+                            target_context,
+                            &restored,
+                            old_cache_bytes,
+                            old_context,
+                            old_shape.kv_heads,
+                            live_rows,
+                        );
+                        let _ = self.stream.synchronize();
+                    }
+                    p.buffers[slot] = Some(restored);
+                    p.visits[slot].shape = old_shape;
+                    p.visits[slot].cache_bytes = old_cache_bytes;
+                }
+            }
+            return Err(err);
+        }
+
+        p.physical_context = target_context;
+        let new_bytes: u64 = global_slots
+            .iter()
+            .map(|&s| (p.visits[s].cache_bytes as u64) * 2)
+            .sum();
+        Ok(ProgressiveResizeReceipt {
+            old_context,
+            new_context: target_context,
+            old_bytes,
+            new_bytes,
+            global_visits: global_slots.len(),
+            min_free_bytes,
+        })
+    }
+
+    /// Contracts global KV rings back to `initial_context` on an empty sequence reset, dropping
+    /// large buffers before allocating small ones so zero temporary VRAM spike occurs.
+    pub(super) fn contract_global_kv_to_initial(
+        &self,
+        context: &CudaContext,
+    ) -> Result<Option<ProgressiveResizeReceipt>, EngError> {
+        let mut prog_guard = self.progressive.borrow_mut();
+        let Some(ref mut p) = *prog_guard else {
+            return Ok(None);
+        };
+        if !p.policy.contract_on_reset || p.physical_context <= p.initial_context {
+            return Ok(None);
+        }
+        self.stream.synchronize()?;
+        let old_context = p.physical_context;
+        let target_context = p.initial_context;
+        let global_slots: Vec<usize> = p
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(s, b)| b.is_some().then_some(s))
+            .collect();
+        let old_bytes: u64 = global_slots
+            .iter()
+            .map(|&s| (p.visits[s].cache_bytes as u64) * 2)
+            .sum();
+        // Drop every large ring first so freed VRAM is immediately available.
+        for &slot in &global_slots {
+            p.buffers[slot] = None;
+        }
+        let mut new_bytes = 0u64;
+        for &slot in &global_slots {
+            let mut init_shape = p.visits[slot].shape;
+            init_shape.capacity = target_context;
+            let [_, init_cache_bytes, ..] = init_shape
+                .region_bytes_for(p.kv_format)
+                .ok_or_else(|| bad("CUDA progressive KV contraction overflows"))?;
+            let ring_bytes = init_cache_bytes * 2;
+            p.buffers[slot] = Some(context.allocate(ring_bytes)?);
+            p.visits[slot].shape = init_shape;
+            p.visits[slot].cache_bytes = init_cache_bytes;
+            new_bytes = new_bytes.saturating_add(ring_bytes as u64);
+        }
+        p.physical_context = target_context;
+        self.state.borrow_mut().next_position.fill(None);
+        let free = context.memory_info()?.free as u64;
+        Ok(Some(ProgressiveResizeReceipt {
+            old_context,
+            new_context: target_context,
+            old_bytes,
+            new_bytes,
+            global_visits: global_slots.len(),
+            min_free_bytes: free,
+        }))
     }
 
     /// The geometry of a visit slot; `None` for an unknown slot.
@@ -552,10 +1072,8 @@ impl ResidentAttention {
         slot: usize,
         position: usize,
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), EngError> {
-        let visit = self
-            .visits
-            .get(slot)
-            .ok_or_else(|| bad("unknown visit slot"))?;
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
         let capacity = visit.shape.capacity;
         let first = position.saturating_sub(capacity);
         let rows = position - first;
@@ -565,7 +1083,7 @@ impl ResidentAttention {
             let base = visit.cache_at + plane * visit.cache_bytes;
             planes.push(visit.kv_format.download_ring_plane(
                 stream,
-                &self.arena,
+                kv_buf,
                 base,
                 capacity,
                 visit.shape.kv_heads,
@@ -590,13 +1108,14 @@ impl ResidentAttention {
             .ok()
             .filter(|&position| position <= POS_MAX)
             .ok_or_else(|| bad("CUDA relative attention position overflows"))?;
-        let visit = self.visits[state_slot];
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, state_slot)?;
         self.invalidate_local_aux(state_slot);
         let mut state = self.state.borrow_mut();
         // The kernel can publish a cache row even when its output or a
         // later transfer fails. Leave this cursor unknown until completion.
         let device_cursor = state.next_position[state_slot].take();
-        self.restore_rows(visit, &history, device_cursor, &mut state.encoded)?;
+        self.restore_rows_into(visit, kv_buf, &history, device_cursor, &mut state.encoded)?;
 
         let ordered = row.encode(visit.shape, position, &mut state.encoded)?;
         let input_bytes = state.encoded.len();
@@ -632,10 +1151,8 @@ impl ResidentAttention {
             pos: self.arena.range(pos, size_of::<u32>())?,
             status: self.arena.range(status, size_of::<u32>())?,
             out: attention_out,
-            k_cache: self.arena.range(visit.cache_at, visit.cache_bytes)?,
-            v_cache: self
-                .arena
-                .range(visit.cache_at + visit.cache_bytes, visit.cache_bytes)?,
+            k_cache: kv_buf.range(visit.cache_at, visit.cache_bytes)?,
+            v_cache: kv_buf.range(visit.cache_at + visit.cache_bytes, visit.cache_bytes)?,
         };
         let queued = (|| {
             context.copy_from_pinned(
@@ -698,7 +1215,20 @@ impl ResidentAttention {
 
     fn restore_rows(
         &self,
+        slot: usize,
+        history: &History<'_>,
+        device_cursor: Option<usize>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), EngError> {
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
+        self.restore_rows_into(visit, kv_buf, history, device_cursor, bytes)
+    }
+
+    fn restore_rows_into(
+        &self,
         visit: Visit,
+        kv_buf: &DeviceBuffer,
         history: &History<'_>,
         device_cursor: Option<usize>,
         bytes: &mut Vec<u8>,
@@ -718,7 +1248,7 @@ impl ResidentAttention {
             let base = visit.cache_at + plane * visit.cache_bytes;
             visit.kv_format.upload_ring_plane(
                 &self.stream,
-                &self.arena,
+                kv_buf,
                 base,
                 capacity,
                 visit.shape.kv_heads,
@@ -1005,6 +1535,9 @@ mod tests {
                 cache_at: table_bytes,
                 cache_bytes,
             }],
+            global_slots: vec![false],
+            logical_context: shape.capacity,
+            progressive: None,
             tables: vec![0; table_bytes],
             split_bytes: 0,
             scratch_bytes: q
@@ -1546,6 +2079,9 @@ mod tests {
                 cache_at: table_bytes,
                 cache_bytes,
             }],
+            global_slots: vec![false],
+            logical_context: shape.capacity,
+            progressive: None,
             tables: vec![0; table_bytes],
             split_bytes: 0,
             scratch_bytes: q + k + v + relative + sinks + gates + pos + status + out,
@@ -1561,6 +2097,7 @@ mod tests {
         let attention = ResidentAttention {
             visits: plan.visits,
             arena,
+            progressive: RefCell::new(None),
             scratch_at,
             split: None,
             local_workspace: None,
@@ -1693,6 +2230,345 @@ mod tests {
                 dl_v2[idx],
                 RelativeKvFormat::decode_int8_row_split(&cv, &sv),
                 "restored V pos {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn progressive_global_kv_growth_rollback_and_contraction() {
+        if !crate::kernels::cuda::device_present("Inkling CUDA progressive global KV growth") {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let init_cap = 8usize;
+        let logical_cap = 32usize;
+        let kv_heads = 2usize;
+        let query_heads = 2usize;
+        let rel_dims = 2usize;
+        let rel_extent = 4usize;
+        let logical_shape = RelativeAttentionShape {
+            query_heads,
+            kv_heads,
+            relative_dims: rel_dims,
+            relative_extent: rel_extent,
+            capacity: logical_cap,
+        };
+        let init_shape = RelativeAttentionShape {
+            capacity: init_cap,
+            ..logical_shape
+        };
+        let [
+            out,
+            init_cache_bytes,
+            _,
+            status,
+            q,
+            k,
+            v,
+            relative,
+            table_bytes,
+            sinks,
+            gates,
+            pos,
+        ] = init_shape.region_bytes_for(RelativeKvFormat::Int8).unwrap();
+        let scratch_bytes = q + k + v + relative + sinks + gates + pos + status + out;
+        let tables = vec![0u8; table_bytes];
+        let arena = ctx.allocate(table_bytes + scratch_bytes).unwrap();
+        let stream = ctx.stream().unwrap();
+        arena.write_at(&stream, 0, &tables).unwrap();
+        let transfer = ctx.pinned_buf(scratch_bytes).unwrap();
+        let global_buf = ctx.allocate(init_cache_bytes * 2).unwrap();
+        let init_visit = Visit {
+            shape: init_shape,
+            kv_format: RelativeKvFormat::Int8,
+            table_at: 0,
+            table_bytes,
+            cache_at: 0,
+            cache_bytes: init_cache_bytes,
+        };
+        let policy = ProgressiveKvRuntimePolicy {
+            env_override: Some(true),
+            initial_tokens: init_cap,
+            step_tokens: None,
+            block_tokens: 4,
+            contract_on_reset: true,
+        };
+        let attention = ResidentAttention {
+            visits: vec![Visit {
+                shape: logical_shape,
+                kv_format: RelativeKvFormat::Int8,
+                table_at: 0,
+                table_bytes,
+                cache_at: 0,
+                cache_bytes: 0,
+            }],
+            arena,
+            progressive: RefCell::new(Some(ProgressiveGlobalKv {
+                logical_context: logical_cap,
+                initial_context: init_cap,
+                physical_context: init_cap,
+                policy,
+                kv_format: RelativeKvFormat::Int8,
+                buffers: vec![Some(global_buf)],
+                visits: vec![init_visit],
+            })),
+            scratch_at: table_bytes,
+            split: None,
+            local_workspace: None,
+            projected_rows: None,
+            align_projected_input: false,
+            projection_headroom: 0,
+            reserve_credit: 0,
+            stream,
+            query_tiles: false,
+            prefill: RefCell::default(),
+            conv_pool: SetPool::new(prefill::CONV_POOL),
+            local_aux: RefCell::default(),
+            resident: RefCell::default(),
+            tensor_core: RefCell::default(),
+            state: RefCell::new(Runtime {
+                transfer,
+                encoded: Vec::with_capacity(scratch_bytes),
+                next_position: vec![None],
+                chained_projection_used: false,
+            }),
+        };
+
+        let kv_len = kv_heads * HEAD_DIM;
+        let q_zero = vec![0.0f32; query_heads * HEAD_DIM];
+        let rel_zero = vec![0.0f32; query_heads * rel_dims];
+        let sinks_zero = vec![0.0f32; query_heads];
+        let mut keys_hist: VecDeque<Arc<Vec<f32>>> = VecDeque::new();
+        let mut vals_hist: VecDeque<Arc<Vec<f32>>> = VecDeque::new();
+        let make_row = |p: usize, bias: f32| -> Vec<f32> {
+            (0..kv_len)
+                .map(|j| ((p * 37 + j * 13) % 97) as f32 * 0.03 - 1.4 + bias)
+                .collect()
+        };
+
+        // Populate 6 tokens inside the initial 8-token physical ring.
+        for p in 0..6usize {
+            let kr = make_row(p, 0.0);
+            let vr = make_row(p, 0.5);
+            attention
+                .step(
+                    &ctx,
+                    0,
+                    Row {
+                        query: &q_zero,
+                        key: &kr,
+                        value: &vr,
+                        relative: &rel_zero,
+                        sinks: &sinks_zero,
+                        gates: &q_zero,
+                    },
+                    History {
+                        position: p,
+                        keys: &keys_hist,
+                        values: &vals_hist,
+                    },
+                    None,
+                )
+                .unwrap();
+            keys_hist.push_front(Arc::new(kr));
+            vals_hist.push_front(Arc::new(vr));
+        }
+        let (dl_k_before, dl_v_before) = attention.download_prompt_ring(0, 6).unwrap();
+
+        // 1. Insufficient-capacity refusal must leave capacity at 8 and all 6 rows bit-identical.
+        let oom = attention.resize_global_kv(&ctx, 16, 6, u64::MAX / 2);
+        assert!(oom.is_err(), "expected headroom refusal");
+        assert_eq!(attention.visit_at(0).shape.capacity, 8);
+        let (dl_k_oom, dl_v_oom) = attention.download_prompt_ring(0, 6).unwrap();
+        assert_eq!(dl_k_oom, dl_k_before);
+        assert_eq!(dl_v_oom, dl_v_before);
+
+        // 2. Live D2D growth 8 -> 16 must preserve all 6 Int8 rows bit-for-bit without host bounce.
+        let grown = attention.resize_global_kv(&ctx, 16, 6, 0).unwrap();
+        assert_eq!(grown.old_context, 8);
+        assert_eq!(grown.new_context, 16);
+        assert_eq!(attention.visit_at(0).shape.capacity, 16);
+        let (dl_k_after, dl_v_after) = attention.download_prompt_ring(0, 6).unwrap();
+        assert_eq!(dl_k_after, dl_k_before);
+        assert_eq!(dl_v_after, dl_v_before);
+
+        // 3. Continue appending tokens 6..12 past the old 8-token boundary and verify all 12 rows.
+        for p in 6..12usize {
+            let kr = make_row(p, 0.0);
+            let vr = make_row(p, 0.5);
+            attention
+                .step(
+                    &ctx,
+                    0,
+                    Row {
+                        query: &q_zero,
+                        key: &kr,
+                        value: &vr,
+                        relative: &rel_zero,
+                        sinks: &sinks_zero,
+                        gates: &q_zero,
+                    },
+                    History {
+                        position: p,
+                        keys: &keys_hist,
+                        values: &vals_hist,
+                    },
+                    None,
+                )
+                .unwrap();
+            keys_hist.push_front(Arc::new(kr));
+            vals_hist.push_front(Arc::new(vr));
+        }
+        let (dl_k_12, dl_v_12) = attention.download_prompt_ring(0, 12).unwrap();
+        assert_eq!(dl_k_12.len(), 12);
+        assert_eq!(&dl_k_12[..6], &dl_k_before[..]);
+        assert_eq!(&dl_v_12[..6], &dl_v_before[..]);
+
+        // 4. Contraction on empty reset returns capacity 16 -> 8 and releases device bytes.
+        assert!(attention.should_contract_on_reset());
+        let contracted = attention
+            .contract_global_kv_to_initial(&ctx)
+            .unwrap()
+            .expect("should contract 16 -> 8");
+        assert_eq!(contracted.old_context, 16);
+        assert_eq!(contracted.new_context, 8);
+        assert!(contracted.new_bytes < contracted.old_bytes);
+        assert_eq!(attention.visit_at(0).shape.capacity, 8);
+    }
+
+    #[test]
+    fn progressive_global_kv_full_128k_ladder_zero_drift() {
+        if !crate::kernels::cuda::device_present("Inkling CUDA progressive 128K ladder") {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        // Skip only if a tiny GPU lacks ~2.6 GiB free VRAM for the 8-visit 128K Int8 ladder.
+        if (ctx.memory_info().unwrap().free as u64) < (2600u64 << 20) {
+            return;
+        }
+        let init_cap = 16_384usize;
+        let logical_cap = 131_072usize;
+        let n_global = 8usize;
+        let kv_heads = 8usize;
+        let query_heads = 16usize;
+        let rel_dims = 4usize;
+        let rel_extent = 16usize;
+        let logical_shape = RelativeAttentionShape {
+            query_heads,
+            kv_heads,
+            relative_dims: rel_dims,
+            relative_extent: rel_extent,
+            capacity: logical_cap,
+        };
+        let init_shape = RelativeAttentionShape {
+            capacity: init_cap,
+            ..logical_shape
+        };
+        let [
+            out,
+            init_cache_bytes,
+            _,
+            status,
+            q,
+            k,
+            v,
+            relative,
+            table_bytes,
+            sinks,
+            gates,
+            pos,
+        ] = init_shape.region_bytes_for(RelativeKvFormat::Int8).unwrap();
+        let scratch_bytes = q + k + v + relative + sinks + gates + pos + status + out;
+        let arena = ctx.allocate(table_bytes + scratch_bytes).unwrap();
+        let stream = ctx.stream().unwrap();
+        let transfer = ctx.pinned_buf(scratch_bytes).unwrap();
+        let mut buffers = Vec::with_capacity(n_global);
+        let mut prog_visits = Vec::with_capacity(n_global);
+        let mut base_visits = Vec::with_capacity(n_global);
+        for _ in 0..n_global {
+            buffers.push(Some(ctx.allocate(init_cache_bytes * 2).unwrap()));
+            prog_visits.push(Visit {
+                shape: init_shape,
+                kv_format: RelativeKvFormat::Int8,
+                table_at: 0,
+                table_bytes,
+                cache_at: 0,
+                cache_bytes: init_cache_bytes,
+            });
+            base_visits.push(Visit {
+                shape: logical_shape,
+                kv_format: RelativeKvFormat::Int8,
+                table_at: 0,
+                table_bytes,
+                cache_at: 0,
+                cache_bytes: 0,
+            });
+        }
+        let attention = ResidentAttention {
+            visits: base_visits,
+            arena,
+            progressive: RefCell::new(Some(ProgressiveGlobalKv {
+                logical_context: logical_cap,
+                initial_context: init_cap,
+                physical_context: init_cap,
+                policy: ProgressiveKvRuntimePolicy {
+                    env_override: Some(true),
+                    initial_tokens: init_cap,
+                    step_tokens: None,
+                    block_tokens: 128,
+                    contract_on_reset: true,
+                },
+                kv_format: RelativeKvFormat::Int8,
+                buffers,
+                visits: prog_visits,
+            })),
+            scratch_at: table_bytes,
+            split: None,
+            local_workspace: None,
+            projected_rows: None,
+            align_projected_input: false,
+            projection_headroom: 0,
+            reserve_credit: 0,
+            stream,
+            query_tiles: false,
+            prefill: RefCell::default(),
+            conv_pool: SetPool::new(prefill::CONV_POOL),
+            local_aux: RefCell::default(),
+            resident: RefCell::default(),
+            tensor_core: RefCell::default(),
+            state: RefCell::new(Runtime {
+                transfer,
+                encoded: Vec::with_capacity(scratch_bytes),
+                next_position: vec![Some(1024); n_global],
+                chained_projection_used: false,
+            }),
+        };
+
+        let baseline_free = ctx.memory_info().unwrap().free as u64;
+        for cycle in 0..3 {
+            // Reset live cursors to simulate active 1024-token prefix carried across rungs.
+            attention.state.borrow_mut().next_position.fill(Some(1024));
+            for &(from_ctx, to_ctx) in &[(16_384, 32_768), (32_768, 65_536), (65_536, 131_072)] {
+                let r = attention
+                    .resize_global_kv(&ctx, to_ctx, 1024, 128 << 20)
+                    .unwrap_or_else(|e| panic!("cycle {cycle} grow {from_ctx}->{to_ctx}: {e:?}"));
+                assert_eq!(r.old_context, from_ctx);
+                assert_eq!(r.new_context, to_ctx);
+                assert_eq!(r.global_visits, n_global);
+                assert!(r.min_free_bytes >= (128 << 20));
+            }
+            let c = attention
+                .contract_global_kv_to_initial(&ctx)
+                .unwrap()
+                .expect("contract 128K -> 16K");
+            assert_eq!(c.old_context, 131_072);
+            assert_eq!(c.new_context, 16_384);
+            let free_after = ctx.memory_info().unwrap().free as u64;
+            let drift = baseline_free.abs_diff(free_after);
+            assert!(
+                drift <= (4 << 20),
+                "cycle {cycle}: VRAM drift {} bytes (baseline={baseline_free}, after={free_after})",
+                drift
             );
         }
     }

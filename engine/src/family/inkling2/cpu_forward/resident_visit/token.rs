@@ -8,7 +8,6 @@
 //! [`TokenWorkspace::materialize`].
 mod admission;
 mod shadow;
-pub(in crate::family::inkling2) use shadow::PREFILL_WORKSPACE_HEADROOM_BYTES;
 use super::*;
 use crate::family::inkling2::switches::Switch;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
@@ -28,6 +27,7 @@ use crate::kernels::cuda::resident::step_params::{
 };
 use crate::kernels::cuda::resident::word_rows::MAX_WORD_ROWS;
 use crate::weights::GgufType;
+pub(in crate::family::inkling2) use shadow::PREFILL_WORKSPACE_HEADROOM_BYTES;
 
 /// Declines the whole-token path; the first decline of each reason is logged once per process.
 fn declined<T>(reason: &'static str) -> Result<Option<T>, EngError> {
@@ -829,6 +829,14 @@ impl TokenWorkspace {
     }
 
     pub(in crate::family::inkling2::cpu_forward) fn clear_warm(&mut self) {
+        self.warm.fill(false);
+    }
+
+    /// Drops any captured CUDA graphs and clears warm flags when device buffers relocate
+    /// (e.g. progressive global KV growth or contraction).
+    pub(in crate::family::inkling2::cpu_forward) fn invalidate_graphs(&mut self) {
+        self.replay = Replay::default();
+        self.tail_replay = Replay::default();
         self.warm.fill(false);
     }
 }

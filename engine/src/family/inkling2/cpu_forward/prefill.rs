@@ -274,6 +274,8 @@ impl CpuForward {
                 "prefill rows or tokens are outside the Inkling text limits",
             ));
         }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        self.ensure_progressive_kv_capacity(self.position + tokens.len())?;
         self.window = None;
         self.failed = true;
         let mut state = std::mem::take(&mut self.state);
@@ -310,7 +312,11 @@ impl CpuForward {
             .collect()
     }
 
-    fn embed_prompt_rows(&self, tokens: &[u32], verify: bool) -> Result<Vec<PromptRow<'_>>, EngError> {
+    fn embed_prompt_rows(
+        &self,
+        tokens: &[u32],
+        verify: bool,
+    ) -> Result<Vec<PromptRow<'_>>, EngError> {
         tokens
             .iter()
             .map(|&id| {
@@ -382,8 +388,7 @@ impl CpuForward {
                 if retain_ok {
                     let mut pool = self.prefill_pool.borrow_mut();
                     pool.unified = pooled.unified;
-                    pool.resident_mlp =
-                        resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
+                    pool.resident_mlp = resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
                     pool.idle_checked = false;
                 }
                 return Ok(Vec::new());

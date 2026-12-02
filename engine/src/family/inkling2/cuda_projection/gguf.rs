@@ -92,8 +92,10 @@ pub(in crate::family::inkling2) struct GgufCuda {
     cold_controller: Option<cold_controller::Staging>,
     resident: RefCell<ResidentExperts>,
     routed_layers: usize,
+    layer_visit_counts: Vec<usize>,
     experts_per_layer: u32,
     cache: RefCell<BTreeMap<u32, cache::LayerCache>>,
+    cache_plan: RefCell<Option<cache::CachePlan>>,
     prefill_report: Option<RefCell<PrefillBankReport>>,
     moe_heat: Option<StepMoeHeat>,
     moe_evict: Option<RefCell<MoeEvictController>>,
@@ -850,7 +852,10 @@ impl GgufCuda {
     }
 
     #[cfg(test)]
-    pub(in crate::family::inkling2) fn set_forced_host_route_layers_for_test(&self, layers: &[u32]) {
+    pub(in crate::family::inkling2) fn set_forced_host_route_layers_for_test(
+        &self,
+        layers: &[u32],
+    ) {
         let mut set = self.forced_host_route_layers.borrow_mut();
         set.clear();
         set.extend(layers.iter().copied());
@@ -876,9 +881,7 @@ impl GgufCuda {
     }
 
     pub(in crate::family::inkling2) fn moe_evict_report(&self) -> Option<MoeEvictReport> {
-        self.moe_evict
-            .as_ref()
-            .map(|ctrl| ctrl.borrow().report())
+        self.moe_evict.as_ref().map(|ctrl| ctrl.borrow().report())
     }
 
     pub(super) fn record_moe_evict_reload(&self, bytes: u64, elapsed_us: u64) {
@@ -911,10 +914,7 @@ impl GgufCuda {
     }
 
     pub(in crate::family::inkling2) fn free_vram_bytes(&self) -> Option<u64> {
-        self.context
-            .memory_info()
-            .ok()
-            .map(|info| info.free as u64)
+        self.context.memory_info().ok().map(|info| info.free as u64)
     }
 
     pub(in crate::family::inkling2) fn has_evicted_experts(&self) -> bool {
@@ -993,10 +993,13 @@ impl GgufCuda {
             };
             let mut mask: Vec<bool> = (0..n_exp)
                 .map(|e| {
-                    resident.placement().placement(crate::expert_tier::ExpertId {
-                        layer: lid,
-                        expert: e as u32,
-                    }) == Placement::Gpu
+                    resident
+                        .placement()
+                        .placement(crate::expert_tier::ExpertId {
+                            layer: lid,
+                            expert: e as u32,
+                        })
+                        == Placement::Gpu
                 })
                 .collect();
             for &e in evict_exps {
@@ -1108,10 +1111,13 @@ impl GgufCuda {
             };
             let mut mask: Vec<bool> = (0..n_exp)
                 .map(|e| {
-                    resident.placement().placement(crate::expert_tier::ExpertId {
-                        layer: lid,
-                        expert: e as u32,
-                    }) == Placement::Gpu
+                    resident
+                        .placement()
+                        .placement(crate::expert_tier::ExpertId {
+                            layer: lid,
+                            expert: e as u32,
+                        })
+                        == Placement::Gpu
                 })
                 .collect();
             for &e in add_exps {
@@ -1169,6 +1175,123 @@ impl GgufCuda {
         self.resident_attention
             .as_ref()
             .map(|attn| (&self.context, attn))
+    }
+
+    /// Ensures progressive physical global KV rings cover `needed_tokens`, reclaiming adaptive
+    /// expert cache slots (and lowest-visit whole layers if necessary) before growing visit-by-visit
+    /// via bit-exact D2D copy of `[0..populated_tokens]`.
+    /// Returns `Ok(true)` if global KV rings were resized (caller must invalidate CUDA graphs).
+    pub(in crate::family::inkling2) fn ensure_progressive_kv(
+        &self,
+        populated_tokens: usize,
+        needed_tokens: usize,
+    ) -> Result<bool, EngError> {
+        let Some(ref attn) = self.resident_attention else {
+            return Ok(false);
+        };
+        let Some((target_ctx, delta_bytes, one_visit_bytes)) =
+            attn.progressive_growth_plan(needed_tokens)?
+        else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let headroom = residency::device_headroom(&self.context)?;
+        let swap_floor = headroom.saturating_sub(one_visit_bytes).max(128 << 20);
+        let (cleared_bytes, cleared_slots) = self.clear_cache();
+
+        let mut evicted_whole: Vec<u32> = Vec::new();
+        let required_free = delta_bytes.saturating_add(headroom);
+        if (self.context.memory_info()?.free as u64) < required_free {
+            let mut resident = self.resident.borrow_mut();
+            let mut candidates = resident.placement().full_layers();
+            // Evict lowest-visit layers first, preserving the highest-visit core layer.
+            candidates.sort_by_key(|&l| {
+                (
+                    self.layer_visit_counts
+                        .get(l as usize)
+                        .copied()
+                        .unwrap_or(0),
+                    std::cmp::Reverse(l),
+                )
+            });
+            for layer in candidates {
+                if resident.placement().full_layers().len() <= 1 {
+                    break;
+                }
+                if (self.context.memory_info()?.free as u64) >= required_free {
+                    break;
+                }
+                if resident.evict_whole_layer(layer) > 0 {
+                    evicted_whole.push(layer);
+                }
+            }
+        }
+
+        let receipt =
+            match attn.resize_global_kv(&self.context, target_ctx, populated_tokens, swap_floor) {
+                Ok(r) => r,
+                Err(err) => {
+                    // Restore adaptive cache cleanly even if growth was refused.
+                    let _ = self.refill_cache();
+                    return Err(err);
+                }
+            };
+        let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
+        let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
+        eprintln!(
+            "Inkling progressive KV grow {}",
+            serde_json::json!({
+                "from_tokens": receipt.old_context,
+                "to_tokens": receipt.new_context,
+                "populated_tokens": populated_tokens,
+                "old_kv_bytes": receipt.old_bytes,
+                "new_kv_bytes": receipt.new_bytes,
+                "delta_kv_bytes": receipt.new_bytes.saturating_sub(receipt.old_bytes),
+                "global_visits": receipt.global_visits,
+                "cleared_cache_bytes": cleared_bytes,
+                "cleared_cache_slots": cleared_slots,
+                "new_cache_bytes": new_cache_bytes,
+                "new_cache_slots": new_cache_slots,
+                "evicted_whole_layers": evicted_whole,
+                "min_free_bytes": receipt.min_free_bytes,
+                "free_after_bytes": free_after,
+                "elapsed_ms": (t0.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0,
+            })
+        );
+        Ok(true)
+    }
+
+    /// Contracts progressive physical global KV rings back to the initial rung on an empty reset
+    /// and immediately returns reclaimed VRAM to adaptive expert cache slots.
+    pub(in crate::family::inkling2) fn contract_progressive_kv_on_reset(
+        &self,
+    ) -> Result<bool, EngError> {
+        let Some(ref attn) = self.resident_attention else {
+            return Ok(false);
+        };
+        if !attn.should_contract_on_reset() {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let Some(receipt) = attn.contract_global_kv_to_initial(&self.context)? else {
+            return Ok(false);
+        };
+        let (new_cache_bytes, new_cache_slots) = self.refill_cache()?;
+        let free_after = self.context.memory_info().map(|i| i.free).unwrap_or(0);
+        eprintln!(
+            "Inkling progressive KV contract {}",
+            serde_json::json!({
+                "from_tokens": receipt.old_context,
+                "to_tokens": receipt.new_context,
+                "freed_kv_bytes": receipt.old_bytes.saturating_sub(receipt.new_bytes),
+                "new_kv_bytes": receipt.new_bytes,
+                "new_cache_bytes": new_cache_bytes,
+                "new_cache_slots": new_cache_slots,
+                "free_after_bytes": free_after,
+                "elapsed_ms": (t0.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0,
+            })
+        );
+        Ok(true)
     }
 
     pub(in crate::family::inkling2) fn relative_attention_projection(
@@ -1365,7 +1488,11 @@ impl GgufCuda {
             && let Some(plan) = resident_attention_plan.take()
         {
             let charge_reserve = Switch::ResidentAttentionReserve.on();
-            if let Ok(attn) = plan.try_load(&context, charge_reserve)? {
+            // Qualified constrained partial-fit path: enable progressive physical KV by default
+            // unless explicitly disabled via `FIFI_PROGRESSIVE_KV=0`.
+            if let Ok(attn) =
+                plan.try_load_with_progressive_default(&context, charge_reserve, packed)?
+            {
                 pre_admitted_attention = Some(attn);
             }
         }
@@ -1407,140 +1534,141 @@ impl GgufCuda {
                 resident_attention_admission(all_experts_at_attn, partial_resident_attention),
             ) {
                 (Some(plan), ResidentAttentionAdmission::Immediate) => {
-                let charge_reserve = Switch::ResidentAttentionReserve.on();
-                match plan.try_load(&context, charge_reserve)? {
-                    Ok(attn) => Some(attn),
-                    Err(plan)
-                        if evict_cfg.allows_conditional_default()
-                            && packed
-                            && stream_banks.is_some() =>
-                    {
-                        let free_before = context.memory_info()?.free as u64;
-                        let required = plan.min_required_free_bytes(charge_reserve)?;
-                        let deficit_bytes = required.saturating_sub(free_before).max(1);
-                        let whole_layers = resident.placement().full_layers();
-                        let layer_vram: Vec<u64> = (0..routed_layers)
-                            .map(|l| resident.layer_vram_bytes(l as u32))
-                            .collect();
-                        if let Some(chosen) = select_whole_layers_for_deficit(
-                            &whole_layers,
-                            &layer_vram,
-                            &layer_visit_counts,
-                            evict_cfg.max_evict_pct,
-                            deficit_bytes,
-                        ) && !chosen.is_empty()
+                    let charge_reserve = Switch::ResidentAttentionReserve.on();
+                    match plan.try_load(&context, charge_reserve)? {
+                        Ok(attn) => Some(attn),
+                        Err(plan)
+                            if evict_cfg.allows_conditional_default()
+                                && packed
+                                && stream_banks.is_some() =>
                         {
-                            let mut freed_bytes = 0u64;
-                            for &l in &chosen {
-                                freed_bytes =
-                                    freed_bytes.saturating_add(resident.evict_whole_layer(l));
-                            }
-                            match plan.try_load(&context, charge_reserve)? {
-                                Ok(attn) => {
-                                    // Upgrade stream_banks for fast batched streamed experts on
-                                    // the evicted layers when VRAM headroom admits.
-                                    if batch_experts
-                                        && !batch_streamed
-                                        && batch_streamed_allowed(false, true)
-                                        && let (Some(banks), Some(original)) =
-                                            (&mut stream_banks, stream_plan)
-                                    {
-                                        let gplan = streaming::group_plan(
-                                            &layers,
-                                            experts as usize,
-                                            spec.num_experts_per_tok as usize,
-                                            original,
-                                        )?;
-                                        let free_after_attn = (context.memory_info()?.free as u64)
-                                            .saturating_sub(device_headroom);
-                                        if gplan.bank_bytes() <= free_after_attn {
-                                            banks.replace_first(&context, gplan)?;
-                                            stream_bytes =
-                                                original.bank_bytes() + gplan.bank_bytes();
-                                            batch_streamed = true;
-                                        }
-                                    }
-                                    let free_after = context.memory_info()?.free as u64;
-                                    let chosen_visits: Vec<usize> = chosen
-                                        .iter()
-                                        .map(|&l| {
-                                            layer_visit_counts
-                                                .get(l as usize)
-                                                .copied()
-                                                .unwrap_or(0)
-                                        })
-                                        .collect();
-                                    let trigger = if evict_cfg.enabled {
-                                        "explicit"
-                                    } else {
-                                        "conditional-default; FIFI_MOE_EVICT=0 disables"
-                                    };
-                                    eprintln!(
-                                        "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB, trigger={trigger}) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
-                                        chosen.len() * experts as usize,
-                                        chosen.len(),
-                                        freed_bytes as f64 / (1024.0 * 1024.0),
-                                        free_before as f64 / (1024.0 * 1024.0),
-                                        free_after as f64 / (1024.0 * 1024.0),
-                                    );
-                                    evicted_layers = chosen;
-                                    Some(attn)
+                            let free_before = context.memory_info()?.free as u64;
+                            let required = plan.min_required_free_bytes(charge_reserve)?;
+                            let deficit_bytes = required.saturating_sub(free_before).max(1);
+                            let whole_layers = resident.placement().full_layers();
+                            let layer_vram: Vec<u64> = (0..routed_layers)
+                                .map(|l| resident.layer_vram_bytes(l as u32))
+                                .collect();
+                            if let Some(chosen) = select_whole_layers_for_deficit(
+                                &whole_layers,
+                                &layer_vram,
+                                &layer_visit_counts,
+                                evict_cfg.max_evict_pct,
+                                deficit_bytes,
+                            ) && !chosen.is_empty()
+                            {
+                                let mut freed_bytes = 0u64;
+                                for &l in &chosen {
+                                    freed_bytes =
+                                        freed_bytes.saturating_add(resident.evict_whole_layer(l));
                                 }
-                                Err(_plan) => {
-                                    // Uncompensated eviction: reload dropped layers directly from
-                                    // the mapped file so zero experts remain evicted on failure.
-                                    for &l in &chosen {
-                                        if let Some(layer_ref) =
-                                            layers.iter().find(|entry| entry.layer == l)
+                                match plan.try_load(&context, charge_reserve)? {
+                                    Ok(attn) => {
+                                        // Upgrade stream_banks for fast batched streamed experts on
+                                        // the evicted layers when VRAM headroom admits.
+                                        if batch_experts
+                                            && !batch_streamed
+                                            && batch_streamed_allowed(false, true)
+                                            && let (Some(banks), Some(original)) =
+                                                (&mut stream_banks, stream_plan)
                                         {
-                                            resident.reload_whole_layer(
-                                                &context, experts, layer_ref, file,
+                                            let gplan = streaming::group_plan(
+                                                &layers,
+                                                experts as usize,
+                                                spec.num_experts_per_tok as usize,
+                                                original,
                                             )?;
+                                            let free_after_attn = (context.memory_info()?.free
+                                                as u64)
+                                                .saturating_sub(device_headroom);
+                                            if gplan.bank_bytes() <= free_after_attn {
+                                                banks.replace_first(&context, gplan)?;
+                                                stream_bytes =
+                                                    original.bank_bytes() + gplan.bank_bytes();
+                                                batch_streamed = true;
+                                            }
                                         }
+                                        let free_after = context.memory_info()?.free as u64;
+                                        let chosen_visits: Vec<usize> = chosen
+                                            .iter()
+                                            .map(|&l| {
+                                                layer_visit_counts
+                                                    .get(l as usize)
+                                                    .copied()
+                                                    .unwrap_or(0)
+                                            })
+                                            .collect();
+                                        let trigger = if evict_cfg.enabled {
+                                            "explicit"
+                                        } else {
+                                            "conditional-default; FIFI_MOE_EVICT=0 disables"
+                                        };
+                                        eprintln!(
+                                            "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB, trigger={trigger}) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
+                                            chosen.len() * experts as usize,
+                                            chosen.len(),
+                                            freed_bytes as f64 / (1024.0 * 1024.0),
+                                            free_before as f64 / (1024.0 * 1024.0),
+                                            free_after as f64 / (1024.0 * 1024.0),
+                                        );
+                                        evicted_layers = chosen;
+                                        Some(attn)
                                     }
-                                    eprintln!(
-                                        "Inkling cuda: moe_evict could not unlock ResidentAttention (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
-                                        free_before as f64 / (1024.0 * 1024.0),
-                                        required as f64 / (1024.0 * 1024.0),
-                                    );
-                                    None
+                                    Err(_plan) => {
+                                        // Uncompensated eviction: reload dropped layers directly from
+                                        // the mapped file so zero experts remain evicted on failure.
+                                        for &l in &chosen {
+                                            if let Some(layer_ref) =
+                                                layers.iter().find(|entry| entry.layer == l)
+                                            {
+                                                resident.reload_whole_layer(
+                                                    &context, experts, layer_ref, file,
+                                                )?;
+                                            }
+                                        }
+                                        eprintln!(
+                                            "Inkling cuda: moe_evict could not unlock ResidentAttention (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
+                                            free_before as f64 / (1024.0 * 1024.0),
+                                            required as f64 / (1024.0 * 1024.0),
+                                        );
+                                        None
+                                    }
                                 }
+                            } else {
+                                None
                             }
-                        } else {
+                        }
+                        Err(_plan) => {
+                            if evict_cfg.explicitly_disabled && packed && stream_banks.is_some() {
+                                eprintln!(
+                                    "Inkling cuda: moe_evict skipped ResidentAttention fallback (explicitly disabled via FIFI_MOE_EVICT)"
+                                );
+                            }
                             None
                         }
                     }
-                    Err(_plan) => {
-                        if evict_cfg.explicitly_disabled && packed && stream_banks.is_some() {
+                }
+                (Some(plan), ResidentAttentionAdmission::Partial) => {
+                    let charge_reserve = Switch::ResidentAttentionReserve.on();
+                    match plan.try_load(&context, charge_reserve)? {
+                        Ok(attn) => {
+                            let full = resident.placement().full_layers().len();
+                            let free = context.memory_info()?.free;
                             eprintln!(
-                                "Inkling cuda: moe_evict skipped ResidentAttention fallback (explicitly disabled via FIFI_MOE_EVICT)"
+                                "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
+                                spec.stored_layers(),
                             );
+                            Some(attn)
                         }
-                        None
+                        Err(_plan) => None,
                     }
                 }
-            }
-            (Some(plan), ResidentAttentionAdmission::Partial) => {
-                let charge_reserve = Switch::ResidentAttentionReserve.on();
-                match plan.try_load(&context, charge_reserve)? {
-                    Ok(attn) => {
-                        let full = resident.placement().full_layers().len();
-                        let free = context.memory_info()?.free;
-                        eprintln!(
-                            "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
-                            spec.stored_layers(),
-                        );
-                        Some(attn)
-                    }
-                    Err(_plan) => None,
+                (Some(_), ResidentAttentionAdmission::Rejected) => {
+                    eprintln!("Inkling CUDA relative attention requires resident expert weights");
+                    None
                 }
+                (None, _) => None,
             }
-            (Some(_), ResidentAttentionAdmission::Rejected) => {
-                eprintln!("Inkling CUDA relative attention requires resident expert weights");
-                None
-            }
-            (None, _) => None,
-        }
         };
         let resident_attn_ms = pre_attn_ms + t_attn.elapsed().as_secs_f64() * 1e3;
         let t_opt = std::time::Instant::now();
@@ -1722,8 +1850,8 @@ impl GgufCuda {
             )
             .with_routed_visits_per_token(routed_visits);
             let evict_active = evict_cfg.enabled || !evicted_layers.is_empty();
-            let force_gpu_heat =
-                evict_cfg.enabled || (!evicted_layers.is_empty() && MoeHeatConfig::from_env()?.is_none());
+            let force_gpu_heat = evict_cfg.enabled
+                || (!evicted_layers.is_empty() && MoeHeatConfig::from_env()?.is_none());
             let heat = StepMoeHeat::from_env_or_gpu(&context, "inkling2", geom, force_gpu_heat)?;
             let evict = if evict_active && routed_layers > 0 {
                 let per_layer: Vec<u64> = layer_expert_bytes
@@ -1747,14 +1875,9 @@ impl GgufCuda {
                             .copied()
                             .filter(|&b| b > 0)
                             .unwrap_or(mean_expert_bytes);
-                        let visits = layer_visit_counts
-                            .get(li)
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1) as u64;
-                        let layer_decode_bytes = visits
-                            .saturating_mul(top_k as u64)
-                            .saturating_mul(eb);
+                        let visits = layer_visit_counts.get(li).copied().unwrap_or(1).max(1) as u64;
+                        let layer_decode_bytes =
+                            visits.saturating_mul(top_k as u64).saturating_mul(eb);
                         projected_decode_bytes_per_tok =
                             projected_decode_bytes_per_tok.saturating_add(layer_decode_bytes);
                         let layer_bytes = eb.saturating_mul(experts_per_layer as u64);
@@ -1851,8 +1974,10 @@ impl GgufCuda {
             cold_controller,
             resident: RefCell::new(resident),
             routed_layers,
+            layer_visit_counts,
             experts_per_layer: experts,
             cache: RefCell::default(),
+            cache_plan: RefCell::default(),
             prefill_report: profile.then(RefCell::default),
             moe_heat,
             moe_evict,

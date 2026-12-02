@@ -897,6 +897,161 @@ pub(crate) fn compare_four_policies(
 
 /// Progressive physical KV allocation policy decoupled from logical context ceiling.
 ///
+/// Environment switch arming opt-in runtime progressive physical KV allocation (default-off).
+pub(crate) const ENV_PROGRESSIVE_KV: &str = "FIFI_PROGRESSIVE_KV";
+/// Initial physical KV token rung when progressive allocation is armed (default `16384`).
+pub(crate) const ENV_PROGRESSIVE_KV_INIT_TOKENS: &str = "FIFI_PROGRESSIVE_KV_INIT_TOKENS";
+/// Optional fixed additive growth increment in tokens (when unset/0, uses doubling rungs).
+pub(crate) const ENV_PROGRESSIVE_KV_STEP_TOKENS: &str = "FIFI_PROGRESSIVE_KV_STEP_TOKENS";
+/// Whether empty-session reset contracts physical KV back to the initial rung (default `true`
+/// when `FIFI_PROGRESSIVE_KV=1`).
+pub(crate) const ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET: &str =
+    "FIFI_PROGRESSIVE_KV_CONTRACT_ON_RESET";
+
+/// Default initial physical KV rung (`16K` tokens, aligned to Honeycomb `128`-token blocks).
+pub(crate) const DEFAULT_PROGRESSIVE_KV_INIT_TOKENS: usize = 16_384;
+/// Default Honeycomb block alignment (`128` tokens).
+pub(crate) const DEFAULT_PROGRESSIVE_KV_BLOCK_TOKENS: usize = 128;
+
+/// Shared runtime environment policy for progressive physical KV allocation.
+///
+/// Uses a tri-state override (`env_override.unwrap_or(qualified_default)`):
+/// - `FIFI_PROGRESSIVE_KV=1` explicitly requests progressive allocation.
+/// - `FIFI_PROGRESSIVE_KV=0` explicitly disables progressive allocation (rollback).
+/// - Unset delegates to `qualified_default` (true on qualified memory-constrained
+///   partial-fit execution paths; false on unqualified or full-fit paths).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProgressiveKvRuntimePolicy {
+    pub(crate) env_override: Option<bool>,
+    pub(crate) initial_tokens: usize,
+    pub(crate) step_tokens: Option<usize>,
+    pub(crate) block_tokens: usize,
+    pub(crate) contract_on_reset: bool,
+}
+
+impl Default for ProgressiveKvRuntimePolicy {
+    fn default() -> Self {
+        Self {
+            env_override: None,
+            initial_tokens: DEFAULT_PROGRESSIVE_KV_INIT_TOKENS,
+            step_tokens: None,
+            block_tokens: DEFAULT_PROGRESSIVE_KV_BLOCK_TOKENS,
+            contract_on_reset: true,
+        }
+    }
+}
+
+impl ProgressiveKvRuntimePolicy {
+    pub(crate) fn from_env() -> Result<Self, EngError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(lookup: F) -> Result<Self, EngError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut policy = Self::default();
+        if let Some(raw) = lookup(ENV_PROGRESSIVE_KV)
+            && !raw.trim().is_empty()
+        {
+            policy.env_override = Some(parse_bool_env(ENV_PROGRESSIVE_KV, &raw)?);
+        }
+        if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_INIT_TOKENS) {
+            let v: usize = raw.trim().parse().map_err(|_| {
+                bad_request(format!(
+                    "{ENV_PROGRESSIVE_KV_INIT_TOKENS}={raw:?} is not a positive integer"
+                ))
+            })?;
+            if v == 0 {
+                return Err(bad_request(format!(
+                    "{ENV_PROGRESSIVE_KV_INIT_TOKENS} must be > 0"
+                )));
+            }
+            policy.initial_tokens = v;
+        }
+        if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_STEP_TOKENS) {
+            let v: usize = raw.trim().parse().map_err(|_| {
+                bad_request(format!(
+                    "{ENV_PROGRESSIVE_KV_STEP_TOKENS}={raw:?} is not a non-negative integer"
+                ))
+            })?;
+            policy.step_tokens = (v > 0).then_some(v);
+        }
+        if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET) {
+            policy.contract_on_reset = parse_bool_env(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET, &raw)?;
+        }
+        Ok(policy)
+    }
+
+    /// Resolves effective activation from `env_override.unwrap_or(qualified_default)`.
+    pub(crate) fn resolved_enabled(&self, qualified_default: bool) -> bool {
+        self.env_override.unwrap_or(qualified_default)
+    }
+
+    /// Initial physical KV capacity for a session with logical ceiling `logical_max_tokens`.
+    /// Returns `None` if progressive allocation is disabled for this path or `logical_max_tokens`
+    /// already fits within the initial rung.
+    pub(crate) fn initial_physical_for(
+        &self,
+        logical_max_tokens: usize,
+        qualified_default: bool,
+    ) -> Option<usize> {
+        if !self.resolved_enabled(qualified_default) {
+            return None;
+        }
+        let init = self.align(self.initial_tokens);
+        (logical_max_tokens > init).then_some(init)
+    }
+
+    /// Computes the next physical rung `>= needed_tokens` (clamped to `logical_max_tokens`).
+    /// Supports both power-of-two doubling (`step_tokens = None`: `16K -> 32K -> 64K -> 128K`)
+    /// and finer-grained additive increments (`step_tokens = Some(16K)`: `16K -> 32K -> 48K -> ...`).
+    pub(crate) fn next_rung_for(
+        &self,
+        current_physical: usize,
+        needed_tokens: usize,
+        logical_max_tokens: usize,
+    ) -> Result<Option<usize>, EngError> {
+        if needed_tokens > logical_max_tokens {
+            return Err(bad_request(format!(
+                "requested context {needed_tokens} exceeds logical ceiling {logical_max_tokens}"
+            )));
+        }
+        if needed_tokens <= current_physical {
+            return Ok(None);
+        }
+        let mut rung = current_physical.max(self.align(self.initial_tokens));
+        match self.step_tokens {
+            Some(step) => {
+                let inc = self.align(step);
+                while rung < needed_tokens && rung < logical_max_tokens {
+                    rung = rung.saturating_add(inc).min(logical_max_tokens);
+                }
+            }
+            None => {
+                while rung < needed_tokens && rung < logical_max_tokens {
+                    rung = rung.saturating_mul(2).min(logical_max_tokens);
+                }
+            }
+        }
+        let aligned = self.align(rung).min(logical_max_tokens);
+        Ok((aligned > current_physical).then_some(aligned))
+    }
+
+    fn align(&self, tokens: usize) -> usize {
+        let b = self.block_tokens.max(1);
+        tokens.div_ceil(b).saturating_mul(b)
+    }
+}
+
+fn parse_bool_env(name: &str, raw: &str) -> Result<bool, EngError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => Err(bad_request(format!("{name}={other:?} is not a boolean"))),
+    }
+}
+
 /// Rather than reserving `logical_max_tokens` of physical KV VRAM at startup (which sacrifices
 /// expert-cache residency before the context is actually populated), physical KV capacity grows
 /// along discrete block-aligned rungs (e.g., Honeycomb `128`-token blocks grouped into
@@ -1556,5 +1711,65 @@ mod tests {
 
         // Exceeding logical ceiling returns a clean BadRequest error.
         assert!(arb.ensure_capacity(131_073).is_err());
+    }
+
+    #[test]
+    fn progressive_kv_runtime_policy_supports_doubling_and_fine_grained_steps() {
+        let default_pol = ProgressiveKvRuntimePolicy::from_lookup(|_| None).unwrap();
+        assert_eq!(default_pol.env_override, None);
+        assert!(!default_pol.resolved_enabled(false));
+        assert!(default_pol.resolved_enabled(true));
+        assert_eq!(default_pol.initial_physical_for(131_072, false), None);
+        assert_eq!(
+            default_pol.initial_physical_for(131_072, true),
+            Some(16_384)
+        );
+
+        // Explicit =0 rollback disables even on qualified default-on paths.
+        let rollback = ProgressiveKvRuntimePolicy::from_lookup(|k| match k {
+            ENV_PROGRESSIVE_KV => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(rollback.env_override, Some(false));
+        assert!(!rollback.resolved_enabled(true));
+        assert_eq!(rollback.initial_physical_for(131_072, true), None);
+
+        let doubling = ProgressiveKvRuntimePolicy::from_lookup(|k| match k {
+            ENV_PROGRESSIVE_KV => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(doubling.env_override, Some(true));
+        assert!(doubling.resolved_enabled(false));
+        assert_eq!(doubling.initial_physical_for(131_072, false), Some(16_384));
+        assert_eq!(doubling.initial_physical_for(16_384, false), None);
+        assert_eq!(
+            doubling.next_rung_for(16_384, 16_384, 131_072).unwrap(),
+            None
+        );
+        assert_eq!(
+            doubling.next_rung_for(16_384, 16_385, 131_072).unwrap(),
+            Some(32_768)
+        );
+        assert_eq!(
+            doubling.next_rung_for(32_768, 65_537, 131_072).unwrap(),
+            Some(131_072)
+        );
+        assert!(doubling.next_rung_for(131_072, 131_073, 131_072).is_err());
+
+        let fine = ProgressiveKvRuntimePolicy::from_lookup(|k| match k {
+            ENV_PROGRESSIVE_KV => Some("true".into()),
+            ENV_PROGRESSIVE_KV_INIT_TOKENS => Some("16384".into()),
+            ENV_PROGRESSIVE_KV_STEP_TOKENS => Some("16384".into()),
+            ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!fine.contract_on_reset);
+        assert_eq!(
+            fine.next_rung_for(65_536, 66_000, 131_072).unwrap(),
+            Some(81_920)
+        );
     }
 }
