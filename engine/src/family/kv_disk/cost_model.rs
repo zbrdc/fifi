@@ -54,10 +54,11 @@ const TAIL_WINDOW_CAPACITY: usize = 32;
 /// Opt-in experimental env knob allowing healthy reads to stay concurrent during NAND write-GC
 /// degradation (`!write_healthy && read_healthy`). Defaults to `false` (conservative clamp).
 pub(crate) const GC_ALLOW_CONCURRENT_READS_VAR: &str = "FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS";
-/// Opt-in shadow-mode telemetry knob (`FIFI_COST_MODEL_SHADOW=1`): emits structured
-/// `fifi: cost_model_shadow` JSON records comparing proposed F3d decisions and predicted costs
-/// against actual outcomes and existing production decisions without changing allocation behavior.
-pub(crate) const COST_MODEL_SHADOW_VAR: &str = "FIFI_COST_MODEL_SHADOW";
+/// Opt-in shadow-mode telemetry knob (`FIFI_COST_MODEL_SHADOW=1`, shared with
+/// `family::mem::resource_cost`): emits structured `fifi: cost_model_shadow` JSON records
+/// comparing proposed F3d decisions and predicted costs against actual outcomes and existing
+/// production decisions without changing allocation behavior.
+pub(crate) use crate::family::mem::resource_cost::COST_MODEL_SHADOW_VAR;
 
 /// Returns whether the experimental GC read-concurrency override is enabled via environment.
 pub(crate) fn gc_allow_concurrent_reads_from_env() -> bool {
@@ -455,6 +456,30 @@ impl StorageDeviceProfile {
             _ => 1.0,
         }
     }
+
+    /// Projects this calibrated storage profile into the shared `family::mem::resource_cost`
+    /// ingestion contract without duplicating storage probes or rolling quantile tracking.
+    pub(crate) fn to_resource_calibration_input(
+        self,
+        payload_bytes_hint: u64,
+    ) -> crate::family::mem::resource_cost::StorageCalibrationInput {
+        crate::family::mem::resource_cost::StorageCalibrationInput {
+            seq_read_bps: self.seq_read_bps,
+            seq_read_p95_bps: self.seq_read_p95_bps,
+            seq_read_samples: self.seq_read_samples,
+            read_age_secs: self.read_age_secs as f64,
+            write_bps: Some(self.seq_write_bps),
+            h2d_bps: Some(self.h2d_bps),
+            d2h_bps: Some(self.d2h_bps),
+            learned_overlap: self.learned_overlap_ratio,
+            runtime_degraded: self.runtime_degraded,
+            payload_bytes_hint: if payload_bytes_hint > 0 {
+                payload_bytes_hint
+            } else {
+                self.max_calibrated_read_bytes
+            },
+        }
+    }
 }
 
 /// Storage access pattern for a restoration payload.
@@ -596,8 +621,8 @@ pub(crate) fn estimate_restore_cost(
     let expected_ms = queue_wait_ms + body_ms;
 
     // 1. Variance, sample saturation, staleness, workload-scale extrapolation, and trend.
-    let rel_dev = (profile.seq_read_dev_bps / profile.seq_read_bps.max(WRITE_RATE_FLOOR))
-        .clamp(0.05, 0.80);
+    let rel_dev =
+        (profile.seq_read_dev_bps / profile.seq_read_bps.max(WRITE_RATE_FLOOR)).clamp(0.05, 0.80);
     let sample_sat = (profile.seq_read_samples as f64) / ((profile.seq_read_samples as f64) + 4.0);
     let age_frac = ((profile.read_age_secs as f64) / PROFILE_STALE_HORIZON_SECS).clamp(0.0, 2.0);
     let freshness_factor = 1.0 / (1.0 + 0.5 * age_frac);
@@ -657,8 +682,13 @@ pub(crate) fn estimate_restore_cost(
     };
     let age_boost = 0.25 * age_frac;
     let scale_boost = (0.08 * scale_penalty_octaves).min(0.60);
-    let conservative_factor =
-        1.0 + 1.4 * rel_dev + small_sample_boost + state_boost + trend_boost + age_boost + scale_boost;
+    let conservative_factor = 1.0
+        + 1.4 * rel_dev
+        + small_sample_boost
+        + state_boost
+        + trend_boost
+        + age_boost
+        + scale_boost;
     let parametric_conservative_ms =
         queue_wait_ms * (1.0 + state_boost + trend_boost) + body_ms * conservative_factor;
 
@@ -670,7 +700,8 @@ pub(crate) fn estimate_restore_cost(
         .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR);
     let tail_conservative_ms = if let Some(p95_raw) = tail_rate {
         let p95_adj = access_adjusted_rate(p95_raw, profile.rand_read_bps, access);
-        let p95_eff = ((p95_adj - expert_load * 0.85) / ssd_concurrency).max(MIN_EFFECTIVE_READ_BPS);
+        let p95_eff =
+            ((p95_adj - expert_load * 0.85) / ssd_concurrency).max(MIN_EFFECTIVE_READ_BPS);
         let p95_read_ms = (bytes_f / p95_eff) * 1_000.0;
         let (p95_body_ms, _) = compose_pipeline_body(
             bytes_f,
@@ -702,11 +733,7 @@ pub(crate) fn estimate_restore_cost(
     }
 }
 
-fn access_adjusted_rate(
-    seq_bps: f64,
-    rand_bps: Option<f64>,
-    access: StorageAccessPattern,
-) -> f64 {
+fn access_adjusted_rate(seq_bps: f64, rand_bps: Option<f64>, access: StorageAccessPattern) -> f64 {
     match access {
         StorageAccessPattern::Sequential => seq_bps,
         StorageAccessPattern::FragmentedBlocks { block_bytes } => {
@@ -840,9 +867,15 @@ pub(crate) fn evaluate_restore_vs_recompute(
     {
         (RestoreAction::Recompute, "conservative_restore_exceeds_slo")
     } else if restore.conservative_ms < recompute_ms {
-        (RestoreAction::Restore, "conservative_restore_beats_recompute")
+        (
+            RestoreAction::Restore,
+            "conservative_restore_beats_recompute",
+        )
     } else {
-        (RestoreAction::Recompute, "recompute_beats_conservative_restore")
+        (
+            RestoreAction::Recompute,
+            "recompute_beats_conservative_restore",
+        )
     };
 
     BreakevenDecision {
@@ -1241,7 +1274,10 @@ mod tests {
 
         let gc = kingston_gc_profile();
         assert!(gc.read_healthy(), "350 MB/s reads are healthy");
-        assert!(!gc.write_healthy(), "4.3 MiB/s fsync write probe is degraded");
+        assert!(
+            !gc.write_healthy(),
+            "4.3 MiB/s fsync write probe is degraded"
+        );
         assert!(gc.gc_write_degraded());
         assert_eq!(gc.recommended_read_concurrency(2, false), 1);
         assert_eq!(gc.recommended_read_concurrency(2, true), 2);
@@ -1459,7 +1495,8 @@ mod tests {
             StorageWorkloadLoad::default(),
             true,
         );
-        let idle_dec = evaluate_restore_vs_recompute(prefix_tokens, prefill_tok_per_s, idle_est, None);
+        let idle_dec =
+            evaluate_restore_vs_recompute(prefix_tokens, prefill_tok_per_s, idle_est, None);
         assert_eq!(idle_dec.action, RestoreAction::Restore, "{idle_dec:?}");
 
         let contended_est = estimate_restore_cost(
@@ -1482,7 +1519,11 @@ mod tests {
         assert!(contended_est.conservative_ms > idle_est.conservative_ms * 3.0);
         let contended_dec =
             evaluate_restore_vs_recompute(prefix_tokens, prefill_tok_per_s, contended_est, None);
-        assert_eq!(contended_dec.action, RestoreAction::Recompute, "{contended_dec:?}");
+        assert_eq!(
+            contended_dec.action,
+            RestoreAction::Recompute,
+            "{contended_dec:?}"
+        );
     }
 
     #[test]
@@ -1567,7 +1608,11 @@ mod tests {
             pipeline,
             StorageWorkloadLoad::default(),
         );
-        assert_eq!(drop_dec.tier, MemoryTierChoice::DropAndRecompute, "{drop_dec:?}");
+        assert_eq!(
+            drop_dec.tier,
+            MemoryTierChoice::DropAndRecompute,
+            "{drop_dec:?}"
+        );
     }
 
     #[test]
@@ -1659,5 +1704,790 @@ mod tests {
         );
         assert_eq!(prop.tier, MemoryTierChoice::ParkRam);
         assert_eq!(audit.decision_agreements, 2);
+    }
+
+    #[test]
+    fn storage_profile_bridges_cleanly_into_resource_cost_estimator() {
+        use crate::family::mem::phase_residency::PhaseThroughput;
+        use crate::family::mem::resource_cost::{
+            ContentionState, HardwareClass, KvRestoreRequest, ResourceCostEstimator,
+        };
+
+        let sam = samsung_profile();
+        let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        est.ingest_storage_profile(sam.to_resource_calibration_input(256 * MIB), 100.0);
+        est.sync_from_phase_throughput(
+            PhaseThroughput {
+                prefill_tok_s: 4_000.0,
+                decode_tok_s: 80.0,
+            },
+            100.0,
+        );
+
+        let kv_eval = est
+            .estimate_kv_restore(
+                KvRestoreRequest {
+                    total_prompt_tokens: 32_768,
+                    ram_best_len: 0,
+                    candidate_key_len: 32_768,
+                    snapshot_bytes: 256 * MIB,
+                    temporary_stage_bytes: 32 * MIB,
+                    contention: ContentionState::Idle,
+                },
+                100.0,
+            )
+            .expect("calibrated storage profile must produce a KvRestore evaluation");
+        assert!(kv_eval.expected_latency_ms > 100.0);
+        assert!(kv_eval.conservative_latency_ms >= kv_eval.expected_latency_ms);
+        assert!(kv_eval.confidence.sample_count >= 6);
+        assert!(!kv_eval.confidence.degraded);
+        assert!(kv_eval.expected_future_savings_ms > 0.0);
+    }
+
+    /// Physical NVMe calibration campaign (F3d.2) exercising real `KvDisk` `O_DIRECT` + CRC32C +
+    /// SHA-256 writes/reads across Samsung 990 PRO and Kingston `OM8PCP31024F-A01`.
+    ///
+    /// Invoked explicitly via:
+    /// `F3D2_SAMSUNG_DIR=... F3D2_KINGSTON_DIR=... F3D2_CAL_OUT_JSON=... cargo test --lib \
+    ///   family::kv_disk::cost_model::tests::f3d2_physical_calibration_campaign -- --ignored --nocapture --test-threads=1`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "physical NVMe multi-GiB calibration campaign; run explicitly with F3D2_* env vars"]
+    fn f3d2_physical_calibration_campaign() {
+        use super::super::{
+            Capture, FamilyContract, KvDisk, LoadIdentity, ObjectRole, Push, WriteSpec,
+        };
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::path::{Path, PathBuf};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_load(tag: &str) -> LoadIdentity {
+            LoadIdentity {
+                weights: format!("f3d2-cal-{tag}"),
+                tokenizer: "tok".to_owned(),
+                template: "tpl".to_owned(),
+                numeric_path: "steps-fp16".to_owned(),
+                layout: "f3d2-cal".to_owned(),
+                family: FamilyContract {
+                    adapter: "f3d2.cal",
+                    backend: "linux.nvme",
+                    snapshot_schema: "f3d2.v1",
+                    payload_abi: "f3d2.payload.v1",
+                    position_policy: "absolute",
+                    render_mode: "chat",
+                },
+            }
+        }
+
+        fn split_objects(total_bytes: u64) -> Vec<u64> {
+            const MAX_OBJ: u64 = 256 * MIB;
+            let mut out = Vec::new();
+            let mut rem = total_bytes;
+            while rem > 0 {
+                let n = rem.min(MAX_OBJ);
+                out.push(n);
+                rem -= n;
+            }
+            out
+        }
+
+        fn write_streaming_entry(
+            cache: &mut KvDisk,
+            key: &[u32],
+            total_bytes: u64,
+            seed: u8,
+        ) -> f64 {
+            let obj_bytes = split_objects(total_bytes);
+            let obj_roles = vec![ObjectRole::Pages; obj_bytes.len()];
+            let spec = WriteSpec {
+                tokens: key.to_vec(),
+                capture: Capture::Tip,
+                object_bytes: obj_bytes,
+                object_roles: obj_roles,
+                reused_objects: Vec::new(),
+            };
+            let t0 = Instant::now();
+            let job = cache.begin_write(spec).expect("begin_write");
+            let chunk_size: usize = 8 << 20;
+            let mut pattern = vec![0u8; chunk_size];
+            for (i, b) in pattern.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31) ^ (seed as usize)) & 0xff) as u8;
+            }
+            let mut remaining = total_bytes;
+            let mut chunk_idx: u64 = 0;
+            while remaining > 0 {
+                let n = (remaining as usize).min(chunk_size);
+                let mut buf = pattern[..n].to_vec();
+                // Stamp each 8 MiB chunk uniquely so multi-object entries never content-dedup.
+                let tag = chunk_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(seed);
+                buf[..8].copy_from_slice(&tag.to_le_bytes());
+                chunk_idx += 1;
+                loop {
+                    match cache.push(&job, buf) {
+                        Push::Sent => break,
+                        Push::Full(back) => {
+                            buf = back;
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Push::Dead => panic!("kv_disk writer thread died"),
+                    }
+                }
+                remaining -= n as u64;
+            }
+            assert!(
+                cache.wait_idle(Duration::from_secs(600)),
+                "kv_disk writer timed out"
+            );
+            let events = cache.poll();
+            let mut saw_done = false;
+            for ev in events {
+                match ev {
+                    super::super::WriteEvent::Done { .. } => saw_done = true,
+                    super::super::WriteEvent::Failed { reason, .. } => {
+                        panic!("kv_disk write failed: {reason}");
+                    }
+                }
+            }
+            assert!(
+                saw_done,
+                "kv_disk writer completed without WriteEvent::Done"
+            );
+            t0.elapsed().as_secs_f64() * 1_000.0
+        }
+
+        fn read_verified_entry(cache: &mut KvDisk, key: &[u32], total_bytes: u64) -> f64 {
+            let mut prompt = key.to_vec();
+            prompt.push(0xFFFF_FFFF);
+            let obj_bytes = split_objects(total_bytes);
+            let cand = cache.lookup(&prompt).expect("written entry must exist");
+            let t0 = Instant::now();
+            let mut seen = 0u64;
+            let stats = cache
+                .read(&cand, &prompt, &obj_bytes, &mut |_obj, _off, bytes| {
+                    seen += bytes.len() as u64;
+                    Ok(())
+                })
+                .expect("verified KvDisk read");
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(seen, total_bytes);
+            assert_eq!(stats.bytes, total_bytes);
+            ms
+        }
+
+        fn make_profile(
+            cache: &KvDisk,
+            tracker: &ReadDistributionTracker,
+            ewma_bps: Option<f64>,
+            dev_bps: Option<f64>,
+            samples: u32,
+            age_secs: u64,
+        ) -> StorageDeviceProfile {
+            let q = tracker.quantiles();
+            let mut prof = StorageDeviceProfile::from_calibration(
+                cache.probe_rate(),
+                ewma_bps.or_else(|| cache.calibrated_read_bps()),
+                dev_bps.or_else(|| cache.calibrated_read_dev_bps()),
+                q.p95_tail_bps.or_else(|| cache.calibrated_read_p95_bps()),
+                samples,
+                age_secs,
+                tracker.max_observed_bytes(),
+                cache.calibrated_write_bps(),
+                cache.calibrated_write_dev_bps,
+                u32::from(cache.calibrated_write_bps().is_some()),
+                cache.sector_verify_ms,
+                cache.sector_baseline_ms,
+                cache.is_runtime_degraded(),
+            );
+            prof.seq_read_p99_bps = q.p99_tail_bps;
+            prof.recovery_trend = tracker.recovery_trend();
+            prof
+        }
+
+        fn update_online_read(
+            tracker: &mut ReadDistributionTracker,
+            ewma_bps: &mut Option<f64>,
+            dev_bps: &mut Option<f64>,
+            samples: &mut u32,
+            bytes: u64,
+            actual_ms: f64,
+        ) {
+            let rate_bps = (bytes as f64) / (actual_ms / 1_000.0);
+            let baseline = ewma_bps.unwrap_or(rate_bps);
+            tracker.record_read(bytes, rate_bps, baseline);
+            match *ewma_bps {
+                Some(prev) => {
+                    let abs_err = (rate_bps - prev).abs();
+                    *ewma_bps = Some(0.30 * rate_bps + 0.70 * prev);
+                    *dev_bps = Some(match *dev_bps {
+                        Some(d) => 0.30 * abs_err + 0.70 * d,
+                        None => abs_err,
+                    });
+                }
+                None => {
+                    *ewma_bps = Some(rate_bps);
+                    *dev_bps = Some(rate_bps * 0.15);
+                }
+            }
+            *samples = samples.saturating_add(1);
+        }
+
+        fn eval_decision_errors(
+            bytes: u64,
+            est: RestoreCostEstimate,
+            actual_ms: f64,
+        ) -> (u64, u64, u64, u64) {
+            // 16 KiB/token KV density across 6 realistic prefill speeds (500..16000 tok/s).
+            let prefix_tokens = ((bytes / (16 << 10)).max(256)) as usize;
+            let rates = [500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0];
+            let mut total = 0u64;
+            let mut wrong = 0u64;
+            let mut false_restore = 0u64;
+            let mut false_recompute = 0u64;
+            for rate in rates {
+                let recompute_ms = (prefix_tokens as f64 / rate) * 1_000.0;
+                let truth_restore = actual_ms <= recompute_ms;
+                let pred = evaluate_restore_vs_recompute(prefix_tokens, rate, est, None);
+                let pred_restore = pred.action == RestoreAction::Restore;
+                total += 1;
+                if pred_restore != truth_restore {
+                    wrong += 1;
+                    if pred_restore {
+                        false_restore += 1;
+                    } else {
+                        false_recompute += 1;
+                    }
+                }
+            }
+            (total, wrong, false_restore, false_recompute)
+        }
+
+        fn measure_buffered_read_ms(path: &Path, drop_cache: bool) -> (f64, u64) {
+            let mut file = std::fs::File::open(path).expect("open buffered file");
+            if drop_cache {
+                let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
+            }
+            let mut buf = vec![0u8; 4 << 20];
+            let mut total = 0u64;
+            let t0 = Instant::now();
+            loop {
+                let n = file.read(&mut buf).expect("buffered read");
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+            (t0.elapsed().as_secs_f64() * 1_000.0, total)
+        }
+
+        fn run_drive_campaign(name: &str, root: &Path, include_8gib: bool) -> serde_json::Value {
+            let _guard = CleanupDir(root.to_path_buf());
+            let _ = std::fs::remove_dir_all(root);
+            std::fs::create_dir_all(root).expect("create drive scratch");
+
+            let mut records: Vec<serde_json::Value> = Vec::new();
+            let mut audit = ShadowAuditCounters::default();
+            let mut dec_total = 0u64;
+            let mut dec_wrong = 0u64;
+            let mut dec_false_restore = 0u64;
+            let mut dec_false_recompute = 0u64;
+
+            let quota = if include_8gib { 12 * GIB } else { 8 * GIB };
+            let main_dir = root.join("main_cache");
+            let (mut cache, _) = KvDisk::open(&main_dir, quota, &make_load(name)).expect("open");
+            let startup_probe_mib_s = cache.probe_rate() / (MIB as f64);
+
+            let mut tracker = ReadDistributionTracker::default();
+            let mut ewma_bps: Option<f64> = None;
+            let mut dev_bps: Option<f64> = None;
+            let mut samples: u32 = 0;
+
+            let mut record_case = |scenario: &str,
+                                   bytes: u64,
+                                   est: RestoreCostEstimate,
+                                   actual_ms: f64,
+                                   profile: &StorageDeviceProfile,
+                                   extra: serde_json::Value| {
+                let bias = est.expected_ms / actual_ms.max(0.01);
+                let ape = (est.expected_ms - actual_ms).abs() / actual_ms.max(0.01);
+                let covered = actual_ms <= est.conservative_ms;
+                let (dt, dw, dfr, dfrec) = eval_decision_errors(bytes, est, actual_ms);
+                dec_total += dt;
+                dec_wrong += dw;
+                dec_false_restore += dfr;
+                dec_false_recompute += dfrec;
+                shadow_observe_restore(
+                    &mut audit,
+                    name,
+                    bytes,
+                    ((bytes / (16 << 10)).max(256)) as usize,
+                    Some(4_000.0),
+                    profile,
+                    est,
+                    actual_ms,
+                    Some(RestoreAction::Restore),
+                );
+                records.push(serde_json::json!({
+                    "drive": name,
+                    "scenario": scenario,
+                    "bytes": bytes,
+                    "mib": bytes as f64 / (MIB as f64),
+                    "expected_ms": (est.expected_ms * 100.0).round() / 100.0,
+                    "conservative_ms": (est.conservative_ms * 100.0).round() / 100.0,
+                    "actual_ms": (actual_ms * 100.0).round() / 100.0,
+                    "actual_mb_s": ((bytes as f64 / (actual_ms / 1_000.0)) / 1e6 * 10.0).round() / 10.0,
+                    "bias_ratio": (bias * 1000.0).round() / 1000.0,
+                    "ape": (ape * 1000.0).round() / 1000.0,
+                    "covered": covered,
+                    "confidence": (est.confidence * 1000.0).round() / 1000.0,
+                    "gc_write_degraded": profile.gc_write_degraded(),
+                    "decision_wrong": dw,
+                    "decision_total": dt,
+                    "extra": extra,
+                }));
+            };
+
+            // 1. Healthy idle payload size sweep (4 MiB .. 4 GiB, plus optional 8 GiB).
+            let mut sizes = vec![4 * MIB, 64 * MIB, 256 * MIB, GIB, 2 * GIB, 4 * GIB];
+            if include_8gib {
+                sizes.push(8 * GIB);
+            }
+            for (idx, &sz) in sizes.iter().enumerate() {
+                let key: Vec<u32> = (0..2_049u32).map(|i| i + (idx as u32) * 10_000).collect();
+                let write_ms = write_streaming_entry(&mut cache, &key, sz, idx as u8 + 1);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let est = estimate_restore_cost(
+                    sz,
+                    &prof,
+                    StorageAccessPattern::Sequential,
+                    RestorePipelineMode::Serialized,
+                    StorageWorkloadLoad::default(),
+                    false,
+                );
+                let actual_ms = read_verified_entry(&mut cache, &key, sz);
+                record_case(
+                    "idle_size_sweep",
+                    sz,
+                    est,
+                    actual_ms,
+                    &prof,
+                    serde_json::json!({ "write_ms": (write_ms * 10.0).round() / 10.0 }),
+                );
+                update_online_read(
+                    &mut tracker,
+                    &mut ewma_bps,
+                    &mut dev_bps,
+                    &mut samples,
+                    sz,
+                    actual_ms,
+                );
+                // Reclaim multi-GiB entries immediately to keep disk headroom safe.
+                if sz >= GIB {
+                    drop(cache);
+                    let _ = std::fs::remove_dir_all(&main_dir);
+                    let (reopened, _) =
+                        KvDisk::open(&main_dir, quota, &make_load(name)).expect("reopen");
+                    cache = reopened;
+                }
+            }
+
+            // 2. Cold O_DIRECT vs cold buffered vs warm page cache on 256 MiB & 1 GiB.
+            let mut cache_mode_results = Vec::new();
+            for &sz in &[256 * MIB, GIB] {
+                let raw_path = root.join(format!("pagecache_{sz}.bin"));
+                {
+                    let mut f = std::fs::File::create(&raw_path).expect("create raw");
+                    let block = vec![0xA5u8; 8 << 20];
+                    let mut rem = sz;
+                    while rem > 0 {
+                        let n = (rem as usize).min(block.len());
+                        std::io::Write::write_all(&mut f, &block[..n]).expect("write raw");
+                        rem -= n as u64;
+                    }
+                    f.sync_all().expect("sync raw");
+                }
+                let (cold_buf_ms, n1) = measure_buffered_read_ms(&raw_path, true);
+                let (warm_buf_ms, n2) = measure_buffered_read_ms(&raw_path, false);
+                assert_eq!(n1, sz);
+                assert_eq!(n2, sz);
+                let _ = std::fs::remove_file(&raw_path);
+
+                let key: Vec<u32> = (0..2_049u32)
+                    .map(|i| i + 900_000 + (sz / MIB) as u32)
+                    .collect();
+                let _ = write_streaming_entry(&mut cache, &key, sz, 77);
+                let odirect_verified_ms = read_verified_entry(&mut cache, &key, sz);
+                cache_mode_results.push(serde_json::json!({
+                    "mib": sz / MIB,
+                    "cold_odirect_verified_ms": (odirect_verified_ms * 10.0).round() / 10.0,
+                    "cold_buffered_ms": (cold_buf_ms * 10.0).round() / 10.0,
+                    "warm_pagecache_ms": (warm_buf_ms * 10.0).round() / 10.0,
+                    "warm_vs_odirect_speedup": (odirect_verified_ms / warm_buf_ms.max(0.1) * 100.0).round() / 100.0,
+                }));
+                if sz >= GIB {
+                    drop(cache);
+                    let _ = std::fs::remove_dir_all(&main_dir);
+                    let (reopened, _) =
+                        KvDisk::open(&main_dir, quota, &make_load(name)).expect("reopen");
+                    cache = reopened;
+                }
+            }
+
+            // 3. Concurrent readers (1, 2, 4) on 256 MiB verified reads.
+            let conc_sz = 256 * MIB;
+            for &readers in &[1usize, 2, 4] {
+                let mut dirs = Vec::new();
+                for r in 0..readers {
+                    let d = root.join(format!("conc_{readers}_{r}"));
+                    let (mut c, _) =
+                        KvDisk::open(&d, 2 * GIB, &make_load(name)).expect("open conc");
+                    let k: Vec<u32> = (0..2_049u32)
+                        .map(|i| i + (r as u32) * 5_000 + 50_000)
+                        .collect();
+                    let _ = write_streaming_entry(&mut c, &k, conc_sz, r as u8 + 10);
+                    dirs.push((d, k, c));
+                }
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let est = estimate_restore_cost(
+                    conc_sz,
+                    &prof,
+                    StorageAccessPattern::Sequential,
+                    RestorePipelineMode::Serialized,
+                    StorageWorkloadLoad {
+                        active_restores: readers - 1,
+                        active_spills: 0,
+                        expert_stream_bps: 0.0,
+                        pcie_competing_bps: 0.0,
+                    },
+                    false,
+                );
+                let barrier = Arc::new(std::sync::Barrier::new(readers));
+                let handles: Vec<_> = dirs
+                    .into_iter()
+                    .map(|(d, k, mut c)| {
+                        let b = Arc::clone(&barrier);
+                        std::thread::spawn(move || {
+                            b.wait();
+                            let ms = read_verified_entry(&mut c, &k, conc_sz);
+                            drop(c);
+                            let _ = std::fs::remove_dir_all(&d);
+                            ms
+                        })
+                    })
+                    .collect();
+                let mut latencies: Vec<f64> =
+                    handles.into_iter().map(|h| h.join().unwrap()).collect();
+                latencies.sort_by(|a, b| a.total_cmp(b));
+                let worst_ms = *latencies.last().unwrap();
+                record_case(
+                    &format!("concurrent_readers_{readers}"),
+                    conc_sz,
+                    est,
+                    worst_ms,
+                    &prof,
+                    serde_json::json!({ "readers": readers, "latencies_ms": latencies }),
+                );
+            }
+
+            // 4. Sustained background write contention (O_DIRECT + fsync writer) + spill accounting.
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_w = Arc::clone(&stop);
+                let dd_path = root.join("dd_contention.bin");
+                let dd_path_w = dd_path.clone();
+                let writer = std::thread::spawn(move || {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.create(true)
+                        .write(true)
+                        .truncate(true)
+                        .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32);
+                    if let Ok(mut f) = opts.open(&dd_path_w) {
+                        let len = 4 << 20;
+                        let raw = vec![0x77u8; len + 4096];
+                        let off = (4096 - ((raw.as_ptr() as usize) % 4096)) % 4096;
+                        let slice = &raw[off..off + len];
+                        let mut chunks = 0usize;
+                        while !stop_w.load(Ordering::Relaxed) {
+                            let _ = std::io::Write::write_all(&mut f, slice);
+                            let _ = f.sync_data();
+                            chunks += 1;
+                            if chunks >= 64 {
+                                let _ = std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0));
+                                chunks = 0;
+                            }
+                        }
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                let key: Vec<u32> = (0..2_049u32).map(|i| i + 700_000).collect();
+                let _ = write_streaming_entry(&mut cache, &key, 256 * MIB, 33);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let est = estimate_restore_cost(
+                    256 * MIB,
+                    &prof,
+                    StorageAccessPattern::Sequential,
+                    RestorePipelineMode::Serialized,
+                    StorageWorkloadLoad {
+                        active_restores: 0,
+                        active_spills: 1,
+                        expert_stream_bps: 0.0,
+                        pcie_competing_bps: 0.0,
+                    },
+                    false,
+                );
+                let actual_ms = read_verified_entry(&mut cache, &key, 256 * MIB);
+                stop.store(true, Ordering::Relaxed);
+                let _ = writer.join();
+                let _ = std::fs::remove_file(&dd_path);
+                record_case(
+                    "sustained_write_contention",
+                    256 * MIB,
+                    est,
+                    actual_ms,
+                    &prof,
+                    serde_json::json!({ "active_spills": 1 }),
+                );
+            }
+
+            // 5. Competing simulated MoE expert streaming (background sequential read load).
+            {
+                let expert_path = root.join("expert_stream.bin");
+                {
+                    let mut f = std::fs::File::create(&expert_path).expect("create expert file");
+                    let block = vec![0x5Au8; 8 << 20];
+                    for _ in 0..64 {
+                        std::io::Write::write_all(&mut f, &block).expect("write expert");
+                    }
+                    f.sync_all().expect("sync expert");
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                let bytes_streamed = Arc::new(AtomicU64::new(0));
+                let stop_r = Arc::clone(&stop);
+                let streamed_r = Arc::clone(&bytes_streamed);
+                let ep = expert_path.clone();
+                let t_stream_start = Instant::now();
+                let streamer = std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 4 << 20];
+                    while !stop_r.load(Ordering::Relaxed) {
+                        if let Ok(mut f) = std::fs::File::open(&ep) {
+                            let _ = rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed);
+                            while !stop_r.load(Ordering::Relaxed) {
+                                match f.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        streamed_r.fetch_add(n as u64, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(200));
+                let elapsed_pre = t_stream_start.elapsed().as_secs_f64().max(0.05);
+                let est_expert_bps = (bytes_streamed.load(Ordering::Relaxed) as f64) / elapsed_pre;
+                let key: Vec<u32> = (0..2_049u32).map(|i| i + 750_000).collect();
+                let _ = write_streaming_entry(&mut cache, &key, 256 * MIB, 44);
+                let prof = make_profile(&cache, &tracker, ewma_bps, dev_bps, samples, 0);
+                let est = estimate_restore_cost(
+                    256 * MIB,
+                    &prof,
+                    StorageAccessPattern::Sequential,
+                    RestorePipelineMode::Serialized,
+                    StorageWorkloadLoad {
+                        active_restores: 0,
+                        active_spills: 0,
+                        expert_stream_bps: est_expert_bps.min(prof.seq_read_bps * 0.5),
+                        pcie_competing_bps: 0.0,
+                    },
+                    false,
+                );
+                let actual_ms = read_verified_entry(&mut cache, &key, 256 * MIB);
+                stop.store(true, Ordering::Relaxed);
+                let _ = streamer.join();
+                let _ = std::fs::remove_file(&expert_path);
+                record_case(
+                    "competing_expert_streaming",
+                    256 * MIB,
+                    est,
+                    actual_ms,
+                    &prof,
+                    serde_json::json!({ "expert_stream_mb_s": (est_expert_bps / 1e6 * 10.0).round() / 10.0 }),
+                );
+            }
+
+            // 6. Fresh vs stale profile comparison on reopen (0s vs 1800s stale).
+            let key_reopen: Vec<u32> = (0..2_049u32).map(|i| i + 800_000).collect();
+            let _ = write_streaming_entry(&mut cache, &key_reopen, 256 * MIB, 55);
+            drop(cache);
+            let (mut reopened, _) =
+                KvDisk::open(&main_dir, quota, &make_load(name)).expect("reopen fresh");
+            let fresh_prof = make_profile(&reopened, &tracker, ewma_bps, dev_bps, samples, 0);
+            let stale_prof = make_profile(&reopened, &tracker, ewma_bps, dev_bps, samples, 1_800);
+            let fresh_est = estimate_restore_cost(
+                256 * MIB,
+                &fresh_prof,
+                StorageAccessPattern::Sequential,
+                RestorePipelineMode::Serialized,
+                StorageWorkloadLoad::default(),
+                false,
+            );
+            let stale_est = estimate_restore_cost(
+                256 * MIB,
+                &stale_prof,
+                StorageAccessPattern::Sequential,
+                RestorePipelineMode::Serialized,
+                StorageWorkloadLoad::default(),
+                false,
+            );
+            let reopen_actual_ms = read_verified_entry(&mut reopened, &key_reopen, 256 * MIB);
+            record_case(
+                "reopen_fresh_profile",
+                256 * MIB,
+                fresh_est,
+                reopen_actual_ms,
+                &fresh_prof,
+                serde_json::json!({ "age_secs": 0 }),
+            );
+            record_case(
+                "reopen_stale_profile_1800s",
+                256 * MIB,
+                stale_est,
+                reopen_actual_ms,
+                &stale_prof,
+                serde_json::json!({ "age_secs": 1800 }),
+            );
+            assert!(stale_est.confidence < fresh_est.confidence);
+            assert!(stale_est.conservative_ms >= fresh_est.conservative_ms);
+            drop(reopened);
+
+            // 7. Post-burst NAND GC recovery probe + Arm A (1 reader) vs Arm B (2 readers).
+            let burst_path = root.join("gc_burst.bin");
+            {
+                let mut f = std::fs::File::create(&burst_path).expect("create burst");
+                let block = vec![0x3Cu8; 8 << 20];
+                for _ in 0..256 {
+                    std::io::Write::write_all(&mut f, &block).expect("write burst");
+                }
+                f.sync_all().expect("sync burst");
+            }
+            let _ = std::fs::remove_file(&burst_path);
+            let gc_dir_a = root.join("gc_arm_a");
+            let gc_dir_b = root.join("gc_arm_b");
+            let (mut gc_a, _) =
+                KvDisk::open(&gc_dir_a, 2 * GIB, &make_load(name)).expect("open gc a");
+            let (mut gc_b, _) =
+                KvDisk::open(&gc_dir_b, 2 * GIB, &make_load(name)).expect("open gc b");
+            let ka: Vec<u32> = (0..2_049u32).map(|i| i + 850_000).collect();
+            let kb: Vec<u32> = (0..2_049u32).map(|i| i + 860_000).collect();
+            let _ = write_streaming_entry(&mut gc_a, &ka, 256 * MIB, 61);
+            let _ = write_streaming_entry(&mut gc_b, &kb, 256 * MIB, 62);
+            let gc_prof = make_profile(&gc_a, &tracker, ewma_bps, dev_bps, samples, 0);
+            let arm_a_cap = gc_prof.recommended_read_concurrency(2, false);
+            let arm_b_cap = gc_prof.recommended_read_concurrency(2, true);
+            let t_arm_a = Instant::now();
+            let a1 = read_verified_entry(&mut gc_a, &ka, 256 * MIB);
+            let a2 = read_verified_entry(&mut gc_b, &kb, 256 * MIB);
+            let arm_a_total_ms = t_arm_a.elapsed().as_secs_f64() * 1_000.0;
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let t_arm_b = Instant::now();
+            let h1 = std::thread::spawn(move || {
+                b1.wait();
+                read_verified_entry(&mut gc_a, &ka, 256 * MIB)
+            });
+            let h2 = std::thread::spawn(move || {
+                barrier.wait();
+                read_verified_entry(&mut gc_b, &kb, 256 * MIB)
+            });
+            let b_r1 = h1.join().unwrap();
+            let b_r2 = h2.join().unwrap();
+            let arm_b_total_ms = t_arm_b.elapsed().as_secs_f64() * 1_000.0;
+
+            let n_rec = records.len().max(1) as f64;
+            let mean_bias: f64 = records
+                .iter()
+                .map(|r| r["bias_ratio"].as_f64().unwrap())
+                .sum::<f64>()
+                / n_rec;
+            let mape: f64 = records
+                .iter()
+                .map(|r| r["ape"].as_f64().unwrap())
+                .sum::<f64>()
+                / n_rec;
+            let covered_count = records
+                .iter()
+                .filter(|r| r["covered"].as_bool().unwrap_or(false))
+                .count();
+            let coverage = covered_count as f64 / n_rec;
+
+            serde_json::json!({
+                "drive": name,
+                "startup_probe_mib_s": (startup_probe_mib_s * 100.0).round() / 100.0,
+                "post_burst_probe_mib_s": (gc_prof.probe_write_bps / (MIB as f64) * 100.0).round() / 100.0,
+                "post_burst_gc_write_degraded": gc_prof.gc_write_degraded(),
+                "summary": {
+                    "observations": records.len(),
+                    "mean_bias_ratio": (mean_bias * 1000.0).round() / 1000.0,
+                    "mape": (mape * 1000.0).round() / 1000.0,
+                    "conservative_coverage": (coverage * 1000.0).round() / 1000.0,
+                    "covered_count": covered_count,
+                    "decision_total": dec_total,
+                    "decision_wrong": dec_wrong,
+                    "decision_wrong_rate": (dec_wrong as f64 / dec_total.max(1) as f64 * 1000.0).round() / 1000.0,
+                    "decision_false_restore": dec_false_restore,
+                    "decision_false_recompute": dec_false_recompute,
+                    "shadow_audit_coverage": (audit.conservative_coverage() * 1000.0).round() / 1000.0,
+                    "shadow_audit_mape": (audit.mape() * 1000.0).round() / 1000.0,
+                },
+                "gc_arms": {
+                    "arm_a_recommended_concurrency": arm_a_cap,
+                    "arm_b_recommended_concurrency": arm_b_cap,
+                    "arm_a_serial_2x256m_wall_ms": (arm_a_total_ms * 10.0).round() / 10.0,
+                    "arm_a_read1_ms": (a1 * 10.0).round() / 10.0,
+                    "arm_a_read2_ms": (a2 * 10.0).round() / 10.0,
+                    "arm_b_parallel_2x256m_wall_ms": (arm_b_total_ms * 10.0).round() / 10.0,
+                    "arm_b_read1_ms": (b_r1 * 10.0).round() / 10.0,
+                    "arm_b_read2_ms": (b_r2 * 10.0).round() / 10.0,
+                    "arm_b_speedup": (arm_a_total_ms / arm_b_total_ms.max(0.1) * 100.0).round() / 100.0,
+                },
+                "pagecache_comparison": cache_mode_results,
+                "records": records,
+            })
+        }
+
+        let samsung_dir = std::env::var_os("F3D2_SAMSUNG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("f3d2-cal-samsung"));
+        let kingston_dir = std::env::var_os("F3D2_KINGSTON_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("f3d2-cal-kingston"));
+        let include_8gib_samsung = std::env::var("F3D2_SAMSUNG_8GIB").ok().as_deref() == Some("1");
+        let sam = run_drive_campaign("samsung_990_pro", &samsung_dir, include_8gib_samsung);
+        let king = run_drive_campaign("kingston_om8pcp31024f", &kingston_dir, false);
+        let report = serde_json::json!({
+            "campaign": "f3d2_physical_calibration",
+            "drives": [sam, king],
+        });
+        let pretty = serde_json::to_string_pretty(&report).expect("serialize report");
+        if let Ok(out_path) = std::env::var("F3D2_CAL_OUT_JSON") {
+            if let Some(parent) = Path::new(&out_path).parent() {
+                std::fs::create_dir_all(parent).expect("create output dir");
+            }
+            std::fs::write(&out_path, &pretty).expect("write report json");
+        }
+        println!("{pretty}");
+        assert_eq!(report["drives"].as_array().unwrap().len(), 2);
     }
 }
