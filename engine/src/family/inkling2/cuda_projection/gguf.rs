@@ -122,7 +122,8 @@ type Projections = BTreeMap<String, (Resident, DenseDtype)>;
 
 type ControllerOutput = Option<[Vec<f32>; 2]>;
 
-/// Runtime state for opt-in Arm J phase-aware expert residency (`FIFI_PHASE_RESIDENCY=1`).
+/// Runtime state for Arm J phase-aware expert residency (`FIFI_PHASE_RESIDENCY`, automatic on
+/// qualified constrained partial-fit packed CUDA loads with `=0` rollback).
 /// Delegates breakeven, hysteresis, bandwidth calibration, and unified economic estimates to
 /// shared `family::mem::phase_residency::PhaseResidencyController` and `ResourceCostEstimator`.
 struct PhaseResidencyRuntime {
@@ -1629,7 +1630,7 @@ impl GgufCuda {
         Ok(true)
     }
 
-    /// Coordinates progressive KV growth and opt-in Arm J (`FIFI_PHASE_RESIDENCY=1`)
+    /// Coordinates progressive KV growth and Arm J (`FIFI_PHASE_RESIDENCY`)
     /// `Mode H -> Mode I` whole-layer promotion in one pass before prefill, avoiding redundant
     /// cache refill/clear cycles when both fire on the same prompt.
     pub(in crate::family::inkling2) fn prepare_prefill_residency(
@@ -2752,8 +2753,7 @@ impl GgufCuda {
                 PhaseThroughput, ResidencyGeometry, ResidencyMode, TransitionCostModel,
             };
             let mut phase_cfg = PhaseResidencyConfig::from_env()?;
-            let effective_enabled = phase_cfg.resolved_enabled(false);
-            if effective_enabled && packed && !full_expert_fit && routed_layers > 0 {
+            if packed && !full_expert_fit && routed_layers > 0 && phase_cfg.resolved_enabled(true) {
                 phase_cfg.enabled = true;
                 // Require at least ~1.5 s net savings by default when using pinned DMA so tiny
                 // short-chat prompts (~39 tokens) stay in Mode H without churning VRAM.
@@ -2819,6 +2819,7 @@ impl GgufCuda {
                 eprintln!(
                     "Inkling Arm J phase residency armed {}",
                     serde_json::json!({
+                        "activation": phase_cfg.activation_label(),
                         "expert_budget_bytes": expert_budget_bytes,
                         "breakeven_margin": phase_cfg.breakeven_margin,
                         "min_net_gain_ms": phase_cfg.min_net_gain_ms,

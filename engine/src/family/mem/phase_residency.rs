@@ -439,6 +439,15 @@ impl PhaseResidencyConfig {
             .unwrap_or(self.enabled || qualified_default)
     }
 
+    /// Returns `"explicit-env"` when `FIFI_PHASE_RESIDENCY` was explicitly set, otherwise `"qualified-default"`.
+    pub(crate) fn activation_label(&self) -> &'static str {
+        if self.env_override.is_some() {
+            "explicit-env"
+        } else {
+            "qualified-default"
+        }
+    }
+
     /// Reads opt-in phase-aware residency configuration from process environment variables.
     /// Defaults to disabled (`FIFI_PHASE_RESIDENCY` unset or `0`).
     pub(crate) fn from_env() -> Result<Self, EngError> {
@@ -1672,6 +1681,28 @@ mod tests {
         assert!(PhaseResidencyConfig::parse_env(Some("maybe"), None, None, None).is_err());
         assert!(PhaseResidencyConfig::parse_env(Some("1"), Some("0.5"), None, None).is_err());
         assert!(PhaseResidencyConfig::parse_env(Some("1"), None, Some("-10"), None).is_err());
+    }
+
+    #[test]
+    fn resolved_enabled_tri_state_default_on_and_rollback() {
+        let unset = PhaseResidencyConfig::parse_env(None, None, None, None).unwrap();
+        assert_eq!(unset.env_override, None);
+        assert!(unset.resolved_enabled(true));
+        assert!(!unset.resolved_enabled(false));
+
+        for raw in ["0", "false", "off", "no", ""] {
+            let off = PhaseResidencyConfig::parse_env(Some(raw), None, None, None).unwrap();
+            assert_eq!(off.env_override, Some(false));
+            assert!(!off.resolved_enabled(true), "rollback {raw:?} must disable");
+            assert!(!off.resolved_enabled(false));
+        }
+
+        for raw in ["1", "true", "on", "yes"] {
+            let on = PhaseResidencyConfig::parse_env(Some(raw), None, None, None).unwrap();
+            assert_eq!(on.env_override, Some(true));
+            assert!(on.resolved_enabled(true));
+            assert!(on.resolved_enabled(false));
+        }
     }
 
     #[test]
