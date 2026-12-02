@@ -19,8 +19,14 @@
 //!    EMAs are converted to per-token rates using the empirical layer visit multiplicity
 //!    `layer_tokens[L] / normalized_tokens` without multiplying already-accumulated counts again.
 
+use std::time::Instant;
+
 use crate::EngError;
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
+use crate::family::mem::resource_cost::{
+    ColdReloadRequest, ContentionState, CostShadowAuditor, ExpertReplacementRequest,
+    HardwareClass, ResourceCostEstimator, TransferChannel, cost_model_shadow_enabled_from_env,
+};
 
 const ENV_EVICT_ENABLE: &str = "FIFI_MOE_EVICT";
 const ENV_DECODE_BUDGET_US: &str = "FIFI_MOE_EVICT_DECODE_BUDGET_US";
@@ -176,6 +182,9 @@ pub(crate) struct MoeEvictConfig {
     pub(crate) swap_payback_epochs: f64,
     /// Maximum in-place swaps permitted per compacted layer on any single heat epoch.
     pub(crate) max_swaps_per_layer_per_epoch: usize,
+    /// Opt-in shadow-mode audit comparing legacy rebalance decisions against `ResourceCostEstimator`
+    /// (`FIFI_COST_MODEL_SHADOW=1`, default OFF). Never alters runtime decisions.
+    pub(crate) shadow_cost_model: bool,
 }
 
 impl Default for MoeEvictConfig {
@@ -200,6 +209,7 @@ impl Default for MoeEvictConfig {
             swap_hysteresis_ratio: DEFAULT_SWAP_HYSTERESIS_RATIO,
             swap_payback_epochs: DEFAULT_SWAP_PAYBACK_EPOCHS,
             max_swaps_per_layer_per_epoch: DEFAULT_MAX_SWAPS_PER_LAYER_PER_EPOCH,
+            shadow_cost_model: false,
         }
     }
 }
@@ -216,7 +226,7 @@ impl MoeEvictConfig {
                 }
             }
         };
-        Self::parse_env_full(
+        let mut cfg = Self::parse_env_full(
             read(ENV_EVICT_ENABLE)?.as_deref(),
             read(ENV_DECODE_BUDGET_US)?.as_deref(),
             read(ENV_PREFILL_BUDGET_MIB_PER_K)?.as_deref(),
@@ -227,7 +237,9 @@ impl MoeEvictConfig {
             read(ENV_SWAP_MIN_DWELL)?.as_deref(),
             read(ENV_SWAP_RATIO)?.as_deref(),
             read(ENV_MAX_SWAPS)?.as_deref(),
-        )
+        )?;
+        cfg.shadow_cost_model = cost_model_shadow_enabled_from_env()?;
+        Ok(cfg)
     }
 
     #[cfg(test)]
@@ -592,6 +604,26 @@ pub(crate) struct MoeEvictController {
     physical_reload_us_total: u64,
     graph_invalidations_total: u64,
     mailbox_decode_misses_total: u64,
+    /// Shared calibrated resource-cost estimator fed alongside legacy PCIe EWMA samples.
+    cost_estimator: ResourceCostEstimator,
+    /// Shadow-mode calibration & counterfactual decision audit counters (never alters decisions).
+    shadow_audit: CostShadowAuditor,
+    /// True when `FIFI_COST_MODEL_SHADOW=1` (default OFF).
+    shadow_enabled: bool,
+    /// Monotonic origin for computing calibration measurement ages without system clock drift.
+    clock_origin: Instant,
+}
+
+/// Summary of one shadow-mode comparison between `MoeEvictController`'s legacy rebalance policy
+/// and the unified [`ResourceCostEstimator`] economic equation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RebalanceShadowSummary {
+    pub(crate) pairs_evaluated: usize,
+    pub(crate) legacy_swaps: usize,
+    pub(crate) unified_swaps: usize,
+    pub(crate) agreements: usize,
+    pub(crate) disagreements: usize,
+    pub(crate) total_unified_net_benefit_ms: f64,
 }
 
 impl MoeEvictController {
@@ -642,7 +674,31 @@ impl MoeEvictController {
             physical_reload_us_total: 0,
             graph_invalidations_total: 0,
             mailbox_decode_misses_total: 0,
+            cost_estimator: ResourceCostEstimator::new(HardwareClass::DiscreteCuda),
+            shadow_audit: CostShadowAuditor::default(),
+            shadow_enabled: cfg.shadow_cost_model,
+            clock_origin: Instant::now(),
         })
+    }
+
+    pub(crate) fn cost_estimator(&self) -> &ResourceCostEstimator {
+        &self.cost_estimator
+    }
+
+    pub(crate) fn cost_estimator_mut(&mut self) -> &mut ResourceCostEstimator {
+        &mut self.cost_estimator
+    }
+
+    pub(crate) fn shadow_audit(&self) -> CostShadowAuditor {
+        self.shadow_audit
+    }
+
+    pub(crate) fn shadow_enabled(&self) -> bool {
+        self.shadow_enabled
+    }
+
+    pub(crate) fn set_shadow_mode(&mut self, enabled: bool) {
+        self.shadow_enabled = enabled;
     }
 
     pub(crate) fn kv_bytes_per_cell(&self) -> u64 {
@@ -777,6 +833,27 @@ impl MoeEvictController {
         if bytes == 0 || elapsed_us == 0 {
             return;
         }
+        let elapsed_ms = (elapsed_us as f64) / 1_000.0;
+        let now_secs = self.clock_origin.elapsed().as_secs_f64();
+        if self.shadow_enabled {
+            let pre_est = self.cost_estimator.estimate_expert_cold_reload(
+                ColdReloadRequest {
+                    transfer_bytes: bytes,
+                    backing_is_nvme: false,
+                    async_overlapped: false,
+                    contention: ContentionState::Idle,
+                },
+                now_secs,
+            );
+            self.shadow_audit.record_latency_outcome(&pre_est, elapsed_ms);
+        }
+        self.cost_estimator.record_transfer(
+            TransferChannel::HostToDevicePcie,
+            bytes,
+            elapsed_ms,
+            ContentionState::Idle,
+            now_secs,
+        );
         let sample_gb_s = (bytes as f64 / (elapsed_us as f64 * 1_000.0))
             .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
         let old_gb_s = self.observed_pcie_gb_s;
@@ -1598,6 +1675,143 @@ impl MoeEvictController {
             swaps,
             total_swap_bytes,
         }
+    }
+
+    /// Shadow-mode comparison of `plan_rebalance` against [`ResourceCostEstimator`]'s unified
+    /// latency/disruption/confidence economic contract (`T_benefit = T_future_misses_avoided -
+    /// T_replacement - T_disruption`). Never modifies residency or production rebalance plans.
+    pub(crate) fn shadow_compare_rebalance(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+        contention: ContentionState,
+    ) -> RebalanceShadowSummary {
+        let mut summary = RebalanceShadowSummary::default();
+        if !self.cfg.enabled || self.gross_evicted_bytes == 0 {
+            return summary;
+        }
+        let heat_geom = heat.geometry();
+        if heat_geom.layers != self.geom.layers
+            || heat_geom.experts_per_layer != self.geom.experts_per_layer
+        {
+            return summary;
+        }
+        let legacy_plan = self.plan_rebalance(heat, is_prefill);
+        let legacy_set: std::collections::BTreeSet<(usize, usize, usize)> = legacy_plan
+            .swaps
+            .iter()
+            .map(|s| (s.layer, s.evict_expert, s.promote_expert))
+            .collect();
+
+        let epoch = heat.epochs_ingested();
+        let e = self.geom.experts_per_layer;
+        let dec_tokens = heat.decode_tokens();
+        let decay_norm = f64::from(1.0 - heat.config().epoch_ema_decay).max(1e-6);
+        let decode_epoch_steps = (heat.config().epoch_steps.max(1)) as f64;
+        let now_secs = self.clock_origin.elapsed().as_secs_f64();
+
+        let expected_reloads_of = |layer: usize, flat: usize| -> (f64, f64) {
+            let dec_ema = f64::from(heat.decode_ema()[flat]) * decay_norm;
+            let pre_ema = f64::from(heat.prefill_ema()[flat]) * decay_norm;
+            let pre_chunk = heat.empirical_prefill_chunk_prob(flat);
+            let layer_mult = if dec_tokens > 0 {
+                (heat.layer_decode_tokens()[layer] as f64 / dec_tokens as f64).max(1.0)
+            } else {
+                1.0
+            };
+            let dec_reloads_per_epoch = dec_ema * layer_mult * decode_epoch_steps;
+            let primary = if is_prefill {
+                pre_chunk + 0.25 * dec_reloads_per_epoch
+            } else {
+                dec_reloads_per_epoch + 0.25 * pre_chunk
+            };
+            (primary, dec_ema + pre_ema)
+        };
+
+        for layer in 0..self.geom.layers {
+            let evicted_in_layer = self.layer_evicted_count[layer];
+            if evicted_in_layer == 0 || evicted_in_layer >= e {
+                continue;
+            }
+            let bytes = self.layer_expert_bytes[layer];
+            let mut resident: Vec<(usize, f64, f64)> = Vec::new();
+            let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
+            for expert in 0..e {
+                let flat = layer * e + expert;
+                let dwell_ok = self.last_transition_epoch[flat]
+                    .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+                if !dwell_ok {
+                    continue;
+                }
+                let (reloads, tie) = expected_reloads_of(layer, flat);
+                if self.evicted[flat] {
+                    if reloads > 0.0 {
+                        evicted.push((expert, reloads, tie));
+                    }
+                } else {
+                    resident.push((expert, reloads, tie));
+                }
+            }
+            resident.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            evicted.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let cap = resident
+                .len()
+                .min(evicted.len())
+                .min(self.cfg.max_swaps_per_layer_per_epoch);
+            for i in 0..cap {
+                let (cold_e, cold_r, _) = resident[i];
+                let (hot_e, hot_r, _) = evicted[i];
+                if hot_r <= cold_r {
+                    break;
+                }
+                let (est, disruption_ms) = self.cost_estimator.estimate_expert_replacement(
+                    ExpertReplacementRequest {
+                        expert_bytes: bytes,
+                        host_stage_bytes: bytes,
+                        hot_reloads_per_epoch: hot_r,
+                        cold_reloads_per_epoch: cold_r,
+                        payback_epochs: self.cfg.swap_payback_epochs,
+                        backing_is_nvme: false,
+                        async_cold_staging_active,
+                        contention,
+                        active_sessions,
+                        sync_disruption_base_ms: 0.05,
+                    },
+                    now_secs,
+                );
+                let legacy_act = legacy_set.contains(&(layer, cold_e, hot_e));
+                let unified_act = est.is_economically_beneficial(disruption_ms, 0.0, 0.25);
+                let net_ms = est.net_benefit_ms(disruption_ms);
+                if self.shadow_enabled {
+                    self.shadow_audit
+                        .record_decision_comparison(legacy_act, unified_act, net_ms);
+                }
+                summary.pairs_evaluated += 1;
+                if legacy_act {
+                    summary.legacy_swaps += 1;
+                }
+                if unified_act {
+                    summary.unified_swaps += 1;
+                    summary.total_unified_net_benefit_ms += net_ms;
+                }
+                if legacy_act == unified_act {
+                    summary.agreements += 1;
+                } else {
+                    summary.disagreements += 1;
+                }
+            }
+        }
+        summary
     }
 
     /// Commits a subset or full set of zero-net-VRAM swaps after in-place GPU slot writes succeed.
@@ -2713,5 +2927,98 @@ mod tests {
         let wrong_geom = MoeHeatGeometry::with_default_granule(2, 8, 2, expert_bytes, 10_880);
         let wrong_heat = MoeHeatEpochTracker::new(wrong_geom, heat_cfg()).expect("wrong heat");
         assert!(ctrl.plan_rebalance(&wrong_heat, false).is_noop());
+    }
+
+    #[test]
+    fn shadow_cost_estimator_audits_latency_and_rebalance_without_altering_decisions() {
+        let expert_bytes = 2 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(1, 16, 2, expert_bytes, 10_880);
+        let heat_cfg = MoeHeatConfig {
+            epoch_steps: 16,
+            ..MoeHeatConfig::default()
+        };
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg).expect("heat");
+
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::CostAware,
+            min_epochs_before_evict: 1,
+            min_swap_dwell_epochs: 1,
+            staging_reserve_bytes: 0,
+            decode_reload_budget_us_per_token: 10_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
+            shadow_cost_model: true,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+        assert!(ctrl.shadow_enabled());
+
+        // Calibrate PCIe H2D (~20 GB/s) and verify shadow latency audit tracks observations
+        // with tight MAPE (no double-counted base overhead bias).
+        for _ in 0..8 {
+            ctrl.record_pcie_bandwidth_sample(expert_bytes, 105);
+        }
+        let audit_after_cal = ctrl.shadow_audit();
+        assert_eq!(audit_after_cal.observations, 8);
+        assert!(
+            audit_after_cal.mape() < 0.15,
+            "calibrated MAPE should converge tightly (got {})",
+            audit_after_cal.mape()
+        );
+
+        // Warmup with [0..12) hot and [12..16) cold, then evict 4 experts ([12..16)).
+        let mut init_counts = vec![0u32; 16];
+        init_counts[..12].fill(16);
+        let empty = vec![0u32; 16];
+        heat.ingest_epoch_deltas(&init_counts, &empty);
+        let evict_plan = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 4 * expert_bytes,
+                prefill_chunk_tokens: 512,
+                ..Default::default()
+            },
+        );
+        ctrl.commit_plan_with_heat(&evict_plan, &heat, 512);
+        assert_eq!(ctrl.report().evicted_experts, 4);
+
+        // Shift working set: evicted [12..14) become hot while resident [10..12) go cold.
+        let mut shifted = vec![0u32; 16];
+        shifted[..10].fill(16);
+        shifted[12] = 16;
+        shifted[13] = 16;
+        heat.ingest_epoch_deltas(&shifted, &empty);
+        heat.ingest_epoch_deltas(&shifted, &empty);
+
+        // Shadow comparison must leave residency untouched and agree on strong working-set shift.
+        let before_plan = ctrl.plan_rebalance(&heat, false);
+        let shadow = ctrl.shadow_compare_rebalance(&heat, false, 1, false, ContentionState::Idle);
+        let after_plan = ctrl.plan_rebalance(&heat, false);
+        assert_eq!(
+            before_plan, after_plan,
+            "shadow comparison must never alter legacy decisions"
+        );
+        assert!(shadow.pairs_evaluated >= 2);
+        assert_eq!(shadow.legacy_swaps, before_plan.swaps.len());
+        assert!(shadow.unified_swaps >= 2);
+        assert_eq!(shadow.disagreements, 0);
+
+        // Under extreme E2 overlap (95%) + heavy 16-session degraded contention, unified estimator
+        // records lower economic benefit and counterfactual disagreement without altering legacy plan.
+        for _ in 0..16 {
+            ctrl.cost_estimator_mut().record_transfer_overlap(
+                TransferChannel::HostToDevicePcie,
+                expert_bytes,
+                0.95,
+            );
+        }
+        let shadow_contended =
+            ctrl.shadow_compare_rebalance(&heat, false, 16, true, ContentionState::Degraded);
+        assert_eq!(shadow_contended.legacy_swaps, before_plan.swaps.len());
+        assert!(shadow_contended.unified_swaps <= shadow_contended.legacy_swaps);
+        assert!(
+            ctrl.shadow_audit().decision_agreements + ctrl.shadow_audit().decision_disagreements
+                >= 4
+        );
     }
 }

@@ -1,0 +1,1665 @@
+//! Shared calibrated resource-cost estimator, standardized economic contract, and shadow-mode
+//! audit counters for memory movement and placement decisions.
+//!
+//! Unifies hardware-, direction-, payload-size-, and contention-scoped calibration across:
+//! - E1/E2 adaptive expert replacement and asynchronous cold staging (`moe_evict`),
+//! - F3/F3d KV restoration breakeven gating (`kv_disk::cost` / storage profiles),
+//! - Arm J phase-dependent residency transitions (`phase_residency`),
+//! - Progressive KV / E3 memory redistribution and `ResourceLedger` admission checks.
+//!
+//! Consumers keep their own specialized decision policies while reading one consistent economic
+//! contract ([`OperationCostEstimate`]) and auditing predicted-vs-actual latency and counterfactual
+//! policy agreement in shadow mode (`FIFI_COST_MODEL_SHADOW=1`, default OFF) before activating
+//! unified cost-based decisions.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::EngError;
+use crate::family::kv_disk::cost::{BULK_PREFILL_ROWS, RestoreCostModel};
+use crate::family::mem::phase_residency::PhaseThroughput;
+
+/// Opt-in shadow-mode audit switch shared with F3d (`FIFI_COST_MODEL_SHADOW=1`, default OFF).
+pub(crate) const COST_MODEL_SHADOW_VAR: &str = "FIFI_COST_MODEL_SHADOW";
+
+const MAX_WINDOW_SAMPLES: usize = 32;
+const EWMA_ALPHA: f64 = 0.25;
+const OVERLAP_EWMA_ALPHA: f64 = 0.20;
+const MIN_RATE_BPS: f64 = 1.0e6; // 1 MB/s floor to prevent divide-by-zero blowups.
+const MAX_RATE_BPS: f64 = 1.0e12; // 1 TB/s ceiling.
+const PRIOR_CONFIDENCE_SCORE: f64 = 0.25;
+const PRIOR_RELATIVE_CI_WIDTH: f64 = 0.50;
+const FULL_CONFIDENCE_SAMPLES: f64 = 16.0;
+const STALE_DECAY_HALF_LIFE_SECS: f64 = 300.0;
+const STALE_FRESHNESS_FLOOR: f64 = 0.35;
+const Z_SCORE_95: f64 = 1.96;
+
+const SMALL_PAYLOAD_MAX_BYTES: u64 = 4 << 20;
+const MEDIUM_PAYLOAD_MAX_BYTES: u64 = 64 << 20;
+
+/// Returns `Some(x.max(0.0))` only when `x.is_finite()`, failing closed (`None`) on `NaN`/`inf`
+/// so IEEE `NaN.max(0.0) == 0.0` never silently masks corrupted inputs.
+#[inline]
+fn finite_non_neg(x: f64) -> Option<f64> {
+    x.is_finite().then_some(if x > 0.0 { x } else { 0.0 })
+}
+
+/// Parses `FIFI_COST_MODEL_SHADOW` fail-closed (default OFF when unset).
+pub(crate) fn cost_model_shadow_enabled_from_env() -> Result<bool, EngError> {
+    match std::env::var(COST_MODEL_SHADOW_VAR) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
+            "{COST_MODEL_SHADOW_VAR} must be valid UTF-8 (0/1/true/false/on/off/yes/no)"
+        ))),
+        Ok(raw) => parse_bool_flag(COST_MODEL_SHADOW_VAR, &raw),
+    }
+}
+
+pub(crate) fn parse_bool_flag(var: &str, raw: &str) -> Result<bool, EngError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Ok(false),
+        "1" | "true" | "on" | "yes" => Ok(true),
+        other => Err(EngError::BadRequest(format!(
+            "{var}='{other}' is invalid; expected 0/1/true/false/on/off/yes/no"
+        ))),
+    }
+}
+
+/// Hardware execution domain for scoping transfer and compute calibrations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum HardwareClass {
+    /// Discrete GPU connected over PCIe (e.g., CUDA RTX 3090 / 4050).
+    #[default]
+    DiscreteCuda,
+    /// Unified-memory Apple Silicon Metal / MLX host.
+    UnifiedMlx,
+    /// Host CPU memory / local execution path.
+    CpuHost,
+    /// Custom or heterogeneous accelerator identifier.
+    Custom(u16),
+}
+
+/// Directed transfer channel so asymmetric paths (H2D vs D2H, NVMe read vs write) stay distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TransferChannel {
+    HostToDevicePcie,
+    DeviceToHostPcie,
+    NvmeRead,
+    NvmeWrite,
+    PeerLink,
+    UnifiedCopy,
+}
+
+impl TransferChannel {
+    /// Nominal uncalibrated prior throughput (bytes/sec) for `hardware` before live samples arrive.
+    pub(crate) const fn nominal_bps(self, hardware: HardwareClass) -> f64 {
+        match (hardware, self) {
+            (HardwareClass::DiscreteCuda, Self::HostToDevicePcie) => 16.0e9,
+            (HardwareClass::DiscreteCuda, Self::DeviceToHostPcie) => 14.0e9,
+            (HardwareClass::DiscreteCuda, Self::PeerLink) => 12.5e9,
+            (HardwareClass::UnifiedMlx, Self::HostToDevicePcie)
+            | (HardwareClass::UnifiedMlx, Self::DeviceToHostPcie)
+            | (HardwareClass::UnifiedMlx, Self::UnifiedCopy) => 100.0e9,
+            (_, Self::NvmeRead) => 2.5e9,
+            (_, Self::NvmeWrite) => 1.5e9,
+            (_, Self::HostToDevicePcie) | (_, Self::DeviceToHostPcie) => 12.0e9,
+            (_, Self::PeerLink) => 10.0e9,
+            (_, Self::UnifiedCopy) => 30.0e9,
+        }
+    }
+
+    /// Fixed launch/setup overhead (milliseconds) applied ONLY to uncalibrated nominal priors
+    /// (calibrated per-bucket effective throughput already includes launch/setup time).
+    pub(crate) const fn prior_base_overhead_ms(self) -> f64 {
+        match self {
+            Self::HostToDevicePcie | Self::DeviceToHostPcie | Self::PeerLink => 0.05,
+            Self::UnifiedCopy => 0.02,
+            Self::NvmeRead | Self::NvmeWrite => 1.5,
+        }
+    }
+}
+
+/// Payload size bucket matching F3d's size-dependent throughput stratification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PayloadBucket {
+    /// Small transfers (`< 4 MiB`, e.g., single expert slice or small KV page).
+    Small,
+    /// Medium transfers (`4 MiB .. 64 MiB`, e.g., cold expert batch or prefix chunk).
+    Medium,
+    /// Large transfers (`>= 64 MiB`, e.g., multi-layer migration or large snapshot).
+    Large,
+}
+
+impl PayloadBucket {
+    pub(crate) const fn of_bytes(bytes: u64) -> Self {
+        if bytes < SMALL_PAYLOAD_MAX_BYTES {
+            Self::Small
+        } else if bytes < MEDIUM_PAYLOAD_MAX_BYTES {
+            Self::Medium
+        } else {
+            Self::Large
+        }
+    }
+
+    /// Fallback search order prioritizing the closest neighboring size bucket.
+    const fn adjacent_fallbacks(self) -> [Self; 2] {
+        match self {
+            Self::Small => [Self::Medium, Self::Large],
+            Self::Medium => [Self::Small, Self::Large],
+            Self::Large => [Self::Medium, Self::Small],
+        }
+    }
+}
+
+/// Observed contention state on the storage or interconnect path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ContentionState {
+    #[default]
+    Idle,
+    Moderate,
+    Contended,
+    Degraded,
+}
+
+impl ContentionState {
+    /// Expected latency multiplier when falling back from an idle calibration to this state.
+    pub(crate) const fn expected_latency_multiplier(self) -> f64 {
+        match self {
+            Self::Idle => 1.0,
+            Self::Moderate => 1.25,
+            Self::Contended => 1.75,
+            Self::Degraded => 3.0,
+        }
+    }
+
+    /// Extra conservative tail multiplier under contention or degradation.
+    pub(crate) const fn conservative_multiplier(self) -> f64 {
+        match self {
+            Self::Idle => 1.15,
+            Self::Moderate => 1.40,
+            Self::Contended => 2.0,
+            Self::Degraded => 3.5,
+        }
+    }
+}
+
+/// Full calibration scope key keeping hardware, transfer direction, payload geometry, and
+/// contention state strictly separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CalibrationScope {
+    pub(crate) hardware: HardwareClass,
+    pub(crate) channel: TransferChannel,
+    pub(crate) bucket: PayloadBucket,
+    pub(crate) contention: ContentionState,
+}
+
+impl CalibrationScope {
+    pub(crate) const fn new(
+        hardware: HardwareClass,
+        channel: TransferChannel,
+        bytes: u64,
+        contention: ContentionState,
+    ) -> Self {
+        Self {
+            hardware,
+            channel,
+            bucket: PayloadBucket::of_bytes(bytes),
+            contention,
+        }
+    }
+}
+
+/// Calibration confidence metadata carried on every [`OperationCostEstimate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CalibrationConfidence {
+    /// Number of observed calibration samples backing this estimate (`0` = uncalibrated prior).
+    pub(crate) sample_count: u32,
+    /// Relative 95% confidence interval half-width (`0.0` = tight, `>= 0.5` = wide/uncertain).
+    pub(crate) relative_ci_width: f64,
+    /// Normalized confidence score in `[0.0, 1.0]` combining sample support, spread, and freshness.
+    pub(crate) score: f64,
+    /// True if the backing storage or interconnect path is currently marked degraded.
+    pub(crate) degraded: bool,
+}
+
+impl Default for CalibrationConfidence {
+    fn default() -> Self {
+        Self {
+            sample_count: 0,
+            relative_ci_width: PRIOR_RELATIVE_CI_WIDTH,
+            score: PRIOR_CONFIDENCE_SCORE,
+            degraded: false,
+        }
+    }
+}
+
+/// Standardized economic contract returned by [`ResourceCostEstimator`] across all consumers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OperationCostEstimate {
+    /// Expected end-to-end exposed operation latency (`ms`).
+    pub(crate) expected_latency_ms: f64,
+    /// Conservative upper-bound latency (`ms`, guaranteed `>= expected_latency_ms`).
+    pub(crate) conservative_latency_ms: f64,
+    /// Expected energy consumption (`Joules`) including transfer DMA and exposed stall energy.
+    pub(crate) expected_energy_j: f64,
+    /// Steady-state net physical memory delta required (`bytes`; `0` for in-place swaps).
+    pub(crate) physical_memory_bytes: u64,
+    /// Total peak physical memory footprint required during execution (`bytes`, including any
+    /// steady-state destination buffer that coexists with temporary staging).
+    pub(crate) temporary_peak_memory_bytes: u64,
+    /// Total physical data transfer volume (`bytes`).
+    pub(crate) transfer_bytes: u64,
+    /// Expected future latency savings (`ms`) if this operation is performed.
+    pub(crate) expected_future_savings_ms: f64,
+    /// Sample support and uncertainty summary for gating decisions.
+    pub(crate) confidence: CalibrationConfidence,
+    /// Age of the freshest backing calibration sample (`seconds`; `f64::INFINITY` if prior only).
+    pub(crate) measurement_age_secs: f64,
+}
+
+impl OperationCostEstimate {
+    /// Expected net latency benefit (`T_future_savings - T_operation - T_disruption`) in `ms`.
+    /// Returns `f64::NAN` if `disruption_ms` is non-finite (failing closed).
+    pub(crate) fn net_benefit_ms(&self, disruption_ms: f64) -> f64 {
+        let Some(dis) = finite_non_neg(disruption_ms) else {
+            return f64::NAN;
+        };
+        self.expected_future_savings_ms - self.expected_latency_ms - dis
+    }
+
+    /// Conservative net latency benefit using `conservative_latency_ms` (`ms`).
+    /// Returns `f64::NAN` if `disruption_ms` is non-finite (failing closed).
+    pub(crate) fn conservative_net_benefit_ms(&self, disruption_ms: f64) -> f64 {
+        let Some(dis) = finite_non_neg(disruption_ms) else {
+            return f64::NAN;
+        };
+        self.expected_future_savings_ms - self.conservative_latency_ms - dis
+    }
+
+    /// True when conservative net benefit exceeds `min_margin_ms` and confidence meets
+    /// `min_confidence` (failing closed on non-finite inputs or bounds).
+    pub(crate) fn is_economically_beneficial(
+        &self,
+        disruption_ms: f64,
+        min_margin_ms: f64,
+        min_confidence: f64,
+    ) -> bool {
+        if !self.expected_latency_ms.is_finite()
+            || !self.conservative_latency_ms.is_finite()
+            || !self.expected_future_savings_ms.is_finite()
+            || !self.confidence.score.is_finite()
+            || !disruption_ms.is_finite()
+            || !min_margin_ms.is_finite()
+            || !min_confidence.is_finite()
+        {
+            return false;
+        }
+        self.confidence.score >= min_confidence
+            && self.conservative_net_benefit_ms(disruption_ms) > min_margin_ms
+    }
+}
+
+/// Hardware energy profile aligned with `kv_expert_arbitrage::EnergyModel` defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnergyProfile {
+    /// GPU/host power draw while stalled waiting on transfers (`Watts`).
+    pub(crate) stall_watts: f64,
+    /// Incremental PCIe DMA energy per transferred byte (`J/byte`).
+    pub(crate) pcie_joules_per_byte: f64,
+    /// Incremental NVMe I/O energy per transferred byte (`J/byte`).
+    pub(crate) nvme_joules_per_byte: f64,
+    /// Incremental peer-link DMA energy per transferred byte (`J/byte`).
+    pub(crate) peer_joules_per_byte: f64,
+}
+
+impl Default for EnergyProfile {
+    fn default() -> Self {
+        Self {
+            stall_watts: 180.0,
+            pcie_joules_per_byte: 1.5e-9,
+            nvme_joules_per_byte: 8.0e-9,
+            peer_joules_per_byte: 3.5e-9,
+        }
+    }
+}
+
+impl EnergyProfile {
+    pub(crate) fn transfer_joules_per_byte(&self, channel: TransferChannel) -> f64 {
+        match channel {
+            TransferChannel::HostToDevicePcie | TransferChannel::DeviceToHostPcie => {
+                self.pcie_joules_per_byte
+            }
+            TransferChannel::NvmeRead | TransferChannel::NvmeWrite => self.nvme_joules_per_byte,
+            TransferChannel::PeerLink => self.peer_joules_per_byte,
+            TransferChannel::UnifiedCopy => self.pcie_joules_per_byte * 0.35,
+        }
+    }
+
+    pub(crate) fn estimate_energy_j(
+        &self,
+        channel: TransferChannel,
+        transfer_bytes: u64,
+        exposed_latency_ms: f64,
+    ) -> f64 {
+        let stall_ms = finite_non_neg(exposed_latency_ms).unwrap_or(0.0);
+        let stall_w = finite_non_neg(self.stall_watts).unwrap_or(0.0);
+        let jpb = finite_non_neg(self.transfer_joules_per_byte(channel)).unwrap_or(0.0);
+        (stall_ms / 1_000.0) * stall_w + (transfer_bytes as f64) * jpb
+    }
+}
+
+/// Rolling per-scope throughput distribution tracking EWMA, empirical slow-tail rate, sample
+/// spread, freshness, and external F3d tail/sample-count metadata.
+#[derive(Clone, Debug)]
+struct ChannelCalibration {
+    ewma_bps: f64,
+    samples_bps: VecDeque<f64>,
+    sample_count: u32,
+    external_p95_bps: Option<f64>,
+    /// Can be negative relative to `clock_origin` when initialized from a persisted profile older
+    /// than process startup; `f64::NEG_INFINITY` marks unknown/maximally stale age.
+    last_updated_secs: f64,
+    degraded: bool,
+}
+
+impl ChannelCalibration {
+    fn new(initial_bps: f64, sample_time_secs: f64, degraded: bool) -> Self {
+        let clamped = initial_bps.clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+        let mut samples = VecDeque::with_capacity(MAX_WINDOW_SAMPLES);
+        samples.push_back(clamped);
+        Self {
+            ewma_bps: clamped,
+            samples_bps: samples,
+            sample_count: 1,
+            external_p95_bps: None,
+            last_updated_secs: sample_time_secs,
+            degraded,
+        }
+    }
+
+    fn record_rate(&mut self, rate_bps: f64, now_secs: f64, degraded: bool) {
+        if !rate_bps.is_finite() || rate_bps <= 0.0 || !now_secs.is_finite() {
+            return;
+        }
+        let clamped = rate_bps.clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+        self.ewma_bps = EWMA_ALPHA * clamped + (1.0 - EWMA_ALPHA) * self.ewma_bps;
+        if self.samples_bps.len() >= MAX_WINDOW_SAMPLES {
+            self.samples_bps.pop_front();
+        }
+        self.samples_bps.push_back(clamped);
+        self.sample_count = self.sample_count.saturating_add(1);
+        if self.last_updated_secs.is_finite() {
+            self.last_updated_secs = now_secs.max(self.last_updated_secs);
+        } else {
+            self.last_updated_secs = now_secs;
+        }
+        self.degraded = degraded;
+    }
+
+    /// Empirical 5th-percentile throughput (corresponding to P95 slow-tail latency).
+    fn slow_tail_bps(&self) -> f64 {
+        let mut emp = self.ewma_bps;
+        if self.samples_bps.len() >= 3 {
+            let mut sorted: Vec<f64> = self.samples_bps.iter().copied().collect();
+            sorted.sort_by(f64::total_cmp);
+            let idx = ((sorted.len() as f64) * 0.05).floor() as usize;
+            emp = sorted[idx.min(sorted.len() - 1)].min(self.ewma_bps);
+        }
+        match self.external_p95_bps {
+            Some(ext) if ext.is_finite() && ext > 0.0 => {
+                emp.min(ext.clamp(MIN_RATE_BPS, MAX_RATE_BPS))
+            }
+            _ => emp,
+        }
+    }
+
+    /// Relative 95% CI half-width of the rolling throughput window (or derived from external F3d
+    /// P95 spread + sample count when populated from a persisted `StorageDeviceProfile`).
+    fn relative_ci_width(&self) -> f64 {
+        let n = self.samples_bps.len();
+        if n >= 2 {
+            let mean = self.samples_bps.iter().sum::<f64>() / (n as f64);
+            if mean <= 0.0 {
+                return PRIOR_RELATIVE_CI_WIDTH;
+            }
+            let var = self
+                .samples_bps
+                .iter()
+                .map(|&x| {
+                    let d = x - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / ((n - 1) as f64);
+            let cv = var.sqrt() / mean;
+            return (Z_SCORE_95 * cv / (n as f64).sqrt()).clamp(0.02, 1.0);
+        }
+        // External profile with multiple observed samples: estimate CI from P95 spread & count.
+        if self.sample_count >= 2 && self.ewma_bps > 0.0 {
+            let tail = self.slow_tail_bps();
+            let rel_spread = ((self.ewma_bps - tail) / self.ewma_bps).clamp(0.05, 0.90);
+            let approx_cv = rel_spread / 1.645;
+            return (Z_SCORE_95 * approx_cv / (self.sample_count as f64).sqrt()).clamp(0.03, 1.0);
+        }
+        PRIOR_RELATIVE_CI_WIDTH
+    }
+
+    fn age_secs(&self, now_secs: f64) -> f64 {
+        if !now_secs.is_finite() || !self.last_updated_secs.is_finite() {
+            return f64::INFINITY;
+        }
+        (now_secs - self.last_updated_secs).max(0.0)
+    }
+
+    fn confidence(&self, age_secs: f64, force_degraded: bool) -> CalibrationConfidence {
+        let support = ((self.sample_count as f64) / FULL_CONFIDENCE_SAMPLES).min(1.0);
+        let ci = self.relative_ci_width();
+        let spread_factor = (1.0 - ci).clamp(0.20, 1.0);
+        let freshness = if !age_secs.is_finite() {
+            STALE_FRESHNESS_FLOOR
+        } else if age_secs > 0.0 {
+            (-age_secs / STALE_DECAY_HALF_LIFE_SECS * std::f64::consts::LN_2)
+                .exp()
+                .clamp(STALE_FRESHNESS_FLOOR, 1.0)
+        } else {
+            1.0
+        };
+        let degraded = self.degraded || force_degraded;
+        let degraded_factor = if degraded { 0.5 } else { 1.0 };
+        let score = (PRIOR_CONFIDENCE_SCORE
+            + (1.0 - PRIOR_CONFIDENCE_SCORE) * support * spread_factor * freshness)
+            * degraded_factor;
+        CalibrationConfidence {
+            sample_count: self.sample_count,
+            relative_ci_width: ci,
+            score: score.clamp(0.05, 1.0),
+            degraded,
+        }
+    }
+}
+
+/// F3d storage-profile bridge input so [`ResourceCostEstimator`] ingests calibrated NVMe/H2D/D2H
+/// measurements directly from F3d without duplicating storage probes or GC contention detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StorageCalibrationInput {
+    pub(crate) seq_read_bps: f64,
+    pub(crate) seq_read_p95_bps: Option<f64>,
+    pub(crate) seq_read_samples: u32,
+    pub(crate) read_age_secs: f64,
+    pub(crate) write_bps: Option<f64>,
+    pub(crate) h2d_bps: Option<f64>,
+    pub(crate) d2h_bps: Option<f64>,
+    pub(crate) learned_overlap: Option<f64>,
+    pub(crate) runtime_degraded: bool,
+    /// Representative payload size (`bytes`); `0` defaults to `Medium` (`4 MiB`).
+    pub(crate) payload_bytes_hint: u64,
+}
+
+/// Physical memory headroom bridge aligned with `ResourceLedgerSnapshot` so cost estimates can
+/// check both steady-state and temporary-peak admission envelopes without duplicating accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryHeadroomInput {
+    /// Total physical capacity of the target memory domain (`bytes`).
+    pub(crate) capacity_bytes: u64,
+    /// Currently committed physical backing bytes in the target domain (`bytes`).
+    pub(crate) committed_physical_bytes: u64,
+    /// Reclaimable bytes available within the domain without OOM (`bytes`, capped at committed).
+    pub(crate) reclaimable_bytes: u64,
+    /// Existing transient peak bytes already reserved (`bytes`).
+    pub(crate) transient_peak_bytes: u64,
+    /// Number of concurrently active serving sessions sharing this domain.
+    pub(crate) active_sessions: usize,
+}
+
+impl MemoryHeadroomInput {
+    pub(crate) const fn free_physical_bytes(&self) -> u64 {
+        self.capacity_bytes
+            .saturating_sub(self.committed_physical_bytes)
+    }
+
+    pub(crate) const fn capped_reclaimable_bytes(&self) -> u64 {
+        if self.reclaimable_bytes > self.committed_physical_bytes {
+            self.committed_physical_bytes
+        } else {
+            self.reclaimable_bytes
+        }
+    }
+
+    pub(crate) const fn available_with_reclaim_bytes(&self) -> u64 {
+        let sum = self
+            .free_physical_bytes()
+            .saturating_add(self.capped_reclaimable_bytes());
+        if sum > self.capacity_bytes {
+            self.capacity_bytes
+        } else {
+            sum
+        }
+    }
+}
+
+/// Result of checking an [`OperationCostEstimate`] against [`MemoryHeadroomInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryAdmissionOutcome {
+    pub(crate) steady_state_fits: bool,
+    pub(crate) temporary_peak_fits: bool,
+    pub(crate) steady_deficit_bytes: u64,
+    pub(crate) peak_deficit_bytes: u64,
+}
+
+impl MemoryAdmissionOutcome {
+    pub(crate) const fn admitted(&self) -> bool {
+        self.steady_state_fits && self.temporary_peak_fits
+    }
+}
+
+/// Dual-regime compute throughput calibration (small-delta `< 512` prefill, bulk `>= 512` prefill,
+/// and decode throughput) synchronized with `RestoreCostModel` and `PhaseThroughput`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ComputeThroughputCalibration {
+    pub(crate) small_prefill_toks_per_ms: Option<f64>,
+    pub(crate) bulk_prefill_toks_per_ms: Option<f64>,
+    pub(crate) decode_toks_per_ms: Option<f64>,
+    pub(crate) last_updated_secs: Option<f64>,
+}
+
+impl ComputeThroughputCalibration {
+    /// Estimates prefill latency (`ms`), preserving `RestoreCostModel`'s invariant that bulk
+    /// prefill (`>= BULK_PREFILL_ROWS`) never falls back to weight-bound small-delta samples.
+    pub(crate) fn prefill_ms(&self, tokens: usize) -> Option<f64> {
+        if tokens == 0 {
+            return Some(0.0);
+        }
+        let rate = if tokens >= BULK_PREFILL_ROWS {
+            self.bulk_prefill_toks_per_ms?
+        } else {
+            self.small_prefill_toks_per_ms
+                .or(self.bulk_prefill_toks_per_ms)?
+        };
+        if rate > 0.0 && rate.is_finite() {
+            Some((tokens as f64) / rate)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn decode_ms(&self, tokens: usize) -> Option<f64> {
+        if tokens == 0 {
+            return Some(0.0);
+        }
+        let rate = self.decode_toks_per_ms?;
+        if rate > 0.0 && rate.is_finite() {
+            Some((tokens as f64) / rate)
+        } else {
+            None
+        }
+    }
+}
+
+/// Input describing one candidate zero-net-VRAM in-place expert replacement (E1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ExpertReplacementRequest {
+    pub(crate) expert_bytes: u64,
+    /// Temporary host staging buffer required during in-place slot fill (`bytes`).
+    pub(crate) host_stage_bytes: u64,
+    /// Expected cold reloads per epoch for the promoted (currently evicted) expert.
+    pub(crate) hot_reloads_per_epoch: f64,
+    /// Expected cold reloads per epoch for the displaced (currently resident) expert.
+    pub(crate) cold_reloads_per_epoch: f64,
+    /// Payback horizon in epochs over which future miss savings are amortized.
+    pub(crate) payback_epochs: f64,
+    /// True if the promoted expert is backed by cold NVMe rather than warm page-cache RAM.
+    pub(crate) backing_is_nvme: bool,
+    /// True when E2 asynchronous double-buffered cold staging overlaps cold reloads with compute.
+    pub(crate) async_cold_staging_active: bool,
+    /// Current interconnect/storage contention state.
+    pub(crate) contention: ContentionState,
+    /// Active sessions that experience a stream-sync disruption during an in-place slot swap.
+    pub(crate) active_sessions: usize,
+    /// Base compute-stream synchronization pause before overwriting a resident slot (`ms`).
+    pub(crate) sync_disruption_base_ms: f64,
+}
+
+/// Input describing one cold expert staging reload batch (E2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColdReloadRequest {
+    pub(crate) transfer_bytes: u64,
+    pub(crate) backing_is_nvme: bool,
+    pub(crate) async_overlapped: bool,
+    pub(crate) contention: ContentionState,
+}
+
+/// Input describing one KV snapshot restoration vs cold recomputation comparison (F3/F3d).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KvRestoreRequest {
+    pub(crate) total_prompt_tokens: usize,
+    pub(crate) ram_best_len: usize,
+    pub(crate) candidate_key_len: usize,
+    pub(crate) snapshot_bytes: u64,
+    pub(crate) temporary_stage_bytes: u64,
+    pub(crate) contention: ContentionState,
+}
+
+/// Input describing one phase-dependent residency transition (Arm J / E3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PhaseTransitionRequest {
+    pub(crate) migrated_bytes: u64,
+    pub(crate) backing_is_nvme: bool,
+    pub(crate) physical_memory_delta_bytes: u64,
+    pub(crate) temporary_peak_memory_bytes: u64,
+    pub(crate) expected_turn_savings_ms: f64,
+    pub(crate) structural_penalty_ms: f64,
+    pub(crate) contention: ContentionState,
+}
+
+/// Shared calibrated estimator unifying latency, conservative bounds, energy, confidence,
+/// contention, and learned transfer overlap across fifi's memory subsystems.
+#[derive(Clone, Debug)]
+pub(crate) struct ResourceCostEstimator {
+    hardware: HardwareClass,
+    channels: BTreeMap<CalibrationScope, ChannelCalibration>,
+    /// Learned copy/compute overlap fraction in `[0.0, 0.95]` per `(hardware, channel, bucket)`.
+    learned_overlap: BTreeMap<(HardwareClass, TransferChannel, PayloadBucket), f64>,
+    /// Optional end-to-end KV snapshot restore throughput `(bps, synced_at_secs)` mirrored
+    /// idempotently from `RestoreCostModel` without polluting raw `NvmeRead` buckets.
+    end_to_end_restore_bps: Option<(f64, f64)>,
+    /// True when an ingested F3d storage profile reports active NVMe runtime degradation.
+    storage_runtime_degraded: bool,
+    compute: ComputeThroughputCalibration,
+    energy: EnergyProfile,
+}
+
+impl Default for ResourceCostEstimator {
+    fn default() -> Self {
+        Self::new(HardwareClass::DiscreteCuda)
+    }
+}
+
+impl ResourceCostEstimator {
+    pub(crate) fn new(hardware: HardwareClass) -> Self {
+        Self {
+            hardware,
+            channels: BTreeMap::new(),
+            learned_overlap: BTreeMap::new(),
+            end_to_end_restore_bps: None,
+            storage_runtime_degraded: false,
+            compute: ComputeThroughputCalibration::default(),
+            energy: EnergyProfile::default(),
+        }
+    }
+
+    pub(crate) fn with_energy_profile(mut self, energy: EnergyProfile) -> Self {
+        self.energy = energy;
+        self
+    }
+
+    pub(crate) fn hardware(&self) -> HardwareClass {
+        self.hardware
+    }
+
+    pub(crate) fn compute_calibration(&self) -> ComputeThroughputCalibration {
+        self.compute
+    }
+
+    /// Records one observed transfer completion into its exact `(hardware, channel, bucket,
+    /// contention)` calibration scope.
+    pub(crate) fn record_transfer(
+        &mut self,
+        channel: TransferChannel,
+        bytes: u64,
+        elapsed_ms: f64,
+        contention: ContentionState,
+        now_secs: f64,
+    ) {
+        if bytes == 0 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 || !now_secs.is_finite() {
+            return;
+        }
+        let rate_bps = (bytes as f64) / (elapsed_ms / 1_000.0);
+        if !rate_bps.is_finite() || rate_bps <= 0.0 {
+            return;
+        }
+        let degraded = contention == ContentionState::Degraded;
+        let scope = CalibrationScope::new(self.hardware, channel, bytes, contention);
+        self.channels
+            .entry(scope)
+            .and_modify(|cal| cal.record_rate(rate_bps, now_secs, degraded))
+            .or_insert_with(|| ChannelCalibration::new(rate_bps, now_secs, degraded));
+    }
+
+    /// Records one observed copy/compute overlap fraction (`0.0` = fully serialized, `1.0` =
+    /// completely hidden behind compute) for a `(channel, payload_bucket)` pair.
+    pub(crate) fn record_transfer_overlap(
+        &mut self,
+        channel: TransferChannel,
+        bytes: u64,
+        overlap_ratio: f64,
+    ) {
+        if bytes == 0 || !overlap_ratio.is_finite() {
+            return;
+        }
+        let clamped = overlap_ratio.clamp(0.0, 0.95);
+        let key = (self.hardware, channel, PayloadBucket::of_bytes(bytes));
+        self.learned_overlap
+            .entry(key)
+            .and_modify(|prev| {
+                *prev = OVERLAP_EWMA_ALPHA * clamped + (1.0 - OVERLAP_EWMA_ALPHA) * *prev;
+            })
+            .or_insert(clamped);
+    }
+
+    /// Returns the learned copy/compute overlap ratio for `(channel, bytes)` (defaults to `0.0`
+    /// when unobserved).
+    pub(crate) fn learned_overlap_ratio(&self, channel: TransferChannel, bytes: u64) -> f64 {
+        if bytes == 0 {
+            return 0.0;
+        }
+        let bucket = PayloadBucket::of_bytes(bytes);
+        self.learned_overlap
+            .get(&(self.hardware, channel, bucket))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Ingests F3d's calibrated `StorageDeviceProfile` fields without duplicating storage probes.
+    pub(crate) fn ingest_storage_profile(&mut self, input: StorageCalibrationInput, now_secs: f64) {
+        if !now_secs.is_finite() {
+            return;
+        }
+        self.storage_runtime_degraded = input.runtime_degraded;
+        let contention = if input.runtime_degraded {
+            ContentionState::Degraded
+        } else {
+            ContentionState::Idle
+        };
+        let hint = if input.payload_bytes_hint == 0 {
+            SMALL_PAYLOAD_MAX_BYTES
+        } else {
+            input.payload_bytes_hint
+        };
+        let sample_time = if input.read_age_secs.is_finite() {
+            now_secs - input.read_age_secs.max(0.0)
+        } else {
+            f64::NEG_INFINITY
+        };
+
+        if input.seq_read_bps.is_finite() && input.seq_read_bps > 0.0 {
+            let scope =
+                CalibrationScope::new(self.hardware, TransferChannel::NvmeRead, hint, contention);
+            let cal = self.channels.entry(scope).or_insert_with(|| {
+                ChannelCalibration::new(input.seq_read_bps, sample_time, input.runtime_degraded)
+            });
+            cal.ewma_bps = input.seq_read_bps.clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+            cal.sample_count = cal.sample_count.max(input.seq_read_samples);
+            cal.external_p95_bps = input.seq_read_p95_bps;
+            cal.last_updated_secs = sample_time;
+            cal.degraded = input.runtime_degraded;
+        }
+        if let Some(write_bps) = input.write_bps
+            && write_bps.is_finite()
+            && write_bps > 0.0
+        {
+            let scope =
+                CalibrationScope::new(self.hardware, TransferChannel::NvmeWrite, hint, contention);
+            let cal = self.channels.entry(scope).or_insert_with(|| {
+                ChannelCalibration::new(write_bps, now_secs, input.runtime_degraded)
+            });
+            cal.ewma_bps = write_bps.clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+            cal.last_updated_secs = now_secs;
+            cal.degraded = input.runtime_degraded;
+        }
+        if let Some(h2d_bps) = input.h2d_bps
+            && h2d_bps.is_finite()
+            && h2d_bps > 0.0
+        {
+            let scope = CalibrationScope::new(
+                self.hardware,
+                TransferChannel::HostToDevicePcie,
+                hint,
+                ContentionState::Idle,
+            );
+            let cal = self
+                .channels
+                .entry(scope)
+                .or_insert_with(|| ChannelCalibration::new(h2d_bps, now_secs, false));
+            cal.ewma_bps = h2d_bps.clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+            cal.last_updated_secs = now_secs;
+        }
+        if let Some(d2h_bps) = input.d2h_bps
+            && d2h_bps.is_finite()
+            && d2h_bps > 0.0
+        {
+            let scope = CalibrationScope::new(
+                self.hardware,
+                TransferChannel::DeviceToHostPcie,
+                hint,
+                ContentionState::Idle,
+            );
+            let cal = self
+                .channels
+                .entry(scope)
+                .or_insert_with(|| ChannelCalibration::new(d2h_bps, now_secs, false));
+            cal.ewma_bps = d2h_bps.clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+            cal.last_updated_secs = now_secs;
+        }
+        if let Some(ov) = input.learned_overlap {
+            self.record_transfer_overlap(TransferChannel::NvmeRead, hint, ov);
+        }
+    }
+
+    /// Synchronizes dual-regime prefill and end-to-end restore throughput idempotently from
+    /// `kv_disk::cost::RestoreCostModel` without inflating sample counts or mutating raw NVMe
+    /// read buckets.
+    pub(crate) fn sync_from_restore_cost_model(&mut self, model: &RestoreCostModel, now_secs: f64) {
+        if !now_secs.is_finite() {
+            return;
+        }
+        if let Some(small) = model.small_prefill_toks_per_ms() {
+            self.compute.small_prefill_toks_per_ms = Some(small);
+            self.compute.last_updated_secs = Some(now_secs);
+        }
+        if let Some(bulk) = model.bulk_prefill_toks_per_ms() {
+            self.compute.bulk_prefill_toks_per_ms = Some(bulk);
+            self.compute.last_updated_secs = Some(now_secs);
+        }
+        if let Some(restore_bpms) = model.restore_bytes_per_ms()
+            && restore_bpms.is_finite()
+            && restore_bpms > 0.0
+        {
+            let bps = (restore_bpms * 1_000.0).clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+            self.end_to_end_restore_bps = Some((bps, now_secs));
+        }
+    }
+
+    /// Synchronizes bulk prefill and decode throughput from Arm J's [`PhaseThroughput`].
+    pub(crate) fn sync_from_phase_throughput(&mut self, tp: PhaseThroughput, now_secs: f64) {
+        if !now_secs.is_finite() {
+            return;
+        }
+        if tp.prefill_tok_s.is_finite() && tp.prefill_tok_s > 0.0 {
+            self.compute.bulk_prefill_toks_per_ms = Some(tp.prefill_tok_s / 1_000.0);
+            self.compute.last_updated_secs = Some(now_secs);
+        }
+        if tp.decode_tok_s.is_finite() && tp.decode_tok_s > 0.0 {
+            self.compute.decode_toks_per_ms = Some(tp.decode_tok_s / 1_000.0);
+            self.compute.last_updated_secs = Some(now_secs);
+        }
+    }
+
+    /// Resolves `(expected_bps, slow_tail_bps, confidence, age_secs, calibrated)` for a transfer
+    /// scope (`exact -> idle same bucket -> adjacent calibrated bucket -> nominal prior`).
+    fn resolve_transfer(
+        &self,
+        channel: TransferChannel,
+        bytes: u64,
+        contention: ContentionState,
+        now_secs: f64,
+    ) -> (f64, f64, CalibrationConfidence, f64, bool) {
+        let effective_contention = if self.storage_runtime_degraded
+            && matches!(channel, TransferChannel::NvmeRead | TransferChannel::NvmeWrite)
+        {
+            ContentionState::Degraded
+        } else {
+            contention
+        };
+        let is_degraded = effective_contention == ContentionState::Degraded;
+        let bucket = PayloadBucket::of_bytes(bytes);
+
+        let exact = CalibrationScope {
+            hardware: self.hardware,
+            channel,
+            bucket,
+            contention: effective_contention,
+        };
+        if let Some(cal) = self.channels.get(&exact) {
+            let age = cal.age_secs(now_secs);
+            let conf = cal.confidence(age, is_degraded);
+            return (cal.ewma_bps, cal.slow_tail_bps(), conf, age, true);
+        }
+
+        let idle_same_bucket = CalibrationScope {
+            hardware: self.hardware,
+            channel,
+            bucket,
+            contention: ContentionState::Idle,
+        };
+        if let Some(cal) = self.channels.get(&idle_same_bucket) {
+            let age = cal.age_secs(now_secs);
+            let exp_bps = (cal.ewma_bps / effective_contention.expected_latency_multiplier())
+                .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+            let tail_bps = (cal.slow_tail_bps() / effective_contention.conservative_multiplier())
+                .clamp(MIN_RATE_BPS, exp_bps);
+            let mut conf = cal.confidence(age, is_degraded);
+            if effective_contention != ContentionState::Idle {
+                conf.score = (conf.score * 0.85).clamp(0.05, 1.0);
+            }
+            return (exp_bps, tail_bps, conf, age, true);
+        }
+
+        // Fall back to the closest neighboring payload bucket on the same `(hardware, channel)`.
+        for adj_bucket in bucket.adjacent_fallbacks() {
+            let adj_exact = CalibrationScope {
+                hardware: self.hardware,
+                channel,
+                bucket: adj_bucket,
+                contention: effective_contention,
+            };
+            if let Some(cal) = self.channels.get(&adj_exact) {
+                let age = cal.age_secs(now_secs);
+                let mut conf = cal.confidence(age, is_degraded);
+                conf.score = (conf.score * 0.80).clamp(0.05, 1.0);
+                return (cal.ewma_bps, cal.slow_tail_bps(), conf, age, true);
+            }
+            let adj_idle = CalibrationScope {
+                hardware: self.hardware,
+                channel,
+                bucket: adj_bucket,
+                contention: ContentionState::Idle,
+            };
+            if let Some(cal) = self.channels.get(&adj_idle) {
+                let age = cal.age_secs(now_secs);
+                let exp_bps = (cal.ewma_bps / effective_contention.expected_latency_multiplier())
+                    .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+                let tail_bps = (cal.slow_tail_bps()
+                    / effective_contention.conservative_multiplier())
+                .clamp(MIN_RATE_BPS, exp_bps);
+                let mut conf = cal.confidence(age, is_degraded);
+                conf.score = (conf.score * 0.75).clamp(0.05, 1.0);
+                return (exp_bps, tail_bps, conf, age, true);
+            }
+        }
+
+        // Uncalibrated nominal prior.
+        let nominal = channel.nominal_bps(self.hardware);
+        let exp_bps = (nominal / effective_contention.expected_latency_multiplier())
+            .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+        let tail_bps = (nominal / effective_contention.conservative_multiplier())
+            .clamp(MIN_RATE_BPS, exp_bps);
+        let conf = CalibrationConfidence {
+            sample_count: 0,
+            relative_ci_width: PRIOR_RELATIVE_CI_WIDTH,
+            score: if is_degraded {
+                PRIOR_CONFIDENCE_SCORE * 0.5
+            } else {
+                PRIOR_CONFIDENCE_SCORE
+            },
+            degraded: is_degraded,
+        };
+        (exp_bps, tail_bps, conf, f64::INFINITY, false)
+    }
+
+    /// Estimates raw transfer latency `(expected_ms, conservative_ms, confidence, age_secs)` on
+    /// `channel` without applying copy/compute overlap.
+    pub(crate) fn estimate_transfer_ms(
+        &self,
+        channel: TransferChannel,
+        bytes: u64,
+        contention: ContentionState,
+        now_secs: f64,
+    ) -> (f64, f64, CalibrationConfidence, f64) {
+        if bytes == 0 {
+            return (
+                0.0,
+                0.0,
+                CalibrationConfidence {
+                    sample_count: 1,
+                    relative_ci_width: 0.0,
+                    score: 1.0,
+                    degraded: false,
+                },
+                0.0,
+            );
+        }
+        let (exp_bps, tail_bps, conf, age, calibrated) =
+            self.resolve_transfer(channel, bytes, contention, now_secs);
+        // Calibrated per-bucket throughput is already end-to-end effective throughput; add fixed
+        // launch/setup overhead only for uncalibrated nominal priors so calibrated estimates have
+        // zero systematic bias.
+        let overhead = if calibrated {
+            0.0
+        } else {
+            channel.prior_base_overhead_ms()
+        };
+        let exp_ms = overhead + ((bytes as f64) / exp_bps) * 1_000.0;
+        let ci_inflate = 1.0 + conf.relative_ci_width * 0.5;
+        let tail_ms = overhead + ((bytes as f64) / tail_bps) * 1_000.0;
+        let cons_ms = tail_ms.max(exp_ms * ci_inflate).max(exp_ms);
+        (exp_ms, cons_ms, conf, age)
+    }
+
+    /// Estimates cost of an E2 cold-expert reload batch, applying learned copy/compute overlap
+    /// to exposed latency while keeping full `transfer_bytes` and DMA energy.
+    pub(crate) fn estimate_expert_cold_reload(
+        &self,
+        req: ColdReloadRequest,
+        now_secs: f64,
+    ) -> OperationCostEstimate {
+        let (h2d_exp, h2d_cons, h2d_conf, h2d_age) = self.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            req.transfer_bytes,
+            req.contention,
+            now_secs,
+        );
+        let (raw_exp, raw_cons, conf, age, overlap, dma_energy_j) = if req.backing_is_nvme {
+            let (nv_exp, nv_cons, nv_conf, nv_age) = self.estimate_transfer_ms(
+                TransferChannel::NvmeRead,
+                req.transfer_bytes,
+                req.contention,
+                now_secs,
+            );
+            let exp = nv_exp.max(h2d_exp) + 0.15 * nv_exp.min(h2d_exp);
+            let cons = nv_cons + h2d_cons;
+            let ov = if req.async_overlapped {
+                self.learned_overlap_ratio(TransferChannel::HostToDevicePcie, req.transfer_bytes)
+                    .min(self.learned_overlap_ratio(TransferChannel::NvmeRead, req.transfer_bytes))
+            } else {
+                0.0
+            };
+            // Charge DMA energy for both NVMe read and PCIe H2D staging.
+            let nv_jpb =
+                finite_non_neg(self.energy.transfer_joules_per_byte(TransferChannel::NvmeRead))
+                    .unwrap_or(0.0);
+            let h2d_jpb = finite_non_neg(
+                self.energy
+                    .transfer_joules_per_byte(TransferChannel::HostToDevicePcie),
+            )
+            .unwrap_or(0.0);
+            let dma_j = (req.transfer_bytes as f64) * (nv_jpb + h2d_jpb);
+            (exp, cons, combine_confidence(h2d_conf, nv_conf), h2d_age.max(nv_age), ov, dma_j)
+        } else {
+            let ov = if req.async_overlapped {
+                self.learned_overlap_ratio(TransferChannel::HostToDevicePcie, req.transfer_bytes)
+            } else {
+                0.0
+            };
+            let h2d_jpb = finite_non_neg(
+                self.energy
+                    .transfer_joules_per_byte(TransferChannel::HostToDevicePcie),
+            )
+            .unwrap_or(0.0);
+            let dma_j = (req.transfer_bytes as f64) * h2d_jpb;
+            (h2d_exp, h2d_cons, h2d_conf, h2d_age, ov, dma_j)
+        };
+        let exposed_exp = raw_exp * (1.0 - overlap);
+        // Conservative bound discounts learned overlap by 50% so overlap jitter never hides stalls.
+        let exposed_cons = (raw_cons * (1.0 - overlap * 0.5)).max(exposed_exp);
+        let stall_j = (exposed_exp.max(0.0) / 1_000.0) * finite_non_neg(self.energy.stall_watts).unwrap_or(0.0);
+        OperationCostEstimate {
+            expected_latency_ms: exposed_exp,
+            conservative_latency_ms: exposed_cons,
+            expected_energy_j: stall_j + dma_energy_j,
+            physical_memory_bytes: 0,
+            temporary_peak_memory_bytes: 0,
+            transfer_bytes: req.transfer_bytes,
+            expected_future_savings_ms: 0.0,
+            confidence: conf,
+            measurement_age_secs: age,
+        }
+    }
+
+    /// Evaluates one candidate zero-net-VRAM in-place expert replacement using Dan's standardized
+    /// economic equation (`T_benefit = T_future_misses_avoided - T_replacement - T_disruption`).
+    ///
+    /// Returns `(estimate, disruption_ms)`. Non-finite inputs propagate `f64::NAN` so
+    /// [`OperationCostEstimate::is_economically_beneficial`] fails closed.
+    pub(crate) fn estimate_expert_replacement(
+        &self,
+        req: ExpertReplacementRequest,
+        now_secs: f64,
+    ) -> (OperationCostEstimate, f64) {
+        let replace_est = self.estimate_expert_cold_reload(
+            ColdReloadRequest {
+                transfer_bytes: req.expert_bytes,
+                backing_is_nvme: req.backing_is_nvme,
+                async_overlapped: false,
+                contention: req.contention,
+            },
+            now_secs,
+        );
+        let miss_est = self.estimate_expert_cold_reload(
+            ColdReloadRequest {
+                transfer_bytes: req.expert_bytes,
+                backing_is_nvme: req.backing_is_nvme,
+                async_overlapped: req.async_cold_staging_active,
+                contention: req.contention,
+            },
+            now_secs,
+        );
+        let future_savings_ms = match (
+            finite_non_neg(req.hot_reloads_per_epoch),
+            finite_non_neg(req.cold_reloads_per_epoch),
+            finite_non_neg(req.payback_epochs),
+        ) {
+            (Some(hot), Some(cold), Some(horizon)) => {
+                (hot - cold).max(0.0) * horizon * miss_est.expected_latency_ms
+            }
+            _ => f64::NAN,
+        };
+
+        let session_factor = req.active_sessions.max(1) as f64;
+        let disruption_ms = match finite_non_neg(req.sync_disruption_base_ms) {
+            Some(base) => base * session_factor * req.contention.expected_latency_multiplier(),
+            None => f64::NAN,
+        };
+
+        let est = OperationCostEstimate {
+            expected_latency_ms: replace_est.expected_latency_ms,
+            conservative_latency_ms: replace_est.conservative_latency_ms,
+            expected_energy_j: replace_est.expected_energy_j,
+            physical_memory_bytes: 0, // Zero-net-VRAM in-place slot overwrite.
+            temporary_peak_memory_bytes: req.host_stage_bytes,
+            transfer_bytes: req.expert_bytes,
+            expected_future_savings_ms: future_savings_ms,
+            confidence: replace_est.confidence,
+            measurement_age_secs: replace_est.measurement_age_secs,
+        };
+        (est, disruption_ms)
+    }
+
+    /// Evaluates KV disk snapshot restoration vs cold recomputation in the unified 9-field contract.
+    pub(crate) fn estimate_kv_restore(
+        &self,
+        req: KvRestoreRequest,
+        now_secs: f64,
+    ) -> Option<OperationCostEstimate> {
+        if req.candidate_key_len < 2
+            || req.total_prompt_tokens < req.candidate_key_len
+            || req.snapshot_bytes == 0
+        {
+            return None;
+        }
+        let positions = req.candidate_key_len - 1;
+        let baseline_rows = if req.ram_best_len >= 2 {
+            req.ram_best_len - 1
+        } else {
+            0
+        };
+        let bypassed_rows = positions.saturating_sub(baseline_rows);
+        let bypassed_prefill_ms = self.compute.prefill_ms(bypassed_rows)?;
+        let (mut nv_exp, mut nv_cons, conf, mut age) = self.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            req.snapshot_bytes,
+            req.contention,
+            now_secs,
+        );
+        // If no raw F3d NVMe calibration exists yet, fall back to RestoreCostModel's end-to-end
+        // snapshot restore throughput when available.
+        if conf.sample_count == 0
+            && let Some((e2e_bps, synced_at)) = self.end_to_end_restore_bps
+        {
+            let eff_cont = if self.storage_runtime_degraded {
+                ContentionState::Degraded
+            } else {
+                req.contention
+            };
+            let base_ms = ((req.snapshot_bytes as f64) / e2e_bps) * 1_000.0;
+            nv_exp = base_ms * eff_cont.expected_latency_multiplier();
+            nv_cons = (base_ms * eff_cont.conservative_multiplier()).max(nv_exp);
+            age = if now_secs.is_finite() {
+                (now_secs - synced_at).max(0.0)
+            } else {
+                f64::INFINITY
+            };
+        }
+        let overlap = self.learned_overlap_ratio(TransferChannel::NvmeRead, req.snapshot_bytes);
+        let exposed_exp = nv_exp * (1.0 - overlap);
+        let exposed_cons = (nv_cons * (1.0 - overlap * 0.5)).max(exposed_exp);
+        let energy_j = self.energy.estimate_energy_j(
+            TransferChannel::NvmeRead,
+            req.snapshot_bytes,
+            exposed_exp,
+        );
+        // Temporary staging coexists with the destination KV allocation until restore completes.
+        let total_peak = req
+            .snapshot_bytes
+            .saturating_add(req.temporary_stage_bytes);
+        Some(OperationCostEstimate {
+            expected_latency_ms: exposed_exp,
+            conservative_latency_ms: exposed_cons,
+            expected_energy_j: energy_j,
+            physical_memory_bytes: req.snapshot_bytes,
+            temporary_peak_memory_bytes: total_peak,
+            transfer_bytes: req.snapshot_bytes,
+            expected_future_savings_ms: bypassed_prefill_ms,
+            confidence: conf,
+            measurement_age_secs: age,
+        })
+    }
+
+    /// Evaluates a phase-dependent residency transition (Arm J / E3) in the unified 9-field contract.
+    pub(crate) fn estimate_phase_transition(
+        &self,
+        req: PhaseTransitionRequest,
+        now_secs: f64,
+    ) -> (OperationCostEstimate, f64) {
+        let channel = if req.backing_is_nvme {
+            TransferChannel::NvmeRead
+        } else {
+            TransferChannel::HostToDevicePcie
+        };
+        let (exp_ms, cons_ms, conf, age) =
+            self.estimate_transfer_ms(channel, req.migrated_bytes, req.contention, now_secs);
+        let energy_j = self
+            .energy
+            .estimate_energy_j(channel, req.migrated_bytes, exp_ms);
+        let savings_ms = finite_non_neg(req.expected_turn_savings_ms).unwrap_or(f64::NAN);
+        let structural_ms = finite_non_neg(req.structural_penalty_ms).unwrap_or(f64::NAN);
+        let est = OperationCostEstimate {
+            expected_latency_ms: exp_ms,
+            conservative_latency_ms: cons_ms,
+            expected_energy_j: energy_j,
+            physical_memory_bytes: req.physical_memory_delta_bytes,
+            temporary_peak_memory_bytes: req
+                .temporary_peak_memory_bytes
+                .max(req.physical_memory_delta_bytes),
+            transfer_bytes: req.migrated_bytes,
+            expected_future_savings_ms: savings_ms,
+            confidence: conf,
+            measurement_age_secs: age,
+        };
+        (est, structural_ms)
+    }
+
+    /// Checks whether both steady-state and total temporary-peak memory requirements of `estimate`
+    /// fit within `headroom` (supplied by `ResourceLedgerSnapshot`).
+    pub(crate) fn check_memory_admission(
+        estimate: &OperationCostEstimate,
+        headroom: MemoryHeadroomInput,
+    ) -> MemoryAdmissionOutcome {
+        let steady_avail = headroom.available_with_reclaim_bytes();
+        let steady_deficit = estimate.physical_memory_bytes.saturating_sub(steady_avail);
+        let peak_avail = headroom.capacity_bytes.saturating_sub(
+            headroom
+                .committed_physical_bytes
+                .saturating_add(headroom.transient_peak_bytes),
+        );
+        let required_peak = estimate
+            .temporary_peak_memory_bytes
+            .max(estimate.physical_memory_bytes);
+        let peak_deficit = required_peak.saturating_sub(peak_avail);
+        MemoryAdmissionOutcome {
+            steady_state_fits: steady_deficit == 0,
+            temporary_peak_fits: peak_deficit == 0,
+            steady_deficit_bytes: steady_deficit,
+            peak_deficit_bytes: peak_deficit,
+        }
+    }
+}
+
+fn combine_confidence(a: CalibrationConfidence, b: CalibrationConfidence) -> CalibrationConfidence {
+    CalibrationConfidence {
+        sample_count: a.sample_count.min(b.sample_count),
+        relative_ci_width: a.relative_ci_width.max(b.relative_ci_width),
+        score: a.score.min(b.score),
+        degraded: a.degraded || b.degraded,
+    }
+}
+
+/// Shadow-mode calibration accuracy & counterfactual decision audit counters, aligned with F3d.3's
+/// `ShadowAuditCounters` metrics (`conservative_coverage`, `mean_bias_ms`, `mape`, agreements).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CostShadowAuditor {
+    pub(crate) observations: u64,
+    pub(crate) conservative_covered: u64,
+    pub(crate) conservative_missed: u64,
+    pub(crate) sum_bias_ms: f64,
+    pub(crate) sum_abs_pct_err: f64,
+    pub(crate) decision_agreements: u64,
+    pub(crate) decision_disagreements: u64,
+    pub(crate) counterfactual_savings_ms: f64,
+}
+
+impl CostShadowAuditor {
+    /// Records one completed operation's actual latency against its pre-execution estimate.
+    pub(crate) fn record_latency_outcome(
+        &mut self,
+        estimate: &OperationCostEstimate,
+        actual_ms: f64,
+    ) {
+        if !actual_ms.is_finite()
+            || actual_ms <= 0.0
+            || !estimate.expected_latency_ms.is_finite()
+            || !estimate.conservative_latency_ms.is_finite()
+        {
+            return;
+        }
+        let err = actual_ms - estimate.expected_latency_ms;
+        let pct_err = err.abs() / actual_ms;
+        if !pct_err.is_finite() {
+            return;
+        }
+        self.observations = self.observations.saturating_add(1);
+        if actual_ms <= estimate.conservative_latency_ms {
+            self.conservative_covered = self.conservative_covered.saturating_add(1);
+        } else {
+            self.conservative_missed = self.conservative_missed.saturating_add(1);
+        }
+        self.sum_bias_ms += err;
+        self.sum_abs_pct_err += pct_err;
+    }
+
+    /// Records a shadow decision comparison between an existing legacy policy choice (`legacy_act`)
+    /// and the unified estimator's economic recommendation (`unified_act`) without altering
+    /// production behavior.
+    pub(crate) fn record_decision_comparison(
+        &mut self,
+        legacy_act: bool,
+        unified_act: bool,
+        estimated_net_benefit_ms: f64,
+    ) {
+        if legacy_act == unified_act {
+            self.decision_agreements = self.decision_agreements.saturating_add(1);
+        } else {
+            self.decision_disagreements = self.decision_disagreements.saturating_add(1);
+            if estimated_net_benefit_ms.is_finite() {
+                let delta = if unified_act {
+                    estimated_net_benefit_ms
+                } else {
+                    -estimated_net_benefit_ms
+                };
+                self.counterfactual_savings_ms += delta;
+            }
+        }
+    }
+
+    /// Fraction of observed operations where `actual_ms <= conservative_latency_ms`, in `[0.0, 1.0]`.
+    pub(crate) fn conservative_coverage(&self) -> f64 {
+        if self.observations == 0 {
+            1.0
+        } else {
+            (self.conservative_covered as f64) / (self.observations as f64)
+        }
+    }
+
+    /// Mean signed prediction error (`actual_ms - expected_latency_ms`).
+    pub(crate) fn mean_bias_ms(&self) -> f64 {
+        if self.observations == 0 {
+            0.0
+        } else {
+            self.sum_bias_ms / (self.observations as f64)
+        }
+    }
+
+    /// Mean absolute percentage error (`|actual_ms - expected_latency_ms| / actual_ms`).
+    pub(crate) fn mape(&self) -> f64 {
+        if self.observations == 0 {
+            0.0
+        } else {
+            self.sum_abs_pct_err / (self.observations as f64)
+        }
+    }
+
+    /// Decision agreement rate between legacy and unified policies, in `[0.0, 1.0]`.
+    pub(crate) fn agreement_rate(&self) -> f64 {
+        let total = self
+            .decision_agreements
+            .saturating_add(self.decision_disagreements);
+        if total == 0 {
+            1.0
+        } else {
+            (self.decision_agreements as f64) / (total as f64)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_calibration_separates_channels_buckets_and_contention_with_zero_overhead_bias() {
+        let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        for i in 0..8 {
+            let t = 10.0 + i as f64;
+            est.record_transfer(
+                TransferChannel::HostToDevicePcie,
+                2_000_000,
+                0.10, // 20 GB/s end-to-end
+                ContentionState::Idle,
+                t,
+            );
+            est.record_transfer(
+                TransferChannel::NvmeRead,
+                16_000_000,
+                8.00, // 2 GB/s end-to-end
+                ContentionState::Idle,
+                t,
+            );
+            est.record_transfer(
+                TransferChannel::HostToDevicePcie,
+                2_000_000,
+                0.25, // 8 GB/s contended
+                ContentionState::Contended,
+                t,
+            );
+        }
+        let (h2d_idle, h2d_idle_cons, h2d_conf, age) = est.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            2_000_000,
+            ContentionState::Idle,
+            20.0,
+        );
+        let (nvme_idle, _, _, _) = est.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            16_000_000,
+            ContentionState::Idle,
+            20.0,
+        );
+        let (h2d_contended, _, _, _) = est.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            2_000_000,
+            ContentionState::Contended,
+            20.0,
+        );
+        // Zero systematic bias: calibrated 2 MiB @ 0.10 ms predicts exactly ~0.10 ms.
+        assert!((h2d_idle - 0.10).abs() < 1e-6, "got {h2d_idle}");
+        assert!(h2d_idle_cons >= h2d_idle);
+        assert!((nvme_idle - 8.0).abs() < 1e-6, "got {nvme_idle}");
+        assert!((h2d_contended - 0.25).abs() < 1e-6, "got {h2d_contended}");
+        assert_eq!(h2d_conf.sample_count, 8);
+        assert!(h2d_conf.score > 0.5);
+        assert!((age - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn expert_replacement_economics_accounts_for_overlap_disruption_and_fails_closed_on_nan() {
+        let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        for i in 0..16 {
+            est.record_transfer(
+                TransferChannel::HostToDevicePcie,
+                2_000_000,
+                0.10,
+                ContentionState::Idle,
+                i as f64,
+            );
+        }
+        let base_req = ExpertReplacementRequest {
+            expert_bytes: 2_000_000,
+            host_stage_bytes: 2_000_000,
+            hot_reloads_per_epoch: 5.0,
+            cold_reloads_per_epoch: 0.2,
+            payback_epochs: 2.0,
+            backing_is_nvme: false,
+            async_cold_staging_active: false,
+            contention: ContentionState::Idle,
+            active_sessions: 1,
+            sync_disruption_base_ms: 0.05,
+        };
+        let (est_no_ov, dis_no_ov) = est.estimate_expert_replacement(base_req, 16.0);
+        assert_eq!(est_no_ov.physical_memory_bytes, 0);
+        assert_eq!(est_no_ov.temporary_peak_memory_bytes, 2_000_000);
+        assert!(est_no_ov.expected_energy_j > 0.0);
+        assert!(est_no_ov.is_economically_beneficial(dis_no_ov, 0.05, 0.5));
+
+        // NaN disruption or negative payback must fail closed (never flip sign or turn NaN->0).
+        let (est_nan, dis_nan) = est.estimate_expert_replacement(
+            ExpertReplacementRequest {
+                sync_disruption_base_ms: f64::NAN,
+                ..base_req
+            },
+            16.0,
+        );
+        assert!(dis_nan.is_nan());
+        assert!(!est_nan.is_economically_beneficial(dis_nan, 0.0, 0.0));
+
+        let (est_neg, dis_neg) = est.estimate_expert_replacement(
+            ExpertReplacementRequest {
+                hot_reloads_per_epoch: 0.1,
+                cold_reloads_per_epoch: 5.0,
+                payback_epochs: -2.0,
+                ..base_req
+            },
+            16.0,
+        );
+        assert_eq!(est_neg.expected_future_savings_ms, 0.0);
+        assert!(!est_neg.is_economically_beneficial(dis_neg, 0.0, 0.0));
+
+        for _ in 0..16 {
+            est.record_transfer_overlap(TransferChannel::HostToDevicePcie, 2_000_000, 0.90);
+        }
+        let overlapped_req = ExpertReplacementRequest {
+            async_cold_staging_active: true,
+            active_sessions: 8,
+            sync_disruption_base_ms: 0.20,
+            ..base_req
+        };
+        let (est_ov, dis_ov) = est.estimate_expert_replacement(overlapped_req, 16.0);
+        assert!(est_ov.expected_future_savings_ms < est_no_ov.expected_future_savings_ms * 0.25);
+        assert!(!est_ov.is_economically_beneficial(dis_ov, 0.05, 0.5));
+    }
+
+    #[test]
+    fn bridges_f3d_storage_profile_staleness_degradation_and_resource_ledger_headroom() {
+        let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        // Preserves startup staleness even when `now_secs < read_age_secs` and respects Small bucket.
+        est.ingest_storage_profile(
+            StorageCalibrationInput {
+                seq_read_bps: 3.0e9,
+                seq_read_p95_bps: Some(2.4e9),
+                seq_read_samples: 20,
+                read_age_secs: 600.0,
+                write_bps: Some(1.8e9),
+                h2d_bps: Some(20.0e9),
+                d2h_bps: Some(18.0e9),
+                learned_overlap: Some(0.40),
+                runtime_degraded: false,
+                payload_bytes_hint: 32 << 20,
+            },
+            10.0,
+        );
+        let (_, _, conf, age) = est.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            32 << 20,
+            ContentionState::Idle,
+            10.0,
+        );
+        assert!((age - 600.0).abs() < 1e-6, "startup staleness must be preserved (got {age})");
+        assert!(conf.relative_ci_width < 0.20, "20-sample external profile must tighten CI");
+
+        // Bulk prefill (>= 512) must NOT fall back to small-delta prefill calibration.
+        let mut rcm_small_only = RestoreCostModel::default();
+        rcm_small_only.record_prefill_sample(64, 50.0);
+        est.sync_from_restore_cost_model(&rcm_small_only, 10.0);
+        assert!(
+            est.estimate_kv_restore(
+                KvRestoreRequest {
+                    total_prompt_tokens: 4096,
+                    ram_best_len: 0,
+                    candidate_key_len: 3072,
+                    snapshot_bytes: 32 << 20,
+                    temporary_stage_bytes: 16 << 20,
+                    contention: ContentionState::Idle,
+                },
+                10.0,
+            )
+            .is_none(),
+            "bulk prefill must require bulk calibration"
+        );
+
+        let mut rcm = RestoreCostModel::default();
+        rcm.record_prefill_sample(1024, 250.0);
+        rcm.record_restore_sample(32 << 20, 20.0);
+        est.sync_from_restore_cost_model(&rcm, 10.0);
+
+        let kv_est = est
+            .estimate_kv_restore(
+                KvRestoreRequest {
+                    total_prompt_tokens: 4096,
+                    ram_best_len: 0,
+                    candidate_key_len: 3072,
+                    snapshot_bytes: 32 << 20,
+                    temporary_stage_bytes: 16 << 20,
+                    contention: ContentionState::Idle,
+                },
+                10.0,
+            )
+            .expect("calibrated restore estimate");
+        assert!(kv_est.expected_future_savings_ms > 700.0);
+        assert_eq!(kv_est.temporary_peak_memory_bytes, 48 << 20);
+        assert!(kv_est.is_economically_beneficial(0.0, 10.0, 0.35));
+
+        // ResourceLedger headroom checks combined peak (48 MiB) against free above transient peak.
+        let tight = MemoryHeadroomInput {
+            capacity_bytes: 24 << 30,
+            committed_physical_bytes: (24 << 30) - (40 << 20),
+            reclaimable_bytes: 64 << 20,
+            transient_peak_bytes: 12 << 20,
+            active_sessions: 4,
+        };
+        let adm = ResourceCostEstimator::check_memory_admission(&kv_est, tight);
+        assert!(adm.steady_state_fits);
+        assert!(!adm.temporary_peak_fits);
+        assert_eq!(adm.peak_deficit_bytes, 20 << 20);
+
+        // Runtime degradation on F3d profile must apply even when caller passes ContentionState::Idle.
+        est.ingest_storage_profile(
+            StorageCalibrationInput {
+                seq_read_bps: 400.0e6,
+                seq_read_p95_bps: Some(250.0e6),
+                seq_read_samples: 10,
+                read_age_secs: 1.0,
+                runtime_degraded: true,
+                payload_bytes_hint: 32 << 20,
+                ..Default::default()
+            },
+            20.0,
+        );
+        let (deg_ms, _, deg_conf, _) = est.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            32 << 20,
+            ContentionState::Idle,
+            20.0,
+        );
+        assert!(deg_conf.degraded);
+        assert!(deg_ms > 70.0, "degraded NVMe rate must override Idle query (got {deg_ms} ms)");
+    }
+
+    #[test]
+    fn shadow_auditor_tracks_coverage_bias_mape_and_counterfactual_savings() {
+        let mut audit = CostShadowAuditor::default();
+        let est = OperationCostEstimate {
+            expected_latency_ms: 10.0,
+            conservative_latency_ms: 14.0,
+            expected_future_savings_ms: 25.0,
+            ..Default::default()
+        };
+        audit.record_latency_outcome(&est, 12.0);
+        audit.record_latency_outcome(&est, 16.0);
+        assert_eq!(audit.observations, 2);
+        assert!((audit.conservative_coverage() - 0.5).abs() < 1e-9);
+        assert!((audit.mean_bias_ms() - 4.0).abs() < 1e-9);
+        assert!((audit.mape() - ((2.0 / 12.0 + 6.0 / 16.0) / 2.0)).abs() < 1e-9);
+
+        audit.record_decision_comparison(true, true, 15.0);
+        audit.record_decision_comparison(false, true, 15.0);
+        audit.record_decision_comparison(true, false, -8.0);
+        assert_eq!(audit.decision_agreements, 1);
+        assert_eq!(audit.decision_disagreements, 2);
+        assert!((audit.agreement_rate() - (1.0 / 3.0)).abs() < 1e-9);
+        assert!((audit.counterfactual_savings_ms - 23.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shadow_flag_parser_fails_closed() {
+        assert!(!parse_bool_flag(COST_MODEL_SHADOW_VAR, "0").unwrap());
+        assert!(parse_bool_flag(COST_MODEL_SHADOW_VAR, "true").unwrap());
+        assert!(parse_bool_flag(COST_MODEL_SHADOW_VAR, "maybe").is_err());
+    }
+}

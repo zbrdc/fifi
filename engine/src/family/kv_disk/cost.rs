@@ -92,6 +92,21 @@ impl RestoreCostModel {
             || self.ewma_small_prefill_toks_per_ms.is_some()
     }
 
+    #[allow(dead_code, reason = "read by shared family::mem::resource_cost bridge")]
+    pub(crate) fn small_prefill_toks_per_ms(&self) -> Option<f64> {
+        self.ewma_small_prefill_toks_per_ms
+    }
+
+    #[allow(dead_code, reason = "read by shared family::mem::resource_cost bridge")]
+    pub(crate) fn bulk_prefill_toks_per_ms(&self) -> Option<f64> {
+        self.ewma_bulk_prefill_toks_per_ms
+    }
+
+    #[allow(dead_code, reason = "read by shared family::mem::resource_cost bridge")]
+    pub(crate) fn restore_bytes_per_ms(&self) -> Option<f64> {
+        self.ewma_restore_bytes_per_ms
+    }
+
     fn rate_for_rows(&self, rows: usize) -> Option<f64> {
         if rows >= BULK_PREFILL_ROWS {
             self.ewma_bulk_prefill_toks_per_ms
