@@ -12,7 +12,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
-        kv_disk::{DiskOwner, HostStoreDisk, PUMP_IDLE_BYTES},
+        kv_disk::{DiskOwner, HostStoreDisk, PUMP_EMIT_BYTES},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
@@ -772,11 +772,18 @@ impl ExecutorOps for FlintExecutor {
     }
 
     fn prefill(&mut self, st: &mut FlintSession, tokens: &[u32]) -> Result<()> {
-        st.core.prefill(
+        let before = st.state.pos as usize;
+        let t0 = std::time::Instant::now();
+        let outcome = st.core.prefill(
             &mut Step::new(&mut self.model, &mut st.state),
             tokens,
             context_limit() as usize,
-        )
+        );
+        if outcome.is_ok() {
+            let rows = (st.state.pos as usize).saturating_sub(before);
+            self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        outcome
     }
 
     fn try_prefill_pair(
@@ -806,6 +813,8 @@ impl ExecutorOps for FlintExecutor {
         };
         // DecodeSession leaves the last token pending. The split preserves
         // the boundary just before the first piece's former pending token.
+        let before = st.state.pos as usize;
+        let t0 = std::time::Instant::now();
         let cancel = self.cancel_prefill_pair.then_some(cancel);
         let forward = st
             .core
@@ -815,6 +824,8 @@ impl ExecutorOps for FlintExecutor {
         if forward.is_break() {
             Ok(PrefillPairOutcome::Cancelled)
         } else {
+            let rows = (st.state.pos as usize).saturating_sub(before);
+            self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
             Ok(PrefillPairOutcome::Completed)
         }
     }
@@ -939,15 +950,42 @@ impl ExecutorOps for FlintExecutor {
     }
 
     fn background_step(&mut self) {
-        self.pump_disk(PUMP_IDLE_BYTES);
+        self.pump_disk(PUMP_EMIT_BYTES);
     }
 
     fn background_drain(&mut self) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(None);
         self.drain_disk();
     }
 
     fn has_disk_tier(&self) -> bool {
         self.disk.is_some()
+    }
+
+    fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        _tip: Option<usize>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.start_async_disk_promote_owner((), prompt, cancel)
+    }
+
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.poll_async_disk_promotes_owner(())
+    }
+
+    fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(Some(id));
+    }
+
+    fn cancel_async_disk_promote(&mut self) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(None);
     }
 
     /// The prefix-store facts of one job: entries and their charged KV bytes

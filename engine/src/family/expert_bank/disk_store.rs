@@ -702,6 +702,12 @@ impl Manifest {
     pub(crate) fn tokens_equal(&self, other: &[u32]) -> bool {
         self.tokens == other
     }
+
+    /// `true` when this manifest holds strictly more tokens than `prefix` (leaving at least one
+    /// trailing pending token) and its leading `prefix.len()` fed tokens match `prefix` exactly.
+    pub(crate) fn tokens_prefix_equal(&self, prefix: &[u32]) -> bool {
+        self.tokens.len() > prefix.len() && self.tokens[..prefix.len()] == *prefix
+    }
 }
 
 /// The root marker, exactly `{format, format_version, root_id,
@@ -1540,26 +1546,44 @@ impl ObjectWriter {
             };
             let installed = root.object_path(&dep.id);
             if regular_file(&installed, root.owner_uid)?.is_some() {
-                verify_object_bytes(
+                match verify_object_bytes(
                     &installed,
                     &dep.id,
                     dep.file_bytes,
                     dep.crc32c,
                     root.owner_uid,
-                )?;
-                return Ok(dep);
+                ) {
+                    Ok(()) => return Ok(dep),
+                    Err(DiskMiss::Corrupt(_)) => {
+                        // The existing file on disk is corrupt (e.g. unread bit-flip or
+                        // interrupted repair); atomically replace it with our freshly fsynced,
+                        // digest-verified staged object.
+                        std::fs::rename(&staged, &installed)
+                            .map_err(|e| DiskMiss::Refused(format!("object repair rename: {e}")))?;
+                        return Ok(dep);
+                    }
+                    Err(other) => return Err(other),
+                }
             }
             match std::fs::hard_link(&staged, &installed) {
                 Ok(()) => Ok(dep),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    verify_object_bytes(
+                    match verify_object_bytes(
                         &installed,
                         &dep.id,
                         dep.file_bytes,
                         dep.crc32c,
                         root.owner_uid,
-                    )?;
-                    Ok(dep)
+                    ) {
+                        Ok(()) => Ok(dep),
+                        Err(DiskMiss::Corrupt(_)) => {
+                            std::fs::rename(&staged, &installed).map_err(|re| {
+                                DiskMiss::Refused(format!("object repair rename: {re}"))
+                            })?;
+                            Ok(dep)
+                        }
+                        Err(other) => Err(other),
+                    }
                 }
                 Err(e) => Err(DiskMiss::Refused(format!("object install: {e}"))),
             }

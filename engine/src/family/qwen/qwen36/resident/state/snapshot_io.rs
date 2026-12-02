@@ -610,6 +610,19 @@ impl ResidentState {
 }
 
 impl LoadShape {
+    /// Derives the load-constant growth shape without allocating device tensors, so off-thread
+    /// disk promotions can admit and reconstruct snapshots before a session exists.
+    pub(in crate::family::qwen::qwen36::resident) fn for_weights(
+        weights: &ResidentWeights,
+        kv_ceiling: usize,
+    ) -> Result<Self, EngError> {
+        Ok(Self {
+            kv_step: super::KV_STEP,
+            kv_ceiling,
+            kv_growth_per_layer: super::kv_growth_per_layer_bytes(weights)?,
+        })
+    }
+
     /// What `snapshot_from_objects` charges the session budget for a snapshot of `positions`
     /// (the fixed DeltaNet bytes, the page-table allowance and the cache bytes), derived from
     /// canonical [`step_state_layout`].

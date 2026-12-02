@@ -833,6 +833,18 @@ impl<'c> ResidentDecoder<'c> {
         Ok(())
     }
 
+    /// Load-constant state growth shape for disk restoration before a session is allocated.
+    pub(super) fn load_shape(&self) -> Result<super::state::LoadShape, EngError> {
+        let ceiling = if super::state::geometric_growth()? {
+            usize::try_from(self.context_limit).map_err(|_| {
+                EngError::MemoryPlan("q36 kv plan: the context limit overflows usize".into())
+            })?
+        } else {
+            0
+        };
+        super::state::LoadShape::for_weights(&self.weights, ceiling)
+    }
+
     /// Imports a zero state with one synchronization. Under `Q36_KV_GEOMETRIC` the attention
     /// caches grow geometrically with this decoder's `context_limit` as the ceiling.
     pub(super) fn zero_state(&mut self) -> Result<ResidentState, EngError> {

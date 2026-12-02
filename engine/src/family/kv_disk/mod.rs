@@ -21,6 +21,7 @@
 //! covers manifests and objects; the least recently used entry goes first.
 
 mod config;
+pub(crate) mod cost;
 mod host_store;
 #[cfg(any(
     test,
@@ -362,6 +363,10 @@ struct State {
     /// object may be one an older entry already names (identical bytes are stored once); eviction
     /// must not remove it from under the manifest that is about to name it.
     pinned: std::collections::HashMap<[u8; 32], usize>,
+    /// Verified-corrupt shared objects whose full manifest purge was deferred while another
+    /// concurrent reader or writer still held a reference. Retried as soon as any reader or writer
+    /// releases its hold so cancelled concurrent readers never leave poisoned entries indexed.
+    deferred_corrupt_objects: Vec<H64>,
 }
 
 impl State {
@@ -419,8 +424,9 @@ impl Shared {
     }
 
     /// Purges every idle manifest that references a verified-corrupt or missing shared object and
-    /// unlinks the damaged object file once no active reader or writer still holds it. This stops
-    /// incremental writers from reusing a poisoned `PageChunk` and clears the path for self-repair.
+    /// unlinks the damaged object file once no active reader or writer still holds it. If another
+    /// concurrent reader or writer still holds a reference, records `corrupt_id` in
+    /// `state.deferred_corrupt_objects` so the purge completes as soon as that hold releases.
     fn purge_corrupt_object(&self, state: &mut State, corrupt_id: &H64) {
         let mut idx = state.records.len();
         while idx > 0 {
@@ -440,6 +446,19 @@ impl Shared {
             || state.pinned.contains_key(&corrupt_id.0);
         if !still_held {
             self.root.remove_object(corrupt_id);
+        } else if !state.deferred_corrupt_objects.contains(corrupt_id) {
+            state.deferred_corrupt_objects.push(*corrupt_id);
+        }
+    }
+
+    /// Retries any shared-object purges deferred while concurrent readers or writers were active.
+    fn drain_deferred_corrupt_purges(&self, state: &mut State) {
+        if state.deferred_corrupt_objects.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut state.deferred_corrupt_objects);
+        for corrupt_id in pending {
+            self.purge_corrupt_object(state, &corrupt_id);
         }
     }
 
@@ -1012,6 +1031,7 @@ impl KvDisk {
             quota: quota_bytes,
             evicted: 0,
             pinned: std::collections::HashMap::new(),
+            deferred_corrupt_objects: Vec::new(),
         };
         let shared = Arc::new(Shared {
             root,
@@ -1531,6 +1551,7 @@ fn read_entry_into(
             {
                 record.last_use = stamp;
             }
+            shared.drain_deferred_corrupt_purges(&mut state);
             drop(state);
             shared.root.touch_entry(&candidate.sha);
         }
@@ -1545,8 +1566,11 @@ fn read_entry_into(
             for corrupt_id in &corrupt_objects {
                 shared.purge_corrupt_object(&mut state, corrupt_id);
             }
+            shared.drain_deferred_corrupt_purges(&mut state);
         }
-        Err(_) => {}
+        Err(_) => {
+            shared.drain_deferred_corrupt_purges(&mut state);
+        }
     }
     outcome.map(|bytes| ReadStats {
         bytes,
@@ -1691,9 +1715,11 @@ fn read_inner_on(
 
 impl KvDisk {
     /// Returns verified on-disk [`Dependency`] objects for full, block-aligned `PageChunk` frames
-    /// already persisted by the longest stored prefix of `tokens` belonging to this load.
-    /// Reusing these dependencies avoids device readback, staging, hashing, and NVMe writes for
-    /// immutable prefix frames. Any missing or size-mismatched object is omitted fail-closed.
+    /// already persisted by the stored entry of this load sharing the longest common fed prefix
+    /// with `tokens` (including growing turns whose previous tip ended with a short divergent
+    /// suffix and forked branches sharing an immutable prefix). Reusing these dependencies avoids
+    /// device readback, staging, hashing, and NVMe writes for immutable prefix frames. Any missing
+    /// or size-mismatched object is omitted fail-closed.
     pub(crate) fn reusable_page_chunks(
         &self,
         tokens: &[u32],
@@ -1702,31 +1728,43 @@ impl KvDisk {
         if tokens.len() < 2 {
             return out;
         }
+        let target_positions = tokens.len() - 1;
         let found = {
             let state = self.shared.lock();
             state
                 .records
                 .iter()
                 .filter(|record| {
-                    record.namespace == self.shared.namespace
-                        && record.tokens.len() < tokens.len()
-                        && tokens.starts_with(&record.tokens)
+                    record.namespace == self.shared.namespace && record.tokens.len() >= 2
                 })
-                .max_by_key(|record| record.tokens.len())
-                .map(|record| (record.sha, record.tokens.len()))
+                .filter_map(|record| {
+                    let record_positions = record.tokens.len() - 1;
+                    let lcp = tokens
+                        .iter()
+                        .zip(record.tokens.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let shared_positions = lcp.min(target_positions).min(record_positions);
+                    (shared_positions >= BLOCK_ROWS as usize).then_some((
+                        shared_positions,
+                        record.tokens.len(),
+                        record.sha,
+                    ))
+                })
+                .max_by_key(|&(shared_positions, key_len, _)| (shared_positions, key_len))
         };
-        let Some((sha, prefix_key_len)) = found else {
+        let Some((shared_positions, _, sha)) = found else {
             return out;
         };
         let Ok(manifest) = self.shared.root.read_entry(&sha) else {
             return out;
         };
         if manifest.namespace.0 != self.shared.namespace
-            || !manifest.tokens_equal(&tokens[..prefix_key_len])
+            || !manifest.tokens_prefix_equal(&tokens[..shared_positions])
         {
             return out;
         }
-        let max_positions = (prefix_key_len - 1) as u64;
+        let max_positions = shared_positions as u64;
         let dep_by_id: std::collections::HashMap<[u8; 32], Dependency> = manifest
             .dependencies
             .into_iter()
@@ -2203,6 +2241,7 @@ fn release(shared: &Shared, job: Current) {
             shared.root.remove_object(id);
         }
     }
+    shared.drain_deferred_corrupt_purges(&mut state);
 }
 
 /// Appends `bytes` across object boundaries, skipping pre-verified reused `PageChunk` dependencies.
@@ -3640,6 +3679,336 @@ mod frame_dedup_tests {
         assert_eq!(report.entries, 1);
         let (_, _, got_slab) = read_to_slab(&mut reopened, &prompt, &t2_layout, t2_slab.len());
         assert_eq!(got_slab, t2_slab);
+    }
+
+    #[test]
+    fn concurrent_readers_on_corrupt_shared_page_chunk_defer_and_complete_purge_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-corrupt-concurrent");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let fixed_bytes = 4_096usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+        let frame_bytes = frame_rows * row_bytes;
+
+        let build_turn = |rows: usize, fixed_seed: u8| -> (SlabLayout, Vec<u8>) {
+            let frames_per_layer = rows.div_ceil(frame_rows);
+            let total_bytes = fixed_bytes + 2 * frames_per_layer * frame_bytes;
+            let mut slab = vec![0u8; total_bytes];
+            slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, fixed_seed));
+            let mut cursor = fixed_bytes;
+            let mut layout = SlabLayout {
+                objects: vec![vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }]],
+                roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+            };
+            for layer in 0..2u32 {
+                layout
+                    .push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                        let len = valid_rows * row_bytes;
+                        let frame_idx = first_pos / frame_rows;
+                        let seed = (layer as u8).wrapping_mul(17).wrapping_add(frame_idx as u8);
+                        slab[cursor..cursor + len].copy_from_slice(&pattern_bytes(len, seed));
+                        let run = Run {
+                            slab: cursor,
+                            bytes: len,
+                        };
+                        cursor += len;
+                        Ok(vec![run])
+                    })
+                    .unwrap();
+            }
+            (layout, slab)
+        };
+
+        let turn1_tokens = make_tokens(2_049, 400);
+        let (t1_layout, t1_slab) = build_turn(2_048, 0x31);
+        write_from_slab(
+            &mut cache,
+            turn1_tokens.clone(),
+            Capture::Periodic,
+            &t1_layout,
+            &t1_slab,
+        )
+        .unwrap();
+
+        let mut turn2_tokens = turn1_tokens.clone();
+        turn2_tokens.extend((0..1_024u32).map(|i| 900_000 + i));
+        let (t2_layout, t2_slab) = build_turn(3_072, 0x42);
+        let shared_dep = cache
+            .reusable_page_chunks(&turn2_tokens)
+            .get(&(0, 0, frame_rows as u64))
+            .expect("shared frame 0")
+            .clone();
+        write_from_slab(
+            &mut cache,
+            turn2_tokens.clone(),
+            Capture::Tip,
+            &t2_layout,
+            &t2_slab,
+        )
+        .unwrap();
+
+        // Corrupt shared frame-0 on disk while Reader 1 holds Turn 1 pinned in `state.reading`.
+        let corrupt_path = cache.shared.root.object_path(&shared_dep.id);
+        let mut raw = std::fs::read(&corrupt_path).unwrap();
+        raw[0] ^= 0xFF;
+        std::fs::write(&corrupt_path, &raw).unwrap();
+
+        let mut prompt1 = turn1_tokens.clone();
+        prompt1.push(777_001);
+        let mut prompt2 = turn2_tokens.clone();
+        prompt2.push(777_002);
+        let cand1 = cache.lookup(&prompt1).expect("turn 1");
+        let cand2 = cache.lookup(&prompt2).expect("turn 2");
+
+        // Simulate concurrent Reader 1 actively streaming Turn 1 while Reader 2 hits Corrupt.
+        {
+            let mut state = cache.shared.lock();
+            *state.reading.entry(cand1.sha.0).or_insert(0) += 1;
+        }
+        let mut dst2 = vec![0u8; t2_slab.len()];
+        let mut put2 = |offset: usize, bytes: &[u8]| -> Result<(), EngError> {
+            dst2[offset..offset + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        };
+        let err2 = cache
+            .read(
+                &cand2,
+                &prompt2,
+                &t2_layout.object_bytes(),
+                &mut |object, offset, bytes| {
+                    t2_layout
+                        .scatter(object, offset, bytes, &mut put2)
+                        .map_err(|e| DiskMiss::Refused(format!("{e:?}")))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err2, DiskMiss::Corrupt(_)));
+        // Turn 2 is removed immediately, while Turn 1 remains protected until Reader 1 releases,
+        // and the corrupt chunk is recorded in `deferred_corrupt_objects`.
+        assert_eq!(cache.entry_count(), 1);
+        assert!(corrupt_path.exists());
+        assert!(
+            cache
+                .shared
+                .lock()
+                .deferred_corrupt_objects
+                .contains(&shared_dep.id)
+        );
+
+        // Now Reader 1 is cancelled before reading the corrupt chunk (`Err(DiskMiss::Refused)`).
+        // Even on cancellation, releasing `state.reading` must drain deferred purges, remove Turn 1,
+        // and unlink the damaged shared object file so self-repair succeeds cleanly.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let mut dst1 = vec![0u8; t1_slab.len()];
+        let mut put1 = |offset: usize, bytes: &[u8]| -> Result<(), EngError> {
+            dst1[offset..offset + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        };
+        // Remove our simulated extra hold so `read_entry_into` drops `reading[cand1]` to 0.
+        {
+            let mut state = cache.shared.lock();
+            state.reading.remove(&cand1.sha.0);
+        }
+        let err1 = read_entry_into(
+            &cache.shared,
+            &mut cache.rings,
+            &cand1,
+            &prompt1,
+            &t1_layout.object_bytes(),
+            Some(&cancelled),
+            &mut |object, offset, bytes| {
+                t1_layout
+                    .scatter(object, offset, bytes, &mut put1)
+                    .map_err(|e| DiskMiss::Refused(format!("{e:?}")))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err1, DiskMiss::Refused(_)));
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "deferred purge must remove Turn 1 when cancelled concurrent reader exits"
+        );
+        assert!(
+            !corrupt_path.exists(),
+            "deferred purge must unlink corrupt shared chunk once no reader holds it"
+        );
+        assert!(cache.shared.lock().deferred_corrupt_objects.is_empty());
+
+        // Self-repair rewrite succeeds and restores bit-for-bit.
+        write_from_slab(
+            &mut cache,
+            turn2_tokens.clone(),
+            Capture::Tip,
+            &t2_layout,
+            &t2_slab,
+        )
+        .unwrap();
+        let (_, _, got) = read_to_slab(&mut cache, &prompt2, &t2_layout, t2_slab.len());
+        assert_eq!(got, t2_slab);
+    }
+
+    #[test]
+    fn interrupted_repair_unread_corrupt_object_and_staging_leftovers_self_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-interrupted-repair");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let fixed_bytes = 4_096usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+        let frame_bytes = frame_rows * row_bytes;
+        let mut slab = vec![0u8; fixed_bytes + frame_bytes];
+        slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, 0x55));
+        slab[fixed_bytes..].copy_from_slice(&pattern_bytes(frame_bytes, 0x66));
+        let layout = SlabLayout {
+            objects: vec![
+                vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }],
+                vec![Run {
+                    slab: fixed_bytes,
+                    bytes: frame_bytes,
+                }],
+            ],
+            roles: vec![
+                ObjectRole::FixedState { kind: "deltanet" },
+                ObjectRole::PageChunk {
+                    layer: 0,
+                    first_pos: 0,
+                    valid_rows: frame_rows as u64,
+                },
+            ],
+        };
+        let tokens = make_tokens(1_025, 500);
+        write_from_slab(&mut cache, tokens.clone(), Capture::Tip, &layout, &slab).unwrap();
+
+        // Corrupt the installed frame object on disk WITHOUT reading it first, leave a torn
+        // `.part` staging file, and drop an unreferenced orphan object (simulating SIGKILL).
+        let frame_id = cache.shared.lock().records[0].objects[1].0;
+        let frame_path = cache.shared.root.object_path(&frame_id);
+        let mut raw = std::fs::read(&frame_path).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xFF;
+        std::fs::write(&frame_path, &raw).unwrap();
+
+        let stray_part = cache_dir.join("staging").join("crash_leftover.part");
+        let orphan_obj = cache_dir
+            .join("objects")
+            .join(format!("{}.bin", H64([0xEE; 32])));
+        {
+            use std::io::Write;
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            opts.open(&stray_part)
+                .unwrap()
+                .write_all(b"partial-write-before-sigkill")
+                .unwrap();
+            opts.open(&orphan_obj)
+                .unwrap()
+                .write_all(b"orphan-after-crash")
+                .unwrap();
+        }
+        drop(cache);
+
+        // Reopen sweeps staging leftovers and unreferenced orphan objects cleanly.
+        let (mut reopened, report) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+        assert!(!stray_part.exists(), "staging leftover must be swept");
+        assert!(!orphan_obj.exists(), "orphan object must be cleaned");
+        assert_eq!(report.orphans, 1);
+
+        // Writing a new entry whose content hashes to the same `frame_id` must atomically replace
+        // the unread corrupt object via `ObjectWriter::finish` instead of failing forever.
+        let mut tokens2 = make_tokens(1_025, 600);
+        let mut slab2 = slab.clone();
+        slab2[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, 0x77));
+        write_from_slab(
+            &mut reopened,
+            tokens2.clone(),
+            Capture::Tip,
+            &layout,
+            &slab2,
+        )
+        .unwrap();
+        tokens2.push(999_001);
+        let (_, _, got) = read_to_slab(&mut reopened, &tokens2, &layout, slab2.len());
+        assert_eq!(got, slab2);
+    }
+
+    #[test]
+    fn lcp_forked_turns_reuse_immutable_page_chunks_up_to_divergence_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-lcp-fork");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let fixed_bytes = 4_096usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+
+        let build_turn = |rows: usize, fixed_seed: u8, tail_seed: u8| -> (SlabLayout, Vec<u8>) {
+            let total_bytes = fixed_bytes + rows * row_bytes;
+            let mut slab = vec![0u8; total_bytes];
+            slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, fixed_seed));
+            let mut cursor = fixed_bytes;
+            let mut layout = SlabLayout {
+                objects: vec![vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }]],
+                roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+            };
+            layout
+                .push_framed_linear_layer(0, rows, frame_rows, |first_pos, valid_rows| {
+                    let len = valid_rows * row_bytes;
+                    let seed = if first_pos < 2_048 {
+                        (first_pos / frame_rows) as u8 + 10
+                    } else {
+                        tail_seed
+                    };
+                    slab[cursor..cursor + len].copy_from_slice(&pattern_bytes(len, seed));
+                    let run = Run {
+                        slab: cursor,
+                        bytes: len,
+                    };
+                    cursor += len;
+                    Ok(vec![run])
+                })
+                .unwrap();
+            (layout, slab)
+        };
+
+        // Turn 1: 2,048 shared prefix tokens + 32-token divergent question tail (total 2,080 pos).
+        let shared_prefix = make_tokens(2_048, 1_000);
+        let mut turn1_tokens = shared_prefix.clone();
+        turn1_tokens.extend((0..33u32).map(|i| 500_000 + i));
+        let (t1_layout, t1_slab) = build_turn(2_080, 0x11, 0xAA);
+        write_from_slab(&mut cache, turn1_tokens, Capture::Tip, &t1_layout, &t1_slab).unwrap();
+
+        // Turn 2: SAME 2,048 shared prefix + different continuation (diverges at position 2,048!).
+        let mut turn2_tokens = shared_prefix;
+        turn2_tokens.extend((0..1_025u32).map(|i| 700_000 + i));
+        let reusable = cache.reusable_page_chunks(&turn2_tokens);
+        assert_eq!(
+            reusable.len(),
+            2,
+            "both full frames [0..1024) and [1024..2048) before divergence must be reusable"
+        );
+        assert!(reusable.contains_key(&(0, 0, 1_024)));
+        assert!(reusable.contains_key(&(0, 1_024, 1_024)));
+        assert!(
+            !reusable.keys().any(|&(_, first, _)| first >= 2_048),
+            "partial frame past divergence must never be reused"
+        );
     }
 }
 

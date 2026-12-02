@@ -69,7 +69,7 @@
 
 mod kv_tier;
 
-use crate::family::kv_disk::{DiskOwner, PUMP_IDLE_BYTES};
+use crate::family::kv_disk::{DiskOwner, PUMP_EMIT_BYTES};
 
 use super::attn::growth_bytes;
 use super::chunk_plan::{ChunkCost, PrefillPlan, PrefillTerms, admitted_chunk};
@@ -1712,9 +1712,18 @@ impl ExecutorOps for Q36Executor {
     /// taken its pending token, so the history and the state can disagree. The engine worker owns
     /// this recovery (`sched/worker.rs`). A `Backend` error is final, and no call follows it.
     fn prefill(&mut self, st: &mut Q36Session, toks: &[u32]) -> Result<()> {
-        let Q36Session { state, core, .. } = st;
-        let (mut step, limits) = self.split(state);
-        core.prefill(&mut step, toks, limits.context_limit)
+        let before = fed_positions(&st.state);
+        let t0 = std::time::Instant::now();
+        let outcome = {
+            let Q36Session { state, core, .. } = st;
+            let (mut step, limits) = self.split(state);
+            core.prefill(&mut step, toks, limits.context_limit)
+        };
+        if outcome.is_ok() {
+            let rows = fed_positions(&st.state).saturating_sub(before);
+            self.record_prefill_sample_owner(rows, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        outcome
     }
 
     fn prefill_for_decode(&mut self, st: &mut Q36Session, toks: &[u32]) -> Result<()> {
@@ -1741,26 +1750,31 @@ impl ExecutorOps for Q36Executor {
         let pending = *toks
             .last()
             .ok_or_else(|| EngError::BadRequest("empty prefill chunk".to_string()))?;
-        let Q36Session {
-            state,
-            core,
-            first_logits,
-            ..
-        } = st;
-        let _ = core.prefill_with(toks, self.context_limit, |head| {
-            let mut batch = Vec::with_capacity(rows as usize);
-            batch.extend_from_slice(head);
-            batch.push(pending);
-            let result = self.decoder.prefill(state, &batch, StepMode::Logits)?;
-            *first_logits = Some(
-                result
-                    .logits
-                    .ok_or_else(|| window_output_error("the final prefill returned no logits"))?,
-            );
-            #[cfg(test)]
-            self.log.lock().unwrap().push(batch.len());
-            Ok(ControlFlow::Continue(()))
-        })?;
+        let before = fed_positions(&st.state);
+        let t0 = std::time::Instant::now();
+        {
+            let Q36Session {
+                state,
+                core,
+                first_logits,
+                ..
+            } = st;
+            let _ = core.prefill_with(toks, self.context_limit, |head| {
+                let mut batch = Vec::with_capacity(rows as usize);
+                batch.extend_from_slice(head);
+                batch.push(pending);
+                let result = self.decoder.prefill(state, &batch, StepMode::Logits)?;
+                *first_logits =
+                    Some(result.logits.ok_or_else(|| {
+                        window_output_error("the final prefill returned no logits")
+                    })?);
+                #[cfg(test)]
+                self.log.lock().unwrap().push(batch.len());
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        let fed = fed_positions(&st.state).saturating_sub(before);
+        self.record_prefill_sample_owner(fed, t0.elapsed().as_secs_f64() * 1000.0);
         Ok(())
     }
 
@@ -1867,19 +1881,55 @@ impl ExecutorOps for Q36Executor {
         self.disk_pending()
     }
 
-    /// Copies a bounded part of the pending saves to the writer: the worker calls it between
-    /// jobs.
+    /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which a
+    /// batching worker makes between decode ticks and an idle one every 2 ms.
     fn background_step(&mut self) {
-        self.pump_disk(PUMP_IDLE_BYTES);
+        self.pump_disk(PUMP_EMIT_BYTES);
     }
 
-    /// A graceful stop: writes the tips that exist only in host memory, within the tier's bound.
+    /// A graceful stop: cancels any in-flight async promotion and writes the tips that exist
+    /// only in host memory, within the tier's bound.
     fn background_drain(&mut self) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(None);
         self.drain_disk();
     }
 
     fn has_disk_tier(&self) -> bool {
         self.disk.is_some()
+    }
+
+    fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        _tip: Option<usize>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        let Ok(shape) = self.decoder.load_shape() else {
+            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
+        };
+        let restore = kv_tier::Restore { shape, charged: 0 };
+        self.start_async_disk_promote_owner(restore, prompt, cancel)
+    }
+
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        let Ok(shape) = self.decoder.load_shape() else {
+            return Vec::new();
+        };
+        let restore = kv_tier::Restore { shape, charged: 0 };
+        self.poll_async_disk_promotes_owner(restore)
+    }
+
+    fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(Some(id));
+    }
+
+    fn cancel_async_disk_promote(&mut self) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(None);
     }
 
     /// Evicts ONE LRU entry of the engine's store per the incremental denial order of the radix
@@ -6570,6 +6620,148 @@ mod tests {
                 .unwrap();
             assert_eq!(bits(&row), bits(&want.rows[n]), "logits row {n}");
         }
+    }
+
+    #[test]
+    fn q36_mlx_async_disk_promote_cancel_and_cost_gate_round_trip() {
+        use crate::family::executor::AsyncDiskPromoteStart;
+        use crate::family::kv_disk::{DiskOwner, HostStoreDisk, PUMP_IDLE_BYTES, Resolved};
+        use crate::sched::job::PrefixSource;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        const KEY_LEN: usize = 1_026;
+        let _serial = crate::native_test_lock();
+        let mut rules = prefix_rules();
+        rules.context_limit = 1_200;
+        rules.session_cap = 100_000_000;
+        let (mut executor, mut session) = build(rules);
+        let prompt = |mul: u32, add: u32| -> Vec<u32> {
+            (0..1_030u32).map(|n| (n * mul + add) % 7 + 1).collect()
+        };
+        let (a, b) = (prompt(1, 0), prompt(3, 2));
+        let want = run_job(&mut executor, &mut session, &a, 6);
+        let dir = tempfile::tempdir().unwrap();
+        let identity = crate::family::session::PrefixIdentity {
+            weights: "w-async".into(),
+            tokenizer: "t-async".into(),
+            template: "p-async".into(),
+        };
+        let shape =
+            super::super::state::canonical_snapshot_shape(&executor.decoder.weights).unwrap();
+        let frame_rows =
+            crate::family::step::state_disk::framed_layout_rows(&shape, executor.context_limit)
+                .unwrap();
+        let load = super::kv_tier::load_identity(
+            &identity,
+            &executor.decoder.weights,
+            executor.prefill_path(),
+            true,
+            Some(frame_rows),
+        )
+        .unwrap();
+        let resolved = Resolved {
+            dir: dir.path().join("cache-async"),
+            quota_bytes: 1 << 30,
+            host_bytes: None,
+        };
+        executor.canonical_disk = true;
+        executor.framed_disk_rows = Some(frame_rows);
+        executor.disk = HostStoreDisk::open("q36 mlx", &resolved, "test", &load, 1);
+        assert!(executor.disk.is_some());
+
+        for p in [&a, &b] {
+            executor.reset(&mut session).unwrap();
+            executor.prefill(&mut session, &p[..KEY_LEN]).unwrap();
+            assert!(
+                executor
+                    .save_prefix(&session, &p[..KEY_LEN], SaveKind::Tip)
+                    .unwrap()
+            );
+            if p == &a {
+                executor.spill_now();
+                let began = std::time::Instant::now();
+                while executor.disk_pending() {
+                    executor.pump_disk(PUMP_IDLE_BYTES);
+                    assert!(began.elapsed().as_secs() < 120);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+        // Prompt `a` is evicted from host prefix store and lives only on disk.
+        assert_eq!(executor.prefix.key_len(), Some(KEY_LEN));
+
+        // 1. Pre-cancelled async promote immediately returns NotNeeded.
+        assert_eq!(
+            executor.start_async_disk_promote(&a, Some(KEY_LEN), Arc::new(AtomicBool::new(true))),
+            AsyncDiskPromoteStart::NotNeeded
+        );
+
+        // 2. Active async promote can be cancelled cleanly by ID.
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let AsyncDiskPromoteStart::Started(cancel_id) =
+            executor.start_async_disk_promote(&a, Some(KEY_LEN), Arc::clone(&cancel))
+        {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            executor.cancel_async_disk_promote_id(cancel_id);
+        }
+
+        // 3. Calibrate fast prefill + slow restore -> breakeven cost gate skips restore and
+        //    preserves the valid checkpoint on disk.
+        crate::family::kv_disk::cost::set_cost_gate_override_for_test(Some(true));
+        if let Some(disk) = executor.disk.as_mut() {
+            disk.record_prefill_sample(1_024, 5.0);
+            disk.record_restore_sample_for_test(10_000, 10.0);
+        }
+        assert_eq!(
+            executor.start_async_disk_promote(&a, Some(KEY_LEN), Arc::new(AtomicBool::new(false))),
+            AsyncDiskPromoteStart::NotNeeded
+        );
+        assert!(executor.disk.as_ref().unwrap().cost_skipped_promotions() >= 1);
+
+        // 4. Disable cost gate override -> async promote completes off-thread, populates `prefix`,
+        //    and produces bit-exact logits after the suffix!
+        crate::family::kv_disk::cost::set_cost_gate_override_for_test(Some(false));
+        let AsyncDiskPromoteStart::Started(promote_id) =
+            executor.start_async_disk_promote(&a, Some(KEY_LEN), Arc::new(AtomicBool::new(false)))
+        else {
+            panic!("expected async promote to start for evicted prompt a");
+        };
+        let began = std::time::Instant::now();
+        let mut ok = false;
+        while began.elapsed().as_secs() < 60 {
+            for (id, promoted) in executor.poll_async_disk_promotes() {
+                if id == promote_id {
+                    ok = promoted;
+                    break;
+                }
+            }
+            if ok {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ok, "async MLX disk promote must succeed");
+
+        executor.reset(&mut session).unwrap();
+        let covered = executor.restore_prefix(&mut session, &a).unwrap();
+        assert_eq!(covered, KEY_LEN);
+        assert_eq!(executor.prefix_tier.source, PrefixSource::Disk);
+        executor.prefill(&mut session, &a[KEY_LEN..]).unwrap();
+        let pending = session.core.pending().unwrap();
+        for (n, token) in std::iter::once(pending).chain(FORCED).enumerate() {
+            let row = executor
+                .decoder
+                .step(&mut session.state, token, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+            assert_eq!(
+                bits(&row),
+                bits(&want.rows[n]),
+                "async restored logits row {n}"
+            );
+        }
+        crate::family::kv_disk::cost::set_cost_gate_override_for_test(None);
     }
 
     #[test]

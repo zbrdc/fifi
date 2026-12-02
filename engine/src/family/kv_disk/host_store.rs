@@ -326,6 +326,10 @@ pub(crate) struct HostStoreDisk {
     /// Observed end-to-end NVMe promotion throughput EWMA (bytes/ms, including host landing
     /// allocation + verified read), for tier-aware SLO admission.
     ewma_read_bytes_per_ms: Option<f64>,
+    /// Calibrated dual-regime restoration breakeven cost model (`T_restore + T_delta <= T_cold`).
+    cost: super::cost::RestoreCostModel,
+    /// Number of disk promotion lookups skipped because recomputation was estimated faster.
+    cost_skipped: u64,
     /// Active off-thread NVMe promotions (bounded by drive health + host RAM admission).
     async_promotes: Vec<AsyncPromoteJob>,
     next_promote_id: u64,
@@ -372,6 +376,8 @@ impl HostStoreDisk {
                     host_bytes,
                     warmup_read_bytes_per_ms,
                     ewma_read_bytes_per_ms: None,
+                    cost: super::cost::RestoreCostModel::default(),
+                    cost_skipped: 0,
                     async_promotes: Vec::new(),
                     next_promote_id: 1,
                 };
@@ -414,6 +420,7 @@ impl HostStoreDisk {
     }
 
     fn record_read_sample(&mut self, bytes: u64, ms: f64) {
+        self.cost.record_restore_sample(bytes, ms);
         if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
             return;
         }
@@ -423,6 +430,24 @@ impl HostStoreDisk {
             Some(prev) => DISK_READ_EWMA_ALPHA * sample + (1.0 - DISK_READ_EWMA_ALPHA) * prev,
             None => sample,
         });
+    }
+
+    /// Records an observed prefill throughput sample (`rows` tokens fed in `ms` milliseconds) for
+    /// the shared restoration breakeven cost gate.
+    pub(crate) fn record_prefill_sample(&mut self, rows: usize, ms: f64) {
+        self.cost.record_prefill_sample(rows, ms);
+    }
+
+    /// Records an explicit end-to-end restore sample (`bytes` restored + imported in `ms` ms).
+    #[cfg(test)]
+    pub(crate) fn record_restore_sample_for_test(&mut self, bytes: u64, ms: f64) {
+        self.cost.record_restore_sample(bytes, ms);
+    }
+
+    /// Count of disk promotion lookups skipped by the restoration breakeven cost gate.
+    #[cfg(test)]
+    pub(crate) fn cost_skipped_promotions(&self) -> u64 {
+        self.cost_skipped
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -670,6 +695,93 @@ impl HostStoreDisk {
         });
     }
 
+    /// Selects the fastest admissible disk candidate strictly longer than `store` for `prompt`,
+    /// applying the shared restoration breakeven cost gate (`T_restore + T_delta <= T_cold`) once
+    /// prefill and restore throughput have been calibrated. Preserves valid checkpoints on disk
+    /// when recomputation is estimated faster.
+    fn select_promote_candidate<F: HostFamily>(
+        &mut self,
+        family: &F,
+        store: &Store<F>,
+        path: &F::Path,
+        prompt: &[u32],
+        check_inflight_dedup: bool,
+    ) -> Result<Option<(super::Candidate, SlabLayout, usize)>, ()> {
+        let label = self.label;
+        let ram_best = store.longest_candidate_len(prompt, path).unwrap_or(0);
+        let candidates = self.tier.cache.lookup_all(prompt);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let check_cost = super::cost::cost_gate_enabled() && self.cost.has_prefill_calibration();
+        let mut skipped_by_cost = false;
+        let mut eligible = Vec::new();
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            if candidate.key_len <= ram_best || candidate.key_len < 2 {
+                break;
+            }
+            let positions = candidate.key_len - 1;
+            let shape = match if candidate.legacy {
+                family.legacy_layout(positions)
+            } else {
+                family.layout(positions)
+            } {
+                Ok(shape) => shape,
+                Err(error) => {
+                    eprintln!("{label}: kv disk restore skipped: {error:?}");
+                    continue;
+                }
+            };
+            let total = slab_bytes(&shape);
+            if check_cost
+                && let Some(est) = self.cost.estimate_restore_cost(
+                    prompt.len(),
+                    ram_best,
+                    candidate.key_len,
+                    total as u64,
+                )
+            {
+                #[cfg(test)]
+                super::cost::push_cost_decision_for_test(prompt.len(), candidate.key_len, est);
+                if !est.favors_restore() {
+                    skipped_by_cost = true;
+                    continue;
+                }
+                eligible.push((idx, candidate, shape, total, Some(est.total_restored_ms())));
+                continue;
+            }
+            eligible.push((idx, candidate, shape, total, None));
+        }
+        if eligible.is_empty() {
+            if skipped_by_cost {
+                self.cost_skipped += 1;
+                eprintln!(
+                    "{label}: kv disk cost gate skipped restore for {} tokens (recomputation faster); checkpoints preserved",
+                    prompt.len()
+                );
+            }
+            return Ok(None);
+        }
+        if check_cost {
+            eligible.sort_by(|a, b| match (a.4, b.4) {
+                (Some(ca), Some(cb)) => ca
+                    .total_cmp(&cb)
+                    .then_with(|| b.1.key_len.cmp(&a.1.key_len)),
+                _ => a.0.cmp(&b.0),
+            });
+        }
+        let (_, candidate, shape, total, _) = eligible.remove(0);
+        if check_inflight_dedup
+            && self
+                .async_promotes
+                .iter()
+                .any(|active| active.candidate_sha == candidate.sha)
+        {
+            return Err(());
+        }
+        Ok(Some((candidate, shape, total)))
+    }
+
     /// One lookup and read. Returns true when the entry failed its integrity check and was
     /// removed, so another candidate may serve the prompt.
     fn promote_once<F: HostFamily>(
@@ -680,29 +792,14 @@ impl HostStoreDisk {
         prompt: &[u32],
     ) -> bool {
         let label = self.label;
-        let tier = &mut self.tier;
-        let Some(candidate) = tier.cache.lookup(prompt) else {
+        let Ok(Some((candidate, shape, _total))) =
+            self.select_promote_candidate(family, store, path, prompt, false)
+        else {
             return false;
         };
-        if store
-            .longest_candidate_len(prompt, path)
-            .is_some_and(|len| len >= candidate.key_len)
-        {
-            return false;
-        }
+        let tier = &mut self.tier;
         let began = Instant::now();
         let positions = candidate.key_len - 1;
-        let shape = match if candidate.legacy {
-            family.legacy_layout(positions)
-        } else {
-            family.layout(positions)
-        } {
-            Ok(shape) => shape,
-            Err(error) => {
-                eprintln!("{label}: kv disk restore skipped: {error:?}");
-                return false;
-            }
-        };
         let mut landing = match family.begin_landing(tier, positions, &shape) {
             Ok(landing) => landing,
             Err(error) => {
@@ -870,37 +967,12 @@ impl HostStoreDisk {
         cancel: &Arc<AtomicBool>,
     ) -> AsyncCandidateStart {
         let label = self.label;
-        let Some(candidate) = self.tier.cache.lookup(prompt) else {
-            return AsyncCandidateStart::NotNeeded;
-        };
-        if store
-            .longest_candidate_len(prompt, path)
-            .is_some_and(|len| len >= candidate.key_len)
-        {
-            return AsyncCandidateStart::NotNeeded;
-        }
-        // Anti-thrash deduplication: if another concurrent reader is already loading this exact
-        // disk entry, wait for it to land in PrefixStore instead of reading the same bytes twice.
-        if self
-            .async_promotes
-            .iter()
-            .any(|active| active.candidate_sha == candidate.sha)
-        {
-            return AsyncCandidateStart::Busy;
-        }
-        let positions = candidate.key_len - 1;
-        let shape = match if candidate.legacy {
-            family.legacy_layout(positions)
-        } else {
-            family.layout(positions)
-        } {
-            Ok(shape) => shape,
-            Err(error) => {
-                eprintln!("{label}: kv disk async restore skipped: {error:?}");
-                return AsyncCandidateStart::NotNeeded;
-            }
-        };
-        let total = slab_bytes(&shape);
+        let (candidate, shape, total) =
+            match self.select_promote_candidate(family, store, path, prompt, true) {
+                Ok(Some(selected)) => selected,
+                Ok(None) => return AsyncCandidateStart::NotNeeded,
+                Err(()) => return AsyncCandidateStart::Busy,
+            };
         let inflight_bytes: u64 = self
             .async_promotes
             .iter()
@@ -1421,6 +1493,14 @@ pub(crate) trait DiskOwner {
     fn restore_tier_of(&mut self, covered: usize, source: Option<PrefixSource>) -> PrefixTier {
         restore_tier(self.disk_mut(), covered, source)
     }
+
+    /// Feeds an observed prefill latency sample into the disk tier's restoration breakeven cost
+    /// model when the tier is enabled.
+    fn record_prefill_sample_owner(&mut self, rows: usize, ms: f64) {
+        if let Some(disk) = self.disk_mut() {
+            disk.record_prefill_sample(rows, ms);
+        }
+    }
 }
 
 /// Blanket-implemented off-thread NVMe promotion hooks for every [`DiskOwner`] whose family
@@ -1845,5 +1925,104 @@ mod async_promote_tests {
             .expect("fallback entry in store");
         assert_eq!(fb.positions, short_key.len() - 1);
         assert_eq!(*fb.data, short_payload);
+    }
+
+    #[test]
+    fn host_store_cost_gate_skips_unprofitable_sync_and_async_restores_and_preserves_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("kv-cost-gate");
+        let mut disk = open_disk(&root);
+        let mut family = AsyncTestFamily {
+            avail_override: Some(64 * 1024 * 1024),
+        };
+        let short_key = key(1_025, 11);
+        let short_payload = seed_entry(&mut disk, &family, &short_key, SaveKind::Periodic, 33);
+        let mut prompt_short = short_key.clone();
+        prompt_short.extend([900_001, 900_002, 900_003, 900_004]);
+
+        // Calibrate fast prefill (100 tok/ms => 1,024 pos cold = 10.24 ms) vs slow restore
+        // (10,000 B/ms => 262,144 B restore = 12 + 26.2 = 38.2 ms > 10.24 ms).
+        crate::family::kv_disk::cost::set_cost_gate_override_for_test(Some(true));
+        disk.record_prefill_sample(1_024, 10.24);
+        disk.record_prefill_sample(64, 1.0);
+        disk.record_restore_sample_for_test(100_000, 10.0);
+
+        let mut store = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+            entries: 4,
+            roots: 0,
+        });
+        // 1. Async promote skips unprofitable short restore without deleting the disk manifest.
+        let start = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt_short,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(start, AsyncPromoteStart::NotNeeded);
+        assert_eq!(disk.cost_skipped_promotions(), 1);
+        assert!(
+            disk.tier.cache.has_exact(&short_key),
+            "cost-skipped checkpoint must stay intact on disk"
+        );
+
+        // 2. Sync promote obeys the exact same breakeven gate and preserves the checkpoint.
+        disk.promote(&mut family, &mut store, &0u8, &prompt_short);
+        assert_eq!(store.longest_candidate_len(&prompt_short, &0u8), None);
+        assert_eq!(disk.cost_skipped_promotions(), 2);
+        assert!(disk.tier.cache.has_exact(&short_key));
+
+        // 3. Once restore throughput is fast (20,000,000 B/ms) or prefill is slow (0.5 tok/ms =>
+        //    1,024 pos cold = 2,048 ms >> restore ~12.01 ms), async promote admits and restores.
+        for _ in 0..8 {
+            disk.record_prefill_sample(1_024, 2_048.0);
+            disk.record_restore_sample_for_test(20_000_000, 1.0);
+        }
+        let AsyncPromoteStart::Started(job_id) = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt_short,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected Started once restore beats cold recomputation");
+        };
+        assert!(poll_until_id(&mut disk, &mut family, &mut store, job_id));
+        assert_eq!(
+            store.longest_candidate_len(&prompt_short, &0u8),
+            Some(short_key.len())
+        );
+        assert_eq!(*store.snapshots().next().unwrap().data, short_payload);
+
+        // 4. Explicit rollback override (`FIFI_KV_DISK_COST_GATE=0`) forces restore even when slow.
+        crate::family::kv_disk::cost::set_cost_gate_override_for_test(Some(false));
+        for _ in 0..8 {
+            disk.record_prefill_sample(1_024, 10.24);
+            disk.record_restore_sample_for_test(100_000, 10.0);
+        }
+        let mut store_override = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+            entries: 4,
+            roots: 0,
+        });
+        let AsyncPromoteStart::Started(job_id2) = disk.begin_async_promote(
+            &family,
+            &store_override,
+            &0u8,
+            &prompt_short,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("cost gate override=false must allow unconditional disk promote");
+        };
+        assert!(poll_until_id(
+            &mut disk,
+            &mut family,
+            &mut store_override,
+            job_id2
+        ));
+        assert_eq!(
+            store_override.longest_candidate_len(&prompt_short, &0u8),
+            Some(short_key.len())
+        );
+        crate::family::kv_disk::cost::set_cost_gate_override_for_test(None);
     }
 }
