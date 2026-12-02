@@ -4008,9 +4008,12 @@ mod swiglu_fusion_tests {
 
     #[test]
     fn swiglu_q8_matches_unfused_swiglu_rows_plus_quantize_bit_exact() {
-        let Ok(ctx) = CudaContext::new() else {
+        const TEST: &str =
+            "family::step::rows::swiglu_q8_matches_unfused_swiglu_rows_plus_quantize_bit_exact";
+        if !crate::kernels::cuda::device_present(TEST) {
             return;
-        };
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
         let stream = ctx.stream().expect("stream");
         let mut state: u64 = 0x5187_f05e_1234_5678;
         let mut next_f32 = |scale: f32| {
@@ -4096,5 +4099,6 @@ mod swiglu_fusion_tests {
                 "{label}: fused swiglu_q8 must match unfused swiglu_rows + quantize_q8_1 bit-exact"
             );
         }
+        crate::kernels::cuda::record_device_test_passed(TEST);
     }
 }

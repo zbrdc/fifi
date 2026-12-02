@@ -82,12 +82,16 @@ mod tests {
 
     #[test]
     fn a_pinned_copy_holds_the_same_bytes() {
-        // The page lock needs a CUDA context; a host without a card has nothing to lock for.
-        let Ok(_ctx) = CudaContext::new() else {
+        const TEST: &str = "expert_bank::pinned_region::a_pinned_copy_holds_the_same_bytes";
+        if !crate::kernels::cuda::device_present(TEST) {
             return;
-        };
+        }
+        // The page lock needs a CUDA context; `device_present` skips without a card
+        // unless `INFERENCE_CUDA_REQUIRE_DEVICE` is set.
+        let _ctx = CudaContext::new().expect("CUDA context");
         let source: Vec<u8> = (0..(3 << 20) + 5).map(|i| (i * 31 % 251) as u8).collect();
         let region = PinnedRegion::copy_of(&source, &facts(32 << 20), "pinned store").unwrap();
         assert_eq!(region.as_ref(), source.as_slice());
+        crate::kernels::cuda::record_device_test_passed(TEST);
     }
 }

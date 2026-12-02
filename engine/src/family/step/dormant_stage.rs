@@ -5269,9 +5269,12 @@ mod cuda_tests {
     #[cfg(all(feature = "native-cuda", unix))]
     #[test]
     fn multi_session_stage_isolation_nvme_cascade_and_shared_prefix_refcount() {
-        let Ok(ctx) = CudaContext::new() else {
+        const TEST: &str =
+            "dormant_stage::multi_session_stage_isolation_nvme_cascade_and_shared_prefix_refcount";
+        if !device_present(TEST) {
             return;
-        };
+        }
+        let ctx = CudaContext::new().expect("cuda context");
         let compute_stream = ctx.stream().unwrap();
         let layout = BlockPlaneLayout::symmetric(
             KvFormat::Int8 {
@@ -5505,6 +5508,9 @@ mod cuda_tests {
         assert!(
             stage.nvme_read_bytes() > 0,
             "session 0 recall must read cascaded blocks from NVMe"
+        );
+        crate::kernels::cuda::record_device_test_passed(
+            "dormant_stage::multi_session_stage_isolation_nvme_cascade_and_shared_prefix_refcount",
         );
     }
 }

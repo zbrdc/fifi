@@ -51,6 +51,7 @@
 
 mod arena;
 mod context;
+pub mod device_gate;
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
 mod fault;
 mod gdn_mutants;
@@ -114,11 +115,11 @@ pub(crate) use native::prefill::PREFILL_STATUS_BOUND_VIOLATION;
 // the decommissioned device-chain driver; the CUDA kernels themselves
 // remain in native/mamba_step.cu.
 
-/// The device gate every CUDA device test shares, which also skips on a host without a
-/// driver: the family test rigs reach `testkit::device_present` through this path, the
-/// `testkit` module being private to `kernels::cuda`.
-#[cfg(test)]
-pub(crate) use testkit::device_present;
+/// The device gate and completion receipt helpers shared across crate unit tests and
+/// `tests/cuda_smoke.rs`.
+pub use device_gate::{
+    DeviceGateReceipt, device_present, format_device_gate_receipt, record_device_test_passed,
+};
 #[cfg(test)]
 pub(crate) use testkit::{lane_mix, lane_norm};
 
@@ -310,41 +311,6 @@ pub fn device_count() -> Result<usize, EngError> {
         || guard::DispatchGuard::enter(&TERMINAL),
         native::device_count,
     )
-}
-
-/// Machine-readable device-gate receipt kinds printed for qualification accounting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceGateReceipt {
-    /// `device_present` confirmed a usable GPU and admitted the test to device execution.
-    DeviceAdmitted,
-    /// `device_present` skipped the test because no CUDA driver or GPU was visible.
-    SkippedNoDevice,
-    /// The test recorded completion after its hardware execution assertions succeeded.
-    PassedWithGpu,
-}
-
-impl DeviceGateReceipt {
-    /// Returns the token parsed by `scripts/qual_inventory.py`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DeviceAdmitted => "device_admitted",
-            Self::SkippedNoDevice => "skipped_no_device",
-            Self::PassedWithGpu => "passed_with_gpu",
-        }
-    }
-}
-
-/// Formats one structured GPU device-gate receipt line for qualification logs.
-pub fn format_device_gate_receipt(kind: DeviceGateReceipt, test: &str) -> String {
-    format!("FIFI_DEVICE_GATE {} {test}", kind.as_str())
-}
-
-/// Records an explicit completion receipt after `test` passes its GPU assertions.
-pub fn record_device_test_passed(test: &str) {
-    println!(
-        "{}",
-        format_device_gate_receipt(DeviceGateReceipt::PassedWithGpu, test)
-    );
 }
 
 fn guarded_device_count<'a>(
@@ -560,7 +526,6 @@ fn diagnostic_backend_error(operation: &'static str, status: c_int) -> EngError 
 /// The CUDA status of the first native failure that latched the global backend terminal,
 /// or `None` when the backend is usable or the latch carries no status (a panic-latch).
 /// A device probe reads it to classify an already-terminal backend like its first probe.
-#[cfg(test)]
 pub(crate) fn latched_status() -> Option<i32> {
     let status = TERMINAL_STATUS.load(Ordering::Acquire);
     (status != NO_LATCHED_STATUS).then_some(status)

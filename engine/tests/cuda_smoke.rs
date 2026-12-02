@@ -6,10 +6,8 @@
 #![cfg(all(feature = "native-cuda", target_os = "linux"))]
 
 use inference_engine::EngError;
-use inference_engine::kernels::cuda::{
-    DeviceGateReceipt, device_count, format_device_gate_receipt, record_device_test_passed,
-    vector_add_f32,
-};
+use inference_engine::kernels::cuda::device_gate::{device_present, record_device_test_passed};
+use inference_engine::kernels::cuda::vector_add_f32;
 
 #[test]
 fn mismatched_lengths_are_bad_requests() {
@@ -21,30 +19,6 @@ fn mismatched_lengths_are_bad_requests() {
 fn empty_inputs_return_empty_output_without_a_device_call() {
     let sum = vector_add_f32(&[], &[]).expect("empty inputs are valid");
     assert!(sum.is_empty());
-}
-
-fn device_present(test: &str) -> bool {
-    let count = device_count().expect("CUDA device count query");
-    println!("CUDA devices visible: {count}");
-    if count > 0 {
-        println!(
-            "{}",
-            format_device_gate_receipt(DeviceGateReceipt::DeviceAdmitted, test)
-        );
-        return true;
-    }
-    let required = std::env::var("INFERENCE_CUDA_REQUIRE_DEVICE")
-        .is_ok_and(|value| !value.is_empty() && value != "0");
-    assert!(
-        !required,
-        "INFERENCE_CUDA_REQUIRE_DEVICE is set but no CUDA device is visible"
-    );
-    println!("SKIPPED {test}: no CUDA device");
-    println!(
-        "{}",
-        format_device_gate_receipt(DeviceGateReceipt::SkippedNoDevice, test)
-    );
-    false
 }
 
 #[test]

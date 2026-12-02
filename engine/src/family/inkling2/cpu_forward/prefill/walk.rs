@@ -2107,9 +2107,12 @@ mod tests {
 
     #[test]
     fn device_stream_synced_and_pinned_complete_avoid_redundant_sync() {
-        let Ok(ctx) = CudaContext::new() else {
+        const TEST: &str =
+            "inkling2::cpu_forward::prefill::walk::device_stream_synced_and_pinned_complete_avoid_redundant_sync";
+        if !crate::kernels::cuda::device_present(TEST) {
             return;
-        };
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
         let s1 = ctx.stream().unwrap();
         let s2 = ctx.stream().unwrap();
         let buf = ctx.upload(&42.0f32.to_ne_bytes()).unwrap();
@@ -2131,6 +2134,7 @@ mod tests {
         pinned.complete(&s1).unwrap();
         pinned.read_f32(0, &mut out).unwrap();
         assert_eq!(out[0].to_bits(), (-7.5f32).to_bits());
+        crate::kernels::cuda::record_device_test_passed(TEST);
     }
 
     #[test]
@@ -2246,9 +2250,12 @@ mod tests {
 
     #[test]
     fn device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection() {
-        let Ok(ctx) = CudaContext::new() else {
+        const TEST: &str =
+            "inkling2::cpu_forward::prefill::walk::device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection";
+        if !crate::kernels::cuda::device_present(TEST) {
             return;
-        };
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
         let kv_ch = 4usize;
         let width = 6usize;
         let kv_bytes = kv_ch * WORD;
@@ -2319,6 +2326,9 @@ mod tests {
         assert!(
             dc.unpack_host_histories(&buf, [&lens[0], &lens[1], &lens[2]])
                 .is_err()
+        );
+        crate::kernels::cuda::record_device_test_passed(
+            "inkling2::cpu_forward::prefill::walk::device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection",
         );
     }
 

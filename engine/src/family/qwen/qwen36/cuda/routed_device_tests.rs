@@ -120,9 +120,12 @@ fn reference(weights: &[f32], k: usize, rows: usize, e: usize, x: &[f32]) -> Vec
 #[test]
 #[ignore = "device: needs the card"]
 fn a_routed_stage_mixes_the_dequantizing_gemm_and_gemm_q() {
-    let Ok(ctx) = CudaContext::new() else {
+    const TEST: &str =
+        "qwen36::cuda::routed_device_tests::a_routed_stage_mixes_the_dequantizing_gemm_and_gemm_q";
+    if !crate::kernels::cuda::device_present(TEST) {
         return;
-    };
+    }
+    let ctx = CudaContext::new().expect("CUDA context");
     let stream = ctx.stream().expect("stream");
     let mut rng = Rng(0x0051_07ed_2545_f491);
     let (gate_ty, up_ty, down_ty) = (GgufType::Q3K, GgufType::Q4K, GgufType::Q3K);
@@ -275,4 +278,5 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_gemm_q() {
         "up (vendored MMQ after the on-demand quantize) {worst_up:e}"
     );
     assert!(worst_down < 2e-3, "down (slot rows) {worst_down:e}");
+    crate::kernels::cuda::record_device_test_passed(TEST);
 }
