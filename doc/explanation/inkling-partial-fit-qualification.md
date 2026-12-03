@@ -1,6 +1,6 @@
 # Inkling 2 Partial-Fit CUDA Qualification Record
 
-Hardware profile: **NVIDIA GeForce RTX 4050 Laptop GPU (6 GiB VRAM, `sm_89`)** serving Inkling 2 Mini GGUF checkpoints (`UD-IQ1_M` and `GSQ-RCO-IQ3_S`) in constrained partial-fit CUDA configurations (`q8` KV, packed GGUF projections).
+Hardware profile: **NVIDIA GeForce RTX 4050 Laptop GPU (6 GiB VRAM, `sm_89`)** serving Inkling 2 Mini GGUF checkpoints (`UD-IQ1_M` and the 3-bit `IQ3_S` variant) in constrained partial-fit CUDA configurations (`q8` KV, packed GGUF projections).
 
 This record documents the hardware measurements supporting automatic default-on activation (with explicit `=0` rollback) of four coupled partial-fit CUDA switches on Inkling 2:
 
@@ -41,12 +41,12 @@ Comparing fixed 128K physical KV allocation (`FIFI_PROGRESSIVE_KV=0`) against pr
 - Elastic prefill workspace reclamation recovered **`146.69 MiB`** (`153,816,608 B`) on every prefill-to-decode transition (`40.7–52.1 ms`).
 - Short-prompt breakeven guard (`39` tokens): `0` transitions.
 
-### Multi-Quantization Verification (`GSQ-RCO-IQ3_S`, `10.64 GiB` on 6 GiB GPU)
+### Multi-Quantization Verification (3-bit `IQ3_S`, `10.64 GiB` on 6 GiB GPU)
 
 - 3-turn session (`ctx = 16,384`, `prefix_reuse = true`): total wall time **`303.31 s`** vs `402.81 s` (**`-24.70%`**), GPU energy **`11,698.5 J`** vs `16,166.7 J` (**`-27.64%`**), `5,278 MiB` peak process VRAM, `0` OOMs, `0` transitions on the `39`-token breakeven guard.
 - **Residency-independent `q8_1` decode parity**:
   - `UD-IQ1_M` 2-turn live transitions (`4` `3 ↔ 12` transitions vs static `12/24`): **192/192 tokens bit-for-bit identical**, `7.87–8.27 tok/s` vs `4.08–4.11 tok/s`.
-  - `GSQ-RCO-IQ3_S` live transition (`2/24 → 8/24 → 2/24` vs static `8/24`): **32/32 tokens bit-for-bit identical** (`sha = 3c18a54444f95576`), `4.57 tok/s` vs `1.86 tok/s` (**`2.46x`** faster decode).
+  - 3-bit `IQ3_S` live transition (`2/24 → 8/24 → 2/24` vs static `8/24`): **32/32 tokens bit-for-bit identical** (`sha = 3c18a54444f95576`), `4.57 tok/s` vs `1.86 tok/s` (**`2.46x`** faster decode).
   - Unit CUDA device test `residency_independent_q8_1_matches_stacks_and_separate_bit_for_bit`: `3/3` passing.
 
 ## 3. Genuinely Populated `16K → 32K → 64K → 124K → Reset 16K` Progression (`UD-IQ1_M`, `ctx = 131,072`, `device_only_kv = true`)

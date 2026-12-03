@@ -261,7 +261,7 @@ pub(crate) const GPU_COW_VAR: &str = "FIFI_HONEYCOMB_GPU_COW";
 ///   partial-block CoW, mid-flight cancellation, mixed prefill/decode stress, and live
 ///   zero-env-var auto-activation + `=0` rollback verification.
 /// - Ada SM89 (`(8, 9)`, RTX 4050): 3.5K & 12.8K four-arm recovery, 0-ULP live Bolt E2E, Compute
-///   Sanitizer memcheck/synccheck/racecheck 0 errors/0 hazards, 40/40 P0-A parity, and live
+///   Sanitizer memcheck/synccheck/racecheck 0 errors/0 hazards, 40/40 baseline parity checks, and live
 ///   zero-env-var auto-activation + `=0` rollback verification (8/8 exact parity).
 ///
 /// Unqualified devices (including Volta SM72 Jetson AGX Xavier, where paged `WideAttention` is
