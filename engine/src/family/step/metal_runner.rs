@@ -12,12 +12,14 @@ use super::attend::{self, At, AttendRows};
 use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
-use super::layout::{RecurrentKind, StepStateLayout};
+use super::layout::{PositionEncoding, RecurrentKind, StepStateLayout};
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
+use super::snapshot::SnapshotShape;
 use super::state::State;
+use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk;
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
@@ -84,6 +86,10 @@ pub(crate) struct MetalStepRunner {
     max_chunk: usize,
     cache_rows: usize,
     family: &'static str,
+    snapshot_shape: SnapshotShape,
+    position_encoding: PositionEncoding,
+    weights_hex: String,
+    streaming_restore: Option<RowStreamingReassembler>,
 }
 
 impl MetalStepRunner {
@@ -110,6 +116,11 @@ impl MetalStepRunner {
         )?;
         let s = &model.shape;
         let (layers, slots) = qwen_recipe::layers(&model.visits, model.blocks);
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
+                EngError::Checkpoint(format!("qwen36 metal prefix identity: {error}"))
+            })?,
+        );
         let mut weights = MetalWeights::from_map(map);
 
         let delta_dims = delta::Dims {
@@ -236,7 +247,20 @@ impl MetalStepRunner {
             ctx.recommended_max_working_set_size()?,
         )?;
 
-        let mut state_layout = StepStateLayout::builder(cache_rows);
+        let position_encoding = PositionEncoding::rotary(
+            model.rope.dims,
+            model.rope.freq_base,
+            model.rope.factor,
+            model.rope.original_context,
+            [
+                model.rope.sections[0] as u32,
+                model.rope.sections[1] as u32,
+                model.rope.sections[2] as u32,
+            ],
+            None,
+        );
+        let mut state_layout =
+            StepStateLayout::builder(cache_rows).position_encoding(position_encoding.clone());
         if slots.delta > 0 {
             state_layout = state_layout.recurrent_with_kind(
                 RecurrentKind::DeltaNet,
@@ -256,6 +280,7 @@ impl MetalStepRunner {
                 None,
             )
             .finalize()?;
+        let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
@@ -286,6 +311,10 @@ impl MetalStepRunner {
             max_chunk,
             cache_rows,
             family: model.family,
+            snapshot_shape,
+            position_encoding,
+            weights_hex,
+            streaming_restore: None,
         };
 
         let map_view = runner.io(false).map();
@@ -394,7 +423,7 @@ impl MetalStepRunner {
             header.meta(&format!("{arch}.rope.scaling.type")),
             Some(MetaValue::String(s)) if s == "yarn"
         );
-        let (full_inv_freq, full_scale) = if is_yarn {
+        let (full_inv_freq, full_scale, yarn_factor, yarn_orig_ctx) = if is_yarn {
             let factor = opt_real("rope.scaling.factor", 1.0);
             let orig_ctx = header
                 .meta_u32(&format!("{arch}.rope.scaling.original_context_length"))
@@ -417,10 +446,15 @@ impl MetalStepRunner {
             )?;
             let mscale = policy.mscale();
             let scale = ((mscale * mscale) / (head_dim as f64).sqrt()) as f32;
-            (policy.inv_freqs_f32(), scale)
+            (policy.inv_freqs_f32(), scale, factor, orig_ctx)
         } else {
             let policy = YarnPolicy::unscaled(arch, rot_dims, f64::from(freq_base), context)?;
-            (policy.inv_freqs_f32(), (head_dim as f32).sqrt().recip())
+            (
+                policy.inv_freqs_f32(),
+                (head_dim as f32).sqrt().recip(),
+                1.0,
+                context,
+            )
         };
         let swa_policy = YarnPolicy::unscaled(arch, rot_dims, f64::from(freq_base_swa), context)?;
         let swa_inv_freq = swa_policy.inv_freqs_f32();
@@ -482,6 +516,11 @@ impl MetalStepRunner {
             });
         }
 
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
+                EngError::Checkpoint(format!("mellum metal prefix identity: {error}"))
+            })?,
+        );
         let mut weights = MetalWeights::from_map(map);
         weights.fuse_gates(&ctx, &gate_fuses(&layers, head_dim))?;
         let alloc = Zeroed(OnMetal(&ctx));
@@ -534,7 +573,16 @@ impl MetalStepRunner {
             ctx.recommended_max_working_set_size()?,
         )?;
 
+        let position_encoding = PositionEncoding::rotary(
+            rot_dims,
+            freq_base,
+            yarn_factor,
+            yarn_orig_ctx,
+            [0, 0, 0],
+            Some(freq_base_swa),
+        );
         let state_layout = StepStateLayout::builder(cache_rows)
+            .position_encoding(position_encoding.clone())
             .attention_uniform(
                 block_count,
                 KvFormat::F16,
@@ -545,6 +593,7 @@ impl MetalStepRunner {
                 None,
             )
             .finalize()?;
+        let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
@@ -575,6 +624,10 @@ impl MetalStepRunner {
             max_chunk,
             cache_rows,
             family: "mellum",
+            snapshot_shape,
+            position_encoding,
+            weights_hex,
+            streaming_restore: None,
         };
 
         let map_view = runner.io(false).map();
@@ -612,6 +665,346 @@ impl MetalStepRunner {
 
     pub(crate) fn recommended_max_working_set_size(&self) -> Result<usize, EngError> {
         self.ctx.recommended_max_working_set_size()
+    }
+
+    pub(crate) fn snapshot_shape(&self) -> &SnapshotShape {
+        &self.snapshot_shape
+    }
+
+    pub(crate) fn position_encoding(&self) -> &PositionEncoding {
+        &self.position_encoding
+    }
+
+    pub(crate) fn weights_hex(&self) -> &str {
+        &self.weights_hex
+    }
+
+    /// Reads `row_count` logical KV rows starting at `first_pos` from `buf` in logical order,
+    /// handling both linear full-attention planes and modulo-`physical_rows` sliding-window rings.
+    fn read_plane_rows(
+        buf: &MetalBuffer,
+        physical_rows: usize,
+        is_ring: bool,
+        first_pos: usize,
+        row_count: usize,
+        row_bytes: usize,
+    ) -> Result<Vec<u8>, EngError> {
+        if row_count == 0 {
+            return Ok(Vec::new());
+        }
+        let total = row_count.checked_mul(row_bytes).ok_or_else(|| {
+            EngError::MemoryPlan("metal streaming export plane bytes overflow".into())
+        })?;
+        if !is_ring {
+            let off = first_pos.checked_mul(row_bytes).ok_or_else(|| {
+                EngError::MemoryPlan("metal streaming export byte offset overflow".into())
+            })?;
+            return buf.read(off, total);
+        }
+        if row_count > physical_rows || physical_rows == 0 {
+            return Err(EngError::BadRequest(format!(
+                "metal streaming export: row_count {row_count} exceeds ring capacity {physical_rows}"
+            )));
+        }
+        let start_cell = first_pos % physical_rows;
+        let first_run = row_count.min(physical_rows - start_cell);
+        let first_bytes = first_run * row_bytes;
+        let mut out = buf.read(start_cell * row_bytes, first_bytes)?;
+        let rem = row_count - first_run;
+        if rem > 0 {
+            let tail = buf.read(0, rem * row_bytes)?;
+            out.extend_from_slice(&tail);
+        }
+        Ok(out)
+    }
+
+    /// Writes `row_count` logical KV rows starting at `first_pos` into `buf`, handling both linear
+    /// full-attention planes and modulo-`physical_rows` sliding-window rings.
+    fn write_plane_rows(
+        buf: &MetalBuffer,
+        physical_rows: usize,
+        is_ring: bool,
+        first_pos: usize,
+        row_count: usize,
+        row_bytes: usize,
+        raw: &[u8],
+    ) -> Result<(), EngError> {
+        let expected = row_count.checked_mul(row_bytes).ok_or_else(|| {
+            EngError::MemoryPlan("metal streaming restore plane bytes overflow".into())
+        })?;
+        if raw.len() != expected {
+            return Err(EngError::BadRequest(format!(
+                "metal streaming restore: raw length {} != expected {expected}",
+                raw.len()
+            )));
+        }
+        if row_count == 0 {
+            return Ok(());
+        }
+        if !is_ring {
+            let off = first_pos.checked_mul(row_bytes).ok_or_else(|| {
+                EngError::MemoryPlan("metal streaming restore byte offset overflow".into())
+            })?;
+            return buf.write(off, raw);
+        }
+        if row_count > physical_rows || physical_rows == 0 {
+            return Err(EngError::BadRequest(format!(
+                "metal streaming restore: row_count {row_count} exceeds ring capacity {physical_rows}"
+            )));
+        }
+        let start_cell = first_pos % physical_rows;
+        let first_run = row_count.min(physical_rows - start_cell);
+        let split_bytes = first_run * row_bytes;
+        buf.write(start_cell * row_bytes, &raw[..split_bytes])?;
+        if split_bytes < raw.len() {
+            buf.write(0, &raw[split_bytes..])?;
+        }
+        Ok(())
+    }
+
+    /// Exports only the unpersisted prefix tail + fixed recurrent state of `self.state` into a
+    /// Exports a sparse [`crate::family::kv_disk::SparseCanonicalSlot`] carrying recurrent buffers,
+    /// active SWA windows, and only the dirty full-attention tail `skip_prefix_rows..positions`
+    /// via shared [`export_sparse_snapshot_slot`].
+    pub(crate) fn export_sparse_slot(
+        &mut self,
+        positions: usize,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<SparseSlotParts>, EngError> {
+        if self.snapshot_shape.extra_fixed.is_some()
+            || self
+                .snapshot_shape
+                .visits
+                .iter()
+                .any(|v| v.indexer.is_some())
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: sparse Metal export does not support extra fixed buffers or QSA indexers",
+                self.family
+            )));
+        }
+        if positions > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: sparse export positions {positions} > cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        self.frame.drain()?;
+        let ring_len = self.snapshot_shape.ring.unwrap_or(0);
+        let record_len = self.snapshot_shape.record.unwrap_or(0);
+        let mut fixed_bytes = Vec::with_capacity(ring_len + record_len);
+        if ring_len > 0 {
+            let buf = self.state.ring_buffer().ok_or_else(|| {
+                EngError::BadRequest(format!("{}: missing recurrent ring buffer", self.family))
+            })?;
+            if buf.bytes() != ring_len {
+                return Err(EngError::BadRequest(format!(
+                    "{}: recurrent ring bytes {} != shape {ring_len}",
+                    self.family,
+                    buf.bytes()
+                )));
+            }
+            fixed_bytes.extend_from_slice(&buf.read(0, ring_len)?);
+        }
+        if record_len > 0 {
+            let buf = self.state.record_buffer().ok_or_else(|| {
+                EngError::BadRequest(format!("{}: missing recurrent record buffer", self.family))
+            })?;
+            if buf.bytes() != record_len {
+                return Err(EngError::BadRequest(format!(
+                    "{}: recurrent record bytes {} != shape {record_len}",
+                    self.family,
+                    buf.bytes()
+                )));
+            }
+            fixed_bytes.extend_from_slice(&buf.read(0, record_len)?);
+        }
+        let state = &self.state;
+        let shape = &self.snapshot_shape;
+        let family = self.family;
+        export_sparse_snapshot_slot(
+            shape,
+            positions,
+            skip_prefix_rows,
+            fixed_bytes,
+            |slot, read_start, read_rows, k_seg, v_opt| {
+                let spec = state.visit_spec(slot)?;
+                let vshape = shape.visits.get(slot).ok_or_else(|| {
+                    EngError::BadRequest(format!("{family}: unknown visit slot {slot}"))
+                })?;
+                let is_ring = spec.sliding.is_some();
+                let k_row_bytes =
+                    usize::try_from(vshape.k_format.plane_position_bytes(vshape.row_shape)?)
+                        .map_err(|_| {
+                            EngError::MemoryPlan("metal sparse export k_row_bytes overflow".into())
+                        })?;
+                let k_read = Self::read_plane_rows(
+                    state.key_buffer(slot)?,
+                    spec.physical_rows,
+                    is_ring,
+                    read_start,
+                    read_rows,
+                    k_row_bytes,
+                )?;
+                k_seg.copy_from_slice(&k_read);
+                if let Some(v_seg) = v_opt {
+                    let vf = vshape.v_format.ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "{family}: visit {slot} carries no value plane"
+                        ))
+                    })?;
+                    let v_buf = state.value_buffer(slot)?.ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "{family}: missing value buffer for visit {slot}"
+                        ))
+                    })?;
+                    let v_row_bytes = usize::try_from(vf.plane_position_bytes(vshape.row_shape)?)
+                        .map_err(|_| {
+                        EngError::MemoryPlan("metal sparse export v_row_bytes overflow".into())
+                    })?;
+                    let v_read = Self::read_plane_rows(
+                        v_buf,
+                        spec.physical_rows,
+                        is_ring,
+                        read_start,
+                        read_rows,
+                        v_row_bytes,
+                    )?;
+                    v_seg.copy_from_slice(&v_read);
+                }
+                Ok(())
+            },
+        )
+        .map(Some)
+    }
+
+    /// Initializes bounded-RAM streaming NVMe restoration directly into `self.state` Metal buffers
+    /// using the shared [`RowStreamingReassembler`].
+    pub(crate) fn begin_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        if self.snapshot_shape.extra_fixed.is_some()
+            || self
+                .snapshot_shape
+                .visits
+                .iter()
+                .any(|v| v.indexer.is_some())
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: streaming Metal restore does not support extra fixed buffers or QSA indexers",
+                self.family
+            )));
+        }
+        if positions > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: streaming restore positions {positions} > cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        self.frame.drain()?;
+        let reassembler =
+            RowStreamingReassembler::from_snapshot_shape(&self.snapshot_shape, positions)?;
+        self.streaming_restore = Some(reassembler);
+        Ok(())
+    }
+
+    /// Places one verified chunk directly into `self.state` KV planes or fixed recurrent staging
+    /// through the shared concurrent-reader [`RowStreamingReassembler`].
+    pub(crate) fn place_streaming_chunk(
+        &mut self,
+        slab_offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), EngError> {
+        let Some(ref mut reassembler) = self.streaming_restore else {
+            return Err(EngError::BadRequest(format!(
+                "{}: streaming restore chunk arrived before begin",
+                self.family
+            )));
+        };
+        let state = &self.state;
+        let shape = &self.snapshot_shape;
+        let family = self.family;
+        reassembler.place_chunk(
+            slab_offset,
+            bytes,
+            |visit_slot, first_pos, count, is_value, raw| {
+                let spec = state.visit_spec(visit_slot)?;
+                let vshape = shape.visits.get(visit_slot).ok_or_else(|| {
+                    EngError::BadRequest(format!("{family}: unknown visit slot {visit_slot}"))
+                })?;
+                let (buf, fmt) = if is_value {
+                    let vf = vshape.v_format.ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "{family}: visit {visit_slot} carries no value plane"
+                        ))
+                    })?;
+                    let vb = state.value_buffer(visit_slot)?.ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "{family}: missing value buffer for visit {visit_slot}"
+                        ))
+                    })?;
+                    (vb, vf)
+                } else {
+                    (state.key_buffer(visit_slot)?, vshape.k_format)
+                };
+                let row_bytes = usize::try_from(fmt.plane_position_bytes(vshape.row_shape)?)
+                    .map_err(|_| {
+                        EngError::MemoryPlan("metal streaming restore row_bytes overflow".into())
+                    })?;
+                Self::write_plane_rows(
+                    buf,
+                    spec.physical_rows,
+                    spec.sliding.is_some(),
+                    first_pos,
+                    count,
+                    row_bytes,
+                    raw,
+                )
+            },
+        )
+    }
+
+    /// Commits a completed streaming restore into `self.state`'s recurrent buffers and clears
+    /// status words only after exact full-slab coverage verification succeeds.
+    pub(crate) fn finish_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        let Some(reassembler) = self.streaming_restore.take() else {
+            return Err(EngError::BadRequest(format!(
+                "{}: streaming restore finish called without active session",
+                self.family
+            )));
+        };
+        let fixed_buf = reassembler.finish(positions)?;
+        let ring_len = self.snapshot_shape.ring.unwrap_or(0);
+        let record_len = self.snapshot_shape.record.unwrap_or(0);
+        if fixed_buf.len() != ring_len + record_len {
+            return Err(EngError::BadRequest(format!(
+                "{}: streaming restore fixed payload {} B != expected {} B",
+                self.family,
+                fixed_buf.len(),
+                ring_len + record_len
+            )));
+        }
+        if ring_len > 0 {
+            let ring_buf = self.state.ring_buffer().ok_or_else(|| {
+                EngError::BadRequest(format!("{}: missing recurrent ring buffer", self.family))
+            })?;
+            ring_buf.write(0, &fixed_buf[..ring_len])?;
+        }
+        if record_len > 0 {
+            let record_buf = self.state.record_buffer().ok_or_else(|| {
+                EngError::BadRequest(format!("{}: missing recurrent record buffer", self.family))
+            })?;
+            record_buf.write(0, &fixed_buf[ring_len..ring_len + record_len])?;
+        }
+        self.attn_status.write(0, &0u32.to_le_bytes())?;
+        if let Some((_, scratch)) = &self.moe {
+            scratch.status.write(0, &0u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Aborts a failed or corrupt streaming restore and clears sequence state cleanly.
+    pub(crate) fn abort_streaming_restore(&mut self) {
+        self.streaming_restore = None;
+        let _ = self.reset();
     }
 
     /// Resets every carried DeltaNet ring/record and KV cache plane on the GPU.
@@ -1053,6 +1446,43 @@ impl TokenStepper for MetalTokenStepper {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn supports_streaming_disk_io(&self) -> bool {
+        true
+    }
+
+    fn export_sparse_slot(
+        &mut self,
+        skip_prefix_rows: usize,
+    ) -> Result<Option<SparseSlotParts>, EngError> {
+        self.runner.export_sparse_slot(self.fed, skip_prefix_rows)
+    }
+
+    fn begin_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        let res = self.runner.begin_streaming_restore(positions);
+        self.checked(res)
+    }
+
+    fn place_streaming_chunk(&mut self, slab_offset: usize, bytes: &[u8]) -> Result<(), EngError> {
+        let res = self.runner.place_streaming_chunk(slab_offset, bytes);
+        self.checked(res)
+    }
+
+    fn finish_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        let res = self.runner.finish_streaming_restore(positions);
+        self.checked(res)?;
+        self.fed = positions;
+        self.generation += 1;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn abort_streaming_restore(&mut self) {
+        self.runner.abort_streaming_restore();
+        self.fed = 0;
+        self.generation += 1;
+        self.failed = false;
     }
 }
 
@@ -1934,5 +2364,605 @@ mod tests {
             first_id as usize, seq_best,
             "prefill+decode top-1 must match token-by-token decode"
         );
+    }
+
+    fn verify_metal_streaming_disk_restart_and_fork(
+        label: &'static str,
+        open_runner: impl Fn() -> MetalStepRunner,
+    ) {
+        use crate::family::executor::{ExecutorOps, SerialDecode};
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::{DecodeSession, SaveKind, StoreLimits};
+        use crate::family::step::state_disk::open_serial_disk_tier_framed_row_major;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kv_dir = dir.path().join("kv");
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir.clone()),
+            quota_bytes: Some(256 << 20),
+        };
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [0x21; 32],
+            tokenizer_config_json: [0x22; 32],
+            chat_template_jinja: [0x23; 32],
+            generation_config_json: [0x24; 32],
+        };
+        let piece = 128usize;
+        let frame_rows = 512usize;
+        let context = 2048usize;
+
+        let build_exec = || {
+            let runner = open_runner();
+            let vocab = runner.vocab();
+            let tier = open_serial_disk_tier_framed_row_major(
+                label,
+                label,
+                label,
+                "metal.apple-silicon",
+                Some(&kv_cfg),
+                true,
+                runner.weights_hex().to_owned(),
+                &text_id,
+                runner.snapshot_shape(),
+                context,
+                runner.position_encoding(),
+                piece,
+                format!("metal;kv=f16;prefill={piece}"),
+                frame_rows,
+                false,
+            )
+            .expect("open disk tier")
+            .expect("disk tier active");
+            SerialDecode::new(MetalTokenStepper::new(runner), vec![], vocab, context)
+                .with_reuse_limits(
+                    piece,
+                    Some(64 << 20),
+                    |_| Ok(()),
+                    StoreLimits {
+                        roots: 0,
+                        entries: 34,
+                    },
+                )
+                .with_blocks_per_lineage()
+                .with_disk_tier(tier)
+        };
+
+        // 1152-token base prefix (2 full 512-row frames + 128-row tail) and 1664-token extended
+        // prefix (3 full 512-row frames + 128-row tail) with two distinct branch suffixes.
+        let prefix_long: Vec<u32> = (0..1664).map(|i| ((i * 7 + 3) % 61) as u32 + 1).collect();
+        let prefix_short = &prefix_long[..1152];
+        let suffix_tip = [5u32, 19, 37, 11];
+        let suffix_fork = [41u32, 23, 13, 29];
+
+        let argmax = |v: &[f32]| -> u32 {
+            v.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &x)| {
+                    if x > bv { (i, x) } else { (bi, bv) }
+                })
+                .0 as u32
+        };
+        let decode_cont = |stepper: &mut MetalTokenStepper, mut logits: Vec<f32>| -> Vec<u32> {
+            let mut out = Vec::with_capacity(4);
+            for _ in 0..3 {
+                let next = argmax(&logits);
+                out.push(next);
+                logits = stepper.logits(next).expect("continued decode logits");
+            }
+            out.push(argmax(&logits));
+            out
+        };
+
+        // Process 1: cold compute, save periodic checkpoint at 1152 and tip at 1664 (incremental
+        // frame reuse), capture reference greedy logits + continued generation for both tip and fork.
+        let ((cold_tip_logits, cold_tip_gen), (cold_fork_logits, cold_fork_gen)) = {
+            let mut exec1 = build_exec();
+            let mut session = DecodeSession::default();
+            exec1
+                .prefill(&mut session, prefix_short)
+                .expect("prefill short");
+            assert!(
+                exec1
+                    .save_prefix(&session, prefix_short, SaveKind::Periodic)
+                    .expect("save short")
+            );
+            exec1.background_drain();
+
+            // Reference fork continuation from 1152.
+            exec1
+                .prefill(&mut session, &suffix_fork[..3])
+                .expect("cold fork suffix");
+            let fork_logits = exec1
+                .step_mut()
+                .logits(suffix_fork[3])
+                .expect("cold fork logits");
+            let fork_gen = decode_cont(exec1.step_mut(), fork_logits.clone());
+
+            // Continue cleanly from 1152 -> 1664 and save incremental checkpoint.
+            exec1.reset(&mut session).expect("reset before extend");
+            let restored = exec1
+                .restore_prefix_under(&mut session, &prefix_long, prefix_long.len())
+                .expect("warm restore short");
+            assert_eq!(restored, 1152);
+            exec1
+                .prefill(&mut session, &prefix_long[1152..])
+                .expect("prefill extension");
+            assert!(
+                exec1
+                    .save_prefix(&session, &prefix_long, SaveKind::Tip)
+                    .expect("save long")
+            );
+            exec1.background_drain();
+
+            exec1
+                .prefill(&mut session, &suffix_tip[..3])
+                .expect("cold tip suffix");
+            let tip_logits = exec1
+                .step_mut()
+                .logits(suffix_tip[3])
+                .expect("cold tip logits");
+            let tip_gen = decode_cont(exec1.step_mut(), tip_logits.clone());
+            ((tip_logits, tip_gen), (fork_logits, fork_gen))
+        };
+
+        // Process 2 (fresh runner + empty RAM store): streaming NVMe restore at 1664 and fork at 1152.
+        let mut exec2 = build_exec();
+        let mut session2 = DecodeSession::default();
+
+        let mut tip_prompt = prefix_long.clone();
+        tip_prompt.extend_from_slice(&suffix_tip);
+        let restored_tip = exec2
+            .restore_prefix_under(&mut session2, &tip_prompt, tip_prompt.len())
+            .expect("disk restore tip");
+        assert_eq!(restored_tip, 1664, "{label}: expected 1664 restored tokens");
+        assert_eq!(
+            exec2
+                .prefix_report()
+                .expect("prefix report")
+                .tier
+                .source
+                .as_str(),
+            "disk"
+        );
+        exec2
+            .prefill(&mut session2, &suffix_tip[..3])
+            .expect("warm tip suffix");
+        let warm_tip_logits = exec2
+            .step_mut()
+            .logits(suffix_tip[3])
+            .expect("warm tip logits");
+        let tip_max_diff = cold_tip_logits
+            .iter()
+            .zip(&warm_tip_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            tip_max_diff, 0.0,
+            "{label}: restart tip logits must match cold bit-for-bit"
+        );
+        let warm_tip_gen = decode_cont(exec2.step_mut(), warm_tip_logits);
+        assert_eq!(
+            warm_tip_gen, cold_tip_gen,
+            "{label}: continued generation after tip restore must match cold"
+        );
+
+        exec2.reset(&mut session2).expect("reset before fork");
+        let mut fork_prompt = prefix_short.to_vec();
+        fork_prompt.extend_from_slice(&suffix_fork);
+        let restored_fork = exec2
+            .restore_prefix_under(&mut session2, &fork_prompt, fork_prompt.len())
+            .expect("disk restore fork");
+        assert_eq!(
+            restored_fork, 1152,
+            "{label}: expected 1152 restored fork tokens"
+        );
+        assert_eq!(
+            exec2
+                .prefix_report()
+                .expect("prefix report")
+                .tier
+                .source
+                .as_str(),
+            "disk"
+        );
+        exec2
+            .prefill(&mut session2, &suffix_fork[..3])
+            .expect("warm fork suffix");
+        let warm_fork_logits = exec2
+            .step_mut()
+            .logits(suffix_fork[3])
+            .expect("warm fork logits");
+        let fork_max_diff = cold_fork_logits
+            .iter()
+            .zip(&warm_fork_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            fork_max_diff, 0.0,
+            "{label}: restart fork logits must match cold bit-for-bit"
+        );
+        let warm_fork_gen = decode_cont(exec2.step_mut(), warm_fork_logits);
+        assert_eq!(
+            warm_fork_gen, cold_fork_gen,
+            "{label}: continued generation after fork restore must match cold"
+        );
+    }
+
+    #[test]
+    fn metal_token_stepper_qwen_streaming_disk_restart_and_fork_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen-stream-disk.gguf");
+        write_synthetic_qwen35moe_gguf(&path);
+        verify_metal_streaming_disk_restart_and_fork("qwen36_metal_test", || {
+            MetalStepRunner::open_gguf_qwen(&path, 2048, 128).expect("open_gguf_qwen")
+        });
+    }
+
+    #[test]
+    fn metal_token_stepper_mellum_streaming_disk_restart_and_fork_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mellum-stream-disk.gguf");
+        write_synthetic_mellum_gguf(&path);
+        verify_metal_streaming_disk_restart_and_fork("mellum_metal_test", || {
+            MetalStepRunner::open_gguf_mellum(&path, 2048, 128).expect("open_gguf_mellum")
+        });
+    }
+
+    #[test]
+    fn metal_plane_ring_io_roundtrips_across_multiple_wraparounds() {
+        let ctx = MetalContext::new().expect("MetalContext");
+        let physical_rows = 11usize; // non-power-of-two modulo ring capacity
+        let row_bytes = 64usize;
+        let buf = ctx
+            .allocate(physical_rows * row_bytes)
+            .expect("allocate ring buffer");
+
+        // Exercise linear and wrapped modulo-ring ranges across 4+ wraparounds.
+        for &(first_pos, count) in &[
+            (0usize, 11usize),
+            (7, 9),   // wraps 7..11 + 0..5
+            (11, 6),  // exact wrap boundary
+            (19, 11), // second wraparound, full ring
+            (31, 8),  // third wraparound, splits 9..11 + 0..6
+            (47, 10), // fourth wraparound, splits 3..11 + 0..2
+        ] {
+            let mut expected = vec![0u8; count * row_bytes];
+            for (i, b) in expected.iter_mut().enumerate() {
+                *b = ((first_pos * 31 + i * 17 + count) & 0xff) as u8;
+            }
+            MetalStepRunner::write_plane_rows(
+                &buf,
+                physical_rows,
+                true,
+                first_pos,
+                count,
+                row_bytes,
+                &expected,
+            )
+            .expect("write wrapped ring slice");
+            let got = MetalStepRunner::read_plane_rows(
+                &buf,
+                physical_rows,
+                true,
+                first_pos,
+                count,
+                row_bytes,
+            )
+            .expect("read wrapped ring slice");
+            assert_eq!(
+                got, expected,
+                "wrapped ring roundtrip mismatch at first_pos={first_pos}, count={count}"
+            );
+        }
+
+        // Reject out-of-bounds row_count and mismatched payload lengths cleanly.
+        assert!(
+            MetalStepRunner::read_plane_rows(
+                &buf,
+                physical_rows,
+                true,
+                5,
+                physical_rows + 1,
+                row_bytes
+            )
+            .is_err()
+        );
+        assert!(
+            MetalStepRunner::write_plane_rows(
+                &buf,
+                physical_rows,
+                true,
+                5,
+                3,
+                row_bytes,
+                &[0u8; 10]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn metal_token_stepper_streaming_restore_corruption_is_atomic_and_leak_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen-atomic.gguf");
+        write_synthetic_qwen35moe_gguf(&path);
+
+        let runner = MetalStepRunner::open_gguf_qwen(&path, 2048, 128).expect("open_gguf_qwen");
+        let mut stepper = MetalTokenStepper::new(runner);
+        let baseline_live_bytes = stepper.runner.live_bytes();
+
+        // Incomplete streaming restore must fail finish_streaming_restore and never become active.
+        stepper
+            .begin_streaming_restore(128)
+            .expect("begin streaming restore");
+        stepper
+            .place_streaming_chunk(0, &[0u8; 64])
+            .expect("partial chunk");
+        assert!(
+            stepper.finish_streaming_restore(128).is_err(),
+            "incomplete streaming restore must be rejected"
+        );
+        stepper.abort_streaming_restore();
+        assert_eq!(stepper.fed(), 0, "aborted restore must leave fed == 0");
+        assert!(
+            stepper.runner.streaming_restore.is_none(),
+            "aborted restore must release staging state"
+        );
+        assert_eq!(
+            stepper.runner.live_bytes(),
+            baseline_live_bytes,
+            "aborted restore must keep Metal allocations unchanged (0 drift)"
+        );
+
+        // Chunks arriving without an active begin must be rejected without mutating state.
+        assert!(stepper.place_streaming_chunk(0, &[1u8; 16]).is_err());
+        assert_eq!(stepper.fed(), 0);
+        assert_eq!(stepper.runner.live_bytes(), baseline_live_bytes);
+    }
+
+    #[test]
+    fn metal_step_runner_refuses_extra_fixed_and_qsa_indexers_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen-fail-closed.gguf");
+        write_synthetic_qwen35moe_gguf(&path);
+
+        let mut runner = MetalStepRunner::open_gguf_qwen(&path, 2048, 128).expect("open_gguf_qwen");
+        let baseline_live_bytes = runner.live_bytes();
+
+        runner.snapshot_shape.extra_fixed = Some(64);
+        assert!(matches!(
+            runner.export_sparse_slot(128, 0),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("extra fixed")
+        ));
+        assert!(matches!(
+            runner.begin_streaming_restore(128),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("extra fixed")
+        ));
+        assert_eq!(runner.live_bytes(), baseline_live_bytes);
+
+        runner.snapshot_shape.extra_fixed = None;
+        let orig_indexer = runner.snapshot_shape.visits[0].indexer;
+        runner.snapshot_shape.visits[0].indexer =
+            Some(crate::family::step::layout::QsaIndexerSpec::new(64, 32).expect("qsa spec"));
+        assert!(matches!(
+            runner.export_sparse_slot(128, 0),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("QSA indexers")
+        ));
+        assert!(matches!(
+            runner.begin_streaming_restore(128),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("QSA indexers")
+        ));
+        runner.snapshot_shape.visits[0].indexer = orig_indexer;
+        assert_eq!(runner.live_bytes(), baseline_live_bytes);
+    }
+
+    #[test]
+    fn metal_token_stepper_streaming_lifecycle_tenant_cancel_reclaim_and_corrupt_fallback() {
+        use crate::family::executor::{ExecutorOps, SerialDecode};
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::{DecodeSession, SaveKind, StoreLimits};
+        use crate::family::step::state_disk::open_serial_disk_tier_framed_row_major;
+
+        fn list_objects(root: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+            fn walk(dir: &Path, out: &mut std::collections::BTreeSet<std::path::PathBuf>) {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            walk(&p, out);
+                        } else {
+                            out.insert(p);
+                        }
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeSet::new();
+            walk(&root.join("objects"), &mut out);
+            out
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen-lifecycle.gguf");
+        write_synthetic_qwen35moe_gguf(&path);
+
+        let kv_dir = dir.path().join("kv");
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir.clone()),
+            quota_bytes: Some(256 << 20),
+        };
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [0x31; 32],
+            tokenizer_config_json: [0x32; 32],
+            chat_template_jinja: [0x33; 32],
+            generation_config_json: [0x34; 32],
+        };
+        let piece = 128usize;
+        let frame_rows = 512usize;
+        let context = 2048usize;
+
+        let build_tight_ram_exec = || {
+            let runner =
+                MetalStepRunner::open_gguf_qwen(&path, context, piece).expect("open_gguf_qwen");
+            let vocab = runner.vocab();
+            let tier = open_serial_disk_tier_framed_row_major(
+                "qwen36_lifecycle",
+                "qwen36_lifecycle",
+                "qwen36_lifecycle",
+                "metal.apple-silicon",
+                Some(&kv_cfg),
+                true,
+                runner.weights_hex().to_owned(),
+                &text_id,
+                runner.snapshot_shape(),
+                context,
+                runner.position_encoding(),
+                piece,
+                format!("metal;kv=f16;prefill={piece}"),
+                frame_rows,
+                false,
+            )
+            .expect("open disk tier")
+            .expect("disk tier active");
+            // Tight RAM budget (1 byte): forces RAM snapshots to stay unkept/reclaimed while
+            // streaming disk persistence still spills and restores cleanly.
+            SerialDecode::new(MetalTokenStepper::new(runner), vec![], vocab, context)
+                .with_reuse_limits(
+                    piece,
+                    Some(1),
+                    |_| Ok(()),
+                    StoreLimits {
+                        roots: 0,
+                        entries: 16,
+                    },
+                )
+                .with_disk_tier(tier)
+        };
+
+        let prompt_long: Vec<u32> = (0..1664).map(|i| ((i * 11 + 5) % 59) as u32 + 1).collect();
+        let tail = [9u32, 17, 29];
+
+        let (cold_mid_logits, tip_exclusive_objects) = {
+            let mut exec = build_tight_ram_exec();
+            let mut session = DecodeSession::default();
+            exec.set_tenant_scope(Some("tenant-a"));
+            exec.prefill(&mut session, &prompt_long[..1152])
+                .expect("prefill tenant-a 1152");
+            assert!(
+                exec.save_prefix(&session, &prompt_long[..1152], SaveKind::Periodic)
+                    .expect("save tenant-a 1152")
+            );
+            exec.background_drain();
+            let objs_mid = list_objects(&kv_dir);
+
+            exec.prefill(&mut session, &tail[..2])
+                .expect("cold mid suffix");
+            let mid_logits = exec.step_mut().logits(tail[2]).expect("cold mid logits");
+
+            // Switching to tenant-b isolates restored checkpoints while allowing independent spill.
+            exec.reset(&mut session).expect("reset for tenant-b");
+            exec.set_tenant_scope(Some("tenant-b"));
+            assert_eq!(
+                exec.restore_prefix_under(&mut session, &prompt_long, prompt_long.len())
+                    .expect("tenant-b restore attempt"),
+                0,
+                "tenant-b must not restore tenant-a checkpoint"
+            );
+            exec.prefill(&mut session, &prompt_long[..1152])
+                .expect("prefill tenant-b 1152");
+            assert!(
+                exec.save_prefix(&session, &prompt_long[..1152], SaveKind::Periodic)
+                    .expect("tenant-b independent spill must succeed under tight RAM")
+            );
+            exec.background_drain();
+
+            // Mid-stream abort/cancellation reclaims staging allocations cleanly with 0 Metal leak.
+            exec.reset(&mut session).expect("reset before abort");
+            let base_live = exec.step_mut().runner.live_bytes();
+            exec.step_mut()
+                .begin_streaming_restore(1152)
+                .expect("begin cancel test");
+            exec.step_mut()
+                .place_streaming_chunk(0, &[0x5Au8; 64])
+                .expect("partial chunk before cancel");
+            exec.step_mut().abort_streaming_restore();
+            assert_eq!(exec.step_mut().fed(), 0);
+            assert!(exec.step_mut().runner.streaming_restore.is_none());
+            assert_eq!(exec.step_mut().runner.live_bytes(), base_live);
+
+            // Switch back to tenant-a, restore 1152 from disk, extend to 1664 Tip, and drain.
+            exec.set_tenant_scope(Some("tenant-a"));
+            let objs_before_tip = list_objects(&kv_dir);
+            let _ = objs_mid;
+            let restored = exec
+                .restore_prefix_under(&mut session, &prompt_long, prompt_long.len())
+                .expect("tenant-a restore 1152");
+            assert_eq!(restored, 1152);
+            exec.prefill(&mut session, &prompt_long[1152..])
+                .expect("extend tenant-a 1664");
+            assert!(
+                exec.save_prefix(&session, &prompt_long, SaveKind::Tip)
+                    .expect("save tenant-a 1664")
+            );
+            exec.background_drain();
+            let objs_after_tip = list_objects(&kv_dir);
+            let exclusive: Vec<std::path::PathBuf> = objs_after_tip
+                .difference(&objs_before_tip)
+                .cloned()
+                .collect();
+            assert!(
+                !exclusive.is_empty(),
+                "1664 tip must write at least one incremental object"
+            );
+            (mid_logits, exclusive)
+        };
+
+        // Corrupt an object exclusive to tenant-a's 1664 Tip; restart must fall back to valid 1152.
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let target_obj = &tip_exclusive_objects[0];
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(target_obj)
+            .expect("open tip object to corrupt");
+        let len = f.metadata().expect("obj meta").len();
+        let mut byte = [0u8; 1];
+        f.seek(SeekFrom::Start(len / 2)).expect("seek mid");
+        f.read_exact(&mut byte).expect("read mid");
+        byte[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(len / 2)).expect("seek mid write");
+        f.write_all(&byte).expect("corrupt byte");
+        drop(f);
+
+        let mut exec2 = build_tight_ram_exec();
+        let base_live2 = exec2.step_mut().runner.live_bytes();
+        let mut session2 = DecodeSession::default();
+        exec2.set_tenant_scope(Some("tenant-a"));
+        let mut query = prompt_long.clone();
+        query.push(77);
+        let restored = exec2
+            .restore_prefix_under(&mut session2, &query, query.len())
+            .expect("corrupt tip falls back to valid 1152");
+        assert_eq!(
+            restored, 1152,
+            "corrupt 1664 tip must fall back cleanly to valid 1152 periodic block"
+        );
+        let stats = exec2.disk_tier_stats().expect("disk stats");
+        assert!(stats.corrupt_rejects >= 1);
+        assert!(stats.shortened_promotions >= 1);
+        assert!(exec2.step_mut().runner.streaming_restore.is_none());
+        assert_eq!(exec2.step_mut().runner.live_bytes(), base_live2);
+
+        exec2
+            .prefill(&mut session2, &tail[..2])
+            .expect("warm mid suffix");
+        let warm_mid_logits = exec2.step_mut().logits(tail[2]).expect("warm mid logits");
+        let diff = cold_mid_logits
+            .iter()
+            .zip(&warm_mid_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(diff, 0.0, "fallback logits must match cold bit-for-bit");
     }
 }

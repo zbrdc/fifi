@@ -342,7 +342,22 @@ pub(crate) fn resolve_inkling_metal_global_kv_format(
 
 /// Warms a [`super::metal_runner::MetalStepRunner`], wraps it in the shared
 /// [`crate::family::executor::SerialDecode`] executor, and arms shared prefix reuse bounded by
-/// [`metal_prefix_reuse_budget`] and [`admit_metal_kept`].
+/// Per-family identity and policy metadata for opening the shared streaming NVMe disk tier in
+/// [`warm_and_build_metal_step_executor`].
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+struct MetalDiskTierSpec<'a> {
+    label: &'static str,
+    family_dir: &'static str,
+    adapter: &'static str,
+    kv_cache: Option<&'a crate::family::kv_disk::KvCacheSettings>,
+    text_identity: &'a crate::tokenizer::TokenizerIdentity,
+    numeric_path: String,
+    default_on: bool,
+}
+
+/// Warms a [`MetalStepRunner`]'s Metal compute pipelines (prefill and decode), wraps it in
+/// [`SerialDecode`], and optionally attaches bounded warm prefix reuse and framed streaming NVMe
+/// persistence using [`metal_prefix_reuse_budget`] and [`admit_metal_kept`].
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 fn warm_and_build_metal_step_executor(
     mut runner: super::metal_runner::MetalStepRunner,
@@ -351,6 +366,7 @@ fn warm_and_build_metal_step_executor(
     context_limit: u32,
     max_chunk: usize,
     reuse_limits: Option<crate::family::session::StoreLimits>,
+    disk_spec: MetalDiskTierSpec<'_>,
 ) -> Result<
     (
         crate::family::executor::SerialDecode<super::metal_runner::MetalTokenStepper>,
@@ -360,6 +376,7 @@ fn warm_and_build_metal_step_executor(
     EngError,
 > {
     use super::metal_runner::MetalTokenStepper;
+    use super::state_disk::{framed_layout_rows, open_serial_disk_tier_framed_row_major};
     use crate::family::executor::SerialDecode;
 
     let warm_n = max_chunk.min(8);
@@ -369,6 +386,39 @@ fn warm_and_build_metal_step_executor(
     }
     let _ = runner.decode_greedy(0, 0)?;
     runner.reset()?;
+
+    let mut disk_tier_note = String::new();
+    let disk_tier = if reuse_limits.is_some() {
+        let frame_rows = framed_layout_rows(runner.snapshot_shape(), context_limit as usize)?;
+        let opened = open_serial_disk_tier_framed_row_major(
+            disk_spec.label,
+            disk_spec.family_dir,
+            disk_spec.adapter,
+            "metal.apple-silicon",
+            disk_spec.kv_cache,
+            true,
+            runner.weights_hex().to_owned(),
+            disk_spec.text_identity,
+            runner.snapshot_shape(),
+            context_limit as usize,
+            runner.position_encoding(),
+            max_chunk,
+            disk_spec.numeric_path,
+            frame_rows,
+            disk_spec.default_on,
+        )?;
+        if opened.is_some() {
+            let mode = if disk_spec.default_on && disk_spec.kv_cache.is_none() {
+                ", auto"
+            } else {
+                ""
+            };
+            disk_tier_note = format!(", disk_tier=on (frame_rows={frame_rows}{mode})");
+        }
+        opened
+    } else {
+        None
+    };
 
     let live_bytes = runner.live_bytes();
     let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
@@ -380,14 +430,20 @@ fn warm_and_build_metal_step_executor(
         context_limit as usize,
     );
     let prefix_note = match reuse_limits {
-        Some(limits) => {
+        Some(mut limits) => {
             let budget = metal_prefix_reuse_budget(working_set, live_bytes);
             let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+            if disk_tier.is_some() {
+                limits.entries = limits.entries.max(34);
+            }
             exec = exec
                 .with_reuse_limits(max_chunk, budget, admit_metal_kept, limits)
                 .with_blocks_per_lineage();
+            if let Some(tier) = disk_tier {
+                exec = exec.with_disk_tier(tier);
+            }
             format!(
-                ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
+                ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1}{disk_tier_note})",
                 limits.entries
             )
         }
@@ -657,6 +713,9 @@ pub(crate) fn start_qwen36_entry(
 
     let cache_rows = (context_limit as usize).saturating_add(1);
     let gguf_for_worker = gguf_path.clone();
+    let text_identity = *bundle.identity();
+    let kv_cache = settings.kv_cache.clone();
+    let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
     let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
         stages.begin("opening Qwen3.6 Metal GGUF");
         let t0 = Instant::now();
@@ -669,9 +728,17 @@ pub(crate) fn start_qwen36_entry(
             context_limit,
             max_chunk,
             reuse_limits,
+            MetalDiskTierSpec {
+                label: "q36 metal",
+                family_dir: "qwen36",
+                adapter: "qwen36.metal",
+                kv_cache: kv_cache.as_ref(),
+                text_identity: &text_identity,
+                numeric_path: format!("metal;kv=f16;yarn={yarn_factor:.4};prefill={max_chunk}"),
+                default_on: false,
+            },
         )?;
         let load_s = t0.elapsed().as_secs_f64();
-        let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
         eprintln!(
             "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
             gguf_for_worker.display(),
@@ -1123,6 +1190,7 @@ pub(crate) fn start_mellum_entry(
     tokenizer_dir: &Path,
     context_limit: Option<u32>,
     prefix_reuse: bool,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use super::metal_runner::MetalStepRunner;
@@ -1150,6 +1218,7 @@ pub(crate) fn start_mellum_entry(
         &gguf_path,
         crate::family::MELLUM_PROTOCOL,
     )?;
+    let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
@@ -1169,6 +1238,15 @@ pub(crate) fn start_mellum_entry(
             context_limit,
             max_chunk,
             reuse_limits,
+            MetalDiskTierSpec {
+                label: "mellum2_1 metal",
+                family_dir: "mellum2_1",
+                adapter: "mellum2_1.metal",
+                kv_cache: kv_cache.as_ref(),
+                text_identity: &text_identity,
+                numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
+                default_on: false,
+            },
         )?;
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!(
@@ -1188,6 +1266,7 @@ pub(crate) fn start_mellum_entry(
     _tokenizer_dir: &Path,
     context_limit: Option<u32>,
     _prefix_reuse: bool,
+    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_mellum_backend(context_limit)?;

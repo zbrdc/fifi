@@ -1105,7 +1105,12 @@ impl StepDiskTier {
             return false;
         }
         let positions = key.len() - 1;
-        positions >= MIN_POSITIONS && positions <= self.longest && !self.disk.tier.has(key)
+        positions >= MIN_POSITIONS
+            && positions <= self.longest
+            && !self
+                .disk
+                .tier
+                .has_scoped(key, self.active_tenant.as_deref())
     }
 
     /// Enqueues a full [`StateSnapshot`] for zero-copy background persistence when eligible.

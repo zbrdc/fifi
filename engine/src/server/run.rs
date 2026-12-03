@@ -40,7 +40,14 @@ use tokio::net::TcpListener;
 /// environment's, else the engine's `kv_cache.dir`, else the family's default location. A
 /// directory that holds anything besides a cache is refused and left alone. Each directory is
 /// emptied once, however many engines name it.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(
+        any(feature = "native-metal", feature = "native-mlx"),
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 fn purge_kv_caches(config: &Config) -> Result<(), StartupError> {
     use crate::family::kv_disk as kv_cache;
     let mut done: Vec<std::path::PathBuf> = Vec::new();
@@ -72,7 +79,14 @@ fn purge_kv_caches(config: &Config) -> Result<(), StartupError> {
     Ok(())
 }
 
-#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(
+        any(feature = "native-metal", feature = "native-mlx"),
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+)))]
 fn purge_kv_caches(_config: &Config) -> Result<(), StartupError> {
     eprintln!("kv cache purge: the disk cache belongs to the CUDA build; nothing to purge");
     Ok(())
@@ -1104,11 +1118,17 @@ fn start_mellum(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(|options| options.checked().map_err(EngError::BadRequest))
+        .transpose()?;
     let (engine, bundle, context_limit) = crate::family::step::metal_serve::start_mellum_entry(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,
         prefix_reuse,
+        kv_cache,
         ready_note,
     )?;
     Ok(StartedEngine {

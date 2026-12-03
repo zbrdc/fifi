@@ -169,8 +169,12 @@ impl<B> State<B> {
 
     /// Number of attention visit slots carried by this state.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "slot count accessor used on CUDA and tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "slot count accessor used on CUDA/Metal and tests")
     )]
     pub(crate) fn attention_slots(&self) -> usize {
         self.visit_meta.len()
@@ -178,10 +182,14 @@ impl<B> State<B> {
 
     /// Per-visit metadata for attention slot `slot`.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
         expect(
             dead_code,
-            reason = "per-visit metadata accessor used on CUDA and tests"
+            reason = "per-visit metadata accessor used on CUDA/Metal and tests"
         )
     )]
     pub(crate) fn visit_spec(&self, slot: usize) -> Result<VisitStateSpec, EngError> {
@@ -193,8 +201,15 @@ impl<B> State<B> {
 
     /// Key plane buffer for attention slot `slot`.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "per-visit plane accessor used on CUDA and tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "per-visit plane accessor used on CUDA/Metal and tests"
+        )
     )]
     pub(crate) fn key_buffer(&self, slot: usize) -> Result<&B, EngError> {
         self.keys
@@ -204,8 +219,15 @@ impl<B> State<B> {
 
     /// Value plane buffer for attention slot `slot` (`None` for single-plane latent visits).
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "per-visit plane accessor used on CUDA and tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "per-visit plane accessor used on CUDA/Metal and tests"
+        )
     )]
     pub(crate) fn value_buffer(&self, slot: usize) -> Result<Option<&B>, EngError> {
         self.values
@@ -239,6 +261,30 @@ impl<B> State<B> {
             rings,
             ring_off,
         })
+    }
+
+    /// Recurrent convolution ring buffer, if this state carries recurrent visits.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code, reason = "used by streaming Metal persistence")
+    )]
+    pub(crate) fn ring_buffer(&self) -> Option<&B> {
+        self.ring.as_ref()
+    }
+
+    /// Recurrent state record buffer, if this state carries recurrent visits.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code, reason = "used by streaming Metal persistence")
+    )]
+    pub(crate) fn record_buffer(&self) -> Option<&B> {
+        self.record.as_ref()
     }
 
     /// The pooled keys of attention slot `slot`, `f32 [cap_blocks][head_dim]`; refused for a

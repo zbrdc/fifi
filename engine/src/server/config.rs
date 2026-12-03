@@ -395,6 +395,8 @@ impl EngineConfig {
             Some((self.kv_cache.as_ref(), "inkling2"))
         } else if self.family == INKLING_FAMILY {
             Some((self.kv_cache.as_ref(), "inkling2_mini"))
+        } else if self.family == MELLUM_FAMILY {
+            Some((self.kv_cache.as_ref(), "mellum2_1"))
         } else {
             None
         }
@@ -564,6 +566,7 @@ impl Config {
                 || engine.family == MINICPM5_FAMILY
                 || engine.family == INKLING2_FAMILY
                 || engine.family == INKLING_FAMILY
+                || engine.family == MELLUM_FAMILY
             {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));
@@ -2300,6 +2303,40 @@ mod tests {
             .kv_cache_options()
             .expect("inkling2_mini kv_cache_options");
         assert_eq!(subdir, "inkling2_mini");
+        let opts = opts.expect("kv_cache present");
+        assert_eq!(opts.enabled, Some(true));
+        assert_eq!(opts.dir.as_deref(), Some(cache_dir.as_path()));
+        assert_eq!(opts.quota_bytes, Some(1_073_741_824u64));
+    }
+
+    #[test]
+    fn mellum2_1_accepts_kv_cache_and_maps_family_subdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("mellum-kv");
+        let text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "prefix_reuse": true,
+            "engines": [{
+                "id": "mellum",
+                "family": "mellum2_1",
+                "model_dir": "m",
+                "tokenizer_dir": "t",
+                "context_limit": 32768,
+                "kv_cache": {
+                    "enabled": true,
+                    "dir": cache_dir,
+                    "quota_bytes": 1_073_741_824u64
+                }
+            }]
+        })
+        .to_string();
+        let cfg = load(&text).expect("mellum2_1 with kv_cache");
+        let engine = &cfg.engines[0];
+        let (opts, subdir) = engine
+            .kv_cache_options()
+            .expect("mellum2_1 kv_cache_options");
+        assert_eq!(subdir, "mellum2_1");
         let opts = opts.expect("kv_cache present");
         assert_eq!(opts.enabled, Some(true));
         assert_eq!(opts.dir.as_deref(), Some(cache_dir.as_path()));
