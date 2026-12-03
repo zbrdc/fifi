@@ -20,6 +20,13 @@
 //!
 //! A discrete GPU keeps the caller's options and never retries.
 //!
+//! Which of the two a load gets is the device class's answer (`for_device`), or, under the
+//! Inkling-2 switch's `auto` value, the host's: the discrete rules while the stock procedure's
+//! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits what
+//! a plan may spend on the host (`HostFacts::spare`), the integrated rules once it does not
+//! ([`LoadRequirement`]). The rule reads figures their owners already hold and keeps none of its
+//! own.
+//!
 //! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
 //! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
 //! checkpoint rule 2 unmaps the range first, after the synchronous upload that
@@ -90,6 +97,50 @@ impl LoadPolicy {
         requested: Option<&'a File>,
     ) -> Option<&'a File> {
         requested.or_else(|| self.drop_each_tensor.then_some(own))
+    }
+}
+
+/// What the two load procedures keep in the unified memory of an integrated device, and the
+/// bytes they are chosen against. Every figure comes from the authority that already holds it:
+/// the plan's bytes from the loader, the reserve from the expert tier, what a plan may spend
+/// from `HostFacts` (the reader every admission refuses against).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoadRequirement {
+    /// Device bytes the stock plan uploads: every expert layer's bytes inside the expert budget.
+    pub(crate) planned_device_bytes: u64,
+    /// Bytes of the mapped file: what the stock procedure leaves in the page cache once every
+    /// tensor is read (`posix_fadvise` leaves a mapped page in place).
+    pub(crate) file_bytes: u64,
+    /// Bytes later allocations need once the load is done (the expert tier's device headroom).
+    pub(crate) reserve_bytes: u64,
+    /// What a plan may spend on this host (`HostFacts::spare`): `MemAvailable` above the OS
+    /// floor, less the promises of the other live engines inside their load window. The stock
+    /// procedure keeps the floor and those promises: it is chosen only while its peak fits.
+    pub(crate) host_spare: u64,
+}
+
+impl LoadRequirement {
+    /// The stock procedure's peak in the unified pool: the device copies beside the file's
+    /// pages, with the reserve kept. `None` when the sum is beyond `u64` (it does not fit).
+    pub(crate) fn stock_peak_bytes(&self) -> Option<u64> {
+        self.planned_device_bytes
+            .checked_add(self.file_bytes)?
+            .checked_add(self.reserve_bytes)
+    }
+
+    /// The rules of an integrated device for this load: the discrete rules (those of every load
+    /// before the policy was shared) while the stock peak fits what a plan may spend, else the
+    /// integrated rules. This chooses between two procedures and admits nothing: the load's own
+    /// checks still refuse what does not fit.
+    pub(crate) fn select(&self) -> LoadPolicy {
+        if self
+            .stock_peak_bytes()
+            .is_some_and(|peak| peak <= self.host_spare)
+        {
+            LoadPolicy::DISCRETE
+        } else {
+            LoadPolicy::INTEGRATED
+        }
     }
 }
 
@@ -357,5 +408,56 @@ pub(crate) mod tests {
         assert!(resident_bytes(&path).is_some_and(|bytes| bytes > 0));
         evict_model(&file).expect("evict");
         assert_eq!(resident_bytes(&path), Some(0));
+    }
+
+    #[test]
+    fn the_stock_rules_hold_while_their_peak_fits_what_the_host_may_spend() {
+        const GIB: u64 = 1 << 30;
+        let iq1_m = LoadRequirement {
+            planned_device_bytes: 7 * GIB,
+            file_bytes: 7 * GIB,
+            reserve_bytes: 3 * GIB,
+            host_spare: 25 * GIB,
+        };
+        assert_eq!(iq1_m.select(), LoadPolicy::DISCRETE);
+        let q4_k_xl = LoadRequirement {
+            planned_device_bytes: 15 * GIB,
+            file_bytes: 16 * GIB,
+            reserve_bytes: 3 * GIB,
+            host_spare: 25 * GIB,
+        };
+        assert_eq!(q4_k_xl.select(), LoadPolicy::INTEGRATED);
+        // The rule reads what the host may spend, not the device's total: the same load under less
+        // moves across.
+        let pressured = LoadRequirement {
+            host_spare: 16 * GIB,
+            ..iq1_m
+        };
+        assert_eq!(pressured.select(), LoadPolicy::INTEGRATED);
+    }
+
+    #[test]
+    fn a_peak_at_what_the_host_may_spend_fits_and_one_beyond_u64_does_not() {
+        let exact = LoadRequirement {
+            planned_device_bytes: 4,
+            file_bytes: 5,
+            reserve_bytes: 1,
+            host_spare: 10,
+        };
+        assert_eq!(exact.stock_peak_bytes(), Some(10));
+        assert_eq!(exact.select(), LoadPolicy::DISCRETE);
+        let over = LoadRequirement {
+            host_spare: 9,
+            ..exact
+        };
+        assert_eq!(over.select(), LoadPolicy::INTEGRATED);
+        let beyond = LoadRequirement {
+            planned_device_bytes: u64::MAX,
+            file_bytes: u64::MAX,
+            reserve_bytes: u64::MAX,
+            host_spare: u64::MAX,
+        };
+        assert_eq!(beyond.stock_peak_bytes(), None);
+        assert_eq!(beyond.select(), LoadPolicy::INTEGRATED);
     }
 }

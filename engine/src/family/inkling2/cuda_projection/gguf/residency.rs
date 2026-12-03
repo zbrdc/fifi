@@ -17,8 +17,8 @@ use crate::{
     family::inkling2::switches::Switch,
     family::mapped_file::MappedFile,
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, LoadPolicy, PinnedUploader, device_is_integrated,
-        retry_on_oom,
+        CudaContext, DeviceBuffer, DeviceRange, LoadPolicy, LoadRequirement, PinnedUploader,
+        device_is_integrated, retry_on_oom,
     },
     weights::repack_nvfp4_into,
 };
@@ -103,15 +103,68 @@ pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
     Ok(vram_headroom_for_total(ctx.memory_info()?.total as u64))
 }
 
-/// The load policy of this load. The opt-in switch arms the rules of the device class
-/// (`LoadPolicy::for_device`); otherwise a load keeps the discrete rules, those of every load
-/// before the policy was shared.
-fn load_policy() -> Result<LoadPolicy, EngError> {
-    Ok(if Switch::LoadPolicy.on() {
-        LoadPolicy::for_device(device_is_integrated()?)
+/// What a plan may spend on this host (`HostFacts::spare`): `MemAvailable` above the OS floor
+/// and the other engines' promises, the figure every admission refuses against, read through
+/// the one reader.
+fn host_spare() -> Result<u64, EngError> {
+    crate::family::mem::HostFacts::read("Inkling GGUF load policy", "Inkling")
+        .map(|host| host.spare())
+}
+
+/// The rules of this load and the line that records the choice, returned with whether the mode
+/// is one of the two that record (the caller prints its own line after the load). The unset
+/// name and every value other than `1` and `auto` keep the discrete rules, those of every load
+/// before the policy was shared, and read and print nothing. `1` arms the rules of the device
+/// class (`LoadPolicy::for_device`); `auto` lets the host's figures choose
+/// (`LoadRequirement::select`). On an integrated device those figures are printed with the
+/// choice, so a forced arm shows what the host would have selected.
+fn load_policy(
+    ctx: &CudaContext,
+    planned_device_bytes: u64,
+    file_bytes: u64,
+) -> Result<(LoadPolicy, bool), EngError> {
+    let forced = Switch::LoadPolicy.on();
+    if !forced && !Switch::LoadPolicy.automatic() {
+        return Ok((LoadPolicy::DISCRETE, false));
+    }
+    if !device_is_integrated()? {
+        return Ok((LoadPolicy::for_device(false), true));
+    }
+    let requirement = LoadRequirement {
+        planned_device_bytes,
+        file_bytes,
+        reserve_bytes: device_headroom(ctx)?,
+        host_spare: host_spare()?,
+    };
+    let by_host = requirement.select();
+    let (policy, source) = if forced {
+        (LoadPolicy::for_device(true), "the switch")
     } else {
-        LoadPolicy::DISCRETE
-    })
+        (by_host, "the host")
+    };
+    eprintln!(
+        "Inkling GGUF load policy: {} rules by {}; the host selects the {} rules; stock peak {} \
+         bytes (expert plan {}, file {}, reserve {}) against a host spare of {} bytes",
+        rules_name(policy),
+        source,
+        rules_name(by_host),
+        requirement
+            .stock_peak_bytes()
+            .map_or_else(|| "beyond u64".to_owned(), |peak| peak.to_string()),
+        requirement.planned_device_bytes,
+        requirement.file_bytes,
+        requirement.reserve_bytes,
+        requirement.host_spare,
+    );
+    Ok((policy, true))
+}
+
+fn rules_name(policy: LoadPolicy) -> &'static str {
+    if policy == LoadPolicy::DISCRETE {
+        "discrete"
+    } else {
+        "integrated"
+    }
 }
 
 /// Rule 2 of the load policy after a synchronous upload of both stacks of `layer`: drops their
@@ -214,7 +267,12 @@ impl ResidentExperts {
         file: &MappedFile,
         budget: PackedBudget,
     ) -> Result<Self, EngError> {
-        let policy = load_policy()?;
+        let planned_device_bytes = layers
+            .iter()
+            .map(layer_bytes)
+            .fold(0u64, u64::saturating_add)
+            .min(budget.total);
+        let (policy, recorded) = load_policy(ctx, planned_device_bytes, file.len())?;
         let mut residency = Self::empty(BTreeMap::new(), policy);
         file.evict(&policy)?;
         let retries = Cell::new(0u32);
@@ -229,6 +287,7 @@ impl ResidentExperts {
         }
         let headroom = device_headroom(ctx)?;
         let mut remaining = budget.total.saturating_sub(reserve);
+        let mut resident_bytes = 0u64;
         for layer in layers {
             let bytes = layer_bytes(layer);
             let free = ctx.memory_info()?.free as u64;
@@ -262,6 +321,7 @@ impl ResidentExperts {
                 [Some(Bank::Original(w13)), Some(Bank::Original(w2))],
             );
             residency.whole.insert(layer.layer);
+            resident_bytes += bytes;
             if experts > 0 {
                 residency
                     .part_meta
@@ -278,6 +338,15 @@ impl ResidentExperts {
             eprintln!(
                 "Inkling GGUF load: {} layer-upload retries after a device out-of-memory",
                 retries.get()
+            );
+        }
+        if recorded {
+            eprintln!(
+                "Inkling GGUF load: {} of {} expert layers resident ({} bytes) under the {} rules",
+                residency.whole.len(),
+                layers.len(),
+                resident_bytes,
+                rules_name(policy),
             );
         }
         Ok(residency)
