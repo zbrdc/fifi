@@ -24,10 +24,9 @@
 //! Inkling-2 switch's `auto` value, the host's: the discrete rules while the stock procedure's
 //! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits the
 //! host's memory at the load (`HostFacts::spare` and the bytes it keeps back: the OS floor while
-//! the host is the binding limit), the integrated
-//! rules once it does not ([`LoadRequirement`]). The rule reads figures their owners already
-//! hold and keeps none of its own; a load that cannot read them takes the integrated rules and
-//! says so ([`resolve`]).
+//! the host is the binding limit), the integrated rules once it does not
+//! ([`LoadRequirement`]). The rule reads figures their owners already hold and keeps none of its
+//! own; a load that cannot read them takes the integrated rules and says so ([`resolve`]).
 //!
 //! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
 //! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
@@ -137,7 +136,8 @@ pub(crate) struct LoadRequirement {
     /// attempt with every layer full in the seven cell runs where this peak fit the window, though
     /// it spent the reserve in four of them (one in the sweep, the three re-runs), and none keeping
     /// the reserve where the peak did not fit: there four were refused, two ended with fewer
-    /// layers and seven kept every layer full beside a spent reserve.
+    /// layers (four counting the two 60 % cells run later under this rule) and seven kept every
+    /// layer full beside a spent reserve.
     pub(crate) host_window: u64,
 }
 
@@ -197,6 +197,8 @@ pub(crate) fn resolve(forced: bool, by_host: Option<LoadPolicy>) -> LoadPolicy {
         by_host.unwrap_or(LoadPolicy::INTEGRATED)
     }
 }
+
+/// True for the one failure the loader retries: `native_error`'s non-terminal
 /// device out-of-memory at the allocate stage. Host chunk failures, "does not
 /// fit", admission and every `Backend` error do not match.
 pub(crate) fn is_device_out_of_memory(error: &EngError) -> bool {
