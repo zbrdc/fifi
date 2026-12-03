@@ -6,6 +6,7 @@
 //! supplies the list, its widths and the rows it works in; [`Walk`] is the walk every model runs.
 
 use std::marker::PhantomData;
+use std::ops::RangeInclusive;
 
 use super::attend::{self, At, AttendRows};
 use super::delta::{self, ChannelRows, DeltaNames, DeltaRows};
@@ -88,6 +89,41 @@ pub(crate) enum Repeat {
     Rewind,
     /// The first visit after the last pass.
     Leave,
+}
+
+/// One visit of a layer list walked with [`looped_visits`]: the layer it reads and the pass it
+/// is in (the layers outside the looped range are pass 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Visit {
+    pub layer: usize,
+    pub pass: usize,
+}
+
+/// The visits of a layer list that walks `core` `passes` times: the layers before it once,
+/// `core` itself `passes` times, the layers after it once. `passes = 1` is the stock list, which
+/// never consults `core`. The family builds one [`Layer`] per visit, each with its own state
+/// slot, so the shared walk keeps no notion of passes. A `BadRequest` when `passes` is zero or
+/// `core` does not lie inside `0..num_layers`.
+pub(crate) fn looped_visits(
+    num_layers: usize,
+    core: RangeInclusive<usize>,
+    passes: usize,
+) -> Result<Vec<Visit>, EngError> {
+    let once = |layer: usize| Visit { layer, pass: 0 };
+    if passes == 1 {
+        return Ok((0..num_layers).map(once).collect());
+    }
+    let (start, end) = (*core.start(), *core.end());
+    if passes == 0 || start > end || end >= num_layers {
+        return Err(EngError::BadRequest(format!(
+            "a looped walk of {num_layers} layers cannot take {passes} passes over {start}..={end}"
+        )));
+    }
+    Ok((0..start)
+        .map(once)
+        .chain((0..passes).flat_map(|pass| (start..=end).map(move |layer| Visit { layer, pass })))
+        .chain((end + 1..num_layers).map(once))
+        .collect())
 }
 
 /// How an attention layer scores its queries against cached keys and values.
@@ -1328,5 +1364,50 @@ mod dense_tensor_tests {
             slot: 0,
         };
         assert_eq!(mixer_input_roles(&relative), None);
+    }
+
+    #[test]
+    fn looped_visits_walk_the_core_passes_times_and_the_rest_once() {
+        let stock = looped_visits(25, 12..=22, 1).unwrap();
+        assert_eq!(
+            stock,
+            (0..25)
+                .map(|layer| Visit { layer, pass: 0 })
+                .collect::<Vec<_>>()
+        );
+        let twice = looped_visits(25, 12..=22, 2).unwrap();
+        assert_eq!(twice.len(), 36);
+        let layers: Vec<usize> = twice.iter().map(|v| v.layer).collect();
+        assert_eq!(
+            layers,
+            (0..12)
+                .chain(12..=22)
+                .chain(12..=22)
+                .chain(23..25)
+                .collect::<Vec<_>>()
+        );
+        let passes: Vec<usize> = twice.iter().map(|v| v.pass).collect();
+        assert_eq!(passes.iter().filter(|p| **p == 1).count(), 11);
+        assert!(
+            twice
+                .iter()
+                .all(|v| v.layer < 12 || v.layer > 22 || v.pass < 2)
+        );
+        assert_eq!(looped_visits(25, 12..=22, 3).unwrap().len(), 47);
+    }
+
+    #[test]
+    fn looped_visits_refuse_a_range_outside_the_list_and_zero_passes() {
+        // A stock walk never consults the core: a short list still loads with one pass.
+        assert_eq!(looped_visits(6, 12..=22, 1).unwrap().len(), 6);
+        let end = 12;
+        for (num_layers, core, passes) in [
+            (25, 12..=25, 2),
+            (25, 13..=end, 2),
+            (25, 12..=22, 0),
+            (0, 0..=0, 2),
+        ] {
+            assert!(looped_visits(num_layers, core, passes).is_err());
+        }
     }
 }

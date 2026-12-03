@@ -32,7 +32,9 @@ use crate::family::step::attend::{Scoring, latent};
 use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::layout::{AttentionSpec, PositionEncoding, StepStateLayout};
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
-use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk};
+use crate::family::step::recipe::{
+    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, looped_visits,
+};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
@@ -137,6 +139,29 @@ fn planned_max_context() -> Result<usize, EngError> {
         .to_str()
         .ok_or_else(|| EngError::BadRequest("FIFI_RAON_MAX_CONTEXT must be UTF-8".into()))?;
     parse_max_context(text)
+}
+
+/// `FIFI_RAON_LOOP_PASSES`: passes over the looped-depth core, layers 12 to 22 (the coda, 23
+/// and 24, is visited once). Unset is the stock single pass.
+fn planned_loop_passes() -> Result<usize, EngError> {
+    let Some(raw) = std::env::var_os("FIFI_RAON_LOOP_PASSES") else {
+        return Ok(1);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| EngError::BadRequest("FIFI_RAON_LOOP_PASSES must be UTF-8".into()))?;
+    let passes = text.trim().parse::<usize>().map_err(|_| {
+        EngError::BadRequest(format!(
+            "FIFI_RAON_LOOP_PASSES={text:?} is not a valid integer"
+        ))
+    })?;
+    // 2 and 3 need the looped-depth adapter and per-pass state, which this build does not carry.
+    if passes != 1 {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_RAON_LOOP_PASSES={passes}: this build serves 1"
+        )));
+    }
+    Ok(passes)
 }
 
 /// Diagnostic opt-in for unranked cold-boot expert eviction solely to fit `token_embd.weight`
@@ -462,8 +487,9 @@ impl Raon1Device {
             .collect();
         let evict_cfg = MoeEvictConfig::from_env()?;
         let cold_boot_embed = raon_cold_boot_embed_enabled()?;
-        let layers: Vec<Layer> = (0..spec.layers)
-            .map(|l| layer_recipe(spec, &hy, l))
+        let layers: Vec<Layer> = looped_visits(spec.layers, 12..=22, planned_loop_passes()?)?
+            .into_iter()
+            .map(|visit| layer_recipe(spec, &hy, visit.layer))
             .collect();
         let dense = crate::family::step::recipe::dense_tensors(&layers, Some("output.weight"));
         let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
