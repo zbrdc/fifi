@@ -126,6 +126,45 @@ pub const RAON1_PROTOCOL: ChatProtocol = ChatProtocol {
     verification: QWEN_PROTOCOL.verification,
 };
 
+/// MiniCPM5-15B-A2.5B: ChatML turns with `<think>` reasoning behind an `enable_thinking`
+/// flag that the template answers with `<think>\n` or `<think>\n\n</think>\n\n`. The template
+/// writes tool calls as `<function name="N"><param name="k">v</param></function>`, a
+/// grammar no parser reads yet, so tool definitions are refused until one does.
+/// shortcut: tool calls are not parsed or rendered, wire a `CallGrammar` for the template's form
+pub const MINICPM5_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "minicpm5",
+    thinking: ThinkingSchema::BooleanFlag { default_on: true },
+    framing: QWEN_PROTOCOL.framing,
+    calls: CallGrammar::Disabled,
+    history: HistoryPolicy {
+        allow_tools: false,
+        ..QWEN_PROTOCOL.history
+    },
+    preserved_markers: MINICPM5_PRESERVED_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: MINICPM5_REQUIRED_TOKENS,
+        require_special_markers: false,
+        expected_generation_suffix: None,
+        thinking_on_marker: Some("<think>\n"),
+        thinking_off_marker: Some("<think>\n\n</think>\n\n"),
+    },
+};
+
+const MINICPM5_REQUIRED_TOKENS: &[&str] = &["<think>", "</think>", "<|im_start|>", "<|im_end|>"];
+
+/// The file marks `<think>`/`</think>` as plain added tokens (ids 8 and 9, decode through
+/// BPE) and the tool-call markup `<function`, `</function>`, `<param`, `</param>` as
+/// special (ids 18 to 21); only the special four resolve as preserved markers.
+const MINICPM5_PRESERVED_TOKENS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<function",
+    "</function>",
+    "<param",
+    "</param>",
+];
+
 /// Flint (model-controlled `<think>`/`</think>` + `<arg_key>`/`<arg_value>` tool calls).
 pub const FLINT_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "flint",
@@ -260,6 +299,7 @@ pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
         "qwen3_8_flash_next" => Some(FLASH_NEXT_PROTOCOL),
         "nemotron35" => Some(NEMOTRON_35_PROTOCOL),
         "raon1" => Some(RAON1_PROTOCOL),
+        "minicpm5" => Some(MINICPM5_PROTOCOL),
         "flint" => Some(FLINT_PROTOCOL),
         "gemma4" => Some(GEMMA4_PROTOCOL),
         "inkling2_mini" => Some(INKLING_MINI_PROTOCOL),

@@ -14,7 +14,8 @@ use crate::{
     EngError,
     family::{
         FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-        INKLING_MINI_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, RAON1_PROTOCOL,
+        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL,
+        RAON1_PROTOCOL,
         chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
         protocol_for_family,
     },
@@ -188,6 +189,7 @@ fn tokenizer_production_modules_are_model_agnostic_and_every_family_binds_a_prot
         "inkling2_loop",
         "mellum2_1",
         "fake",
+        "minicpm5",
     ] {
         assert!(
             protocol_for_family(family).is_some(),
@@ -425,6 +427,53 @@ fn load_validation_rejects_missing_tokens_and_mismatched_templates() {
         INKLING_MINI_PROTOCOL,
     ));
     assert!(msg.contains("special token"), "{msg}");
+}
+
+const MINICPM5_TEMPLATE: &str = include_str!("../../testdata/minicpm5/chat_template.jinja");
+
+/// MiniCPM5: the published template renders the config's BOS through `{{- bos_token }}` and
+/// the protocol's thinking markers, as `apply_chat_template` does; tool definitions are refused
+/// until a parser reads the template's `<function name="..">` form.
+#[test]
+fn minicpm5_renders_its_bos_and_thinking_markers_and_refuses_tools() {
+    let tokens = [
+        ("<s>", true),
+        ("</s>", true),
+        ("<think>", false),
+        ("</think>", false),
+        ("<function", true),
+        ("</function>", true),
+        ("<param", true),
+        ("</param>", true),
+    ];
+    let mut parts = build_synthetic_parts(&tokens, MINICPM5_TEMPLATE, "</s>");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&parts.tokenizer_config_json).expect("config");
+    config["bos_token"] = json!("<s>");
+    parts.tokenizer_config_json = serde_json::to_vec(&config).expect("config bytes");
+    let bundle = TokenizerBundle::from_parts_for(parts, None, Vec::new(), MINICPM5_PROTOCOL)
+        .expect("minicpm5 bundle loads: the thinking markers match the published template");
+    let turns = [msg(Role::User, "hi")];
+    assert_eq!(
+        bundle.render_prompt(&turns, &[], Thinking::On).expect("on"),
+        "<s><|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    );
+    assert_eq!(
+        bundle
+            .render_prompt(&turns, &[], Thinking::Off)
+            .expect("off"),
+        "<s><|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    let tool =
+        ToolSpec(json!({"name": "hello", "description": "d", "parameters": {"type": "object"}}));
+    let error = match bundle.render_prompt(&turns, &[tool], Thinking::On) {
+        Err(EngError::BadRequest(text)) => text,
+        other => panic!("expected a BadRequest refusal, got {other:?}"),
+    };
+    assert!(
+        error.contains("minicpm5 protocol does not accept tool definitions"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -151,6 +151,12 @@ impl ChatTemplate {
         crate::env_switch::env_allows_default_on(name)
     }
 
+    /// The `bos_token` a template may name (`{{- bos_token }}`): the one in
+    /// `tokenizer_config.json`, so the template's own BOS placement holds.
+    pub(super) fn set_bos_token(&mut self, token: &str) {
+        self.env.add_global("bos_token", token.to_owned());
+    }
+
     pub fn render(
         &self,
         msgs: &[PromptMessage],

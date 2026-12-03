@@ -561,7 +561,10 @@ impl TokenizerBundle {
         let eos_token_ids = eos_lookup(&config, &generation, &tokenizer)?;
         let template_text = std::str::from_utf8(&parts.chat_template)
             .map_err(|_| EngError::Checkpoint("chat_template.jinja is not UTF-8".to_string()))?;
-        let template = parse(template_text)?;
+        let mut template = parse(template_text)?;
+        if let Some(bos) = config.get("bos_token").and_then(serde_json::Value::as_str) {
+            template.set_bos_token(bos);
+        }
         template.protocol.validate_loaded(&template, &tokenizer)?;
         let preserved = PreservedMarkers::resolve(&tokenizer, template.protocol.preserved_markers);
         for note in &notes {
@@ -1751,13 +1754,7 @@ mod tests {
         //    `previous_turn` (`DisplacedTurn`).
         assert_eq!(
             bundle
-                .encode_prompt_warm_in_scope(
-                    &mut cache,
-                    "tenant:beta",
-                    &other,
-                    &[],
-                    Thinking::Off,
-                )
+                .encode_prompt_warm_in_scope(&mut cache, "tenant:beta", &other, &[], Thinking::Off,)
                 .unwrap(),
             other_expected
         );

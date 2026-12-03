@@ -98,6 +98,7 @@ pub(crate) mod kv_ring;
     )
 )]
 pub(crate) mod kvq_codec;
+pub mod minicpm;
 pub mod nemotron;
 pub mod qwen;
 pub mod raon;
@@ -214,8 +215,8 @@ pub(crate) mod window;
 
 pub use chat_protocols::{
     FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-    INKLING_MINI_PROTOCOL, MELLUM_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, RAON1_PROTOCOL,
-    protocol_for_family,
+    INKLING_MINI_PROTOCOL, MELLUM_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL,
+    RAON1_PROTOCOL, protocol_for_family,
 };
 pub use keys::{KeyTier, TierAssignment};
 pub use layer_weights::{
