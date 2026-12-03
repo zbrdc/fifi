@@ -121,9 +121,10 @@ pub(crate) struct LoadRequirement {
     /// and the bytes the floor keeps from a plan. The stock procedure keeps every file page it
     /// reads beside the copies it uploads until reclaim takes the pages, and on the unified pool
     /// the pages and the copies are one memory: its peak is measured against the whole of it.
-    /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total, 17
-    /// cells) found no stock load clean below the spare and none spending the reserve inside the
-    /// window.
+    /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total)
+    /// found the stock load accepted with every layer full in every cell where this peak fit the
+    /// window, though it spent the reserve in four of those seven cells, and no stock load keeping
+    /// the reserve where the peak did not fit.
     pub(crate) host_window: u64,
 }
 
