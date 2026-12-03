@@ -34,6 +34,9 @@ pub(crate) struct HostFacts {
     provenance: Provenance,
     // This process's resident set when the facts were read; 0 when it could not be read.
     process_rss: u64,
+    // The bytes the other live enginesrv processes promised inside their load window
+    // ([`super::host_ledger`]); 0 when the ledger is off.
+    others_promised: u64,
 }
 
 impl HostFacts {
@@ -76,6 +79,7 @@ impl HostFacts {
             }
         };
         facts.process_rss = resident_set_bytes(proc);
+        facts.others_promised = super::host_ledger::HostLedger::others_promised_bytes();
         Ok(facts)
     }
 
@@ -121,6 +125,7 @@ impl HostFacts {
             cgroup_room: None,
             provenance: Provenance::Unified,
             process_rss: 0,
+            others_promised: 0,
         }
     }
 
@@ -200,12 +205,21 @@ impl HostFacts {
             cgroup_room: cgroup_remaining,
             provenance: Provenance::Verified,
             process_rss: 0,
+            others_promised: 0,
         })
     }
 
     /// These facts with `inactive_file` bytes of the cgroup's charge being reclaimable file cache:
     /// the room the cgroup leaves a payload (`max - (current - inactive_file)`) grows by them, the
     /// bytes it leaves unused do not.
+    /// These facts with `bytes` promised by the other live enginesrv processes
+    /// ([`super::host_ledger`]).
+    #[cfg(test)]
+    pub(crate) fn with_others_promised(mut self, bytes: u64) -> Self {
+        self.others_promised = bytes;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_reclaimable_cache(mut self, inactive_file: u64) -> Self {
         self.cgroup_room = self
@@ -243,18 +257,26 @@ impl HostFacts {
     ///
     /// The floor guards the rest of the host (the OS, other processes) from this one. A cgroup
     /// limit already fences this process off from the host, so it is spent whole and the floor is
-    /// not charged inside it: a start under `MemoryMax=12G` plans against 12 GiB, not 4.
+    /// not charged inside it: a start under `MemoryMax=12G` plans against 12 GiB, not 4. The
+    /// promises of the other live enginesrv processes inside their load window
+    /// ([`super::host_ledger`]) are subtracted; what this process keeps back is not, so those
+    /// promises are never charged as this process's own terms.
     pub(crate) fn spare(&self) -> u64 {
+        self.spare_unreserved().saturating_sub(self.others_promised)
+    }
+
+    /// [`HostFacts::spare`] before the other processes' promises are subtracted.
+    fn spare_unreserved(&self) -> u64 {
         let above_floor = self.mem_available.saturating_sub(self.os_floor());
         self.cgroup_remaining
             .map_or(above_floor, |remaining| remaining.min(above_floor))
     }
 
     /// The bytes of the budget a plan with its own process terms keeps back: the budget less
-    /// what [`HostFacts::spare`] allows spending. The whole OS floor while the host is the binding
-    /// limit, less while a cgroup is.
+    /// what [`HostFacts::spare`] allows spending before other processes' promises. The whole OS
+    /// floor while the host is the binding limit, less while a cgroup is.
     pub(crate) fn kept_back(&self) -> u64 {
-        self.budget() - self.spare()
+        self.budget() - self.spare_unreserved()
     }
 
     /// The resident set of this process when the facts were read; zero when it could not be.
@@ -270,6 +292,12 @@ impl HostFacts {
     /// process's resident set once, and the file cache a model read left behind is reclaimable,
     /// so neither the resident set nor the cache is charged a second time.
     pub(crate) fn payload_spare(&self) -> u64 {
+        self.payload_spare_unreserved()
+            .saturating_sub(self.others_promised)
+    }
+
+    /// [`HostFacts::payload_spare`] before the other processes' promises are subtracted.
+    fn payload_spare_unreserved(&self) -> u64 {
         let above_floor = self.mem_available.saturating_sub(self.os_floor());
         self.cgroup_payload_room()
             .map_or(above_floor, |room| above_floor.min(room))
@@ -285,7 +313,7 @@ impl HostFacts {
 
     /// The bytes of the budget a payload-only admission keeps back.
     pub(crate) fn payload_kept_back(&self) -> u64 {
-        self.budget() - self.payload_spare()
+        self.budget() - self.payload_spare_unreserved()
     }
 
     /// `MemTotal` paired with [`HostFacts::budget`], for host plans that carry
@@ -333,11 +361,18 @@ impl HostFacts {
     fn admit_within(&self, required: u64, what: &str, spare: u64) -> Result<(), EngError> {
         let available = self.budget();
         if spare == 0 || required > spare {
+            let promised = self.others_promised.min(available.saturating_sub(spare));
+            let and_promised = if promised == 0 {
+                String::new()
+            } else {
+                format!(" and {promised} bytes promised to other loading engines")
+            };
             return Err(EngError::MemoryPlan(format!(
-                "{what} needs {required} bytes plus {} bytes for the OS floor. Available host/cgroup budget: {available} bytes.",
-                available.saturating_sub(spare)
+                "{what} needs {required} bytes plus {} bytes for the OS floor{and_promised}. Available host/cgroup budget: {available} bytes.",
+                available.saturating_sub(spare) - promised
             )));
         }
+        super::host_ledger::HostLedger::record(required, what);
         Ok(())
     }
 }
@@ -659,6 +694,48 @@ mod tests {
             Err(other) => panic!("unexpected refusal variant: {other:?}"),
             Ok(_) => panic!("expected a refusal"),
         }
+    }
+
+    #[test]
+    fn the_promises_of_other_loading_processes_reduce_the_spare_and_are_named_in_a_refusal() {
+        let gib = 1u64 << 30;
+        let facts = HostFacts::from_meminfo(
+            LABEL,
+            "MemTotal: 100000000 kB\nMemAvailable: 80000000 kB\n",
+            Some(60 * gib),
+        )
+        .unwrap();
+        let unreserved = facts.spare();
+        assert_eq!(unreserved, 60 * gib, "the cgroup binds");
+        assert_eq!(facts.payload_spare_unreserved(), 58 * gib);
+        let promised = gib;
+        let facts = facts.with_others_promised(promised);
+        assert_eq!(facts.spare(), unreserved - promised);
+        assert_eq!(
+            facts.payload_spare(),
+            facts.payload_spare_unreserved() - promised
+        );
+        assert_eq!(facts.kept_back(), facts.budget() - facts.spare_unreserved());
+        let fits_alone = unreserved - gib / 2; // fits alone, not beside the promise
+        let refusal = refusal_text(facts.admit_process_bytes(fits_alone, LABEL));
+        assert!(
+            refusal.contains(&format!(
+                "and {promised} bytes promised to other loading engines"
+            )),
+            "{refusal}"
+        );
+        assert!(
+            facts
+                .admit_process_bytes(unreserved - promised - gib, LABEL)
+                .is_ok()
+        );
+        let saturated = facts.clone().with_others_promised(u64::MAX);
+        assert_eq!(saturated.spare(), 0);
+        let refusal = refusal_text(saturated.admit(LABEL, gib));
+        assert!(
+            refusal.contains("promised to other loading engines"),
+            "{refusal}"
+        );
     }
 
     #[test]
@@ -1466,6 +1543,7 @@ mod tests {
             cgroup_room: None,
             provenance: Provenance::Verified,
             process_rss: 0,
+            others_promised: 0,
         };
         let floor = budget.os_floor();
         assert!(budget.admit(LABEL, u64::MAX).is_err());
@@ -1484,6 +1562,7 @@ mod tests {
             cgroup_room: Some(required + floor),
             provenance: Provenance::Verified,
             process_rss: 0,
+            others_promised: 0,
         };
         assert!(
             exact.admit_process_bytes(required, LABEL).is_ok(),

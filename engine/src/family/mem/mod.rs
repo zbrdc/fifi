@@ -20,6 +20,7 @@ pub(crate) mod fill;
 // The host facts exist on every target: `/proc` and the cgroup tree on Linux, the unified memory
 // of `unified` on a Mac.
 mod host;
+mod host_ledger;
 pub(crate) mod hybrid_kv;
 pub(crate) mod kv_expert_arbitrage;
 pub(crate) mod layer_rung;
@@ -120,6 +121,7 @@ pub(crate) fn process_resident_bytes() -> u64 {
 
 #[allow(unused_imports, reason = "the name a caller matches a provenance on")]
 pub(crate) use host::{HostFacts, Provenance};
+pub(crate) use host_ledger::HostLedger;
 
 use std::path::{Path, PathBuf};
 

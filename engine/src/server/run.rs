@@ -552,13 +552,20 @@ pub(crate) fn start_one(
         mut bundle,
         context_limit,
         effective,
-    } = starter(config, prefix_reuse, ready_note).map_err(|error| {
-        StartupError(format!(
-            "engine {} failed to start: {}",
-            config.id,
-            describe(&error)
-        ))
-    })?;
+    } = {
+        // From the first admission of this load to the starter's return, its host promise is
+        // visible to the other enginesrv processes (family/mem/host_ledger.rs).
+        crate::family::mem::HostLedger::begin_load();
+        let started = starter(config, prefix_reuse, ready_note);
+        crate::family::mem::HostLedger::end_load();
+        started.map_err(|error| {
+            StartupError(format!(
+                "engine {} failed to start: {}",
+                config.id,
+                describe(&error)
+            ))
+        })?
+    };
     if let Some(expected_protocol) = crate::family::protocol_for_family(&config.family)
         && bundle.protocol() != expected_protocol
     {
