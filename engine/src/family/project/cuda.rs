@@ -27,7 +27,7 @@
 //! each tensor's pages after its upload even when the caller passed no file,
 //! and retries one tensor's upload at most twice after a device out-of-memory.
 //! A discrete GPU keeps the caller's options and never retries. See
-//! `load_policy` for the rules and the ownership argument.
+//! `kernels::cuda::load_policy` for the rules and the ownership argument.
 //!
 //! Every operation first reports a terminal backend failure as `Backend`
 //! `execute`, then validates its input as `BadRequest`.
@@ -39,8 +39,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use self::load_policy::{LoadPolicy, evict_model, recover_files, retry_on_oom};
 use super::Projector;
+use crate::kernels::cuda::{LoadPolicy, evict_model, recover_files, retry_on_oom};
 use crate::{
     EngError,
     family::gguf_model::GgufModel,
@@ -1376,7 +1376,6 @@ fn matrix_shape(tensor: &GgufTensor) -> Result<(usize, usize), EngError> {
 pub(crate) mod exl3;
 pub(crate) use exl3::{Exl3JobsIo, Exl3MatrixView};
 pub(crate) mod exl3_jobs;
-mod load_policy;
 pub(crate) mod matrix;
 #[cfg(test)]
 mod model_tests;

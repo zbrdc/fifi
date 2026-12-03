@@ -6,9 +6,11 @@
 //! reproduces exactly. Each device test is skipped when no device is visible;
 //! INFERENCE_CUDA_REQUIRE_DEVICE turns that skip into a failure.
 
-use super::load_policy::{OOM_RETRIES, is_device_out_of_memory, tests::resident_bytes};
 use super::*;
 use crate::family::project::{DenseProjector, DenseWeight};
+use crate::kernels::cuda::load_policy::{
+    OOM_RETRIES, is_device_out_of_memory, tests::resident_bytes,
+};
 use crate::weights::{GgufHeader, GgufLimits, dequantize};
 use std::{
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},

@@ -134,8 +134,8 @@ impl<K: CpuExpertKernel> CpuTier<K> {
 ///
 /// The mapping is leaked on purpose: expert views borrow it for as long as the model lives, and a
 /// model lives as long as the process (the checkpoint is immutable by policy). The scoped
-/// `MappedFile` does the mapping: no mlock, no madvise, and a refusal when the length is not the
-/// one the caller expects.
+/// `MappedFile` does the mapping: no mlock, no madvise for this tier (only a CUDA loader
+/// releases ranges it uploaded), and a refusal when the length is not the one the caller expects.
 pub fn map_read_only(path: &Path, expected_len: u64) -> Result<&'static [u8], EngError> {
     crate::storage_guard::require_local(path, "model weights")?;
     let file = MappedFile::open(path, expected_len)

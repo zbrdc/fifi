@@ -2,7 +2,8 @@
 //! [`CpuExpertKernel`] interface and the expert views over a mapped shard.
 //!
 //! The experts of a CPU-served MoE layer are never copied: the layer's shard file is mapped
-//! read-only by the shared tier (the scoped `MappedFile`; no mlock, no madvise) and the NVFP4
+//! read-only by the shared tier (the scoped `MappedFile`; no mlock, no madvise for this tier)
+//! and the NVFP4
 //! pool kernel reads the packed bytes and group scales straight from the page cache. The pool is
 //! created once per engine and its workers park between tokens.
 

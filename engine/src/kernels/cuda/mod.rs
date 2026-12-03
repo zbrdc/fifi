@@ -61,6 +61,7 @@ pub(crate) use fault::{
     assert_child_finishes as assert_cuda_fault_child_finishes, test_inject_unmapped_fault,
 };
 mod guard;
+pub(crate) mod load_policy;
 mod native;
 pub(crate) mod peer;
 pub(crate) mod peer_ring;
@@ -91,6 +92,7 @@ pub(crate) use context::{
 };
 #[cfg(test)]
 pub(crate) use context::{Nvfp4GroupedPlan, Nvfp4LaunchStatus};
+pub(crate) use load_policy::{LoadPolicy, evict_model, recover_files, retry_on_oom};
 pub(crate) use {
     arena::{ArenaPlan, ArenaTensor, plan_arena},
     native::xf_bytes,

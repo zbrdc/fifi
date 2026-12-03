@@ -1,4 +1,5 @@
-//! Load policy of the CUDA projector for an integrated GPU.
+//! Load policy of the CUDA model loads on an integrated GPU: the qwen36
+//! projector and the Inkling-2 GGUF loader share it.
 //!
 //! On a Jetson the device memory is system RAM. `cudaMemGetInfo` counts the
 //! page cache as free, yet the allocator must reclaim that cache while it
@@ -14,10 +15,17 @@
 //!    failures stay visible);
 //! 3. retry one tensor's upload at most [`OOM_RETRIES`] times after a device
 //!    out-of-memory, evicting the file and pausing before each retry;
-//! 4. nothing else: no thread, no timer and no native call besides
-//!    `posix_fadvise`.
+//! 4. nothing else: no thread and no timer, and no native call besides
+//!    `posix_fadvise` plus `madvise(MADV_DONTNEED)` for a mapped checkpoint.
 //!
 //! A discrete GPU keeps the caller's options and never retries.
+//!
+//! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
+//! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
+//! checkpoint rule 2 unmaps the range first, after the synchronous upload that
+//! read it returned (a copy still reading the pages would read zeros). A
+//! measured load on the 30.26 GiB Xavier kept 12 to 13 GiB of mapped file
+//! pages beside 17 to 19 GiB of device copies and was refused once in two.
 //!
 //! Ownership of a retried attempt: the device buffer of a tensor is allocated
 //! once, before any read of that tensor, so the out-of-memory happens at the
@@ -29,7 +37,8 @@
 
 use std::{cell::Cell, fs::File, time::Duration};
 
-use crate::{EngError, kernels::cuda};
+use super::drop_page_cache;
+use crate::EngError;
 
 /// Device out-of-memory retries per tensor on an integrated GPU. Warm/keep
 /// failed once in two Xavier loads and the rerun passed; the failing request
@@ -37,36 +46,36 @@ use crate::{EngError, kernels::cuda};
 /// a race with reclaim. After the whole-file eviction one retry is the expected
 /// recovery and the second covers a race with other files' cache. More retries
 /// mostly hide real exhaustion. The budget is per tensor, not per load.
-pub(super) const OOM_RETRIES: u32 = 2;
+pub(crate) const OOM_RETRIES: u32 = 2;
 /// Pause before a retry: a fraction of one tensor's upload time (0.2 to 0.6
 /// GiB/s on the Xavier), enough for reclaim to make progress.
-pub(super) const OOM_RETRY_PAUSE: Duration = Duration::from_millis(100);
+pub(crate) const OOM_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LoadPolicy {
+pub(crate) struct LoadPolicy {
     /// Evict the whole model file before admission and after the scale scan.
-    pub(super) evict_file: bool,
+    pub(crate) evict_file: bool,
     /// Drop each tensor's pages after its upload even when the caller passed no file.
-    pub(super) drop_each_tensor: bool,
-    pub(super) oom_retries: u32,
-    pub(super) retry_pause: Duration,
+    pub(crate) drop_each_tensor: bool,
+    pub(crate) oom_retries: u32,
+    pub(crate) retry_pause: Duration,
 }
 
 impl LoadPolicy {
-    pub(super) const DISCRETE: Self = Self {
+    pub(crate) const DISCRETE: Self = Self {
         evict_file: false,
         drop_each_tensor: false,
         oom_retries: 0,
         retry_pause: Duration::ZERO,
     };
-    pub(super) const INTEGRATED: Self = Self {
+    pub(crate) const INTEGRATED: Self = Self {
         evict_file: true,
         drop_each_tensor: true,
         oom_retries: OOM_RETRIES,
         retry_pause: OOM_RETRY_PAUSE,
     };
 
-    pub(super) fn for_device(integrated: bool) -> Self {
+    pub(crate) fn for_device(integrated: bool) -> Self {
         if integrated {
             Self::INTEGRATED
         } else {
@@ -74,7 +83,7 @@ impl LoadPolicy {
         }
     }
 
-    pub(super) fn drop_file<'a>(
+    pub(crate) fn drop_file<'a>(
         &self,
         own: &'a File,
         requested: Option<&'a File>,
@@ -86,20 +95,20 @@ impl LoadPolicy {
 /// True for the one failure the loader retries: `native_error`'s non-terminal
 /// device out-of-memory at the allocate stage. Host chunk failures, "does not
 /// fit", admission and every `Backend` error do not match.
-pub(super) fn is_device_out_of_memory(error: &EngError) -> bool {
+pub(crate) fn is_device_out_of_memory(error: &EngError) -> bool {
     matches!(error, EngError::MemoryPlan(text)
         if text.starts_with("cuda allocate: ") && text.ends_with("(status 2)"))
 }
 
 /// Drops every cached page of `file` (`posix_fadvise` with length 0 reaches
 /// the end of the file).
-pub(super) fn evict_model(file: &File) -> Result<(), EngError> {
-    cuda::drop_page_cache(file, 0, 0)
+pub(crate) fn evict_model(file: &File) -> Result<(), EngError> {
+    drop_page_cache(file, 0, 0)
 }
 
 /// Drops the cached pages of every file of the checkpoint (one file, or each shard of a
 /// split set), then waits `pause`.
-pub(super) fn recover_files(files: &[File], pause: Duration) -> Result<(), EngError> {
+pub(crate) fn recover_files(files: &[File], pause: Duration) -> Result<(), EngError> {
     for file in files {
         evict_model(file)?;
     }
@@ -107,7 +116,7 @@ pub(super) fn recover_files(files: &[File], pause: Duration) -> Result<(), EngEr
     Ok(())
 }
 
-pub(super) fn retry_on_oom<T>(
+pub(crate) fn retry_on_oom<T>(
     policy: &LoadPolicy,
     retries: &Cell<u32>,
     mut attempt: impl FnMut() -> Result<T, EngError>,
@@ -127,7 +136,7 @@ pub(super) fn retry_on_oom<T>(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::{fs, io::Write, path::Path, process::Command};
 
     use super::*;
@@ -146,7 +155,7 @@ pub(super) mod tests {
     }
 
     /// Bytes of `path` in the page cache (`fincore`), or `None` when the tool fails.
-    pub(in crate::family::project::cuda) fn resident_bytes(path: &Path) -> Option<u64> {
+    pub(crate) fn resident_bytes(path: &Path) -> Option<u64> {
         let output = Command::new("fincore")
             .args(["--bytes", "--noheadings", "--output", "RES,SIZE"])
             .arg(path)
@@ -157,6 +166,13 @@ pub(super) mod tests {
         }
         let text = String::from_utf8(output.stdout).ok()?;
         text.split_whitespace().next()?.parse().ok()
+    }
+
+    /// True when the job demands its probes (`INFERENCE_CUDA_REQUIRE_DEVICE`, the convention of
+    /// the device tests): then a test that cannot observe the page cache fails instead of skipping.
+    pub(crate) fn page_cache_probe_required() -> bool {
+        std::env::var("INFERENCE_CUDA_REQUIRE_DEVICE")
+            .is_ok_and(|value| !value.is_empty() && value != "0")
     }
 
     #[test]
@@ -316,13 +332,21 @@ pub(super) mod tests {
         // cannot tell a no-op from a working eviction (tmpfs keeps its pages).
         fs::read(&path).expect("warm");
         if resident_bytes(&path).is_none_or(|bytes| bytes == 0) {
+            assert!(
+                !page_cache_probe_required(),
+                "evict_model_drops_every_page_of_the_file: fincore must show the file cached here"
+            );
             println!(
                 "SKIPPED evict_model_drops_every_page_of_the_file: fincore shows no cached pages"
             );
             return;
         }
-        cuda::drop_page_cache(&file, 0, 0).expect("control drop");
+        drop_page_cache(&file, 0, 0).expect("control drop");
         if resident_bytes(&path) != Some(0) {
+            assert!(
+                !page_cache_probe_required(),
+                "evict_model_drops_every_page_of_the_file: the control drop must evict here"
+            );
             println!(
                 "SKIPPED evict_model_drops_every_page_of_the_file: the filesystem keeps its pages"
             );

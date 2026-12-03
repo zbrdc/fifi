@@ -38,6 +38,7 @@ crate::family::switch_table::switch_table! {
         GroupedChainAttention = "FIFI_INKLING_CUDA_GROUPED_CHAIN_ATTENTION", true;
         GroupedVerify = "FIFI_INKLING_CUDA_GROUPED_VERIFY", false;
         Iq2Gate = "FIFI_INKLING_CUDA_IQ2_GATE", false;
+        LoadPolicy = "FIFI_INKLING_CUDA_LOAD_POLICY", false;
         MultirowControllers = "FIFI_INKLING_CUDA_MULTIROW_CONTROLLERS", true;
         PackedGguf = "FIFI_INKLING_CUDA_PACKED_GGUF", true;
         PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", false;

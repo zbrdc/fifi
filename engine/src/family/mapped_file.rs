@@ -5,14 +5,18 @@
 //! not expect (the GGUF header's end of data), and maps the whole file
 //! PROT_READ, so the CPU expert tier reads experts straight from the OS page
 //! cache with plain faults and DEFAULT advice (a measurement showed that any
-//! madvise hint is harmful; this module never calls madvise). WHY: `memmap2`
+//! madvise hint is harmful at map time; the advices this module gives are
+//! `MADV_WILLNEED` from [`MappedFile::prefetch`] and `MADV_DONTNEED` on a range
+//! after its device upload, under the integrated load policy). WHY: `memmap2`
 //! 0.9.11 marks the file-backed map constructor `unsafe` because another writer
 //! can invalidate the mapped references, and the crate's unsafe-code policy
 //! forbids a safe constructor that silently passes that obligation on; this
 //! file is the ONE place carrying this scoped `allow(unsafe_code)`, it opens
 //! and maps read-only only, recording length and mtime at open and re-checking
-//! them around the map and on demand, and it holds exactly ONE `unsafe` block -
-//! the `Mmap` map call - whose only view out is `AsRef<[u8]>` (a safe
+//! them around the map and on demand, and it holds exactly TWO `unsafe` blocks -
+//! the `Mmap` map call and one `madvise(MADV_DONTNEED)` of a range whose device
+//! upload returned, each under its stated argument - whose only view out is
+//! `AsRef<[u8]>` (a safe
 //! [`MappedRegion`](super::cpu_pool::MappedRegion)), so no pointer leaves.
 //! Residual risk: truncation under a live mapping still faults (SIGBUS) when a
 //! page past the new end is touched, and an in-place overwrite by another
@@ -147,6 +151,79 @@ impl MappedFile {
             bytes.len() as u64,
         )
         .map_err(|error| crate::EngError::Checkpoint(format!("drop mapped expert cache: {error}")))
+    }
+
+    /// Releases from this process the pages of `bytes` (`madvise(MADV_DONTNEED)`). The advice
+    /// of [`Self::drop_cache`] cannot: it leaves a page that a process maps in place. The pages
+    /// stay in the page cache, so a later read faults them back without I/O. The release is
+    /// page-granular: the start is rounded down to a page and the end up, so a page shared with
+    /// a neighbouring range is released too and re-faults on its next read. Every upload that
+    /// read `bytes` must have returned first: a copy still reading them would read zeros.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    pub(crate) fn unmap(&self, bytes: std::ops::Range<usize>) -> Result<(), crate::EngError> {
+        let in_range = bytes.start <= bytes.end && bytes.end <= self.map.len();
+        if !in_range {
+            return Err(crate::EngError::BadRequest(format!(
+                "release of mapped range {bytes:?} outside a file of {} bytes",
+                self.map.len()
+            )));
+        }
+        // SAFETY: the range is checked against the map above. On this read-only MAP_SHARED file
+        // mapping (no private copy, so no write exists to lose) MADV_DONTNEED drops page table
+        // entries only: a live reference keeps its address and re-faults the file's bytes
+        // (immutable by the policy above), so no Rust-level rule is broken. A copy still reading the range would read
+        // zeros; that is the caller's obligation and is stated on this method.
+        unsafe {
+            self.map.unchecked_advise_range(
+                memmap2::UncheckedAdvice::DontNeed,
+                bytes.start,
+                bytes.len(),
+            )
+        }
+        .map_err(|error| {
+            crate::EngError::Checkpoint(format!("release mapped expert pages: {error}"))
+        })
+    }
+
+    /// Rule 2 of the load policy for a mapped checkpoint: drops the pages of `bytes` after
+    /// their upload. A policy that drops each tensor's pages releases them from this mapping
+    /// first; every policy then gives the advice, which is all a discrete GPU's load did before.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    pub(crate) fn drop_uploaded(
+        &self,
+        policy: &crate::kernels::cuda::LoadPolicy,
+        bytes: std::ops::Range<usize>,
+    ) -> Result<(), crate::EngError> {
+        if policy.drop_each_tensor {
+            self.unmap(bytes.clone())?;
+        }
+        self.drop_cache(bytes)
+    }
+
+    /// Rule 1 for a mapped checkpoint: under a policy that evicts the model file, releases the
+    /// whole mapping and drops every page of the file before the uploads start.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    pub(crate) fn evict(
+        &self,
+        policy: &crate::kernels::cuda::LoadPolicy,
+    ) -> Result<(), crate::EngError> {
+        if !policy.evict_file {
+            return Ok(());
+        }
+        self.unmap(0..usize::try_from(self.len).expect("checked at map"))?;
+        crate::kernels::cuda::evict_model(&self.file)
     }
 
     /// Queue page-cache reads against the same inode that demand will access.
@@ -306,5 +383,127 @@ mod tests {
         // The open handle pins the ORIGINAL inode, so nothing checked can move.
         assert_eq!(mapped.check_unchanged(), Ok(()));
         assert_eq!(mapped.as_ref(), expected.as_slice());
+    }
+
+    /// The address range of a `smaps` entry header (`low-high perms ...`); any other line of
+    /// the file, field lines included, is `None`.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    fn vma_bounds(line: &str) -> Option<(usize, usize)> {
+        let (bounds, _) = line.split_once(' ')?;
+        let (low, high) = bounds.split_once('-')?;
+        Some((
+            usize::from_str_radix(low, 16).ok()?,
+            usize::from_str_radix(high, 16).ok()?,
+        ))
+    }
+
+    /// Resident bytes of the mapping behind `bytes`, summed over its entries of `/proc/self/smaps`.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    fn mapped_resident(bytes: &[u8]) -> u64 {
+        let start = bytes.as_ptr() as usize;
+        let end = start + bytes.len();
+        let mut resident = 0;
+        let mut inside = false;
+        for line in fs::read_to_string("/proc/self/smaps")
+            .expect("smaps")
+            .lines()
+        {
+            if let Some((low, high)) = vma_bounds(line) {
+                inside = low < end && start < high;
+            } else if inside {
+                resident += resident_kib(line) * 1024;
+            }
+        }
+        resident
+    }
+
+    /// The `Rss:` field of a `smaps` entry in KiB, 0 for any other line.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    fn resident_kib(line: &str) -> u64 {
+        line.strip_prefix("Rss:")
+            .and_then(|rest| rest.trim().strip_suffix(" kB"))
+            .and_then(|kib| kib.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Rule 2 for a mapped checkpoint, as measured: the advice alone, which was every load's
+    /// only drop, releases nothing that the process maps; under the integrated policy an uploaded
+    /// range leaves the page tables and the page cache, and reads the same bytes again.
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    #[test]
+    fn an_integrated_policy_releases_an_uploaded_range_and_the_advice_alone_keeps_it() {
+        use crate::kernels::cuda::{
+            LoadPolicy,
+            load_policy::tests::{page_cache_probe_required, resident_bytes},
+        };
+
+        let len = 16 << 20;
+        let page_starts = |bytes: &[u8]| bytes.chunks(4096).fold(0u8, |sum, page| sum ^ page[0]);
+        let file = gguf_shaped(len);
+        file.as_file().sync_all().expect("clean pages");
+        let plain = fs::read(file.path()).expect("plain read");
+        let mapped = MappedFile::open(file.path(), len).expect("matching length maps");
+        let sum = page_starts(mapped.as_ref());
+        assert_eq!(
+            sum,
+            page_starts(&plain),
+            "the mapped bytes equal a plain read"
+        );
+        // Control: tmpfs keeps its pages, so there the release cannot be told from a no-op.
+        if resident_bytes(file.path()) != Some(len) {
+            assert!(
+                !page_cache_probe_required(),
+                "an_integrated_policy_releases: fincore must show the file cached here"
+            );
+            println!(
+                "SKIPPED an_integrated_policy_releases: fincore does not show the file cached"
+            );
+            return;
+        }
+        let whole = 0..len as usize;
+        assert_eq!(mapped_resident(mapped.as_ref()), len);
+
+        mapped
+            .drop_uploaded(&LoadPolicy::DISCRETE, whole.clone())
+            .expect("the advice");
+        assert_eq!(mapped_resident(mapped.as_ref()), len, "still mapped");
+        assert_eq!(resident_bytes(file.path()), Some(len), "still cached");
+
+        mapped
+            .drop_uploaded(&LoadPolicy::INTEGRATED, whole.clone())
+            .expect("the release");
+        assert_eq!(mapped_resident(mapped.as_ref()), 0, "unmapped");
+        assert_eq!(resident_bytes(file.path()), Some(0), "evicted");
+        assert_eq!(
+            page_starts(mapped.as_ref()),
+            sum,
+            "the bytes re-fault unchanged"
+        );
+
+        mapped.evict(&LoadPolicy::INTEGRATED).expect("the eviction");
+        assert_eq!(
+            (
+                mapped_resident(mapped.as_ref()),
+                resident_bytes(file.path())
+            ),
+            (0, Some(0))
+        );
+        assert_eq!(page_starts(mapped.as_ref()), sum);
     }
 }

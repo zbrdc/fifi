@@ -1,6 +1,7 @@
 //! Adapt contiguous GGUF expert stacks to the shared expert tier.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -13,8 +14,12 @@ use crate::{
         Residency, auto_fit_gpu_layers_with_headroom, expert_cache_reserve, place_gpu_layers,
         vram_headroom_for_total,
     },
+    family::inkling2::switches::Switch,
     family::mapped_file::MappedFile,
-    kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, PinnedUploader},
+    kernels::cuda::{
+        CudaContext, DeviceBuffer, DeviceRange, LoadPolicy, PinnedUploader, device_is_integrated,
+        retry_on_oom,
+    },
     weights::repack_nvfp4_into,
 };
 
@@ -89,10 +94,37 @@ pub(super) struct ResidentExperts {
     compacted_slots: BTreeMap<u32, Vec<Option<usize>>>,
     /// Per-layer packed geometry and scalar tensor scales for direct compacted GPU dispatch.
     part_meta: BTreeMap<u32, PackedLayerMeta>,
+    /// The load policy of the load that built this (`kernels::cuda::load_policy`); its
+    /// synchronous reloads drop each layer's pages under it.
+    policy: LoadPolicy,
 }
 
 pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
     Ok(vram_headroom_for_total(ctx.memory_info()?.total as u64))
+}
+
+/// The load policy of this load. The opt-in switch arms the rules of the device class
+/// (`LoadPolicy::for_device`); otherwise a load keeps the discrete rules, those of every load
+/// before the policy was shared.
+fn load_policy() -> Result<LoadPolicy, EngError> {
+    Ok(if Switch::LoadPolicy.on() {
+        LoadPolicy::for_device(device_is_integrated()?)
+    } else {
+        LoadPolicy::DISCRETE
+    })
+}
+
+/// Rule 2 of the load policy after a synchronous upload of both stacks of `layer`: drops their
+/// pages of the mapped file.
+fn drop_parts(
+    policy: &LoadPolicy,
+    file: &MappedFile,
+    layer: &ExpertLayer<'_>,
+) -> Result<(), EngError> {
+    for part in &layer.parts {
+        file.drop_uploaded(policy, part.file_range.clone())?;
+    }
+    Ok(())
 }
 
 fn packed_capacity(ctx: &CudaContext, budget: u64) -> Result<u64, EngError> {
@@ -115,6 +147,17 @@ pub(super) struct PackedBudget {
 }
 
 impl ResidentExperts {
+    fn empty(banks: BTreeMap<u32, [Option<Bank>; 2]>, policy: LoadPolicy) -> Self {
+        Self {
+            placement: Residency::default(),
+            banks,
+            whole: BTreeSet::new(),
+            compacted_slots: BTreeMap::new(),
+            part_meta: BTreeMap::new(),
+            policy,
+        }
+    }
+
     pub(super) fn load_nvfp4(
         ctx: &CudaContext,
         experts: u32,
@@ -124,13 +167,7 @@ impl ResidentExperts {
     ) -> Result<Self, EngError> {
         let mut banks = BTreeMap::new();
         let Some(first) = layers.first() else {
-            return Ok(Self {
-                placement: Residency::default(),
-                banks,
-                whole: BTreeSet::new(),
-                compacted_slots: BTreeMap::new(),
-                part_meta: BTreeMap::new(),
-            });
+            return Ok(Self::empty(banks, LoadPolicy::DISCRETE));
         };
         let bytes = layer_bytes(first);
         // A validated Inkling backbone gives every NVFP4 layer the same geometry.
@@ -160,15 +197,16 @@ impl ResidentExperts {
         )?;
         Ok(Self {
             placement,
-            banks,
-            whole: BTreeSet::new(),
-            compacted_slots: BTreeMap::new(),
-            part_meta: BTreeMap::new(),
+            ..Self::empty(banks, LoadPolicy::DISCRETE)
         })
     }
 
     /// Packed tensors can have different sizes in each layer. Allocate both
     /// parts before admitting the layer so driver rounding cannot consume headroom.
+    ///
+    /// Under the load policy an integrated device evicts the whole file first, retries one
+    /// layer's upload after a device out-of-memory, and drops each layer's pages of the file
+    /// once both of its stacks are on the device (`kernels::cuda::load_policy`).
     pub(super) fn load_packed(
         ctx: &CudaContext,
         experts: u32,
@@ -176,13 +214,10 @@ impl ResidentExperts {
         file: &MappedFile,
         budget: PackedBudget,
     ) -> Result<Self, EngError> {
-        let mut residency = Self {
-            placement: Residency::default(),
-            banks: BTreeMap::new(),
-            whole: BTreeSet::new(),
-            compacted_slots: BTreeMap::new(),
-            part_meta: BTreeMap::new(),
-        };
+        let policy = load_policy()?;
+        let mut residency = Self::empty(BTreeMap::new(), policy);
+        file.evict(&policy)?;
+        let retries = Cell::new(0u32);
         let reserve = if budget.cache != Some(0) {
             let capacity = packed_capacity(ctx, budget.total)?;
             expert_cache_reserve(layers.iter().map(layer_bytes).sum(), capacity, budget.cache)
@@ -203,16 +238,25 @@ impl ResidentExperts {
                 continue;
             }
             let [gate, down] = &layer.parts;
-            let w13 = ctx.allocate(gate.bytes.len())?;
-            let w2 = ctx.allocate(down.bytes.len())?;
-            if (ctx.memory_info()?.free as u64) < headroom + reserve {
+            let upload = || -> Result<Option<[DeviceBuffer; 2]>, EngError> {
+                let w13 = ctx.allocate(gate.bytes.len())?;
+                let w2 = ctx.allocate(down.bytes.len())?;
+                if (ctx.memory_info()?.free as u64) < headroom + reserve {
+                    return Ok(None);
+                }
+                ctx.upload_at(&w13, 0, gate.bytes)?;
+                ctx.upload_at(&w2, 0, down.bytes)?;
+                Ok(Some([w13, w2]))
+            };
+            let recover = || -> Result<(), EngError> {
+                file.evict(&policy)?;
+                std::thread::sleep(policy.retry_pause);
+                Ok(())
+            };
+            let Some([w13, w2]) = retry_on_oom(&policy, &retries, upload, recover)? else {
                 continue;
-            }
-            for (bank, part) in [(&w13, gate.bytes), (&w2, down.bytes)] {
-                ctx.upload_at(bank, 0, part)?;
-            }
-            file.drop_cache(gate.file_range.clone())?;
-            file.drop_cache(down.file_range.clone())?;
+            };
+            drop_parts(&policy, file, layer)?;
             residency.banks.insert(
                 layer.layer,
                 [Some(Bank::Original(w13)), Some(Bank::Original(w2))],
@@ -229,6 +273,12 @@ impl ResidentExperts {
                     .mark_expert(layer.layer, expert, experts);
             }
             remaining -= bytes;
+        }
+        if retries.get() > 0 {
+            eprintln!(
+                "Inkling GGUF load: {} layer-upload retries after a device out-of-memory",
+                retries.get()
+            );
         }
         Ok(residency)
     }
@@ -321,10 +371,8 @@ impl ResidentExperts {
         w2: DeviceBuffer,
         drop_page_cache: bool,
     ) -> Result<(), EngError> {
-        let [gate, down] = &layer.parts;
         if drop_page_cache {
-            file.drop_cache(gate.file_range.clone())?;
-            file.drop_cache(down.file_range.clone())?;
+            drop_parts(&self.policy, file, layer)?;
         }
         self.compacted_slots.remove(&layer.layer);
         self.banks.insert(
@@ -452,8 +500,7 @@ impl ResidentExperts {
                     ctx.upload_at(&new_g, dst_slot * strides[0], g_src)?;
                     ctx.upload_at(&new_d, dst_slot * strides[1], d_src)?;
                 }
-                file.drop_cache(gate.file_range.clone())?;
-                file.drop_cache(down.file_range.clone())?;
+                drop_parts(&self.policy, file, layer)?;
                 [new_g, new_d]
             }
         };
@@ -1045,6 +1092,7 @@ mod compaction_tests {
             whole: BTreeSet::new(),
             compacted_slots,
             part_meta,
+            policy: super::LoadPolicy::DISCRETE,
         };
         let bytes_before = resident.bytes();
         assert!(resident.is_compacted(layer));
