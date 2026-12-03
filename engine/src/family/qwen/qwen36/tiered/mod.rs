@@ -188,12 +188,13 @@ mod tests {
     }
 
     #[test]
-    fn the_module_has_exactly_one_unsafe_block_and_the_other_tiered_modules_have_none() {
+    fn the_module_has_exactly_two_unsafe_blocks_and_the_other_tiered_modules_have_none() {
         let this_file = include_str!("../../../mapped_file.rs");
         let production = this_file.split("mod tests").next().unwrap_or_default();
         // Assembled at run time so this source omits the literal it counts.
         let needle: String = ["uns", "afe", " {"].concat();
-        assert_eq!(production.matches(&needle).count(), 1);
+        // The map call and the release of an uploaded range: the module's docs name both.
+        assert_eq!(production.matches(&needle).count(), 2);
         for source in [
             include_str!("mod.rs"),
             include_str!("policy.rs"),
