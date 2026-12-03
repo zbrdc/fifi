@@ -19,10 +19,12 @@
 //! the machine: `$XDG_RUNTIME_DIR/enginesrv-host-ledger`, else the temp directory. A lane sets
 //! its own `TMPDIR`, so the runtime directory is preferred; a worker inherits its front's
 //! environment and resolves the same directory by the same rule. Creating and removing a file
-//! are atomic, so no reader parses a half-written promise and no lock is taken. A dead pid's
-//! file is ignored and removed by the next reader, so a crashed or exited process leaves no
-//! stale promise. The window's largest admitted figure stands for the plan because the plan's
-//! parts are admitted again inside it.
+//! are atomic, so no reader parses a half-written promise. The admission itself (inspect the
+//! other promises, decide, publish this one) runs under one advisory lock per shared directory
+//! ([`HostLedger::admission`]), so two processes that admit against room for one pass one of
+//! them however close together they admit. A dead pid's file is ignored and removed by the
+//! next reader, so a crashed or exited process leaves no stale promise. The window's largest
+//! admitted figure stands for the plan because the plan's parts are admitted again inside it.
 //!
 //! `FIFI_HOST_LEDGER` is the tri-state switch, `env_override.unwrap_or(qualified_default)` with
 //! `qualified_default = false` until the two-load race is qualified on a device host: `1` on,
@@ -38,6 +40,9 @@ use std::sync::{Arc, OnceLock};
 
 /// The environment name of the switch.
 pub(crate) const HOST_LEDGER_VAR: &str = "FIFI_HOST_LEDGER";
+
+/// The lock file of the shared directory: not a pid, so no reader counts it as a promise.
+const LOCK_FILE: &str = ".lock";
 
 /// The ledger of one process: the directory every enginesrv process of the user shares, and
 /// this process's pid, which names its own file.
@@ -148,6 +153,41 @@ impl HostLedger {
 
     fn file_of(&self, pid: u32) -> PathBuf {
         self.directory.join(pid.to_string())
+    }
+
+    /// Runs one admission with the ledger lock held: the inspection of the other processes'
+    /// promises, the decision and the publication of this process's promise are one step
+    /// across every enginesrv process of the host. The lock is an advisory `flock` on the
+    /// shared directory's lock file; the kernel releases it when the process exits, so a killed
+    /// process leaves no lock behind. Without a ledger (the switch off), or when the lock cannot
+    /// be taken, the admission runs as it would without a ledger: the ledger holds no authority,
+    /// and the OS floor stays the guard.
+    pub(crate) fn admission<T>(admit: impl FnOnce() -> T) -> T {
+        let Some(ledger) = Self::here() else {
+            return admit();
+        };
+        let Some(_lock) = ledger.lock() else {
+            return admit();
+        };
+        admit()
+    }
+
+    /// The exclusive ledger lock, blocking until it is free; `None` when it cannot be taken.
+    fn lock(&self) -> Option<std::fs::File> {
+        std::fs::create_dir_all(&self.directory).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.directory.join(LOCK_FILE))
+            .ok()?;
+        loop {
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+                Ok(()) => return Some(file),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+            }
+        }
     }
 
     fn open_window(&self) {

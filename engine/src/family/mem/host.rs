@@ -343,7 +343,7 @@ impl HostFacts {
         allow(dead_code, reason = "the refusals are pinned by this module's tests")
     )]
     pub(crate) fn admit_payload(&self, required: u64, what: &str) -> Result<(), EngError> {
-        self.admit_within(required, what, self.payload_spare())
+        self.admit_within(required, what, self.payload_spare_unreserved())
     }
 
     /// The admission check for bytes that already include the process's own terms (a plan that
@@ -355,25 +355,40 @@ impl HostFacts {
         allow(dead_code, reason = "the refusals are pinned by this module's tests")
     )]
     pub(crate) fn admit_process_bytes(&self, required: u64, what: &str) -> Result<(), EngError> {
-        self.admit_within(required, what, self.spare())
+        self.admit_within(required, what, self.spare_unreserved())
     }
 
-    fn admit_within(&self, required: u64, what: &str, spare: u64) -> Result<(), EngError> {
-        let available = self.budget();
-        if spare == 0 || required > spare {
-            let promised = self.others_promised.min(available.saturating_sub(spare));
-            let and_promised = if promised == 0 {
-                String::new()
-            } else {
-                format!(" and {promised} bytes promised to other loading engines")
-            };
-            return Err(EngError::MemoryPlan(format!(
-                "{what} needs {required} bytes plus {} bytes for the OS floor{and_promised}. Available host/cgroup budget: {available} bytes.",
-                available.saturating_sub(spare) - promised
-            )));
-        }
-        super::host_ledger::HostLedger::record(required, what);
-        Ok(())
+    /// The one admission check, under the ledger lock: the other processes' promises are read
+    /// again there, since the facts were read before this decision, and a promise published in
+    /// between is charged here. The snapshot's own figure stays charged as well: its
+    /// `MemAvailable` predates any allocation a since-withdrawn promise stood for.
+    fn admit_within(
+        &self,
+        required: u64,
+        what: &str,
+        spare_unreserved: u64,
+    ) -> Result<(), EngError> {
+        super::host_ledger::HostLedger::admission(|| {
+            let promised_others = self
+                .others_promised
+                .max(super::host_ledger::HostLedger::others_promised_bytes());
+            let spare = spare_unreserved.saturating_sub(promised_others);
+            let available = self.budget();
+            if spare == 0 || required > spare {
+                let promised = promised_others.min(available.saturating_sub(spare));
+                let and_promised = if promised == 0 {
+                    String::new()
+                } else {
+                    format!(" and {promised} bytes promised to other loading engines")
+                };
+                return Err(EngError::MemoryPlan(format!(
+                    "{what} needs {required} bytes plus {} bytes for the OS floor{and_promised}. Available host/cgroup budget: {available} bytes.",
+                    available.saturating_sub(spare) - promised
+                )));
+            }
+            super::host_ledger::HostLedger::record(required, what);
+            Ok(())
+        })
     }
 }
 
@@ -1771,5 +1786,259 @@ mod tests {
         assert!(sixteen.admit(LABEL, 12 * GIB).is_ok());
         assert!(sixteen.admit(LABEL, 12 * GIB + 1).is_err());
         assert!(sixteen.provenance_note().contains("unified memory"));
+    }
+
+    // --- The ledger across processes ---------------------------------------------
+
+    const LEDGER_CHILD: &str =
+        "family::mem::host::tests::ledger_child_waits_at_the_barrier_then_admits";
+
+    /// The child of the tests below: the parent spawns this test binary with `--ignored
+    /// --exact` on this name and `FIFI_LEDGER_CHILD=<role>`. The child opens its load window,
+    /// reports `LEDGER:ready`, blocks on stdin until the parent releases it, then reads
+    /// controlled host facts (as a plan reads them at its admission) and admits
+    /// `FIFI_LEDGER_CHILD_NEED` bytes: `LEDGER:admitted` or `LEDGER:refused`. The role `hold`
+    /// stays inside the window afterwards. The window closes as `start_one` closes it, on the
+    /// success and the failure path alike.
+    #[test]
+    #[ignore = "the child role of the cross-process ledger tests; the parent spawns it"]
+    fn ledger_child_waits_at_the_barrier_then_admits() {
+        let Ok(role) = std::env::var("FIFI_LEDGER_CHILD") else {
+            return;
+        };
+        let need: u64 = std::env::var("FIFI_LEDGER_CHILD_NEED")
+            .expect("the parent sets the need")
+            .parse()
+            .expect("a figure");
+        // A 32 GiB host with room for one plan and a half: one admission passes, a second one
+        // against the first's promise does not.
+        let total = 32u64 << 30;
+        let mem_available = crate::family::mem::os_floor_of(total) + need + need / 2;
+        let (_root, _proc, cgroup, _) = namespace_root("max\n", "memory\n");
+        let proc = tempfile::tempdir().unwrap();
+        let proc_dir = proc.path().canonicalize().unwrap();
+        std::fs::create_dir(proc_dir.join("self")).unwrap();
+        std::fs::write(
+            proc_dir.join("meminfo"),
+            format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                total / 1024,
+                mem_available / 1024
+            ),
+        )
+        .unwrap();
+        std::fs::write(proc_dir.join("self/cgroup"), "0::/\n").unwrap();
+        std::fs::write(
+            proc_dir.join("self/mountinfo"),
+            format!("36 29 0:33 / {} rw - cgroup2 cgroup rw\n", cgroup.display()),
+        )
+        .unwrap();
+
+        crate::family::mem::HostLedger::begin_load();
+        let mut stdin = std::io::stdin().lock();
+        println!("LEDGER:ready");
+        let mut release = [0u8];
+        std::io::Read::read_exact(&mut stdin, &mut release).expect("the parent's release");
+        let facts = HostFacts::read_in(LABEL, ROOT_LABEL, &proc_dir, &cgroup, std::process::id())
+            .expect("controlled facts");
+        let admitted = facts.admit_payload(need, "the child plan").is_ok();
+        println!("LEDGER:{}", if admitted { "admitted" } else { "refused" });
+        if role == "hold" {
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut stdin, &mut line);
+        }
+        crate::family::mem::HostLedger::end_load();
+    }
+
+    /// One spawned child at the barrier: its stdin is the release, its stdout carries the
+    /// `LEDGER:` lines.
+    struct BarrierChild {
+        child: std::process::Child,
+        pid: u32,
+        stdout: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    impl BarrierChild {
+        fn spawn(runtime: &std::path::Path, ledger: &str, role: &str, need: u64) -> Self {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        LEDGER_CHILD,
+                        "--test-threads",
+                        "1",
+                        "--nocapture",
+                    ])
+                    .env("FIFI_LEDGER_CHILD", role)
+                    .env("FIFI_LEDGER_CHILD_NEED", need.to_string())
+                    .env(crate::family::mem::host_ledger::HOST_LEDGER_VAR, ledger)
+                    .env("XDG_RUNTIME_DIR", runtime)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::inherit())
+                    .spawn()
+                    .expect("spawn the ledger child");
+            let pid = child.id();
+            let stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+            Self { child, pid, stdout }
+        }
+
+        /// The next `LEDGER:` line: `ready`, `admitted` or `refused`.
+        fn line(&mut self) -> String {
+            use std::io::BufRead;
+            loop {
+                let mut line = String::new();
+                let read = self
+                    .stdout
+                    .read_line(&mut line)
+                    .expect("the child's stdout");
+                assert!(read > 0, "child {} closed its stdout first", self.pid);
+                if let Some((_, word)) = line.split_once("LEDGER:") {
+                    return word.trim().to_string();
+                }
+            }
+        }
+
+        fn release(&mut self) {
+            use std::io::Write;
+            self.child
+                .stdin
+                .as_mut()
+                .expect("piped stdin")
+                .write_all(b"g")
+                .expect("the release");
+        }
+
+        /// Ends the `hold` role's window after the outcome was read.
+        fn end_hold(&mut self) {
+            use std::io::Write;
+            self.child
+                .stdin
+                .as_mut()
+                .expect("piped stdin")
+                .write_all(b"\n")
+                .expect("the end of the hold");
+        }
+
+        fn finish(&mut self) {
+            let status = self.child.wait().expect("the child exits");
+            assert!(
+                status.success(),
+                "ledger child {} exited {status}",
+                self.pid
+            );
+        }
+    }
+
+    /// The promise files (the entries named by a pid) left under the runtime directory.
+    fn promise_files(runtime: &std::path::Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(runtime.join("enginesrv-host-ledger")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.parse::<u32>().is_ok())
+            .collect()
+    }
+
+    /// `count` children at one barrier: every one reports `ready` (its window open) before any
+    /// is released, and all are released back to back. Each keeps its window open, as a load
+    /// does, until the parent has read every outcome. Their outcomes, in spawn order, and the
+    /// runtime directory they shared.
+    fn simultaneous_admissions(
+        count: usize,
+        ledger: &str,
+        need: u64,
+    ) -> (Vec<String>, tempfile::TempDir) {
+        let runtime = tempfile::tempdir().unwrap();
+        let mut children: Vec<BarrierChild> = (0..count)
+            .map(|_| BarrierChild::spawn(runtime.path(), ledger, "hold", need))
+            .collect();
+        for child in &mut children {
+            assert_eq!(child.line(), "ready");
+        }
+        for child in &mut children {
+            child.release();
+        }
+        let outcomes = children.iter_mut().map(BarrierChild::line).collect();
+        for child in &mut children {
+            child.end_hold();
+            child.finish();
+        }
+        (outcomes, runtime)
+    }
+
+    /// Inspect, decision and publication of a host admission are one step across the enginesrv
+    /// processes of the host: two processes that admit against room for one, released at one
+    /// barrier, pass exactly one of them in every round. The children close their windows as
+    /// `start_one` does, so no promise file survives a round.
+    #[test]
+    fn simultaneous_admissions_across_processes_admit_exactly_one() {
+        const NEED: u64 = 4 << 30;
+        const ROUNDS: usize = 150;
+        let mut wrong = Vec::new();
+        for round in 0..ROUNDS {
+            let (outcomes, runtime) = simultaneous_admissions(2, "1", NEED);
+            let admitted = outcomes.iter().filter(|o| *o == "admitted").count();
+            if admitted != 1 {
+                wrong.push((round, outcomes.clone()));
+            }
+            assert!(
+                promise_files(runtime.path()).is_empty(),
+                "round {round}: promise files survived the children: {:?}",
+                promise_files(runtime.path())
+            );
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {ROUNDS} rounds did not admit exactly one process: {wrong:?}",
+            wrong.len()
+        );
+    }
+
+    /// The control: with the ledger off, the same barrier admits both processes in every round,
+    /// so the test above fails on a race and not on a harness that cannot let two through.
+    #[test]
+    fn with_the_ledger_off_simultaneous_admissions_admit_both() {
+        const NEED: u64 = 4 << 30;
+        for round in 0..20 {
+            let (outcomes, runtime) = simultaneous_admissions(2, "0", NEED);
+            assert_eq!(outcomes, ["admitted", "admitted"], "round {round}");
+            assert!(promise_files(runtime.path()).is_empty(), "round {round}");
+        }
+    }
+
+    /// A process killed inside its window cannot withdraw its promise: the file stays, the next
+    /// process's inspection ignores it (the pid is dead), removes it, and admits on the room that
+    /// is really free.
+    #[test]
+    fn a_killed_process_leaves_a_stale_promise_the_next_reader_removes() {
+        const NEED: u64 = 4 << 30;
+        let runtime = tempfile::tempdir().unwrap();
+        let mut killed = BarrierChild::spawn(runtime.path(), "1", "hold", NEED);
+        assert_eq!(killed.line(), "ready");
+        killed.release();
+        assert_eq!(killed.line(), "admitted");
+        let stale = runtime
+            .path()
+            .join("enginesrv-host-ledger")
+            .join(killed.pid.to_string());
+        assert!(stale.exists(), "the child promised inside its window");
+        killed.child.kill().expect("SIGKILL");
+        killed.child.wait().expect("reaped");
+        assert!(stale.exists(), "a killed process leaves its promise file");
+        let mut next = BarrierChild::spawn(runtime.path(), "1", "admit", NEED);
+        assert_eq!(next.line(), "ready");
+        next.release();
+        assert_eq!(
+            next.line(),
+            "admitted",
+            "a dead pid's promise is not charged"
+        );
+        next.finish();
+        assert!(!stale.exists(), "the next reader removed the stale promise");
+        assert!(promise_files(runtime.path()).is_empty());
     }
 }
