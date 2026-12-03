@@ -8,15 +8,17 @@ use std::{fs, io::Write, path::Path};
 
 use super::CpuForward;
 use crate::EngError;
+use crate::family::session::TokenStepper;
 use crate::family::step::walk::{self, ChunkStep, HeadRows};
 
 /// The positions decoded one row at a time after the pieces; their logits depend on every
 /// earlier position's state, so they compare the pieces' state with the one-row walk's.
 const DECODE_ROWS: usize = 128;
 
-/// The production CUDA stepper as the shared walk sees it. The dispatch is `feed_rows`': a
-/// piece of more than one row takes the grouped prefill when it is supported, one row takes
-/// the decode path. The served piece reads no head; this reads the decode rows'.
+/// The production CUDA stepper as the shared walk sees it. The dispatch is production's:
+/// `feed_rows` and `logits` of its `TokenStepper`, so a piece of more than one row takes the
+/// grouped prefill when it is supported (the unified Walk or the family's own path, by switch)
+/// and one row takes the decode path. The served piece reads no head; this reads the decode rows'.
 struct Stepper<'a> {
     model: &'a mut CpuForward,
     /// The piece under test, which the walk cuts.
@@ -45,13 +47,14 @@ impl ChunkStep for Stepper<'_> {
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         assert_eq!(self.model.position, pos0, "the state holds other positions");
         if tokens.len() > 1 && self.model.supports_grouped_prefill() {
-            return self.run_grouped(tokens);
+            self.rows.clear();
+            return self.model.feed_rows(tokens);
         }
         let rows = tokens
             .iter()
-            .map(|&t| self.model.token(t, true))
+            .map(|&t| self.model.logits(t))
             .collect::<Result<Vec<_>, EngError>>()?;
-        self.rows = rows.into_iter().flatten().collect();
+        self.rows = rows;
         Ok(())
     }
 
@@ -65,35 +68,22 @@ impl ChunkStep for Stepper<'_> {
 }
 
 impl Stepper<'_> {
-    /// The preamble of `prefill_grouped`, then the piece's rows with their head inputs.
-    fn run_grouped(&mut self, tokens: &[u32]) -> Result<(), EngError> {
-        let model = &mut *self.model;
-        model.materialize_token_rows()?;
-        model.prepare_prefill_residency(tokens.len())?;
-        model.window = None;
-        model.failed = true;
-        let mut state = std::mem::take(&mut model.state);
-        let rows = model.run_grouped_rows(&mut state, tokens, false)?;
-        let logits = rows
-            .into_iter()
-            .map(|row| {
-                let row = model.finish_row(&row.stream, row.taps, true)?;
-                model.logits_for_head(row.head_input.as_deref().expect("head input collected"))
-            })
-            .collect::<Result<Vec<_>, EngError>>()?;
-        model.state = state;
-        model.position += tokens.len();
-        model.failed = false;
-        self.rows = logits;
-        Ok(())
-    }
-
     /// The stream in this stepper's pieces, cut as the walk cuts them, without reading a head.
     fn run_pieces(&mut self, tokens: &[u32]) -> Result<(), EngError> {
         for (i, piece) in tokens.chunks(self.piece).enumerate() {
             self.run_chunk(piece, i * self.piece)?;
         }
         Ok(())
+    }
+}
+
+/// Prints the engine's phase profile (`FIFI_INKLING_CUDA_PROFILE`) of the work since the last
+/// report: host wall time and calls per work kind, as JSON. Prints nothing with the switch off.
+fn report_profile(stepper: &mut Stepper<'_>, piece: usize, part: &str) {
+    if let Some(profile) = stepper.model.phase_profile.as_mut()
+        && let Some(receipt) = profile.take_receipt(true)
+    {
+        eprintln!("FIFI_INKLING_PROFILE {piece} {part}: {receipt}");
     }
 }
 
@@ -155,10 +145,12 @@ fn card_runs_the_lineage_in_pieces() {
         };
         stepper.run_pieces(&ids[..start]).unwrap();
         let pieced = std::time::Instant::now();
+        report_profile(&mut stepper, piece, "pieces");
         // The tail decodes one row at a time, whatever the pieces were.
         stepper.piece = 1;
         let logits = walk::feed(&mut stepper, &ids[start..], start, HeadRows::All).unwrap();
         let decoded = std::time::Instant::now();
+        report_profile(&mut stepper, piece, "decode");
         assert_eq!(logits.len(), count - start);
         let mut file = fs::File::create(format!("{out}.k{piece}")).unwrap();
         for row in &logits {
