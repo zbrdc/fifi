@@ -23,7 +23,8 @@
 //! Which of the two a load gets is the device class's answer (`for_device`), or, under the
 //! Inkling-2 switch's `auto` value, the host's: the discrete rules while the stock procedure's
 //! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits the
-//! host's memory at the load (`HostFacts::spare` and the OS floor it keeps back), the integrated
+//! host's memory at the load (`HostFacts::spare` and the bytes it keeps back: the OS floor while
+//! the host is the binding limit), the integrated
 //! rules once it does not ([`LoadRequirement`]). The rule reads figures their owners already
 //! hold and keeps none of its own; a load that cannot read them takes the integrated rules and
 //! says so ([`resolve`]).
