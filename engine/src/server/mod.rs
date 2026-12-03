@@ -40,6 +40,7 @@ mod route_trace;
 mod router;
 pub(crate) mod run;
 mod sampler_trace;
+mod self_correct;
 mod slo_api;
 mod sse;
 mod state;

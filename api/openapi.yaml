@@ -738,7 +738,12 @@ components:
           minimum: 1
           description: >-
             The server lowers it when the prompt plus max_tokens would pass
-            the context limit of the engine.
+            the context limit of the engine. With the experimental
+            `FIFI_RAON_SELF_CORRECT` switch enabled for a `raon1` model, a
+            non-streaming reply that failed an observable check is rerun on the
+            same conversation: the response is the rerun's reply and
+            `usage.completion_tokens` can reach max_tokens plus
+            min(4096, max_tokens).
         stream:
           type: boolean
           default: false

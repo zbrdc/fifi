@@ -43,7 +43,7 @@ pub(crate) struct RequestedSampling {
     pub(crate) logprobs_top_k: Option<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ChatInput {
     pub(crate) model: Option<String>,
     pub(crate) engine: Option<String>,

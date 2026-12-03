@@ -70,6 +70,8 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
     let bytes = read_body(body).await?;
     let input = parse_chat(&bytes)?;
     let stream = input.stream;
+    // Read before the first pass: the Raon self-correction switch resolves the serving engine.
+    let correct = super::self_correct::armed(state, &input).then(|| input.clone());
     let mut submitted =
         submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
     if stream {
@@ -86,7 +88,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         ));
     }
     let collected = try_join_all(submitted.choices.iter_mut().map(collect_with_logprobs)).await;
-    let results = match collected {
+    let mut results = match collected {
         Ok(done) => done,
         Err(error) => {
             let partial = submitted
@@ -96,6 +98,13 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
             return Ok(error.into_response_with_usage(&partial));
         }
     };
+    if let Some(input) = correct
+        && let Some((head, repaired)) =
+            super::self_correct::apply(state, &tenant, &input, &results[0]).await
+    {
+        submitted.head = head;
+        results = vec![repaired];
+    }
     let prompt_tokens = results.first().map_or(0, |(_, _, u, _)| u.prompt_tokens());
     let reused_tokens = results.first().map_or(0, |(_, _, u, _)| u.reused_tokens());
     let total_completion = results.iter().fold(0u32, |acc, (_, _, u, _)| {
@@ -135,7 +144,7 @@ pub(crate) async fn submit_for_tenant(
     })
 }
 
-async fn submit_many_for_tenant(
+pub(super) async fn submit_many_for_tenant(
     state: &AppState,
     input: ChatInput,
     method: &'static str,
