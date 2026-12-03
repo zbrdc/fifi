@@ -75,7 +75,7 @@ pub(crate) fn read(name: &str, value: Option<std::ffi::OsString>, default: bool)
         Some("auto") => default,
         _ => {
             eprintln!(
-                "{name} takes 0 or 1; keeping the default ({})",
+                "{name} takes 0, 1 or auto; keeping the default ({})",
                 u8::from(default)
             );
             default

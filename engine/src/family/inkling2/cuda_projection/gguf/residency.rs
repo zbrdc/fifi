@@ -18,7 +18,7 @@ use crate::{
     family::mapped_file::MappedFile,
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, LoadPolicy, LoadRequirement, PinnedUploader,
-        device_is_integrated, retry_on_oom,
+        device_is_integrated, resolve, retry_on_oom,
     },
     weights::repack_nvfp4_into,
 };
@@ -117,59 +117,45 @@ fn host_figures() -> Result<(u64, u64), EngError> {
 /// name and every value other than `1` and `auto` keep the discrete rules, those of every load
 /// before the policy was shared, and read and print nothing. `1` arms the rules of the device
 /// class (`LoadPolicy::for_device`); `auto` lets the host's figures choose
-/// (`LoadRequirement::select`). On an integrated device those figures are printed with the
-/// choice, so a forced arm shows what the host would have selected.
+/// (`LoadRequirement::select`), or takes the integrated rules when the host's figures cannot be
+/// read. On an integrated device those figures are printed with the choice, so a forced arm
+/// shows what the host would have selected; an unreadable host fails no load.
 fn load_policy(
     ctx: &CudaContext,
     planned_device_bytes: u64,
     file_bytes: u64,
 ) -> Result<(LoadPolicy, bool), EngError> {
-    let forced = Switch::LoadPolicy.on();
+    // `on()` reads an `auto` name as the default: that name is never forced.
+    let forced = Switch::LoadPolicy.on() && !Switch::LoadPolicy.automatic();
     if !forced && !Switch::LoadPolicy.automatic() {
         return Ok((LoadPolicy::DISCRETE, false));
     }
     if !device_is_integrated()? {
-        return Ok((LoadPolicy::for_device(false), true));
+        return Ok((LoadPolicy::for_device(false), false));
     }
-    let (host_spare, host_window) = host_figures()?;
-    let requirement = LoadRequirement {
-        planned_device_bytes,
-        file_bytes,
-        reserve_bytes: device_headroom(ctx)?,
-        host_spare,
-        host_window,
+    let label = "Inkling GGUF load policy";
+    let requirement = match host_figures() {
+        Ok((host_spare, host_window)) => Some(LoadRequirement {
+            planned_device_bytes,
+            file_bytes,
+            reserve_bytes: device_headroom(ctx)?,
+            host_spare,
+            host_window,
+        }),
+        Err(error) => {
+            eprintln!(
+                "{label}: the host's figures are unreadable ({error:?}); taking the \
+                 integrated rules"
+            );
+            None
+        }
     };
-    let by_host = requirement.select();
-    let (policy, source) = if forced {
-        (LoadPolicy::for_device(true), "the switch")
-    } else {
-        (by_host, "the host")
-    };
-    eprintln!(
-        "Inkling GGUF load policy: {} rules by {}; the host selects the {} rules; stock peak {} \
-         bytes (expert plan {}, file {}, reserve {}) against a host window of {} bytes \
-         (a host spare of {} bytes)",
-        rules_name(policy),
-        source,
-        rules_name(by_host),
-        requirement
-            .stock_peak_bytes()
-            .map_or_else(|| "beyond u64".to_owned(), |peak| peak.to_string()),
-        requirement.planned_device_bytes,
-        requirement.file_bytes,
-        requirement.reserve_bytes,
-        requirement.host_window,
-        requirement.host_spare,
-    );
+    let policy = resolve(forced, requirement.as_ref().map(LoadRequirement::select));
+    let source = if forced { "the switch" } else { "the host" };
+    if let Some(requirement) = &requirement {
+        eprintln!("{}", requirement.selection_line(label, policy, source));
+    }
     Ok((policy, true))
-}
-
-fn rules_name(policy: LoadPolicy) -> &'static str {
-    if policy == LoadPolicy::DISCRETE {
-        "discrete"
-    } else {
-        "integrated"
-    }
 }
 
 /// Rule 2 of the load policy after a synchronous upload of both stacks of `layer`: drops their
@@ -351,7 +337,7 @@ impl ResidentExperts {
                 residency.whole.len(),
                 layers.len(),
                 resident_bytes,
-                rules_name(policy),
+                policy.name(),
             );
         }
         Ok(residency)

@@ -25,7 +25,8 @@
 //! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits the
 //! host's memory at the load (`HostFacts::spare` and the OS floor it keeps back), the integrated
 //! rules once it does not ([`LoadRequirement`]). The rule reads figures their owners already
-//! hold and keeps none of its own.
+//! hold and keeps none of its own; a load that cannot read them takes the integrated rules and
+//! says so ([`resolve`]).
 //!
 //! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
 //! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
@@ -91,6 +92,15 @@ impl LoadPolicy {
         }
     }
 
+    /// The rules' name as the loads print and record it.
+    pub(crate) fn name(self) -> &'static str {
+        if self == Self::DISCRETE {
+            "discrete"
+        } else {
+            "integrated"
+        }
+    }
+
     pub(crate) fn drop_file<'a>(
         &self,
         own: &'a File,
@@ -121,10 +131,12 @@ pub(crate) struct LoadRequirement {
     /// and the bytes the floor keeps from a plan. The stock procedure keeps every file page it
     /// reads beside the copies it uploads until reclaim takes the pages, and on the unified pool
     /// the pages and the copies are one memory: its peak is measured against the whole of it.
-    /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total)
-    /// found the stock load accepted with every layer full in every cell where this peak fit the
-    /// window, though it spent the reserve in four of those seven cells, and no stock load keeping
-    /// the reserve where the peak did not fit.
+    /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total; three
+    /// of its cells were re-run under this rule) found every stock load accepted at its first
+    /// attempt with every layer full in the seven cell runs where this peak fit the window, though
+    /// it spent the reserve in four of them (one in the sweep, the three re-runs), and none keeping
+    /// the reserve where the peak did not fit: there four were refused, two ended with fewer
+    /// layers and seven kept every layer full beside a spent reserve.
     pub(crate) host_window: u64,
 }
 
@@ -151,9 +163,39 @@ impl LoadRequirement {
             LoadPolicy::INTEGRATED
         }
     }
+
+    /// The line that records a selection made from these figures: the rules of the load and what
+    /// made them, the host's own selection, then the figures. `label` names the load.
+    pub(crate) fn selection_line(&self, label: &str, chosen: LoadPolicy, source: &str) -> String {
+        format!(
+            "{}: {} rules by {}; the host selects the {} rules; stock peak {} bytes (expert plan \
+             {}, file {}, reserve {}) against a host window of {} bytes (a host spare of {} bytes)",
+            label,
+            chosen.name(),
+            source,
+            self.select().name(),
+            self.stock_peak_bytes()
+                .map_or_else(|| "beyond u64".to_owned(), |peak| peak.to_string()),
+            self.planned_device_bytes,
+            self.file_bytes,
+            self.reserve_bytes,
+            self.host_window,
+            self.host_spare,
+        )
+    }
 }
 
-/// True for the one failure the loader retries: `native_error`'s non-terminal
+/// The rules of an integrated device for a load that records its choice: a forced load takes
+/// those of its device class; an `auto` load takes the host's selection from figures it could
+/// read, and the integrated rules when it could not (in the sweep they never did worse than the
+/// stock procedure, and without the host's figures nothing says the stock one fits).
+pub(crate) fn resolve(forced: bool, by_host: Option<LoadPolicy>) -> LoadPolicy {
+    if forced {
+        LoadPolicy::for_device(true)
+    } else {
+        by_host.unwrap_or(LoadPolicy::INTEGRATED)
+    }
+}
 /// device out-of-memory at the allocate stage. Host chunk failures, "does not
 /// fit", admission and every `Backend` error do not match.
 pub(crate) fn is_device_out_of_memory(error: &EngError) -> bool {
@@ -440,14 +482,47 @@ pub(crate) mod tests {
         };
         assert_eq!(q4_k_xl.select(), LoadPolicy::INTEGRATED);
         // The rule reads what the host has, not the device's total: the same load under less
-        // moves across. One GiB less than the peak is the sweep's cell at 36 %, where the stock
-        // load spent the reserve: the copies and the pages fit, the reserve did not.
+        // moves across. One GiB less than the peak is a cell past the boundary: the copies and
+        // the pages would fit the load's memory, the reserve is the part that does not.
         let pressured = LoadRequirement {
             host_spare: 17 * GIB,
             host_window: 22 * GIB,
             ..iq3_s
         };
         assert_eq!(pressured.select(), LoadPolicy::INTEGRATED);
+    }
+
+    #[test]
+    fn forced_takes_the_device_class_and_auto_without_figures_the_integrated_rules() {
+        assert_eq!(resolve(true, None), LoadPolicy::INTEGRATED);
+        assert_eq!(
+            resolve(true, Some(LoadPolicy::DISCRETE)),
+            LoadPolicy::INTEGRATED
+        );
+        assert_eq!(resolve(false, None), LoadPolicy::INTEGRATED);
+        assert_eq!(
+            resolve(false, Some(LoadPolicy::DISCRETE)),
+            LoadPolicy::DISCRETE
+        );
+        assert_eq!(
+            resolve(false, Some(LoadPolicy::INTEGRATED)),
+            LoadPolicy::INTEGRATED
+        );
+        assert_eq!(LoadPolicy::DISCRETE.name(), "discrete");
+        assert_eq!(LoadPolicy::INTEGRATED.name(), "integrated");
+        let figures = LoadRequirement {
+            planned_device_bytes: 4,
+            file_bytes: 5,
+            reserve_bytes: 1,
+            host_spare: 9,
+            host_window: 10,
+        };
+        assert_eq!(
+            figures.selection_line("a load", LoadPolicy::DISCRETE, "the host"),
+            "a load: discrete rules by the host; the host selects the discrete rules; stock peak 10 \
+             bytes (expert plan 4, file 5, reserve 1) against a host window of 10 bytes \
+             (a host spare of 9 bytes)"
+        );
     }
 
     #[test]
