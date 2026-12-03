@@ -20,13 +20,15 @@
 //!
 //! A discrete GPU keeps the caller's options and never retries.
 //!
-//! Which of the two a load gets is the device class's answer (`for_device`), or, under the
-//! Inkling-2 switch's `auto` value, the host's: the discrete rules while the stock procedure's
-//! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits the
-//! host's memory at the load (`HostFacts::spare` and the bytes it keeps back: the OS floor while
-//! the host is the binding limit), the integrated rules once it does not
-//! ([`LoadRequirement`]). The rule reads figures their owners already hold and keeps none of its
-//! own; a load that cannot read them takes the integrated rules and says so ([`resolve`]).
+//! Which of the two a load gets is the device class's answer (`for_device`), or, when the
+//! Inkling-2 switch leaves it to the load (the unset name or `auto`, the row's default), the
+//! host's: the discrete rules while the stock procedure's peak (the device bytes it uploads
+//! beside the file's pages, and the tier's reserve) fits the host's memory at the load
+//! (`HostFacts::window`: the budget less the other engines' promises), the integrated rules once
+//! it does not ([`LoadRequirement`]). `0` is the stock procedure and `1` the rules of the device
+//! class, by the switch ([`LoadMode`], [`decide`]). The rule reads figures their owners already
+//! hold and keeps none of its own; a load that cannot read them takes the integrated rules and
+//! says so.
 //!
 //! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
 //! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
@@ -127,10 +129,12 @@ pub(crate) struct LoadRequirement {
     /// floor, less the promises of the other live engines inside their load window. The figure
     /// every admission refuses against; printed with the selection beside the window.
     pub(crate) host_spare: u64,
-    /// The host's memory at the load (`HostFacts::spare` plus `HostFacts::kept_back`): the spare
-    /// and the bytes the floor keeps from a plan. The stock procedure keeps every file page it
-    /// reads beside the copies it uploads until reclaim takes the pages, and on the unified pool
-    /// the pages and the copies are one memory: its peak is measured against the whole of it.
+    /// The host's memory at the load (`HostFacts::window`): the budget less the other engines'
+    /// promises, which is the spare and the bytes the floor keeps from a plan while those
+    /// promises fit the spare, and less once they do not. The stock procedure keeps every file
+    /// page it reads beside the copies it uploads until reclaim takes the pages, and on the
+    /// unified pool the pages and the copies are one memory: its peak is measured against the
+    /// whole of it.
     /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total; three
     /// of its cells were re-run under this rule) found every stock load accepted at its first
     /// attempt with every layer full in the seven cell runs where this peak fit the window, though
@@ -186,16 +190,78 @@ impl LoadRequirement {
     }
 }
 
-/// The rules of an integrated device for a load that records its choice: a forced load takes
-/// those of its device class; an `auto` load takes the host's selection from figures it could
-/// read, and the integrated rules when it could not (in the sweep they never did worse than the
-/// stock procedure, and without the host's figures nothing says the stock one fits).
-pub(crate) fn resolve(forced: bool, by_host: Option<LoadPolicy>) -> LoadPolicy {
-    if forced {
-        LoadPolicy::for_device(true)
-    } else {
-        by_host.unwrap_or(LoadPolicy::INTEGRATED)
+/// What the Inkling-2 switch asks of a load, as its row resolves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadMode {
+    /// `0`: the stock procedure, the rollback control.
+    Stock,
+    /// `1`: the rules of the device class, by the switch.
+    Forced,
+    /// The unset name or `auto`: on an integrated device the host's figures choose.
+    Auto,
+}
+
+impl LoadMode {
+    /// The mode of a switch row's value ([`crate::family::switch_table`]): `None` is the row's
+    /// `auto` default.
+    pub(crate) fn of_value(value: Option<bool>) -> Self {
+        match value {
+            None => Self::Auto,
+            Some(true) => Self::Forced,
+            Some(false) => Self::Stock,
+        }
     }
+}
+
+/// The rules of an integrated device for a load that records its choice. A stock load asks
+/// nothing and prints nothing; on a discrete device every mode runs the discrete rules and prints
+/// nothing (`integrated` is the only question asked). On an integrated device the host's pair is
+/// read (`host`: [`LoadRequirement::host_spare`] and [`LoadRequirement::host_window`]) and the
+/// rule's figures are built from it (`requirement`, which reads the device's reserve); the
+/// host's own selection is recorded beside the rules taken. A forced load takes the rules of the
+/// device class whatever the host selects; a load that cannot read the host's figures takes the
+/// integrated rules and says so, whichever mode asked (in the sweep they never did worse than
+/// the stock procedure, and without the host's figures nothing says the stock one fits). A
+/// `requirement` error propagates: the reserve is the device's own figure and ends the load when
+/// it cannot be read.
+pub(crate) fn decide(
+    mode: LoadMode,
+    label: &str,
+    integrated: impl FnOnce() -> Result<bool, EngError>,
+    host: impl FnOnce() -> Result<(u64, u64), EngError>,
+    requirement: impl FnOnce(u64, u64) -> Result<LoadRequirement, EngError>,
+) -> Result<(LoadPolicy, Vec<String>), EngError> {
+    if mode == LoadMode::Stock {
+        return Ok((LoadPolicy::DISCRETE, Vec::new()));
+    }
+    if !integrated()? {
+        return Ok((LoadPolicy::DISCRETE, Vec::new()));
+    }
+    let forced = mode == LoadMode::Forced;
+    let (policy, line) = match host() {
+        Ok((host_spare, host_window)) => {
+            let figures = requirement(host_spare, host_window)?;
+            let source = if forced { "the switch" } else { "the host" };
+            let policy = if forced {
+                LoadPolicy::INTEGRATED
+            } else {
+                figures.select()
+            };
+            (policy, figures.selection_line(label, policy, source))
+        }
+        Err(error) => {
+            let kept = if forced {
+                "the switch's integrated rules stay"
+            } else {
+                "taking the integrated rules"
+            };
+            (
+                LoadPolicy::INTEGRATED,
+                format!("{label}: the host's figures are unreadable ({error:?}); {kept}"),
+            )
+        }
+    };
+    Ok((policy, vec![line]))
 }
 
 /// True for the one failure the loader retries: `native_error`'s non-terminal
@@ -496,21 +562,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn forced_takes_the_device_class_and_auto_without_figures_the_integrated_rules() {
-        assert_eq!(resolve(true, None), LoadPolicy::INTEGRATED);
-        assert_eq!(
-            resolve(true, Some(LoadPolicy::DISCRETE)),
-            LoadPolicy::INTEGRATED
-        );
-        assert_eq!(resolve(false, None), LoadPolicy::INTEGRATED);
-        assert_eq!(
-            resolve(false, Some(LoadPolicy::DISCRETE)),
-            LoadPolicy::DISCRETE
-        );
-        assert_eq!(
-            resolve(false, Some(LoadPolicy::INTEGRATED)),
-            LoadPolicy::INTEGRATED
-        );
+    fn the_names_and_the_line_of_a_selection() {
         assert_eq!(LoadPolicy::DISCRETE.name(), "discrete");
         assert_eq!(LoadPolicy::INTEGRATED.name(), "integrated");
         let figures = LoadRequirement {
@@ -553,5 +605,180 @@ pub(crate) mod tests {
         };
         assert_eq!(beyond.stock_peak_bytes(), None);
         assert_eq!(beyond.select(), LoadPolicy::INTEGRATED);
+    }
+
+    #[test]
+    fn a_switch_row_answers_its_mode() {
+        // The row answers None for the name unset, `auto` or another value, Some(false) for
+        // `0`, and Some(true) for `1`.
+        assert_eq!(LoadMode::of_value(None), LoadMode::Auto);
+        assert_eq!(LoadMode::of_value(Some(false)), LoadMode::Stock);
+        assert_eq!(LoadMode::of_value(Some(true)), LoadMode::Forced);
+    }
+
+    /// One load's rules, lines and the questions it asked: the device class, the host, the rule's
+    /// figures from a peak of 23 GiB (expert plan 9, file 11, reserve 3).
+    fn run(
+        mode: LoadMode,
+        integrated: bool,
+        host: Result<(u64, u64), EngError>,
+    ) -> (LoadPolicy, Vec<String>, [u32; 3]) {
+        let gib = 1u64 << 30;
+        let reads = Cell::new([0u32; 3]);
+        let asked = |index: usize| {
+            let mut counts = reads.get();
+            counts[index] += 1;
+            reads.set(counts);
+        };
+        let (policy, lines) = decide(
+            mode,
+            "a load",
+            || {
+                asked(0);
+                Ok(integrated)
+            },
+            || {
+                asked(1);
+                host
+            },
+            |host_spare, host_window| {
+                asked(2);
+                Ok(LoadRequirement {
+                    planned_device_bytes: 9 * gib,
+                    file_bytes: 11 * gib,
+                    reserve_bytes: 3 * gib,
+                    host_spare,
+                    host_window,
+                })
+            },
+        )
+        .unwrap();
+        (policy, lines, reads.get())
+    }
+
+    #[test]
+    fn the_switch_value_the_device_class_and_the_host_decide_the_rules() {
+        let gib = 1u64 << 30;
+        let fits = || Ok((18 * gib, 23 * gib));
+        let tight = || Ok((17 * gib, 22 * gib));
+        let unreadable = || Err(EngError::MemoryPlan("unreadable host".into()));
+
+        // `0`: the stock procedure, whatever the device and the host; nothing is asked.
+        for integrated in [true, false] {
+            let (policy, lines, reads) = run(LoadMode::Stock, integrated, unreadable());
+            assert_eq!(
+                (policy, lines.is_empty(), reads),
+                (LoadPolicy::DISCRETE, true, [0, 0, 0])
+            );
+        }
+        // unset, `auto` or `1` on a discrete device: the discrete rules; only the class is asked.
+        for mode in [LoadMode::Auto, LoadMode::Forced] {
+            let (policy, lines, reads) = run(mode, false, unreadable());
+            assert_eq!(
+                (policy, lines.is_empty(), reads),
+                (LoadPolicy::DISCRETE, true, [1, 0, 0]),
+                "{mode:?}"
+            );
+        }
+        // `auto` on an integrated device: the host's selection, recorded as the host's.
+        let (policy, lines, reads) = run(LoadMode::Auto, true, fits());
+        assert_eq!((policy, reads), (LoadPolicy::DISCRETE, [1, 1, 1]));
+        assert_eq!(
+            lines[0],
+            "a load: discrete rules by the host; the host selects the discrete rules; stock peak \
+             24696061952 bytes (expert plan 9663676416, file 11811160064, reserve 3221225472) \
+             against a host window of 24696061952 bytes (a host spare of 19327352832 bytes)"
+        );
+        let (policy, lines, reads) = run(LoadMode::Auto, true, tight());
+        assert_eq!((policy, reads), (LoadPolicy::INTEGRATED, [1, 1, 1]));
+        assert_eq!(
+            lines[0],
+            "a load: integrated rules by the host; the host selects the integrated rules; stock \
+             peak 24696061952 bytes (expert plan 9663676416, file 11811160064, reserve \
+             3221225472) against a host window of 23622320128 bytes (a host spare of \
+             18253611008 bytes)"
+        );
+        // `1` on an integrated device: the switch's rules; the host's own selection recorded.
+        let (policy, lines, reads) = run(LoadMode::Forced, true, fits());
+        assert_eq!(
+            (policy, reads),
+            (LoadPolicy::INTEGRATED, [1, 1, 1]),
+            "forced where the host keeps the stock procedure"
+        );
+        assert_eq!(
+            lines[0],
+            "a load: integrated rules by the switch; the host selects the discrete rules; stock \
+             peak 24696061952 bytes (expert plan 9663676416, file 11811160064, reserve \
+             3221225472) against a host window of 24696061952 bytes (a host spare of \
+             19327352832 bytes)"
+        );
+        let (_, lines, _) = run(LoadMode::Forced, true, tight());
+        assert_eq!(
+            lines[0],
+            "a load: integrated rules by the switch; the host selects the integrated rules; stock \
+             peak 24696061952 bytes (expert plan 9663676416, file 11811160064, reserve \
+             3221225472) against a host window of 23622320128 bytes (a host spare of \
+             18253611008 bytes)"
+        );
+        // An unreadable host: the integrated rules; the rule's figures are not built.
+        let (policy, lines, reads) = run(LoadMode::Auto, true, unreadable());
+        assert_eq!((policy, reads), (LoadPolicy::INTEGRATED, [1, 1, 0]));
+        assert_eq!(
+            lines,
+            [
+                "a load: the host's figures are unreadable (MemoryPlan(\"unreadable host\")); taking \
+              the integrated rules"
+            ]
+        );
+        let (policy, lines, reads) = run(LoadMode::Forced, true, unreadable());
+        assert_eq!((policy, reads), (LoadPolicy::INTEGRATED, [1, 1, 0]));
+        assert_eq!(
+            lines,
+            [
+                "a load: the host's figures are unreadable (MemoryPlan(\"unreadable host\")); the \
+              switch's integrated rules stay"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failing_question_ends_the_choice_with_its_error() {
+        fn refuse<T>() -> Result<T, EngError> {
+            Err(EngError::MemoryPlan("refused".into()))
+        }
+        let refused = Err(EngError::MemoryPlan("refused".into()));
+        let host_reads = Cell::new(0u32);
+        let outcome = decide(
+            LoadMode::Auto,
+            "a load",
+            refuse::<bool>,
+            || {
+                host_reads.set(host_reads.get() + 1);
+                Ok((1, 2))
+            },
+            |_, _| {
+                Ok(LoadRequirement {
+                    planned_device_bytes: 1,
+                    file_bytes: 1,
+                    reserve_bytes: 1,
+                    host_spare: 1,
+                    host_window: 2,
+                })
+            },
+        );
+        assert_eq!(outcome, refused);
+        assert_eq!(
+            host_reads.get(),
+            0,
+            "the host is not asked after a refused class"
+        );
+        let outcome = decide(
+            LoadMode::Auto,
+            "a load",
+            || Ok(true),
+            || Ok((1, 2)),
+            |_, _| refuse::<LoadRequirement>(),
+        );
+        assert_eq!(outcome, refused);
     }
 }

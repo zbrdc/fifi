@@ -279,6 +279,14 @@ impl HostFacts {
         self.budget() - self.spare_unreserved()
     }
 
+    /// The host's memory at a load that measures a peak against the whole pool beside a plan:
+    /// the budget less the other engines' promises, the same promises [`HostFacts::spare`]
+    /// subtracts ([`super::host_ledger`]). While those promises stay within the spare this is
+    /// the spare and [`HostFacts::kept_back`] together; the window is never below zero.
+    pub(crate) fn window(&self) -> u64 {
+        self.budget().saturating_sub(self.others_promised)
+    }
+
     /// The resident set of this process when the facts were read; zero when it could not be.
     pub(crate) fn process_resident(&self) -> u64 {
         self.process_rss
@@ -709,6 +717,39 @@ mod tests {
             Err(other) => panic!("unexpected refusal variant: {other:?}"),
             Ok(_) => panic!("expected a refusal"),
         }
+    }
+
+    #[test]
+    fn the_window_is_the_budget_less_the_other_engines_promises() {
+        let gib = 1u64 << 30;
+        let facts = HostFacts::from_meminfo(
+            LABEL,
+            "MemTotal: 100000000 kB\nMemAvailable: 80000000 kB\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            facts.window(),
+            facts.budget(),
+            "no promises: the whole budget"
+        );
+        assert_eq!(facts.window(), facts.spare() + facts.kept_back());
+        let (budget, spare_unreserved) = (facts.budget(), facts.spare_unreserved());
+        let within = facts.with_others_promised(gib);
+        assert_eq!(within.window(), budget - gib);
+        assert_eq!(
+            within.window(),
+            within.spare() + within.kept_back(),
+            "a promise within the spare"
+        );
+        let beyond = within.with_others_promised(spare_unreserved + gib);
+        assert_eq!(beyond.spare(), 0);
+        assert_eq!(beyond.window(), budget - spare_unreserved - gib);
+        assert!(
+            beyond.window() < beyond.spare() + beyond.kept_back(),
+            "the spare could take none of the promises"
+        );
+        assert_eq!(beyond.with_others_promised(u64::MAX).window(), 0);
     }
 
     #[test]

@@ -17,8 +17,8 @@ use crate::{
     family::inkling2::switches::Switch,
     family::mapped_file::MappedFile,
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, LoadPolicy, LoadRequirement, PinnedUploader,
-        device_is_integrated, resolve, retry_on_oom,
+        CudaContext, DeviceBuffer, DeviceRange, LoadMode, LoadPolicy, LoadRequirement,
+        PinnedUploader, decide, device_is_integrated, retry_on_oom,
     },
     weights::repack_nvfp4_into,
 };
@@ -103,59 +103,49 @@ pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
     Ok(vram_headroom_for_total(ctx.memory_info()?.total as u64))
 }
 
-/// The host's two figures for the load's rule, read once: what a plan may spend
-/// (`HostFacts::spare`: `MemAvailable` above the OS floor and the other engines' promises, the
-/// figure every admission refuses against) and the host's memory at the load (the spare plus
-/// `HostFacts::kept_back`, the bytes the floor keeps from a plan).
+/// The host's two figures for the load's rule, read once through the one reader every admission
+/// and the host ledger use (`HostFacts`): what a plan may spend (`HostFacts::spare`) and the
+/// host's memory at the load (`HostFacts::window`: the budget less the other engines' promises).
 fn host_figures() -> Result<(u64, u64), EngError> {
     crate::family::mem::HostFacts::read("Inkling GGUF load policy", "Inkling")
-        .map(|host| (host.spare(), host.spare().saturating_add(host.kept_back())))
+        .map(|host| (host.spare(), host.window()))
 }
 
-/// The rules of this load and the line that records the choice, returned with whether the mode
-/// is one of the two that record (the caller prints its own line after the load). The unset
-/// name and every value other than `1` and `auto` keep the discrete rules, those of every load
-/// before the policy was shared, and read and print nothing. `1` arms the rules of the device
-/// class (`LoadPolicy::for_device`); `auto` lets the host's figures choose
-/// (`LoadRequirement::select`), or takes the integrated rules when the host's figures cannot be
-/// read. On an integrated device those figures are printed with the choice, so a forced arm
+/// The rules of this load and whether its mode records (the caller prints its own line after
+/// the load), decided by [`decide`] from the switch row's mode. The unset name and `auto` let
+/// the host's figures choose on an integrated device (`LoadMode::Auto`, the row's default);
+/// `0` is the stock procedure (`LoadPolicy::DISCRETE`, those of every load before the policy
+/// was shared: it asks and prints nothing); `1` takes the rules of the device class (the
+/// integrated rules once past the class question).
+/// On an integrated device the host's figures are printed with the choice, so a forced load
 /// shows what the host would have selected; an unreadable host fails no load.
 fn load_policy(
     ctx: &CudaContext,
     planned_device_bytes: u64,
     file_bytes: u64,
 ) -> Result<(LoadPolicy, bool), EngError> {
-    // `on()` reads an `auto` name as the default: that name is never forced.
-    let forced = Switch::LoadPolicy.on() && !Switch::LoadPolicy.automatic();
-    if !forced && !Switch::LoadPolicy.automatic() {
-        return Ok((LoadPolicy::DISCRETE, false));
+    let switch = Switch::LoadPolicy;
+    let mode = LoadMode::of_value(switch.value());
+    let (policy, lines) = decide(
+        mode,
+        "Inkling GGUF load policy",
+        device_is_integrated,
+        host_figures,
+        |host_spare, host_window| {
+            Ok(LoadRequirement {
+                planned_device_bytes,
+                file_bytes,
+                reserve_bytes: device_headroom(ctx)?,
+                host_spare,
+                host_window,
+            })
+        },
+    )?;
+    for line in &lines {
+        eprintln!("{line}");
     }
-    if !device_is_integrated()? {
-        return Ok((LoadPolicy::for_device(false), false));
-    }
-    let label = "Inkling GGUF load policy";
-    let requirement = match host_figures() {
-        Ok((host_spare, host_window)) => Some(LoadRequirement {
-            planned_device_bytes,
-            file_bytes,
-            reserve_bytes: device_headroom(ctx)?,
-            host_spare,
-            host_window,
-        }),
-        Err(error) => {
-            eprintln!(
-                "{label}: the host's figures are unreadable ({error:?}); taking the \
-                 integrated rules"
-            );
-            None
-        }
-    };
-    let policy = resolve(forced, requirement.as_ref().map(LoadRequirement::select));
-    let source = if forced { "the switch" } else { "the host" };
-    if let Some(requirement) = &requirement {
-        eprintln!("{}", requirement.selection_line(label, policy, source));
-    }
-    Ok((policy, true))
+    let recorded = !lines.is_empty();
+    Ok((policy, recorded))
 }
 
 /// Rule 2 of the load policy after a synchronous upload of both stacks of `layer`: drops their

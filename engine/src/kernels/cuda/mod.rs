@@ -93,7 +93,7 @@ pub(crate) use context::{
 #[cfg(test)]
 pub(crate) use context::{Nvfp4GroupedPlan, Nvfp4LaunchStatus};
 pub(crate) use load_policy::{
-    LoadPolicy, LoadRequirement, evict_model, recover_files, resolve, retry_on_oom,
+    LoadMode, LoadPolicy, LoadRequirement, decide, evict_model, recover_files, retry_on_oom,
 };
 pub(crate) use {
     arena::{ArenaPlan, ArenaTensor, plan_arena},

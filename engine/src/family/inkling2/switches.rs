@@ -2,6 +2,8 @@
 //! (see [`crate::family::switch_table`] for how a value is read). The defaults are the set
 //! measured fastest on the RTX 3090 with both published GGUF layouts (UD-IQ1_M and an IQ4_NL
 //! fine-tune), with the same greedy text as the baseline paths. The diagnostic paths stay off.
+//! The load policy alone defaults to `auto`: the host's figures choose its rules when the load
+//! runs.
 crate::family::switch_table::switch_table! {
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
@@ -38,7 +40,7 @@ crate::family::switch_table::switch_table! {
         GroupedChainAttention = "FIFI_INKLING_CUDA_GROUPED_CHAIN_ATTENTION", true;
         GroupedVerify = "FIFI_INKLING_CUDA_GROUPED_VERIFY", false;
         Iq2Gate = "FIFI_INKLING_CUDA_IQ2_GATE", false;
-        LoadPolicy = "FIFI_INKLING_CUDA_LOAD_POLICY", false;
+        LoadPolicy = "FIFI_INKLING_CUDA_LOAD_POLICY", auto;
         MultirowControllers = "FIFI_INKLING_CUDA_MULTIROW_CONTROLLERS", true;
         PackedGguf = "FIFI_INKLING_CUDA_PACKED_GGUF", true;
         PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", false;
@@ -109,14 +111,28 @@ mod tests {
             Switch::PrefillQ8RowReuseReport,
             Switch::PartialResidentAttention,
         ] {
-            assert!(!TABLE[switch as usize].2, "{switch:?}");
+            assert_eq!(TABLE[switch as usize].2, Some(false), "{switch:?}");
         }
     }
 
     #[test]
     fn a_load_waits_for_the_projections_by_default_and_refuses_only_on_request() {
-        assert!(TABLE[Switch::WaitForProjections as usize].2);
-        assert!(!TABLE[Switch::RequireResidentProjections as usize].2);
+        assert_eq!(TABLE[Switch::WaitForProjections as usize].2, Some(true));
+        assert_eq!(
+            TABLE[Switch::RequireResidentProjections as usize].2,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn the_load_policy_defaults_to_auto() {
+        assert_eq!(TABLE[Switch::LoadPolicy as usize].2, None);
+        let automatic: Vec<_> = TABLE
+            .iter()
+            .filter(|row| row.2.is_none())
+            .map(|row| row.1)
+            .collect();
+        assert_eq!(automatic, vec!["FIFI_INKLING_CUDA_LOAD_POLICY"]);
     }
 
     #[test]
