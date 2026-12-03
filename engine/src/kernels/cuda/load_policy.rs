@@ -22,10 +22,10 @@
 //!
 //! Which of the two a load gets is the device class's answer (`for_device`), or, under the
 //! Inkling-2 switch's `auto` value, the host's: the discrete rules while the stock procedure's
-//! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits what
-//! a plan may spend on the host (`HostFacts::spare`), the integrated rules once it does not
-//! ([`LoadRequirement`]). The rule reads figures their owners already hold and keeps none of its
-//! own.
+//! peak (the device bytes it uploads beside the file's pages, and the tier's reserve) fits the
+//! host's memory at the load (`HostFacts::spare` and the OS floor it keeps back), the integrated
+//! rules once it does not ([`LoadRequirement`]). The rule reads figures their owners already
+//! hold and keeps none of its own.
 //!
 //! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
 //! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
@@ -114,9 +114,17 @@ pub(crate) struct LoadRequirement {
     /// Bytes later allocations need once the load is done (the expert tier's device headroom).
     pub(crate) reserve_bytes: u64,
     /// What a plan may spend on this host (`HostFacts::spare`): `MemAvailable` above the OS
-    /// floor, less the promises of the other live engines inside their load window. The stock
-    /// procedure keeps the floor and those promises: it is chosen only while its peak fits.
+    /// floor, less the promises of the other live engines inside their load window. The figure
+    /// every admission refuses against; printed with the selection beside the window.
     pub(crate) host_spare: u64,
+    /// The host's memory at the load (`HostFacts::spare` plus `HostFacts::kept_back`): the spare
+    /// and the bytes the floor keeps from a plan. The stock procedure keeps every file page it
+    /// reads beside the copies it uploads until reclaim takes the pages, and on the unified pool
+    /// the pages and the copies are one memory: its peak is measured against the whole of it.
+    /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total, 17
+    /// cells) found no stock load clean below the spare and none spending the reserve inside the
+    /// window.
+    pub(crate) host_window: u64,
 }
 
 impl LoadRequirement {
@@ -129,13 +137,13 @@ impl LoadRequirement {
     }
 
     /// The rules of an integrated device for this load: the discrete rules (those of every load
-    /// before the policy was shared) while the stock peak fits what a plan may spend, else the
-    /// integrated rules. This chooses between two procedures and admits nothing: the load's own
-    /// checks still refuse what does not fit.
+    /// before the policy was shared) while the stock peak fits the host's memory at the load,
+    /// else the integrated rules. This chooses between two procedures and admits nothing: the
+    /// load's own checks still refuse what does not fit.
     pub(crate) fn select(&self) -> LoadPolicy {
         if self
             .stock_peak_bytes()
-            .is_some_and(|peak| peak <= self.host_spare)
+            .is_some_and(|peak| peak <= self.host_window)
         {
             LoadPolicy::DISCRETE
         } else {
@@ -411,43 +419,49 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_stock_rules_hold_while_their_peak_fits_what_the_host_may_spend() {
+    fn the_stock_rules_hold_while_their_peak_fits_the_host_s_memory_at_the_load() {
         const GIB: u64 = 1 << 30;
-        let iq1_m = LoadRequirement {
-            planned_device_bytes: 7 * GIB,
-            file_bytes: 7 * GIB,
+        // IQ3_S at its natural point on the 30.26 GiB qualification board: the peak is above the
+        // spare (the sweep's stock load was clean there) and inside the window.
+        let iq3_s = LoadRequirement {
+            planned_device_bytes: 9 * GIB,
+            file_bytes: 11 * GIB,
             reserve_bytes: 3 * GIB,
-            host_spare: 25 * GIB,
+            host_spare: 18 * GIB,
+            host_window: 23 * GIB,
         };
-        assert_eq!(iq1_m.select(), LoadPolicy::DISCRETE);
+        assert_eq!(iq3_s.stock_peak_bytes(), Some(23 * GIB));
+        assert_eq!(iq3_s.select(), LoadPolicy::DISCRETE);
         let q4_k_xl = LoadRequirement {
             planned_device_bytes: 15 * GIB,
             file_bytes: 16 * GIB,
-            reserve_bytes: 3 * GIB,
-            host_spare: 25 * GIB,
+            ..iq3_s
         };
         assert_eq!(q4_k_xl.select(), LoadPolicy::INTEGRATED);
-        // The rule reads what the host may spend, not the device's total: the same load under less
-        // moves across.
+        // The rule reads what the host has, not the device's total: the same load under less
+        // moves across. One GiB less than the peak is the sweep's cell at 36 %, where the stock
+        // load spent the reserve: the copies and the pages fit, the reserve did not.
         let pressured = LoadRequirement {
-            host_spare: 16 * GIB,
-            ..iq1_m
+            host_spare: 17 * GIB,
+            host_window: 22 * GIB,
+            ..iq3_s
         };
         assert_eq!(pressured.select(), LoadPolicy::INTEGRATED);
     }
 
     #[test]
-    fn a_peak_at_what_the_host_may_spend_fits_and_one_beyond_u64_does_not() {
+    fn a_peak_at_the_host_s_memory_at_the_load_fits_and_one_beyond_u64_does_not() {
         let exact = LoadRequirement {
             planned_device_bytes: 4,
             file_bytes: 5,
             reserve_bytes: 1,
-            host_spare: 10,
+            host_spare: 9,
+            host_window: 10,
         };
         assert_eq!(exact.stock_peak_bytes(), Some(10));
         assert_eq!(exact.select(), LoadPolicy::DISCRETE);
         let over = LoadRequirement {
-            host_spare: 9,
+            host_window: 9,
             ..exact
         };
         assert_eq!(over.select(), LoadPolicy::INTEGRATED);
@@ -456,6 +470,7 @@ pub(crate) mod tests {
             file_bytes: u64::MAX,
             reserve_bytes: u64::MAX,
             host_spare: u64::MAX,
+            host_window: u64::MAX,
         };
         assert_eq!(beyond.stock_peak_bytes(), None);
         assert_eq!(beyond.select(), LoadPolicy::INTEGRATED);

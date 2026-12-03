@@ -103,12 +103,13 @@ pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
     Ok(vram_headroom_for_total(ctx.memory_info()?.total as u64))
 }
 
-/// What a plan may spend on this host (`HostFacts::spare`): `MemAvailable` above the OS floor
-/// and the other engines' promises, the figure every admission refuses against, read through
-/// the one reader.
-fn host_spare() -> Result<u64, EngError> {
+/// The host's two figures for the load's rule, read once: what a plan may spend
+/// (`HostFacts::spare`: `MemAvailable` above the OS floor and the other engines' promises, the
+/// figure every admission refuses against) and the host's memory at the load (the spare plus
+/// `HostFacts::kept_back`, the bytes the floor keeps from a plan).
+fn host_figures() -> Result<(u64, u64), EngError> {
     crate::family::mem::HostFacts::read("Inkling GGUF load policy", "Inkling")
-        .map(|host| host.spare())
+        .map(|host| (host.spare(), host.spare().saturating_add(host.kept_back())))
 }
 
 /// The rules of this load and the line that records the choice, returned with whether the mode
@@ -130,11 +131,13 @@ fn load_policy(
     if !device_is_integrated()? {
         return Ok((LoadPolicy::for_device(false), true));
     }
+    let (host_spare, host_window) = host_figures()?;
     let requirement = LoadRequirement {
         planned_device_bytes,
         file_bytes,
         reserve_bytes: device_headroom(ctx)?,
-        host_spare: host_spare()?,
+        host_spare,
+        host_window,
     };
     let by_host = requirement.select();
     let (policy, source) = if forced {
@@ -144,7 +147,8 @@ fn load_policy(
     };
     eprintln!(
         "Inkling GGUF load policy: {} rules by {}; the host selects the {} rules; stock peak {} \
-         bytes (expert plan {}, file {}, reserve {}) against a host spare of {} bytes",
+         bytes (expert plan {}, file {}, reserve {}) against a host window of {} bytes \
+         (a host spare of {} bytes)",
         rules_name(policy),
         source,
         rules_name(by_host),
@@ -154,6 +158,7 @@ fn load_policy(
         requirement.planned_device_bytes,
         requirement.file_bytes,
         requirement.reserve_bytes,
+        requirement.host_window,
         requirement.host_spare,
     );
     Ok((policy, true))
