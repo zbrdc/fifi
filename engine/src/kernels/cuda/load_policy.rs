@@ -23,7 +23,8 @@
 //! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
 //! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
 //! checkpoint rule 2 unmaps the range first, after the synchronous upload that
-//! read it returned (a copy still reading the pages would read zeros). A
+//! read it returned (the order of the load; the mapping is read-only and shared,
+//! so a reader of the range re-faults the file's bytes, not zeros). A
 //! measured load on the 30.26 GiB Xavier kept 12 to 13 GiB of mapped file
 //! pages beside 17 to 19 GiB of device copies and was refused once in two.
 //!

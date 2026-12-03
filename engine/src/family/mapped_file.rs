@@ -157,8 +157,8 @@ impl MappedFile {
     /// of [`Self::drop_cache`] cannot: it leaves a page that a process maps in place. The pages
     /// stay in the page cache, so a later read faults them back without I/O. The release is
     /// page-granular: the start is rounded down to a page and the end up, so a page shared with
-    /// a neighbouring range is released too and re-faults on its next read. Every upload that
-    /// read `bytes` must have returned first: a copy still reading them would read zeros.
+    /// a neighbouring range is released too and re-faults on its next read. The load drops a
+    /// range after the synchronous upload that read it has returned.
     #[cfg(all(
         feature = "native-cuda",
         target_os = "linux",
@@ -172,11 +172,10 @@ impl MappedFile {
                 self.map.len()
             )));
         }
-        // SAFETY: the range is checked against the map above. On this read-only MAP_SHARED file
-        // mapping (no private copy, so no write exists to lose) MADV_DONTNEED drops page table
-        // entries only: a live reference keeps its address and re-faults the file's bytes
-        // (immutable by the policy above), so no Rust-level rule is broken. A copy still reading the range would read
-        // zeros; that is the caller's obligation and is stated on this method.
+        // SAFETY: the range is checked against the map above. This mapping is read-only and
+        // MAP_SHARED, so MADV_DONTNEED has no write to discard and shows no zeros: it drops
+        // page-table entries only, and a live reference keeps its address and re-faults the
+        // file's bytes (immutable by the policy above), so no Rust-level rule is broken.
         unsafe {
             self.map.unchecked_advise_range(
                 memmap2::UncheckedAdvice::DontNeed,
