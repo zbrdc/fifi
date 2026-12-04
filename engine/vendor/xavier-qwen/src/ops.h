@@ -108,6 +108,10 @@ struct AttnArgs {
   // kernel reads inv_freq[i] instead of deriving theta from rope_base; the host owns the exact
   // blend (SenseNova: YaRN factor 2.0 from a 262144 trained context).
   const float* inv_freq = nullptr;  // [n_rot/2]
+  // ATTN-PREP-HEAD-DIM: the head size, 128 or 256; the default is the head size this kernel
+  // was written for. attn_prep refuses any other value. Every 256 in the comments above is
+  // this width.
+  int head_dim = kHeadDim;
 };
 cudaError_t attn_prep(const AttnArgs& a, cudaStream_t stream = nullptr);
 

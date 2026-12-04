@@ -43,12 +43,12 @@
     "src/ops.cu": {
       "restored_from": "src/kernels.cu",
       "vendored_sha256": "e514e857b4d0472a79d373157e49bc4d0bc62a86a4363a596d1d56eb32b76b1b",
-      "patched_sha256": "68b6be6ca0f0929b373265ccfd405fead39cbb25b4d732c7ab2db69dc392a19e"
+      "patched_sha256": "25b1a55b94dcdebb766ba5c56587c22ea602b881f138e6563ddd99f84a9f465e"
     },
     "src/ops.h": {
       "restored_from": "src/kernels.h",
       "vendored_sha256": "fc9fae28d1156632ab102c4b4b6d679cbb0f55eadfc27311738355f6cecf5f44",
-      "patched_sha256": "d8dbbad576003911ba868e474392745d6204994a1c08c50abf2fda2c03b85460"
+      "patched_sha256": "f4bd52adb7dae4720a94823fec5e49023cfc325041c4545fb1af0bf5cd1d74e3"
     },
     "src/frag_layout.cuh": {
       "patched_sha256": "b566a419e9896c30251116d6ff6613680f8cf9eff304cbddd81e9d14c86fd1bc"
@@ -271,6 +271,21 @@
         "src/ops.cu": {
           "before_sha256": "ce665e0978de6e0a90942ecdc248f6d659c83485104a20f6cbe2195e3d40e88e",
           "after_sha256": "68b6be6ca0f0929b373265ccfd405fead39cbb25b4d732c7ab2db69dc392a19e"
+        }
+      }
+    },
+    {
+      "id": "ATTN-PREP-HEAD-DIM",
+      "description": "attn_prep_k becomes a template on the head size D (128 or 256) and AttnArgs gains head_dim (default kHeadDim): attn_prep launches the 128-thread instance for head_dim 128 and the 256-thread instance for 256, and refuses any other value. The kernel body is unchanged, so the D = 256 instances are the previous kernels.",
+      "diff": "patches/ATTN-PREP-HEAD-DIM.patch",
+      "files": {
+        "src/ops.cu": {
+          "before_sha256": "68b6be6ca0f0929b373265ccfd405fead39cbb25b4d732c7ab2db69dc392a19e",
+          "after_sha256": "25b1a55b94dcdebb766ba5c56587c22ea602b881f138e6563ddd99f84a9f465e"
+        },
+        "src/ops.h": {
+          "before_sha256": "d8dbbad576003911ba868e474392745d6204994a1c08c50abf2fda2c03b85460",
+          "after_sha256": "f4bd52adb7dae4720a94823fec5e49023cfc325041c4545fb1af0bf5cd1d74e3"
         }
       }
     }

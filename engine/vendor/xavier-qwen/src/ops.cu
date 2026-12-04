@@ -177,11 +177,12 @@ __global__ void __launch_bounds__(kStateDim) gated_delta_k(DeltaArgs a) {
 // Block (head, token), thread per dim: RMSNorm, NEOX rope over the first n_rot
 // dims. Heads are the n_head queries, then n_kv_head keys, then values.
 // kRows (KV8-B B1) is the f32 rows instance: the same math stores k (after norm and rope) and v
-// at [t][n_kv_head][256] of k_rows/v_rows, indexed by the token t instead of the position, and
+// at [t][n_kv_head][D] of k_rows/v_rows, indexed by the token t instead of the position, and
 // writes no cache byte. The kRows = false instance is the original kernel unchanged.
-template <bool kRows>
+// ATTN-PREP-HEAD-DIM: D is the head size (128 or 256). The D = 256 instance is the kernel above
+// unchanged.
+template <bool kRows, int D>
 __global__ void attn_prep_k(AttnArgs a) {
-  constexpr int D = kHeadDim;
   __shared__ float x[D];
   int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
   // Poison guard (RD-8a): the position word is read from the device and may hold the -1 of a
@@ -272,12 +273,22 @@ cudaError_t gated_delta(const DeltaArgs& a, cudaStream_t stream) {
 // The attn_prep_k launch of upstream attention() (2f9183c kernels.cu:845) as an entry of its own.
 // A non-null k_rows (with v_rows, KV8-B B1) selects the f32 rows instance; the branch is on the
 // host, so each instance is compiled as the kernel it is.
+// ATTN-PREP-HEAD-DIM: the head size selects the instance; anything but 128 or 256 is refused.
 cudaError_t attn_prep(const AttnArgs& a, cudaStream_t stream) {
   dim3 grid(a.n_head + 2 * a.n_kv_head, a.m);
-  if (a.k_rows)
-    attn_prep_k<true><<<grid, kHeadDim, 0, stream>>>(a);
-  else
-    attn_prep_k<false><<<grid, kHeadDim, 0, stream>>>(a);
+  if (a.head_dim == 128) {
+    if (a.k_rows)
+      attn_prep_k<true, 128><<<grid, 128, 0, stream>>>(a);
+    else
+      attn_prep_k<false, 128><<<grid, 128, 0, stream>>>(a);
+  } else if (a.head_dim == kHeadDim) {
+    if (a.k_rows)
+      attn_prep_k<true, kHeadDim><<<grid, kHeadDim, 0, stream>>>(a);
+    else
+      attn_prep_k<false, kHeadDim><<<grid, kHeadDim, 0, stream>>>(a);
+  } else {
+    return cudaErrorInvalidValue;
+  }
   return cudaGetLastError();
 }
 
