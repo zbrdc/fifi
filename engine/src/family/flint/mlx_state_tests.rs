@@ -673,6 +673,7 @@ fn flint_mlx_framed_disk_roundtrip_reuses_page_chunks_and_restores_async() {
             "{LAYOUT_TAG}; {}; frame_rows={frame_rows}",
             shape.describe_canonical()
         ),
+        recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
     };
     let resolved = Resolved {
         dir: cache_dir,

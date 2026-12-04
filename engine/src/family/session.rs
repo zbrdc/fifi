@@ -151,6 +151,11 @@ pub(crate) trait TokenStepper {
     fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
         None
     }
+    /// The layer visits of a looped-depth model's visit list (`None` for a stock list or a
+    /// stepper that keeps none).
+    fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        None
+    }
     /// Portable dormant KV recall telemetry snapshot when armed on this stepper (`None` when off).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None

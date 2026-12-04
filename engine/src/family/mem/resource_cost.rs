@@ -275,6 +275,45 @@ impl OperationCostEstimate {
         self.expected_future_savings_ms - self.conservative_latency_ms - dis
     }
 
+    /// One further pass over a looped core, from measured per-pass latencies (`mean` and `p95`,
+    /// `ms`, over `samples` passes) and the state the pass carries
+    /// (`LayerVisitReport::replay_state_bytes`). The pass transfers no bytes; its energy and the
+    /// saving it would buy are unmeasured, so both read `0` and `net_benefit_ms` stays negative
+    /// until an evaluation supplies the saving. `None` without a measured pass.
+    pub(crate) fn recurrent_pass(
+        mean_pass_ms: f64,
+        p95_pass_ms: f64,
+        samples: u32,
+        replay_state_bytes: u64,
+    ) -> Option<Self> {
+        if samples == 0
+            || !mean_pass_ms.is_finite()
+            || !p95_pass_ms.is_finite()
+            || mean_pass_ms < 0.0
+        {
+            return None;
+        }
+        let support = (samples as f64 / FULL_CONFIDENCE_SAMPLES).min(1.0);
+        let spread = (1.0 - PRIOR_RELATIVE_CI_WIDTH).clamp(0.20, 1.0);
+        let score = PRIOR_CONFIDENCE_SCORE + (1.0 - PRIOR_CONFIDENCE_SCORE) * support * spread;
+        Some(Self {
+            expected_latency_ms: mean_pass_ms,
+            conservative_latency_ms: p95_pass_ms.max(mean_pass_ms),
+            expected_energy_j: 0.0,
+            physical_memory_bytes: replay_state_bytes,
+            temporary_peak_memory_bytes: replay_state_bytes,
+            transfer_bytes: 0,
+            expected_future_savings_ms: 0.0,
+            confidence: CalibrationConfidence {
+                sample_count: samples,
+                relative_ci_width: PRIOR_RELATIVE_CI_WIDTH,
+                score: score.clamp(0.05, 1.0),
+                degraded: false,
+            },
+            measurement_age_secs: 0.0,
+        })
+    }
+
     /// True when conservative net benefit exceeds `min_margin_ms` and confidence meets
     /// `min_confidence` (failing closed on non-finite inputs or bounds).
     pub(crate) fn is_economically_beneficial(
@@ -1541,6 +1580,28 @@ impl CostShadowAuditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recurrent_pass_costs_its_measured_latency_and_state_and_claims_no_saving() {
+        let pass = OperationCostEstimate::recurrent_pass(1.5, 2.1, 8, 1 << 20).unwrap();
+        assert_eq!(pass.expected_latency_ms, 1.5);
+        assert_eq!(pass.conservative_latency_ms, 2.1);
+        assert_eq!(pass.physical_memory_bytes, 1 << 20);
+        assert_eq!(pass.transfer_bytes, 0);
+        assert_eq!(pass.confidence.sample_count, 8);
+        assert!(
+            pass.net_benefit_ms(0.0) < 0.0,
+            "no saving before an evaluation"
+        );
+        assert_eq!(
+            OperationCostEstimate::recurrent_pass(1.5, 1.4, 8, 0)
+                .unwrap()
+                .conservative_latency_ms,
+            1.5
+        );
+        assert!(OperationCostEstimate::recurrent_pass(f64::NAN, 2.1, 8, 0).is_none());
+        assert!(OperationCostEstimate::recurrent_pass(1.5, 2.1, 0, 0).is_none());
+    }
 
     #[test]
     fn scoped_calibration_separates_channels_buckets_and_contention_with_zero_overhead_bias() {

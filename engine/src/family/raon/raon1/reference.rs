@@ -26,6 +26,7 @@ use crate::weights::MetaValue;
 
 /// Hyperparameters the fork's raon1 loader reads from the checkpoint header.
 /// Read, not hardcoded: the opener pins geometry only.
+#[derive(Default)]
 pub struct Hyper {
     pub streams: usize,
     pub norm_eps: f32,

@@ -75,10 +75,10 @@ pub(crate) fn start_raon1_engine(
     ))
 }
 
-#[cfg(all(test, feature = "native-cuda"))]
-pub(crate) use device::{RaonStep, start_raon1_pooled_engine};
 #[cfg(feature = "native-cuda")]
 pub(crate) use device::start_raon1_engine;
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) use device::{RaonStep, start_raon1_pooled_engine};
 
 #[cfg(feature = "native-cuda")]
 mod device {
@@ -102,6 +102,10 @@ mod device {
 
     impl DeviceStep for Raon1Device {
         const OPERATION: &'static str = "raon1";
+
+        fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+            Raon1Device::layer_visit_report(self)
+        }
 
         fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
             self.feed(tokens, pos, HeadRows::None)?;
@@ -357,8 +361,14 @@ mod device {
         ready_note: ReadyNote,
     ) -> Result<StartedEngine, EngError> {
         start_raon1_with_mode(
-            model_path, context_limit, bundle, kv_cache, prefix_reuse,
-            RaonLoadMode::ForcePooled, max_seqs, ready_note,
+            model_path,
+            context_limit,
+            bundle,
+            kv_cache,
+            prefix_reuse,
+            RaonLoadMode::ForcePooled,
+            max_seqs,
+            ready_note,
         )
     }
 
@@ -377,8 +387,14 @@ mod device {
             PoolPreference::Auto(n) => (RaonLoadMode::Auto, n),
         };
         start_raon1_with_mode(
-            model_path, context_limit, bundle, kv_cache, prefix_reuse,
-            load_mode, max_seqs, ready_note,
+            model_path,
+            context_limit,
+            bundle,
+            kv_cache,
+            prefix_reuse,
+            load_mode,
+            max_seqs,
+            ready_note,
         )
     }
 
@@ -404,8 +420,11 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
-        let (engine, context) =
-            spawn_planned_either(CHUNK, ready_note, "raon1", move |_, announce| {
+        let (engine, context) = spawn_planned_either(
+            CHUNK,
+            ready_note,
+            "raon1",
+            move |_, announce| {
                 let t_all = std::time::Instant::now();
                 let model = Raon1Device::load_with_mode(&path, wanted, load_mode, &mut |_| {})?;
                 let device_load_ms = t_all.elapsed().as_secs_f64() * 1e3;
@@ -478,7 +497,8 @@ mod device {
                     );
                 }
                 Ok(built)
-            })?;
+            },
+        )?;
         Ok(StartedEngine {
             engine,
             bundle,
@@ -496,9 +516,14 @@ mod tests {
     fn raon_pooled_sessions_preference_uses_shared_parser() {
         let parse = |flag| {
             parse_pool_preference(
-                RAON_POOLED_SESSIONS_VAR, flag, RAON_MAX_SEQS_VAR, None,
-                DEFAULT_POOLED_MAX_SEQS, MAX_POOLED_SEQS,
-            ).unwrap()
+                RAON_POOLED_SESSIONS_VAR,
+                flag,
+                RAON_MAX_SEQS_VAR,
+                None,
+                DEFAULT_POOLED_MAX_SEQS,
+                MAX_POOLED_SEQS,
+            )
+            .unwrap()
         };
         assert_eq!(parse(None), PoolPreference::Auto(DEFAULT_POOLED_MAX_SEQS));
         assert_eq!(parse(Some("0")), PoolPreference::ForceSerial);

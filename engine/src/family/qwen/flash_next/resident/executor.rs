@@ -2551,6 +2551,7 @@ mod tests {
                     },
                     first_token_margin: top2_margin(&logits_alone_with(table, prompt)[..VOCAB]),
                     session_park: None,
+                    layer_visits: None,
                 }),
                 "round {round}: usage"
             );
@@ -2999,6 +3000,7 @@ mod tests {
                     prefill_pieces: fed_pieces(prompt_tokens as usize, worker_chunk),
                     first_token_margin: Some(margin),
                     session_park: None,
+                    layer_visits: None,
                 },
                 "round {round}: usage"
             );

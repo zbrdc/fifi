@@ -1702,6 +1702,7 @@ fn run_job<E: ExecutorOps>(
                     prefill_pieces: pieces,
                     first_token_margin: generation.sampler.first_top2_margin(),
                     session_park,
+                    layer_visits: None,
                 }),
             );
             return EngineState::Ready;
@@ -2795,6 +2796,7 @@ mod tests {
             prefill_pieces: pieces,
             first_token_margin: None,
             session_park: None,
+            layer_visits: None,
         })
     }
 
@@ -3327,6 +3329,7 @@ mod tests {
                     prefill_pieces: PrefillPieces::default(),
                     first_token_margin: None,
                     session_park: None,
+                    layer_visits: None,
                 }),
             ]
         );

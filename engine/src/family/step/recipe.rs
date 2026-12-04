@@ -126,6 +126,64 @@ pub(crate) fn looped_visits(
         .collect())
 }
 
+/// The layer-visit accounting of a looped walk for the job record: visits over physical
+/// layers, and the state each further pass over the core adds. A replay pass carries
+/// `fixed_state_bytes` of its visits plus `attention_row_bytes` per attention visit and cached
+/// position. `None` for the stock walk.
+pub(crate) fn layer_visit_report(
+    layers: &[Layer],
+    recurrence: &crate::family::kv_disk::RecurrenceDescriptor,
+    physical_layers: usize,
+    cells: usize,
+    attention_row_bytes: u64,
+    fixed_state_bytes: impl Fn(&[Layer]) -> Option<u64>,
+) -> Option<crate::sched::job::LayerVisitReport> {
+    if recurrence.is_stock() {
+        return None;
+    }
+    let core = recurrence.core.1 - recurrence.core.0 + 1;
+    let (mut replay_rows, mut replay_state_bytes) = (0u64, 0u64);
+    for pass in 1..recurrence.passes {
+        let from = recurrence.core.0 + pass * core;
+        let visits = &layers[from..from + core];
+        let attend = |layer: &Layer| matches!(layer.mixer, Mixer::Attend { .. });
+        replay_rows += visits.iter().filter(|layer| attend(layer)).count() as u64;
+        replay_state_bytes += fixed_state_bytes(visits)?;
+    }
+    let replay_state_bytes = replay_state_bytes + replay_rows * cells as u64 * attention_row_bytes;
+    Some(crate::sched::job::LayerVisitReport {
+        passes: recurrence.passes as u8,
+        core_layers: core as u16,
+        physical_layers: physical_layers as u16,
+        logical_visits: layers.len() as u32,
+        replay_visits: ((recurrence.passes - 1) * core) as u32,
+        replay_tokens: 0,
+        replay_state_bytes,
+    })
+}
+
+/// Numbers the state slot of every visit in `layers` within its mixer kind: the `n`th delta
+/// visit takes delta slot `n`, the `n`th attention visit attention slot `n`. A family that
+/// walks [`looped_visits`] builds one [`Layer`] per visit from the physical layer's recipe, whose
+/// slots number the physical layers; this renumbers them per visit, the assignment
+/// `StepStateLayout::from_step_layers` validates and `State::from_layout` allocates: one slot per
+/// visit, so every pass over the core carries its own state while the weights stay one load.
+pub(crate) fn number_slots(layers: &mut [Layer]) {
+    let (mut delta, mut attend) = (0, 0);
+    for layer in layers {
+        match &mut layer.mixer {
+            Mixer::Delta { slot, .. } => {
+                *slot = delta;
+                delta += 1;
+            }
+            Mixer::Attend { slot, .. } => {
+                *slot = attend;
+                attend += 1;
+            }
+        }
+    }
+}
+
 /// How an attention layer scores its queries against cached keys and values.
 pub(crate) enum Scoring {
     /// Gated full attention with rotary positions, reading the tensors of block `stem`.

@@ -120,6 +120,12 @@ pub(crate) trait DeviceStep {
     /// Operation label attached to backend and sampling errors.
     const OPERATION: &'static str;
 
+    /// The layer visits of this device's visit list when it walks a core range more than
+    /// once (`None` for a stock list).
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        None
+    }
+
     /// Feeds `tokens` starting at `pos` without running the output head.
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError>;
 
@@ -359,6 +365,10 @@ impl<D> DeviceStepper<D> {
 
 impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     const OPERATION: &'static str = D::OPERATION;
+
+    fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.device.layer_visit_report()
+    }
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         self.feed_rows(&[token])

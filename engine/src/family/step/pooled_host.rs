@@ -10,6 +10,8 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+#[cfg(test)]
+use super::state_disk::open_gguf_host_store_disk;
 use super::{
     layout::PositionEncoding,
     snapshot::{SnapshotShape, StateSnapshot},
@@ -17,8 +19,6 @@ use super::{
     state_disk::StateFamily,
     stepper::{DeviceStep, DeviceStepper},
 };
-#[cfg(test)]
-use super::state_disk::open_gguf_host_store_disk;
 use crate::{
     EngError,
     family::{
@@ -346,6 +346,10 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
 
 impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     type Session = DecodeSession;
+
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.stepper.stepper_layer_visit_report()
+    }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
         check_prompt(prompt_tokens, self.stepper.device().ceiling_cells())

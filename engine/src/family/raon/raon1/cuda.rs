@@ -20,6 +20,7 @@ use std::path::Path;
 use super::reference::{Hyper, hyper};
 use super::{RAON_1_MINI_PREVIEW, Raon1Model, Raon1Spec, open_raon_1_mini_preview};
 use crate::EngError;
+use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
 use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictConfig, MoeEvictReport};
@@ -30,10 +31,13 @@ use crate::family::project::cuda::{
 use crate::family::session::Kept;
 use crate::family::step::attend::{Scoring, latent};
 use crate::family::step::expert_store::CompactedExpertStore;
-use crate::family::step::layout::{AttentionSpec, PositionEncoding, StepStateLayout};
+use crate::family::step::layout::{
+    AttentionSpec, PositionEncoding, RecurrentKind, StepStateLayout,
+};
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::recipe::{
-    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, looped_visits,
+    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, layer_visit_report,
+    looped_visits, number_slots,
 };
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
@@ -48,6 +52,7 @@ use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP};
 use crate::kernels::cuda::resident::embed::EmbedTable;
 use crate::kernels::cuda::resident::step_params::{OFFSET_POS, STEP_PARAMS_BYTES, StepParams};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use crate::sched::job::LayerVisitReport;
 use crate::weights::GgufType;
 use crate::weights::dequantize;
 
@@ -109,7 +114,16 @@ const MOE: moe::Dims = moe::Dims {
 const CONVS: [&str; 3] = ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"];
 const CONV: &str = "ssm_conv1d.weight";
 /// Bytes of KV cache per position: seven attention layers of 576 f16 values.
-const KV_BYTES_PER_POSITION: u64 = SPEC.mla_layers.len() as u64 * MLA_ROW as u64 * 2;
+/// Token-dependent attention state of one position: every attention visit holds one F16 MLA
+/// latent row, and a looped core holds one per pass.
+fn kv_bytes_per_position(layers: &[Layer]) -> u64 {
+    layers
+        .iter()
+        .filter(|layer| matches!(layer.mixer, Mixer::Attend { .. }))
+        .count() as u64
+        * MLA_ROW as u64
+        * 2
+}
 /// Smallest context a start accepts.
 const MIN_CONTEXT: usize = 2048;
 /// The model's trained context.
@@ -141,8 +155,12 @@ fn planned_max_context() -> Result<usize, EngError> {
     parse_max_context(text)
 }
 
-/// `FIFI_RAON_LOOP_PASSES`: passes over the looped-depth core, layers 12 to 22 (the coda, 23
-/// and 24, is visited once). Unset is the stock single pass.
+/// The looped-depth core: layers 12 to 22 (the coda, 23 and 24, is visited once).
+const LOOP_CORE: (usize, usize) = (12, 22);
+
+/// `FIFI_RAON_LOOP_PASSES`: passes over the looped-depth core. Unset is the stock single
+/// pass. Two passes is the experimental walk: per-pass state over shared weights, no trained
+/// adapter yet, so no reasoning-quality claim; default off. This build qualifies no deeper walk.
 fn planned_loop_passes() -> Result<usize, EngError> {
     let Some(raw) = std::env::var_os("FIFI_RAON_LOOP_PASSES") else {
         return Ok(1);
@@ -150,18 +168,21 @@ fn planned_loop_passes() -> Result<usize, EngError> {
     let text = raw
         .to_str()
         .ok_or_else(|| EngError::BadRequest("FIFI_RAON_LOOP_PASSES must be UTF-8".into()))?;
+    parse_loop_passes(text)
+}
+
+fn parse_loop_passes(text: &str) -> Result<usize, EngError> {
     let passes = text.trim().parse::<usize>().map_err(|_| {
         EngError::BadRequest(format!(
             "FIFI_RAON_LOOP_PASSES={text:?} is not a valid integer"
         ))
     })?;
-    // 2 and 3 need the looped-depth adapter and per-pass state, which this build does not carry.
-    if passes != 1 {
-        return Err(EngError::BadRequest(format!(
-            "FIFI_RAON_LOOP_PASSES={passes}: this build serves 1"
-        )));
+    match passes {
+        1 | 2 => Ok(passes),
+        other => Err(EngError::BadRequest(format!(
+            "FIFI_RAON_LOOP_PASSES={other}: this build serves 1 and 2"
+        ))),
     }
-    Ok(passes)
 }
 
 /// Diagnostic opt-in for unranked cold-boot expert eviction solely to fit `token_embd.weight`
@@ -369,6 +390,8 @@ pub(crate) struct Raon1Device {
     spec: Raon1Spec,
     hy: Hyper,
     layers: Vec<Layer>,
+    /// The walk `layers` realizes, pinned for the device's lifetime (one session state).
+    recurrence: RecurrenceDescriptor,
     mla: Vec<MlaFactors>,
     /// The joined taps of the `[q | k | v]` convolution of every delta-rule layer, by name.
     derived: CudaWeights,
@@ -487,10 +510,18 @@ impl Raon1Device {
             .collect();
         let evict_cfg = MoeEvictConfig::from_env()?;
         let cold_boot_embed = raon_cold_boot_embed_enabled()?;
-        let layers: Vec<Layer> = looped_visits(spec.layers, 12..=22, planned_loop_passes()?)?
+        let passes = planned_loop_passes()?;
+        let mut layers: Vec<Layer> = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?
             .into_iter()
             .map(|visit| layer_recipe(spec, &hy, visit.layer))
             .collect();
+        number_slots(&mut layers);
+        let kv_per_position = kv_bytes_per_position(&layers);
+        let recurrence = RecurrenceDescriptor {
+            passes,
+            core: LOOP_CORE,
+            adapter: String::new(),
+        };
         let dense = crate::family::step::recipe::dense_tensors(&layers, Some("output.weight"));
         let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -504,8 +535,11 @@ impl Raon1Device {
         let plan = Count::default();
         scratch(&plan, vocab, fixup)?;
         let scratch_bytes = plan.total();
-        let fixed =
-            tensors + mla_factor_bytes + scratch_bytes + state_bytes(spec)? + DEVICE.raon_headroom;
+        let fixed = tensors
+            + mla_factor_bytes
+            + scratch_bytes
+            + state_bytes(&layers)?
+            + DEVICE.raon_headroom;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
         let max_context = planned_max_context()?;
         let cells = crate::family::engine_announce::plan_context(
@@ -513,7 +547,7 @@ impl Raon1Device {
             crate::family::engine_announce::ContextBudget {
                 free,
                 fixed,
-                per_position: KV_BYTES_PER_POSITION,
+                per_position: kv_per_position,
                 trained: max_context,
                 requested: context_limit,
                 floor: MIN_CONTEXT,
@@ -545,8 +579,8 @@ impl Raon1Device {
             (name_refs.clone(), 0u64)
         };
         let reserve = Reserve {
-            kv_cache: cells as u64 * KV_BYTES_PER_POSITION,
-            work: mla_factor_bytes + scratch_bytes + state_bytes(spec)? + routed_bytes,
+            kv_cache: cells as u64 * kv_per_position,
+            work: mla_factor_bytes + scratch_bytes + state_bytes(&layers)? + routed_bytes,
             headroom: DEVICE.raon_headroom,
         };
         let t_weights = std::time::Instant::now();
@@ -576,7 +610,7 @@ impl Raon1Device {
                 MOE,
                 situ_join,
                 CHUNK,
-                KV_BYTES_PER_POSITION,
+                kv_per_position,
                 evict_cfg,
             )?;
             eprintln!(
@@ -621,9 +655,9 @@ impl Raon1Device {
             weights: &weights,
             derived: Some(&derived),
         };
-        layers
-            .iter()
-            .try_for_each(|l| l.check_with_external_routed(&map, DELTA, None, expert_store.is_some()))?;
+        layers.iter().try_for_each(|l| {
+            l.check_with_external_routed(&map, DELTA, None, expert_store.is_some())
+        })?;
         let (visit_to_routed, routed_count, expert_bytes) =
             routed_visit_map_and_expert_bytes(&layers, EXPERTS, |name| {
                 if expert_store.is_some() {
@@ -641,7 +675,7 @@ impl Raon1Device {
                 EXPERTS,
                 USED,
                 expert_bytes,
-                KV_BYTES_PER_POSITION,
+                kv_per_position,
             );
             StepMoeHeat::from_env_or_gpu(&ctx, "raon1", geom, expert_store.is_some())?
         } else {
@@ -655,8 +689,8 @@ impl Raon1Device {
             &ctx,
             "raon1",
             ceiling,
-            state_bytes(spec)?,
-            KV_BYTES_PER_POSITION,
+            state_bytes(&layers)?,
+            kv_per_position,
             STEP_PARAMS_BYTES as u64,
             DEVICE.raon_headroom,
             mode == RaonLoadMode::Auto,
@@ -671,8 +705,10 @@ impl Raon1Device {
         } else {
             ceiling
         };
-        let state =
-            State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, initial_cells)?)?;
+        let state = State::from_layout(
+            &Zeroed(OnDevice(&ctx)),
+            &state_layout(&layers, initial_cells)?,
+        )?;
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         params.write_at(&stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
         let mut tail = Tail::open_chunks(
@@ -808,6 +844,7 @@ impl Raon1Device {
             spec,
             hy,
             layers,
+            recurrence,
             mla,
             derived,
             sc,
@@ -913,11 +950,7 @@ impl Raon1Device {
         .is_some()
     }
 
-    pub(crate) fn would_restore_on_slack(
-        &self,
-        slack_bytes: u64,
-        prefill_active: bool,
-    ) -> bool {
+    pub(crate) fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
         let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
         if !self.has_evicted_experts() || usable == 0 {
             return false;
@@ -1099,16 +1132,26 @@ impl Raon1Device {
         Ok(())
     }
 
-    pub(crate) fn weights_header(&self) -> &crate::weights::GgufHeader { self.model.weights().header() }
-    pub(crate) fn position_encoding(&self) -> PositionEncoding { PositionEncoding::rotary(self.hy.rope_dim, 10_000.0, 1.0, 0, [0, 0, 0], None) }
-    pub(crate) fn step_state(&self) -> (&State, &DeviceStream) { (&self.state, &self.stream) }
-    pub(crate) fn clear_cursor(&mut self) { self.sc.core.cur.set(0); }
+    pub(crate) fn weights_header(&self) -> &crate::weights::GgufHeader {
+        self.model.weights().header()
+    }
+    pub(crate) fn position_encoding(&self) -> PositionEncoding {
+        PositionEncoding::rotary(self.hy.rope_dim, 10_000.0, 1.0, 0, [0, 0, 0], None)
+    }
+    pub(crate) fn step_state(&self) -> (&State, &DeviceStream) {
+        (&self.state, &self.stream)
+    }
+    pub(crate) fn clear_cursor(&mut self) {
+        self.sc.core.cur.set(0);
+    }
 
     /// Shape of a complete prefix snapshot (18 DeltaNet conv/record buffers + 7 single-plane F16
     /// MLA latent caches).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
-        self.state.snapshot_shape()
+        self.state
+            .snapshot_shape()
+            .with_recurrence(self.recurrence.clone())
     }
 
     /// Exact host byte size of a complete prefix snapshot at `fed` committed positions.
@@ -1128,7 +1171,7 @@ impl Raon1Device {
     /// (18 DeltaNet conv/record buffers + 7 single-plane F16 MLA caches + `StepParams`).
     pub(crate) fn part_bytes_at(&self, cells: usize) -> u64 {
         self.kept_bytes()
-            .saturating_add(cells as u64 * KV_BYTES_PER_POSITION)
+            .saturating_add(cells as u64 * kv_bytes_per_position(&self.layers))
             .saturating_add(STEP_PARAMS_BYTES as u64)
     }
 
@@ -1154,7 +1197,10 @@ impl Raon1Device {
                 "raon1: new_part cells={cells} outside 1..={max_cells}"
             )));
         }
-        let state = State::from_layout(&Zeroed(OnDevice(&self.ctx)), &state_layout(self.spec, cells)?)?;
+        let state = State::from_layout(
+            &Zeroed(OnDevice(&self.ctx)),
+            &state_layout(&self.layers, cells)?,
+        )?;
         let params = self.ctx.allocate(STEP_PARAMS_BYTES)?;
         params.write_at(&self.stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
         Ok(Raon1Part {
@@ -1176,7 +1222,10 @@ impl Raon1Device {
         std::mem::swap(&mut self.decode_replay, &mut part.decode_replay);
         std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
         std::mem::swap(&mut self.tail_vocab, &mut part.tail_vocab);
-        std::mem::swap(&mut self.active_graph_generation, &mut part.graph_generation);
+        std::mem::swap(
+            &mut self.active_graph_generation,
+            &mut part.graph_generation,
+        );
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.cells, &mut part.cells);
@@ -1191,7 +1240,11 @@ impl Raon1Device {
     /// Reallocates an inactive [`Raon1Part`]'s 7 MLA latent planes to `new_cells` rows, preserving
     /// all 18 DeltaNet recurrent buffers and the first `part.fed` MLA positions. Destroys recorded
     /// CUDA graphs before releasing the old buffers.
-    pub(crate) fn grow_part(&mut self, part: &mut Raon1Part, new_cells: usize) -> Result<(), EngError> {
+    pub(crate) fn grow_part(
+        &mut self,
+        part: &mut Raon1Part,
+        new_cells: usize,
+    ) -> Result<(), EngError> {
         let max_cells = self.trained_ceiling.max(self.ceiling);
         if new_cells < part.fed || new_cells == 0 || new_cells > max_cells {
             return Err(EngError::BadRequest(format!(
@@ -1200,7 +1253,7 @@ impl Raon1Device {
             )));
         }
         self.stream.synchronize()?;
-        let layout = state_layout(self.spec, new_cells)?;
+        let layout = state_layout(&self.layers, new_cells)?;
         let grown = part
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
@@ -1305,7 +1358,7 @@ impl Raon1Device {
             )));
         }
         self.stream.synchronize()?;
-        let layout = state_layout(self.spec, new_cells)?;
+        let layout = state_layout(&self.layers, new_cells)?;
         let grown = self
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
@@ -1373,9 +1426,9 @@ impl Raon1Device {
         head: HeadRows,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         if tokens.len() == 1 && head == HeadRows::Last {
-            let res = self.step_decode(tokens[0], pos0).and_then(|()| {
-                read_logits_row(&self.stream, &self.sc.core.logits, self.vocab)
-            });
+            let res = self
+                .step_decode(tokens[0], pos0)
+                .and_then(|()| read_logits_row(&self.stream, &self.sc.core.logits, self.vocab));
             let post = self.after_decode_sync();
             return res.and_then(|row| post.map(|()| vec![row]));
         }
@@ -1952,19 +2005,53 @@ impl ChunkStep for Raon1Device {
 }
 
 /// What the delta-rule layers carry, over a context of `cells` rows.
-fn state_layout(spec: Raon1Spec, cells: usize) -> Result<StepStateLayout, EngError> {
-    let mla = AttentionSpec::single_plane(KvFormat::F16, KvRowShape { heads_kv: 1, head_dim: MLA_ROW as u64 }, None);
-    let mut b = StepStateLayout::builder(cells).recurrent(spec.layers - spec.mla_layers.len(), 3 * CONV_TAPS * WIDTH, HEADS * HEAD_DIM * HEAD_DIM);
-    for _ in 0..spec.mla_layers.len() { b = b.push_attention(mla); }
-    b.finalize()
+impl Raon1Device {
+    /// The job record's layer-visit accounting of this device's walk (`None` when stock).
+    pub(crate) fn layer_visit_report(&self) -> Option<LayerVisitReport> {
+        layer_visit_report(
+            &self.layers,
+            &self.recurrence,
+            self.spec.layers,
+            self.cells,
+            MLA_ROW as u64 * 2,
+            |visits| state_bytes(visits).ok(),
+        )
+    }
+}
+
+/// The per-visit state layout of `layers`, derived by the shared step tree from the layer
+/// descriptors: one attention visit per `Attend` visit (a single F16 MLA latent plane) and one
+/// recurrent slot per `Delta` visit, so every pass over the core carries its own state.
+fn state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
+    StepStateLayout::from_step_layers(
+        cells,
+        layers,
+        Some((
+            RecurrentKind::DeltaNet,
+            3 * CONV_TAPS * WIDTH,
+            HEADS * HEAD_DIM * HEAD_DIM,
+        )),
+        |_, _| {
+            Ok(AttentionSpec::single_plane(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: MLA_ROW as u64,
+                },
+                None,
+            ))
+        },
+    )
 }
 
 /// The bytes of the carried state and of the joined convolution taps.
-fn state_bytes(spec: Raon1Spec) -> Result<u64, EngError> {
+fn state_bytes(layers: &[Layer]) -> Result<u64, EngError> {
     let plan = Count::default();
-    let carried = state_layout(spec, 0)?;
+    let carried = state_layout(layers, 0)?;
     State::from_layout(&plan, &carried)?;
-    let taps = carried.recurrent().slots * 3 * WIDTH * SPEC.conv_kernel as usize * 4;
+    // The joined taps are weights, uploaded once per physical delta layer and shared by every pass.
+    let delta_layers = SPEC.layers - SPEC.mla_layers.len();
+    let taps = delta_layers * 3 * WIDTH * SPEC.conv_kernel as usize * 4;
     Ok(plan.total() + taps as u64)
 }
 
@@ -2054,7 +2141,7 @@ mod tests {
         let budget = |free: u64, requested: Option<usize>| ContextBudget {
             free,
             fixed: fixed_q4_km,
-            per_position: KV_BYTES_PER_POSITION,
+            per_position: kv_bytes_per_position(&visit_layers(1)),
             trained: MAX_CONTEXT,
             requested,
             floor: MIN_CONTEXT,
@@ -2067,13 +2154,104 @@ mod tests {
         assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
 
         // A 24 GiB workstation card (~23.6 GiB free) admits the full 262,144-token trained context
-        // (7 * 576 * 2 = 8,064 B/pos -> ~2.02 GiB MLA cache).
+        // (7 * 576 * 2 = 8,064 B/pos -> 1.97 GiB MLA cache, wa: 7*576*2*262144/2^30).
         let full = plan_context("raon1", budget(24_200 << 20, None)).unwrap();
         assert_eq!(full, MAX_CONTEXT);
 
         // Tight free VRAM above fixed + MIN_CONTEXT scales down to a 256-aligned ceiling.
-        let tight_free = fixed_q4_km + (6_000 * KV_BYTES_PER_POSITION);
+        let tight_free = fixed_q4_km + (6_000 * kv_bytes_per_position(&visit_layers(1)));
         let scaled = plan_context("raon1", budget(tight_free, None)).unwrap();
         assert_eq!(scaled, 5_888);
+    }
+
+    /// The layer visits of a walk with `passes` over the looped-depth core.
+    fn visit_layers(passes: usize) -> Vec<Layer> {
+        let hy = Hyper::default();
+        let mut layers: Vec<Layer> = looped_visits(SPEC.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)
+            .expect("visits")
+            .into_iter()
+            .map(|visit| layer_recipe(SPEC, &hy, visit.layer))
+            .collect();
+        number_slots(&mut layers);
+        layers
+    }
+
+    #[test]
+    fn loop_passes_serve_one_and_two_only() {
+        assert_eq!(parse_loop_passes("1").unwrap(), 1);
+        assert_eq!(parse_loop_passes(" 2").unwrap(), 2);
+        for refused in ["", "0", "3", "two"] {
+            assert!(parse_loop_passes(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn stock_walk_layout_equals_the_physical_layer_layout() {
+        // The stock walk keeps the former spec-derived layout byte for byte.
+        let mla = AttentionSpec::single_plane(
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: MLA_ROW as u64,
+            },
+            None,
+        );
+        let former = {
+            let mut b = StepStateLayout::builder(64).recurrent(
+                SPEC.layers - SPEC.mla_layers.len(),
+                3 * CONV_TAPS * WIDTH,
+                HEADS * HEAD_DIM * HEAD_DIM,
+            );
+            for _ in 0..SPEC.mla_layers.len() {
+                b = b.push_attention(mla);
+            }
+            b.finalize().unwrap()
+        };
+        assert_eq!(state_layout(&visit_layers(1), 64).unwrap(), former);
+        assert_eq!(
+            kv_bytes_per_position(&visit_layers(1)),
+            SPEC.mla_layers.len() as u64 * MLA_ROW as u64 * 2
+        );
+    }
+
+    #[test]
+    fn two_passes_carry_one_state_slot_per_visit_over_shared_layers() {
+        let core = LOOP_CORE.1 - LOOP_CORE.0 + 1;
+        let core_mla = SPEC
+            .mla_layers
+            .iter()
+            .filter(|layer| (LOOP_CORE.0..=LOOP_CORE.1).contains(*layer))
+            .count();
+        let stock = state_layout(&visit_layers(1), 64).unwrap();
+        let looped = state_layout(&visit_layers(2), 64).unwrap();
+        assert_eq!(visit_layers(2).len(), SPEC.layers + core);
+        assert_eq!(looped.attention().len(), stock.attention().len() + core_mla);
+        assert_eq!(
+            looped.recurrent().slots,
+            stock.recurrent().slots + core - core_mla
+        );
+        assert_eq!(
+            kv_bytes_per_position(&visit_layers(2)),
+            kv_bytes_per_position(&visit_layers(1)) + core_mla as u64 * MLA_ROW as u64 * 2
+        );
+        // Two passes add nine Delta slots (11 core layers less its 2 attention layers): one
+        // recurrent record and ring each, no second copy of the shared convolution taps
+        // (wa: 9*(2621440+184320) = 25251840 B).
+        let per_slot = stock.recurrent().record_slot_bytes + stock.recurrent().ring_slot_bytes;
+        assert_eq!(per_slot, 2_621_440 + 184_320);
+        let grown = state_bytes(&visit_layers(2)).unwrap() - state_bytes(&visit_layers(1)).unwrap();
+        assert_eq!(grown, 9 * per_slot as u64);
+        // Every visit owns its slot: a second pass never aliases the first pass's state.
+        let slots: Vec<_> = visit_layers(2)
+            .iter()
+            .map(|layer| match &layer.mixer {
+                Mixer::Delta { slot, .. } => (false, *slot),
+                Mixer::Attend { slot, .. } => (true, *slot),
+            })
+            .collect();
+        let mut unique = slots.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), slots.len());
     }
 }

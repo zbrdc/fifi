@@ -66,6 +66,9 @@ pub(crate) struct JobUsage {
     /// Session parking and semantic GDN anchor facts for the request (log-only, `None` when
     /// unarmed).
     pub(crate) session_park: Option<Box<SessionParkReport>>,
+    /// The layer visits of the request on a looped-depth model (log-only; `None` when the
+    /// executor keeps no visit list, the default of `ExecutorOps::layer_visit_report`).
+    pub(crate) layer_visits: Option<Box<LayerVisitReport>>,
 }
 
 /// The prefill piece shape of one request, for the request log's `prefill_pieces` and
@@ -76,6 +79,26 @@ pub(crate) struct JobUsage {
 pub(crate) struct PrefillPieces {
     pub(crate) count: u32,
     pub(crate) max_rows: u32,
+}
+
+/// The layer visits of one request on a looped-depth model, for the Adaptive Reasoning
+/// Control lane: the operation classes of a visit list that walks a core range `passes` times
+/// over `physical_layers` weights. `logical_visits` counts every visit of the list, the
+/// prelude, the passes over the core and the coda; `replay_visits` counts the visits beyond the
+/// first pass over the core (the work a second pass adds); `replay_tokens` is that work in
+/// tokens (replay visits times the rows the request fed); `replay_state_bytes` is the device
+/// state the extra passes hold (fixed recurrent and convolution slots plus the attention
+/// planes of `cells` positions). A single-pass list reports zeros for every replay field.
+/// Executors that keep no visit list omit the report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerVisitReport {
+    pub(crate) passes: u8,
+    pub(crate) core_layers: u16,
+    pub(crate) physical_layers: u16,
+    pub(crate) logical_visits: u32,
+    pub(crate) replay_visits: u32,
+    pub(crate) replay_tokens: u64,
+    pub(crate) replay_state_bytes: u64,
 }
 
 /// The admit-path expert-bank counters of one prefill, for the request log's `prefill_bank_*`
@@ -525,6 +548,7 @@ pub(super) fn send_cancelled(events: &mpsc::Sender<JobEvent>, prompt_tokens: u32
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             session_park: None,
+            layer_visits: None,
         }),
     );
 }
@@ -558,6 +582,7 @@ mod tests {
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             session_park: None,
+            layer_visits: None,
         })
     }
 

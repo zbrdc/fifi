@@ -226,6 +226,7 @@ impl RunningJob {
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
                 session_park: None,
+                layer_visits: None,
             }),
         }
     }
@@ -607,6 +608,7 @@ mod tests {
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
                 session_park: None,
+                layer_visits: None,
             }))
             .expect("usage");
         drop(sender);
@@ -952,6 +954,7 @@ mod tests {
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
                 session_park: None,
+                layer_visits: None,
             }))
             .expect("usage");
         sender

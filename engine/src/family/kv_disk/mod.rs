@@ -196,7 +196,62 @@ impl Capture {
 /// quantisation of the cached state). Changes that leave the output bits alone need no bump.
 pub(crate) const NUMERIC_RECIPE_VERSION: u32 = 1;
 
+/// What a looped-depth load walks: `passes` over the layers `core.0..=core.1` and the
+/// digest of the adapter (the trained per-pass tensors; empty when the load carries none).
+/// The stock walk is one pass over no core with no adapter.
+///
+/// A non-stock descriptor is part of the execution-state compatibility of a load, the facts its
+/// cached state was built under, and never of its weight residency: the base weights are the
+/// same bytes at every depth, so a residency holder keys on [`LoadIdentity::weights`] alone and
+/// a depth change reloads nothing. A stock descriptor renders into no identity text, so a stock
+/// load keeps the identity it had before this contract existed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecurrenceDescriptor {
+    pub(crate) passes: usize,
+    /// The first and last layer of the looped core, inclusive.
+    pub(crate) core: (usize, usize),
+    /// SHA-256 of the adapter tensors (empty when the load carries none).
+    pub(crate) adapter: String,
+}
+
+impl RecurrenceDescriptor {
+    pub(crate) fn stock() -> Self {
+        Self {
+            passes: 1,
+            core: (0, 0),
+            adapter: String::new(),
+        }
+    }
+
+    /// One pass and no adapter: the descriptor of every load that is not looped.
+    pub(crate) fn is_stock(&self) -> bool {
+        self.passes == 1 && self.adapter.is_empty()
+    }
+
+    /// The identity text of a non-stock descriptor (empty for a stock one).
+    pub(crate) fn describe(&self) -> String {
+        if self.is_stock() {
+            return String::new();
+        }
+        format!(
+            "loop passes={} core={}..={} adapter={}",
+            self.passes,
+            self.core.0,
+            self.core.1,
+            if self.adapter.is_empty() {
+                "none"
+            } else {
+                &self.adapter
+            }
+        )
+    }
+}
+
 /// What a cache entry was built under. Two loads that differ in any field never share an entry.
+/// The identity carries three separable facts: the immutable base-weight residency identity
+/// (`weights`, keyed on by every weight holder; no depth or adapter enters it), the adapter
+/// identity (the digest inside `recurrence`) and the execution-state compatibility (everything
+/// else, the numeric path and the per-visit layout included).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LoadIdentity {
     /// The weights digest of the loader (`PrefixIdentity::weights`).
@@ -213,6 +268,8 @@ pub(crate) struct LoadIdentity {
     pub(crate) family: FamilyContract,
     /// Optional canonical tenant or trusted shared-namespace scope (empty when unscoped).
     pub(crate) tenant_scope: String,
+    /// The looped-depth walk the entry was built under (stock for every unlooped load).
+    pub(crate) recurrence: RecurrenceDescriptor,
 }
 
 /// The parts of an entry's identity that a family fixes by its code, not by the checkpoint.
@@ -245,6 +302,7 @@ impl LoadIdentity {
             layout: layout.into(),
             family,
             tenant_scope: String::new(),
+            recurrence: RecurrenceDescriptor::stock(),
         }
     }
 
@@ -265,6 +323,7 @@ impl LoadIdentity {
             layout: layout.into(),
             family,
             tenant_scope: identity.tenant.to_string(),
+            recurrence: RecurrenceDescriptor::stock(),
         }
     }
 
@@ -272,6 +331,17 @@ impl LoadIdentity {
     pub(crate) fn with_tenant_scope(&self, tenant_scope: impl Into<String>) -> Self {
         let mut copy = self.clone();
         copy.tenant_scope = tenant_scope.into();
+        copy
+    }
+
+    /// Returns a copy built under `recurrence`. The base-weight identity does not change.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "read by the step disk tier and host tests")
+    )]
+    pub(crate) fn with_recurrence(&self, recurrence: RecurrenceDescriptor) -> Self {
+        let mut copy = self.clone();
+        copy.recurrence = recurrence;
         copy
     }
 
@@ -303,6 +373,10 @@ impl LoadIdentity {
                 self.family.position_policy.as_bytes(),
             ]))
         };
+        let recurrence = match self.recurrence.describe() {
+            text if text.is_empty() => String::new(),
+            text => format!("; {text}"),
+        };
         Identity {
             model_digest: digest("model", &self.weights),
             weight_layout_digest: digest("layout", &self.layout),
@@ -314,7 +388,10 @@ impl LoadIdentity {
             payload_abi: self.family.payload_abi.to_owned(),
             numeric_recipe_digest: digest(
                 "numeric",
-                &format!("recipe-v{NUMERIC_RECIPE_VERSION}; {}", self.numeric_path),
+                &format!(
+                    "recipe-v{NUMERIC_RECIPE_VERSION}; {}{recurrence}",
+                    self.numeric_path
+                ),
             ),
             position_policy_digest,
             render_mode: self.family.render_mode.to_owned(),
@@ -1521,9 +1598,10 @@ fn probe_direct_io_core(
             .and_then(|p| p.read_dev_bps.filter(|d| d.is_finite() && *d >= 0.0))
     });
     let calibrated_read_p95_bps = calibrated_read_bps.and_then(|_| {
-        prior_raw
-            .as_ref()
-            .and_then(|p| p.read_p95_bps.filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR))
+        prior_raw.as_ref().and_then(|p| {
+            p.read_p95_bps
+                .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR)
+        })
     });
     let calibrated_read_samples = if calibrated_read_bps.is_some() {
         prior_raw.as_ref().map_or(0, |p| p.read_samples)
@@ -2089,7 +2167,13 @@ impl KvDisk {
             write_probe_cache_record(&self.dir, &record);
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        let _ = (read_bps, read_dev_bps, read_p95_bps, read_max_bytes, degraded_streak);
+        let _ = (
+            read_bps,
+            read_dev_bps,
+            read_p95_bps,
+            read_max_bytes,
+            degraded_streak,
+        );
     }
 
     /// Persists an observed sustained KV save throughput sample (`bytes/sec`) into the device
@@ -2194,11 +2278,10 @@ impl KvDisk {
         {
             return n.clamp(1, READ_WORKERS);
         }
-        self.device_profile()
-            .recommended_read_concurrency(
-                DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS),
-                cost_model::gc_allow_concurrent_reads_from_env(),
-            )
+        self.device_profile().recommended_read_concurrency(
+            DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS),
+            cost_model::gc_allow_concurrent_reads_from_env(),
+        )
     }
 
     /// Total `ODirectRing`s currently checked out across all in-flight asynchronous NVMe reads.

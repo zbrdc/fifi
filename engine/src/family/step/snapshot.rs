@@ -14,6 +14,7 @@ use std::rc::Rc;
 use super::layout::KV_INT8_G32;
 use super::layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use crate::EngError;
+use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::session::Kept;
 
@@ -66,6 +67,10 @@ pub(crate) struct SnapshotShape {
     pub(crate) extra_fixed: Option<usize>,
     pub(crate) visits: Vec<VisitSnapshotShape>,
     pub(crate) position_encoding: Option<PositionEncoding>,
+    /// The looped-depth walk the shape's visits list realizes (stock for a plain list). The
+    /// per-visit list already names every visit; the descriptor adds the passes, the core and
+    /// the adapter digest to the load identity.
+    pub(crate) recurrence: RecurrenceDescriptor,
 }
 
 /// What one part of a [`StateSnapshot`]'s buffer holds.
@@ -233,7 +238,14 @@ impl SnapshotShape {
             extra_fixed,
             visits,
             position_encoding: layout.position_encoding().cloned(),
+            recurrence: RecurrenceDescriptor::stock(),
         })
+    }
+
+    /// The same shape realized by `recurrence` (the stock walk unless set by the family).
+    pub(crate) fn with_recurrence(mut self, recurrence: RecurrenceDescriptor) -> Self {
+        self.recurrence = recurrence;
+        self
     }
 
     /// Uniform-visit constructor for tests of snapshot layout and disk persistence.
@@ -267,6 +279,7 @@ impl SnapshotShape {
                 })
                 .collect(),
             position_encoding: None,
+            recurrence: RecurrenceDescriptor::stock(),
         }
     }
 
@@ -284,6 +297,7 @@ impl SnapshotShape {
             extra_fixed: None,
             visits,
             position_encoding: None,
+            recurrence: RecurrenceDescriptor::stock(),
         }
     }
 

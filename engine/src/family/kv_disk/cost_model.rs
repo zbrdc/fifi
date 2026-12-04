@@ -2052,6 +2052,7 @@ mod tests {
                     render_mode: "chat",
                 },
                 tenant_scope: String::new(),
+                recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
             }
         }
 

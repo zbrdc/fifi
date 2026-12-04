@@ -459,7 +459,8 @@ pub(crate) fn entry_layout_framed(
 
 /// What names a shared-step load to an entry kept outside the process: the checkpoint, the
 /// tokenizer and template digests, the dynamic [`FamilyContract`], the canonical per-visit
-/// layout description under [`LAYOUT_TAG`], and the numeric path.
+/// layout description under [`LAYOUT_TAG`], the numeric path, and the looped-depth walk the
+/// shape realizes.
 pub(crate) fn load_identity(
     identity: &PrefixIdentity,
     shape: &SnapshotShape,
@@ -472,6 +473,7 @@ pub(crate) fn load_identity(
         format!("{LAYOUT_TAG}; {}", shape.describe_canonical()),
         family,
     )
+    .with_recurrence(shape.recurrence.clone())
 }
 
 /// Shared tenant/namespace binding helper for executors carrying prefix, KV-disk, and

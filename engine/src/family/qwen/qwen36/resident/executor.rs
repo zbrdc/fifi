@@ -4732,6 +4732,7 @@ mod tests {
                 prefill_pieces: fed_pieces(10, 4),
                 first_token_margin: Some(margin),
                 session_park: None,
+                layer_visits: None,
             },
             "usage"
         );
@@ -5253,6 +5254,7 @@ mod tests {
                     prefill_pieces: fed_pieces(prompt_tokens as usize, 2),
                     first_token_margin: first_margin,
                     session_park: None,
+                    layer_visits: None,
                 }),
                 "round {round}: usage"
             );
@@ -7635,6 +7637,7 @@ mod tests {
                     },
                     first_token_margin: top2_margin(&logits_alone(prompt)[..VOCAB]),
                     session_park: None,
+                    layer_visits: None,
                 }),
                 "round {round}: usage"
             );

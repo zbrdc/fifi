@@ -705,6 +705,7 @@ fn build_slot<E: ExecutorOps>(
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             session_park: None,
+            layer_visits: None,
         },
         ready: false,
         finished: false,
@@ -857,6 +858,15 @@ fn prefill<E: ExecutorOps>(
             .add_delta(&before, &after);
     }
     result?;
+    if let Some(report) = executor.layer_visit_report() {
+        let visits = slot
+            .usage
+            .layer_visits
+            .get_or_insert_with(|| Box::new(report));
+        visits.replay_tokens = visits
+            .replay_tokens
+            .saturating_add(report.replay_visits as u64 * rows as u64);
+    }
     slot.usage.prefill_pieces.count = slot.usage.prefill_pieces.count.saturating_add(1);
     slot.usage.prefill_pieces.max_rows = slot
         .usage

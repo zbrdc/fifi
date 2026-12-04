@@ -373,6 +373,11 @@ pub(crate) trait ExecutorOps {
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         None
     }
+    /// The layer visits of a looped-depth model's visit list (log-only, `None` for a stock
+    /// list or an executor that keeps none).
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        None
+    }
     /// Portable dormant KV recall and tiering snapshot when `FIFI_KV_DORMANT_RECALL=1` is armed
     /// on this executor (`None` when dormant recall is off).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
@@ -868,6 +873,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         self.step.stepper_prefill_bank_report()
+    }
+
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.step.stepper_layer_visit_report()
     }
 
     fn background_pending(&self) -> bool {
@@ -1382,6 +1391,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
 
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         self.model.stepper_prefill_bank_report()
+    }
+
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.model.stepper_layer_visit_report()
     }
 
     fn background_pending(&self) -> bool {

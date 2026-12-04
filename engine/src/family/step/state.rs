@@ -5,9 +5,9 @@
 
 use super::attend::Cache;
 use super::delta::{Delta, DeltaState};
-use super::layout::{PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout};
 #[cfg(feature = "native-cuda")]
 use super::layout::{CheckpointPlan, ring_cell_runs, standalone_plane_layout};
+use super::layout::{PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 #[cfg(all(test, feature = "native-cuda"))]
@@ -505,6 +505,7 @@ impl State<DefaultBuffer> {
                 })
                 .collect(),
             position_encoding: self.position_encoding.clone(),
+            recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
         }
     }
 

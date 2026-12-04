@@ -1232,7 +1232,10 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
 
     // Within TTL (and degraded cooldown if scratch disk is momentarily slow): reuses cached rate.
     let second = probe_direct_io_with(&root, 1_030, 900, 60, no_latency_warn).unwrap();
-    assert!(second.from_cache, "second probe inside window must hit cache");
+    assert!(
+        second.from_cache,
+        "second probe inside window must hit cache"
+    );
     assert_eq!(second.rate_bps, first.rate_bps);
 
     // TTL=0 disables cache reuse and forces a fresh probe.
@@ -1245,7 +1248,10 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
 
     // Backward clock jump (now < ts) invalidates the cache entry.
     let backwards = probe_direct_io_with(&root, 1_999, 900, 60, no_latency_warn).unwrap();
-    assert!(!backwards.from_cache, "future cache timestamp must re-probe");
+    assert!(
+        !backwards.from_cache,
+        "future cache timestamp must re-probe"
+    );
 
     // Mismatched dev/ino invalidates the cache entry.
     let (dev, ino) = dir_dev_ino(&root).unwrap();
@@ -1274,7 +1280,10 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
     .unwrap();
     std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
     let wrong_ino = probe_direct_io_with(&root, 2_501, 900, 60, no_latency_warn).unwrap();
-    assert!(!wrong_ino.from_cache, "mismatched inode must invalidate cache");
+    assert!(
+        !wrong_ino.from_cache,
+        "mismatched inode must invalidate cache"
+    );
 
     // Corrupt JSON or below-floor rate falls back cleanly to a fresh probe.
     std::fs::write(root.join(PROBE_CACHE_FILE), b"{corrupt").unwrap();
@@ -1393,7 +1402,11 @@ fn probe_cache_adaptive_invalidation_cooldown_and_recovery_policy() {
         assert!(o.from_cache && !o.healthy && !o.slow_reprobe);
         assert_eq!(o.rate_bps, 40.0 * mib);
     }
-    assert_eq!(probes.get(), 2, "must not probe-storm within degraded cooldown");
+    assert_eq!(
+        probes.get(),
+        2,
+        "must not probe-storm within degraded cooldown"
+    );
 
     // 4. Once cooldown expires (age > 60s), the next open re-probes and observes storage recovery!
     sector_ms.set(1.2);
@@ -1477,7 +1490,10 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
     //    without tripping runtime_degraded or marking the persisted healthy seed unhealthy.
     disk.record_read_sample(sample_bytes, 1_000.0);
     let blip_est = disk.estimate_read_ms(sample_bytes);
-    assert!(blip_est > healthy_est, "live estimator must react to slow read");
+    assert!(
+        blip_est > healthy_est,
+        "live estimator must react to slow read"
+    );
     assert!(
         !disk.tier.cache.is_runtime_degraded(),
         "single blip must not trip sustained degradation"
@@ -1733,7 +1749,11 @@ fn adaptive_relative_sector_contention_detects_spikes_without_false_positives_or
     let o5 = run(1_050).unwrap();
     assert!(o5.from_cache && !o5.slow_reprobe);
     assert_eq!(o5.contention_reason, Some("cooldown_suppressed"));
-    assert_eq!(probes.get(), 2, "must suppress probe storms inside cooldown");
+    assert_eq!(
+        probes.get(),
+        2,
+        "must suppress probe storms inside cooldown"
+    );
 
     // 5. After cooldown expires (age >= 60s), recovered idle latency (0.14 ms) resumes normal
     //    cache hits while preserving the learned sector baseline.
@@ -1813,4 +1833,48 @@ fn tenant_scope_isolates_disk_namespaces_in_shared_dir_and_shares_trusted_namesp
             .unwrap(),
         parts_shared
     );
+}
+
+fn loop_load() -> LoadIdentity {
+    LoadIdentity::unscoped(
+        "w-loop",
+        "tok",
+        "tpl",
+        "steps-fp16",
+        "attn-loop-test",
+        FamilyContract {
+            adapter: "raon1.loop",
+            backend: "test.backend",
+            snapshot_schema: "test.state.v1",
+            payload_abi: "test.payload.v1",
+            position_policy: "absolute",
+            render_mode: "chat",
+        },
+    )
+}
+
+#[test]
+fn stock_recurrence_keeps_the_namespace_while_depth_or_adapter_changes_it() {
+    let base = loop_load();
+    let stock = RecurrenceDescriptor::stock();
+    let mut stock_load = base.clone();
+    stock_load.recurrence = stock;
+    assert_eq!(stock_load.namespace(), base.namespace());
+    let two_passes = RecurrenceDescriptor {
+        passes: 2,
+        core: (12, 22),
+        adapter: String::new(),
+    };
+    let mut looped = base.clone();
+    looped.recurrence = two_passes.clone();
+    assert_ne!(looped.namespace(), base.namespace());
+    assert_eq!(looped.weights, base.weights, "the base weights stay shared");
+    assert_eq!(looped.recurrence, two_passes);
+    let trained = RecurrenceDescriptor {
+        adapter: "sha256:loop-adapter".into(),
+        ..two_passes
+    };
+    let mut trained_load = base.clone();
+    trained_load.recurrence = trained;
+    assert_ne!(trained_load.namespace(), looped.namespace());
 }
