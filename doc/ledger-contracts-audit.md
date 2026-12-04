@@ -158,3 +158,82 @@ Wolfram queries (wa CLI, 2026-12-04): `13530198016 bytes in GiB` (12.6), `(85899
 2*2534408192) bytes in MiB` (13026), `11896553472 bytes in GiB` (11.08),
 `3254779904 bytes in GiB` (3.031), `848625664 bytes in MiB` (809.3), `9529454592 bytes in GiB` (8.875),
 `3254779904 - 848625664` (2406154240).
+
+## 13. Third directive (2026-12-04 12:45Z): release mechanisms, the one-front window, C1 landed, C2 and C5 designed
+
+The C4 device evidence of section 12 is accepted within its scope (the Inkling pair on the 3090,
+frozen binary 39c4b9814668bc90); `FIFI_HOST_LEDGER` stays default-off. No pause was recorded on
+the shared GPU log or in the local instructions at 12:55Z; the runs below took one card lease.
+
+**Release mechanisms, instrumented.** The ledger's lifecycle paths leave one line each: the
+owner's release names its trigger (`the starter's load call returned`, `the engine thread's load
+ended, on return or on unwind`, the holder's close) with the pid and the figure it withdrew, and
+a reader's removal of a dead process's file names the reclamation (`reclaimed the stale promise
+of pid N (B bytes): the pid is gone`). The frozen binary predates these lines, so the same lease
+sampled the ledger directory every 0.2 s (`pid=promised bytes`), which shows the mechanism
+without them.
+
+**Simultaneous admission inside a controlled window (gate iii).** The fronts start only once
+`MemAvailable` has sat inside the one-front window for three consecutive seconds: `[10610,
+13026)` MiB (wa: 8589934592 + 2534408192 bytes = 10609 MiB; 8589934592 + 2*2534408192 bytes =
+13026 MiB). Measured: 11556 MiB (11.29 GiB) at the start, two triggers at one instant, pid 981013
+published 2534408192 bytes under the lock and was admitted (its first turn answered 200); the
+other front was refused by the ledger alone: `needs 2534408192 bytes plus 8589934592 bytes for
+the OS floor and 2534408192 bytes promised to other loading engines. Available host/cgroup
+budget: 12672745472 bytes` (the bare spare, 4082810880 bytes, would pass it; less the promise,
+1548402688 bytes stand). The promise stood 6.183 s and its owner withdrew it at the load's end.
+
+**A failed load inside the window: a finding for C5.** In the second run (12569 MiB, 12.27 GiB,
+at the start) the front passed its first host check (pid 999555, 2534408192 bytes), then refused
+itself two seconds later at a second check of the same requirement: `Available host/cgroup
+budget: 10438811648 bytes` (9.72 GiB) against 11124342784 bytes needed with the floor. Its own
+text state had materialized between the two checks and left `MemAvailable`, while the same
+requirement was asked for again: the owner's materialized allocation is counted twice, once as
+consumed and once as required. The earlier run at 24 GiB hid this behind its margin. The release
+mechanism is established all the same: the file was gone 3.233 s after the failure status, with
+the front alive and no admission by any other process in the interval, so the owner released it
+(proactive rollback); a reader's reclamation is the other line, shown by the stale-file gate of
+section 12. Contract for C5's next slice: a process's promise counts its reservation until the
+load's end, and the bytes it materializes are credited back to its own later checks
+(`HostLedger::materialized(bytes)` beside the allocation that materializes them), so observed
+free memory less outstanding reservations counts each byte once.
+
+**C1, landed.** `HostFacts::unreserved_budget` is the budget less the other live processes'
+promises (the snapshot's figure and the live one, the larger), and `host_available_bytes_for`
+hands the streamed host checks (the Nemotron35 serving admission) that figure, so a check outside
+`admit_*` subtracts what the one admission check subtracts. Pinned by one unit test. Gates: fmt,
+clippy `-D warnings`, `family::mem` 230 passed / 2 ignored, `nemotron35::admission` 5 passed /
+2 ignored. Open under C1: the streamed check still decides outside the ledger lock and publishes
+no promise of its own; the next slice runs it under `HostLedger::admission` and records it.
+
+**C2, designed; the Xavier is the environment.** A unified host is `Provenance::Unified` (the
+MLX families) or, on Linux, a CUDA device whose `integrated` attribute is set (a vendor-neutral
+attribute; the Jetson is its first case). On such a host the device plan's demand (tensors,
+cache, work, headroom) at `plan::admit` is added to the process's promise under the same lock
+(`HostLedger::record_device`), so one promise covers the host and device bytes of one pool, and
+each byte is counted once: the device allocations leave `MemAvailable` only as they materialize,
+and the reservation stands until the load's end. Environment facts for the qualification: CUDA
+12.2 `nvcc` (JetPack 5), a cargo under the system prefix, 8 cores, 436 GB free on the NVMe and
+models for a second family (a 12B code model at Q4_K_M, about 7 GB). The branch is built there
+next and the pair race runs with the second family.
+
+**C5, designed.** Commitments stay in the ledger directory, keyed by stable identities: the
+memory domain (`host`, or a device by its PCI bus id and UUID) and the owner pid (`<pid>` for
+the host domain, `<pid>@<domain>` for a device). A reader sums the domain it admits against, so
+VRAM commitments and host commitments are coordinated by one infrastructure and never mixed
+into one figure. Reservations are the promise files of loading processes; materialized
+allocations belong to their owner and are credited back as above; admission compares the
+requirement against observed free memory less the other processes' outstanding reservations.
+
+**Responsibilities, kept apart.** ResourceLedger owns device allocations, TierPlan plans the
+placement, HostLedger admits the host and device commitments and runs the load window's
+lifecycle, ResidencyManager orchestrates engines, switches and restoration. Each extension
+above lands inside one of them; no competing manager is introduced. C3 (`stage(key, bytes)` with
+the transfer under the same lock and rollback on cancellation) is built with its first real
+staging caller, as section 3 defines it.
+
+**Separate items.** The laptop's build environment (a CUDA 12.x image for its driver level) is
+resolved on its own before any run there. The roadmap stands: hierarchical VRAM, RAM and local
+NVMe residency, the VirtualExpertPool, shared immutable weight caching under Honeycomb, with
+independent model state and measured transition costs for ARC (sections 9 to 11). No default
+changes; the GitHub origin stays on HOLD.
