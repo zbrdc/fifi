@@ -37,9 +37,9 @@ use crate::server::config::{
 pub(crate) const DETECTABLE_FAMILIES: &[(&str, &[&str])] = &[
     (Q36_FAMILY, crate::family::QWEN3_6_35B_A3B.model_types),
     (DENSE_FAMILY, crate::family::QWEN3_8_27B_DENSE.model_types),
-    /// The lineage: an explicit `--family qwen` is accepted and the model is identified from the
-    /// directory when the config is read. No model type of its own, so it never matches a
-    /// model in auto-detection.
+    // The lineage: an explicit `--family qwen` is accepted and the model is identified from the
+    // directory when the config is read. No model type of its own, so it never matches a
+    // model in auto-detection.
     (crate::family::QWEN_FAMILY, &[]),
     (inkling2_mini::FAMILY, &[inkling2_mini::MODEL_TYPE]),
 ];

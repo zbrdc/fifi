@@ -10,7 +10,7 @@ pub(crate) mod factory;
 #[allow(unused_imports)]
 pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as host_plan;
 mod hyper;
-mod load;
+pub(in crate::family::qwen) mod load;
 
 /// The preflight rows entry of this build: the family's own function where
 /// the CUDA load path is compiled in, `None` everywhere else — those builds

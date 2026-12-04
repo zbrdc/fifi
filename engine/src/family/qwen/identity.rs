@@ -1,30 +1,40 @@
 //! The `qwen` family: which of its models a checkpoint is, and which executor serves it.
 //!
 //! The family is the lineage; a [`FamilySpec`] names one model of it. A model is identified from
-//! its checkpoint, never named by the operator: `config.json` `model_type` (root or
-//! `text_config`) selects a spec of [`QWEN_VARIANTS`], else the `general.architecture` of the
-//! weights file does. The executor follows from the model's execution [`Shape`], not from its
-//! name, and both loaders read every dimension from the checkpoint: a spec's dimensions are a
-//! reference and a test oracle, never what a step reads.
+//! its checkpoint, never named by the operator and never by an architecture string alone: the
+//! `qwen4exp` GGUF architecture is shared by every model of the next shape. A `config.json`
+//! `model_type` names a candidate, and the geometry the file declares must be that model's
+//! exactly, with the tensor inventory in agreement; a GGUF of the next shape is identified by
+//! the geometry its metadata and tensor table declare. A geometry that matches no model, or a
+//! `model_type` whose geometry is another model's, is refused with the differences named. The
+//! executor follows from the model's execution [`Shape`], and the loaders read every dimension
+//! from the checkpoint: a spec's dimensions are a reference and a test oracle, never what a
+//! step reads.
 
 use std::path::Path;
 
 use crate::EngError;
 use crate::capability::inspect;
-use crate::family::spec::{FamilySpec, QWEN_VARIANTS, QWEN3_6_35B_A3B, QWEN3_8_FLASH_NEXT};
+use crate::family::qwen::flash_next::load::{self, Dims};
+use crate::family::spec::{
+    FamilySpec, QWEN_FAMILY, QWEN_VARIANTS, QWEN3_6_35B_A3B, QWEN3_8_FLASH_NEXT,
+};
 
-/// The execution shapes of the lineage: what a step is made of, hence which starter serves it.
+/// The two execution shapes of the lineage: which executor serves a model and which readers
+/// its loader has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shape {
-    /// DeltaNet and full attention behind RMS norms, one residual, MoE or dense feed-forward.
+    /// Qwen3.6-Flash: group-norm attention, MoE, standard residual.
     Hybrid,
-    /// DeltaNet and QSA under hyper-connections, n-gram input rows, MoE.
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B: DeltaNet and QSA in alternation, 4-branch hyper
+    /// connections, PLE n-grams, MoE.
     Next,
 }
 
 impl Shape {
-    /// The model name the server keys its starters, protocols, reuse defaults and option gates
-    /// by: the representative of the shape. Every model of a shape takes that starter.
+    /// The family name the server keys its starters, protocols, reuse defaults and option gates
+    /// by: the representative of the shape. Every model of a shape takes that starter, and a
+    /// model's own name is known to the loaders through the checkpoint they read.
     pub(crate) fn family(self) -> &'static str {
         match self {
             Self::Hybrid => QWEN3_6_35B_A3B.name,
@@ -33,8 +43,7 @@ impl Shape {
     }
 }
 
-/// The shape of a model from what its descriptor says a step is made of: the hyper-connection
-/// residual comes with QSA and the n-gram input, and only the next shape has it.
+/// The execution shape of a model of the family.
 pub(crate) fn shape_of(spec: &FamilySpec) -> Shape {
     if spec.hyper.is_some() {
         Shape::Next
@@ -43,17 +52,18 @@ pub(crate) fn shape_of(spec: &FamilySpec) -> Shape {
     }
 }
 
-/// The one spec of the lineage whose `model_types` holds a `model_type` of `seen`; `None` when
-/// none does. The table's model types are disjoint, so two cannot match.
+/// The model whose `model_type` is among `seen`; `None` when none is. Shared model types
+/// between two models are refused by the spec tests.
 pub(crate) fn by_model_type(seen: &[String]) -> Option<&'static FamilySpec> {
-    QWEN_VARIANTS
-        .iter()
-        .find(|spec| spec.matches_model_type(seen))
+    QWEN_VARIANTS.iter().find(|spec| {
+        seen.iter()
+            .any(|mt| spec.model_types.contains(&mt.as_str()))
+    })
 }
 
-/// The spec of a weights file's `general.architecture`, when a starter of the family serves
-/// it. A file carries no model type, so the architecture names the shape's representative; the
-/// file's own metadata gives the dimensions.
+/// The model whose [`FamilySpec`] a weights file's `general.architecture` belongs to: the
+/// representative of the shape the architecture serves. Of the next shape that is only a
+/// candidate, since both its models carry `qwen4exp`: [`identify`] tells them apart by geometry.
 pub(crate) fn by_architecture(architecture: &str) -> Option<&'static FamilySpec> {
     match architecture {
         "qwen35moe" => Some(&QWEN3_6_35B_A3B),
@@ -62,127 +72,384 @@ pub(crate) fn by_architecture(architecture: &str) -> Option<&'static FamilySpec>
     }
 }
 
-/// The model of a weights directory: by `config.json` `model_type`, else by the architecture of
-/// its largest weights file (for one model, size orders the quantizations by bits per weight).
-/// `Err` names the directory and what was looked for.
+/// The model of `shape` whose geometry is exactly `dims`; `Err` names every candidate's
+/// differences when none matches.
+fn by_dims(dims: &Dims, shape: Shape) -> Result<&'static FamilySpec, EngError> {
+    let candidates: Vec<(&FamilySpec, Vec<String>)> = QWEN_VARIANTS
+        .iter()
+        .filter(|spec| shape_of(spec) == shape)
+        .map(|spec| (spec, dims.differences_from(spec)))
+        .collect();
+    if let Some(&(spec, _)) = candidates
+        .iter()
+        .find(|(_, differences)| differences.is_empty())
+    {
+        return Ok(spec);
+    }
+    let report = candidates
+        .iter()
+        .map(|(spec, differences)| format!("{}: {}", spec.name, differences.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(EngError::Checkpoint(format!(
+        "family {QWEN_FAMILY}: geometry {} matches no model of the family ({report})",
+        dims.describe()
+    )))
+}
+
+/// The model of a weights directory: by `config.json` `model_type`, else by the metadata of its
+/// largest weights file of a lineage architecture (for one model, size orders the quantizations
+/// by bits per weight). `Err` names the directory and what was looked for or found.
 pub(crate) fn identify(model_dir: &Path) -> Result<&'static FamilySpec, EngError> {
     let inspection = inspect::inspect(model_dir, model_dir)?;
     if let Some(spec) = by_model_type(&inspection.config_model_types) {
-        return Ok(spec);
+        return from_config(model_dir, spec, &inspection.config_model_types);
     }
     let known = |file: &&inspect::GgufFact| {
         file.architecture
             .as_deref()
-            .is_some_and(|a| by_architecture(a).is_some())
+            .is_some_and(|architecture| by_architecture(architecture).is_some())
     };
-    let by_file = inspection
+    let file = inspection
         .gguf_files
         .iter()
         .filter(known)
-        .max_by_key(|file| file.file_bytes)
-        .and_then(|file| file.architecture.as_deref())
-        .and_then(by_architecture);
-    by_file.ok_or_else(|| {
-        let architectures: Vec<&str> = inspection
-            .gguf_files
-            .iter()
-            .filter_map(|file| file.architecture.as_deref())
-            .collect();
-        let model_types = QWEN_VARIANTS
-            .iter()
-            .flat_map(|spec| spec.model_types.iter().copied())
-            .collect::<Vec<_>>()
-            .join(", ");
+        .max_by_key(|file| file.file_bytes);
+    let Some(file) = file else {
+        return Err(names_no_model(model_dir, &inspection));
+    };
+    let path = model_dir.join(&file.file);
+    let Some(architecture) = file.architecture.as_deref() else {
+        return Err(names_no_model(model_dir, &inspection));
+    };
+    match architecture {
+        "qwen4exp" => {
+            // The architecture string names the shape, never the model.
+            let dims = load::gguf_dims(&path).map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "family {QWEN_FAMILY}: {}: a qwen4exp file is identified by its geometry, not \
+                     its architecture string, and the geometry cannot be read: {}",
+                    path.display(),
+                    error.describe()
+                ))
+            })?;
+            by_dims(&dims, Shape::Next)
+        }
+        _ => by_architecture(architecture).ok_or_else(|| names_no_model(model_dir, &inspection)),
+    }
+}
+
+fn names_no_model(model_dir: &Path, inspection: &inspect::ModelInspection) -> EngError {
+    let model_types = QWEN_VARIANTS
+        .iter()
+        .flat_map(|spec| spec.model_types.iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let architectures = ["qwen35moe", "qwen4exp"];
+    let mut looked = format!("config.json model_type among [{model_types}]");
+    for file in &inspection.gguf_files {
+        if let Some(architecture) = &file.architecture {
+            looked.push_str(&format!(
+                ", {} (general.architecture {architecture})",
+                file.file
+            ));
+        }
+    }
+    EngError::Checkpoint(format!(
+        "family {QWEN_FAMILY}: {}: names no model of the family: looked for {looked}; \
+         GGUF general.architecture among {architectures:?}",
+        model_dir.display()
+    ))
+}
+
+/// The model a `config.json` names, with its geometry and its tensor inventory checked. A
+/// hybrid-shape model has no geometry reader yet and is taken by its model type alone; its
+/// loader checks every field it reads.
+fn from_config(
+    model_dir: &Path,
+    spec: &'static FamilySpec,
+    seen: &[String],
+) -> Result<&'static FamilySpec, EngError> {
+    if shape_of(spec) != Shape::Next {
+        return Ok(spec);
+    }
+    let config = std::fs::read(model_dir.join("config.json")).map_err(|error| {
         EngError::Checkpoint(format!(
-            "family {}: {} names no model of the family (config.json model_type {:?}; GGUF architectures {:?}); expected a model_type of {model_types} or a GGUF of architecture qwen35moe or qwen4exp",
-            crate::family::spec::QWEN_FAMILY,
-            model_dir.display(),
-            inspection.config_model_types,
-            architectures
+            "family {QWEN_FAMILY}: {}: cannot read config.json: {error}",
+            model_dir.display()
         ))
-    })
+    })?;
+    let dims = Dims::read(&config).map_err(|error| {
+        EngError::Checkpoint(format!(
+            "family {QWEN_FAMILY}: {}: config.json model_type {seen:?} names {}, but its \
+             geometry is invalid: {}",
+            model_dir.display(),
+            spec.name,
+            error.describe()
+        ))
+    })?;
+    let differences = dims.differences_from(spec);
+    if !differences.is_empty() {
+        let other = QWEN_VARIANTS.iter().find(|other| {
+            shape_of(other) == Shape::Next && dims.differences_from(other).is_empty()
+        });
+        return Err(EngError::Checkpoint(match other {
+            Some(other) => format!(
+                "family {QWEN_FAMILY}: {}: contradictory metadata: config.json model_type \
+                 {seen:?} names {}, but the geometry is {}'s ({})",
+                model_dir.display(),
+                spec.name,
+                other.name,
+                differences.join(", ")
+            ),
+            None => format!(
+                "family {QWEN_FAMILY}: {}: config.json model_type {seen:?} names {}, but its \
+                 geometry matches no model of the family ({})",
+                model_dir.display(),
+                spec.name,
+                differences.join(", ")
+            ),
+        }));
+    }
+    // A single-file checkpoint has no index; its loader reads the tensors themselves.
+    let index = model_dir.join("model.safetensors.index.json");
+    if index.is_file() {
+        let names = tensor_names(&index)?;
+        dims.check_inventory(names.iter().map(String::as_str))
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "family {QWEN_FAMILY}: {}: {}",
+                    model_dir.display(),
+                    error.describe()
+                ))
+            })?;
+    }
+    Ok(spec)
+}
+
+/// The tensor names a `model.safetensors.index.json` maps; a file without a `weight_map` names
+/// none, which the inventory check refuses.
+fn tensor_names(index: &Path) -> Result<Vec<String>, EngError> {
+    let text = std::fs::read_to_string(index)
+        .map_err(|error| EngError::Checkpoint(format!("{}: {error}", index.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| EngError::Checkpoint(format!("{}: {error}", index.display())))?;
+    Ok(value
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::spec::{QWEN3_8_27B_DENSE, QWEN4_35B_A3B};
+    use crate::family::spec::QWEN3_8_27B_DENSE;
+    use serde_json::Value;
+
+    const QWEN4_CONFIG: &str = include_str!("../../../tests/fixtures/qwen4_35b_a3b_config.json");
+    const FLASH_NEXT_CONFIG: &str =
+        include_str!("../../../tests/fixtures/qwen3_8_flash_next_config.json");
+
+    fn dims(text: &str) -> Dims {
+        Dims::read(text.as_bytes()).expect("a config the loader reads")
+    }
+
+    fn config_dir(text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.json"), text).expect("config");
+        dir
+    }
+
+    /// An inventory of `layers` MoE layers in the published bf16 layout: fused expert stacks,
+    /// and the PLE block with its n-gram shards at `ple_layer`.
+    fn write_index(dir: &Path, layers: usize, ple_layer: usize, shards: usize) {
+        let mut names = vec![
+            "lm_head.weight".to_string(),
+            "model.language_model.embed_tokens.weight".to_string(),
+        ];
+        for layer in 0..layers {
+            let at = format!("model.language_model.layers.{layer}.");
+            names.push(format!("{at}mlp.experts.gate_up_proj"));
+            names.push(format!("{at}mlp.experts.down_proj"));
+            names.push(format!("{at}self_attn.q_proj.weight"));
+            if layer == ple_layer {
+                names.push(format!("{at}ple.key_proj.weight"));
+                for shard in 0..shards {
+                    names.push(format!(
+                        "{at}ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
+                    ));
+                }
+            }
+        }
+        let weight_map: serde_json::Map<String, Value> = names
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    Value::String("model-00001-of-00001.safetensors".into()),
+                )
+            })
+            .collect();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::json!({ "weight_map": weight_map }).to_string(),
+        )
+        .expect("index");
+    }
 
     #[test]
     fn a_shape_follows_from_the_residual_and_names_the_starter_that_serves_it() {
         assert_eq!(shape_of(&QWEN3_6_35B_A3B), Shape::Hybrid);
-        assert_eq!(shape_of(&QWEN3_8_27B_DENSE), Shape::Hybrid);
         assert_eq!(shape_of(&QWEN3_8_FLASH_NEXT), Shape::Next);
-        assert_eq!(shape_of(&QWEN4_35B_A3B), Shape::Next);
+        assert_eq!(shape_of(&crate::family::spec::QWEN4_35B_A3B), Shape::Next);
         assert_eq!(Shape::Hybrid.family(), "qwen3_6_35b_a3b");
         assert_eq!(Shape::Next.family(), "qwen3_8_flash_next");
-        // Every model takes the starter of its shape.
-        for spec in QWEN_VARIANTS {
-            let shape = shape_of(spec);
-            assert!(
-                spec.name == shape.family()
-                    || (spec.name == QWEN3_8_27B_DENSE.name && shape == Shape::Hybrid)
-                    || (spec.name == QWEN4_35B_A3B.name && shape == Shape::Next),
-                "{} has no starter of its shape",
-                spec.name
-            );
-        }
     }
 
     #[test]
     fn a_model_type_names_one_model_and_an_unknown_one_names_none() {
-        let seen = |types: &[&str]| types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            by_model_type(&seen(&["qwen3_5_moe"])).map(|s| s.name),
-            Some("qwen3_6_35b_a3b")
-        );
-        assert_eq!(
-            by_model_type(&seen(&["qwen4_moe"])).map(|s| s.name),
+            by_model_type(&["qwen4_moe".to_string()]).map(|spec| spec.name),
             Some("qwen4_35b_a3b")
         );
-        assert_eq!(by_model_type(&seen(&["qwen4_moe_vision"])), None);
-        assert_eq!(by_model_type(&[]), None);
         assert_eq!(
-            by_architecture("qwen35moe").map(|s| s.name),
+            by_model_type(&["qwen3_5_moe".to_string()]).map(|spec| spec.name),
             Some("qwen3_6_35b_a3b")
         );
-        assert_eq!(
-            by_architecture("qwen4exp").map(|s| s.name),
-            Some("qwen3_8_flash_next")
-        );
-        assert_eq!(by_architecture("llama"), None);
+        assert_eq!(by_model_type(&["qwen3_8_dense".to_string()]), None);
+        assert_eq!(by_model_type(&["llama".to_string()]), None);
     }
 
     #[test]
-    fn a_directory_is_identified_by_its_config_then_by_its_largest_gguf() {
+    fn the_geometry_of_a_checkpoint_names_one_model_of_the_next_shape() {
+        assert_eq!(
+            by_dims(&dims(QWEN4_CONFIG), Shape::Next).map(|spec| spec.name),
+            Ok("qwen4_35b_a3b")
+        );
+        assert_eq!(
+            by_dims(&dims(FLASH_NEXT_CONFIG), Shape::Next).map(|spec| spec.name),
+            Ok("qwen3_8_flash_next")
+        );
+        let mut unknown: Value = serde_json::from_str(QWEN4_CONFIG).expect("json");
+        unknown["text_config"]["num_experts"] = Value::from(128);
+        let refused = by_dims(&dims(&unknown.to_string()), Shape::Next)
+            .expect_err("a geometry of no model")
+            .describe();
+        assert!(
+            refused.contains("matches no model of the family")
+                && refused.contains("qwen4_35b_a3b: num_experts 128 (spec 256)")
+                && refused.contains("qwen3_8_flash_next: hidden_size 2048 (spec 2560)"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_config_is_identified_with_its_geometry_and_its_inventory() {
+        let dir = config_dir(QWEN4_CONFIG);
+        assert_eq!(
+            identify(dir.path()).map(|spec| spec.name),
+            Ok("qwen4_35b_a3b"),
+            "a directory without an index is taken by its config; its loader reads the tensors"
+        );
+        write_index(dir.path(), 40, 1, 128);
+        assert_eq!(
+            identify(dir.path()).map(|spec| spec.name),
+            Ok("qwen4_35b_a3b")
+        );
+
+        let other = config_dir(QWEN4_CONFIG);
+        write_index(other.path(), 48, 1, 128);
+        let text = identify(other.path())
+            .expect_err("48 layers of tensors")
+            .describe();
+        assert!(
+            text.contains(
+                "tensor inventory disagrees with config.json: layer 40 has tensors beyond \
+                 num_hidden_layers 40"
+            ),
+            "{text}"
+        );
+
+        let other = config_dir(QWEN4_CONFIG);
+        write_index(other.path(), 40, 1, 127);
+        let text = identify(other.path())
+            .expect_err("127 n-gram shards")
+            .describe();
+        assert!(
+            text.contains("n-gram table in 127 shards, split_ngram_parts is 128"),
+            "{text}"
+        );
+
+        let other = config_dir(QWEN4_CONFIG);
+        write_index(other.path(), 40, 2, 128);
+        let text = identify(other.path())
+            .expect_err("the PLE block at another layer")
+            .describe();
+        assert!(
+            text.contains("layer 1 has no PLE block for ple_layer_ids [2]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_config_that_contradicts_its_model_type_is_refused() {
+        let mut wrong: Value = serde_json::from_str(FLASH_NEXT_CONFIG).expect("json");
+        wrong["model_type"] = Value::from("qwen4_moe");
+        wrong["text_config"]["model_type"] = Value::from("qwen4_moe_text");
+        let dir = config_dir(&wrong.to_string());
+        let text = identify(dir.path())
+            .expect_err("a Qwen4 model type on Flash-Next geometry")
+            .describe();
+        assert!(
+            text.contains("contradictory metadata")
+                && text.contains("names qwen4_35b_a3b, but the geometry is qwen3_8_flash_next's")
+                && text.contains("hidden_size 2560 (spec 2048)"),
+            "{text}"
+        );
+
+        let mut mixed: Value = serde_json::from_str(QWEN4_CONFIG).expect("json");
+        mixed["text_config"]["num_experts"] = Value::from(128);
+        let dir = config_dir(&mixed.to_string());
+        let text = identify(dir.path())
+            .expect_err("a geometry of no model")
+            .describe();
+        assert!(
+            text.contains("matches no model of the family")
+                && text.contains("num_experts 128 (spec 256)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_config_with_an_inconsistent_geometry_is_refused_by_name() {
+        let mut bad: Value = serde_json::from_str(QWEN4_CONFIG).expect("json");
+        bad["text_config"]["layer_types"]
+            .as_array_mut()
+            .expect("layer_types is an array")
+            .push(Value::from("full_attention"));
+        let dir = config_dir(&bad.to_string());
+        let text = identify(dir.path())
+            .expect_err("41 layer types for 40 layers")
+            .describe();
+        assert!(
+            text.contains("geometry is invalid") && text.contains("layer_types"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_qwen4exp_file_without_geometry_is_ambiguous_and_a_foreign_file_names_no_model() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let refused = identify(dir.path()).expect_err("an empty directory");
-        let text = refused.describe();
+        let text = identify(dir.path())
+            .expect_err("an empty directory")
+            .describe();
         assert!(
-            text.contains("family qwen") && text.contains("names no model"),
+            text.contains("family qwen")
+                && text.contains("names no model")
+                && text.contains("qwen4_moe")
+                && text.contains("qwen4exp"),
             "{text}"
-        );
-        assert!(
-            text.contains("qwen4_moe") && text.contains("qwen4exp"),
-            "{text}"
-        );
-
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"model_type":"qwen4_moe"}"#,
-        )
-        .expect("config");
-        assert_eq!(identify(dir.path()).map(|s| s.name), Ok("qwen4_35b_a3b"));
-
-        let other = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            other.path().join("config.json"),
-            r#"{"model_type":"llama"}"#,
-        )
-        .expect("config");
-        assert!(
-            identify(other.path()).is_err(),
-            "another model's type names nothing"
         );
 
         let tiny = |architecture: &str| {
@@ -193,18 +460,35 @@ mod tests {
             std::fs::write(dir.path().join("model.gguf"), tiny(architecture)).expect("gguf");
             dir
         };
-        assert_eq!(
-            identify(gguf("qwen4exp").path()).map(|s| s.name),
-            Ok("qwen3_8_flash_next"),
-            "a qwen4exp file names the next shape; its metadata gives the dimensions"
+        let text = identify(gguf("qwen4exp").path())
+            .expect_err("the architecture string alone names no model")
+            .describe();
+        assert!(
+            text.contains("identified by its geometry, not its architecture string")
+                && !text.contains("qwen3_8_flash_next"),
+            "{text}"
         );
         assert_eq!(
-            identify(gguf("qwen35moe").path()).map(|s| s.name),
-            Ok("qwen3_6_35b_a3b")
+            identify(gguf("qwen35moe").path()).map(|spec| spec.name),
+            Ok("qwen3_6_35b_a3b"),
+            "the hybrid shape has no geometry reader yet; its loader checks the file"
         );
         let text = identify(gguf("llama").path())
             .expect_err("a foreign architecture")
             .describe();
-        assert!(text.contains(r#"GGUF architectures ["llama"]"#), "{text}");
+        assert!(
+            text.contains(r#"GGUF general.architecture among ["qwen35moe", "qwen4exp"]"#),
+            "{text}"
+        );
+        assert_eq!(by_architecture("llama"), None);
+        assert_eq!(
+            by_architecture("qwen4exp").map(|spec| spec.name),
+            Some("qwen3_8_flash_next")
+        );
+        assert_eq!(
+            shape_of(&QWEN3_8_27B_DENSE),
+            Shape::Hybrid,
+            "the dense model is of the family but has no GGUF architecture here"
+        );
     }
 }

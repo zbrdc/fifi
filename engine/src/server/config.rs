@@ -406,16 +406,22 @@ impl Config {
         Ok(config)
     }
 
-    /// Rewrites every `family: "qwen"` entry to the model its directory holds, so the starters,
-    /// protocols, reuse defaults and option gates keep reading a model's family name. Runs before
-    /// anything reads the name; a directory that names no model of the family is refused here.
+    /// Rewrites every `family: "qwen"` entry to the family of the shape of the model its directory
+    /// holds (the shape's representative; every model of a shape takes that starter), so the
+    /// starters, protocols, reuse defaults and option gates keep reading a family name this
+    /// build supports. Runs before anything reads the name; a directory that names no model of
+    /// the family, or contradicts itself, is refused here.
     fn resolve_qwen_family(&mut self) -> Result<(), StartupError> {
         for (index, engine) in self.engines.iter_mut().enumerate() {
             if engine.family != crate::family::spec::QWEN_FAMILY {
                 continue;
             }
             match crate::family::qwen::identity::identify(&engine.model_dir) {
-                Ok(spec) => engine.family = spec.name.to_owned(),
+                Ok(spec) => {
+                    engine.family = crate::family::qwen::identity::shape_of(spec)
+                        .family()
+                        .to_owned();
+                }
                 Err(error) => {
                     return Err(StartupError(format!(
                         "engines[{index}].model_dir {}: {}",
@@ -1368,7 +1374,7 @@ mod tests {
 
         std::fs::write(
             dir.path().join("config.json"),
-            r#"{"model_type":"qwen4_moe"}"#,
+            include_str!("../../tests/fixtures/qwen4_35b_a3b_config.json"),
         )
         .expect("config");
         let config = load(&text("")).expect("identified");

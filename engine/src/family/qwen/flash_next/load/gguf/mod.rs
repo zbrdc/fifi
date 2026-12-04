@@ -183,7 +183,7 @@ fn upload_indexer_pair(
 
 /// Bounds of the open: the metadata of a model with a 250,000-token vocabulary is about 10 MB;
 /// the largest tensor is the 30 GB n-gram table.
-const LIMITS: GgufLimits = GgufLimits {
+pub(super) const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 256 << 20,
     max_tensor_bytes: 1 << 40,
 };
