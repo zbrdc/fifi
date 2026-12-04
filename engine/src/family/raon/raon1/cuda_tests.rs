@@ -26,6 +26,15 @@ fn model_path() -> PathBuf {
 }
 
 /// The device presence check of a test that was asked for by `--ignored`: no device fails it.
+/// The walk's DeltaNet states and single-plane F16 MLA rows: the stock 18 and 7, plus the core's
+/// (12..=22) nine and two (layers 15 and 19) per further pass. The stock walk has no loop account.
+fn walk_counts(device: &Raon1Device) -> (u64, u64) {
+    let passes = device
+        .loop_account()
+        .map_or(1, |account| account["passes"].as_u64().expect("passes"));
+    (18 + 9 * (passes - 1), 7 + 2 * (passes - 1))
+}
+
 fn require_device(test: &str) {
     assert!(device_present(test), "{test} needs a CUDA device");
 }
@@ -1685,15 +1694,20 @@ fn raon1_state_snapshot_equivalence_graph_replay_and_grow() {
             }
         }
     }
+    let rows = walk_counts(&device).1 as usize;
     assert_eq!(
-        key_planes, 7,
-        "Raon-1 must export 7 single-plane MLA caches"
+        key_planes, rows,
+        "Raon-1 must export {rows} single-plane MLA caches"
     );
     assert_eq!(
         val_planes, 0,
         "MLA single-plane caches have no separate V plane"
     );
-    assert_eq!(kv_bytes, PREFIX * 8_064, "exact MLA bytes (8,064 B/pos)");
+    assert_eq!(
+        kv_bytes,
+        PREFIX * rows * 1_152,
+        "exact MLA bytes (1,152 B/pos each)"
+    );
     assert_eq!(
         snap.payload_bytes() as usize,
         kv_bytes + rec_bytes,
@@ -2348,18 +2362,20 @@ fn raon1_pooled_sessions_isolation_growth_cancel_and_parity() {
         .expect("load_pooled Raon1Device");
     assert_eq!(model.ceiling_cells(), CEILING);
     assert_eq!(model.cells(), crate::family::cell_pool::INITIAL_CELLS);
-    // Verify exact per-session device memory accounting: 18 DeltaNet states + cells * 8064 + 32 B params.
+    // Verify exact per-session device memory accounting: DeltaNet states of 2,805,760 B each +
+    // cells * (MLA rows * 1,152 B) + 32 B params.
+    let (deltas, rows) = walk_counts(&model);
     let bytes_1k = model.part_bytes_at(1_024);
     let bytes_4k = model.part_bytes_at(4_096);
     assert_eq!(
         bytes_4k - bytes_1k,
-        3_072 * 8_064,
-        "part_bytes_at delta must match 7 single-plane F16 MLA rows (8,064 B/pos)"
+        3_072 * rows * 1_152,
+        "part_bytes_at delta must match {rows} single-plane F16 MLA rows (1,152 B/pos each)"
     );
     assert_eq!(
         bytes_1k,
-        50_503_680 + 1_024 * 8_064 + 32,
-        "part_bytes_at(1024) must equal 18 DeltaNet states + 1024 MLA rows + StepParams"
+        deltas * 2_805_760 + 1_024 * rows * 1_152 + 32,
+        "part_bytes_at(1024) must equal {deltas} DeltaNet states + 1024 * {rows} MLA rows + StepParams"
     );
 
     let header = model.weights_header().clone();
