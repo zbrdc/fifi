@@ -374,12 +374,33 @@ pub(crate) fn admit(demand: &Demand, free: u64) -> Result<u64, EngError> {
         .into_iter()
         .try_fold(demand.tensors, u64::checked_add)
         .ok_or_else(|| EngError::MemoryPlan("cuda admission: demand overflows u64".to_owned()))?;
+    // On a unified-memory device the pool is one: the other loading engines' outstanding
+    // promises come out of the device's free bytes here, and this plan's bytes join this
+    // process's promise for the next host admission of another engine. A discrete card keeps
+    // its own accounting.
+    let integrated = super::device_is_integrated().unwrap_or(false);
+    let free = if integrated {
+        free.saturating_sub(crate::family::mem::HostLedger::others_promised_bytes())
+    } else {
+        free
+    };
     if required > free {
+        let less = if integrated {
+            " less the other loading engines' promises"
+        } else {
+            ""
+        };
         return Err(EngError::MemoryPlan(format!(
             "cuda admission: need {required} bytes (tensors {}, KV cache {}, work {}, \
-             headroom {}), device has {free} free",
+             headroom {}), device has {free} free{less}",
             demand.tensors, demand.kv_cache, demand.work, demand.headroom
         )));
+    }
+    if integrated {
+        crate::family::mem::HostLedger::record_device(
+            required,
+            "the device plan on unified memory",
+        );
     }
     Ok(required)
 }

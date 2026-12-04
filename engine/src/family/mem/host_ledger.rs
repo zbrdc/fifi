@@ -52,7 +52,7 @@ const LOCK_FILE: &str = ".lock";
 
 /// The ledger of one process: the directory every enginesrv process of the user shares, and
 /// this process's pid, which names its own file.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct HostLedger {
     directory: PathBuf,
     pid: u32,
@@ -65,6 +65,17 @@ static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 static WINDOW_ON_ENGINE_THREAD: AtomicBool = AtomicBool::new(false);
 /// The open window's promise file, withdrawn when the window closes.
 static WINDOW_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// The open window's need: the largest figure its host admissions asked for.
+static WINDOW_NEED: AtomicU64 = AtomicU64::new(0);
+/// The open window's device figure: the largest plan a unified-memory device admitted. There
+/// the pool is one, so the plan's bytes are a commitment of the same process.
+static WINDOW_DEVICE: AtomicU64 = AtomicU64::new(0);
+/// The bytes the owner has reported materialized of the window's need by the allocation that
+/// materialized them ([`HostLedger::materialized`]): the largest figure reported inside the
+/// window.
+static WINDOW_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
+/// The ledger of the open window, which its allocations' reports publish through.
+static WINDOW_LEDGER: std::sync::Mutex<Option<HostLedger>> = std::sync::Mutex::new(None);
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -178,6 +189,9 @@ impl HostLedger {
     /// mechanism released a commitment.
     fn close_process_window(reason: &str) {
         WINDOW_OPEN.store(false, Ordering::SeqCst);
+        *WINDOW_LEDGER
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
         let file = WINDOW_FILE
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -185,9 +199,15 @@ impl HostLedger {
         let Some(file) = file else {
             return;
         };
-        let released = match promised_bytes(&file) {
-            Some(bytes) => format!("released its own promise of {bytes} bytes"),
-            None => "closed its load window with no promise".to_string(),
+        let need = WINDOW_NEED.load(Ordering::SeqCst);
+        let device = WINDOW_DEVICE.load(Ordering::SeqCst);
+        let released = if need == 0 && device == 0 {
+            "closed its load window with no promise".to_string()
+        } else {
+            let materialized = Self::materialized_of_window();
+            format!(
+                "withdrew its promise of {need} bytes ({materialized} materialized, {device} on the device)"
+            )
         };
         if std::fs::remove_file(&file).is_ok() {
             eprintln!(
@@ -198,7 +218,91 @@ impl HostLedger {
     }
 
     /// Records an admission that passed: only inside the window, and the window's largest
-    /// figure stands.
+    /// figure stands as its need.
+    fn promise(&self, required: u64, what: &str) {
+        if !Self::window_open() {
+            return;
+        }
+        WINDOW_NEED.fetch_max(required, Ordering::SeqCst);
+        self.publish(what);
+    }
+
+    /// Joins a device plan admitted on a unified-memory device to this process's promise.
+    fn device(&self, required: u64, what: &str) {
+        WINDOW_DEVICE.fetch_max(required, Ordering::SeqCst);
+        self.publish(what);
+    }
+
+    /// The bytes the owner has materialized of the window's need: what its allocations
+    /// reported, capped at the need; 0 outside a window. A later check of the same need counts
+    /// these bytes as taken already.
+    pub(crate) fn own_materialized_bytes() -> u64 {
+        if !Self::window_open() {
+            return 0;
+        }
+        Self::materialized_of_window()
+    }
+
+    fn materialized_of_window() -> u64 {
+        WINDOW_MATERIALIZED
+            .load(Ordering::SeqCst)
+            .min(WINDOW_NEED.load(Ordering::SeqCst))
+    }
+
+    /// Reports the bytes an allocation of the open window's need has materialized (pinned
+    /// state, host copies): the owner's later checks of that need count them as taken, and its
+    /// promise file carries the smaller outstanding figure. The resident set cannot stand in
+    /// for this figure: it also grows by the owner's reads of bytes that are not the need, and
+    /// crediting those would under-reserve the need's own allocation. Nothing changes outside
+    /// a window.
+    pub(crate) fn materialized(bytes: u64, what: &'static str) {
+        if !Self::window_open() {
+            return;
+        }
+        WINDOW_MATERIALIZED.fetch_max(bytes, Ordering::SeqCst);
+        let ledger = WINDOW_LEDGER
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(ledger) = ledger {
+            Self::admission(|| ledger.publish(what));
+        }
+    }
+
+    /// Joins a device plan's bytes to the open window's promise: on a unified-memory device the
+    /// pool is one, so the next host admission of another process subtracts them. Nothing
+    /// changes outside a window.
+    pub(crate) fn record_device(required: u64, what: &str) {
+        if let Some(ledger) = Self::here()
+            && Self::window_open()
+        {
+            ledger.device(required, what);
+        }
+    }
+
+    /// Writes the window's outstanding reservation: its need and device figure less what the
+    /// owner has materialized of the need. Readers count each byte once, since the materialized
+    /// bytes have already left `MemAvailable`.
+    fn publish(&self, what: &str) {
+        let outstanding = WINDOW_NEED
+            .load(Ordering::SeqCst)
+            .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst))
+            .saturating_sub(Self::materialized_of_window());
+        let _ = std::fs::create_dir_all(&self.directory);
+        let temporary = self.directory.join(format!(
+            "{}.{}.tmp",
+            self.pid,
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = std::fs::write(&temporary, format!("{outstanding} {what}\n"))
+            .and_then(|()| std::fs::rename(&temporary, self.file_of(self.pid)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
+
+    /// Records an admission that passed: only inside the window, and the window's largest
+    /// figure stands as its need.
     pub(crate) fn record(required: u64, what: &str) {
         if let Some(ledger) = Self::here() {
             ledger.promise(required, what);
@@ -249,6 +353,12 @@ impl HostLedger {
         *WINDOW_FILE
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(self.file_of(self.pid));
+        WINDOW_NEED.store(0, Ordering::SeqCst);
+        WINDOW_DEVICE.store(0, Ordering::SeqCst);
+        WINDOW_MATERIALIZED.store(0, Ordering::SeqCst);
+        *WINDOW_LEDGER
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(self.clone());
         WINDOW_OPEN.store(true, Ordering::SeqCst);
     }
 
@@ -282,24 +392,6 @@ impl HostLedger {
                 promised_bytes(&path)
             })
             .sum()
-    }
-
-    fn promise(&self, required: u64, what: &str) {
-        if !Self::window_open() || required <= promised_bytes(&self.file_of(self.pid)).unwrap_or(0)
-        {
-            return;
-        }
-        let _ = std::fs::create_dir_all(&self.directory);
-        let temporary = self.directory.join(format!(
-            "{}.{}.tmp",
-            self.pid,
-            TEMPORARY.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = std::fs::write(&temporary, format!("{required} {what}\n"))
-            .and_then(|()| std::fs::rename(&temporary, self.file_of(self.pid)));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
     }
 }
 
@@ -409,6 +501,53 @@ mod tests {
             !ledger.file_of(ledger.pid).exists(),
             "the promise is withdrawn"
         );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_promise_carries_the_outstanding_reservation() {
+        let _serialized = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("outstanding");
+        let ledger = HostLedger::new(directory.clone(), std::process::id());
+        // Outside a window the report changes nothing.
+        HostLedger::materialized(64 << 20, "the state");
+        assert!(!ledger.file_of(ledger.pid).exists());
+        ledger.open_window();
+        ledger.promise(128 << 20, "the state");
+        assert_eq!(promised_bytes(&ledger.file_of(ledger.pid)), Some(128 << 20));
+        // The allocation of the state materializes 64 MiB of the need.
+        HostLedger::materialized(64 << 20, "the state");
+        let after_state = promised_bytes(&ledger.file_of(ledger.pid));
+        let own = HostLedger::own_materialized_bytes();
+        ledger.device(32 << 20, "the plan on unified memory");
+        let after_plan = promised_bytes(&ledger.file_of(ledger.pid));
+        ledger.close_window();
+        assert_eq!(after_state, Some(64 << 20));
+        assert_eq!(own, 64 << 20);
+        assert_eq!(after_plan, Some(96 << 20));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_materialized_credit_is_capped_by_the_need() {
+        let _serialized = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("capped");
+        let ledger = HostLedger::new(directory.clone(), std::process::id());
+        ledger.open_window();
+        ledger.promise(32 << 20, "a small need");
+        // More has materialized than the need: the credit stops at the need.
+        HostLedger::materialized(64 << 20, "a small need");
+        let own = HostLedger::own_materialized_bytes();
+        let outstanding = promised_bytes(&ledger.file_of(ledger.pid));
+        ledger.close_window();
+        assert_eq!(own, 32 << 20);
+        assert_eq!(outstanding, Some(0));
         let _ = std::fs::remove_dir_all(&directory);
     }
 

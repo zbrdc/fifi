@@ -188,11 +188,8 @@ pub(crate) fn start_engine(
                     let t_digest = std::time::Instant::now();
                     let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
                     let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
-                    let numeric_path = forward.disk_numeric_path(
-                        backend,
-                        prefill_rows,
-                        draft_digest.as_deref(),
-                    );
+                    let numeric_path =
+                        forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
                     let backend_tag = match backend {
                         TextBackend::Cpu => "cpu.reference",
                         TextBackend::Cuda => "cuda.single-card",
@@ -536,7 +533,9 @@ impl TokenStepper for CpuForward {
         let state = self.snapshot()?;
         let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
         let t_pack = timing_on.then(std::time::Instant::now);
-        let snap = self.snapshot_spec().pack_with_shape(&shape, &state, false)?;
+        let snap = self
+            .snapshot_spec()
+            .pack_with_shape(&shape, &state, false)?;
         let pack_us = t_pack.map_or(0, |t| t.elapsed().as_micros() as u64);
         let kept = snap.into_single_kept();
         if let Some(t0) = t_all {
@@ -571,7 +570,9 @@ impl TokenStepper for CpuForward {
             )));
         };
         let t_unpack = timing_on.then(std::time::Instant::now);
-        let state = self.snapshot_spec().unpack_bytes(&shape, kept.rows, bytes)?;
+        let state = self
+            .snapshot_spec()
+            .unpack_bytes(&shape, kept.rows, bytes)?;
         let unpack_us = t_unpack.map_or(0, |t| t.elapsed().as_micros() as u64);
         let t_write = timing_on.then(std::time::Instant::now);
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -794,6 +795,8 @@ impl TextSettings {
             .host_state_bytes(device_only_kv)?
             .checked_mul(copies)
             .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
+        // The opened forward holds this state on the host: the ledger counts it as taken.
+        crate::family::mem::HostLedger::materialized(state_bytes, "Inkling text state");
         // The draft proposal finishes before the target opens its verification window.
         let verify_bytes = forward.window_workspace_bytes()?;
         let window_bytes = verify_bytes.max(draft_workspace);
