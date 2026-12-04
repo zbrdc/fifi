@@ -90,6 +90,14 @@ pub mod keys;
 pub(crate) mod kv_disk;
 pub(crate) mod kv_format;
 pub(crate) mod kv_ring;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: S0 reference codec, S1 wires it as a derived plane"
+    )
+)]
+pub(crate) mod kvq_codec;
 pub mod nemotron;
 pub mod qwen;
 pub mod raon;
