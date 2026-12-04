@@ -1,7 +1,7 @@
 # Execution identity: numerical compatibility, physical profile and request receipt
 
 - **Slice**: R1 of the shared execution optimization research plan (`docs/plans/shared-execution-optimization-research-plan.md`), base `main` `d4a4680072`.
-- **Status**: design. No production code has changed; everything proposed here lands behind `FIFI_EXECUTION_FINGERPRINT`, default off, and stays off until the R1 gates pass.
+- **Status**: design, with R1a and R1b landed (`a6d1f0d7fc`, `4cc0cac85a`) behind `FIFI_EXECUTION_FINGERPRINT`, default off; R1c (the park terms digest) is not built. §11 says what each row delivered.
 - **Rule of the design**: the existing identity structures stay the only authorities. This document assigns each of them one responsibility and adds typed fields and digests that *reference* them. No new key decides whether saved state may be reused.
 
 ## 1. Three responsibilities
@@ -125,7 +125,7 @@ ExecutionReceipt    per request: { identity: <digest>, telemetry: {...}, prepare
 
 `numerical digest` is a reference to (A), not a new key: SHA-256 over the applicable identity strings this process resolved. The keys themselves stay authoritative; the digest only lets a receipt name which authority was in force.
 
-**Transports.** `/v1/system` carries the full `ExecutionIdentity`; every completion response carries the digest in the `x-fifi-execution-identity` header (one insertion at `server/chat.rs:129` and `server/completions.rs:122`, which covers the JSON and the streaming replies without a change to `server/wire.rs`); the request log carries the receipt. Adding `system_fingerprint` to the reply body is possible later and is not needed for the contract.
+**Transports.** `/v1/system` carries the full `ExecutionIdentity`; every completion response carries the digest in the `x-fifi-execution-identity` header (the JSON reply and the SSE reply are separate returns in `server/chat.rs` and `server/completions.rs`, so one helper in `chat.rs` stamps both; `server/wire.rs` is unchanged); the request log carries the receipt. Adding `system_fingerprint` to the reply body is possible later and is not needed for the contract.
 
 **Rule C1 — telemetry is never identity.** Timings, token counts, row counts, capture outcomes, request ids and prefix reports live in the receipt's `telemetry` object and are never hashed.
 
@@ -248,17 +248,17 @@ The Phase 0 audit listed the last five as blueprint names without a definition; 
 
 | File | Change | Custody |
 |---|---|---|
-| `engine/src/family/execution_identity.rs` (new) | `BuildIdentity`, `DeviceRef`, `ExecutionProfile`, `ExecutionIdentity`, `ExecutionReceipt`, prepared terms, digests | free |
+| `engine/src/family/execution_identity.rs` (new) | `BuildIdentity`, `DeviceRef`, `ExecutionProfile`, `ExecutionIdentity`, `ExecutionReceipt`, prepared terms, digests (done in `4cc0cac85a`; `device`, `decisions` and `numerical_digest` are empty until a loaded executor reports them) | free |
 | `engine/src/family/plan_decision.rs` | three enums, six fields, `Default` | free |
 | `engine/src/capability/tuning.rs` | nothing in R1: a `Choice` becomes a `PlanDecision` row only when R5 applies a tuner choice, and that slice adds `Choice.provenance` then | free |
 | `engine/src/capability/bundle.rs`, `cli.rs` | render the new fields; `preflight.rs` owns the `decisions` column and its stub rows | free |
-| `engine/src/engine/build.rs` | `rustc-env` commit, dirty flag and nvcc version | free |
-| `engine/src/kernels/cuda/context.rs`, `native.rs` | driver and runtime version through two new `extern "C"` declarations | free; CUDA-feature only |
+| `engine/src/engine/build.rs` | `rustc-env` commit, dirty flag and rustc version (done); the nvcc version is not captured, so `cuda_toolkit` stays `None` | free |
+| `engine/src/kernels/cuda/context.rs`, `native.rs` | driver and runtime version through two new `extern "C"` declarations: deferred, because only a native-cuda build verifies them; until then every version field is `None` | free; CUDA-feature only |
 | `engine/src/family/step/chunk_identity.rs`, `family/session_park.rs`, `family/step/dormant_exec.rs` | optional terms digest in `CausalNamespaceSpec` (five production sites) and one shared `ParkIdentity.cache_config` derivation (three session-park builders) | free |
 | `engine/src/family/gemma/gemma4/resident/bolt.rs` | `namespace_from_identity` folds in the terms digest | convergence lane (uncommitted): deferred, recorded as debt |
 | `engine/src/family/step/pooled_host.rs` | `SessionParkConfig` carries the terms digest to the store constructors; the ten `from_step_state_config` call sites keep their shape | free |
 | `engine/src/server/router.rs` | `execution_identity` on `/v1/system` | free |
-| `engine/src/server/chat.rs`, `completions.rs` | `x-fifi-execution-identity` header | free |
+| `engine/src/server/chat.rs`, `completions.rs` | `x-fifi-execution-identity` header on both the JSON and the SSE reply (done) | free |
 | `engine/src/server/reqlog.rs` | `fifi_execution` object | free |
 | the 17 engine files the convergence lane holds uncommitted: `family/qwen/cuda/step.rs`, `family/qwen/cuda/step/prefill.rs`, `family/qwen/cuda/step/sessions.rs`, `family/qwen/qwen36/cuda/{prefill,seq_part,step}.rs`, `family/step/{moe,rows}.rs`, `family/decode_step/window.rs`, `family/gemma/gemma4/{serve.rs,resident/bolt.rs,resident/bolt_graph.rs}`, `family/mem/hybrid_kv.rs`, `kernels/cuda/resident/{multi_row.rs,multi_row/tests.rs,quantize_q8_1.rs}`, `sched/admission.rs` | none | convergence lane, tip `cc40fb92ff` |
 
