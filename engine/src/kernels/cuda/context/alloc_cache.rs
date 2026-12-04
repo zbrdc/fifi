@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{DeviceBuffer, DispatchGuard, EngError, LIVE_BYTES, Lease, RawDevice, TERMINAL};
-use super::{device_error, graph, native};
+use super::{allocation_refused, device_error, graph, native};
 
 /// Exact-size reuse is eligible at <=1 MiB, covering measured Flint decode transients.
 pub(super) const MAX_BLOCK_BYTES: usize = 1_048_576;
@@ -247,7 +247,7 @@ impl AllocCache {
             #[cfg(test)]
             self.misses.set(self.misses.get().saturating_add(1));
             let raw = native::alloc(bytes).map_err(|failure| {
-                let error = device_error(failure);
+                let error = allocation_refused(failure, bytes);
                 if TERMINAL.load(Ordering::Acquire) {
                     self.mark_terminal();
                 }

@@ -1604,7 +1604,7 @@ impl DeviceBuffer {
     fn allocate(lease: &Rc<Lease>, bytes: usize) -> Result<Self, EngError> {
         graph::ensure_closed("an allocation")?;
         let _dispatch = enter_on(lease.device())?;
-        let raw = native::alloc(bytes).map_err(device_error)?;
+        let raw = native::alloc(bytes).map_err(|failure| allocation_refused(failure, bytes))?;
         Ok(Self::from_raw(lease, raw))
     }
 
@@ -1763,6 +1763,52 @@ pub(crate) fn drop_page_cache(file: &std::fs::File, offset: u64, len: u64) -> Re
 
 pub(crate) fn device_error(failure: DeviceFailure) -> EngError {
     native_error(&TERMINAL, graph::operation_of(&failure), failure.status)
+}
+
+/// The allocation failure with the requested byte count, so a refusal reported away from
+/// its call site names its size.
+pub(crate) fn allocation_refused(failure: DeviceFailure, bytes: usize) -> EngError {
+    named_allocation(device_error(failure), bytes)
+}
+
+fn named_allocation(error: EngError, bytes: usize) -> EngError {
+    match error {
+        EngError::MemoryPlan(message) => {
+            EngError::MemoryPlan(format!("{message}; {bytes} bytes requested"))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod named_allocation_tests {
+    use super::named_allocation;
+    use crate::EngError;
+
+    #[test]
+    fn memory_plan_failure_names_the_requested_bytes() {
+        let error = named_allocation(
+            EngError::MemoryPlan("cuda allocate: out of memory (status 2)".to_string()),
+            1074810371,
+        );
+        let EngError::MemoryPlan(message) = error else {
+            panic!("expected MemoryPlan, got {error:?}");
+        };
+        assert!(message.starts_with("cuda allocate: "), "{message}");
+        assert!(message.ends_with("; 1074810371 bytes requested"), "{message}");
+    }
+
+    #[test]
+    fn other_failure_keeps_its_variant() {
+        let error = EngError::Backend {
+            operation: "cuda copy",
+            message: "a failure (status 1)".to_string(),
+        };
+        assert!(matches!(
+            named_allocation(error, 8),
+            EngError::Backend { operation: "cuda copy", .. }
+        ));
+    }
 }
 
 /// A nested borrow of the workspace; no code path takes one today.
