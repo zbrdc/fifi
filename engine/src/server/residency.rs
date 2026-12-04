@@ -980,6 +980,7 @@ fn spawn_and_wait_ready(
         .arg("--config")
         .arg(&config_path)
         .env(WORKER_KEY_ENV, &key)
+        .env(super::supervisor::SUPERVISED_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -40,6 +40,9 @@ use super::state::AppState;
 /// The environment variable a worker reads its API key from: the one
 /// every configuration built here names.
 const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
+/// Marks a worker process as started by a front: when its engine fails natively the worker
+/// exits, and the front's residency manager replaces it.
+pub(crate) const SUPERVISED_ENV: &str = "ENGINESRV_SUPERVISED";
 
 /// The line `run` prints once the listener is bound: the worker's
 /// port discovery, so no fixed port is ever contended.
@@ -273,6 +276,7 @@ impl WorkerSupervisor {
             .arg("--config")
             .arg(&config_path)
             .env(WORKER_KEY_ENV, &key)
+            .env(SUPERVISED_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -555,7 +559,7 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
     }
     status.state = match engine.get("state").and_then(Value::as_str) {
         Some("ready") | Some("busy") => "ready".to_string(),
-        Some("failed") => "failed".to_string(),
+        Some("failed") | Some("native-failed") => "failed".to_string(),
         Some("loading") | Some("queued") => "starting".to_string(),
         _ => "starting".to_string(),
     };
@@ -1049,6 +1053,7 @@ mod tests {
         let tag = format!("fifi-worker-test-{}", std::process::id());
         let script = scratch.join(format!("{tag}.sh"));
         let copied = scratch.join(format!("{tag}.json"));
+        let marker = scratch.join(format!("{tag}.supervised"));
         let model_dir = scratch.join(&tag);
         std::fs::create_dir_all(&model_dir).expect("model directory");
         std::fs::write(
@@ -1057,9 +1062,11 @@ mod tests {
                 "#!/bin/sh\n\
                  # $1 $2 are `serve --config`; $3 names the file\n\
                  cp \"$3\" {}\n\
+                 printf '%s' \"$ENGINESRV_SUPERVISED\" > {}\n\
                  echo \"enginesrv listening on {addr}\"\n\
                  exec sleep 60\n",
-                copied.display()
+                copied.display(),
+                marker.display()
             ),
         )
         .expect("write the stand-in worker");
@@ -1124,6 +1131,11 @@ mod tests {
         assert_eq!(written.listen, "127.0.0.1:0");
         // The child reads this variable for the key the spawn set.
         assert_eq!(written.api_key_env, WORKER_KEY_ENV);
+        // The child knows a front started it, so it exits on a native failure of its engine.
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("the marker file"),
+            "1"
+        );
         let engine = &written.engines[0];
         assert_eq!(engine.family, family);
         assert!(
@@ -1147,7 +1159,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        for path in [script, copied] {
+        for path in [script, copied, marker] {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1224,6 +1236,56 @@ mod tests {
 
         drop(worker);
 
+        assert!(!process_exists(pid));
+        assert!(!config_path.exists());
+    }
+
+    /// A native failure is terminal for the worker's engine: the health poll reports the
+    /// worker failed with the engine's cause instead of `starting`, which never replaced it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_whose_engine_failed_natively_is_reported_failed() {
+        let (worker, config_path, pid) = sleeping_worker("natively-failed");
+        let failure = crate::EngError::Backend {
+            operation: "qmm",
+            message: "device lost".to_string(),
+        };
+        let engine = testkit::refusing_engine(failure);
+        testkit::wait_for_state(&engine.handle(), crate::sched::worker::EngineState::Ready);
+        let entry = testkit::entry("worker-engine", "fake-model", &engine, 128);
+        let key = "worker-key".to_string();
+        let state = Arc::new(AppState::new(&key, vec![entry]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind worker port");
+        let url = format!(
+            "http://{}/v1/engines",
+            listener.local_addr().expect("worker address")
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+        let tail = Mutex::new(Vec::new());
+        assert!(observe(&url, &key, &worker, &tail), "the worker was alive");
+        assert_eq!(worker.status.lock().unwrap_or_else(poison).state, "ready");
+
+        let (job, _events) =
+            crate::sched::job::Job::new(vec![104], testkit::generation()).expect("job");
+        engine.handle().try_submit(job).expect("submit");
+        testkit::wait_for_state(
+            &engine.handle(),
+            crate::sched::worker::EngineState::NativeFailed,
+        );
+        assert!(
+            observe(&url, &key, &worker, &tail),
+            "the worker was still alive"
+        );
+        let status = worker.status.lock().unwrap_or_else(poison);
+        assert_eq!(status.state, "failed");
+        let error = status.error.clone().unwrap_or_default();
+        assert!(error.contains("device lost"), "{error}");
+        drop(status);
+        engine.shutdown();
+        drop(worker);
         assert!(!process_exists(pid));
         assert!(!config_path.exists());
     }

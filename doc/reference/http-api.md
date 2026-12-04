@@ -130,4 +130,4 @@ OpenAI-style routes return `{"error": {"message": "...", "code": "..."}}` (inclu
 | `503` | `overloaded` | Engine queue is full, SLO admission rejected load, or worker is switching (includes `Retry-After` header). |
 | `503` | `not_ready` | Returned by `/ready` while loading or failed. |
 
-`/v1/models` and `/v1/engines` report each engine as `loading`, `ready`, `busy`, `error` (startup load failed), `stopped`, or `native-failed` (post-startup GPU fault).
+`/v1/models` and `/v1/engines` report each engine as `loading`, `ready`, `busy`, `error` (startup load failed), `stopped`, or `native-failed` (post-startup GPU fault). A native failure is terminal for the engine, and its worker process holds the device memory until the process ends. A worker that a front started (the supervisor or the residency manager, which mark it with `ENGINESRV_SUPERVISED`) exits with the engine's cause once no engine of that worker can serve; the front's health poll reports it `failed` and its residency manager replaces it. A server started by hand keeps answering the failure until it is stopped.

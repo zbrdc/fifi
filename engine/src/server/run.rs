@@ -1218,7 +1218,7 @@ const BOOT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 /// The engine threads load in the background after the listener is bound, so without this
 /// watch a refused load (for example "cuda admission") leaves a process that is up and never
 /// ready.
-async fn boot_failed(handles: Vec<crate::sched::worker::EngineHandle>) {
+async fn boot_failed(handles: &[crate::sched::worker::EngineHandle]) {
     use crate::sched::worker::EngineState;
     if handles.is_empty() {
         return std::future::pending().await;
@@ -1238,6 +1238,33 @@ async fn boot_failed(handles: Vec<crate::sched::worker::EngineHandle>) {
     }
 }
 
+/// Resolves once an engine has failed natively and no engine can still serve, in a supervised
+/// worker only. Its exit hands the device memory back and the front replaces the worker, which
+/// also drops its host-ledger promise; the worker's own stop already refuses to flush a natively
+/// failed executor. Without the marker the future never resolves.
+async fn terminal_failure(handles: &[crate::sched::worker::EngineHandle], enabled: bool) {
+    use crate::sched::worker::EngineState;
+    if !enabled {
+        return std::future::pending().await;
+    }
+    loop {
+        let states: Vec<EngineState> = handles.iter().map(|handle| handle.state()).collect();
+        let failed_natively = states
+            .iter()
+            .any(|state| matches!(state, EngineState::NativeFailed));
+        let can_serve = states.iter().any(|state| {
+            matches!(
+                state,
+                EngineState::Loading | EngineState::Ready | EngineState::Busy
+            )
+        });
+        if failed_natively && !can_serve {
+            return;
+        }
+        tokio::time::sleep(BOOT_WATCH_INTERVAL).await;
+    }
+}
+
 /// Serves until `shutdown` resolves or every engine has failed to load. In the second case
 /// the server drains and returns `Ok`; the caller's engine shutdown reports the recorded
 /// causes, so the process exits non-zero with the engine's own message on stderr.
@@ -1246,10 +1273,24 @@ async fn boot_failed(handles: Vec<crate::sched::worker::EngineHandle>) {
 /// no engine can take a job, so every in-flight request fails at once. A SIGTERM that arrives
 /// during that drain is absorbed by the installed handler and changes nothing, since the exit
 /// is already under way.
+///
+/// A supervised worker (started by a front with `supervisor::SUPERVISED_ENV`) also ends when an
+/// engine has failed natively and none can serve: it exits the same way, and the front's
+/// residency manager replaces it. An operator-run server keeps answering the failure.
 pub(crate) async fn serve(
     listener: TcpListener,
     state: Arc<AppState>,
     shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), StartupError> {
+    let exit_on_native_failure = std::env::var_os(super::supervisor::SUPERVISED_ENV).is_some();
+    serve_with_exit_policy(listener, state, shutdown, exit_on_native_failure).await
+}
+
+async fn serve_with_exit_policy(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    exit_on_native_failure: bool,
 ) -> Result<(), StartupError> {
     let handles: Vec<crate::sched::worker::EngineHandle> = state
         .entries()
@@ -1259,7 +1300,8 @@ pub(crate) async fn serve(
     let shutdown = async move {
         tokio::select! {
             () = shutdown => {}
-            () = boot_failed(handles) => {}
+            () = boot_failed(&handles) => {}
+            () = terminal_failure(&handles, exit_on_native_failure) => {}
         }
     };
     let listener = listener.tap_io(|stream| {
@@ -2520,6 +2562,89 @@ mod tests {
         );
         task.abort();
         engine.shutdown();
+    }
+
+    /// Serves `entries` as a supervised worker does: a native failure of every engine that
+    /// could serve ends the process. `serve` reads the marker from the environment, which the
+    /// tests of this module share, so these tests select the policy directly.
+    async fn serve_supervised_without_signal(
+        entries: Vec<crate::server::state::EngineEntry>,
+    ) -> tokio::task::JoinHandle<Result<(), StartupError>> {
+        let state = Arc::new(AppState::new(testkit::API_KEY, entries));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        tokio::spawn(super::serve_with_exit_policy(
+            listener,
+            state,
+            std::future::pending(),
+            true,
+        ))
+    }
+
+    /// The supervised counterpart of the latch above. A worker started by a front exits once
+    /// its engine has failed natively: the exit hands the device memory back, and the front's
+    /// residency manager replaces the worker. The run ends with the engine's own cause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_supervised_worker_exits_once_its_engine_fails_natively() {
+        let failure = crate::EngError::Backend {
+            operation: "qmm",
+            message: "device lost".to_string(),
+        };
+        let engine = testkit::refusing_engine(failure);
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entries = vec![testkit::entry("e1", "model-a", &engine, 4_096)];
+        let task = serve_supervised_without_signal(entries).await;
+        tokio::time::sleep(super::BOOT_WATCH_INTERVAL * 4).await;
+        let (job, _events) =
+            crate::sched::job::Job::new(vec![104], testkit::generation()).expect("job");
+        engine.handle().try_submit(job).expect("submit");
+        testkit::wait_for_state(&engine.handle(), EngineState::NativeFailed);
+        let served = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the supervised worker kept running after its engine failed natively")
+            .expect("task");
+        assert!(served.is_ok(), "{served:?}");
+        let report = engine.shutdown();
+        assert_eq!(report.state, EngineState::NativeFailed);
+        let failure = shutdown_failure("e1", &report).expect("a failure line");
+        assert!(failure.contains("device lost"), "{failure}");
+        let error = outcome(served, vec![failure]).expect_err("a non-zero run");
+        assert!(
+            error.0.contains("engine e1 ended in state native-failed"),
+            "{}",
+            error.0
+        );
+    }
+
+    /// Only a worker with no engine left to serve exits: a live one keeps it up, and the
+    /// front keeps routing to that engine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_supervised_worker_stays_up_while_another_engine_can_serve() {
+        let failure = crate::EngError::Backend {
+            operation: "qmm",
+            message: "device lost".to_string(),
+        };
+        let broken = testkit::refusing_engine(failure);
+        testkit::wait_for_state(&broken.handle(), EngineState::Ready);
+        let (working, job) = testkit::busy_engine();
+        let entries = vec![
+            testkit::entry("e1", "model-a", &broken, 4_096),
+            testkit::entry("e2", "model-b", &working, 4_096),
+        ];
+        let task = serve_supervised_without_signal(entries).await;
+        tokio::time::sleep(super::BOOT_WATCH_INTERVAL * 4).await;
+        let (submitted, _events) =
+            crate::sched::job::Job::new(vec![104], testkit::generation()).expect("job");
+        broken.handle().try_submit(submitted).expect("submit");
+        testkit::wait_for_state(&broken.handle(), EngineState::NativeFailed);
+        tokio::time::sleep(super::BOOT_WATCH_INTERVAL * 5).await;
+        assert!(
+            !task.is_finished(),
+            "a live engine did not keep the supervised worker up"
+        );
+        task.abort();
+        job.cancel();
+        broken.shutdown();
+        working.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
