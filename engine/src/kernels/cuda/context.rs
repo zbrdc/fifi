@@ -1766,7 +1766,8 @@ pub(crate) fn device_error(failure: DeviceFailure) -> EngError {
 }
 
 /// The allocation failure with the requested byte count, so a refusal reported away from
-/// its call site names its size.
+/// its call site names its size. Under `FIFI_LOAD_PROFILE=1` the refusal also prints its
+/// backtrace: a caller that turns a refusal into a fallback leaves no line of its own.
 pub(crate) fn allocation_refused(failure: DeviceFailure, bytes: usize) -> EngError {
     named_allocation(device_error(failure), bytes)
 }
@@ -1774,6 +1775,12 @@ pub(crate) fn allocation_refused(failure: DeviceFailure, bytes: usize) -> EngErr
 fn named_allocation(error: EngError, bytes: usize) -> EngError {
     match error {
         EngError::MemoryPlan(message) => {
+            if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
+                eprintln!(
+                    "CUDA allocation refused: {bytes} bytes requested\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
             EngError::MemoryPlan(format!("{message}; {bytes} bytes requested"))
         }
         other => other,
@@ -1795,7 +1802,10 @@ mod named_allocation_tests {
             panic!("expected MemoryPlan, got {error:?}");
         };
         assert!(message.starts_with("cuda allocate: "), "{message}");
-        assert!(message.ends_with("; 1074810371 bytes requested"), "{message}");
+        assert!(
+            message.ends_with("; 1074810371 bytes requested"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1806,7 +1816,10 @@ mod named_allocation_tests {
         };
         assert!(matches!(
             named_allocation(error, 8),
-            EngError::Backend { operation: "cuda copy", .. }
+            EngError::Backend {
+                operation: "cuda copy",
+                ..
+            }
         ));
     }
 }
