@@ -63,8 +63,8 @@ pub(in crate::family::qwen::flash_next) struct NgramHash {
 
 /// The configuration read from the metadata.
 #[derive(Debug)]
-pub(in crate::family::qwen::flash_next) struct GgufConfig {
-    pub(in crate::family::qwen::flash_next) dims: Dims,
+pub(in crate::family::qwen) struct GgufConfig {
+    pub(in crate::family::qwen) dims: Dims,
     pub(in crate::family::qwen::flash_next) hash: NgramHash,
     /// Rows of the n-gram table: the largest row any head addresses.
     pub(in crate::family::qwen::flash_next) ngram_rows_needed: u64,
@@ -175,7 +175,7 @@ impl Meta<'_> {
 impl GgufConfig {
     /// Reads the configuration of the open checkpoint. The checkpoint must be a `qwen4exp`
     /// model.
-    pub(in super::super::super) fn read(weights: &GgufWeights) -> Result<Self, EngError> {
+    pub(in crate::family::qwen) fn read(weights: &GgufWeights) -> Result<Self, EngError> {
         Self::read_from(weights.header(), Some(weights))
     }
 

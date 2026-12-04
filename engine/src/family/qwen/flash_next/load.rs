@@ -15,7 +15,6 @@ use crate::{
     EngError,
     checkpoint_json::UniqueValue,
     family::quantization::{ModuleQuantization, QuantizationMap},
-    family::spec::{AttentionKind, FamilySpec},
     kernels::{QuantizationMode, QuantizationSpec},
     weights::StreamedCheckpoint,
 };
@@ -23,7 +22,7 @@ use crate::{
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) mod exl3_pack;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(super) mod gguf;
+pub(in crate::family::qwen) mod gguf;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) mod pack_files;
 
@@ -98,281 +97,41 @@ pub(super) fn resident_packed_payload(key: &str, kinds: &[bool], ple_layer: usiz
 
 #[derive(Debug, PartialEq)]
 pub(in crate::family::qwen) struct Dims {
-    hidden: u32,
-    eps: f32,
-    branches: u32,
-    rank: u32,
-    width: u32,
-    vocab: u32,
-    kinds: Vec<bool>,
-    heads_q: u32,
-    heads_kv: u32,
-    head_dim: u32,
-    rotary_dim: u32,
-    theta: f32,
-    idx_heads: u32,
-    idx_dim: u32,
-    budget: u32,
-    ratio: u32,
-    key_heads: u32,
-    key_dim: u32,
-    value_heads: u32,
-    value_dim: u32,
-    conv_kernel: u32,
-    experts: u32,
-    top_k: u32,
-    moe_inter: u32,
-    shared_inter: u32,
-    renorm: bool,
-    ngram: u32,
-    heads_per_ngram: u32,
-    ple_heads: u32,
-    ple_head_dim: u32,
-    ple_embed: u32,
-    ple_conv: u32,
-    ple_layer: usize,
-    ngram_parts: Option<u32>,
-    eos: u32,
-}
-
-/// The geometry a `qwen4exp` GGUF declares: its metadata and tensor table read into [`Dims`].
-/// Both models of the next shape carry that architecture string, so this is what identifies them.
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(in crate::family::qwen) fn gguf_dims(path: &std::path::Path) -> Result<Dims, EngError> {
-    let weights = crate::weights::GgufWeights::open_any_type(path, gguf::LIMITS, None)?;
-    Ok(gguf::config::GgufConfig::read(&weights)?.dims)
-}
-
-/// This build compiles no GGUF reader for the next shape; the architecture string alone is never
-/// an identity, so such a file is refused rather than guessed at.
-#[cfg(not(any(test, all(feature = "native-cuda", target_os = "linux"))))]
-pub(in crate::family::qwen) fn gguf_dims(path: &std::path::Path) -> Result<Dims, EngError> {
-    Err(EngError::Checkpoint(format!(
-        "{}: this build has no GGUF reader for the next shape; the architecture string alone names \
-         no model",
-        path.display()
-    )))
-}
-
-impl Dims {
-    /// The lineage fields of the geometry with the checkpoint's value and the spec's where they
-    /// differ; empty when the checkpoint has the spec's geometry.
-    pub(in crate::family::qwen) fn differences_from(&self, spec: &FamilySpec) -> Vec<String> {
-        fn field(differences: &mut Vec<String>, name: &str, seen: u32, expected: u32) {
-            if seen != expected {
-                differences.push(format!("{name} {seen} (spec {expected})"));
-            }
-        }
-        let mut differences = Vec::new();
-        field(&mut differences, "hidden_size", self.hidden, spec.hidden);
-        field(
-            &mut differences,
-            "num_hidden_layers",
-            self.kinds.len() as u32,
-            spec.layers,
-        );
-        field(
-            &mut differences,
-            "num_attention_heads",
-            self.heads_q,
-            spec.heads_q,
-        );
-        field(
-            &mut differences,
-            "num_key_value_heads",
-            self.heads_kv,
-            spec.heads_kv,
-        );
-        field(&mut differences, "head_dim", self.head_dim, spec.head_dim);
-        field(&mut differences, "vocab_size", self.vocab, spec.vocab);
-        field(&mut differences, "num_experts", self.experts, spec.experts);
-        field(
-            &mut differences,
-            "num_experts_per_tok",
-            self.top_k,
-            spec.top_k,
-        );
-        field(
-            &mut differences,
-            "moe_intermediate_size",
-            self.moe_inter,
-            spec.moe_inter,
-        );
-        field(
-            &mut differences,
-            "shared_expert_intermediate_size",
-            self.shared_inter,
-            spec.shared_inter,
-        );
-        if self.theta != spec.rope_theta {
-            differences.push(format!(
-                "rope_theta {} (spec {})",
-                self.theta, spec.rope_theta
-            ));
-        }
-        if self.eps != spec.rms_norm_eps {
-            differences.push(format!(
-                "rms_norm_eps {} (spec {})",
-                self.eps, spec.rms_norm_eps
-            ));
-        }
-        if self.kinds.len() == spec.layers_attention.len()
-            && self
-                .kinds
-                .iter()
-                .zip(spec.layers_attention)
-                .any(|(&qsa, kind)| qsa != (*kind == AttentionKind::Qsa))
-        {
-            differences.push("layer_types (the attention layers differ from the spec's)".into());
-        }
-        if let Some(linear) = &spec.linear {
-            field(
-                &mut differences,
-                "linear_num_key_heads",
-                self.key_heads,
-                linear.key_heads,
-            );
-            field(
-                &mut differences,
-                "linear_key_head_dim",
-                self.key_dim,
-                linear.key_head_dim,
-            );
-            field(
-                &mut differences,
-                "linear_num_value_heads",
-                self.value_heads,
-                linear.value_heads,
-            );
-            field(
-                &mut differences,
-                "linear_value_head_dim",
-                self.value_dim,
-                linear.value_head_dim,
-            );
-            field(
-                &mut differences,
-                "linear_conv_kernel_dim",
-                self.conv_kernel,
-                linear.conv_kernel,
-            );
-        }
-        if let Some(hyper) = &spec.hyper {
-            field(&mut differences, "hc_count", self.branches, hyper.branches);
-            field(&mut differences, "hc_lowrank", self.rank, hyper.rank);
-        }
-        differences
-    }
-
-    /// The geometry as the fields the lineage's models differ in.
-    pub(in crate::family::qwen) fn describe(&self) -> String {
-        format!(
-            "hidden_size {}, num_hidden_layers {}, num_attention_heads {}, num_experts {}, num_experts_per_tok {}, moe_intermediate_size {}, hc_lowrank {}",
-            self.hidden,
-            self.kinds.len(),
-            self.heads_q,
-            self.experts,
-            self.top_k,
-            self.moe_inter,
-            self.rank
-        )
-    }
-
-    /// Whether the tensor names of a `config.json` checkpoint satisfy this geometry: every layer
-    /// present once, the PLE block at its layer alone, the n-gram table in its parts and every
-    /// layer's experts counted. `Err` names the first disagreement.
-    pub(in crate::family::qwen) fn check_inventory<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), EngError> {
-        let refuse = |what: String| {
-            EngError::Checkpoint(format!(
-                "tensor inventory disagrees with config.json: {what}"
-            ))
-        };
-        let prefix = "model.language_model.layers.";
-        let mut layers = BTreeSet::new();
-        let mut ple = BTreeSet::new();
-        let mut shards = 0usize;
-        let mut fused = BTreeSet::new();
-        let mut numbered: std::collections::BTreeMap<u32, BTreeSet<u32>> =
-            std::collections::BTreeMap::new();
-        for name in names {
-            let Some(rest) = name.strip_prefix(prefix) else {
-                continue;
-            };
-            let Some((layer, tail)) = rest.split_once('.') else {
-                continue;
-            };
-            let Ok(layer) = layer.parse::<u32>() else {
-                continue;
-            };
-            layers.insert(layer);
-            if tail.starts_with("ple.") {
-                ple.insert(layer);
-                if tail.starts_with("ple.ple_embedding.ngram_embedding.shard_") {
-                    shards += 1;
-                }
-            }
-            // A fused stack (`gate_up_proj`, `down_proj`) stands for all the experts of a layer;
-            // a per-expert file numbers them.
-            let Some(expert) = tail.strip_prefix("mlp.experts.") else {
-                continue;
-            };
-            if expert.starts_with("gate_up_proj") || expert.starts_with("down_proj") {
-                fused.insert(layer);
-            } else if let Some((id, _)) = expert.split_once('.')
-                && let Ok(id) = id.parse::<u32>()
-            {
-                numbered.entry(layer).or_default().insert(id);
-            }
-        }
-        let layer_count = self.kinds.len() as u32;
-        let expected: BTreeSet<u32> = (0..layer_count).collect();
-        if let Some(&missing) = expected.difference(&layers).next() {
-            return Err(refuse(format!(
-                "layer {missing} has no tensors for num_hidden_layers {layer_count}"
-            )));
-        }
-        if let Some(&extra) = layers.difference(&expected).next() {
-            return Err(refuse(format!(
-                "layer {extra} has tensors beyond num_hidden_layers {layer_count}"
-            )));
-        }
-        let ple_layer = self.ple_layer as u32;
-        let ple_id = ple_layer + 1;
-        if !ple.contains(&ple_layer) {
-            return Err(refuse(format!(
-                "layer {ple_layer} has no PLE block for ple_layer_ids [{ple_id}]"
-            )));
-        }
-        if let Some(&other) = ple.iter().find(|&&layer| layer != ple_layer) {
-            return Err(refuse(format!(
-                "layer {other} carries a PLE block; ple_layer_ids is [{ple_id}]"
-            )));
-        }
-        if let Some(parts) = self.ngram_parts
-            && shards != parts as usize
-        {
-            return Err(refuse(format!(
-                "n-gram table in {shards} shards, split_ngram_parts is {parts}"
-            )));
-        }
-        for layer in expected {
-            let seen = if fused.contains(&layer) {
-                self.experts
-            } else {
-                numbered.get(&layer).map_or(0, |ids| ids.len() as u32)
-            };
-            if seen != self.experts {
-                return Err(refuse(format!(
-                    "layer {layer} has {seen} experts in its tensors, num_experts is {}",
-                    self.experts
-                )));
-            }
-        }
-        Ok(())
-    }
+    pub(in crate::family::qwen) hidden: u32,
+    pub(in crate::family::qwen) eps: f32,
+    pub(in crate::family::qwen) branches: u32,
+    pub(in crate::family::qwen) rank: u32,
+    pub(in crate::family::qwen) width: u32,
+    pub(in crate::family::qwen) vocab: u32,
+    pub(in crate::family::qwen) kinds: Vec<bool>,
+    pub(in crate::family::qwen) heads_q: u32,
+    pub(in crate::family::qwen) heads_kv: u32,
+    pub(in crate::family::qwen) head_dim: u32,
+    pub(in crate::family::qwen) rotary_dim: u32,
+    pub(in crate::family::qwen) theta: f32,
+    pub(in crate::family::qwen) idx_heads: u32,
+    pub(in crate::family::qwen) idx_dim: u32,
+    pub(in crate::family::qwen) budget: u32,
+    pub(in crate::family::qwen) ratio: u32,
+    pub(in crate::family::qwen) key_heads: u32,
+    pub(in crate::family::qwen) key_dim: u32,
+    pub(in crate::family::qwen) value_heads: u32,
+    pub(in crate::family::qwen) value_dim: u32,
+    pub(in crate::family::qwen) conv_kernel: u32,
+    pub(in crate::family::qwen) experts: u32,
+    pub(in crate::family::qwen) top_k: u32,
+    pub(in crate::family::qwen) moe_inter: u32,
+    pub(in crate::family::qwen) shared_inter: u32,
+    pub(in crate::family::qwen) renorm: bool,
+    pub(in crate::family::qwen) ngram: u32,
+    pub(in crate::family::qwen) heads_per_ngram: u32,
+    pub(in crate::family::qwen) ple_heads: u32,
+    pub(in crate::family::qwen) ple_head_dim: u32,
+    pub(in crate::family::qwen) ple_embed: u32,
+    pub(in crate::family::qwen) ple_conv: u32,
+    pub(in crate::family::qwen) ple_layer: usize,
+    pub(in crate::family::qwen) ngram_parts: Option<u32>,
+    pub(in crate::family::qwen) eos: u32,
 }
 
 fn invalid(name: &str) -> EngError {
@@ -1454,42 +1213,6 @@ mod tests {
         assert_eq!(
             qsa,
             [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47],
-            "QSA layer indices"
-        );
-    }
-
-    #[test]
-    fn model_shape_reads_the_qwen4_config_through_the_same_dimensions() {
-        // Qwen4-35B-A3B is the Flash-Next shape in other sizes; nothing in the step is told
-        // which model it is, every dimension comes from the configuration.
-        let (shape, kinds) = model_shape(include_bytes!(
-            "../../../../tests/fixtures/qwen4_35b_a3b_config.json"
-        ))
-        .unwrap();
-        assert_eq!(shape.hyper.branches(), 4, "hyper branches");
-        assert_eq!(shape.hyper.hidden(), 2048, "hidden");
-        assert_eq!(shape.hyper.rank(), 256, "hyper rank");
-        assert_eq!(shape.hyper.width(), 8192, "hyper width");
-        assert_eq!(
-            (shape.moe.experts(), shape.moe.top_k(), shape.moe.inter()),
-            (256, 8, 512)
-        );
-        assert_eq!(
-            (shape.delta.key_heads(), shape.delta.value_heads()),
-            (16, 32)
-        );
-        assert_eq!(shape.ple_layer, 1, "ple layer");
-        assert_eq!(shape.vocab, 248_320, "vocabulary size");
-        assert_eq!(kinds.len(), 40, "layer kind count");
-        let qsa: Vec<usize> = kinds
-            .iter()
-            .enumerate()
-            .filter(|(_, is_qsa)| **is_qsa)
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(
-            qsa,
-            [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
             "QSA layer indices"
         );
     }
