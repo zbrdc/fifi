@@ -1604,6 +1604,9 @@ impl DeviceBuffer {
     fn allocate(lease: &Rc<Lease>, bytes: usize) -> Result<Self, EngError> {
         graph::ensure_closed("an allocation")?;
         let _dispatch = enter_on(lease.device())?;
+        if bytes >= TRACED_ALLOCATION_BYTES {
+            trace_large_allocation(bytes);
+        }
         let raw = native::alloc(bytes).map_err(|failure| allocation_refused(failure, bytes))?;
         Ok(Self::from_raw(lease, raw))
     }
@@ -1770,6 +1773,19 @@ pub(crate) fn device_error(failure: DeviceFailure) -> EngError {
 /// backtrace: a caller that turns a refusal into a fallback leaves no line of its own.
 pub(crate) fn allocation_refused(failure: DeviceFailure, bytes: usize) -> EngError {
     named_allocation(device_error(failure), bytes)
+}
+
+/// A request of at least this size prints its backtrace under `FIFI_LOAD_PROFILE=1`: the driver
+/// can refuse and retry it inside its own layer, so no refusal ever reaches the caller.
+const TRACED_ALLOCATION_BYTES: usize = 1 << 30;
+
+fn trace_large_allocation(bytes: usize) {
+    if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
+        eprintln!(
+            "CUDA allocation: {bytes} bytes requested\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
 }
 
 fn named_allocation(error: EngError, bytes: usize) -> EngError {
