@@ -3,8 +3,9 @@
 //! [`super::protocol::ChatProtocol`].
 
 use super::{
-    ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ReasoningEffort, Role, Thinking,
-    ThinkingControl, TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache,
+    ChatProtocol, ChatTemplate, HistoryPolicy, IncrementalDecoder, PromptMessage, ReasoningEffort,
+    Role, Thinking, ThinkingControl, TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec,
+    WarmTurnCache,
     toolcall::{
         MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
         parse_complete_for_protocol,
@@ -14,7 +15,7 @@ use crate::{
     EngError,
     family::{
         FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN4_PROTOCOL, QWEN_PROTOCOL,
+        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL,
         RAON1_PROTOCOL, chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
         protocol_for_family,
     },
@@ -1524,7 +1525,10 @@ fn a_named_effort_vocabulary_passes_the_template_its_own_names() {
     // Qwen4's template takes `xhigh`, `high`, `low` and refuses the rest; the engine's generic
     // `FlagAndEffort` folds `high` into `xhigh` for Flash-Next, which would not be Qwen4's.
     let schema = QWEN4_PROTOCOL.thinking;
-    assert_eq!(schema.capability().efforts, ["none", "xhigh", "high", "low"]);
+    assert_eq!(
+        schema.capability().efforts,
+        ["none", "xhigh", "high", "low"]
+    );
     let mut context = serde_json::Map::new();
     schema
         .apply_with_strictness(
@@ -1582,7 +1586,9 @@ fn a_named_effort_vocabulary_passes_the_template_its_own_names() {
     assert_eq!(relaxed["reasoning_effort"], "medium", "{relaxed:?}");
     // A family whose starter serves two models accepts both of their protocols.
     assert_eq!(
-        crate::family::protocol_for_family("qwen3_8_flash_next").unwrap().name,
+        crate::family::protocol_for_family("qwen3_8_flash_next")
+            .unwrap()
+            .name,
         "qwen_flash_next"
     );
     let names: Vec<&str> = crate::family::protocols_for_family("qwen3_8_flash_next")
@@ -1590,7 +1596,10 @@ fn a_named_effort_vocabulary_passes_the_template_its_own_names() {
         .map(|protocol| protocol.name)
         .collect();
     assert_eq!(names, ["qwen_flash_next", "qwen4"]);
-    assert_eq!(crate::family::protocols_for_family("flint")[0].name, "flint");
+    assert_eq!(
+        crate::family::protocols_for_family("flint")[0].name,
+        "flint"
+    );
     assert!(crate::family::protocols_for_family("no-such-family").is_empty());
 }
 
@@ -1746,4 +1755,237 @@ fn protocol_real_effort_forwarding_and_lcp_isolation() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn qwen4_compat_tokenizer_matches_the_hf_chat_goldens() {
+    // Runs only with the compat files at hand: `QWEN4_TOKENIZER_DIR` is the HF
+    // `tokenizer-compat` directory, `QWEN4_CHAT_GOLDENS` the goldens written from the HF
+    // reference (messages, tools, the template kwargs, the rendered string and its ids).
+    let (Some(dir), Some(goldens)) = (
+        std::env::var_os("QWEN4_TOKENIZER_DIR"),
+        std::env::var_os("QWEN4_CHAT_GOLDENS"),
+    ) else {
+        return;
+    };
+    let goldens: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(goldens).expect("the goldens file"))
+            .expect("the goldens as JSON");
+    let bundle = TokenizerBundle::load_observed_for(Path::new(&dir), QWEN4_PROTOCOL)
+        .expect("the compat tokenizer under Qwen4's protocol");
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for (name, case) in goldens["cases"].as_object().expect("cases") {
+        if name.ends_with("_dropped") || name.ends_with("_no_reasoning") {
+            continue;
+        }
+        let kwargs = &case["kwargs"];
+        if kwargs["preserve_thinking"] == serde_json::Value::Bool(false) {
+            continue;
+        }
+        // The engine strips replayed reasoning from every message (think replay is off for
+        // this template); the reference for such histories is the twin without reasoning.
+        let carries_reasoning = case["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message["reasoning_content"].is_string())
+        });
+        let reference = if carries_reasoning {
+            goldens["cases"]
+                .get(format!("{name}_no_reasoning"))
+                .unwrap_or(case)
+        } else {
+            case
+        };
+        let messages = case["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| PromptMessage {
+                role: match message["role"].as_str().expect("role") {
+                    "system" => Role::System,
+                    "user" => Role::User,
+                    "assistant" => Role::Assistant,
+                    "tool" => Role::Tool,
+                    other => panic!("role {other}"),
+                },
+                content: message["content"].as_str().map(str::to_owned),
+                reasoning_content: message["reasoning_content"].as_str().map(str::to_owned),
+                name: message["name"].as_str().map(str::to_owned),
+                tool_call_id: message["tool_call_id"].as_str().map(str::to_owned),
+                tool_calls: message["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|call| ToolCallSpec {
+                        id: call["id"].as_str().unwrap_or_default().to_owned(),
+                        name: call["function"]["name"].as_str().expect("name").to_owned(),
+                        arguments: call["function"]["arguments"]
+                            .as_str()
+                            .expect("arguments")
+                            .to_owned(),
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let tools = case["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .cloned()
+            .map(ToolSpec)
+            .collect::<Vec<_>>();
+        let control = match (
+            kwargs["enable_thinking"].as_bool(),
+            kwargs["reasoning_effort"].as_str(),
+        ) {
+            (Some(false), _) | (_, Some("off")) => ThinkingControl::OFF,
+            (_, Some(effort)) => {
+                ThinkingControl::with_effort(ReasoningEffort::parse(effort).expect("effort"))
+            }
+            _ => ThinkingControl::DEFAULT,
+        };
+        let rendered = bundle
+            .render_prompt(&messages, &tools, control)
+            .expect("render");
+        let (ids, start) = bundle
+            .encode_prompt_with_start(&messages, &tools, control)
+            .expect("encode");
+        let want: Vec<u32> = reference["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .map(|id| u32::try_from(id.as_u64().expect("id")).expect("id in u32"))
+            .collect();
+        let text = reference["string"].as_str().expect("string");
+        let without_generation_prompt =
+            kwargs["add_generation_prompt"] == serde_json::Value::Bool(false);
+        let string_ok = if without_generation_prompt {
+            rendered.starts_with(text)
+        } else {
+            rendered == text
+        };
+        let ids_ok = ids.starts_with(&want);
+        let start_ok = without_generation_prompt
+            || start
+                == (if control == ThinkingControl::OFF {
+                    Start::Content
+                } else {
+                    Start::Reasoning
+                });
+        let first_diff = ids
+            .iter()
+            .zip(&want)
+            .position(|(a, b)| a != b)
+            .unwrap_or(ids.len().min(want.len()));
+        if !(string_ok && ids_ok && start_ok) {
+            eprintln!(
+                "{name}: string={string_ok} ids={ids_ok} ({} vs {}) start={start_ok} first_diff={first_diff} engine={:?} reference={:?}",
+                ids.len(),
+                want.len(),
+                &ids[first_diff.saturating_sub(2)..(first_diff + 4).min(ids.len())],
+                &want[first_diff.saturating_sub(2)..(first_diff + 4).min(want.len())],
+            );
+        }
+        if string_ok && ids_ok && start_ok {
+            checked += 1;
+        } else {
+            failures.push(name.clone());
+        }
+    }
+    assert!(failures.is_empty(), "cases off the reference: {failures:?}");
+    assert_eq!(
+        checked, 7,
+        "seven of the eight goldens; the eighth drops reasoning"
+    );
+}
+
+#[test]
+fn ordinary_data_reaches_the_model_as_text_and_only_scaffolding_as_control_tokens() {
+    // A user turn that ends in a text `<think>` (one model card's documented prefill) must
+    // not produce the `<think>` control token from data; the template's own `<think>` must.
+    let parts = build_synthetic_parts(
+        &[
+            ("<think>", true),
+            ("</think>", true),
+            ("<tool_call>", true),
+            ("</tool_call>", true),
+        ],
+        QWEN_TEMPLATE,
+        "<|im_end|>",
+    );
+    let ordinary = ChatProtocol {
+        history: HistoryPolicy {
+            data_ordinary: true,
+            ..QWEN_PROTOCOL.history
+        },
+        ..QWEN_PROTOCOL
+    };
+    let ordinary = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(
+            &[
+                ("<think>", true),
+                ("</think>", true),
+                ("<tool_call>", true),
+                ("</tool_call>", true),
+            ],
+            QWEN_TEMPLATE,
+            "<|im_end|>",
+        ),
+        None,
+        Vec::new(),
+        ordinary,
+    )
+    .expect("the pinned template under the ordinary-data rule");
+    let plain = TokenizerBundle::from_parts_for(parts, None, Vec::new(), QWEN_PROTOCOL)
+        .expect("the pinned template as before");
+    let think = ordinary
+        .tokenizer()
+        .token_id("<think>")
+        .expect("<think> is added");
+    let turns = [msg(Role::User, "merge two lists. <think>")];
+
+    let rendered = ordinary
+        .render_prompt(&turns, &[], ThinkingControl::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        rendered,
+        plain
+            .render_prompt(&turns, &[], ThinkingControl::DEFAULT)
+            .unwrap(),
+        "the string is the same; the markers never leave the bundle"
+    );
+
+    let ids = ordinary
+        .encode_prompt(&turns, &[], ThinkingControl::DEFAULT)
+        .unwrap();
+    let plain_ids = plain
+        .encode_prompt(&turns, &[], ThinkingControl::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        plain_ids.iter().filter(|&&id| id == think).count(),
+        2,
+        "without the rule, data and scaffolding both give the control token"
+    );
+    assert_eq!(
+        ids.iter().filter(|&&id| id == think).count(),
+        1,
+        "under the rule only the generation prompt gives the control token"
+    );
+    assert!(
+        ids.ends_with(&plain_ids[plain_ids.len() - 2..]),
+        "the generation prompt encodes as before: {ids:?} vs {plain_ids:?}"
+    );
+    assert_eq!(ids.len(), plain_ids.len() + 6, "{ids:?}");
+
+    // Data without an added token is one encode, byte for byte.
+    let turns = [msg(Role::User, "merge two lists.")];
+    assert_eq!(
+        ordinary
+            .encode_prompt(&turns, &[], ThinkingControl::DEFAULT)
+            .unwrap(),
+        plain
+            .encode_prompt(&turns, &[], ThinkingControl::DEFAULT)
+            .unwrap()
+    );
 }

@@ -2,6 +2,7 @@ use super::{
     ChatTemplate, IncrementalDecoder, PromptMessage, Role, Tokenizer, ToolSpec,
     encode::ByteOffsets,
     protocol::{ChatProtocol, PreservedMarkers, ThinkingControl},
+    template::{DATA_CLOSE, DATA_OPEN},
     toolcall::Start,
 };
 use crate::{EngError, checkpoint_json::UniqueValue};
@@ -566,6 +567,9 @@ impl TokenizerBundle {
             template.set_bos_token(bos);
         }
         template.protocol.validate_loaded(&template, &tokenizer)?;
+        if template.protocol.history.data_ordinary {
+            template.mark_ordinary_data(tokenizer.added_token_texts());
+        }
         let preserved = PreservedMarkers::resolve(&tokenizer, template.protocol.preserved_markers);
         for note in &notes {
             eprintln!("{note}");
@@ -703,7 +707,71 @@ impl TokenizerBundle {
         if rendered.is_empty() {
             return Err(empty_render());
         }
-        Ok(rendered)
+        Ok(Self::strip_data_markers(rendered))
+    }
+
+    /// The prompt string without the private-use markers a render puts around ordinary data.
+    fn strip_data_markers(rendered: String) -> String {
+        if rendered.contains(DATA_OPEN) || rendered.contains(DATA_CLOSE) {
+            rendered.replace([DATA_OPEN, DATA_CLOSE], "")
+        } else {
+            rendered
+        }
+    }
+
+    /// One encode of a rendered prompt. Text between [`DATA_OPEN`] and [`DATA_CLOSE`] is
+    /// message data that contains an added-token string: it encodes as ordinary text, so only
+    /// the template's scaffolding yields control tokens. A render without markers is one encode,
+    /// as before.
+    fn encode_marked(&self, text: &str) -> Result<Vec<u32>, EngError> {
+        let Some((head, rest)) = text.split_once(DATA_OPEN) else {
+            return self.tokenizer.encode(text);
+        };
+        let mut ids = self.tokenizer.encode(head)?;
+        for tail in rest.split(DATA_OPEN) {
+            let (data, scaffolding) = tail.split_once(DATA_CLOSE).unwrap_or((tail, ""));
+            ids.extend(self.tokenizer.encode_ordinary(data)?);
+            ids.extend(self.tokenizer.encode(scaffolding)?);
+        }
+        Ok(ids)
+    }
+
+    /// [`Self::encode_marked`] with byte offsets into `text`.
+    fn encode_marked_with_offsets(&self, text: &str) -> Result<(Vec<u32>, ByteOffsets), EngError> {
+        if !text.contains(DATA_OPEN) {
+            return self.tokenizer.encode_with_offsets(text);
+        }
+        let mut ids = Vec::new();
+        let mut offsets = Vec::new();
+        let mut base = 0;
+        let mut pieces = text.split(DATA_OPEN).peekable();
+        if let Some(head) = pieces.next() {
+            let (head_ids, head_offsets) = self.tokenizer.encode_with_offsets(head)?;
+            ids.extend(head_ids);
+            offsets.extend(head_offsets);
+            base += head.len();
+        }
+        for tail in pieces {
+            base += DATA_OPEN.len_utf8();
+            let (data, scaffolding) = tail.split_once(DATA_CLOSE).unwrap_or((tail, ""));
+            let (data_ids, data_offsets) = self.tokenizer.encode_ordinary_with_offsets(data)?;
+            ids.extend(data_ids);
+            offsets.extend(
+                data_offsets
+                    .iter()
+                    .map(|&(start, end)| (base + start, base + end)),
+            );
+            base += data.len() + DATA_CLOSE.len_utf8();
+            let (ids2, offsets2) = self.tokenizer.encode_with_offsets(scaffolding)?;
+            ids.extend(ids2);
+            offsets.extend(
+                offsets2
+                    .iter()
+                    .map(|&(start, end)| (base + start, base + end)),
+            );
+            base += scaffolding.len();
+        }
+        Ok((ids, offsets))
     }
 
     pub fn encode_prompt(
@@ -845,14 +913,14 @@ impl TokenizerBundle {
 
     fn counted_encode(&self, text: &str) -> Result<Vec<u32>, EngError> {
         self.bump_counts(1);
-        self.tokenizer.encode(text)
+        self.encode_marked(text)
     }
 
     /// Same single encode as [`Self::counted_encode`], keeping the byte
     /// offsets so the derived tip can verify its seam position.
     fn counted_encode_with_offsets(&self, text: &str) -> Result<(Vec<u32>, ByteOffsets), EngError> {
         self.bump_counts(1);
-        self.tokenizer.encode_with_offsets(text)
+        self.encode_marked_with_offsets(text)
     }
 
     /// The single-pass boundary: derives the tip from the generation-prompt
@@ -945,6 +1013,13 @@ impl TokenizerBundle {
         self.encode_prompt_warm_control(cache, tenant_scope, msgs, tools, thinking.into())
     }
 
+    /// Whether a render would mark data of these messages: the warm encoder's delta encodes
+    /// bypass the marked-span split, so such a turn takes the cold path.
+    fn any_ordinary_data(&self, msgs: &[PromptMessage]) -> bool {
+        msgs.iter()
+            .any(|message| self.template.carries_ordinary_data(message))
+    }
+
     fn encode_prompt_warm_control(
         &self,
         cache: &mut WarmTurnCache,
@@ -1028,7 +1103,7 @@ impl TokenizerBundle {
         // before the boundary render ends is another conversation, a bare
         // repeat is a resend, a shrinking head is a truncation, and the
         // rest are seam-class misses of THIS conversation.
-        let eligible = self.tokenizer.boundary_eligible();
+        let eligible = self.tokenizer.boundary_eligible() && !self.any_ordinary_data(msgs);
         // The head-partial vocab scan runs only past the cheap gates (key,
         // eligibility) — the cold, key-change, and ineligible refusals must
         // not pay for it.

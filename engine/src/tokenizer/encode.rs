@@ -46,6 +46,10 @@ pub struct Tokenizer {
     /// to the three-pass boundary everywhere.
     boundary_eligible: bool,
     vocab_pieces: OnceLock<Arc<VocabPieces>>,
+    /// The same tokenizer without its added vocabulary, built on first use: it encodes marked
+    /// message data as ordinary text (`HistoryPolicy::data_ordinary`). `None` when the twin
+    /// could not be built, in which case marked data encodes as it did before.
+    ordinary: OnceLock<Option<Arc<tokenizers::Tokenizer>>>,
 }
 
 /// A synthetic encoding with distinct ids, used to observe the loaded
@@ -241,6 +245,56 @@ impl Tokenizer {
             vocab_size,
             boundary_eligible,
             vocab_pieces: OnceLock::new(),
+            ordinary: OnceLock::new(),
+        })
+    }
+
+    /// The exact text of every added token, for a protocol whose data is ordinary.
+    pub(crate) fn added_token_texts(&self) -> Vec<String> {
+        self.inner
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .values()
+            .map(|token| token.content.clone())
+            .collect()
+    }
+
+    /// Encodes `text` with no token recognized as added: special-looking substrings stay
+    /// ordinary pieces. Falls back to [`Self::encode`] when the ordinary twin is unavailable.
+    pub(crate) fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, EngError> {
+        match self.ordinary().as_ref() {
+            Some(ordinary) => ordinary
+                .encode(text, false)
+                .map(|encoding| encoding.get_ids().to_vec())
+                .map_err(|error| EngError::Checkpoint(format!("ordinary encode failed: {error}"))),
+            None => self.encode(text),
+        }
+    }
+
+    /// [`Self::encode_ordinary`] with byte offsets, like [`Self::encode_with_offsets`].
+    pub(crate) fn encode_ordinary_with_offsets(
+        &self,
+        text: &str,
+    ) -> Result<(Vec<u32>, ByteOffsets), EngError> {
+        let Some(ordinary) = self.ordinary().as_ref() else {
+            return self.encode_with_offsets(text);
+        };
+        ordinary
+            .encode(text, false)
+            .map(|encoding| (encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()))
+            .map_err(|error| EngError::Checkpoint(format!("ordinary encode failed: {error}")))
+    }
+
+    fn ordinary(&self) -> &Option<Arc<tokenizers::Tokenizer>> {
+        self.ordinary.get_or_init(|| {
+            let json = self.inner.to_string(false).ok()?;
+            let mut value: serde_json::Value = serde_json::from_str(&json).ok()?;
+            value.as_object_mut()?.insert(
+                "added_tokens".to_string(),
+                serde_json::Value::Array(Vec::new()),
+            );
+            let bytes = serde_json::to_vec(&value).ok()?;
+            tokenizers::Tokenizer::from_bytes(&bytes).ok().map(Arc::new)
         })
     }
 

@@ -11,6 +11,63 @@ use minijinja::{Error, ErrorKind, Value};
 /// user text can carry the same bytes.
 const MID_SYSTEM_MARKER: &str = "[system] ";
 
+/// Private-use characters that bracket message data the bundle must encode as ordinary text
+/// (see `HistoryPolicy::data_ordinary`). They never appear in a template or in marked data;
+/// `TokenizerBundle::render_prompt` strips them from the string it returns.
+pub(super) const DATA_OPEN: char = '\u{E000}';
+pub(super) const DATA_CLOSE: char = '\u{E001}';
+
+/// The added-token texts of a tokenizer, grouped by first byte so one pass over a string decides
+/// whether it contains any of them.
+#[derive(Default)]
+pub(super) struct OrdinaryData {
+    by_first_byte: Vec<Vec<String>>,
+    present: Vec<bool>,
+}
+
+impl OrdinaryData {
+    fn new(added_tokens: Vec<String>) -> Self {
+        let mut by_first_byte = vec![Vec::new(); 256];
+        let mut present = vec![false; 256];
+        for token in added_tokens.into_iter().filter(|token| {
+            !token.is_empty() && !token.contains(DATA_OPEN) && !token.contains(DATA_CLOSE)
+        }) {
+            let first = token.as_bytes()[0] as usize;
+            present[first] = true;
+            by_first_byte[first].push(token);
+        }
+        Self {
+            by_first_byte,
+            present,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.present.iter().all(|present| !present)
+    }
+
+    /// Whether `text` contains any added-token text; false when nothing is armed.
+    pub(super) fn contains(&self, text: &str) -> bool {
+        !self.present.is_empty()
+            && text.bytes().enumerate().any(|(index, byte)| {
+                self.present[byte as usize]
+                    && self.by_first_byte[byte as usize]
+                        .iter()
+                        .any(|token| text[index..].starts_with(token.as_str()))
+            })
+    }
+
+    /// `text` wrapped in [`DATA_OPEN`]..[`DATA_CLOSE`] when it contains an added token and
+    /// carries no marker itself; otherwise a copy of `text`.
+    fn wrapped(&self, text: &str) -> String {
+        if text.contains(DATA_OPEN) || text.contains(DATA_CLOSE) || !self.contains(text) {
+            text.to_owned()
+        } else {
+            format!("{DATA_OPEN}{text}{DATA_CLOSE}")
+        }
+    }
+}
+
 /// Escapes user/tool ChatML delimiters for ChatML protocols; other protocols keep their templates.
 pub struct ChatTemplate {
     env: minijinja::Environment<'static>,
@@ -31,6 +88,10 @@ pub struct ChatTemplate {
     /// think replay. On by default with it; `=0` rolls back to plain
     /// demoted notices.
     pub(super) notice_toolwrap: bool,
+    /// The added-token texts of the loaded tokenizer when the protocol's data is ordinary
+    /// (`HistoryPolicy::data_ordinary`); empty otherwise. A render wraps data that contains
+    /// one of them in [`DATA_OPEN`]..[`DATA_CLOSE`].
+    ordinary_data: OrdinaryData,
 }
 
 /// The instructions one render of a chat template may execute. A real template needs a few
@@ -103,7 +164,55 @@ impl ChatTemplate {
             demote_mid_system,
             think_replay,
             notice_toolwrap,
+            ordinary_data: OrdinaryData::default(),
         })
+    }
+
+    /// Arms ordinary data for this template: every render marks message data that contains
+    /// one of `added_tokens`. The bundle calls it at load for a protocol whose data is ordinary.
+    pub(crate) fn mark_ordinary_data(&mut self, added_tokens: Vec<String>) {
+        self.ordinary_data = OrdinaryData::new(added_tokens);
+    }
+
+    /// Whether any data of `message` would be marked by a render. The warm encoder refuses
+    /// such a turn: its delta encodes bypass the marked-span split.
+    pub(super) fn carries_ordinary_data(&self, message: &PromptMessage) -> bool {
+        self.ordinary_data
+            .contains(message.content.as_deref().unwrap_or(""))
+            || self
+                .ordinary_data
+                .contains(message.reasoning_content.as_deref().unwrap_or(""))
+            || message.tool_calls.iter().any(|call| {
+                self.ordinary_data.contains(&call.name)
+                    || self.ordinary_data.contains(&call.arguments)
+            })
+    }
+
+    /// The messages with every data string that contains an added token wrapped in
+    /// [`DATA_OPEN`]..[`DATA_CLOSE`]; `None` when no message qualifies, so the common render
+    /// borrows its messages.
+    fn marked_messages(&self, msgs: &[PromptMessage]) -> Option<Vec<PromptMessage>> {
+        if self.ordinary_data.is_empty()
+            || !msgs
+                .iter()
+                .any(|message| self.carries_ordinary_data(message))
+        {
+            return None;
+        }
+        let mut marked = msgs.to_vec();
+        for message in &mut marked {
+            for text in [&mut message.content, &mut message.reasoning_content]
+                .into_iter()
+                .flatten()
+            {
+                *text = self.ordinary_data.wrapped(text);
+            }
+            for call in &mut message.tool_calls {
+                call.name = self.ordinary_data.wrapped(&call.name);
+                call.arguments = self.ordinary_data.wrapped(&call.arguments);
+            }
+        }
+        Some(marked)
     }
 
     /// The replay default's eligibility: byte-exact equality with the
@@ -230,7 +339,15 @@ impl ChatTemplate {
         if msgs.is_empty() {
             return Err(EngError::BadRequest("message list is empty".to_string()));
         }
-        let context = build_context(msgs, tools, control, generation_prompt, openai_calls, self)?;
+        let marked = self.marked_messages(msgs);
+        let context = build_context(
+            marked.as_deref().unwrap_or(msgs),
+            tools,
+            control,
+            generation_prompt,
+            openai_calls,
+            self,
+        )?;
         let template = self.env.get_template("chat").map_err(render_defect)?;
         template.render(context).map_err(render_error)
     }

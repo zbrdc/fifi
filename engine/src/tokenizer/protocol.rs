@@ -455,6 +455,13 @@ pub struct HistoryPolicy {
     pub strip_reasoning_unless_replay: bool,
     pub allow_tools: bool,
     pub openai_tool_call_shape: bool,
+    /// Message data that contains an added-token string is encoded as ordinary text, never
+    /// as a control token: only the template's own scaffolding yields added tokens. This is
+    /// the reference encoder's rule for the models that document it ("data cannot inject"),
+    /// and one model card's documented usage relies on it: a user turn ending in a text
+    /// `<think>` prefills the thinking as text. The template marks such data and the bundle
+    /// encodes the marked spans ordinarily.
+    pub data_ordinary: bool,
 }
 
 /// Load-time vocabulary and behavioral template contract checked when a bundle opens.
@@ -539,6 +546,7 @@ impl ChatProtocol {
             strip_reasoning_unless_replay: true,
             allow_tools: true,
             openai_tool_call_shape: false,
+            data_ordinary: false,
         },
         preserved_markers: &[],
         verification: LoadVerification {
@@ -568,6 +576,7 @@ impl ChatProtocol {
             strip_reasoning_unless_replay: true,
             allow_tools: true,
             openai_tool_call_shape: false,
+            data_ordinary: false,
         },
         preserved_markers: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
         verification: LoadVerification {

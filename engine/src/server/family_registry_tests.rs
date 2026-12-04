@@ -124,6 +124,11 @@ fn gemma4_row_refuses_without_a_bolt_model() {
 #[test]
 fn every_family_the_config_gate_accepts_resolves_through_the_registry() {
     for family in crate::server::config::FAMILIES {
+        if family == crate::family::spec::QWEN_FAMILY {
+            // The lineage alias never reaches a starter: `Config::from_file` rewrites it to
+            // the shape of the model its directory holds before anything reads the name.
+            continue;
+        }
         assert!(
             family_starter(family).is_some(),
             "config gate accepts {family} but the registry has no starter"

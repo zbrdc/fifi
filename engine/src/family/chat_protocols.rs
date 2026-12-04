@@ -81,6 +81,7 @@ pub const QWEN_PROTOCOL: ChatProtocol = ChatProtocol {
         strip_reasoning_unless_replay: true,
         allow_tools: true,
         openai_tool_call_shape: false,
+        data_ordinary: false,
     },
     preserved_markers: XML_THINK_TOKENS,
     verification: LoadVerification {
@@ -105,19 +106,33 @@ pub const FLASH_NEXT_PROTOCOL: ChatProtocol = ChatProtocol {
 };
 
 /// Qwen4-35B-A3B (`enable_thinking` + `reasoning_effort` `xhigh`/`high`/`low`, the template's own
-/// names; the template's default is `high`). The next shape shares Flash-Next's framing, calls
-/// and history; the starter binds this protocol from the checkpoint's geometry.
+/// names; the template's default is `high`). The next shape shares Flash-Next's calls and history
+/// except that its data is ordinary: the model card's documented usage has a user turn end in a
+/// text `<think>`, which must reach the model as text, not as the control token. Its framing is
+/// its template's own: the generation prompt ends with `<think>` and no newline, and thinking
+/// off renders `<think></think>` with nothing between. The starter binds this protocol from the
+/// checkpoint's geometry.
 pub const QWEN4_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "qwen4",
     thinking: ThinkingSchema::FlagAndNamedEfforts {
         default_on: true,
         efforts: &["none", "xhigh", "high", "low"],
     },
-    framing: QWEN_PROTOCOL.framing,
+    framing: ReasoningFraming::Delimited {
+        open: "<think>",
+        close: "</think>",
+        generation_open_suffix: Some("<think>"),
+    },
     calls: CallGrammar::XmlFunction,
-    history: QWEN_PROTOCOL.history,
+    history: HistoryPolicy {
+        data_ordinary: true,
+        ..QWEN_PROTOCOL.history
+    },
     preserved_markers: XML_THINK_TOKENS,
-    verification: QWEN_PROTOCOL.verification,
+    verification: LoadVerification {
+        thinking_on_marker: Some("<think>"),
+        ..QWEN_PROTOCOL.verification
+    },
 };
 
 /// Nemotron 3.5 Super (`enable_thinking` + `medium_effort: bool`).
@@ -197,6 +212,7 @@ pub const FLINT_PROTOCOL: ChatProtocol = ChatProtocol {
         strip_reasoning_unless_replay: false,
         allow_tools: true,
         openai_tool_call_shape: false,
+        data_ordinary: false,
     },
     preserved_markers: FLINT_PRESERVED_TOKENS,
     verification: LoadVerification {
@@ -225,6 +241,7 @@ pub const GEMMA4_PROTOCOL: ChatProtocol = ChatProtocol {
         strip_reasoning_unless_replay: true,
         allow_tools: true,
         openai_tool_call_shape: true,
+        data_ordinary: false,
     },
     preserved_markers: GEMMA4_PRESERVED_TOKENS,
     verification: LoadVerification {
@@ -257,6 +274,7 @@ const fn inkling_protocol(default_off: bool) -> ChatProtocol {
             strip_reasoning_unless_replay: false,
             allow_tools: true,
             openai_tool_call_shape: true,
+            data_ordinary: false,
         },
         preserved_markers: INKLING_SECTION_TOKENS,
         verification: LoadVerification {
@@ -296,6 +314,7 @@ pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
         strip_reasoning_unless_replay: true,
         allow_tools: true,
         openai_tool_call_shape: false,
+        data_ordinary: false,
     },
     preserved_markers: XML_THINK_TOKENS,
     verification: LoadVerification {
