@@ -465,7 +465,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             engine
         })
         .collect();
-    Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "backends_compiled": compiled,
         "capabilities": {
@@ -487,7 +487,11 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             }),
         },
         "engines": engines,
-    }))
+    });
+    if let Some(identity) = crate::family::execution_identity::process_identity() {
+        body["execution_identity"] = json!(identity);
+    }
+    Json(body)
 }
 
 /// `/proc/stat`'s aggregate CPU line as cumulative jiffy counts
@@ -829,6 +833,31 @@ mod tests {
         // The fake engine publishes no device facts.
         let text = body.to_string();
         assert!(!text.contains("vram") && !text.contains("device"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn system_route_carries_the_execution_identity_exactly_when_the_switch_is_on() {
+        let (state, engine) = one_engine_state();
+        let app = router(state);
+        let _keep = &engine;
+        let (status, _h, body) =
+            testkit::send(&app, testkit::get("/v1/system", Some(testkit::API_KEY))).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = testkit::json_of(&body);
+        match crate::family::execution_identity::process_identity() {
+            Some(identity) => {
+                assert_eq!(body["execution_identity"]["digest"], identity.digest);
+                assert_eq!(
+                    body["execution_identity"]["profile_digest"],
+                    identity.profile_digest
+                );
+                assert_eq!(
+                    body["execution_identity"]["build"]["version"],
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            None => assert!(body.get("execution_identity").is_none()),
+        }
     }
 
     #[tokio::test]

@@ -27,6 +27,7 @@ use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
+use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use futures::future::try_join_all;
 use std::sync::Arc;
@@ -66,6 +67,24 @@ pub(super) async fn read_body(body: Body) -> Result<axum::body::Bytes, ServerErr
         .map_err(|_| bad("the request body is larger than 16 MiB or cannot be read"))
 }
 
+/// Adds this process's execution identity digest to a completion response while the switch
+/// (`FIFI_EXECUTION_FINGERPRINT`) is on; the response is unchanged while it is off.
+pub(crate) fn with_execution_identity(response: Response) -> Response {
+    match crate::family::execution_identity::process_identity() {
+        Some(identity) => with_identity_digest(response, &identity.digest),
+        None => response,
+    }
+}
+
+fn with_identity_digest(mut response: Response, digest: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(digest) {
+        response
+            .headers_mut()
+            .insert("x-fifi-execution-identity", value);
+    }
+    response
+}
+
 async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Response, ServerError> {
     let bytes = read_body(body).await?;
     let input = parse_chat(&bytes)?;
@@ -76,7 +95,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
     if stream {
         let keep_alive = state.keep_alive();
-        return Ok(sse::respond_many(
+        return Ok(with_execution_identity(sse::respond_many(
             submitted.head,
             submitted.choices,
             SseStreamOptions {
@@ -85,7 +104,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
                 include_usage: submitted.stream_include_usage,
             },
             keep_alive,
-        ));
+        )));
     }
     let collected = try_join_all(submitted.choices.iter_mut().map(collect_with_logprobs)).await;
     let mut results = match collected {
@@ -126,7 +145,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         })
         .collect();
     let completion = ChatCompletion::from_choices(&submitted.head, choices, usage);
-    Ok(Json(completion).into_response())
+    Ok(with_execution_identity(Json(completion).into_response()))
 }
 
 /// The Anthropic and Responses routes share this path: their request became a `ChatInput` before reaching here.
@@ -699,6 +718,29 @@ mod tests {
 
     const COMPLETION: &str =
         "/paths/~1v1~1chat~1completions/post/responses/200/content/application~1json/schema";
+
+    #[test]
+    fn the_execution_identity_header_is_the_digest_or_nothing() {
+        use axum::body::Body;
+        use axum::http::HeaderValue;
+        use axum::response::Response;
+        let stamped = super::with_identity_digest(Response::new(Body::empty()), "abc123");
+        assert_eq!(
+            stamped.headers().get("x-fifi-execution-identity"),
+            Some(&HeaderValue::from_static("abc123"))
+        );
+        let reply = super::with_execution_identity(Response::new(Body::empty()));
+        match crate::family::execution_identity::process_identity() {
+            Some(identity) => assert_eq!(
+                reply
+                    .headers()
+                    .get("x-fifi-execution-identity")
+                    .and_then(|value| value.to_str().ok()),
+                Some(identity.digest.as_str())
+            ),
+            None => assert!(reply.headers().get("x-fifi-execution-identity").is_none()),
+        }
+    }
 
     fn app(engine: &Engine, context_limit: u32) -> Router {
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);

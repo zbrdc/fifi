@@ -12,6 +12,7 @@ pub(crate) mod pooled_sessions;
 )]
 pub(crate) mod decode_step;
 pub(crate) mod engine_announce;
+pub(crate) mod execution_identity;
 #[allow(
     dead_code,
     reason = "the worker and the server jobs run the seam and every family executor implements it; the allow covers the members only tests still reach"

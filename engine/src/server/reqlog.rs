@@ -8,6 +8,7 @@
 use super::error::ServerError;
 use super::wire::{FinishReason, Usage};
 use crate::EngError;
+use crate::family::execution_identity::{self, ExecutionReceipt, PreparedTerms};
 use crate::family::session_park::SessionParkReport;
 use crate::sched::job::{PrefillBankReport, PrefillPieces, PrefixReport};
 use serde_json::{Value, json};
@@ -120,6 +121,8 @@ struct Entry<'a> {
     /// flags the flip risk behind greedy divergence between serving paths.
     first_token_margin: Option<f32>,
     session_park: Option<SessionParkReport>,
+    /// The receipt of this request, when the switch is on.
+    execution: Option<ExecutionReceipt>,
 }
 
 /// Milliseconds with one decimal.
@@ -463,6 +466,11 @@ fn render(entry: &Entry<'_>) -> String {
             "session_park_alloc_deferrals".to_string(),
             json!(sp.alloc_deferrals_total),
         );
+    }
+    if let Some(receipt) = &entry.execution
+        && let Some(object) = line.as_object_mut()
+    {
+        object.insert("fifi_execution".to_string(), json!(receipt));
     }
     line.to_string()
 }
@@ -984,6 +992,7 @@ impl RequestLog {
             (Some(started), Some((first, _))) => Some(first.duration_since(started)),
             _ => None,
         };
+        let prefix = self.prefix.filter(|_| self.prefix_boundary);
         let entry = Entry {
             method: self.method,
             endpoint: self.endpoint,
@@ -1006,12 +1015,21 @@ impl RequestLog {
             reused_tokens,
             first_token,
             decode,
-            prefix: self.prefix.filter(|_| self.prefix_boundary),
+            prefix,
             prefill_bank: self.prefill_bank.clone(),
             dormant: self.dormant,
             prefill_pieces: self.prefill_pieces,
             first_token_margin: self.first_token_margin,
             session_park: self.session_park,
+            execution: execution_identity::process_identity().map(|identity| {
+                identity.receipt(
+                    json!({"request_id": self.request_id}),
+                    PreparedTerms {
+                        restoration: execution_identity::restoration(prefix.as_ref()),
+                        ..Default::default()
+                    },
+                )
+            }),
         };
         let mut line = render(&entry);
         line.push('\n');
@@ -1336,6 +1354,12 @@ mod tests {
         }
 
         fn lines_with_keys(&self, expected: &[&str]) -> Vec<Value> {
+            // With the fingerprint switch on, every written line also carries the receipt.
+            let mut expected = expected.to_vec();
+            if crate::family::execution_identity::process_identity().is_some() {
+                expected.push("fifi_execution");
+                expected.sort_unstable();
+            }
             self.writes()
                 .iter()
                 .map(|write| {
@@ -1747,6 +1771,16 @@ mod tests {
         );
     }
 
+    /// The keys of a written line without the execution receipt, which rides on its own terms.
+    fn keys_without_receipt(line: &Value) -> Vec<&str> {
+        line.as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "fifi_execution")
+            .collect()
+    }
+
     fn empty_entry() -> Entry<'static> {
         Entry {
             method: None,
@@ -1776,6 +1810,7 @@ mod tests {
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
             session_park: None,
+            execution: None,
         }
     }
 
@@ -2379,7 +2414,12 @@ mod tests {
             "prefix_save_restored_replaces": 0,
             "prefix_uncached_shared": 0,
         });
-        assert_eq!(Capture::row_like(&capture.writes()[0]), want);
+        let mut got = Capture::row_like(&capture.writes()[0]);
+        // The receipt rides on its own terms; the rest of the line stays byte for byte.
+        got.as_object_mut()
+            .expect("object")
+            .remove("fifi_execution");
+        assert_eq!(got, want);
     }
 
     #[tokio::test]
@@ -2450,12 +2490,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = &lines[0];
         assert_eq!(line["outcome"], "cancelled", "{line}");
-        let mut keys: Vec<&str> = line
-            .as_object()
-            .expect("object")
-            .keys()
-            .map(String::as_str)
-            .collect();
+        let mut keys = keys_without_receipt(line);
         keys.sort_unstable();
         assert_eq!(
             keys, ROUTE_KEYS,
@@ -2485,12 +2520,7 @@ mod tests {
         let line = &lines[0];
         assert_eq!(line["outcome"], "error", "{line}");
         assert_eq!(line["error_code"], "context_limit", "{line}");
-        let mut keys: Vec<&str> = line
-            .as_object()
-            .expect("object")
-            .keys()
-            .map(String::as_str)
-            .collect();
+        let mut keys = keys_without_receipt(line);
         keys.sort_unstable();
         assert_eq!(
             keys, ROUTE_KEYS,
@@ -2532,7 +2562,36 @@ mod tests {
             "time_to_first_token_ms": 4.0,
             "decode_tokens_per_second": 500.0,
         });
-        assert_eq!(Capture::row_like(&capture.writes()[0]), want);
+        let mut got = Capture::row_like(&capture.writes()[0]);
+        // The receipt rides on its own terms; the rest of the line stays byte for byte.
+        got.as_object_mut()
+            .expect("object")
+            .remove("fifi_execution");
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn a_written_line_carries_the_receipt_exactly_when_the_switch_is_on() {
+        let probes = testkit::probes(Duration::ZERO);
+        let (app, capture) = app(&probes.engine, 100_000);
+        let body = request(json!({"temperature": 0, "max_tokens": 5}));
+        let post = testkit::post_json("/v1/chat/completions", &body);
+        let (status, _headers, bytes) = testkit::send(&app, post).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply = testkit::json_of(&bytes);
+        let line: Value = serde_json::from_str(&capture.writes()[0]).expect("json line");
+        match crate::family::execution_identity::process_identity() {
+            Some(identity) => {
+                assert_eq!(line["fifi_execution"]["schema"], 1);
+                assert_eq!(line["fifi_execution"]["identity"], identity.digest);
+                assert_eq!(
+                    line["fifi_execution"]["telemetry"]["request_id"],
+                    reply["id"]
+                );
+                assert!(line["fifi_execution"]["prepared"]["restoration"].is_null());
+            }
+            None => assert!(line.get("fifi_execution").is_none()),
+        }
     }
 
     #[tokio::test]
@@ -2642,7 +2701,9 @@ mod tests {
         // started_at_ms is wall clock: present, but no value can be pinned.
         assert!(lines[0]["started_at_ms"].is_number(), "{lines:?}");
         let mut got = lines[0].clone();
-        got.as_object_mut().expect("object").remove("started_at_ms");
+        let object = got.as_object_mut().expect("object");
+        object.remove("started_at_ms");
+        object.remove("fifi_execution");
         assert_eq!(
             got,
             json!({

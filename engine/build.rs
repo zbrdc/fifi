@@ -1,4 +1,49 @@
+/// `git` in the package directory, trimmed, when it succeeds.
+fn git(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The commit, the working-tree state and the compiler this binary is built from, as
+/// `rustc-env` facts for `family::execution_identity`. `FIFI_BUILD_COMMIT` and
+/// `FIFI_BUILD_DIRTY` override the git reading.
+fn emit_build_identity() {
+    println!("cargo:rerun-if-env-changed=FIFI_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=FIFI_BUILD_DIRTY");
+    let commit = std::env::var("FIFI_BUILD_COMMIT")
+        .ok()
+        .or_else(|| git(&["rev-parse", "HEAD"]));
+    let dirty = match std::env::var("FIFI_BUILD_DIRTY") {
+        Ok(value) => value == "1",
+        Err(_) => git(&["status", "--porcelain", "--untracked-files=no"])
+            .is_some_and(|status| !status.is_empty()),
+    };
+    println!(
+        "cargo:rustc-env=FIFI_BUILD_COMMIT={}",
+        commit.unwrap_or_default()
+    );
+    println!("cargo:rustc-env=FIFI_BUILD_DIRTY={}", u8::from(dirty));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    if let Ok(output) = std::process::Command::new(rustc).arg("--version").output()
+        && output.status.success()
+    {
+        println!(
+            "cargo:rustc-env=FIFI_BUILD_RUSTC={}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
+    // A new commit or a changed index rebuilds the facts.
+    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
+        println!("cargo:rerun-if-changed={dir}/HEAD");
+        println!("cargo:rerun-if-changed={dir}/index");
+    }
+}
+
 fn main() {
+    emit_build_identity();
     println!("cargo:rustc-check-cfg=cfg(fifi_gdn_partition_qualification)");
     println!("cargo:rerun-if-env-changed=FIFI_GDN_PARTITION_QUALIFY");
     if std::env::var("FIFI_GDN_PARTITION_QUALIFY").as_deref() == Ok("1") {
