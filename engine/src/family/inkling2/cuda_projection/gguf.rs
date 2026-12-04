@@ -213,6 +213,23 @@ struct InklingTransitionTarget<'a, 'b> {
     file: Option<&'a MappedFile>,
 }
 
+/// Names a candidate whose re-upload was refused; the promotion loop skips it without a
+/// receipt.
+fn note_refused_candidate(cuda: &GgufCuda, layer: u32, need: u64, err: &EngError) {
+    if !Switch::Profile.on() {
+        return;
+    }
+    eprintln!(
+        "Inkling prefill promotion candidate refused {}",
+        serde_json::json!({
+            "layer": layer,
+            "need": need,
+            "free": cuda.context.memory_info().map(|info| info.free).unwrap_or(0),
+            "error": format!("{err:?}"),
+        })
+    );
+}
+
 impl crate::family::mem::residency_transition::ResidencyTransitionTarget
     for InklingTransitionTarget<'_, '_>
 {
@@ -440,7 +457,10 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
                         true
                     }
                     Ok(false) => break,
-                    Err(_) => false,
+                    Err(err) => {
+                        note_refused_candidate(self.cuda, layer_ref.layer, need, &err);
+                        false
+                    }
                 }
             } else {
                 match resident.reload_whole_layer_with_cache_hint(
@@ -463,7 +483,10 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
                         }
                         true
                     }
-                    Err(_) => false,
+                    Err(err) => {
+                        note_refused_candidate(self.cuda, layer_ref.layer, need, &err);
+                        false
+                    }
                 }
             };
             if ok {
