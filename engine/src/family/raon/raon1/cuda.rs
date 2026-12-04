@@ -2014,7 +2014,8 @@ impl Raon1Device {
             self.spec.layers,
             self.cells,
             MLA_ROW as u64 * 2,
-            |visits| state_bytes(visits).ok(),
+            // A further pass carries its visits' state only: the taps are one upload.
+            |visits| pass_state_layout(visits, 0).and_then(carried_bytes).ok(),
         )
     }
 
@@ -2066,36 +2067,41 @@ fn block_of(name: &str) -> usize {
 }
 
 fn state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
-    StepStateLayout::from_step_layers(
-        cells,
-        layers,
-        Some((
-            RecurrentKind::DeltaNet,
-            3 * CONV_TAPS * WIDTH,
-            HEADS * HEAD_DIM * HEAD_DIM,
-        )),
-        |_, _| {
-            Ok(AttentionSpec::single_plane(
-                KvFormat::F16,
-                KvRowShape {
-                    heads_kv: 1,
-                    head_dim: MLA_ROW as u64,
-                },
-                None,
-            ))
-        },
-    )
+    StepStateLayout::from_step_layers(cells, layers, RECURRENT_GEOMETRY, raon_attention_spec)
+}
+
+/// The layout of one pass's slice of a looped walk, whose slots are numbered within the walk.
+fn pass_state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
+    StepStateLayout::from_step_slice(cells, layers, RECURRENT_GEOMETRY, raon_attention_spec)
+}
+
+const RECURRENT_GEOMETRY: Option<(RecurrentKind, usize, usize)> = Some((
+    RecurrentKind::DeltaNet,
+    3 * CONV_TAPS * WIDTH,
+    HEADS * HEAD_DIM * HEAD_DIM,
+));
+
+const LATENT_ROW: KvRowShape = KvRowShape {
+    heads_kv: 1,
+    head_dim: MLA_ROW as u64,
+};
+
+fn raon_attention_spec(_: usize, _: &Scoring) -> Result<AttentionSpec, EngError> {
+    Ok(AttentionSpec::single_plane(KvFormat::F16, LATENT_ROW, None))
 }
 
 /// The bytes of the carried state and of the joined convolution taps.
 fn state_bytes(layers: &[Layer]) -> Result<u64, EngError> {
-    let plan = Count::default();
-    let carried = state_layout(layers, 0)?;
-    State::from_layout(&plan, &carried)?;
     // The joined taps are weights, uploaded once per physical delta layer and shared by every pass.
     let delta_layers = SPEC.layers - SPEC.mla_layers.len();
     let taps = delta_layers * 3 * WIDTH * SPEC.conv_kernel as usize * 4;
-    Ok(plan.total() + taps as u64)
+    Ok(carried_bytes(state_layout(layers, 0)?)? + taps as u64)
+}
+
+fn carried_bytes(layout: StepStateLayout) -> Result<u64, EngError> {
+    let plan = Count::default();
+    State::from_layout(&plan, &layout)?;
+    Ok(plan.total())
 }
 
 /// The scratch of one chunk, declared once: `fixup` is the bytes of the batched product's
@@ -2316,5 +2322,48 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), slots.len());
+    }
+
+    #[test]
+    fn the_loop_account_measures_each_pass_of_the_numbered_walk() {
+        // The device's own account closure over the real visit list. The per-pass slice keeps
+        // its walk-numbered slots; the device gate found `loop_account` None at two passes.
+        let layers = visit_layers(2);
+        let recurrence = RecurrenceDescriptor {
+            passes: 2,
+            core: LOOP_CORE,
+            adapter: String::new(),
+        };
+        let core = LOOP_CORE.1 - LOOP_CORE.0 + 1;
+        let core_mla = SPEC
+            .mla_layers
+            .iter()
+            .filter(|layer| (LOOP_CORE.0..=LOOP_CORE.1).contains(*layer))
+            .count();
+        let cells = 4096;
+        let account = |layers: &[Layer], recurrence: &RecurrenceDescriptor| {
+            layer_visit_report(
+                layers,
+                recurrence,
+                SPEC.layers,
+                cells,
+                MLA_ROW as u64 * 2,
+                // A further pass carries its visits' state only: the taps are one upload.
+                |visits| pass_state_layout(visits, 0).and_then(carried_bytes).ok(),
+            )
+        };
+        let report = account(&layers, &recurrence).expect("the looped walk reports its account");
+        assert_eq!(report.replay_visits as usize, core);
+        assert_eq!(report.logical_visits as usize, layers.len());
+        // One further pass carries its nine Delta records and rings (wa: 9*(2621440+184320) =
+        // 25251840) and the K/V rows of its two latent-attention visits; no second taps.
+        let stock = state_layout(&visit_layers(1), 0).unwrap();
+        let per_slot = stock.recurrent().record_slot_bytes + stock.recurrent().ring_slot_bytes;
+        assert_eq!(
+            report.replay_state_bytes,
+            (core - core_mla) as u64 * per_slot as u64
+                + core_mla as u64 * cells as u64 * MLA_ROW as u64 * 2
+        );
+        assert!(account(&visit_layers(1), &RecurrenceDescriptor::stock()).is_none());
     }
 }

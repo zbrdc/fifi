@@ -1402,7 +1402,37 @@ impl StepStateLayout {
         rows: usize,
         layers: &[super::recipe::Layer],
         recurrent: Option<(RecurrentKind, usize, usize)>,
+        attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
+    ) -> Result<Self, EngError> {
+        Self::from_visits(rows, layers, recurrent, attend_spec, true)
+    }
+
+    /// Builds the state layout of a slice of a walk whose slots are numbered within the whole
+    /// walk (one pass of a looped core): each visit takes its position in the slice as its slot,
+    /// so the slice can be measured without copying or renumbering the recipe.
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(crate) fn from_step_slice(
+        rows: usize,
+        layers: &[super::recipe::Layer],
+        recurrent: Option<(RecurrentKind, usize, usize)>,
+        attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
+    ) -> Result<Self, EngError> {
+        Self::from_visits(rows, layers, recurrent, attend_spec, false)
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn from_visits(
+        rows: usize,
+        layers: &[super::recipe::Layer],
+        recurrent: Option<(RecurrentKind, usize, usize)>,
         mut attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
+        declared_slots: bool,
     ) -> Result<Self, EngError> {
         let mut builder = Self::builder(rows);
         let mut delta_slots = 0usize;
@@ -1410,7 +1440,7 @@ impl StepStateLayout {
         for (visit, layer) in layers.iter().enumerate() {
             match &layer.mixer {
                 super::recipe::Mixer::Delta { slot, .. } => {
-                    if *slot != delta_slots {
+                    if declared_slots && *slot != delta_slots {
                         return Err(EngError::BadRequest(format!(
                             "step state layout: visit {visit} declares delta slot {slot}, expected {delta_slots}"
                         )));
@@ -1418,12 +1448,12 @@ impl StepStateLayout {
                     delta_slots += 1;
                 }
                 super::recipe::Mixer::Attend { scoring, slot } => {
-                    if *slot != attend_slots {
+                    if declared_slots && *slot != attend_slots {
                         return Err(EngError::BadRequest(format!(
                             "step state layout: visit {visit} declares attention slot {slot}, expected {attend_slots}"
                         )));
                     }
-                    let spec = attend_spec(*slot, scoring)?;
+                    let spec = attend_spec(attend_slots, scoring)?;
                     builder = builder.push_attention(spec);
                     attend_slots += 1;
                 }
