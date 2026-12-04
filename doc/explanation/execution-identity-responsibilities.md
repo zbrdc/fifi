@@ -1,0 +1,269 @@
+# Execution identity: numerical compatibility, physical profile and request receipt
+
+- **Slice**: R1 of the shared execution optimization research plan (`docs/plans/shared-execution-optimization-research-plan.md`), base `main` `d4a4680072`.
+- **Status**: design. No production code has changed; everything proposed here lands behind `FIFI_EXECUTION_FINGERPRINT`, default off, and stays off until the R1 gates pass.
+- **Rule of the design**: the existing identity structures stay the only authorities. This document assigns each of them one responsibility and adds typed fields and digests that *reference* them. No new key decides whether saved state may be reused.
+
+## 1. Three responsibilities
+
+| Name | Question it answers | Authority | Changes when |
+|---|---|---|---|
+| (A) Numerical compatibility | May this saved, parked or cached state be reused by this process? | the existing keys: `PrefixIdentity` → `LoadIdentity`, the `numeric_path` strings, `CausalNamespaceSpec`, `ParkIdentity`, the paged-pool namespace | an arithmetic-changing decision changes |
+| (B) Physical execution profile | On what hardware, placement and tuning is this process running? | `PlanDecision` rows (typed below) plus device and build facts | a decision that leaves the numbers alone changes |
+| (C) Request receipt | What happened in this one request, and under which identity? | the request log line (`server/reqlog.rs`) | every request |
+
+(A) and (B) are computed once per load and are immutable for the life of a store. (C) is per request and is never hashed into (A) or (B).
+
+## 2. Audit of the existing identity vocabularies
+
+Read first-hand at `d4a4680072`; paths are `engine/src/` unless stated.
+
+| Structure | Where | Carries | Serialization | Responsibility today | What it does not cover |
+|---|---|---|---|---|---|
+| `PrefixIdentity` | `family/session.rs:774` | weights, tokenizer, template, tenant digests as `Arc<str>` | folded into a path tag; `is_pinned()` gates persistence | artifact identity of a load | arithmetic, device, build |
+| `CausalNamespaceSpec` | `family/step/chunk_identity.rs:248` | `model_digest`, `tokenizer_digest`, `adapter_digest`, `rope_and_layout_digest`, `tenant_scope`, each a domain-separated SHA-256 | `CausalChunkNamespace::from_spec` | namespace of parked and peer-cached KV blocks | the numeric path, projection routes, recurrence |
+| `RopeAndLayoutSpec` | `family/step/chunk_identity.rs` (digest `digest_optional_v`) | KV formats, heads, head dim, block tokens, attend and delta slots, RoPE sections, base, factor, context | into `rope_and_layout_digest` | KV geometry and position encoding | arithmetic switches |
+| `gguf_identity_digest` | `weights/gguf_identity.rs:21` | header digest, pinned full digest, file length, modification time, three 4 KiB samples per tensor | `[u8; 32]` | checkpoint identity for the on-disk prefix cache | anything about execution |
+| `numeric_path()` | `family/qwen/cuda/step/sessions.rs:567` | prose: KV form, decode projections, chunk projections, prefill piece rows, routing | `String` | the Qwen step's arithmetic identity | typed fields; other families write their own |
+| `LoopPrefixPath` | `family/qwen/cuda/step/sessions.rs:74` | `q8_kv`, `delta_slots`, `attend_slots`, `heads_kv`, `head_dim` | `Copy` value compared by `PrefixStore` | in-memory prefix key for the shared step | the step's own `numeric_path()` text |
+| `SnapshotShape` | `family/step/snapshot.rs:63` | recurrent kind and sizes, per-visit row shape, KV formats, window and indexer specs, position encoding, `RecurrenceDescriptor` | `describe_canonical()` text | buffer ABI of a snapshot | whether two shapes are numerically interchangeable |
+| `LoadIdentity` | `family/kv_disk/mod.rs:256` | weights, tokenizer, template, `numeric_path`, layout text, `FamilyContract`, tenant scope, `RecurrenceDescriptor` | struct compared field by field | disk-tier entry compatibility | device, tuning, build |
+| `FamilyContract` | `family/kv_disk/mod.rs:277` | adapter, backend, snapshot schema, payload ABI, position policy, render mode | `&'static str` fields | which family and schema wrote an entry | — |
+| `RecurrenceDescriptor` | `family/kv_disk/mod.rs:209` | passes, first and last core layer, adapter tensor digest | struct; `is_stock()` | looped depth of an entry | — |
+| `ParkIdentity` / `ParkKey` | `family/parking.rs:62`, `:74` | model, template, cache config, format version, profile, image digests, token prefix | `Hash` key | Honeycomb park compatibility | the numeric path (shared step: cache config is the rope and layout digest only) |
+| paged-pool namespace | `family/gemma/gemma4/resident/bolt.rs:295` (`namespace_from_identity`), checked by `verify_namespace` (`sched/paged_pool.rs:90`) | a 32-byte digest of Bolt's `weights_identity` hex; passed to `GpuKvBlockPool::new_empty_handle` / `attach_sequence` (`gpu_kv_pool.rs:415`, `:854`) and to the per-namespace `PrefixBlockCache` (`gpu_kv_pool.rs:968-972`) | byte equality | virtualized KV8 block cache of Gemma 4 | no numeric path, no layout, no tokenizer; not derived from `CausalNamespaceSpec` |
+| `numeric_switches()` | `kernels/cuda/mod.rs:167` | exact transcendentals, rounded q8_1 sums, prefill q5k and codebook GEMM, decode dq roles | `String`, appended at five sites | **the existing registry of arithmetic-changing CUDA switches** | typed provenance; non-CUDA arms |
+| receipts | `server/residency.rs:85`, `kernels/cuda/device_gate.rs:29`, `family/mem/tp_placement.rs:107`, `family/mem/fill.rs:42`, `family/mem/residency_transition.rs:106-185` | switch timings, gate kind, placement evidence, tier bytes, transition counters | per-type structs | telemetry | build, kernel identity, numerics class |
+| `RunReport` / `PrefillReport` | `family/decode_step/run_report.rs:53`, `:152` | capture outcome, host syncs and writes; chunk verdicts, arena bytes, KV mode, weight layout | `Copy` struct and text log lines | per-run and per-prefill telemetry | a JSON schema |
+| request log | `server/reqlog.rs:71`, `:646`, `:689` | method, endpoint, prompt digests, timings, token counts, prefix report, park report, first-token margin | JSON line | per-request telemetry | build, device, profile, numeric path |
+| harness `run_identity` | `qualification/flint-p0p4/p0/plan.json` | runner, executable, weights and prompt digests, driver and CUDA versions, config, env overrides | JSON, checked by `validate_receipt.py` | frozen identity of a qualification run | not produced by the engine |
+
+### What the audit establishes
+
+1. **Three identity systems must move together.** The prefix and disk system (`PrefixIdentity` → `LoadIdentity` → `numeric_path`), the park system (`CausalNamespaceSpec` → `ParkIdentity`) and the paged-pool namespace of Gemma 4 Bolt (`namespace_from_identity`, a digest of the weights identity alone) are independent. A new arithmetic term has to reach all three or state saved under one arithmetic will restore under another.
+2. **`numeric_path` is a string contract, not a function.** It is carried as a `String` by `family/kv_disk/mod.rs:262`, `family/step/state_disk.rs:468`, `family/step/pooled_host.rs:926`, `family/step/stepper.rs:54`, the Qwen step, Inkling's `disk_numeric_path` (`family/inkling2/cpu_forward.rs:1506`) and Gemma's KV tier. `open_card_disk` (`family/session_park.rs:4893`) composes the longest one: step path, position encoding, batched-window flag, TF32 GEMM, codebook GEMM and `numeric_switches()`. The string is the authority; typed fields may only produce it.
+3. **`numeric_switches()` is the registry to extend.** It is appended at `family/step/pooled_host.rs:1993` and `:4633`, `family/session_park.rs:4928`, `family/raon/raon1/serve.rs:441` and `family/qwen/qwen36/cuda/prefix_disk.rs:147`. A new arithmetic-changing CUDA switch that adds its term there reaches every disk tier at once.
+4. **The shared-step park namespace does not see the numeric path.** `ParkIdentity.cache_config` is the rope and layout digest (`family/session_park.rs:7245-7250`), and `ParkIdentity.template` is assigned the *tokenizer* digest there, not the template digest its own documentation describes (`family/parking.rs:53-61`). Flint's park identity has its own `cache_config_hash` over the KV profile, chunked-prefill flag, chunk size, row block, context limit and layer major (`family/flint/park_identity.rs:131-160`), and the dormant stage's `block_park_key` is a third space keyed by chunk id and block layout (`family/step/dormant_stage.rs:2974-3010`). Neither carries the step's `numeric_path()` string.
+5. **A runtime-mutable term must be captured when state is saved.** `exact()` reads a `Cell` in Raon-1 (`family/raon/raon1/cuda.rs:1785`) and Gemma 4 (`family/gemma/gemma4/step.rs:639`), while the park namespace is fixed when the store opens.
+6. **Raon-1's prefix store keys on nothing.** `type PrefixPath = ()` (`family/raon/raon1/serve.rs:198`): the first numerical field added there invalidates every Raon-1 prefix entry once.
+7. **Prefill piece rows are numerical today and stay so.** `numeric_path()` includes `rows.piece_rows`; chunked prefill is not row-invariant by design, so the term belongs in (A).
+8. **No build, driver or reply identity exists in the engine.** `engine/build.rs` emits no `rustc-env`; nothing calls `cudaDriverGetVersion` or `cudaRuntimeGetVersion`; no `system_fingerprint` field exists in `server/wire.rs`; `/v1/system` reports `CARGO_PKG_VERSION` and the compiled backends only (`server/router.rs:468-470`).
+9. **`ResourceLedger` is not a type on this commit.** The name appears only in comments and the switch lifecycle document (`family/mem/resource_cost.rs`, `family/mem/residency_transition.rs`, `family/mem/phase_residency.rs`). The ledger-shaped record that exists is `MemoryHeadroomInput`, which is physical only.
+10. **ARC has no engine code.** `task/adaptive-reasoning-control` is at `b89c89c5a9` on base `77093a194c`: 17 files, eight design documents and nine Python scripts, zero files under `engine/`. The Phase 0 audit named the merge-base as the lane tip; this is the correction.
+
+## 3. (A) Numerical compatibility
+
+**Authority unchanged.** The keys in §2 remain the only things that decide reuse. R1 adds no field to `LoopPrefixPath`, `LoadIdentity`, `ParkIdentity` or `numeric_path` strings. It adds one optional digest to the park system and one rule.
+
+**Rule A1 — participate by default, exempt by qualification.** Every decision that changes arithmetic contributes a term to the applicable numeric path. A decision contributes no term only where a device test proves byte equality for the shape class in use. The proof is per family and per geometry, never global.
+
+**Rule A2 — terms are captured when state is saved.** A store pins its terms when it opens and refuses to write under different terms; a runtime-mutable term (`exact`) that changes after open closes the store for writes with a logged reason, the way dormant recall already closes the disk tier. Enforcement touches the Qwen step files and is deferred until the convergence lane's custody clears (R4's gate).
+
+**Rule A3 — every identity space moves together.** The audit found three, not two.
+
+- *Park namespace.* `CausalNamespaceSpec` gains `arithmetic_terms: Option<[u8; 32]>`. `None` reproduces today's five-field namespace byte for byte. `Some(d)` is a domain-separated SHA-256 over the *existing strings* as opaque inputs: the step's `numeric_path()`, `numeric_switches()`, and the extra terms the disk string already names (position encoding, batched window). No new term vocabulary is parsed or invented. `ParkIdentity.cache_config` becomes `H(layout_digest ‖ d)` when `Some` and stays `layout_digest` when `None`, computed by one function shared by the three session-park builders (`family/session_park.rs:7245`, `:7308`, `:7368`) so they cannot drift. Five production sites build the spec: `session_park.rs:3821`, `:7237`, `:7300`, `:7360` and `family/step/dormant_exec.rs:3611`. None of them has the step's numeric path in hand today. The store constructors are `SessionParkStore::from_loop_step_config`, `from_step_state_config` (ten call sites in `family/step/pooled_host.rs`), `from_qwen36_config` and `set_qwen36_identity`, so the digest rides in `SessionParkConfig` and each call site stays one line; `open_card_disk` already receives the step path as `step_numeric_path` (`session_park.rs:4903`).
+- *Paged-pool namespace.* `namespace_from_identity` (`family/gemma/gemma4/resident/bolt.rs:295`) is a digest of the weights identity alone, so it needs the same `d`. That file is in the convergence lane's uncommitted set, so R1 leaves it alone: the pool namespace keeps no terms until that lane lands. This is the one place where rule A3 is knowingly unmet, and it is recorded as debt.
+- *Disk tier.* Nothing to add: a new arithmetic term goes into `numeric_switches()` or the step's `numeric_path()`, which every disk tier already carries.
+
+Two park identity spaces are deliberately left alone: `block_park_key` (`family/step/dormant_stage.rs:2974`), which keys dormant blocks by chunk id and layout, and Flint's `park_identity` (`family/flint/park_identity.rs:131`), whose cache config is its own hash of prefill shape parameters. Neither carries a numeric path today; adding one to them is a separate decision.
+
+**Rule A4 — (B) never enters (A).** The profile digest, device identity, build identity and every decision whose numerics class is `BitIdentical`, `TokenIdentical` or `Informational` are excluded from every key in §2. A unit test asserts that flipping a (B)-only decision leaves `LoopPrefixPath`, `numeric_path()`, `LoadIdentity`, the causal namespace, `ParkIdentity` and the paged-pool namespace byte-identical.
+
+### Where each decision participates
+
+| Decision | Numerics class | In (A) today | In (A) after R1 | Note |
+|---|---|---|---|---|
+| KV format (`q8_kv`, `KvFormat`) | `Tolerance` | yes (`numeric_path`, `RopeAndLayoutSpec`) | yes | — |
+| decode projection route (`dq`) | `Tolerance` | yes | yes | — |
+| chunk projection route (`exact_chunks`) | `Tolerance` | yes | yes | runtime `Cell` in Raon-1 and Gemma 4 (A2) |
+| prefill piece rows | `Tolerance` | yes | yes | not row-invariant |
+| routing mode | `Tolerance` | yes | yes | — |
+| exact transcendentals, rounded q8_1 sums, q5k and codebook GEMM, decode dq roles | `Tolerance` | yes (`numeric_switches()`) | yes, and in the park digest | — |
+| TF32 prefill GEMM (`FIFI_CUDA_GEMM_FP_TC`) | `Tolerance` | yes (disk string) | yes, and in the park digest | — |
+| batched window (`FIFI_STEP_BATCHED_WINDOW`) | `BitIdentical` for Qwen3.6 rows ≤ 8 by device test; `Unclassified` elsewhere | yes (disk string) | yes until R3 widens the proof | exemption is R3's deliverable, per family and geometry |
+| recurrence depth | `Tolerance` | disk tier only (`LoadIdentity.recurrence`) | also in the park digest | — |
+| attention split count | `Unclassified` (Gemma names it in its KV-tier path) | family-specific | unchanged until classified | R3 classifies: `atomicAdd` split is `Tolerance` |
+| EXL3 rows 9..=144, grouped MoE dispatch, decode split-K | `Unclassified` | no | R3 adds terms when it qualifies the switches | — |
+| KVQ codec | `Unclassified` | no | term when KVQ is enabled | — |
+| speculative verification | `BitIdentical` where the window is row-invariant; `Tolerance` otherwise | no | term only for a non-row-invariant window | R2 measures |
+| tensor-parallel reduction split | `Tolerance` unless fixed-order | — | term when topology is used | future |
+| continuous depth batching | `Tolerance` unless proven | — | term when enabled | future; speculation off at `T ≥ 2` |
+| kernel choice among bit-identical alternatives, tile sizes, placement that preserves reduction order, graph capture, tuning | `BitIdentical` or `Informational` | no | no | (B) only |
+
+### Migration
+
+With the switch off, nothing changes. With it on, the session-park namespace and Gemma 4 Bolt's block-pool namespace carry the terms digest, so every existing park and cached block stops matching once: a cold restore, never a wrong restore. Raon-1's prefix store stays unkeyed until it gains a `PrefixPath`; that is a separate slice.
+
+## 4. (B) Physical execution profile
+
+```text
+ExecutionProfile
+  schema        u32
+  build         BuildIdentity     version, commit, dirty, rustc, backends, cuda_toolkit, cuda_runtime, driver
+  device        DeviceRef         index-free: uuid, compute capability, sm count, vram total, driver, runtime
+  decisions     Vec<PlanDecision> the typed rows of §6
+  digest        [u8; 32]          SHA-256 over "fifi-execution-profile-v1" and the canonical JSON of the rest
+```
+
+**Rule B1 — where (B) may appear.** `/v1/system`, the request receipt, the tuning persistence key (R5), and the graph replay generation (R5: a retune invalidates captured graphs by generation, never state). Sizing and admission records already are physical (`TierPlan`, `MemoryHeadroomInput`) and may read it.
+
+**Rule B2 — where (B) may not appear.** Every key in §2. Captured graphs bake device addresses (`kernels/cuda/resident/gpu_kv_pool.rs:108-113`), so a (B) change that reallocates device tables invalidates graphs through the existing generation, not through a key.
+
+**Rule B3 — policy ownership.** `capability::tuning::decide` and each family's `qualified_default` choose values; `PlanDecision` records them; `PlanRows::plan_rows()`, `capability/cli.rs` and `capability/bundle.rs` serialize them. The renderer gains no branch that selects a value. Today the tuner has one production caller, the Flash-Next start's diagnostic line (`family/qwen/flash_next/cuda/start.rs:490-565`), which applies nothing.
+
+**Reserved axes.** `PlanScope::Topology` covers a multi-card placement; the device list enters the profile digest, and (A) only when a reduction crosses cards. `depth_batch` (rows carried across depth passes) is a reserved decision name; it is `Tolerance` until proven.
+
+## 5. (C) Request receipt
+
+```text
+ExecutionIdentity   immutable per load: schema, build, profile digest, numerical digest,
+                    and the prepared terms of §5.2. digest = SHA-256 over "fifi-execution-identity-v1"
+                    and its canonical JSON. Emitted on /v1/system as `execution_identity`.
+ExecutionReceipt    per request: { identity: <digest>, telemetry: {...}, prepared: {...} }
+                    written as the `fifi_execution` object of the request-log line.
+```
+
+`numerical digest` is a reference to (A), not a new key: SHA-256 over the applicable identity strings this process resolved. The keys themselves stay authoritative; the digest only lets a receipt name which authority was in force.
+
+**Transports.** `/v1/system` carries the full `ExecutionIdentity`; every completion response carries the digest in the `x-fifi-execution-identity` header (one insertion at `server/chat.rs:129` and `server/completions.rs:122`, which covers the JSON and the streaming replies without a change to `server/wire.rs`); the request log carries the receipt. Adding `system_fingerprint` to the reply body is possible later and is not needed for the contract.
+
+**Rule C1 — telemetry is never identity.** Timings, token counts, row counts, capture outcomes, request ids and prefix reports live in the receipt's `telemetry` object and are never hashed.
+
+### 5.2 Prepared terms
+
+Each term is `null` until the subsystem that fills it exists; the contract reserves the name and its shape now so a later slice does not have to redesign the receipt.
+
+| Term | Shape | Filled by |
+|---|---|---|
+| `recurrence` | `RecurrenceDescriptor` as it stands (passes, core, adapter digest) | the looped-depth lane |
+| `adapter` | `{ digest, kind }` of real adapter tensors; `null` for every load today, because `CausalNamespaceSpec.adapter_digest` hashes the chat template and generation config, not weights | a future adapter loader |
+| `speculation` | `{ mode, drafter, max_rows, window_rows, verify_numerics }` | R2 |
+| `kvq` | `{ codec, version }` | the KVQ lane |
+| `handoff` | `{ peer_engine, peer_identity_digest, protocol }` | the collaborative-inference lane |
+| `restoration` | `{ source: prefix\|kv_disk\|park\|checkpoint, source_identity_digest, matched }` | this lane, per request |
+| `topology` | `{ ranks: [DeviceRef], reduction }` | a future distributed slice |
+
+## 6. `PlanDecision` typed extension
+
+```rust
+pub enum PlanScope    { Engine, Device, Model, ShapeClass, Topology }
+pub enum PlanSource   { Unclassified, Default, Env, Persisted, Measured, Verdict }
+pub enum PlanNumerics { Unclassified, BitIdentical, TokenIdentical, Tolerance, Informational }
+
+pub struct PlanDecision {
+    pub name: String,
+    pub chosen: String,
+    pub alternatives: Vec<PlanAlternative>,
+    pub fixed_at: PlanFixity,
+    pub scope: PlanScope,            // where the decision applies
+    pub source: PlanSource,          // provenance of `chosen`
+    pub env: Option<String>,         // the FIFI_* override that decided it, when one did
+    pub numerics: PlanNumerics,      // decides (A) participation (rule A1)
+    pub vram_bytes: Option<u64>,     // declared device-memory cost; None = none or not declared
+    pub tuning_ms: Option<u64>,      // declared first-run cost; None = none
+}
+```
+
+- `Default` yields empty name and choice, `Engine`, `Unclassified`, `Unclassified`, `None`, `None`, `None`. The eight non-test construction sites add `..Default::default()`; the preflight and bundle render the new fields, so unclassified rows are visible as debt rather than silently physical.
+- `capability::tuning::Choice` gains `provenance: PlanSource` set in the branches of `decide` (override → `Env`, mode off or no candidate → `Default`, candidate → the candidate's own tag), and `Decision.candidates` carries a `PlanSource` per candidate. Its only production caller is the diagnostic line, so nothing applied changes.
+- `Unclassified` may not be an input to measured selection (R5), and `Tolerance` decisions are never re-tuned without an explicit invalidation decision: the tuner's `piece` decision is one of them, because piece rows are in (A).
+- Serialization is additive: `capability/bundle.rs:173-186` keeps its four keys and gains the six fields.
+
+## 7. Kernel-variant record (shared with the MiniCPM5 lane)
+
+Geometry dispatch (which `D`/`G` kernel runs) stays in the shared kernel and is a static decision (`source = Verdict`). Measured selection between alternatives of one shape class belongs to this lane. The record is the evidence a decision cites:
+
+```json
+{
+  "schema": "fifi.kernel-variant-record.v1",
+  "decision": "attn_decode.geometry",
+  "variant": { "kernel": "attn_decode", "template_args": { "D": 128, "G": 16 }, "dispatch": "geometry" },
+  "shape_class": { "model": "minicpm5", "q_heads": 32, "kv_heads": 2, "head_dim": 128,
+                   "kv_format": "int8-g32", "ctx_bucket": 4096 },
+  "device": { "uuid": "...", "cc": "8.6", "sm_count": 82, "driver": "...", "cuda_runtime": "..." },
+  "build": { "commit": "...", "dirty": false },
+  "measured": { "registers": 0, "spill_bytes": 0, "occupancy_blocks": 0, "dram_bytes_per_token": 0,
+                "us_per_step": 0.0, "repeats": 0, "spread_pct": 0.0 },
+  "numerics": { "class": "BitIdentical", "reference": "split-head-group", "bound": null },
+  "vram_bytes": 0
+}
+```
+
+- `shape_class` carries no live batch size and no position. `numerics.reference` names the alternative it was compared against; `bound` is the tolerance when the class is `Tolerance`.
+- Until R1 lands, a record is a file in the measuring lane's qualification receipts, in the `run_identity` shape the Flint gate already validates. After R1 it is cited by a `PlanDecision` with `source = Measured`.
+- **Coordination state**: the MiniCPM5 branch (`b931c78894`) has no `KernelVariant`, `VariantRecord` or equivalent vocabulary, so no conflicting representation exists yet. The send that offers this shape is queued and undelivered (mesh session closed); until it is delivered, neither lane should fix a record type in code.
+
+## 8. Compatibility matrix
+
+| Subsystem | Where | What R1 does | Invariant to preserve |
+|---|---|---|---|
+| LoopStep / shared walk | `family/step/recipe.rs:554`, `family/qwen/cuda/step/prefill.rs:272` | nothing; the step files are in the convergence lane's custody | (B) never enters `LoopPrefixPath` or `numeric_path()` |
+| PooledStepHost | `family/step/pooled_host.rs:55`, `:204` | nothing | `PrefixStore` keys on `D::PrefixPath` equality; a (B) field there would drop every entry |
+| Honeycomb | `family/session_park.rs:3430`, `:4683`; `family/parking.rs:62` | optional terms digest in the namespace; receipt fields | restore matches namespace, token prefix and per-block SHA-256; the namespace widens, the digest path does not |
+| Virtualization | `family/gemma/gemma4/resident/bolt.rs:295`; `sched/paged_pool.rs:90`; `kernels/cuda/resident/kv8_block_table.rs`, `gpu_kv_pool.rs` (both staged) | `namespace_from_identity` folds in the terms digest when the switch is on | device tables and slab buffers do not move when (B) or (C) changes |
+| ResourceLedger | not a type on this commit | `vram_bytes` is the field a future ledger reads | no second manager; `MemoryHeadroomInput` stays physical only |
+| TierPlan / ResidencyManager | `family/mem/*`, `server/residency.rs` | may read (B) | invariant 3: numerical precision is preserved independently of residency (`family/mem/residency_transition.rs:15`) |
+| ARC | `task/adaptive-reasoning-control` at `b89c89c5a9`, no engine code | nothing to keep compatible yet | its own design wants a weights digest in the state identity before a controller-driven restore; that is an (A) field this design provides |
+
+## 9. R2: production callers, integration order, screening
+
+### 9.1 Caller audit (verified at `d4a4680072`)
+
+| Component | Production caller | State |
+|---|---|---|
+| `RepeatIndex` / `RepeatDrafter` | `speculate/driver.rs:186` → `Speculator::decode` → `qwen36/resident/executor.rs:1821`, MLX arm only; the CUDA arm refuses `draft_mode` (`qwen36/settings.rs:462-465`) | live, opt-in |
+| `VerifyCostModel` (depth pricer) | `driver.rs:481`, `:547`, only when `with_cost_model` was called; one site: `step/spec_host.rs:1176-1179` under `FIFI_SENSENOVA_DFLASH2_ADAPTIVE` | live, default off |
+| `plan_rows` / `choose_rows` (multi-lane planner) | `Speculator::plan_batch` (`driver.rs:420-431`); its only caller is the test at `:1185` | no production caller |
+| `StepVerifyCoordinator` | none outside `step/verify.rs` | staged |
+| row caps | `QWEN36_MAX_WINDOW_ROWS = 8` (`settings.rs:409`), DFlash2 `clamp(1, 7)` (`qwen/cuda/serve.rs:414`), `m > 8` refused (`spec_host.rs:435`), kernel ceiling 16 (`argmax_rows.rs:25`) | the existing envelope is 8 rows |
+
+### 9.2 Order
+
+1. Attach the existing pricer to the n-gram path behind a `spec.price` decision; give the model a per-model prior and persist its buckets with the profile. No new optimizer.
+2. Qualify the existing 8-row envelope: the end-to-end verify-window state test (1+k rows leave recurrent state, KV and sampler state byte-equal to k sequential decodes), the acceptance curve by position for `RepeatIndex` with and without the hybrid tail, and the cost curve `c(k)` for rows 1..=8.
+3. Make the multi-lane planner reachable only after a live pooled verify path exists; the blueprint's pooled route is in a file under the convergence lane's custody.
+4. Larger layouts are separate qualifications: 9..=16 rows need the EXL3 mid-row path and the graph layout qualified first (R3); nothing in R2 assumes them.
+
+### 9.3 Screening campaign before the full benchmark
+
+One short lease (target under 30 minutes of board time, queued at a holdout release): one public model on the 3090, three short code-edit turns from this repository's own files, the arms speculation off / n-gram / hybrid, depth 1..=7.
+
+- Measures: acceptance by position, `c(k)`, net tok/s per arm, state-parity result.
+- Go / no-go for the full ten-turn benchmark: state parity passes, net decode ≥ 1.15× at the best depth on the screening turns, and the pricer picks a depth within one of the best measured depth. Otherwise the full allocation is not requested and the result is recorded as the reason.
+
+## 10. Blueprint reconciliation
+
+Checked against the blueprint at its commit `94a7ba8835`, the ledger at `dd97833151`, and the engine history of every local branch.
+
+| Blueprint or ledger name | State on `main` at `d4a4680072` | Effect on R1 |
+|---|---|---|
+| `LoopPrefixPath` (blueprint line 120, cited as an exemplar) | exists: `family/qwen/cuda/step/sessions.rs:74`; Qwen's `PrefixPath` (`family/qwen/cuda/serve.rs:616`) | none; it is the in-memory key R1 leaves alone |
+| "structured GPU execution receipts" (ledger line 76, commit `bba7d73f4`) | landed as `DeviceGateReceipt`, `SwitchReceipt`, `PlacementReceipt`, `TierReceipt` | none; they are telemetry (C) |
+| `ExecutionReceipt`, `GpuExecutionReceipt`, `KernelReceipt` | never in `engine/` on any local branch; not in the blueprint or ledger at their commits or branch bases | the name `ExecutionReceipt` is free for the per-request object of §5 |
+| `PayloadAbi` | a field, `FamilyContract.payload_abi: &'static str` (`family/kv_disk/mod.rs:282`), not a type | none |
+
+The Phase 0 audit listed the last five as blueprint names without a definition; that was wrong and is corrected in §9 of the audit. `git fsck` unreachable objects were not searched, so "never" is bounded by the local branches.
+
+## 11. Implementation plan for R1
+
+| File | Change | Custody |
+|---|---|---|
+| `engine/src/family/execution_identity.rs` (new) | `BuildIdentity`, `DeviceRef`, `ExecutionProfile`, `ExecutionIdentity`, `ExecutionReceipt`, prepared terms, digests | free |
+| `engine/src/family/plan_decision.rs` | three enums, six fields, `Default` | free |
+| `engine/src/capability/tuning.rs` | `Choice.provenance`, tagged candidates | free |
+| `engine/src/capability/bundle.rs`, `cli.rs`, `preflight.rs` | render the new fields | free |
+| `engine/src/engine/build.rs` | `rustc-env` commit, dirty flag and nvcc version | free |
+| `engine/src/kernels/cuda/context.rs`, `native.rs` | driver and runtime version through two new `extern "C"` declarations | free; CUDA-feature only |
+| `engine/src/family/step/chunk_identity.rs`, `family/session_park.rs`, `family/step/dormant_exec.rs` | optional terms digest in `CausalNamespaceSpec` (five production sites) and one shared `ParkIdentity.cache_config` derivation (three session-park builders) | free |
+| `engine/src/family/gemma/gemma4/resident/bolt.rs` | `namespace_from_identity` folds in the terms digest | convergence lane (uncommitted): deferred, recorded as debt |
+| `engine/src/family/step/pooled_host.rs` | `SessionParkConfig` carries the terms digest to the store constructors; the ten `from_step_state_config` call sites keep their shape | free |
+| `engine/src/server/router.rs` | `execution_identity` on `/v1/system` | free |
+| `engine/src/server/chat.rs`, `completions.rs` | `x-fifi-execution-identity` header | free |
+| `engine/src/server/reqlog.rs` | `fifi_execution` object | free |
+| the 17 engine files the convergence lane holds uncommitted: `family/qwen/cuda/step.rs`, `family/qwen/cuda/step/prefill.rs`, `family/qwen/cuda/step/sessions.rs`, `family/qwen/qwen36/cuda/{prefill,seq_part,step}.rs`, `family/step/{moe,rows}.rs`, `family/decode_step/window.rs`, `family/gemma/gemma4/{serve.rs,resident/bolt.rs,resident/bolt_graph.rs}`, `family/mem/hybrid_kv.rs`, `kernels/cuda/resident/{multi_row.rs,multi_row/tests.rs,quantize_q8_1.rs}`, `sched/admission.rs` | none | convergence lane, tip `cc40fb92ff` |
+
+Switch: `FIFI_EXECUTION_FINGERPRINT` through `switch_table!` (`family/switch_table.rs:26`), default off; an unset name resolves through `qualified_default`.
+
+Tests (host): digest stability and sensitivity per field; rule A4's byte-identity test; `None` terms reproduce today's namespace; the three session-park builders derive the same `cache_config`; the terms digest changes when `numeric_switches()` changes; receipt telemetry never changes the identity digest; `PlanDecision` defaults and serde round trip; `/v1/system` and the header under the switch.
+
+Gates: `cargo check`, clippy, lib tests and fmt on the touched files through the shared build runner with the scratch target directory; token stream unchanged with the switch on and off.
