@@ -62,8 +62,12 @@ pub(crate) struct GgufWeights {
 /// rows. A fused checkpoint layout stores matrices that read the same input side by side as
 /// one tensor, and a row of a quantized tensor is whole encoded blocks, so such a range is a
 /// byte span of the stored tensor. A reader goes through the span and sees the logical tensor
-/// whichever way the file stores it.
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+/// whichever way the file stores it. A capability of the weight reader, not of a family: any
+/// loader whose checkpoint stores matrices side by side reads them through it.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    expect(dead_code, reason = "the Qwen loader is its first user")
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TensorSpan {
     /// The stored tensor.
@@ -74,7 +78,10 @@ pub(crate) struct TensorSpan {
     pub(crate) len: u64,
 }
 
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    expect(dead_code, reason = "the Qwen loader is its first user")
+)]
 impl TensorSpan {
     /// The span of a whole tensor of `len` stored bytes.
     pub(crate) fn whole(name: impl Into<String>, len: u64) -> Self {
@@ -300,7 +307,10 @@ impl GgufWeights {
     }
 
     /// The open file that holds `tensor`.
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        expect(dead_code, reason = "used by the span reads and the CUDA loader")
+    )]
     pub(crate) fn file_of(&self, tensor: &GgufTensor) -> &File {
         &self.files[tensor.shard()]
     }
@@ -364,7 +374,10 @@ impl GgufWeights {
     /// Fills `buf` with the bytes of `span` that start `begin` bytes into the span. The range
     /// must lie inside the span and fails with `EngError::BadRequest` before any read; the
     /// stored tensor's checks of [`Self::read_range`] then apply.
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        expect(dead_code, reason = "the Qwen loader is its first user")
+    )]
     pub(crate) fn read_span_range(
         &self,
         span: &TensorSpan,
@@ -388,7 +401,10 @@ impl GgufWeights {
     }
 
     /// The whole span and the stored tensor's type.
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        expect(dead_code, reason = "the Qwen loader is its first user")
+    )]
     pub(crate) fn read_span(&self, span: &TensorSpan) -> Result<(GgufType, Vec<u8>), EngError> {
         let ty = self.tensor(&span.name)?.ggml_type();
         let len = usize::try_from(span.len).map_err(|_| {
@@ -405,7 +421,10 @@ impl GgufWeights {
 
     /// The shard that holds `span` and the byte offset in it where the span starts. A span
     /// that does not lie inside its stored tensor fails with `EngError::Checkpoint`.
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        expect(dead_code, reason = "the Qwen loader is its first user")
+    )]
     pub(crate) fn span_location(&self, span: &TensorSpan) -> Result<(usize, u64), EngError> {
         let tensor = self.tensor(&span.name)?;
         let end = span.offset.checked_add(span.len);
@@ -1292,6 +1311,94 @@ mod tests {
             weights.read_span(&whole).expect("a whole span").1,
             weights.read_tensor("second").expect("read_tensor").1
         );
+    }
+
+    /// Whole rows of every representative stored type read through a span as the same logical
+    /// values as the whole tensor's rows: the published Qwen4 file's Q8_0 (32-value blocks),
+    /// BF16, Q4_K (256-value super-blocks) and IQ4_NL, the kit's Q6_K and F16, and F32. A row
+    /// of a quantized tensor is whole blocks, so a range of rows is a byte span whatever the
+    /// type; the reader has one path for all of them.
+    #[test]
+    fn a_tensor_span_reads_whole_rows_of_each_representative_type() {
+        use GgufType::*;
+        // (type, columns, stored rows, first row of the span, rows of the span): the published
+        // shapes where the file has them (`attn_qkv_gate` 12288 wide in Q8_0; the inject rows
+        // from row 256 of `hc_ffn_down_inject`, 260 wide, in BF16; an expert's 512 rows of a
+        // 2048-wide Q4_K tensor; `per_layer_token_embd` 128 wide in IQ4_NL).
+        let cases = [
+            (Q80, 12288usize, 6usize, 2usize, 3usize),
+            (Bf16, 260, 300, 256, 4),
+            (Q4K, 2048, 600, 64, 512),
+            (Iq4Nl, 128, 1000, 160, 8),
+            (Q6K, 2048, 8, 1, 2),
+            (F16, 64, 10, 3, 4),
+            (F32, 32, 10, 1, 2),
+        ];
+        let mut lcg = 0x9E37_79B9_7F4A_7C15u64;
+        let mut byte = move || {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (lcg >> 56) as u8
+        };
+        let stored: Vec<Vec<u8>> = cases
+            .iter()
+            .map(|(ty, cols, rows, _, _)| {
+                let row_bytes = cols * ty.block_bytes() as usize / ty.block_elems() as usize;
+                (0..rows * row_bytes).map(|_| byte()).collect()
+            })
+            .collect();
+        let names: Vec<String> = (0..cases.len()).map(|i| format!("t{i}")).collect();
+        let entries: Vec<_> = names
+            .iter()
+            .zip(&cases)
+            .zip(&stored)
+            .map(|((name, (ty, ..)), bytes)| entry(name, *ty, bytes))
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write(&dir, &gguf(&[], &entries));
+        let weights = GgufWeights::open(&path, LIMITS, None).expect("open");
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for (i, (ty, cols, rows, first, count)) in cases.iter().enumerate() {
+            let name = format!("t{i}");
+            let row_bytes = (cols * ty.block_bytes() as usize / ty.block_elems() as usize) as u64;
+            assert_eq!(row_bytes * *rows as u64, stored[i].len() as u64, "{ty:?}");
+            let (whole_ty, whole) = weights.read_tensor(&name).expect("the whole tensor");
+            assert_eq!(whole_ty, *ty);
+            let span = TensorSpan::new(&name, row_bytes * *first as u64, row_bytes * *count as u64);
+            let (span_ty, bytes) = weights.read_span(&span).expect("the span");
+            assert_eq!(span_ty, *ty);
+            let at = (row_bytes * *first as u64) as usize;
+            let end = at + (row_bytes * *count as u64) as usize;
+            assert_eq!(
+                bytes,
+                stored[i][at..end],
+                "{ty:?}: the stored bytes of the rows"
+            );
+            let whole_values = dequantize(*ty, &whole).expect("decode the whole");
+            let span_values = dequantize(*ty, &bytes).expect("decode the span");
+            assert_eq!(
+                bits(&span_values),
+                bits(&whole_values[first * cols..(first + count) * cols]),
+                "{ty:?}: the same values row for row"
+            );
+            let mut one_row = vec![0xAAu8; row_bytes as usize];
+            weights
+                .read_span_range(&span, row_bytes, &mut one_row)
+                .expect("the second row of the span");
+            assert_eq!(
+                one_row,
+                stored[i][at + row_bytes as usize..at + 2 * row_bytes as usize]
+            );
+            let stored_tensor = weights.header().tensor(&name).expect("the stored tensor");
+            assert_eq!(
+                weights.span_location(&span).expect("locate"),
+                (
+                    stored_tensor.shard(),
+                    stored_tensor.abs_offset() + row_bytes * *first as u64
+                )
+            );
+        }
     }
 
     #[test]
