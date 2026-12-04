@@ -341,6 +341,19 @@ impl GgufCuda {
         (bytes, slots)
     }
 
+    /// Device bytes of the resident whole experts and of the adaptive cache, and the whole-layer
+    /// count, for the reset's profile line.
+    pub(in crate::family::inkling2) fn residency_bytes(&self) -> (u64, u64, usize) {
+        let resident = self.resident.borrow();
+        let cache = self.cache.borrow();
+        let cache_bytes = cache.values().map(|c| c.arena.bytes() as u64).sum();
+        (
+            resident.bytes(),
+            cache_bytes,
+            resident.placement().full_layers().len(),
+        )
+    }
+
     /// Rebuilds adaptive expert cache banks across cold layers down to the shared device headroom.
     pub(in crate::family::inkling2) fn refill_cache(&self) -> Result<(u64, usize), EngError> {
         let plan_guard = self.cache_plan.borrow();

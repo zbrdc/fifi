@@ -1637,11 +1637,29 @@ impl CpuForward {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             self.invalidate_device_attention();
+            // Experiment of the decode-slowdown-65 lane: the transients the reset returns after
+            // the refill (the decode graphs and the retained prefill workspaces) precede it here.
+            let release_first =
+                std::env::var_os("FIFI_INKLING_RESET_RELEASE_FIRST").is_some_and(|v| v != "0");
+            if release_first {
+                if let Some(token) = self.resident_token.as_mut() {
+                    token.invalidate_graphs();
+                }
+                self.release_prefill_pool();
+            }
+            let profile = Switch::Profile.on();
+            let mut steps = Vec::new();
+            if profile {
+                steps.push(residency_step("enter", &self.weights));
+            }
             let phase_reset = if let Weights::Gguf(w) = &self.weights {
                 w.reset_phase_residency().unwrap_or(false)
             } else {
                 false
             };
+            if profile {
+                steps.push(residency_step("after demote", &self.weights));
+            }
             let contracted = if let Weights::Gguf(w) = &self.weights
                 && let Some(cuda) = w.cuda()
             {
@@ -1653,16 +1671,8 @@ impl CpuForward {
             } else {
                 false
             };
-            if Switch::Profile.on() {
-                // The reset demotes without a receipt; this line and the refill's line record it.
-                let free = match &self.weights {
-                    Weights::Gguf(w) => w.cuda().and_then(|cuda| cuda.free_device_bytes().ok()),
-                    _ => None,
-                };
-                eprintln!(
-                    "Inkling reset {}",
-                    serde_json::json!({ "phase_reset": phase_reset, "contracted": contracted, "free_device_bytes": free })
-                );
+            if profile {
+                steps.push(residency_step("after contract and refill", &self.weights));
             }
             if let Some(token) = self.resident_token.as_mut() {
                 if contracted || phase_reset {
@@ -1671,7 +1681,18 @@ impl CpuForward {
                     token.clear_warm();
                 }
             }
+            if profile {
+                steps.push(residency_step("after graphs", &self.weights));
+            }
             self.release_prefill_pool_if_tight(true);
+            if profile {
+                // The reset demotes without a receipt; this line and the refill's line record it.
+                steps.push(residency_step("after pool", &self.weights));
+                eprintln!(
+                    "Inkling reset {}",
+                    serde_json::json!({ "phase_reset": phase_reset, "contracted": contracted, "release_first": release_first, "steps": steps })
+                );
+            }
         }
         self.window = None;
         self.features.clear();
@@ -2419,6 +2440,24 @@ impl CpuForward {
         }
         Ok(output)
     }
+}
+
+/// One profile snapshot of the device residency: the free device bytes, the resident whole
+/// expert bytes, the adaptive cache bytes and the whole-layer count.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn residency_step(step: &'static str, weights: &Weights) -> Option<serde_json::Value> {
+    let cuda = match weights {
+        Weights::Gguf(w) => w.cuda()?,
+        _ => return None,
+    };
+    let (resident, cache, whole_layers) = cuda.residency_bytes();
+    Some(serde_json::json!({
+        "step": step,
+        "free": cuda.free_device_bytes().ok(),
+        "resident": resident,
+        "cache": cache,
+        "whole_layers": whole_layers,
+    }))
 }
 
 fn control_names(layer: &str, role: Role) -> [String; 3] {
