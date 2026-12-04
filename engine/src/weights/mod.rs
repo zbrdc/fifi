@@ -46,6 +46,7 @@ pub mod nemotron_shards;
 mod pack_digest;
 pub(crate) use pack_digest::{Hidden, pack_digest};
 pub mod page_cache;
+mod query_gate;
 mod shard;
 mod tiered;
 
