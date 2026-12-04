@@ -2156,7 +2156,7 @@ impl GgufCuda {
                 needed_tokens,
                 total_fresh_prefill_tokens,
                 pcie_link,
-            )?
+            )
         } else {
             let mut target = InklingTransitionTarget {
                 cuda: self,
@@ -2171,7 +2171,24 @@ impl GgufCuda {
                 needed_tokens,
                 total_fresh_prefill_tokens,
                 pcie_link,
-            )?
+            )
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if Switch::Profile.on() {
+                    let (_, _, whole_layers) = self.residency_bytes();
+                    eprintln!(
+                        "Inkling prefill residency refused {}",
+                        serde_json::json!({
+                            "error": format!("{err:?}"),
+                            "free": self.context.memory_info().map(|info| info.free).unwrap_or(0),
+                            "whole_layers": whole_layers,
+                        })
+                    );
+                }
+                return Err(err);
+            }
         };
         if let Some(kv) = &outcome.kv_growth {
             eprintln!("Inkling progressive KV grow {}", kv.to_json());
