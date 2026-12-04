@@ -3505,6 +3505,7 @@ fn plan_of<'a>(
         layout: WeightLayout::Tiled,
         tiled_overrides: Vec::new(),
         fused: Vec::new(),
+        gated: Vec::new(),
     }
 }
 
@@ -4481,7 +4482,7 @@ fn load_sliced_dense_promotes_f32_f16_bf16_bitwise_equal_to_specialist_mark_dens
         .expect("specialist mark_dense load");
     let shared_loaded = BorrowedLoader::new(&projector.context)
         .expect("borrowed loader")
-        .load_sliced_dense(&weights_shared, &names, &dense, native, &[], 0)
+        .load_sliced_dense(&weights_shared, &names, &dense, &[], native, &[], 0)
         .expect("shared load_sliced_dense load");
 
     assert_eq!(shared_loaded.device_bytes(), spec_loaded.device_bytes());
@@ -4603,6 +4604,7 @@ fn load_sliced_dense_refuses_invalid_layout_and_shapes_without_leaking_vram() {
                 &weights,
                 &["blk.0.ssm_alpha.weight"],
                 &["blk.0.ssm_alpha.weight"],
+                &[],
                 tiled,
                 &[],
             )
@@ -4614,6 +4616,7 @@ fn load_sliced_dense_refuses_invalid_layout_and_shapes_without_leaking_vram() {
                 &weights,
                 &["blk.0.attn_norm.weight"],
                 &["blk.0.attn_norm.weight"],
+                &[],
                 native,
                 &[],
             )
@@ -4625,6 +4628,7 @@ fn load_sliced_dense_refuses_invalid_layout_and_shapes_without_leaking_vram() {
                 &weights,
                 &["blk.0.bad_align.weight"],
                 &["blk.0.bad_align.weight"],
+                &[],
                 native,
                 &[],
             )
@@ -4634,5 +4638,92 @@ fn load_sliced_dense_refuses_invalid_layout_and_shapes_without_leaking_vram() {
         projector.live_bytes(),
         before,
         "refused loads must leak zero VRAM"
+    );
+}
+
+/// The rows of `query` followed by those of `gate` in the order a per-head merge puts them: each
+/// head's `head_dim` query rows, then its `head_dim` gate rows. Written apart from
+/// `merge_per_head`, so the device bytes are checked against the order and not against the code.
+fn head_order(query: &[u8], gate: &[u8], row_bytes: usize, head_dim: usize) -> Vec<u8> {
+    let mut fused = Vec::with_capacity(2 * query.len());
+    for head in 0..query.len() / (row_bytes * head_dim) {
+        let rows = head * head_dim * row_bytes..(head + 1) * head_dim * row_bytes;
+        fused.extend_from_slice(&query[rows.clone()]);
+        fused.extend_from_slice(&gate[rows]);
+    }
+    fused
+}
+
+#[test]
+fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
+    const NAME: &str = "a_query_and_its_gate_load_as_one_matrix_in_head_order";
+    if !device_present(NAME) {
+        return;
+    }
+    const QUERY: &str = "blk.0.attn_q.weight";
+    const GATE: &str = "blk.0.attn_gate.weight";
+    const HEAD_DIM: usize = 2;
+    const ROWS: usize = 4;
+    // One Q8_0 block of 32 values is a row.
+    let row_bytes = Q8_0_BLOCK_BYTES;
+    let query = marked_q80_payload(ROWS);
+    let gate: Vec<u8> = marked_q80_payload(ROWS)
+        .into_iter()
+        .map(|byte| byte ^ 0x55)
+        .collect();
+    let names = [QUERY.to_owned(), GATE.to_owned()];
+    let fuses = [GateFuse {
+        query: QUERY.to_owned(),
+        gate: GATE.to_owned(),
+        head_dim: HEAD_DIM,
+    }];
+    let ctx = std::rc::Rc::new(CudaContext::new().expect("create the CUDA context"));
+
+    let (_dir, weights) = open_fixture(&[
+        weight_entry(QUERY, GgufType::Q80, (ROWS, 32), query.clone()),
+        weight_entry(GATE, GgufType::Q80, (ROWS, 32), gate.clone()),
+    ]);
+    let loaded = BorrowedLoader::load_native_dense(&ctx, &weights, &names, &[], &fuses)
+        .expect("load the query with its gate");
+    assert!(
+        loaded.get(GATE).is_none(),
+        "the gate's rows live in the query; it must not become resident"
+    );
+    let CudaWeight::Native { weight, .. } = weight_of(&loaded, QUERY) else {
+        panic!("the fused query did not load native");
+    };
+    assert_eq!((weight.n_rows(), weight.k()), (2 * ROWS, 32));
+    let mut device = vec![0u8; weight.buffer().bytes()];
+    ctx.download(weight.buffer(), &mut device)
+        .expect("download the fused query");
+    assert_eq!(
+        device,
+        head_order(&query, &gate, row_bytes, HEAD_DIM),
+        "the fused rows are each head's query rows then its gate rows"
+    );
+    drop(loaded);
+
+    // A gate of another type or a head size that does not divide the rows is refused.
+    let (_dir, mixed) = open_fixture(&[
+        weight_entry(QUERY, GgufType::Q4K, (ROWS, 256), vec![0; ROWS * 144]),
+        weight_entry(GATE, GgufType::Q6K, (ROWS, 256), vec![0; ROWS * 210]),
+    ]);
+    assert_error(
+        BorrowedLoader::load_native_dense(&ctx, &mixed, &names, &[], &fuses),
+        "Checkpoint",
+        "a fused query needs a gate of the query's type and width",
+    );
+    let (_dir, whole) = open_fixture(&[
+        weight_entry(QUERY, GgufType::Q80, (ROWS, 32), query),
+        weight_entry(GATE, GgufType::Q80, (ROWS, 32), gate),
+    ]);
+    let odd = [GateFuse {
+        head_dim: 3,
+        ..fuses[0].clone()
+    }];
+    assert_error(
+        BorrowedLoader::load_native_dense(&ctx, &whole, &names, &[], &odd),
+        "Checkpoint",
+        "a whole number of 3-row heads",
     );
 }

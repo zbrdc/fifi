@@ -25,6 +25,7 @@ use super::walk::{Half, Visits};
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_scale::RowScaleCall;
+use crate::weights::query_gate::GateFuse;
 
 /// One visit of a model.
 pub(crate) struct Layer {
@@ -201,8 +202,10 @@ pub(crate) fn attention_slots(visits: &[Visit], attention_layers: &[usize]) -> V
 
 /// How an attention layer scores its queries against cached keys and values.
 pub(crate) enum Scoring {
-    /// Gated full attention with rotary positions, reading the tensors of block `stem`.
-    Rotary { stem: String },
+    /// Gated full attention with rotary positions, reading the tensors of block `stem`. `gate`
+    /// is the output gate's tensor when the checkpoint keeps it apart from the query: a loader
+    /// then merges it into the query per head and it never becomes resident.
+    Rotary { stem: String, gate: Option<String> },
     /// Low-rank latent attention: one cached latent row per position.
     #[cfg(feature = "native-cuda")]
     Latent(Box<attend::latent::Names>),
@@ -226,7 +229,9 @@ impl Scoring {
     /// none here.
     pub(crate) fn tensors(&self) -> Vec<String> {
         match self {
-            Self::Rotary { stem } => attend::tensors(stem).collect(),
+            Self::Rotary { stem, gate } => {
+                attend::tensors(stem).chain(gate.iter().cloned()).collect()
+            }
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
@@ -246,7 +251,9 @@ impl Scoring {
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn dense_tensors(&self) -> Vec<String> {
         match self {
-            Self::Rotary { stem } => attend::dense_tensors(stem).collect(),
+            Self::Rotary { stem, gate } => attend::dense_tensors(stem)
+                .chain(gate.iter().cloned())
+                .collect(),
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent
                 .dense_tensors()
@@ -262,6 +269,33 @@ impl Scoring {
             } => attend::without_value(attend::dense_tensors(stem), *shared_values).collect(),
         }
     }
+
+    /// The query/gate pair a loader merges per head, with `head_dim` rows to a head: the rotary
+    /// scoring's own output gate. Every other scoring fuses nothing.
+    pub(crate) fn fuses(&self, head_dim: usize) -> Vec<GateFuse> {
+        match self {
+            Self::Rotary {
+                stem,
+                gate: Some(gate),
+            } => vec![GateFuse {
+                query: format!("{stem}.attn_q.weight"),
+                gate: gate.clone(),
+                head_dim,
+            }],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The query/gate pairs a loader merges per head before it makes the layers' tensors resident,
+/// with `head_dim` rows to a head. Empty for every model whose attention is not scored with a
+/// gate of its own.
+pub(crate) fn gate_fuses(layers: &[Layer], head_dim: usize) -> Vec<GateFuse> {
+    layers
+        .iter()
+        .filter_map(|layer| layer.mixer.scoring())
+        .flat_map(|scoring| scoring.fuses(head_dim))
+        .collect()
 }
 
 pub(crate) enum Mixer {
@@ -766,7 +800,7 @@ fn mixer_input_roles(mixer: &Mixer) -> Option<Vec<(&'static str, String)>> {
             delta::RuleNames::Channels { .. } => None,
         },
         Mixer::Attend {
-            scoring: attend::Scoring::Rotary { stem },
+            scoring: attend::Scoring::Rotary { stem, .. },
             ..
         } => Some(vec![
             ("attn_q", format!("{stem}.attn_q.weight")),
@@ -950,9 +984,9 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary { stem } => {
+                    attend::Scoring::Rotary { stem, gate } => {
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved = attend::resolve(&io.map(), stem, dims)?;
+                        let resolved = attend::resolve(&io.map(), stem, dims, gate.is_some())?;
                         let mut cache = m.state().cache(*slot)?;
                         cache.window = m.attend_window(*slot);
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
@@ -1158,9 +1192,9 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     delta::mix(&io, &resolved, &rows, state, n, p0)?;
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary { stem } => {
+                    attend::Scoring::Rotary { stem, gate } => {
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved = attend::resolve_on(&io.map(), stem, dims)?;
+                        let resolved = attend::resolve_on(&io.map(), stem, dims, gate.is_some())?;
                         let mut cache = m.state().cache_for::<D>(*slot)?;
                         cache.window = m.attend_window(*slot);
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
@@ -1396,6 +1430,7 @@ mod dense_tensor_tests {
         let rotary = Mixer::Attend {
             scoring: attend::Scoring::Rotary {
                 stem: "blk.3".to_owned(),
+                gate: None,
             },
             slot: 0,
         };
@@ -1491,5 +1526,49 @@ mod dense_tensor_tests {
         ] {
             assert!(looped_visits(num_layers, core, passes).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_fuse_tests {
+    use super::*;
+
+    fn layer(scoring: Scoring) -> Layer {
+        Layer {
+            norms: [None, None],
+            site: Site::Plain,
+            mixer: Mixer::Attend { scoring, slot: 0 },
+            forward: Forward::Dense([String::new(), String::new(), String::new()]),
+        }
+    }
+
+    #[test]
+    fn a_gate_of_its_own_is_named_by_the_recipe_and_fused_at_load() {
+        let gate = "blk.3.attn_gate.weight".to_owned();
+        let gated = Scoring::Rotary {
+            stem: "blk.3".into(),
+            gate: Some(gate.clone()),
+        };
+        assert_eq!(gated.tensors().last(), Some(&gate));
+        assert_eq!(
+            gated.fuses(128),
+            vec![GateFuse {
+                query: "blk.3.attn_q.weight".into(),
+                gate,
+                head_dim: 128,
+            }]
+        );
+        let ungated = Scoring::Rotary {
+            stem: "blk.3".into(),
+            gate: None,
+        };
+        assert!(ungated.fuses(128).is_empty());
+        assert_eq!(
+            gate_fuses(&[layer(gated), layer(ungated)], 128)
+                .iter()
+                .map(|fuse| (fuse.query.as_str(), fuse.gate.as_str()))
+                .collect::<Vec<_>>(),
+            [("blk.3.attn_q.weight", "blk.3.attn_gate.weight")]
+        );
     }
 }

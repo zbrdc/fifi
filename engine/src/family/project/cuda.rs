@@ -48,7 +48,10 @@ use crate::{
         self, Admission, CHUNK_LIMIT, CudaContext, DeviceBuffer, Growth, MemoryInfo, NativeWeight,
         QuantTensor, TiledWeight, WorkspaceShape, plan,
     },
-    weights::{GgufTensor, GgufType, GgufWeights, is_plain_float},
+    weights::{
+        GgufTensor, GgufType, GgufWeights, is_plain_float,
+        query_gate::{GateFuse, fused_shape},
+    },
 };
 
 /// Device memory that a load keeps free beside its weights, in bytes.
@@ -424,6 +427,9 @@ struct LoadPlan<'a> {
     /// positions in column order])`; empty unless the fusion flag is set. The sibling
     /// positions still hold their admission bytes but never upload.
     fused: Vec<(usize, [usize; 3])>,
+    /// The query/gate pairs this load merges per head, as `(query position, gate position,
+    /// head_dim)`. The gate positions hold their admission bytes but never upload.
+    gated: Vec<(usize, usize, usize)>,
 }
 
 /// Tokens of the largest call the default workspace holds without growing: the
@@ -528,6 +534,7 @@ impl<'a> BorrowedLoader<'a> {
             weights,
             names,
             &[],
+            &[],
             options,
             slices,
             host_expert_bytes,
@@ -537,11 +544,14 @@ impl<'a> BorrowedLoader<'a> {
     /// Like [`Self::load_sliced`], with explicit `dense` tensor names whose plain-float
     /// (`F32`/`F16`/`BF16`) 2D matrices are encoded to `Q8_0` blocks under `WeightLayout::Native`,
     /// matching [`GgufWeights::mark_dense`]. Native quantized tensors in `dense` stay untouched.
+    /// `fuses` are the query/gate pairs the load merges per head; see [`GateFuse`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_sliced_dense(
         &self,
         weights: &GgufWeights,
         names: &[&str],
         dense: &[&str],
+        fuses: &[GateFuse],
         options: LoadOptions<'_>,
         slices: &[(&str, SliceSpec)],
         host_expert_bytes: u64,
@@ -551,6 +561,7 @@ impl<'a> BorrowedLoader<'a> {
             weights,
             names,
             dense,
+            fuses,
             options,
             slices,
             host_expert_bytes,
@@ -562,6 +573,7 @@ impl<'a> BorrowedLoader<'a> {
         weights: &GgufWeights,
         names: &[String],
         dense: &[String],
+        fuses: &[GateFuse],
     ) -> Result<CudaWeights, EngError> {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let drefs: Vec<&str> = dense.iter().map(String::as_str).collect();
@@ -569,7 +581,7 @@ impl<'a> BorrowedLoader<'a> {
             layout: WeightLayout::Native,
             ..LoadOptions::default()
         };
-        Self::new(ctx)?.load_sliced_dense(weights, &refs, &drefs, opts, &[], 0)
+        Self::new(ctx)?.load_sliced_dense(weights, &refs, &drefs, fuses, opts, &[], 0)
     }
 }
 
@@ -716,7 +728,7 @@ impl CudaProjector {
         names: &[&str],
         options: LoadOptions<'_>,
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, &[], options, &[], 0)
+        load_inner(&self.knobs(), weights, names, &[], &[], options, &[], 0)
     }
 
     /// Like [`Self::load_sliced`], with explicit `dense` tensor names for plain-float `Q8_0`
@@ -727,10 +739,20 @@ impl CudaProjector {
         weights: &GgufWeights,
         names: &[&str],
         dense: &[&str],
+        fuses: &[GateFuse],
         options: LoadOptions<'_>,
         slices: &[(&str, SliceSpec)],
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, dense, options, slices, 0)
+        load_inner(
+            &self.knobs(),
+            weights,
+            names,
+            dense,
+            fuses,
+            options,
+            slices,
+            0,
+        )
     }
 
     /// Like [`Self::load`], uploading only the named tensors' slices: each
@@ -755,7 +777,7 @@ impl CudaProjector {
         options: LoadOptions<'_>,
         slices: &[(&str, SliceSpec)],
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, &[], options, slices, 0)
+        load_inner(&self.knobs(), weights, names, &[], &[], options, slices, 0)
     }
 
     /// Loads every tensor of `model` onto the device: the tiled tensors as
@@ -1429,11 +1451,13 @@ fn role_suffix(name: &str) -> &str {
         .map_or(name, |(_, role)| role)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_inner(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
     names: &[&str],
     dense: &[&str],
+    fuses: &[GateFuse],
     options: LoadOptions<'_>,
     slices: &[(&str, SliceSpec)],
     host_expert_bytes: u64,
@@ -1482,7 +1506,30 @@ fn load_inner(
     } else {
         Vec::new()
     };
-    let skip: HashSet<usize> = fused.iter().flat_map(|(_, s)| s.iter().copied()).collect();
+    // The query/gate pairs of a checkpoint that keeps an attention output gate apart from its
+    // query. The shared attention kernels read the gate off the query's own rows, so the merge
+    // is the contract and not an option: a request that names a tensor outside the load, or one
+    // tensor in two requests, stops the load here.
+    let gated = gate_fuses(names, fuses, layout, slice_specs.is_empty())?;
+    let gdn_slots: HashSet<usize> = fused
+        .iter()
+        .flat_map(|(qkv, sibs)| [*qkv].into_iter().chain(sibs.iter().copied()))
+        .collect();
+    if let Some(slot) = gated
+        .iter()
+        .flat_map(|&(query, gate, _)| [query, gate])
+        .find(|slot| gdn_slots.contains(slot))
+    {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {} is part of a GDN input-projection fusion and cannot be a query or a gate",
+            names[slot]
+        )));
+    }
+    let skip: HashSet<usize> = fused
+        .iter()
+        .flat_map(|(_, s)| s.iter().copied())
+        .chain(gated.iter().map(|&(_, gate, _)| gate))
+        .collect();
     let mut index = HashMap::with_capacity(names.len() - skip.len());
     for (slot, &name) in names.iter().enumerate() {
         if !skip.contains(&slot) {
@@ -1627,8 +1674,46 @@ fn load_inner(
             layout,
             tiled_overrides,
             fused,
+            gated,
         },
     )
+}
+
+/// The per-head query/gate merges of a load, as `(query position, gate position, head_dim)`.
+fn gate_fuses(
+    names: &[&str],
+    fuses: &[GateFuse],
+    layout: WeightLayout,
+    whole: bool,
+) -> Result<Vec<(usize, usize, usize)>, EngError> {
+    let mut out = Vec::with_capacity(fuses.len());
+    let mut taken: HashSet<usize> = HashSet::with_capacity(2 * fuses.len());
+    for fuse in fuses {
+        if layout != WeightLayout::Native || !whole {
+            return Err(EngError::Checkpoint(
+                "a query/gate merge needs a whole native load".into(),
+            ));
+        }
+        let position = |name: &str| {
+            names
+                .iter()
+                .position(|other| *other == name)
+                .ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "tensor {name} is fused but not part of this load"
+                    ))
+                })
+        };
+        let (query, gate) = (position(&fuse.query)?, position(&fuse.gate)?);
+        if !taken.insert(query) || !taken.insert(gate) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {} or {} is fused twice in one load",
+                fuse.query, fuse.gate
+            )));
+        }
+        out.push((query, gate, fuse.head_dim));
+    }
+    Ok(out)
 }
 
 /// Scans, then uploads the planned tensors. Tests call it to reach the upload
@@ -1652,6 +1737,7 @@ fn transfer(
         layout,
         tiled_overrides,
         fused,
+        gated,
     } = plan;
     let scan_began = Instant::now();
     // The fp16 scale scans guard the tile dequantisation (fp16(d * scale)); a native load
@@ -1689,7 +1775,16 @@ fn transfer(
     }
     let upload_began = Instant::now();
     let mut fused_at: HashMap<usize, [usize; 3]> = fused.into_iter().collect();
-    let mut skip: HashSet<usize> = fused_at.values().flatten().copied().collect();
+    let mut gated_at: HashMap<usize, (usize, usize)> = gated
+        .into_iter()
+        .map(|(query, gate, head_dim)| (query, (gate, head_dim)))
+        .collect();
+    let mut skip: HashSet<usize> = fused_at
+        .values()
+        .flatten()
+        .copied()
+        .chain(gated_at.values().map(|&(gate, _)| gate))
+        .collect();
     for (position, planned_tensor) in tensors.iter().enumerate() {
         let tensor = planned_tensor.tensor;
         if skip.remove(&position) {
@@ -1720,6 +1815,29 @@ fn transfer(
                     };
                     cuda::drop_page_cache(file, sib.abs_offset(), sib.byte_len())?;
                 }
+            }
+            weight
+        } else if let Some((gate_slot, head_dim)) = gated_at.remove(&position) {
+            let gate = tensors[gate_slot].tensor;
+            let weight = retry_on_oom(
+                &policy,
+                knobs.oom_retries,
+                || upload_fused_gate(knobs, weights, tensor, gate, head_dim, layout),
+                || {
+                    let _ = knobs.context.drain_upload_ring();
+                    recover_files(weights.files(), policy.retry_pause)
+                },
+            )?;
+            // The merged upload read the gate's range, so its pages are evictable like the
+            // query's own range.
+            if let Some(file) = drop_file {
+                // A split set keeps each tensor in its own shard file.
+                let file = if weights.is_split() {
+                    weights.file_of(gate)
+                } else {
+                    file
+                };
+                cuda::drop_page_cache(file, gate.abs_offset(), gate.byte_len())?;
             }
             weight
         } else {
@@ -1892,6 +2010,95 @@ fn upload_fused_inproj(
         })?;
     Ok(CudaWeight::Native {
         name: qkv.name().to_owned(),
+        weight,
+    })
+}
+
+/// Uploads the query of a checkpoint that keeps its output gate apart: each head's query rows
+/// followed by its gate rows, as ONE native matrix under the query name. The device holds the
+/// bytes [`crate::weights::query_gate::merge_per_head`] builds, read from both source ranges one
+/// chunk at a time, so no fused matrix exists in host memory. The sources must be one quantized
+/// type with a native kernel; a plain-float pair would need the Q8_0 encoding the merged stream
+/// does not have.
+fn upload_fused_gate(
+    knobs: &LoadKnobs<'_>,
+    weights: &GgufWeights,
+    query: &GgufTensor,
+    gate: &GgufTensor,
+    head_dim: usize,
+    layout: WeightLayout,
+) -> Result<CudaWeight, EngError> {
+    if layout != WeightLayout::Native {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {}: the query/gate merge is native-only",
+            query.name()
+        )));
+    }
+    let ty = query.ggml_type();
+    if !ty.has_native_kernel() {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {}: a fused query needs a quantized type with a native kernel, found {ty:?}",
+            query.name()
+        )));
+    }
+    let (rows, k) = fused_shape(
+        (ty, query.dims()),
+        (gate.ggml_type(), gate.dims()),
+        head_dim,
+    )?;
+    let too_big = || {
+        EngError::MemoryPlan(format!(
+            "tensor {}: the fused query does not fit",
+            query.name()
+        ))
+    };
+    let (q_rows, _) = matrix_shape(query)?;
+    let q_rows = u64::try_from(q_rows).map_err(|_| too_big())?;
+    let row_bytes = query.byte_len() / q_rows;
+    if row_bytes == 0 || row_bytes * q_rows != query.byte_len() {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {} has an unusable row length",
+            query.name()
+        )));
+    }
+    let head_bytes = u64::try_from(head_dim).map_err(|_| too_big())? * row_bytes;
+    let heads = u64::try_from(rows / head_dim).map_err(|_| too_big())?;
+    let quant = QuantTensor {
+        name: query.name(),
+        ty,
+        n_rows: rows,
+        k,
+        source_len: usize::try_from(head_bytes * heads).map_err(|_| too_big())?,
+    };
+    let weight = knobs
+        .context
+        .upload_native(quant, knobs.chunk_limit, &mut |at, buf| {
+            // The merged stream alternates each head's query rows and gate rows; one chunk can
+            // span several segments.
+            let mut filled = 0;
+            let mut at64 = at as u64;
+            while filled < buf.len() {
+                let (head, within) = (at64 / (2 * head_bytes), at64 % (2 * head_bytes));
+                let (source, offset, remaining) = if within < head_bytes {
+                    (query, head * head_bytes + within, head_bytes - within)
+                } else {
+                    let inside = within - head_bytes;
+                    (gate, head * head_bytes + inside, head_bytes - inside)
+                };
+                let take = (buf.len() - filled).min(remaining as usize);
+                weights.read_range_parallel(
+                    source.name(),
+                    offset,
+                    &mut buf[filled..filled + take],
+                    knobs.read_threads,
+                )?;
+                filled += take;
+                at64 += take as u64;
+            }
+            Ok(())
+        })?;
+    Ok(CudaWeight::Native {
+        name: query.name().to_owned(),
         weight,
     })
 }

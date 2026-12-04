@@ -3499,7 +3499,10 @@ mod tests {
                 norms: [None, None],
                 site: crate::family::step::recipe::Site::Plain,
                 mixer: crate::family::step::recipe::Mixer::Attend {
-                    scoring: crate::family::step::attend::Scoring::Rotary { stem: name("") },
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        stem: name(""),
+                        gate: None,
+                    },
                     slot: 0,
                 },
                 forward: Forward::Routed(Names {
@@ -3636,6 +3639,7 @@ mod tests {
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
                         stem: format!("blk.{l}"),
+                        gate: None,
                     },
                     slot: l,
                 },
@@ -3962,7 +3966,7 @@ mod tests {
             "blk.0.ffn_down_shexp.weight".to_string(),
         ];
         let weights =
-            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names)
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names, &[])
                 .expect("load non-routed");
         let make_moe_names = || Names {
             router: "blk.0.ffn_gate_inp.weight".into(),
@@ -3985,6 +3989,7 @@ mod tests {
             mixer: crate::family::step::recipe::Mixer::Attend {
                 scoring: crate::family::step::attend::Scoring::Rotary {
                     stem: "blk.0".into(),
+                    gate: None,
                 },
                 slot: 0,
             },
@@ -4361,7 +4366,7 @@ mod tests {
             "blk.1.ffn_down_shexp.weight".to_string(),
         ];
         let weights =
-            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names)
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names, &[])
                 .expect("load non-routed");
         let make_moe_names = || Names {
             router: "blk.1.ffn_gate_inp.weight".into(),
@@ -4389,6 +4394,7 @@ mod tests {
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
                         stem: "blk.0".into(),
+                        gate: None,
                     },
                     slot: 0,
                 },
@@ -4405,6 +4411,7 @@ mod tests {
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
                         stem: "blk.1".into(),
+                        gate: None,
                     },
                     slot: 1,
                 },
@@ -4840,7 +4847,7 @@ mod tests {
             "blk.0.ffn_down_shexp.weight".to_string(),
         ];
         let weights =
-            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names)
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names, &[])
                 .expect("load non-routed");
         let make_moe_names = || Names {
             router: "blk.0.ffn_gate_inp.weight".into(),
@@ -4865,6 +4872,7 @@ mod tests {
             mixer: crate::family::step::recipe::Mixer::Attend {
                 scoring: crate::family::step::attend::Scoring::Rotary {
                     stem: "blk.0".into(),
+                    gate: None,
                 },
                 slot: 0,
             },
@@ -5555,9 +5563,8 @@ mod tests {
         let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
         let stream = ctx.stream().expect("stream");
         let non_routed_names = vec!["blk.0.ffn_gate_inp.weight".to_string()];
-        let weights =
-            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &[])
-                .expect("load router");
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &[], &[])
+            .expect("load router");
         let make_moe_names = || Names {
             router: "blk.0.ffn_gate_inp.weight".into(),
             rule: moe::Router::SoftmaxOnly,
@@ -5575,6 +5582,7 @@ mod tests {
             mixer: crate::family::step::recipe::Mixer::Attend {
                 scoring: crate::family::step::attend::Scoring::Rotary {
                     stem: "blk.0".into(),
+                    gate: None,
                 },
                 slot: 0,
             },

@@ -230,10 +230,16 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         )
     }
 
-    fn mix_attend_multi(&self, stem: &str, slot: usize, n: usize) -> Result<(), EngError> {
+    fn mix_attend_multi(
+        &self,
+        stem: &str,
+        gated: bool,
+        slot: usize,
+        n: usize,
+    ) -> Result<(), EngError> {
         let step = self.0;
         let io = step.io(false);
-        let resolved = attend::resolve(&io.map(), stem, step.attn_dims)?;
+        let resolved = attend::resolve(&io.map(), stem, step.attn_dims, gated)?;
         let core = &step.rows.core;
         let (hq, hkv, hd) = (resolved.heads, resolved.kv_heads, resolved.head_dim);
         let (q_rows, kv_rows) = (
@@ -365,9 +371,9 @@ impl Visits for WindowWalk<'_, '_, '_> {
             Half::Mixer => match &self.layer(visit)?.mixer {
                 Mixer::Delta { names, slot } => self.mix_delta_multi(names, *slot, n),
                 Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { stem },
+                    scoring: attend::Scoring::Rotary { stem, gate },
                     slot,
-                } => self.mix_attend_multi(stem, *slot, n),
+                } => self.mix_attend_multi(stem, gate.is_some(), *slot, n),
                 Mixer::Attend { .. } => Err(EngError::BadRequest(format!(
                     "{}: batched window decode supports rotary gated attention only",
                     self.0.family

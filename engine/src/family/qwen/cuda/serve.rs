@@ -77,7 +77,8 @@ pub(crate) fn load_model(
 ) -> Result<CudaWeights, EngError> {
     let (model_layers, _) = layers(&model.visits, model.blocks);
     let dense = crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
-    BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense)
+    let fuses = crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
+    BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense, &fuses)
 }
 
 /// Like [`load_model`], omitting 3D routed expert stacks (`Forward::Routed::stacks`) when they are
@@ -102,7 +103,8 @@ fn load_model_without_routed(
         .into_iter()
         .filter(|name| !routed_stacks.contains(name.as_str()))
         .collect();
-    BorrowedLoader::load_native_dense(ctx, file, &names, &dense)
+    let fuses = crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
+    BorrowedLoader::load_native_dense(ctx, file, &names, &dense, &fuses)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -35,7 +35,9 @@ impl Scoring {
                 "{}: an attention layer needs the attention widths",
                 map.family
             ))),
-            (Self::Rotary { stem }, Some(dims)) => resolve(map, stem, dims).map(|_| ()),
+            (Self::Rotary { stem, gate }, Some(dims)) => {
+                resolve(map, stem, dims, gate.is_some()).map(|_| ())
+            }
             // The widths differ per layer kind, so the layer resolves its tensors by name and
             // its step checks them when it runs.
             (
@@ -73,7 +75,9 @@ impl Scoring {
         dims: Option<Dims>,
     ) -> Result<(), EngError> {
         match (self, dims) {
-            (Self::Rotary { stem }, Some(dims)) => resolve_on(map, stem, dims).map(|_| ()),
+            (Self::Rotary { stem, gate }, Some(dims)) => {
+                resolve_on(map, stem, dims, gate.is_some()).map(|_| ())
+            }
             (Self::Rotary { .. }, None) => Err(EngError::BadRequest(format!(
                 "{}: an attention layer needs the attention widths",
                 map.family
@@ -214,19 +218,32 @@ pub(crate) fn resolve<'a>(
     map: &Map<'a, DefaultDevice>,
     stem: &str,
     dims: Dims,
+    gated: bool,
 ) -> Result<Attend<'a, DefaultDevice>, EngError> {
-    resolve_on::<DefaultDevice>(map, stem, dims)
+    resolve_on::<DefaultDevice>(map, stem, dims, gated)
 }
 
 /// The layer of block `stem` over the tensors of `map` on device `D`, under the names a GGUF
-/// gives them.
+/// gives them. `gated` says the query arrives fused with its gate, as the loader makes it for a
+/// checkpoint that keeps the gate apart.
 pub(crate) fn resolve_on<'a, D: Device>(
     map: &Map<'a, D>,
     stem: &str,
     dims: Dims,
+    gated: bool,
 ) -> Result<Attend<'a, D>, EngError> {
     let native = |name: &str| map.native(&format!("{stem}.{name}.weight"));
     let raw = |name: &str| map.raw(&format!("{stem}.{name}.weight"));
+    // An unmerged query would feed the gate half of every head's row from the wrong weights.
+    let q = native("attn_q")?;
+    if gated && D::weight_rows(q) != 2 * dims.heads * dims.head_dim {
+        return Err(EngError::Checkpoint(format!(
+            "{stem}: the query weight has {} rows, not the {} of {} heads fused with their gate",
+            D::weight_rows(q),
+            2 * dims.heads * dims.head_dim,
+            dims.heads
+        )));
+    }
     Ok(Attend {
         q: native("attn_q")?,
         k: native("attn_k")?,
@@ -540,6 +557,7 @@ mod tests {
     fn scoring_tensors_cover_rotary_latent_and_relative() {
         let rotary = Scoring::Rotary {
             stem: "blk.3".into(),
+            gate: None,
         };
         assert_eq!(
             rotary.tensors(),

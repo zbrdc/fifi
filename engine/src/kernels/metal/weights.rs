@@ -6,7 +6,10 @@ use std::path::Path;
 use super::{DenseDtype, DeviceBuffer, DeviceRange, MetalContext, MetalQuantType};
 use crate::EngError;
 use crate::family::mapped_file::MappedFile;
-use crate::weights::{GgufHeader, GgufType};
+use crate::weights::{
+    GgufHeader, GgufType,
+    query_gate::{GateFuse, fused_shape, merge_per_head},
+};
 
 /// The tensors of one mapped GGUF file. The file's whole pages are one device buffer, and a
 /// tensor's bytes are a range of it. A tensor that the last partial page of the file cuts is a
@@ -275,6 +278,59 @@ impl MetalWeights {
 
     pub(crate) fn insert_raw(&mut self, name: impl Into<String>, buffer: DeviceBuffer) {
         self.raw.insert(name.into(), buffer);
+    }
+
+    /// Merges the gate of each pair into its query per head, as
+    /// [`crate::weights::query_gate`] defines it: ONE resident matrix under the query name, and
+    /// the gate never becomes resident. The sources are read from the mapped file; the merged
+    /// matrix is the only copy that is held, and only for as long as its upload takes.
+    pub(crate) fn fuse_gates(
+        &mut self,
+        ctx: &MetalContext,
+        fuses: &[GateFuse],
+    ) -> Result<(), EngError> {
+        let map = self.map.as_ref().ok_or_else(|| {
+            EngError::Checkpoint("a query/gate merge needs the mapped GGUF file".into())
+        })?;
+        for fuse in fuses {
+            let source = |name: &str| {
+                let tensor = map.header().tensor(name).ok_or_else(|| {
+                    EngError::Checkpoint(format!("tensor {name} is fused but not in the file"))
+                })?;
+                let start = tensor.abs_offset() as usize;
+                let end = start + tensor.byte_len() as usize;
+                let bytes = map.file_bytes().get(start..end).ok_or_else(|| {
+                    EngError::Checkpoint(format!("tensor {name} lies outside the mapped file"))
+                })?;
+                Ok((tensor, bytes))
+            };
+            let (query, q_bytes) = source(&fuse.query)?;
+            let (gate, g_bytes) = source(&fuse.gate)?;
+            let (rows, cols) = fused_shape(
+                (query.ggml_type(), query.dims()),
+                (gate.ggml_type(), gate.dims()),
+                fuse.head_dim,
+            )?;
+            let Some(encoding) = self.dense.get(&fuse.query).map(|weight| weight.encoding) else {
+                return Err(EngError::Checkpoint(format!(
+                    "tensor {} is fused but is not a resident Metal weight",
+                    fuse.query
+                )));
+            };
+            let merged =
+                merge_per_head(q_bytes, g_bytes, q_bytes.len() / (rows / 2), fuse.head_dim)?;
+            self.dense.remove(&fuse.gate);
+            self.dense.insert(
+                fuse.query.clone(),
+                MetalWeight {
+                    rows,
+                    cols,
+                    encoding,
+                    storage: MetalWeightStorage::Owned(ctx.upload(&merged)?),
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn insert_dense(

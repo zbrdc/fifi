@@ -14,7 +14,7 @@ use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
 use super::layout::{RecurrentKind, StepStateLayout};
 use super::moe;
-use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk};
+use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
 use super::state::State;
@@ -110,7 +110,7 @@ impl MetalStepRunner {
         )?;
         let s = &model.shape;
         let (layers, slots) = qwen_recipe::layers(&model.visits, model.blocks);
-        let weights = MetalWeights::from_map(map);
+        let mut weights = MetalWeights::from_map(map);
 
         let delta_dims = delta::Dims {
             key_heads: s.delta_key_heads,
@@ -131,6 +131,9 @@ impl MetalStepRunner {
             freq_base: model.rope.freq_base,
             row_splits,
         };
+        // A checkpoint that keeps an attention output gate apart from its query gets the gate
+        // merged into the query per head before any layer reads its weights.
+        weights.fuse_gates(&ctx, &gate_fuses(&layers, attn_dims.head_dim))?;
 
         let alloc = Zeroed(OnMetal(&ctx));
         let proj_w = (delta_dims.conv_dim + delta_dims.value_heads * (delta_dims.value_dim + 2))
@@ -456,7 +459,10 @@ impl MetalStepRunner {
                 ],
                 site: Site::Plain,
                 mixer: Mixer::Attend {
-                    scoring: Scoring::Rotary { stem: stem.clone() },
+                    scoring: Scoring::Rotary {
+                        stem: stem.clone(),
+                        gate: None,
+                    },
                     slot: i,
                 },
                 forward: Forward::Routed(moe::Names {
@@ -475,7 +481,8 @@ impl MetalStepRunner {
             });
         }
 
-        let weights = MetalWeights::from_map(map);
+        let mut weights = MetalWeights::from_map(map);
+        weights.fuse_gates(&ctx, &gate_fuses(&layers, head_dim))?;
         let alloc = Zeroed(OnMetal(&ctx));
         let proj_w = heads_q * head_dim + 2 * heads_kv * head_dim;
         let read_w = heads_q * head_dim;

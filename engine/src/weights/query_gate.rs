@@ -7,17 +7,20 @@
 use crate::EngError;
 use crate::weights::gguf::GgufType;
 
+/// One attention layer whose checkpoint keeps the output gate apart from the query: a loader
+/// merges the gate's rows behind each head's query rows into ONE matrix under the query name,
+/// and the gate never becomes resident. `head_dim` rows make a head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GateFuse {
+    pub(crate) query: String,
+    pub(crate) gate: String,
+    pub(crate) head_dim: usize,
+}
+
 /// `(rows, k)` of the matrix [`merge_per_head`] builds from the query part `q` and the gate part
 /// `gate`, each the type and the GGUF dimensions of one tensor: twice the query rows over the
 /// query width. Refuses a gate of another type or width, and a query whose row count is not a
 /// whole number of heads.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "staged: the loaders call it with the gate tensor name in the next increment"
-    )
-)]
 pub(crate) fn fused_shape(
     q: (GgufType, &[u64]),
     gate: (GgufType, &[u64]),
@@ -55,10 +58,11 @@ pub(crate) fn fused_shape(
 /// The bytes of the fused matrix: for each head in turn, its `head_dim` rows of `q` and then its
 /// `head_dim` rows of `gate`; a row is `row_bytes` long.
 #[cfg_attr(
-    not(test),
-    expect(
+    feature = "native-cuda",
+    allow(
         dead_code,
-        reason = "staged: the loaders call it once the fused shape is known"
+        reason = "the Metal weights merge on the host through it; the CUDA load streams the two \
+                  file ranges into the device upload and holds no merged copy"
     )
 )]
 pub(crate) fn merge_per_head(

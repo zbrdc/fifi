@@ -241,7 +241,10 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
                     let slot = attend;
                     attend += 1;
                     Mixer::Attend {
-                        scoring: Scoring::Rotary { stem: stem.clone() },
+                        scoring: Scoring::Rotary {
+                            stem: stem.clone(),
+                            gate: None,
+                        },
                         slot,
                     }
                 },
@@ -307,7 +310,7 @@ mod tests {
             .iter()
             .filter_map(|layer| match &layer.mixer {
                 Mixer::Attend {
-                    scoring: Scoring::Rotary { stem },
+                    scoring: Scoring::Rotary { stem, .. },
                     slot,
                 } => Some((*slot, stem.as_str())),
                 _ => None,

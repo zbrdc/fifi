@@ -2168,6 +2168,7 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
             mixer: Mixer::Attend {
                 scoring: Scoring::Rotary {
                     stem: "blk.1".into(),
+                    gate: None,
                 },
                 slot: 0,
             },

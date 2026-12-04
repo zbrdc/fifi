@@ -594,6 +594,7 @@ impl Raon1Device {
             model.weights(),
             &load_names,
             &dense_refs,
+            &[],
             LoadOptions {
                 reserve,
                 drop_page_cache: None,

@@ -46,7 +46,16 @@ pub mod nemotron_shards;
 mod pack_digest;
 pub(crate) use pack_digest::{Hidden, pack_digest};
 pub mod page_cache;
-mod query_gate;
+// The CUDA projector and the Metal weights are the only callers, and a host-only build has
+// neither; the module's own unit tests still exercise the merge.
+#[cfg_attr(
+    not(any(feature = "native-cuda", feature = "native-metal")),
+    allow(
+        dead_code,
+        reason = "the CUDA and Metal loaders call the merge; a host build has neither"
+    )
+)]
+pub(crate) mod query_gate;
 mod shard;
 mod tiered;
 
