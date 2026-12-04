@@ -239,6 +239,16 @@ impl HostFacts {
             })
     }
 
+    /// [`HostFacts::budget`] less the bytes the other live enginesrv processes promised inside
+    /// their load window (the snapshot's figure and the live one, the larger): what a host check
+    /// outside `admit_*` takes, so it subtracts the promises the one admission check subtracts.
+    pub(crate) fn unreserved_budget(&self) -> u64 {
+        self.budget().saturating_sub(
+            self.others_promised
+                .max(super::host_ledger::HostLedger::others_promised_bytes()),
+        )
+    }
+
     /// `MemTotal`, bytes.
     pub(crate) fn total(&self) -> u64 {
         self.mem_total
@@ -707,6 +717,24 @@ fn cgroup_from_proc(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unreserved_budget_subtracts_the_other_processes_promises() {
+        let mut host = HostFacts::from_unified(16 << 30);
+        assert_eq!(
+            host.unreserved_budget(),
+            16 << 30,
+            "no promise: the budget stands"
+        );
+        host.others_promised = 2 << 30;
+        assert_eq!(host.unreserved_budget(), 14 << 30);
+        host.others_promised = 20 << 30;
+        assert_eq!(
+            host.unreserved_budget(),
+            0,
+            "a promise above the budget leaves nothing"
+        );
+    }
     const LABEL: &str = "the caller";
     const ROOT_LABEL: &str = "the caller";
     use super::*;

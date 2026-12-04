@@ -152,7 +152,7 @@ impl HostLedger {
         if WINDOW_ON_ENGINE_THREAD.load(Ordering::SeqCst) {
             return;
         }
-        Self::close_process_window();
+        Self::close_process_window("the starter's load call returned");
     }
 
     /// Hands the open window to the engine thread that runs the load: the planned engines spawn
@@ -168,18 +168,32 @@ impl HostLedger {
     /// withdrawn.
     pub(crate) fn engine_thread_ends() {
         if WINDOW_ON_ENGINE_THREAD.swap(false, Ordering::SeqCst) {
-            Self::close_process_window();
+            Self::close_process_window("the engine thread's load ended, on return or on unwind");
         }
     }
 
-    fn close_process_window() {
+    /// Closes this process's window and withdraws its promise, leaving one line that names the
+    /// release as the owner's own; a reader's removal of a dead process's file
+    /// ([`HostLedger::others_promised`]) names itself differently, so a run shows which
+    /// mechanism released a commitment.
+    fn close_process_window(reason: &str) {
         WINDOW_OPEN.store(false, Ordering::SeqCst);
         let file = WINDOW_FILE
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        if let Some(file) = file {
-            let _ = std::fs::remove_file(file);
+        let Some(file) = file else {
+            return;
+        };
+        let released = match promised_bytes(&file) {
+            Some(bytes) => format!("released its own promise of {bytes} bytes"),
+            None => "closed its load window with no promise".to_string(),
+        };
+        if std::fs::remove_file(&file).is_ok() {
+            eprintln!(
+                "host ledger: pid {} {released} ({reason})",
+                std::process::id()
+            );
         }
     }
 
@@ -239,7 +253,7 @@ impl HostLedger {
     }
 
     fn close_window(&self) {
-        Self::close_process_window();
+        Self::close_process_window("the ledger's window was closed by its holder");
     }
 
     fn others_promised(&self) -> u64 {
@@ -255,7 +269,14 @@ impl HostLedger {
                     return None;
                 }
                 if !process_alive(pid) {
-                    let _ = std::fs::remove_file(&path);
+                    let stale = promised_bytes(&path).unwrap_or(0);
+                    if std::fs::remove_file(&path).is_ok() {
+                        eprintln!(
+                            "host ledger: pid {} reclaimed the stale promise of pid {pid} \
+                             ({stale} bytes): the pid is gone",
+                            self.pid
+                        );
+                    }
                     return None;
                 }
                 promised_bytes(&path)

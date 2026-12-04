@@ -278,7 +278,9 @@ pub(crate) fn serving_components_from_payloads(
     })
 }
 
-/// Cgroup-aware host budget from [`crate::family::mem::HostFacts`].
+/// Cgroup-aware host budget from [`crate::family::mem::HostFacts`], less the bytes the other
+/// live enginesrv processes promised inside their load window: the figure a streamed host
+/// check takes, so it subtracts the promises the one admission check subtracts.
 pub(crate) fn host_available_bytes_for(
     label: &'static str,
     root_label: &'static str,
@@ -286,7 +288,7 @@ pub(crate) fn host_available_bytes_for(
     #[cfg(target_os = "linux")]
     {
         crate::family::mem::HostFacts::read(label, root_label)
-            .map(|host| host.budget())
+            .map(|host| host.unreserved_budget())
             .ok()
     }
     #[cfg(not(target_os = "linux"))]
