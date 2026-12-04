@@ -1653,6 +1653,17 @@ impl CpuForward {
             } else {
                 false
             };
+            if Switch::Profile.on() {
+                // The reset demotes without a receipt; this line and the refill's line record it.
+                let free = match &self.weights {
+                    Weights::Gguf(w) => w.cuda().and_then(|cuda| cuda.free_device_bytes().ok()),
+                    _ => None,
+                };
+                eprintln!(
+                    "Inkling reset {}",
+                    serde_json::json!({ "phase_reset": phase_reset, "contracted": contracted, "free_device_bytes": free })
+                );
+            }
             if let Some(token) = self.resident_token.as_mut() {
                 if contracted || phase_reset {
                     token.invalidate_graphs();

@@ -351,7 +351,8 @@ impl GgufCuda {
         // measures the full reclaimed budget instead of only the marginal delta.
         self.cache.borrow_mut().clear();
         let headroom = super::residency::device_headroom(&self.context)?;
-        let spare = (self.context.memory_info()?.free as u64).saturating_sub(headroom);
+        let free_before = self.context.memory_info()?.free as u64;
+        let spare = free_before.saturating_sub(headroom);
         let cap = spare.min(
             plan.expert_budget
                 .saturating_sub(self.resident.borrow().bytes()),
@@ -381,6 +382,20 @@ impl GgufCuda {
         }
         let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
         let count: usize = cache.values().map(|c| c.slots.len()).sum();
+        drop(cache);
+        if profile {
+            // The load, demotion and reset paths all refill here; only the load printed its result.
+            eprintln!(
+                "Inkling GGUF expert cache refill {}",
+                serde_json::json!({
+                    "bytes":bytes,"slots":count,"layers":self.cache.borrow().len(),
+                    "free_before":free_before,"spare":spare,"cap":cap,
+                    "expert_budget":plan.expert_budget,
+                    "resident_bytes":self.resident.borrow().bytes(),
+                    "free_after":self.context.memory_info().map(|info| info.free).unwrap_or(0)
+                })
+            );
+        }
         Ok((bytes, count))
     }
 

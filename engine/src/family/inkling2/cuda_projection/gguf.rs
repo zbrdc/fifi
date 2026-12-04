@@ -2070,6 +2070,11 @@ impl GgufCuda {
         ws_cell.borrow_mut().release()
     }
 
+    /// The device's free bytes: the figure the cache refill and the transitions plan against.
+    pub(in crate::family::inkling2) fn free_device_bytes(&self) -> Result<u64, EngError> {
+        Ok(self.context.memory_info()?.free as u64)
+    }
+
     /// Builds a `ResourceLedger`-aligned [`MemoryHeadroomInput`] snapshot from live CUDA memory
     /// facts so `ResourceCostEstimator::check_memory_admission` evaluates admission uniformly.
     fn memory_headroom_input(
