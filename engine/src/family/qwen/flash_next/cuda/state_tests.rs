@@ -22,7 +22,7 @@ use crate::{
     },
     kernels::cuda::{
         prefill::gdn_scan_seq::{ScanShape, scan_bytes},
-        resident::attn_prep::cache_bytes,
+        resident::attn_prep::{HEAD_DIM, cache_bytes},
     },
 };
 
@@ -345,8 +345,14 @@ fn the_qsa_state_matches_the_kernel_sizes_and_covers_every_position() {
     let plan = StatePlan::new(&g, 4096, KvFormat::F16).unwrap();
     let bytes = |slot| plan.placement(slot).unwrap().1;
     // The fp16 cache of `attn_prep` / `qsa_attn`: rows x kv heads x 256 x 2.
-    assert_eq!(bytes(StateSlot::QsaK(layer)), cache_bytes(4096, 2));
-    assert_eq!(bytes(StateSlot::QsaV(layer)), cache_bytes(4096, 2));
+    assert_eq!(
+        bytes(StateSlot::QsaK(layer)),
+        cache_bytes(4096, 2, HEAD_DIM)
+    );
+    assert_eq!(
+        bytes(StateSlot::QsaV(layer)),
+        cache_bytes(4096, 2, HEAD_DIM)
+    );
     assert_eq!(bytes(StateSlot::QsaK(layer)), 4_194_304);
     // Keys f32 [cap_blocks][idx_dim] and the ring f32 [ratio][idx_dim] (`qsa_index`).
     assert_eq!(bytes(StateSlot::QsaIndexKeys(layer)), 1024 * 128 * 4);
@@ -374,8 +380,14 @@ fn f32_qsa_planes_are_twice_the_f16_and_nothing_else_moves() {
         plan.placement(slot).unwrap().1
     }
     // The same rows x kv heads x 256, four bytes an element: what `qsa_attn_exact` reads.
-    assert_eq!(size(&f32, StateSlot::QsaK(layer)), cache_bytes(4096, 4));
-    assert_eq!(size(&f32, StateSlot::QsaV(layer)), cache_bytes(4096, 4));
+    assert_eq!(
+        size(&f32, StateSlot::QsaK(layer)),
+        cache_bytes(4096, 4, HEAD_DIM)
+    );
+    assert_eq!(
+        size(&f32, StateSlot::QsaV(layer)),
+        cache_bytes(4096, 4, HEAD_DIM)
+    );
     for slot in [
         StateSlot::QsaIndexKeys(layer),
         StateSlot::QsaRawRing(layer),

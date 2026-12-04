@@ -706,7 +706,7 @@ fn prefill_stage_needs_fit_the_session_slots() {
                 fits(needs.dst, S::ProjA, "AttnProj dst");
             }
             fits(row(a.ld), S::ProjA, "prep proj");
-            fits(q_bytes(m, a.heads_q), S::Q, "prep q");
+            fits(q_bytes(m, a.heads_q, a.head_dim), S::Q, "prep q");
             let geometry = chunk_attn_geometry(&g, m);
             let plan = cpf_attn_launch_plan(geometry, m, 0, 82).expect("launch plan");
             assert!(plan.max_splits >= 1);
@@ -715,7 +715,7 @@ fn prefill_stage_needs_fit_the_session_slots() {
                 "m_sess {m_sess} m {m}: the launch plan's part passes the flat cap"
             );
             fits(row(a.q_width), S::AttnOut, "flash out");
-            fits(q_bytes(m, a.heads_q), S::Q, "flash q");
+            fits(q_bytes(m, a.heads_q, a.head_dim), S::Q, "flash q");
             fits(row(a.ld), S::ProjA, "flash proj");
             fits(row(a.q_width), S::AttnOut, "QuantAOut x");
             fits(q8(a.q_width, m), S::Q8OA, "QuantAOut y");

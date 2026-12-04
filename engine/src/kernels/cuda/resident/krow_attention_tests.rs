@@ -435,7 +435,7 @@ impl<'r> Fp16Run<'r> {
     fn launch(&self, s: Step) -> Result<(), EngError> {
         let (ctx, stream, c) = (&self.rig.ctx, &self.rig.stream, &self.c);
         let rows = self.w.rows();
-        let cache = cache_bytes(rows, N_KV);
+        let cache = cache_bytes(rows, N_KV, D);
         c.write_params(stream, s)?;
         ctx.attn_prep(
             stream,
@@ -766,7 +766,7 @@ fn split_plan(n_keys: usize, split: AttnSplit, tile: usize) -> (usize, usize) {
 /// geometry constants are the mixer's, and a window crosses the plan change of each split plan.
 #[test]
 fn krow_attention_case_matrix_covers_the_boundary_key_counts() {
-    assert_eq!(LD, row_width(N_HEAD, N_KV), "the projection row width");
+    assert_eq!(LD, row_width(N_HEAD, N_KV, D), "the projection row width");
     let mut seen = std::collections::BTreeSet::new();
     let mut sizes = std::collections::BTreeSet::new();
     for case in CASES {

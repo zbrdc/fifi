@@ -34,18 +34,19 @@ bool valid_pointers(const inference_cuda_attn_prep_args *a) {
 
 /* The configurations the vendored kernel does not support (the Mellum ones) are refused here. */
 bool supported_configuration(const inference_cuda_attn_prep_args *a) {
-    return a->head_dim == kHead && a->has_gate == 1 && a->slot_mode == INFERENCE_CUDA_SLOT_POSITION &&
-           a->slot_ring == 0;
+    return (a->head_dim == 128 || a->head_dim == kHead) && a->has_gate == 1 &&
+           a->slot_mode == INFERENCE_CUDA_SLOT_POSITION && a->slot_ring == 0;
 }
 
 bool valid_shape(const inference_cuda_attn_prep_args *a) {
     const bool heads = a->n_head >= 1 && a->n_head <= kMaxHeads && a->n_kv_head >= 1 &&
                        a->n_kv_head <= kMaxKvHeads;
     const bool tokens = a->m >= 1 && a->m <= kMaxGridY;
-    const bool rope = a->n_rot >= 2 && a->n_rot <= kHead &&
+    const bool rope = a->n_rot >= 2 && a->n_rot <= a->head_dim &&
                       (a->n_rot & (a->n_rot - 1)) == 0;  // a power of two
     const bool cache = a->rows >= a->m && a->rows <= kMaxRows;
-    const long long row_width = ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * kHead;
+    const long long row_width =
+        ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * a->head_dim;
     return heads && tokens && rope && cache && a->ld >= row_width;
 }
 
@@ -72,6 +73,7 @@ extern "C" int inference_cuda_attn_prep_launch(const inference_cuda_attn_prep_ar
         k.ld = a->ld;
         k.n_head = a->n_head;
         k.n_kv_head = a->n_kv_head;
+        k.head_dim = a->head_dim;
         k.n_rot = a->n_rot;
         k.q_norm = (const float *)a->q_norm;
         k.k_norm = (const float *)a->k_norm;

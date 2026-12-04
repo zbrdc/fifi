@@ -162,7 +162,7 @@ pub(in crate::kernels::cuda) fn check_shape(
             ),
         ));
     }
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
     if shape.ld < row_w {
         return Err(rule(
             "ld",
@@ -196,20 +196,25 @@ pub(crate) fn check_rope(rope: &RopeParams) -> Result<(), EngError> {
 /// cannot overflow (`attn_prep`'s saturating helpers).
 fn check_fit(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
     let norm = HEAD_DIM * 4;
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
     require_fit("q_norm", &call.q_norm, norm, 4)?;
     require_fit("k_norm", &call.k_norm, norm, 4)?;
-    require_fit("q", &call.q, q_bytes(shape.m, shape.n_head), 16)?;
+    require_fit(
+        "q",
+        &call.q,
+        q_bytes(shape.m, shape.n_head, shape.head_dim),
+        16,
+    )?;
     match &call.mode {
         PrepChunkMode::AppendFp16 { k_cache, v_cache } => {
-            let cache = cache_bytes(shape.rows, shape.n_kv_head);
+            let cache = cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim);
             require_fit("k_cache", k_cache, cache, 16)?;
             require_fit("v_cache", v_cache, cache, 16)?;
         }
         PrepChunkMode::RowsOut { k_rows, v_rows } => {
-            let rows = q_bytes(shape.m, shape.n_kv_head);
+            let rows = q_bytes(shape.m, shape.n_kv_head, shape.head_dim);
             require_fit("k_rows", k_rows, rows, 4)?;
             require_fit("v_rows", v_rows, rows, 4)?;
         }
@@ -228,17 +233,19 @@ fn check_fit(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
 /// other.
 fn check_apart(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
     let kv = match &call.mode {
-        PrepChunkMode::AppendFp16 { .. } => cache_bytes(shape.rows, shape.n_kv_head),
-        PrepChunkMode::RowsOut { .. } => q_bytes(shape.m, shape.n_kv_head),
+        PrepChunkMode::AppendFp16 { .. } => {
+            cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim)
+        }
+        PrepChunkMode::RowsOut { .. } => q_bytes(shape.m, shape.n_kv_head, shape.head_dim),
     };
     let (name_a, range_a, name_b, range_b) = match &call.mode {
         PrepChunkMode::AppendFp16 { k_cache, v_cache } => ("k_cache", k_cache, "v_cache", v_cache),
         PrepChunkMode::RowsOut { k_rows, v_rows } => ("k_rows", k_rows, "v_rows", v_rows),
     };
     let mut written = vec![
-        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head)),
+        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, shape.head_dim)),
         Claim::of(name_a, range_a, kv),
         Claim::of(name_b, range_b, kv),
     ];

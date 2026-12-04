@@ -52,7 +52,7 @@ const SLACK: usize = 1 << 20;
 /// The Qwen3.6 chunk shape at `m` tokens and `rows` cache rows, `p0` positions in.
 #[rustfmt::skip]
 fn qwen(m: usize, rows: usize, p0: i64) -> AttnPrepChunkShape {
-    AttnPrepChunkShape { m, n_head: 16, n_kv_head: 2, head_dim: D, n_rot: 64, rows, ld: row_width(16, 2), p0 }
+    AttnPrepChunkShape { m, n_head: 16, n_kv_head: 2, head_dim: D, n_rot: 64, rows, ld: row_width(16, 2, D), p0 }
 }
 
 /// The same geometry in the vendored `attn_prep` shape.
@@ -141,10 +141,10 @@ impl Fx {
     ) -> Result<Self, EngError> {
         let ctx = CudaContext::new()?;
         let stream = ctx.stream()?;
-        let row_w = row_width(shape.n_head, shape.n_kv_head);
-        let cache = cache_bytes(shape.rows, shape.n_kv_head);
-        let rows_out = q_bytes(shape.m, shape.n_kv_head);
-        let q_len = q_bytes(shape.m, shape.n_head);
+        let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+        let cache = cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim);
+        let rows_out = q_bytes(shape.m, shape.n_kv_head, shape.head_dim);
+        let q_len = q_bytes(shape.m, shape.n_head, shape.head_dim);
         let cache_buf = || vec![SENT; cache + SLACK];
         let rows_buf = || vec![SENT; rows_out + SLACK];
         let padded = |mut bytes: Vec<u8>| {
@@ -180,7 +180,11 @@ impl Fx {
             (
                 PROJ,
                 0,
-                proj_bytes(shape.m, shape.ld, row_width(shape.n_head, shape.n_kv_head)),
+                proj_bytes(
+                    shape.m,
+                    shape.ld,
+                    row_width(shape.n_head, shape.n_kv_head, shape.head_dim),
+                ),
             ),
             (QN, 0, D * 4),
             (KN, 0, D * 4),
@@ -765,8 +769,8 @@ fn attn_prep_chunk_is_bit_equal_to_the_vendored_attn_prep_at_one_row() {
             fx.bytes(PARAMS_BUF),
         ];
         // Reset the outputs the vendored call wrote, so the chunk call must write them itself.
-        let q = vec![Q_FILL; q_bytes(1, 16)];
-        let cache = vec![SENT; cache_bytes(rows, 2) + SLACK];
+        let q = vec![Q_FILL; q_bytes(1, 16, D)];
+        let cache = vec![SENT; cache_bytes(rows, 2, D) + SLACK];
         fx.bufs[Q].write_at(&fx.stream, 0, &q)?;
         fx.bufs[KC].write_at(&fx.stream, 0, &cache)?;
         fx.bufs[VC].write_at(&fx.stream, 0, &cache)?;
@@ -889,7 +893,7 @@ fn attn_prep_chunk_rows_are_bit_equal_across_m() {
             .all(|&b| b == SENT)
     );
     assert!(
-        chunk[1][(p0 as usize + m) * row_bytes..cache_bytes(rows, 2)]
+        chunk[1][(p0 as usize + m) * row_bytes..cache_bytes(rows, 2, D)]
             .iter()
             .all(|&b| b == SENT)
     );
@@ -1022,7 +1026,7 @@ fn attn_prep_chunk_fault_bad_bounds_reports_bit_8() {
             )
         })?;
         fx.stream.synchronize()?;
-        let q = testkit::floats(&fx.bytes(Q)[..q_bytes(4, 16)]);
+        let q = testkit::floats(&fx.bytes(Q)[..q_bytes(4, 16, D)]);
         let (kc, status) = (fx.bytes(KC), fx.status_word());
         drop(fx);
         Ok((q, kc, status))
@@ -1048,7 +1052,7 @@ fn attn_prep_chunk_bounds_are_pinned() {
     let ok = |f: fn(&mut AttnPrepChunkShape)| {
         let mut s = qwen(1, 1, 0);
         f(&mut s);
-        s.ld = s.ld.max(row_width(s.n_head, s.n_kv_head));
+        s.ld = s.ld.max(row_width(s.n_head, s.n_kv_head, s.head_dim));
         let mode = MODE_APPEND_FP16;
         check_shape(&s, mode).is_ok()
     };
@@ -1113,7 +1117,7 @@ fn attn_prep_chunk_512k_rope_matches_f64_reference() {
         n_rot: 64,
         rows: 524_288,
         p0: 524_284,
-        ld: row_width(2, 1),
+        ld: row_width(2, 1, D),
     };
     let rope = RopeParams {
         eps: EPS,
@@ -1123,9 +1127,9 @@ fn attn_prep_chunk_512k_rope_matches_f64_reference() {
     let proj = testkit::upload_bytes(&ctx, &le(&data.proj));
     let qn = testkit::upload_bytes(&ctx, &le(&data.q_norm));
     let kn = testkit::upload_bytes(&ctx, &le(&data.k_norm));
-    let q_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_head));
-    let k_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_kv_head));
-    let v_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_kv_head));
+    let q_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_head, shape.head_dim));
+    let k_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_kv_head, shape.head_dim));
+    let v_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_kv_head, shape.head_dim));
     let status = testkit::upload_filled(&ctx, 0, 4);
     ctx.attn_prep_chunk(
         &stream,

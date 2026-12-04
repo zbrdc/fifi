@@ -252,7 +252,7 @@ fn mixer_rows(g: &MixerGeometry, m: usize) -> Result<Vec<Row>, EngError> {
         ),
         (S::Q8OD, gemm_q_act_bytes(d.value_width, m)?, DQuant, DOut),
         (S::ProjA, word_bytes(&[m, a.ld])?, AProj, AFlash),
-        (S::Q, q_bytes(m, a.heads_q), APrep, AFlash),
+        (S::Q, q_bytes(m, a.heads_q, a.head_dim), APrep, AFlash),
         (S::AttnOut, word_bytes(&[m, a.q_width])?, AFlash, AOut),
         (S::Q8OA, gemm_q_act_bytes(a.q_width, m)?, AQuant, AOut),
     ])

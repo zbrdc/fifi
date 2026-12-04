@@ -20,8 +20,8 @@
  * thread (integer atomic). No partial append happens while no other stream writes the pos word.
  * A valid launch writes neither NaN nor status.
  *
- * Configurations: only head_dim 256 with an output gate and slot_mode 0 (row = position) run.
- * has_gate = 0, head_dim = 128 and slot_mode 1 (ring) are Mellum configurations and are refused
+ * Configurations: head_dim 128 or 256 with an output gate and slot_mode 0 (row = position) run.
+ * has_gate = 0 and slot_mode 1 (ring) are Mellum configurations and are refused
  * with INFERENCE_CUDA_INVALID_ARGUMENT before any launch, as is every bad shape below.
  * The launch is asynchronous on stream (NULL: the default stream; the Rust wrapper always passes one).
  */
@@ -50,8 +50,8 @@ typedef struct inference_cuda_attn_prep_args {
     int m;          /* tokens, 1..65535 (grid y) */
     int n_head;     /* 1..256 */
     int n_kv_head;  /* 1..64 */
-    int head_dim;   /* 256 */
-    int n_rot;      /* a power of two, 2..256 */
+    int head_dim;   /* 128 or 256; every 256 below is this width */
+    int n_rot;      /* a power of two, 2..head_dim */
     int rows;       /* cache rows, m..2^30 - 1 */
     int has_gate;   /* 1 */
     int slot_mode;  /* INFERENCE_CUDA_SLOT_POSITION */
@@ -69,7 +69,7 @@ _Static_assert(sizeof(inference_cuda_attn_prep_args) == 120 && offsetof(inferenc
                "inference_cuda_attn_prep_args layout");
 #endif
 
-/* One launch (grid n_head + 2 * n_kv_head by m, 256 threads). */
+/* One launch (grid n_head + 2 * n_kv_head by m, head_dim threads). */
 int inference_cuda_attn_prep_launch(const inference_cuda_attn_prep_args *args, void *stream,
                                     int *out_stage);
 
@@ -78,7 +78,8 @@ int inference_cuda_attn_prep_launch(const inference_cuda_attn_prep_args *args, v
  * Int8G32 plane cells per head) in place of rows: k_rows and v_rows are f32 [m][n_kv_head][256],
  * 16-byte aligned, and token t goes to [t] of both, indexed by the token, not the position; the
  * poison rule is the same with cells in place of rows; and m is 1..16, the decode bound of
- * kv8_append (chunked prefill uses the chunk entry of attn_prep_chunk). */
+ * kv8_append (chunked prefill uses the chunk entry of attn_prep_chunk). This entry stays head_dim
+ * 256: the Int8G32 handoff behind it is a head-256 path. */
 typedef struct inference_cuda_attn_prep_rows_args {
     const void *proj;
     const void *q_norm;

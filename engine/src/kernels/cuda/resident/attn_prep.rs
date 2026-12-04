@@ -23,9 +23,9 @@
 //! normed times weight, then rotated, not scaled. The caches are fp16 `[rows][n_kv_head][256]`,
 //! rounded to nearest even.
 //!
-//! Only head size 256 with an output gate and a linear cache (`SlotMode::Position`) run. Mellum
-//! (head 128, no gate, a ring on 21 layers) needs a new kernel behind this API, and is refused as
-//! `BadRequest` before any native call.
+//! Head size 128 or 256 with an output gate and a linear cache (`SlotMode::Position`) run. Mellum
+//! (no gate, a ring on 21 layers) needs a new kernel behind this API, and is refused as
+//! `BadRequest` before any native call. Every 256 in the layouts below is the head size.
 //!
 //! Every argument is checked here, before any native call: the rules mirror `valid_attn_prep` of
 //! `attn_prep.cu`, so the native entry cannot return `INVALID_ARGUMENT` (which would latch the
@@ -54,14 +54,18 @@ use crate::kernels::cuda::native::resident::{AttnPrepRowsRaw, attn_prep_rows_lau
 use crate::kernels::cuda::resident::step_params::ensure_rows;
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
-/// The only head size of the vendored kernel.
+/// The head size the kernel was written for, and the widest of the two it runs.
 pub(crate) const HEAD_DIM: usize = 256;
+/// The head sizes the kernel runs: one thread per head dimension.
+pub(crate) const HEAD_DIMS: [usize; 2] = [128, HEAD_DIM];
 /// The most tokens one call takes (the grid's y extent).
 pub(crate) const MAX_TOKENS: usize = 65_535;
 pub(crate) const MAX_N_HEAD: usize = 256;
 pub(crate) const MAX_N_KV_HEAD: usize = 64;
 pub(crate) const MAX_ROWS: usize = (1 << 30) - 1;
-const NORM_BYTES: usize = HEAD_DIM * 4;
+const fn norm_bytes(head_dim: usize) -> usize {
+    head_dim * 4
+}
 
 /// Where row `*pos + t` of the cache lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,12 +157,13 @@ fn ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int, Eng
     to_int(tag, value)
 }
 
-/// Floats in one projection row: per q head `[q 256 | gate 256]`, then the k heads, then the v
-/// heads. Saturates instead of overflowing, so it is total.
-pub(crate) fn row_width(n_head: usize, n_kv_head: usize) -> usize {
+/// Floats in one projection row: per q head `[q | gate]` of `head_dim` each, then the k heads,
+/// then the v heads. Saturates instead of overflowing, so it is total.
+pub(crate) fn row_width(n_head: usize, n_kv_head: usize, head_dim: usize) -> usize {
+    let pair = head_dim.saturating_mul(2);
     n_head
-        .saturating_mul(2 * HEAD_DIM)
-        .saturating_add(n_kv_head.saturating_mul(2 * HEAD_DIM))
+        .saturating_mul(pair)
+        .saturating_add(n_kv_head.saturating_mul(pair))
 }
 
 /// Bytes `proj` must hold: `m` rows of stride `ld`, the last one `row_w` long.
@@ -169,32 +174,32 @@ pub(crate) fn proj_bytes(m: usize, ld: usize, row_w: usize) -> usize {
         .saturating_mul(4)
 }
 
-pub(crate) fn cache_bytes(rows: usize, n_kv_head: usize) -> usize {
+pub(crate) fn cache_bytes(rows: usize, n_kv_head: usize, head_dim: usize) -> usize {
     rows.saturating_mul(n_kv_head)
-        .saturating_mul(HEAD_DIM)
+        .saturating_mul(head_dim)
         .saturating_mul(2)
 }
 
-pub(crate) fn q_bytes(m: usize, n_head: usize) -> usize {
+pub(crate) fn q_bytes(m: usize, n_head: usize, head_dim: usize) -> usize {
     m.saturating_mul(n_head)
-        .saturating_mul(HEAD_DIM)
+        .saturating_mul(head_dim)
         .saturating_mul(4)
 }
 
 /// The most tokens one rows call takes: the decode bound of `kv8_append`.
 pub(crate) const MAX_DECODE_ROWS: usize = 16;
 
-pub(crate) fn rows_bytes(m: usize, n_kv_head: usize) -> usize {
+pub(crate) fn rows_bytes(m: usize, n_kv_head: usize, head_dim: usize) -> usize {
     m.saturating_mul(n_kv_head)
-        .saturating_mul(HEAD_DIM)
+        .saturating_mul(head_dim)
         .saturating_mul(4)
 }
 
 fn check_configuration(shape: &AttnPrepShape) -> Result<(), EngError> {
-    if shape.head_dim != HEAD_DIM {
-        return Err(needs_mel_k1(
+    if !HEAD_DIMS.contains(&shape.head_dim) {
+        return Err(rule(
             "head_dim",
-            &format!("head_dim is {}, only 256 runs", shape.head_dim),
+            &format!("head_dim is {}, not one of {HEAD_DIMS:?}", shape.head_dim),
         ));
     }
     if !shape.has_gate {
@@ -219,7 +224,7 @@ pub(in crate::kernels::cuda) fn check_shape(shape: &AttnPrepShape) -> Result<Att
     let n_head = ranged("n_head", shape.n_head, 1, MAX_N_HEAD)?;
     let n_kv_head = ranged("n_kv_head", shape.n_kv_head, 1, MAX_N_KV_HEAD)?;
     let m = ranged("m", shape.m, 1, MAX_TOKENS)?;
-    let n_rot = ranged("n_rot", shape.n_rot, 2, HEAD_DIM)?;
+    let n_rot = ranged("n_rot", shape.n_rot, 2, shape.head_dim)?;
     if !shape.n_rot.is_power_of_two() {
         return Err(rule(
             "n_rot",
@@ -227,7 +232,7 @@ pub(in crate::kernels::cuda) fn check_shape(shape: &AttnPrepShape) -> Result<Att
         ));
     }
     let rows = ranged("rows", shape.rows, shape.m, MAX_ROWS)?;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
     if shape.ld < row_w {
         return Err(rule(
             "ld",
@@ -258,12 +263,17 @@ pub(crate) fn check_rope(rope: &RopeParams) -> Result<(), EngError> {
 /// Only valid after [`check_shape`], so the sizes cannot overflow.
 fn check_fit(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
-    let cache = cache_bytes(shape.rows, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let cache = cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim);
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
-    require_fit("q_norm", &call.q_norm, NORM_BYTES, 4)?;
-    require_fit("k_norm", &call.k_norm, NORM_BYTES, 4)?;
-    require_fit("q", &call.q, q_bytes(shape.m, shape.n_head), 16)?;
+    require_fit("q_norm", &call.q_norm, norm_bytes(shape.head_dim), 4)?;
+    require_fit("k_norm", &call.k_norm, norm_bytes(shape.head_dim), 4)?;
+    require_fit(
+        "q",
+        &call.q,
+        q_bytes(shape.m, shape.n_head, shape.head_dim),
+        16,
+    )?;
     require_fit("k_cache", &call.k_cache, cache, 16)?;
     require_fit("v_cache", &call.v_cache, cache, 16)?;
     require_fit("pos", &call.pos, 4, 4)?;
@@ -280,18 +290,18 @@ fn check_fit(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
 /// `status` are their 4 bytes, not the whole `StepParams` block.
 fn check_apart(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
-    let cache = cache_bytes(shape.rows, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let cache = cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim);
     let written = [
-        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head)),
+        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, shape.head_dim)),
         Claim::of("k_cache", &call.k_cache, cache),
         Claim::of("v_cache", &call.v_cache, cache),
         Claim::of("status", &call.status, 4),
     ];
     let read = [
         Claim::of("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w)),
-        Claim::of("q_norm", &call.q_norm, NORM_BYTES),
-        Claim::of("k_norm", &call.k_norm, NORM_BYTES),
+        Claim::of("q_norm", &call.q_norm, norm_bytes(shape.head_dim)),
+        Claim::of("k_norm", &call.k_norm, norm_bytes(shape.head_dim)),
         Claim::of("pos", &call.pos, 4),
     ];
     for (i, claim) in written.iter().enumerate() {
@@ -354,6 +364,12 @@ fn rows_ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int
 /// is the plane cell count.
 fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
     check_configuration(shape)?;
+    if shape.head_dim != HEAD_DIM {
+        return Err(rows_rule(
+            "head_dim",
+            &format!("head_dim is {}, only 256 runs", shape.head_dim),
+        ));
+    }
     let n_head = rows_ranged("n_head", shape.n_head, 1, MAX_N_HEAD)?;
     let n_kv_head = rows_ranged("n_kv_head", shape.n_kv_head, 1, MAX_N_KV_HEAD)?;
     let m = rows_ranged("m", shape.m, 1, MAX_DECODE_ROWS)?;
@@ -365,7 +381,7 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
         ));
     }
     let rows = rows_ranged("rows", shape.rows, shape.m, MAX_ROWS)?;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, HEAD_DIM);
     if shape.ld < row_w {
         return Err(rows_rule(
             "ld",
@@ -385,21 +401,21 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
 
 fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, HEAD_DIM);
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
-    require_fit("q_norm", &call.q_norm, NORM_BYTES, 4)?;
-    require_fit("k_norm", &call.k_norm, NORM_BYTES, 4)?;
-    require_fit("q", &call.q, q_bytes(shape.m, shape.n_head), 16)?;
+    require_fit("q_norm", &call.q_norm, norm_bytes(HEAD_DIM), 4)?;
+    require_fit("k_norm", &call.k_norm, norm_bytes(HEAD_DIM), 4)?;
+    require_fit("q", &call.q, q_bytes(shape.m, shape.n_head, HEAD_DIM), 16)?;
     require_fit(
         "k_rows",
         &call.k_rows,
-        rows_bytes(shape.m, shape.n_kv_head),
+        rows_bytes(shape.m, shape.n_kv_head, HEAD_DIM),
         16,
     )?;
     require_fit(
         "v_rows",
         &call.v_rows,
-        rows_bytes(shape.m, shape.n_kv_head),
+        rows_bytes(shape.m, shape.n_kv_head, HEAD_DIM),
         16,
     )?;
     require_fit("pos", &call.pos, 4, 4)?;
@@ -412,18 +428,18 @@ fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
 
 fn check_rows_apart(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head);
-    let rows = rows_bytes(shape.m, shape.n_kv_head);
+    let row_w = row_width(shape.n_head, shape.n_kv_head, HEAD_DIM);
+    let rows = rows_bytes(shape.m, shape.n_kv_head, HEAD_DIM);
     let written = [
-        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head)),
+        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, HEAD_DIM)),
         Claim::of("k_rows", &call.k_rows, rows),
         Claim::of("v_rows", &call.v_rows, rows),
         Claim::of("status", &call.status, 4),
     ];
     let read = [
         Claim::of("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w)),
-        Claim::of("q_norm", &call.q_norm, NORM_BYTES),
-        Claim::of("k_norm", &call.k_norm, NORM_BYTES),
+        Claim::of("q_norm", &call.q_norm, norm_bytes(HEAD_DIM)),
+        Claim::of("k_norm", &call.k_norm, norm_bytes(HEAD_DIM)),
         Claim::of("pos", &call.pos, 4),
     ];
     for (i, claim) in written.iter().enumerate() {
@@ -448,7 +464,7 @@ impl CudaContext {
     /// The device word `*pos` is authoritative and the kernel reads only it; `admit_pos` is the
     /// host's advisory value for the admission check. A word outside `0..=rows - m` makes the
     /// launch write NaN to `q`, no KV row, and OR mask 4 into the status word. Mellum
-    /// configurations (head size 128, no gate, a ring) are refused.
+    /// configurations (no gate, a ring) are refused.
     ///
     /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
     /// or stream of another context, a freed buffer, a shape, rope scalar or configuration the

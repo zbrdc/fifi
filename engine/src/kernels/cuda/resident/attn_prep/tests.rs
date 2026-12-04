@@ -48,19 +48,19 @@ enum Group {
 }
 
 fn qwen(m: usize, rows: usize) -> AttnPrepShape {
-    shape(16, 2, 64, m, rows)
+    shape(D, 16, 2, 64, m, rows)
 }
 
 #[rustfmt::skip]
-fn shape(n_head: usize, n_kv_head: usize, n_rot: usize, m: usize, rows: usize) -> AttnPrepShape {
-    AttnPrepShape { m, n_head, n_kv_head, head_dim: D, n_rot, has_gate: true, slot: SlotMode::Position, rows, ld: row_width(n_head, n_kv_head) }
+fn shape(head_dim: usize, n_head: usize, n_kv_head: usize, n_rot: usize, m: usize, rows: usize) -> AttnPrepShape {
+    AttnPrepShape { m, n_head, n_kv_head, head_dim, n_rot, has_gate: true, slot: SlotMode::Position, rows, ld: row_width(n_head, n_kv_head, head_dim) }
 }
 
 // ---- host models -------------------------------------------------------------------------
 
-fn ref_head(x: &[f32], w: &[f32], p: usize, n_rot: usize) -> Vec<f64> {
+fn ref_head(x: &[f32], w: &[f32], p: usize, n_rot: usize, head_dim: usize) -> Vec<f64> {
     let ss: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    let rstd = 1.0 / (ss / D as f64 + f64::from(EPS)).sqrt();
+    let rstd = 1.0 / (ss / head_dim as f64 + f64::from(EPS)).sqrt();
     let y: Vec<f64> = x
         .iter()
         .zip(w)
@@ -203,7 +203,7 @@ struct Data {
 fn data(s: &AttnPrepShape, seed: u64, scale: f64) -> Data {
     let mut rng = Rng::new(seed);
     let proj = (0..s.m * s.ld).map(|_| (rng.normal() * scale) as f32).collect();
-    let mut weight = || -> Vec<f32> { (0..D).map(|_| (1.0 + 0.3 * rng.normal()) as f32).collect() };
+    let mut weight = || -> Vec<f32> { (0..s.head_dim).map(|_| (1.0 + 0.3 * rng.normal()) as f32).collect() };
     let (q_norm, k_norm) = (weight(), weight());
     Data { proj, q_norm, k_norm }
 }
@@ -277,10 +277,10 @@ impl Fx {
         let s = cfg.shape;
         let data = data(&s, cfg.seed, cfg.scale);
         let ctx = &rig.ctx;
-        let row_bytes = s.n_kv_head * D * 2;
-        let cache = cache_bytes(s.rows, s.n_kv_head);
+        let row_bytes = s.n_kv_head * s.head_dim * 2;
+        let cache = cache_bytes(s.rows, s.n_kv_head, s.head_dim);
         let cache_buf = vec![SENT; cache + 2 * CANARY_ROWS * row_bytes + cfg.slack];
-        let q_len = q_bytes(s.m, s.n_head);
+        let q_len = q_bytes(s.m, s.n_head, s.head_dim);
         let words = vec![0u8; 64 + cfg.slack];
         let params = padded(params_block(cfg.word, cfg.status).to_vec(), 32 + cfg.slack, 0);
         let bufs = vec![
@@ -295,8 +295,8 @@ impl Fx {
             testkit::upload_bytes(ctx, &words),
         ];
         let off = CANARY_ROWS * row_bytes;
-        let proj = proj_bytes(s.m, s.ld, row_width(s.n_head, s.n_kv_head));
-        let slots = [(0, 0, proj), (1, 0, D * 4), (2, 0, D * 4), (3, 0, q_len), (4, off, cache), (5, off, cache), (PARAMS_BUF, OFFSET_POS, 4), (PARAMS_BUF, OFFSET_STATUS, 4), (8, 0, 0)];
+        let proj = proj_bytes(s.m, s.ld, row_width(s.n_head, s.n_kv_head, s.head_dim));
+        let slots = [(0, 0, proj), (1, 0, s.head_dim * 4), (2, 0, s.head_dim * 4), (3, 0, q_len), (4, off, cache), (5, off, cache), (PARAMS_BUF, OFFSET_POS, 4), (PARAMS_BUF, OFFSET_STATUS, 4), (8, 0, 0)];
         let rope = RopeParams { eps: EPS, rope_base: BASE };
         Self { rig, bufs, slots, base: slots, shape: s, rope, admit: usize::try_from(cfg.word).unwrap_or(0), data }
     }
@@ -349,12 +349,12 @@ impl Fx {
 
     fn cache_range(&self) -> std::ops::Range<usize> {
         let s = &self.shape;
-        let start = CANARY_ROWS * s.n_kv_head * D * 2;
-        start..start + cache_bytes(s.rows, s.n_kv_head)
+        let start = CANARY_ROWS * s.n_kv_head * s.head_dim * 2;
+        start..start + cache_bytes(s.rows, s.n_kv_head, s.head_dim)
     }
 
     fn caches_untouched(&self, written: Option<(usize, usize)>) -> bool {
-        let row = self.shape.n_kv_head * D * 2;
+        let row = self.shape.n_kv_head * self.shape.head_dim * 2;
         let skip = written.map(|(first, m)| {
             let start = (CANARY_ROWS + first) * row;
             start..start + m * row
@@ -371,7 +371,7 @@ impl Fx {
 
     fn q_values(&self) -> Vec<f32> {
         let bytes = self.bytes(Q);
-        let n = q_bytes(self.shape.m, self.shape.n_head);
+        let n = q_bytes(self.shape.m, self.shape.n_head, self.shape.head_dim);
         testkit::floats(&bytes[..n])
     }
 }
@@ -404,24 +404,24 @@ fn verify(fx: &Fx, pos0: usize, mode: Mode, rep: &mut Report) {
     let s = fx.shape;
     let (q, kc, vc) = (fx.q_values(), fx.bytes(KC), fx.bytes(VC));
     let base = fx.cache_range().start;
-    let kv_base = s.n_head * 2 * D;
+    let kv_base = s.n_head * 2 * s.head_dim;
     let half = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     for t in 0..s.m {
         let p = pos0 + t;
         let row = &fx.data.proj[t * s.ld..];
         for h in 0..s.n_head {
-            let reference = ref_head(&row[h * 2 * D..][..D], &fx.data.q_norm, p, s.n_rot);
-            for d in 0..D {
+            let reference = ref_head(&row[h * 2 * s.head_dim..][..s.head_dim], &fx.data.q_norm, p, s.n_rot, s.head_dim);
+            for d in 0..s.head_dim {
                 let b = bound_of(kind, &reference, d, p, s.n_rot);
-                let ratio = (f64::from(q[(t * s.n_head + h) * D + d]) - reference[d]).abs() / b;
+                let ratio = (f64::from(q[(t * s.n_head + h) * s.head_dim + d]) - reference[d]).abs() / b;
                 assert!(ratio <= 1.0, "q pos {p} token {t} head {h} dim {d}: ratio {ratio}");
                 rep.note(group, true, ratio, p, (t, h, d));
             }
         }
         for j in 0..s.n_kv_head {
-            let reference = ref_head(&row[kv_base + j * D..][..D], &fx.data.k_norm, p, s.n_rot);
-            let at = base + (p * s.n_kv_head + j) * D * 2;
-            for d in 0..D {
+            let reference = ref_head(&row[kv_base + j * s.head_dim..][..s.head_dim], &fx.data.k_norm, p, s.n_rot, s.head_dim);
+            let at = base + (p * s.n_kv_head + j) * s.head_dim * 2;
+            for d in 0..s.head_dim {
                 let b = bound_of(kind, &reference, d, p, s.n_rot);
                 let (lo, hi) = (f16_value(f64_to_f16_bits(reference[d] - b)), f16_value(f64_to_f16_bits(reference[d] + b)));
                 let v = f16_value(half(&kc, at + 2 * d));
@@ -433,7 +433,7 @@ fn verify(fx: &Fx, pos0: usize, mode: Mode, rep: &mut Report) {
                     rep.ktail_fail += usize::from(!inside);
                 }
                 rep.note(group, false, (v - reference[d]).abs() / (b + 2f64.powi(-11) * reference[d].abs()), p, (t, j, d));
-                let want = f16_bits(row[kv_base + (s.n_kv_head + j) * D + d]);
+                let want = f16_bits(row[kv_base + (s.n_kv_head + j) * s.head_dim + d]);
                 assert_eq!(half(&vc, at + 2 * d), want, "V pos {p} token {t} head {j} dim {d}");
             }
         }
@@ -441,7 +441,7 @@ fn verify(fx: &Fx, pos0: usize, mode: Mode, rep: &mut Report) {
     assert_eq!(rep.ktail_fail, 0, "K tail interval failures");
     assert_eq!(fx.status_word(), status, "a valid launch leaves the status alone");
     assert!(fx.caches_untouched(Some((pos0, s.m))), "rows outside the append changed");
-    assert!(fx.bytes(Q)[q_bytes(s.m, s.n_head)..].iter().all(|&b| b == Q_FILL), "the bytes after q changed");
+    assert!(fx.bytes(Q)[q_bytes(s.m, s.n_head, s.head_dim)..].iter().all(|&b| b == Q_FILL), "the bytes after q changed");
 }
 
 #[rustfmt::skip]
@@ -496,21 +496,26 @@ fn attn_prep_handles_other_shapes() {
     }
     let mut rep = Report::default();
     for n_rot in [2, 4, 32, 64, 128, 256] {
-        let cfg = Cfg::new(shape(4, 1, n_rot, 3, 70_004), 70_001);
+        let cfg = Cfg::new(shape(D, 4, 1, n_rot, 3, 70_004), 70_001);
         case(&cfg, Group::Model, Bound::Rp1, &mut rep);
     }
-    let mut mha = Cfg::new(shape(3, 3, 64, 5, 40), 12);
+    let mut mha = Cfg::new(shape(D, 3, 3, 64, 5, 40), 12);
     mha.scale = 3.0;
     case(&mha, Group::Model, Bound::Rp1, &mut rep);
-    let mut small = Cfg::new(shape(32, 4, 64, 2, 9), 5);
+    let mut small = Cfg::new(shape(D, 32, 4, 64, 2, 9), 5);
     small.scale = 0.3;
     case(&small, Group::Model, Bound::Rp1, &mut rep);
     case(
-        &Cfg::new(shape(1, 1, 64, 1, 1), 0),
+        &Cfg::new(shape(D, 1, 1, 64, 1, 1), 0),
         Group::Model,
         Bound::Rp1,
         &mut rep,
     );
+    for (head_dim, n_rot) in [(128, 128), (128, 64), (128, 2)] {
+        let mut narrow = Cfg::new(shape(head_dim, 16, 2, n_rot, 3, 40), 12);
+        narrow.scale = 2.5;
+        case(&narrow, Group::Model, Bound::Rp1, &mut rep);
+    }
     let mut wide = qwen(3, 110);
     wide.ld += 64;
     case(&Cfg::new(wide, 100), Group::Model, Bound::Rp1, &mut rep);
@@ -519,7 +524,7 @@ fn attn_prep_handles_other_shapes() {
         (131_071, 1, 131_072),
         (100_000, 2, 100_002),
     ] {
-        let cfg = Cfg::new(shape(4, 1, 2, m, rows), pos);
+        let cfg = Cfg::new(shape(D, 4, 1, 2, m, rows), pos);
         case(&cfg, Group::Model, Bound::Tight, &mut rep);
     }
     rep.print("T2");
@@ -709,7 +714,7 @@ fn attn_prep_rejects_bad_arguments_before_any_launch() {
     if !testkit::device_present("attn_prep_rejects_bad_arguments_before_any_launch") {
         return;
     }
-    let mut cfg = Cfg::new(shape(8, 1, 64, 2, 16), 0);
+    let mut cfg = Cfg::new(shape(D, 8, 1, 64, 2, 16), 0);
     cfg.slack = 1 << 20;
     let mut fx = Fx::new(&cfg);
     let other = Rig::new();
@@ -789,8 +794,7 @@ fn attn_prep_refuses_the_configurations_it_cannot_run() {
         edit(&mut fx.shape);
         fx
     };
-    let edits: [(ShapeEdit, &str); 3] = [
-        (|s| s.head_dim = 128, "attn_prep: head_dim:"),
+    let edits: [(ShapeEdit, &str); 2] = [
         (|s| s.has_gate = false, "attn_prep: gate:"),
         (|s| s.slot = SlotMode::Ring(1024), "attn_prep: slot_ring:"),
     ];
@@ -813,7 +817,7 @@ fn attn_prep_bounds_are_pinned() {
     let ok = |f: fn(&mut AttnPrepShape)| {
         let mut s = qwen(1, 1);
         f(&mut s);
-        s.ld = s.ld.max(row_width(s.n_head, s.n_kv_head));
+        s.ld = s.ld.max(row_width(s.n_head, s.n_kv_head, s.head_dim));
         check_shape(&s).is_ok()
     };
     assert!(ok(|_| {}) && ok(|s| s.n_rot = 2) && ok(|s| s.n_rot = 256));
@@ -832,10 +836,21 @@ fn attn_prep_bounds_are_pinned() {
     assert!(check_shape(&big).is_err());
     let rope = |eps, rope_base| check_rope(&RopeParams { eps, rope_base }).is_ok();
     assert!(rope(1e-6, 1e7) && !rope(0.0, 1e7) && !rope(f32::NAN, 1e7) && !rope(1e-6, 1.0));
-    assert_eq!(row_width(16, 2), 9216);
+    assert_eq!(row_width(16, 2, D), 9216);
     assert_eq!(proj_bytes(3, 10_000, 9216), 4 * (2 * 10_000 + 9216));
-    assert_eq!(cache_bytes(131_072, 2), 134_217_728);
-    assert_eq!(q_bytes(3, 16), 3 * 16 * 256 * 4);
+    assert_eq!(cache_bytes(131_072, 2, D), 134_217_728);
+    assert_eq!(q_bytes(3, 16, D), 3 * 16 * 256 * 4);
+    let mut narrow = qwen(1, 8);
+    narrow.head_dim = 128;
+    assert!(check_shape(&narrow).is_ok(), "head 128 runs");
+    assert!(
+        super::check_rows_shape(&narrow).is_err(),
+        "the rows entry stays at head 256"
+    );
+    for head_dim in [64, 0, 512] {
+        narrow.head_dim = head_dim;
+        assert!(check_shape(&narrow).is_err(), "head {head_dim} is refused");
+    }
     golden_rope();
     pinned_rounding();
 }
@@ -906,9 +921,9 @@ fn no_pins() -> CapturePlan<'static> {
 /// set to `word` (the host writes are outside any capture window).
 fn reset_to(fx: &Fx, word: i32) {
     let s = fx.shape;
-    let row = s.n_kv_head * D * 2;
-    let cache = vec![SENT; cache_bytes(s.rows, s.n_kv_head) + 2 * CANARY_ROWS * row];
-    let q = vec![Q_FILL; q_bytes(s.m, s.n_head)];
+    let row = s.n_kv_head * s.head_dim * 2;
+    let cache = vec![SENT; cache_bytes(s.rows, s.n_kv_head, s.head_dim) + 2 * CANARY_ROWS * row];
+    let q = vec![Q_FILL; q_bytes(s.m, s.n_head, s.head_dim)];
     let block = params_block(word, 0).to_vec();
     let stream = &fx.rig.stream;
     fx.bufs[KC]
@@ -1019,11 +1034,11 @@ impl RowsFx {
         let shape = qwen(m, cells);
         let data = data(&shape, 0xa77e_0000 ^ (word as u64) ^ ((m as u64) << 32), 1.7);
         let ctx = &rig.ctx;
-        let rows_len = rows_bytes(m, shape.n_kv_head);
+        let rows_len = rows_bytes(m, shape.n_kv_head, shape.head_dim);
         let rows_buf = vec![SENT; rows_len + 32 * 4 + slack];
-        let q_len = q_bytes(m, shape.n_head);
+        let q_len = q_bytes(m, shape.n_head, shape.head_dim);
         let row_bytes = shape.n_kv_head * D * 2;
-        let cache = cache_bytes(cells, shape.n_kv_head) + 2 * CANARY_ROWS * row_bytes;
+        let cache = cache_bytes(cells, shape.n_kv_head, shape.head_dim) + 2 * CANARY_ROWS * row_bytes;
         let cache_buf = vec![SENT; cache + slack];
         let words = vec![0u8; 64 + slack];
         let params = padded(params_block(word, status).to_vec(), 32 + slack, 0);
@@ -1040,7 +1055,7 @@ impl RowsFx {
             testkit::upload_bytes(ctx, &cache_buf),
             testkit::upload_bytes(ctx, &cache_buf),
         ];
-        let proj = proj_bytes(m, shape.ld, row_width(shape.n_head, shape.n_kv_head));
+        let proj = proj_bytes(m, shape.ld, row_width(shape.n_head, shape.n_kv_head, shape.head_dim));
         let slots = [(0, 0, proj), (1, 0, D * 4), (2, 0, D * 4), (3, 0, q_len), (4, 0, rows_len), (5, 0, rows_len), (PARAMS_BUF, OFFSET_POS, 4), (PARAMS_BUF, OFFSET_STATUS, 4), (8, 0, 0)];
         Self { rig, bufs, slots, base: slots, shape, rope: RopeParams { eps: EPS, rope_base: BASE }, admit: usize::try_from(word).unwrap_or(0), data }
     }
@@ -1082,7 +1097,7 @@ impl RowsFx {
 
     /// Queues the fp16 call on the same fixture (the caches of buffers 9 and 10).
     fn run_fp16(&self) -> Result<(), EngError> {
-        let cache = cache_bytes(self.shape.rows, self.shape.n_kv_head);
+        let cache = cache_bytes(self.shape.rows, self.shape.n_kv_head, self.shape.head_dim);
         let off = CANARY_ROWS * self.shape.n_kv_head * D * 2;
         self.rig.ctx.attn_prep(
             &self.rig.stream,
@@ -1139,9 +1154,9 @@ fn attn_prep_rows_round_to_the_fp16_cache_bits_and_carry_the_f32_values() {
     for (m, pos) in cases {
         let fx = RowsFx::new(m, cells, pos as i32, 0, 0);
         let out = rows_a_phase(fx).expect("test A: the device phase");
-        let rows_len = rows_bytes(m, out.shape.n_kv_head);
+        let rows_len = rows_bytes(m, out.shape.n_kv_head, out.shape.head_dim);
         let (kr, vr) = (testkit::floats(&out.k_rows[..rows_len]), testkit::floats(&out.v_rows[..rows_len]));
-        let q_len = q_bytes(m, out.shape.n_head);
+        let q_len = q_bytes(m, out.shape.n_head, out.shape.head_dim);
         assert!(out.q[..q_len] == out.fp16_q[..q_len], "m {m} pos {pos}: q differs between the two entries");
         assert!(out.q[q_len..].iter().all(|&b| b == Q_FILL), "m {m} pos {pos}: the q tail canary changed");
         let half = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
@@ -1152,7 +1167,7 @@ fn attn_prep_rows_round_to_the_fp16_cache_bits_and_carry_the_f32_values() {
             let row = &out.data.proj[t * out.shape.ld..];
             for j in 0..nkv {
                 let at = CANARY_ROWS * nkv * D * 2 + (p * nkv + j) * D * 2;
-                let reference = ref_head(&row[kv_base + j * D..][..D], &out.data.k_norm, p, out.shape.n_rot);
+                let reference = ref_head(&row[kv_base + j * D..][..D], &out.data.k_norm, p, out.shape.n_rot, out.shape.head_dim);
                 for d in 0..D {
                     let (k, v) = (kr[(t * nkv + j) * D + d], vr[(t * nkv + j) * D + d]);
                     assert_eq!(f16_bits(k), half(&out.kc, at + 2 * d), "K m {m} pos {pos} token {t} head {j} dim {d}");
@@ -1192,7 +1207,7 @@ struct RowsAOut {
 fn rows_a_phase(fx: RowsFx) -> Result<RowsAOut, EngError> {
     fx.run_fp16()?;
     let (fp16_q, kc, vc) = (fx.pull(Q)?, fx.pull(KC_FP16)?, fx.pull(VC_FP16)?);
-    let q_len = q_bytes(fx.shape.m, fx.shape.n_head);
+    let q_len = q_bytes(fx.shape.m, fx.shape.n_head, fx.shape.head_dim);
     fx.bufs[Q].write_at(&fx.rig.stream, 0, &vec![Q_FILL; q_len])?;
     fx.run_rows()?;
     Ok(RowsAOut {
@@ -1219,7 +1234,7 @@ fn a_poisoned_word_writes_no_rows_and_reports_mask_4() {
         let mut fx = RowsFx::new(m, cells, word, STATUS_NON_FINITE_LOGITS, 0);
         fx.admit = 5;
         let out = rows_b_phase(fx).expect("test B: the device phase");
-        let q_len = q_bytes(m, out.shape.n_head);
+        let q_len = q_bytes(m, out.shape.n_head, out.shape.head_dim);
         assert!(testkit::floats(&out.q[..q_len]).iter().all(|v| v.is_nan()), "word {word}: q is NaN");
         assert!(out.k_rows.iter().all(|&b| b == SENT) && out.v_rows.iter().all(|&b| b == SENT), "word {word}: no row is written");
         let status = rows_status_word(&out.params);
@@ -1259,7 +1274,7 @@ fn attn_prep_rows_rejects_bad_arguments_before_any_launch() {
         return;
     }
     let fx = RowsFx::new(2, 16, 3, 0, 1 << 20);
-    let rows_len = rows_bytes(2, fx.shape.n_kv_head);
+    let rows_len = rows_bytes(2, fx.shape.n_kv_head, fx.shape.head_dim);
     let out = rows_c_phase(fx).expect("test C: the device phase");
     for (label, text, result) in &out.refused {
         assert!(
@@ -1419,7 +1434,7 @@ fn rows_c_phase(mut fx: RowsFx) -> Result<RowsCOut, EngError> {
 fn reset_rows_to(fx: &RowsFx, word: i32) -> Result<(), EngError> {
     let s = fx.shape;
     let rows = vec![SENT; fx.bufs[KR].bytes()];
-    let q = vec![Q_FILL; q_bytes(s.m, s.n_head)];
+    let q = vec![Q_FILL; q_bytes(s.m, s.n_head, s.head_dim)];
     let block = params_block(word, 0).to_vec();
     let stream = &fx.rig.stream;
     fx.bufs[KR].write_at(stream, 0, &rows)?;

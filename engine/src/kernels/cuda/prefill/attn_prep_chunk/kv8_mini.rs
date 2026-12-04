@@ -59,7 +59,7 @@ impl Mini {
             proj: ctx.upload(&le(&host.proj))?,
             qn: ctx.upload(&le(&host.q_norm))?,
             kn: ctx.upload(&le(&host.k_norm))?,
-            q: ctx.allocate(q_bytes(M, shape.n_head))?,
+            q: ctx.allocate(q_bytes(M, shape.n_head, shape.head_dim))?,
             k: ctx.allocate(kv.row_bytes())?,
             v: ctx.allocate(kv.row_bytes())?,
             params: ctx.upload(&params.to_bytes())?,
@@ -67,8 +67,8 @@ impl Mini {
             length: ctx.upload(&params.kv_len.to_le_bytes())?,
             part: ctx.allocate(attn_q8_part_bytes(M, 2, D, AttnSplit::Q8.max_splits)?)?,
             out: [
-                ctx.allocate(q_bytes(M, shape.n_head))?,
-                ctx.allocate(q_bytes(M, shape.n_head))?,
+                ctx.allocate(q_bytes(M, shape.n_head, shape.head_dim))?,
+                ctx.allocate(q_bytes(M, shape.n_head, shape.head_dim))?,
             ],
             planes: [planes(&ctx, kv)?, planes(&ctx, kv)?],
             ctx,
@@ -96,7 +96,7 @@ impl Mini {
     }
 
     fn attend(&self, route: usize, row: usize, rows: usize) -> Result<(), EngError> {
-        let bytes = q_bytes(1, self.shape.n_head);
+        let bytes = q_bytes(1, self.shape.n_head, self.shape.head_dim);
         let p = &self.planes[route];
         self.ctx.attn_decode_q8(
             &self.stream,
@@ -183,7 +183,10 @@ impl Mini {
                     .range(row * self.shape.ld * 4, self.shape.ld * 4)?,
                 q_norm: self.qn.range(0, self.qn.bytes())?,
                 k_norm: self.kn.range(0, self.kn.bytes())?,
-                q: self.q.range(row * q_bytes(1, 16), q_bytes(1, 16))?,
+                q: self.q.range(
+                    row * q_bytes(1, 16, self.shape.head_dim),
+                    q_bytes(1, 16, self.shape.head_dim),
+                )?,
                 k_rows: self.k.range(row * kv_bytes, kv_bytes)?,
                 v_rows: self.v.range(row * kv_bytes, kv_bytes)?,
                 pos: self.params.range(OFFSET_POS, 4)?,
