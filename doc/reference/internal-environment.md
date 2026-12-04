@@ -47,6 +47,7 @@ optimization, is in [optimization-switch-lifecycle.md](optimization-switch-lifec
 | `FIFI_CPU_Q8G_FAST_QUANT` | on with AVX2 | `1`/`true`/`on` keep integer magnitude reduction for Q8g CPU quantization. Other values fall back to reference. |
 | `FIFI_CPU_Q8G_NARROW_SUM` | on with AVX2 | `1`/`true`/`on` accumulate eight Q4_K x Q8g products in 16-bit lanes before widening. Other values use widened sums. |
 | `ENGINESRV_SHADOW_BLOCK_LCP` | off (switch) | Read-only observation for the request log: reports the longest common prefix the saved block checkpoint would match. |
+| `FIFI_TEST_NATIVE_FAULT` | unset | Qualification seam of the supervised-worker recovery gate (`qualification/native-failed-recovery`), read by `enginesrv` workers: with `n`, the n-th job of this worker process fails before any executor call with a `Backend` error, so the engine latches `native-failed` as a device fault does and a supervised worker exits. Never set outside a qualification harness. |
 
 ## Apple Silicon experiments and profiling
 

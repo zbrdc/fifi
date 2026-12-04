@@ -1489,6 +1489,9 @@ fn run_job<E: ExecutorOps>(
         send_terminal(events, JobEvent::Error(error));
         return EngineState::Ready;
     }
+    if let Some(error) = injected_fault() {
+        return fail(executor, session, events, error, shared);
+    }
     // The admit-path bank counters before the prefill, for this request's delta (log-only;
     // `None` is the report of an executor without an expert bank, and the delta stays `None`).
     let bank_before = executor.prefill_bank_report();
@@ -2066,6 +2069,23 @@ fn fail<E: ExecutorOps>(
     } else {
         reset_state(executor, session, shared)
     }
+}
+
+/// The qualification seam of the supervised-worker recovery gate
+/// (qualification/native-failed-recovery): with `FIFI_TEST_NATIVE_FAULT=n`, the n-th job of
+/// this worker process fails before any executor call, as a `Backend` error through `fail`, so
+/// the worker latches `NativeFailed` by the ordinary path and a supervised worker exits. Unset,
+/// or before and after the n-th job, nothing is touched.
+fn injected_fault() -> Option<EngError> {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    let due = std::env::var("FIFI_TEST_NATIVE_FAULT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())?;
+    let seen = JOBS.fetch_add(1, Ordering::SeqCst) + 1;
+    (seen == due).then(|| EngError::Backend {
+        operation: "qualification fault injection",
+        message: format!("FIFI_TEST_NATIVE_FAULT: job {due} of this worker"),
+    })
 }
 
 /// The ruled plan for the device suites: they drive their prefill pieces off this
