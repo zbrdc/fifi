@@ -6,12 +6,17 @@
 //! window rings). Exports and imports self-contained [`StateSnapshot`] payloads under the shared
 //! `step-state-v2` layout contract with zero device types.
 
+use std::sync::Arc;
+
+use super::chunk_identity::optional_tenant_scope_digest;
+use super::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
 use super::layout::{
     AttentionSpec, PositionEncoding, RecurrentKind, StepStateLayout, ring_cell_runs,
 };
 use super::snapshot::{SnapshotShape, StateSnapshot};
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::mem::quota::Quota;
 
 /// Builds a validated canonical [`StepStateLayout`] for `RecurrentKind::Mamba` slots and uniform
 /// two-plane F32 NoPE (`PositionEncoding::None`) attention visits.
@@ -105,6 +110,17 @@ pub(crate) struct HostStepState {
     rings: Vec<Vec<f32>>,
     records: Vec<Vec<f32>>,
     visits: Vec<HostVisitPlanes>,
+    /// KVQ code pages of the sealed rows, present only when the switch or a builder asks.
+    derived: Option<DerivedStore>,
+}
+
+/// The unweighted metric of the reference fit: identity over one head dimension.
+fn identity_metric(width: usize) -> Vec<f64> {
+    let mut m = vec![0.0; width * width];
+    for i in 0..width {
+        m[i * width + i] = 1.0;
+    }
+    m
 }
 
 fn alloc_zeroed_f32(len: usize, what: &str) -> Result<Vec<f32>, EngError> {
@@ -226,6 +242,20 @@ impl HostStepState {
             });
         }
 
+        // FIFI_KVQ_DERIVED_STATE: pages are charged against the exact state's own budget.
+        let derived = if super::derived_state::enabled() {
+            let limit = usize::try_from(layout.standalone_bytes()?).map_err(|_| {
+                EngError::MemoryPlan("host step state: derived quota exceeds host limits".into())
+            })?;
+            Some(DerivedStore::new(
+                Arc::new(Quota::new(0, limit)),
+                optional_tenant_scope_digest(None),
+                CodecConfig::k2v1(),
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             layout,
             shape,
@@ -233,11 +263,27 @@ impl HostStepState {
             rings,
             records,
             visits,
+            derived,
         })
     }
 
     pub(crate) fn layout(&self) -> &StepStateLayout {
         &self.layout
+    }
+
+    /// Attaches a derived-page store charged against `quota` and owned by `tenant`.
+    pub(crate) fn with_derived(
+        mut self,
+        quota: Arc<Quota>,
+        tenant: [u8; 32],
+        config: CodecConfig,
+    ) -> Self {
+        self.derived = Some(DerivedStore::new(quota, tenant, config));
+        self
+    }
+
+    pub(crate) fn derived(&self) -> Option<&DerivedStore> {
+        self.derived.as_ref()
     }
 
     pub(crate) fn snapshot_shape(&self) -> &SnapshotShape {
@@ -264,6 +310,10 @@ impl HostStepState {
             )));
         }
         self.fed = fed;
+        if let Some(derived) = self.derived.as_mut() {
+            derived.truncate(fed);
+        }
+        self.fit_derived_pages();
         Ok(())
     }
 
@@ -280,11 +330,75 @@ impl HostStepState {
                 ))
             })?;
         self.fed = next;
+        self.fit_derived_pages();
         Ok(next)
+    }
+
+    /// Fits the derived pages of every full-history visit over the chunks sealed since the
+    /// last call. Sliding-window visits hold ring cells, not logical rows, and are not
+    /// derived. A refused fit is counted in the store; the exact state is untouched.
+    fn fit_derived_pages(&mut self) {
+        let Self {
+            derived,
+            visits,
+            layout,
+            fed,
+            ..
+        } = self;
+        let Some(derived) = derived.as_mut() else {
+            return;
+        };
+        let chunk = derived.config().chunk_rows;
+        let sealed = *fed / chunk * chunk;
+        for first in (derived.offered_rows()..sealed).step_by(chunk) {
+            for (visit, (spec, plane)) in layout.attention().iter().zip(visits.iter()).enumerate() {
+                if spec.sliding.is_some() {
+                    continue;
+                }
+                let width = usize::try_from(spec.row_shape.head_dim).unwrap_or(0);
+                let heads = usize::try_from(spec.row_shape.heads_kv).unwrap_or(0);
+                let metric = identity_metric(width);
+                for head in 0..heads {
+                    let base = PageKey {
+                        tenant: [0; 32],
+                        slot: 0,
+                        visit,
+                        kv_head: head,
+                        plane: Plane::Key,
+                        first_row: first as u64,
+                        rows: chunk,
+                    };
+                    let keys = PlaneView {
+                        floats: &plane.keys,
+                        stride: plane.row_floats,
+                        row_width: width,
+                    };
+                    let _ = derived.fit(base, keys, *fed, &metric);
+                    if let Some(values) = plane.values.as_ref() {
+                        let _ = derived.fit(
+                            PageKey {
+                                plane: Plane::Value,
+                                ..base
+                            },
+                            PlaneView {
+                                floats: values,
+                                ..keys
+                            },
+                            *fed,
+                            &metric,
+                        );
+                    }
+                }
+            }
+        }
+        derived.set_offered_rows(sealed);
     }
 
     pub(crate) fn reset(&mut self) {
         self.fed = 0;
+        if let Some(derived) = self.derived.as_mut() {
+            derived.clear();
+        }
         for ring in &mut self.rings {
             ring.fill(0.0);
         }
@@ -461,6 +575,8 @@ impl HostStepState {
         }
         next.fed = fed;
         *self = next;
+        // the exact rows were replaced: refit what the imported length seals
+        self.fit_derived_pages();
         Ok(())
     }
 }
@@ -583,5 +699,131 @@ mod tests {
         assert_eq!(dst.fed(), 3);
         assert_eq!(dst.recurrent_slot(1), st.recurrent_slot(1));
         assert_eq!(dst.visit_keys(0), st.visit_keys(0));
+    }
+
+    /// Two attention visits of 2 KV heads x 16: deterministic rows for `from..to`.
+    fn fill_kv(state: &mut HostStepState, from: usize, to: usize) {
+        for visit in 0..2 {
+            let (keys, mut values) = state.visit_kv_mut(visit).unwrap();
+            for row in from..to {
+                for plane in [&mut *keys, values.as_deref_mut().unwrap()] {
+                    for i in 0..32 {
+                        plane[row * 32 + i] =
+                            ((row * 131 + visit * 29 + i * 7) % 97) as f32 / 32.0 - 1.5;
+                    }
+                }
+            }
+        }
+    }
+
+    fn expect_same_exact_state(a: &HostStepState, b: &HostStepState) {
+        assert_eq!(a.fed(), b.fed());
+        assert_eq!(
+            a.export_snapshot().unwrap().buffer(),
+            b.export_snapshot().unwrap().buffer()
+        );
+    }
+
+    fn derived_kv_state(quota: &Arc<Quota>) -> HostStepState {
+        HostStepState::new(mamba_f32_layout(96, 0, 0, 0, 2, 2, 16).unwrap())
+            .unwrap()
+            .with_derived(
+                Arc::clone(quota),
+                [3; 32],
+                CodecConfig {
+                    chunk_rows: 32,
+                    ..CodecConfig::k2v1()
+                },
+            )
+    }
+
+    #[test]
+    fn derived_pages_follow_sealed_chunks_and_leave_the_exact_state_untouched() {
+        use super::super::derived_state::Plane;
+
+        let plain = HostStepState::new(mamba_f32_layout(96, 0, 0, 0, 2, 2, 16).unwrap()).unwrap();
+        assert!(plain.derived().is_none(), "off unless asked");
+        let mut derived = derived_kv_state(&Arc::new(Quota::new(0, 1 << 20)));
+        let mut plain = plain;
+
+        for (from, to) in [(0, 40), (40, 96)] {
+            for state in [&mut plain, &mut derived] {
+                fill_kv(state, from, to);
+                state.advance(to - from).unwrap();
+            }
+        }
+        let store = derived.derived().unwrap();
+        // 3 sealed chunks x 2 visits x 2 KV heads x 2 planes, 16 floats wide, tenant-owned
+        assert_eq!(
+            (store.len(), store.failures(), store.offered_rows()),
+            (24, 0, 96)
+        );
+        assert!(store.pages().all(|p| {
+            let k = p.inputs().key;
+            k.rows == 32 && k.tenant == [3; 32] && p.inputs().row_width == 16
+        }));
+        let keys = |store: &super::super::derived_state::DerivedStore| {
+            store
+                .pages()
+                .filter(|p| p.inputs().key.plane == Plane::Key)
+                .map(|p| p.identity())
+                .collect::<Vec<_>>()
+        };
+        let first_keys = keys(store);
+        assert_eq!(first_keys.len(), 12);
+        expect_same_exact_state(&plain, &derived);
+
+        // rollback to 40 rows keeps the first chunk; re-advancing fits the same pages again
+        derived.set_fed(40).unwrap();
+        let store = derived.derived().unwrap();
+        assert_eq!((store.len(), store.offered_rows()), (8, 32));
+        derived.advance(56).unwrap();
+        assert_eq!(keys(derived.derived().unwrap()), first_keys);
+        expect_same_exact_state(&plain, &derived);
+    }
+
+    #[test]
+    fn derived_pages_follow_an_imported_snapshot_and_reset_with_the_state() {
+        let mut derived = derived_kv_state(&Arc::new(Quota::new(0, 1 << 20)));
+        let mut plain = HostStepState::new(derived.layout().clone()).unwrap();
+        for state in [&mut plain, &mut derived] {
+            fill_kv(state, 0, 96);
+            state.advance(96).unwrap();
+        }
+        let store = derived.derived().unwrap();
+        assert_eq!((store.len(), store.failures()), (24, 0));
+        let before: Vec<_> = store.pages().map(|p| p.identity()).collect();
+
+        // rows 90..96 change in the exact state of `plain` only: chunk 2 gives new pages
+        for visit in 0..2 {
+            let (keys, mut values) = plain.visit_kv_mut(visit).unwrap();
+            for row in 90..96 {
+                for i in 0..32 {
+                    keys[row * 32 + i] += 0.25;
+                    values.as_mut().unwrap()[row * 32 + i] -= 0.25;
+                }
+            }
+        }
+        derived
+            .import_snapshot(&plain.export_snapshot().unwrap())
+            .unwrap();
+        let after: Vec<_> = derived
+            .derived()
+            .unwrap()
+            .pages()
+            .map(|p| p.identity())
+            .collect();
+        assert_eq!(after.len(), 24);
+        assert_eq!(after.iter().filter(|id| before.contains(id)).count(), 16);
+        expect_same_exact_state(&plain, &derived);
+
+        plain.reset();
+        derived.reset();
+        let store = derived.derived().unwrap();
+        assert_eq!(
+            (store.len(), store.bytes(), store.offered_rows()),
+            (0, 0, 0)
+        );
+        expect_same_exact_state(&plain, &derived);
     }
 }

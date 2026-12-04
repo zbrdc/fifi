@@ -708,6 +708,35 @@ pub(crate) fn pack_rows(t: &Table, codes: &[i8], gain: &[f32], rows: &mut [u32])
     }
 }
 
+/// The inverse of `pack_rows`: codes `[n_tok][n]` in codec order and the fp16 gain
+/// of V back from packed rows.
+pub(crate) fn unpack_rows(t: &Table, rows: &[u32], codes: &mut [i8], gain: &mut [f32]) {
+    let n_words = pack_words(t);
+    let perm = pack_perm(t);
+    let row_words = n_words + usize::from(t.is_v);
+    for (r, row) in rows.chunks_exact(row_words).enumerate() {
+        let mut o = 0usize;
+        for &c in &perm {
+            let b = usize::from(t.bits[c]);
+            if b == 0 {
+                codes[r * t.n + c] = 0;
+                continue;
+            }
+            let shift = o % 32;
+            let mut u = row[o / 32] >> shift;
+            if shift + b > 32 {
+                u |= row[o / 32 + 1] << (32 - shift);
+            }
+            u &= (1u32 << b) - 1;
+            codes[r * t.n + c] = (u as i32 - (1 << (b - 1))) as i8;
+            o += b;
+        }
+        if t.is_v {
+            gain[r] = f16::from_bits(row[n_words] as u16).to_f32();
+        }
+    }
+}
+
 /// The dequantization table of the device kernel: `inv[n*n]` int8, one scale per
 /// component (max absolute coefficient to 127), and `aux[3n]` = step * scale, `mu`, bits.
 pub(crate) fn pack_table(t: &Table, inv: &mut [i8], aux: &mut [f32]) {

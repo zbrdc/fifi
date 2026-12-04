@@ -85,6 +85,14 @@ pub(crate) mod delta;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod depth;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: nothing reads a derived page before the code-domain kernel"
+    )
+)]
+pub(crate) mod derived_state;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod dormant_exec;
 #[allow(

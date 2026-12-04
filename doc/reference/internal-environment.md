@@ -282,6 +282,7 @@ optimization, is in [optimization-switch-lifecycle.md](optimization-switch-lifec
 | `FIFI_WIDE_PREFILL` | on (device-gated) | Default on: wide CUDA prefill attention on eligible devices (`0`/`off` disables). |
 | `FIFI_CUDA_REL_TILE_V2` | off | Experimental (`1`) v2 tiled relative-attention prefill kernel on CUDA. |
 | `FIFI_BOLT_DECODE_GRAPH` | off | Opt-in (`1`/`on`; `0`/`off` disarms) single-token CUDA graph capture for Gemma 4 Bolt decode. |
+| `FIFI_KVQ_DERIVED_STATE` | off | Tri-state KVQ derived pages (`1`/`true`/`on` opts in, `0`/`false`/`off` disables; any other value keeps the default). With the switch on, `HostStepState::new` fits KVQ code pages (the `kvq_codec` reference, K2V1) over each sealed 8,192-row chunk of every full-history attention visit, identified by a SHA-256 over the sealed rows, the metric and the codec configuration and charged to the host-byte `Quota`; rollback, revalidation, reset and snapshot import drop them. Nothing reads a page until the code-domain kernel lands, so attention output is the exact state's with the switch on or off. Promotion ledger: section 3.1 of `docs/plans/optimization-switch-promotion-audit.md`. |
 
 ## Test harnesses
 

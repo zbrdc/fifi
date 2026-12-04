@@ -818,3 +818,43 @@ mod cuda_restart_tests {
         }
     }
 }
+
+#[test]
+fn derived_k2v1_pages_follow_kv_plan_geometry() {
+    use crate::family::step::derived_state::{CodecConfig, Plane, budget_bytes};
+
+    let spec = spec(&release_config()).unwrap();
+    let plan = spec.kv_plan(524_288).unwrap();
+    let k2v1 = CodecConfig::k2v1();
+    assert_eq!(
+        (
+            k2v1.row_words(Plane::Key, 128),
+            k2v1.row_words(Plane::Value, 128)
+        ),
+        (8, 5)
+    );
+    // 64 (global visit, KV head) pairs x 524288 rows x 52 B (8 K words, 4 V words and
+    // the gain), plus 8192 kernel tables of 17952 B (wa: 1891893248).
+    let bytes = budget_bytes(
+        plan.global_visits,
+        spec.num_key_value_heads as usize,
+        spec.head_dim as usize,
+        524_288,
+        &k2v1,
+    );
+    assert_eq!(bytes, 1_891_893_248);
+    // the codes without gain and tables: the comparison document's 1.5 GiB
+    assert_eq!(64 * 524_288 * 48, 3 << 29);
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+#[ignore = "needs a local Inkling-2 Mini GGUF: set FIFI_INKLING2_GGUF to its path"]
+fn real_gguf_reports_the_release_geometry() {
+    let path = std::env::var("FIFI_INKLING2_GGUF").expect("set FIFI_INKLING2_GGUF to a GGUF path");
+    let spec = super::GgufPlan::open(std::path::Path::new(&path))
+        .expect("open the GGUF")
+        .spec;
+    assert_eq!((spec.num_key_value_heads, spec.head_dim), (8, 128));
+    assert_eq!(spec.kv_plan(524_288).unwrap().global_visits, 8);
+}

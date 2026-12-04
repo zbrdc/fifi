@@ -33,6 +33,7 @@ pub(crate) mod moe_heat;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod paging_plan;
 pub(crate) mod phase_residency;
+pub(crate) mod quota;
 pub(crate) mod residency_transition;
 pub(crate) mod resource_cost;
 pub(crate) mod streamed_admission;

@@ -19,49 +19,7 @@ fn sum(a: usize, b: usize) -> Result<usize, EngError> {
     a.checked_add(b).ok_or_else(|| memory("size overflows"))
 }
 
-struct Quota {
-    used: AtomicUsize,
-    limit: usize,
-}
-
-impl Quota {
-    fn take(&self, bytes: usize) -> Result<(), EngError> {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= self.limit)
-            })
-            .map(|_| ())
-            .map_err(|_| memory(format!("owned bytes exceed the {}-byte limit", self.limit)))
-    }
-}
-
-pub(super) struct Charge {
-    quota: Arc<Quota>,
-    bytes: usize,
-}
-
-impl Charge {
-    fn new(quota: &Arc<Quota>, bytes: usize) -> Result<Self, EngError> {
-        quota.take(bytes)?;
-        Ok(Self {
-            quota: Arc::clone(quota),
-            bytes,
-        })
-    }
-
-    pub(super) fn grow(&mut self, bytes: usize) -> Result<(), EngError> {
-        let total = sum(self.bytes, bytes)?;
-        self.quota.take(bytes)?;
-        self.bytes = total;
-        Ok(())
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.quota.used.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
+pub(in crate::family) use crate::family::mem::quota::{Charge, Quota};
 
 pub(super) struct Page {
     bytes: Vec<u8>,
@@ -140,10 +98,7 @@ impl Backing {
             )));
         }
         let quota_bytes = sum(size_of::<Quota>(), ARC_HEADER)?;
-        let quota = Arc::new(Quota {
-            used: AtomicUsize::new(quota_bytes),
-            limit,
-        });
+        let quota = Arc::new(Quota::new(quota_bytes, limit));
         let table_bytes = count
             .checked_mul(size_of::<Arc<Page>>())
             .ok_or_else(|| memory("table overflows"))?;
@@ -280,10 +235,7 @@ impl SpillBacking {
                 "minimum {minimum} owned bytes exceed {limit}-byte host limit"
             )));
         }
-        let quota = Arc::new(Quota {
-            used: AtomicUsize::new(sum(size_of::<Quota>(), ARC_HEADER)?),
-            limit,
-        });
+        let quota = Arc::new(Quota::new(sum(size_of::<Quota>(), ARC_HEADER)?, limit));
         let mut charge = Charge::new(&quota, minimum - sum(size_of::<Quota>(), ARC_HEADER)?)?;
         let mut pages = Vec::new();
         pages.try_reserve_exact(count).map_err(memory)?;
