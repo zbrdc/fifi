@@ -605,6 +605,13 @@ pub(crate) mod tests {
         };
         assert_eq!(beyond.stock_peak_bytes(), None);
         assert_eq!(beyond.select(), LoadPolicy::INTEGRATED);
+        assert_eq!(
+            beyond.selection_line("load", LoadPolicy::INTEGRATED, "the switch"),
+            "load: integrated rules by the switch; the host selects the integrated rules; stock peak \
+             beyond u64 bytes (expert plan 18446744073709551615, file 18446744073709551615, \
+             reserve 18446744073709551615) against a host window of 18446744073709551615 bytes \
+             (a host spare of 18446744073709551615 bytes)"
+        );
     }
 
     #[test]

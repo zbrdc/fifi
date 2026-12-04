@@ -56,10 +56,6 @@ macro_rules! switch_table {
             /// The row's value, read once per process: `Some` under `0` and `1`; `None` when the
             /// default is `auto` and the name is unset, holds `auto` or another value: the code
             /// that runs the path then decides.
-            #[cfg_attr(
-                not(all(feature = "native-cuda", target_os = "linux")),
-                allow(dead_code, reason = "the one path that asks is built only in CUDA builds")
-            )]
             $vis fn value(self) -> Option<bool> {
                 static VALUES: std::sync::OnceLock<Vec<Option<bool>>> = std::sync::OnceLock::new();
                 VALUES.get_or_init(|| {
