@@ -2077,7 +2077,20 @@ fn block_of(name: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
+/// The device's layer list for a walk of `passes` over the looped-depth core, for the tests.
+#[cfg(test)]
+pub(super) fn visit_layers(passes: usize) -> Vec<Layer> {
+    let hy = Hyper::default();
+    let mut layers: Vec<Layer> = looped_visits(SPEC.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)
+        .expect("visits")
+        .into_iter()
+        .map(|visit| layer_recipe(SPEC, &hy, visit.layer))
+        .collect();
+    number_slots(&mut layers);
+    layers
+}
+
+pub(super) fn state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
     StepStateLayout::from_step_layers(cells, layers, RECURRENT_GEOMETRY, raon_attention_spec)
 }
 
@@ -2222,18 +2235,6 @@ mod tests {
         let tight_free = fixed_q4_km + (6_000 * kv_bytes_per_position(&visit_layers(1)));
         let scaled = plan_context("raon1", budget(tight_free, None)).unwrap();
         assert_eq!(scaled, 5_888);
-    }
-
-    /// The layer visits of a walk with `passes` over the looped-depth core.
-    fn visit_layers(passes: usize) -> Vec<Layer> {
-        let hy = Hyper::default();
-        let mut layers: Vec<Layer> = looped_visits(SPEC.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)
-            .expect("visits")
-            .into_iter()
-            .map(|visit| layer_recipe(SPEC, &hy, visit.layer))
-            .collect();
-        number_slots(&mut layers);
-        layers
     }
 
     #[test]

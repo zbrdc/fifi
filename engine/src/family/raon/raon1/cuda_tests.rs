@@ -1823,6 +1823,63 @@ fn raon1_state_snapshot_equivalence_graph_replay_and_grow() {
     );
 }
 
+/// A snapshot of another recurrence depth is refused before any byte reaches the card, and the
+/// refusal leaves the device's own state bit-identical. The depth is pinned for the session, so
+/// the foreign shape is the walk at the other depth over the same layers and cells.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_refuses_a_snapshot_of_another_depth() {
+    use super::cuda::{state_layout, visit_layers};
+    use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
+
+    let path = model_path();
+    require_device("raon1_refuses_a_snapshot_of_another_depth");
+    let mut device = Raon1Device::load(&path, Some(2048), &mut |_| {}).expect("device load");
+    device.reset().expect("reset");
+    device
+        .feed(&PROMPT[..PROMPT.len() - 1], 0, HeadRows::None)
+        .expect("prefill");
+    let fed = PROMPT.len() - 1;
+    let before = device.export_snapshot(fed).expect("export");
+
+    let passes = device
+        .loop_account()
+        .map_or(1, |account| account["passes"].as_u64().expect("passes")) as usize;
+    let other = usize::from(passes == 1) + 1;
+    let layers = visit_layers(other);
+    let shape = SnapshotShape::from_layout(
+        &state_layout(&layers, device.cells()).expect("the other depth's layout"),
+        0,
+    )
+    .expect("the other depth's shape");
+    let foreign = StateSnapshot::from_parts(
+        shape.clone(),
+        fed,
+        vec![0u8; shape.bytes(fed).expect("the other depth's bytes")],
+    )
+    .expect("a well-formed snapshot of the other depth");
+    assert_ne!(&shape, &device.snapshot_shape(), "the depths must differ");
+
+    let refusal = device
+        .import_snapshot(&foreign)
+        .expect_err("a snapshot of another depth must be refused");
+    assert!(
+        matches!(refusal, crate::EngError::BadRequest(_)),
+        "{refusal:?}"
+    );
+    let after = device
+        .export_snapshot(fed)
+        .expect("export after the refusal");
+    assert_eq!(
+        before.buffer(),
+        after.buffer(),
+        "the refused import must leave the state alone"
+    );
+    eprintln!(
+        "raon1 depth refusal PASS: session depth {passes}, refused a depth-{other} snapshot, state unchanged ({fed} fed)"
+    );
+}
+
 /// P1 Gates 4–7 for Raon-1 cross-restart NVMe persistence through the production
 /// `serial_reuse_gguf_disk` (`SerialDecode` + `StepDiskTier` + `HostStoreDisk`) stack:
 /// 4. Cross-restart NVMe recovery (cold RAM + cold GPU) with bit-identical greedy continuation
