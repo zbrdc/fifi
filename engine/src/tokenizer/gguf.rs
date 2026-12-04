@@ -219,6 +219,9 @@ struct PreTokenizer {
 ///   punctuation runs with trailing newlines, and whitespace runs that keep one space for the
 ///   next word.
 /// - `qwen35`: the same, with combining marks counted as letters, and NFC normalization.
+/// - `qwen4`: the `qwen35` pattern, with a pre-token that is a whole vocabulary entry emitted
+///   without merging, as the HF reference, its `tokenizer-compat/tokenizer.json` and
+///   llama.cpp's `qwen4` do (always merging splits 201 CJK entries of the Qwen4 vocabulary).
 /// - `pixtral`: words split at case changes (an upper-case run then lower-case letters, or
 ///   lower-case letters), single digits, punctuation runs that may end in newlines or a slash,
 ///   and whitespace runs; whole vocabulary entries are emitted without merging.
@@ -248,12 +251,12 @@ fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
             true,
             false,
         ),
-        "qwen35" => (
+        "qwen35" | "qwen4" => (
             vec![
                 "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
             ],
             true,
-            false,
+            pre == "qwen4",
         ),
         "pixtral" => (
             vec![
@@ -529,7 +532,7 @@ impl GgufTokenizer {
     fn byte_level_json(&self) -> Result<serde_json::Value, EngError> {
         let pre = pre_tokenizer(&self.pre).ok_or_else(|| {
             reject(format!(
-                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, pixtral, mellum2, minicpm5)",
+                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, mellum2, minicpm5)",
                 self.pre
             ))
         })?;
@@ -1565,6 +1568,7 @@ pub(crate) mod tests {
             ("raon", false, false),
             ("qwen2", true, false),
             ("qwen35", true, false),
+            ("qwen4", true, true),
             ("pixtral", false, true),
             ("mellum2", false, false),
             ("minicpm5", false, false),
@@ -1585,6 +1589,19 @@ pub(crate) mod tests {
             let _ = nfc;
             let _ = std::fs::remove_file(path);
         }
+        // `qwen4` is the `qwen35` split pattern; only the whole-entry rule differs.
+        let pre_tokenizer = |pre: &str| {
+            let path = tiny_file("gpt2", pre);
+            let parts = GgufTokenizer::read(&path)
+                .expect("read")
+                .parts()
+                .expect("parts");
+            let json: serde_json::Value =
+                serde_json::from_slice(&parts.tokenizer_json).expect("tokenizer json");
+            let _ = std::fs::remove_file(path);
+            json["pre_tokenizer"].clone()
+        };
+        assert_eq!(pre_tokenizer("qwen4"), pre_tokenizer("qwen35"));
     }
 
     #[test]
