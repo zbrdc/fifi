@@ -14,9 +14,8 @@ use crate::{
     EngError,
     family::{
         FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL,
-        RAON1_PROTOCOL,
-        chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
+        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN4_PROTOCOL, QWEN_PROTOCOL,
+        RAON1_PROTOCOL, chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
         protocol_for_family,
     },
 };
@@ -1453,6 +1452,7 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
         ChatProtocol::GENERIC,
         QWEN_PROTOCOL,
         FLASH_NEXT_PROTOCOL,
+        QWEN4_PROTOCOL,
         NEMOTRON_35_PROTOCOL,
         RAON1_PROTOCOL,
         FLINT_PROTOCOL,
@@ -1517,6 +1517,81 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
                 .expect("strict=false rollback never rejects effort");
         }
     }
+}
+
+#[test]
+fn a_named_effort_vocabulary_passes_the_template_its_own_names() {
+    // Qwen4's template takes `xhigh`, `high`, `low` and refuses the rest; the engine's generic
+    // `FlagAndEffort` folds `high` into `xhigh` for Flash-Next, which would not be Qwen4's.
+    let schema = QWEN4_PROTOCOL.thinking;
+    assert_eq!(schema.capability().efforts, ["none", "xhigh", "high", "low"]);
+    let mut context = serde_json::Map::new();
+    schema
+        .apply_with_strictness(
+            QWEN4_PROTOCOL.name,
+            ThinkingControl::with_effort(ReasoningEffort::High),
+            true,
+            &mut context,
+        )
+        .expect("high is Qwen4's");
+    assert_eq!(context["reasoning_effort"], "high", "{context:?}");
+    assert_eq!(context["enable_thinking"], true, "{context:?}");
+    let mut context = serde_json::Map::new();
+    schema
+        .apply_with_strictness(
+            QWEN4_PROTOCOL.name,
+            ThinkingControl::with_effort(ReasoningEffort::XHigh),
+            true,
+            &mut context,
+        )
+        .expect("xhigh is Qwen4's");
+    assert_eq!(context["reasoning_effort"], "xhigh", "{context:?}");
+    let mut context = serde_json::Map::new();
+    schema
+        .apply_with_strictness(
+            QWEN4_PROTOCOL.name,
+            ThinkingControl::OFF,
+            true,
+            &mut context,
+        )
+        .expect("off toggles");
+    assert_eq!(context["enable_thinking"], false, "{context:?}");
+    assert!(context.get("reasoning_effort").is_none(), "{context:?}");
+    let mut context = serde_json::Map::new();
+    let refused = schema
+        .apply_with_strictness(
+            QWEN4_PROTOCOL.name,
+            ThinkingControl::with_effort(ReasoningEffort::Medium),
+            true,
+            &mut context,
+        )
+        .expect_err("medium is not Qwen4's");
+    assert!(
+        refused.describe().contains("none, xhigh, high, low"),
+        "{refused:?}"
+    );
+    let mut relaxed = serde_json::Map::new();
+    schema
+        .apply_with_strictness(
+            QWEN4_PROTOCOL.name,
+            ThinkingControl::with_effort(ReasoningEffort::Medium),
+            false,
+            &mut relaxed,
+        )
+        .expect("strict=false never rejects");
+    assert_eq!(relaxed["reasoning_effort"], "medium", "{relaxed:?}");
+    // A family whose starter serves two models accepts both of their protocols.
+    assert_eq!(
+        crate::family::protocol_for_family("qwen3_8_flash_next").unwrap().name,
+        "qwen_flash_next"
+    );
+    let names: Vec<&str> = crate::family::protocols_for_family("qwen3_8_flash_next")
+        .iter()
+        .map(|protocol| protocol.name)
+        .collect();
+    assert_eq!(names, ["qwen_flash_next", "qwen4"]);
+    assert_eq!(crate::family::protocols_for_family("flint")[0].name, "flint");
+    assert!(crate::family::protocols_for_family("no-such-family").is_empty());
 }
 
 #[test]

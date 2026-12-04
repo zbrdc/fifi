@@ -566,15 +566,14 @@ pub(crate) fn start_one(
             ))
         })?
     };
-    if let Some(expected_protocol) = crate::family::protocol_for_family(&config.family)
-        && bundle.protocol() != expected_protocol
-    {
+    let accepted = crate::family::protocols_for_family(&config.family);
+    if !accepted.is_empty() && !accepted.contains(&bundle.protocol()) {
+        let expected = accepted.iter().map(|protocol| protocol.name).collect::<Vec<_>>();
         return Err(StartupError(format!(
-            "engine {} ({}): starter bound protocol {:?}, expected {:?}",
+            "engine {} ({}): starter bound protocol {:?}, expected one of {expected:?}",
             config.id,
             config.family,
             bundle.protocol().name,
-            expected_protocol.name,
         )));
     }
     let slo = config.slo_config();

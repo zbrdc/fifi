@@ -296,6 +296,7 @@ pub(super) async fn submit_many_for_tenant(
         ThinkingMode::Default => match entry.bundle.protocol().thinking {
             ThinkingSchema::BooleanFlag { default_on }
             | ThinkingSchema::FlagAndEffort { default_on }
+            | ThinkingSchema::FlagAndNamedEfforts { default_on, .. }
             | ThinkingSchema::FlagAndMediumBool { default_on } => default_on,
             ThinkingSchema::EffortSpectrum { default_off } => !default_off,
             ThinkingSchema::ModelControlled => start == Start::Reasoning,

@@ -155,6 +155,12 @@ pub enum ThinkingSchema {
     BooleanFlag { default_on: bool },
     /// Sets `enable_thinking: bool` and optional `reasoning_effort` (`"low"`/`"medium"`/`"xhigh"`).
     FlagAndEffort { default_on: bool },
+    /// Sets `enable_thinking: bool` and optional `reasoning_effort`, one of the protocol's own
+    /// `efforts` (`"none"` among them, for off), passed to the template by its own name.
+    FlagAndNamedEfforts {
+        default_on: bool,
+        efforts: &'static [&'static str],
+    },
     /// Sets `enable_thinking: bool` and optional `medium_effort: bool`.
     FlagAndMediumBool { default_on: bool },
     /// Sets `reasoning_effort` (`"none"`/`"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`) and
@@ -184,6 +190,15 @@ impl ThinkingSchema {
                 toggleable: true,
                 default: if default_on { "on" } else { "off" },
                 efforts: &["none", "low", "medium", "high", "xhigh"],
+            },
+            Self::FlagAndNamedEfforts {
+                default_on,
+                efforts,
+            } => ThinkingCapability {
+                supported: true,
+                toggleable: true,
+                default: if default_on { "on" } else { "off" },
+                efforts,
             },
             Self::FlagAndMediumBool { default_on } => ThinkingCapability {
                 supported: true,
@@ -266,6 +281,29 @@ impl ThinkingSchema {
                             ReasoningEffort::None => unreachable!(),
                         };
                         context.insert("reasoning_effort".to_string(), json!(mapped));
+                    }
+                }
+                Ok(())
+            }
+            Self::FlagAndNamedEfforts { efforts, .. } => {
+                if let Some(effort) = control.effort
+                    && !efforts.contains(&effort.as_str())
+                    && strict
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} supports reasoning_effort {}, not {}",
+                        efforts.join(", "),
+                        effort.as_str()
+                    )));
+                }
+                if matches!(control.mode, ThinkingMode::Off)
+                    || control.effort == Some(ReasoningEffort::None)
+                {
+                    context.insert("enable_thinking".to_string(), json!(false));
+                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
+                    context.insert("enable_thinking".to_string(), json!(true));
+                    if let Some(effort) = control.effort {
+                        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
                     }
                 }
                 Ok(())

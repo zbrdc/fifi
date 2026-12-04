@@ -11,7 +11,6 @@ use super::resident::executor::{FlashExecutor, FlashRules};
 use super::settings::FlashSettings;
 use crate::{
     EngError,
-    family::FLASH_NEXT_PROTOCOL,
     sched::worker::{Engine, ReadyNote, spawn_engine_noted},
     tokenizer::TokenizerBundle,
 };
@@ -28,7 +27,8 @@ pub(crate) fn start(
         EngError::Checkpoint(format!("{}: {error}", settings.manifest.display()))
     })?;
     let pin = tokenizer_pin(&manifest, settings.tokenizer_vocab_size)?;
-    let bundle = TokenizerBundle::load_for(&settings.tokenizer_dir, &pin, FLASH_NEXT_PROTOCOL)?;
+    let protocol = crate::family::qwen::identity::protocol_of_dir(&settings.artifact)?;
+    let bundle = TokenizerBundle::load_for(&settings.tokenizer_dir, &pin, protocol)?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_string()))?;

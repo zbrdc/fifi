@@ -104,6 +104,22 @@ pub const FLASH_NEXT_PROTOCOL: ChatProtocol = ChatProtocol {
     verification: QWEN_PROTOCOL.verification,
 };
 
+/// Qwen4-35B-A3B (`enable_thinking` + `reasoning_effort` `xhigh`/`high`/`low`, the template's own
+/// names; the template's default is `high`). The next shape shares Flash-Next's framing, calls
+/// and history; the starter binds this protocol from the checkpoint's geometry.
+pub const QWEN4_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "qwen4",
+    thinking: ThinkingSchema::FlagAndNamedEfforts {
+        default_on: true,
+        efforts: &["none", "xhigh", "high", "low"],
+    },
+    framing: QWEN_PROTOCOL.framing,
+    calls: CallGrammar::XmlFunction,
+    history: QWEN_PROTOCOL.history,
+    preserved_markers: XML_THINK_TOKENS,
+    verification: QWEN_PROTOCOL.verification,
+};
+
 /// Nemotron 3.5 Super (`enable_thinking` + `medium_effort: bool`).
 pub const NEMOTRON_35_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "nemotron35",
@@ -293,20 +309,29 @@ pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
 };
 
 /// Resolves the authoritative [`ChatProtocol`] for any canonical `enginesrv` family identifier.
+/// For a starter that serves more than one model of its lineage this is the first of
+/// [`protocols_for_family`]; the starter binds the checkpoint's own.
 pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
+    protocols_for_family(family).first().copied()
+}
+
+/// Every [`ChatProtocol`] a started engine of `family` may have bound: one, except for a starter
+/// that serves more than one model of its lineage (the Qwen next shape: Flash-Next and Qwen4),
+/// where the starter binds the protocol of the checkpoint it loaded.
+pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
     match family {
-        "qwen3_6_35b_a3b" | "qwen3_8_27b_dense" | "sensenova" => Some(QWEN_PROTOCOL),
-        "qwen3_8_flash_next" => Some(FLASH_NEXT_PROTOCOL),
-        "nemotron35" => Some(NEMOTRON_35_PROTOCOL),
-        "raon1" => Some(RAON1_PROTOCOL),
-        "minicpm5" => Some(MINICPM5_PROTOCOL),
-        "flint" => Some(FLINT_PROTOCOL),
-        "gemma4" => Some(GEMMA4_PROTOCOL),
-        "inkling2_mini" => Some(INKLING_MINI_PROTOCOL),
-        "inkling2_loop" => Some(INKLING_LOOP_PROTOCOL),
-        "mellum2_1" => Some(MELLUM_PROTOCOL),
-        "fake" => Some(ChatProtocol::GENERIC),
-        _ => None,
+        "qwen3_6_35b_a3b" | "qwen3_8_27b_dense" | "sensenova" => &[QWEN_PROTOCOL],
+        "qwen3_8_flash_next" => &[FLASH_NEXT_PROTOCOL, QWEN4_PROTOCOL],
+        "nemotron35" => &[NEMOTRON_35_PROTOCOL],
+        "raon1" => &[RAON1_PROTOCOL],
+        "minicpm5" => &[MINICPM5_PROTOCOL],
+        "flint" => &[FLINT_PROTOCOL],
+        "gemma4" => &[GEMMA4_PROTOCOL],
+        "inkling2_mini" => &[INKLING_MINI_PROTOCOL],
+        "inkling2_loop" => &[INKLING_LOOP_PROTOCOL],
+        "mellum2_1" => &[MELLUM_PROTOCOL],
+        "fake" => &[ChatProtocol::GENERIC],
+        _ => &[],
     }
 }
 

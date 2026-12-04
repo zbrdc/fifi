@@ -20,6 +20,18 @@ use crate::family::qwen::flash_next::load::Dims;
 use crate::family::spec::{
     AttentionKind, FamilySpec, QWEN_FAMILY, QWEN_VARIANTS, QWEN3_6_35B_A3B, QWEN3_8_FLASH_NEXT,
 };
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+use crate::{
+    family::{
+        FLASH_NEXT_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL,
+        spec::{QWEN3_8_27B_DENSE, QWEN4_35B_A3B},
+    },
+    tokenizer::ChatProtocol,
+};
 
 /// The two execution shapes of the lineage: which executor serves a model and which readers
 /// its loader has.
@@ -96,6 +108,60 @@ fn by_dims(dims: &Dims, shape: Shape) -> Result<&'static FamilySpec, EngError> {
         "family {QWEN_FAMILY}: geometry {} matches no model of the family ({report})",
         dims.describe()
     )))
+}
+
+/// The chat protocol of a model of the lineage.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+pub(crate) fn protocol_of(spec: &FamilySpec) -> ChatProtocol {
+    let name = spec.name;
+    if name == QWEN3_6_35B_A3B.name || name == QWEN3_8_27B_DENSE.name {
+        QWEN_PROTOCOL
+    } else if name == QWEN3_8_FLASH_NEXT.name {
+        FLASH_NEXT_PROTOCOL
+    } else if name == QWEN4_35B_A3B.name {
+        QWEN4_PROTOCOL
+    } else {
+        unreachable!("a spec of {QWEN_FAMILY} has a protocol: {name}")
+    }
+}
+
+/// The protocol of the next-shape model a `config.json` declares. Geometry alone: a starter that
+/// has already taken its weights (a pack, a GGUF) is bound from what the checkpoint declares of
+/// itself, not from an inventory it may not keep in the stock layout.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+pub(crate) fn protocol_of_config(config: &[u8]) -> Result<ChatProtocol, EngError> {
+    Ok(protocol_of(by_dims(&Dims::read(config)?, Shape::Next)?))
+}
+
+/// The protocol of the next-shape model a GGUF's declared geometry identifies.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+pub(in crate::family::qwen) fn protocol_of_dims(dims: &Dims) -> Result<ChatProtocol, EngError> {
+    Ok(protocol_of(by_dims(dims, Shape::Next)?))
+}
+
+/// The protocol of the next-shape model a checkpoint directory declares in its `config.json`.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+pub(crate) fn protocol_of_dir(dir: &Path) -> Result<ChatProtocol, EngError> {
+    let path = dir.join("config.json");
+    let config = std::fs::read(&path)
+        .map_err(|error| EngError::Checkpoint(format!("{}: {error}", path.display())))?;
+    protocol_of_config(&config)
 }
 
 /// The model of a weights directory: by `config.json` `model_type`, else by the metadata of its
@@ -768,5 +834,36 @@ mod tests {
             [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
             "QSA layer indices"
         );
+    }
+
+    #[test]
+    fn a_model_names_its_protocol_and_the_next_shape_binds_it_from_the_checkpoint_alone() {
+        // The protocol is the model's, read from what the checkpoint declares of itself: the
+        // next shape's starter serves Flash-Next and Qwen4, and a pack or a GGUF keeps no
+        // inventory to check, so geometry alone binds it.
+        assert_eq!(protocol_of(&QWEN3_6_35B_A3B).name, "qwen");
+        assert_eq!(protocol_of(&QWEN3_8_27B_DENSE).name, "qwen");
+        for (config, name) in [
+            (FLASH_NEXT_CONFIG, "qwen_flash_next"),
+            (QWEN4_CONFIG, "qwen4"),
+        ] {
+            assert_eq!(protocol_of_config(config.as_bytes()).unwrap().name, name);
+            assert_eq!(protocol_of_dims(&dims(config)).unwrap().name, name);
+            assert_eq!(
+                protocol_of_dir(config_dir(config).path()).unwrap().name,
+                name
+            );
+        }
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let text = protocol_of_dir(elsewhere.path())
+            .expect_err("no config.json")
+            .describe();
+        assert!(text.contains("config.json"), "{text}");
+        let mut other: Value = serde_json::from_str(QWEN4_CONFIG).expect("json");
+        other["text_config"]["hidden_size"] = Value::from(2049);
+        let text = protocol_of_config(other.to_string().as_bytes())
+            .expect_err("the geometry of neither model")
+            .describe();
+        assert!(text.contains("matches no model"), "{text}");
     }
 }

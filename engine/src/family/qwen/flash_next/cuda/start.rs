@@ -60,7 +60,6 @@ use crate::family::expert_bank::{
 use crate::{
     EngError,
     family::{
-        FLASH_NEXT_PROTOCOL,
         device_budget::KvPlan,
         exl3::source::PackReader,
         exl3_pack::layer_name,
@@ -193,7 +192,8 @@ pub(in super::super) fn start(
     })?;
     let pin = tokenizer_pin(&manifest, settings.tokenizer_vocab_size)?;
     let identity = pack_identity(&settings.artifact, &pin)?;
-    let bundle = TokenizerBundle::load_for(&settings.tokenizer_dir, &pin, FLASH_NEXT_PROTOCOL)?;
+    let protocol = crate::family::qwen::identity::protocol_of_dir(&settings.artifact)?;
+    let bundle = TokenizerBundle::load_for(&settings.tokenizer_dir, &pin, protocol)?;
     let rules = CudaRules {
         eos: Arc::from(bundle.eos_token_ids()),
         sampler_vocab: usize::try_from(bundle.vocab_size())
