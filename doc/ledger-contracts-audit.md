@@ -237,3 +237,83 @@ resolved on its own before any run there. The roadmap stands: hierarchical VRAM,
 NVMe residency, the VirtualExpertPool, shared immutable weight caching under Honeycomb, with
 independent model state and measured transition costs for ARC (sections 9 to 11). No default
 changes; the GitHub origin stays on HOLD.
+
+## 14. Allocation-site credit (2026-12-04 14:05Z): the resident-set shortcut refused, the first hook placement refused, the credit without a site
+
+**A first credit, refused by the device.** A first slice credited the owner's anonymous resident
+growth (`RssAnon` since the window opened, capped at the need) in place of a report from the
+allocation. Under that binary (`2aba7ccc7029fe78`, lease `ledger-credit-gates`,
+`logs-gates/credit-device.log`, rc 0) the simultaneous gate held: at 10822 MiB (10.57 GiB)
+exactly one of two triggers was admitted (pid 1619125 published under the lock and answered 200;
+the other was refused by the ledger alone: `needs 2534408192 bytes plus 8589934592 bytes for
+the OS floor and 2265128960 bytes promised to other loading engines`), the promise stood 4.773 s,
+and the binary's own release line named the trigger: `pid 1619125 withdrew its promise of
+2534408192 bytes (443654144 materialized, 0 on the device) (the engine thread's load ended, on
+return or on unwind)`. The published figure, though, was 2265128960 bytes, the need less
+269279232: the owner's growth before its admission was its weights read into host memory, not
+the state, so the promise under-reserved bytes the state had not materialized, and a second
+process admitted against them would have been admitted into the owner's allocation. The second
+run (hog-11.5, window gate 12605 MiB, 12.31 GiB) never reached the second check: the front's
+state check saw 10859282432 bytes (10.11 GiB) with no promise in existence and refused, after
+2358018048 bytes had left `MemAvailable` between the gate and the check, so the credit's effect
+on a second check was not measured.
+
+**The contract, as section 13 wrote it.** `HostLedger::materialized(bytes, label)` reports,
+from beside the allocation that materializes them, the bytes of its need an owner has taken: it
+keeps the largest figure reported inside the window, capped at the need, for the owner's later
+checks (`own_materialized_bytes`, read by `HostFacts::admit_within`), and republishes the promise
+file with the smaller outstanding figure under the ledger lock. A load that reports nothing keeps
+its full promise until its window closes. The resident-set reader is removed.
+
+**The first placement, refused by the device (`d7527b4912`, binary `f75fe080989e4624`).** The
+hook was placed in Inkling's `host_prefill_plan`, after `state_bytes` and before
+`planned::admit_host_state`, on the reading that the opened `CpuForward` already held the state.
+Container gates on that commit: clippy with `native-cuda` rc 0 (14:16:13Z) and the release build
+rc 0 (14:18:04Z), `logs-gates/credit2-ctr.log`. Under that binary the simultaneous gate failed
+three times (`logs-gates/credit-device5.log`, `credit-device6.log`): at a 11090 MiB gate (the
+holder froze at 11101 MiB and stayed there) both triggers were admitted and became ready
+(`credit-simul-t10e`), both were admitted again under `credit-simul-t11.5c`, and the hog run
+`credit-hog-t12d` admitted its second front inside the first's window; the available bottomed at
+7967 MiB in `t10e`, 225 MiB under the floor (wa: 8192 − 7967). The cause is the placement:
+`admit_host_state` is the state's only admission (every refusal in the front logs precedes the
+`CUDA projections` stage, and `engine_announce.rs` holds no other site with that label), and the
+hook ran before it, so each front's first admission was credited bytes still free: at 10244 MiB
+the bare spare is 2052 MiB (refused) and 4469 MiB with the credit (admitted; wa:
+10244 − 8192 + 2534408192/1048576). Two states from that gate leave 6256 MiB before any other
+consumption (wa: 11090 − 2 × 2534408192/1048576). A fourth lease (`credit-device6.log`, 48 s
+settle) was refused by its own gate, the available falling from 10126 MiB at the freeze to 7710 MiB
+by the gate (other lanes' memory), and triggered nothing.
+
+**The finding.** The Inkling text state is lazy: `CpuForward::open` starts with
+`features: Vec::new()` and the KV capacity grows through `ensure_progressive_kv_capacity` as rows
+are processed, after the load window closes (`sched/worker.rs`: `engine_thread_ends` at the load's
+end; the release line precedes the warm turn's kernel lines in every front log). No allocation of
+the admitted need falls inside the window, so the credit has no admission to serve there. The
+available memory during a load is moved by the upload's staging: in the pre-credit run
+`simul-t12.3`, where both fronts were admitted because the available stood above the two-front
+figure at their checks (pids 464377 and 464381 at 12391 and 12455 MiB), it went 13404, 12107,
+14626, 11347 MiB in about eight seconds.
+
+**The disposition (`fc0f4fe48b`).** The hook is withdrawn from the load plan, so the only
+admission keeps its bare check. The ledger-side credit and its three tests stay under an
+unreferenced reason (`#[allow(dead_code, reason = ...)]` on `materialized`): armed, unexercised on
+every path. C5's device item closes as not applicable as specified. Two ways to give the credit a
+site are recorded for a later slice: allocate the admitted state eagerly inside the window (the
+reservation and the materialization then coincide, at the cost of the context's bytes up front on
+every load), or keep the window open over the state's growth and report each growth step (a
+report in `ensure_progressive_kv_capacity` and at the features push, under a lifetime longer than
+the load).
+
+**The regression check on `fc0f4fe48b` (binary `c3ef6a08dc8aac29`).** Host gates on the tip: fmt
+ clean, clippy rc 0 (15:01:58Z), the ledger tests 232 passed, 0 failed, 2 ignored (15:02:53Z),
+`logs-gates/credit-host-gates-7.log`; container gates: clippy with `native-cuda` rc 0 (15:03:23Z),
+release rc 0 (15:05:20Z), `logs-gates/credit3-ctr.log`. Lease `ledger-credit-withdrawn`
+(`logs-gates/credit-device7.log`, rc 0, 15:11:34Z to 15:12:49Z), case `simul-10g`
+(`logs-gates/credit-simul-t10g/`): the window opened at 12004 MiB (15:12:38.61Z, three in-window
+samples); pid 2683121 published 2534408192 bytes at 15:12:39.845Z, and the other front was refused
+at 15:12:41.92Z by the ledger alone, `needs 2534408192 bytes plus 8589934592 bytes for the OS
+floor and 2534408192 bytes promised to other loading engines. Available host/cgroup budget:
+12608479232 bytes` (12024.38 MiB; bare spare 3832.38 MiB, spare under the promise 1415.38 MiB
+against 2417 MiB needed; wa), status 503. The promise stood to 15:12:44.274Z and was withdrawn at
+the load's end with `0 materialized, 0 on the device`; no race process was left. The admitted
+front's readiness was not measured: this case ends at the refused front's outcome and cleans up.
