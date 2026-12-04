@@ -453,7 +453,7 @@ impl ResidencyManager {
                     SlotPhase::Draining => {
                         ("busy", "draining", true, slot.spec.context_limit, None)
                     }
-                    SlotPhase::Resident(worker) => {
+                    SlotPhase::Resident(worker) if worker.is_alive() => {
                         resident_engine = Some(slot.spec.id.clone());
                         let state = if slot.inflight > 0 { "busy" } else { "ready" };
                         (
@@ -464,6 +464,15 @@ impl ResidencyManager {
                             None,
                         )
                     }
+                    // A worker that ended on its own (a native failure of its engine) stays in
+                    // this slot until a request replaces it; the row says so meanwhile.
+                    SlotPhase::Resident(_) => (
+                        "error",
+                        "failed",
+                        false,
+                        slot.spec.context_limit,
+                        Some("the worker process ended; the next request replaces it".to_string()),
+                    ),
                     SlotPhase::Failed(msg) => (
                         "error",
                         "failed",
@@ -1382,6 +1391,74 @@ mod tests {
         .expect("write bad config");
         let err = Config::from_file(&bad_path).expect_err("max_resident=2 refused");
         assert!(err.to_string().contains("max_resident must be 1"), "{err}");
+    }
+
+    /// A resident whose worker process ended on its own (its engine failed natively and the
+    /// supervised worker exited) is reported failed until a request replaces it, instead of
+    /// `ready` from the slot phase alone.
+    #[test]
+    fn a_resident_whose_worker_ended_is_reported_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("coord.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 1 },
+              "engines": [
+                {"id": "a", "family": "fake", "model": "a", "model_dir": "/tmp/a",
+                 "tokenizer_dir": "/tmp/t", "context_limit": 1024}
+              ]
+            }"#,
+        )
+        .expect("write the coordinator config");
+        let config = Config::from_file(&cfg_path).expect("load the coordinator config");
+        let policy = config.residency.clone().expect("residency policy");
+        let manager = ResidencyManager::from_config_with(&config, policy, None, Arc::new(|| None))
+            .expect("create the residency manager");
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .expect("start the stand-in worker");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().expect("try_wait").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in worker did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let worker = LiveWorker {
+            id: "a".to_string(),
+            model: "a".to_string(),
+            addr: "127.0.0.1:9".to_string(),
+            key: String::new(),
+            context_limit: None,
+            degradation: None,
+            child: Mutex::new(Some(child)),
+            config_path: PathBuf::new(),
+            drain_outcome: Arc::new(Mutex::new(None)),
+        };
+        manager.inner.lock().unwrap_or_else(poison).slots[0].phase =
+            SlotPhase::Resident(Arc::new(worker));
+
+        let (rows, summary) = manager.snapshot();
+
+        assert_eq!(
+            (rows[0].state, rows[0].residency_state, rows[0].resident),
+            ("error", "failed", false)
+        );
+        assert!(
+            rows[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("the worker process ended"),
+            "{}",
+            rows[0].error.as_deref().unwrap_or_default()
+        );
+        assert_eq!(summary.resident_engine, None);
     }
 
     fn python3_available() -> bool {
