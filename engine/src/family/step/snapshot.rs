@@ -243,6 +243,10 @@ impl SnapshotShape {
     }
 
     /// The same shape realized by `recurrence` (the stock walk unless set by the family).
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(dead_code, reason = "set by CUDA families")
+    )]
     pub(crate) fn with_recurrence(mut self, recurrence: RecurrenceDescriptor) -> Self {
         self.recurrence = recurrence;
         self

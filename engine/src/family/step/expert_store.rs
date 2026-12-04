@@ -737,6 +737,33 @@ fn fill_unused_slots_for_row(row_slot_ids: &mut [i32], slots: usize) -> Result<(
     Ok(())
 }
 
+/// Routed visits grouped by expert-stack names: `visit_to_entry[v]` indexes `entries` for
+/// every visit reading the same gate/up/down stacks (the passes of a looped layer share one
+/// entry) and is `None` for dense visits; `entries` lists each distinct triple once, in
+/// first-visit order.
+pub(crate) fn routed_visit_entries(layers: &[Layer]) -> (Vec<Option<usize>>, Vec<[String; 3]>) {
+    let mut by_stacks = BTreeMap::new();
+    let mut entries: Vec<[String; 3]> = Vec::new();
+    let mut visit_to_entry = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let Forward::Routed(names) = &layer.forward else {
+            visit_to_entry.push(None);
+            continue;
+        };
+        let index = match by_stacks.get(&names.stacks) {
+            Some(&index) => index,
+            None => {
+                let index = entries.len();
+                by_stacks.insert(names.stacks.clone(), index);
+                entries.push(names.stacks.clone());
+                index
+            }
+        };
+        visit_to_entry.push(Some(index));
+    }
+    (visit_to_entry, entries)
+}
+
 impl CompactedExpertStore {
     /// Uploads all routed expert stacks from `gguf` into [`LayerResidency::Full`] and arms the
     /// cost-bounded [`MoeEvictController`]. Allocates zero cold-staging banks and spawns zero
@@ -790,18 +817,14 @@ impl CompactedExpertStore {
         let mut layers = Vec::new();
         let mut layer_expert_bytes = Vec::new();
         let mut widest_expert_bytes = 0u64;
-        for layer in model_layers {
-            let Forward::Routed(names) = &layer.forward else {
-                continue;
-            };
-            let [gate_name, up_name, down_name] = &names.stacks;
-            let gate_t = gguf.header().tensor(gate_name).ok_or_else(|| {
+        for [gate_name, up_name, down_name] in routed_visit_entries(model_layers).1 {
+            let gate_t = gguf.header().tensor(&gate_name).ok_or_else(|| {
                 EngError::Checkpoint(format!("expert_store: missing {gate_name}"))
             })?;
-            let up_t = gguf.header().tensor(up_name).ok_or_else(|| {
+            let up_t = gguf.header().tensor(&up_name).ok_or_else(|| {
                 EngError::Checkpoint(format!("expert_store: missing {up_name}"))
             })?;
-            let down_t = gguf.header().tensor(down_name).ok_or_else(|| {
+            let down_t = gguf.header().tensor(&down_name).ok_or_else(|| {
                 EngError::Checkpoint(format!("expert_store: missing {down_name}"))
             })?;
             let quant = [gate_t.ggml_type(), up_t.ggml_type(), down_t.ggml_type()];
@@ -812,9 +835,9 @@ impl CompactedExpertStore {
                 quant,
             };
             let slice_bytes = geometry.slice_bytes()?;
-            let gate_w = upload_full_stack(ctx, &gguf, gate_name, dims.inner, dims.hidden, dims.experts)?;
-            let up_w = upload_full_stack(ctx, &gguf, up_name, dims.inner, dims.hidden, dims.experts)?;
-            let down_w = upload_full_stack(ctx, &gguf, down_name, dims.hidden, dims.inner, dims.experts)?;
+            let gate_w = upload_full_stack(ctx, &gguf, &gate_name, dims.inner, dims.hidden, dims.experts)?;
+            let up_w = upload_full_stack(ctx, &gguf, &up_name, dims.inner, dims.hidden, dims.experts)?;
+            let down_w = upload_full_stack(ctx, &gguf, &down_name, dims.hidden, dims.inner, dims.experts)?;
             let single_file = gguf.files().len() == 1;
             let file_abs_offsets = if single_file {
                 [
@@ -3467,6 +3490,40 @@ mod tests {
     use crate::family::step::replay::Replay;
     use crate::kernels::cuda::device_present;
     use crate::weights::GgufLimits;
+
+    #[test]
+    fn routed_visits_reading_the_same_stacks_share_one_entry() {
+        let routed = |block: usize| {
+            let name = |suffix: &str| format!("blk.{block}.{suffix}");
+            Layer {
+                norms: [None, None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary { stem: name("") },
+                    slot: 0,
+                },
+                forward: Forward::Routed(Names {
+                    router: name("ffn_gate_inp.weight"),
+                    rule: moe::Router::SoftmaxOnly,
+                    stacks: [
+                        name("ffn_gate_exps.weight"),
+                        name("ffn_up_exps.weight"),
+                        name("ffn_down_exps.weight"),
+                    ],
+                    shared: [
+                        name("ffn_gate_shexp.weight"),
+                        name("ffn_up_shexp.weight"),
+                        name("ffn_down_shexp.weight"),
+                    ],
+                }),
+            }
+        };
+        let (map, entries) = routed_visit_entries(&[routed(0), routed(1), routed(0)]);
+        assert_eq!(map, [Some(0), Some(1), Some(0)]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0][0], "blk.0.ffn_gate_exps.weight");
+        assert_eq!(entries[1][2], "blk.1.ffn_down_exps.weight");
+    }
 
     fn random_q4k_weight(rows: usize, k: usize, seed: &mut u64) -> Vec<u8> {
         let blocks = (rows * k) / 256;

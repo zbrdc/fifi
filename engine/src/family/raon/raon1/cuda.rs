@@ -2017,11 +2017,54 @@ impl Raon1Device {
             |visits| state_bytes(visits).ok(),
         )
     }
+
+    /// The loaded device's loop account for qualification runs: the visit report, the bytes
+    /// the context reports as resident, and the visit-derived admission figures.
+    #[cfg(test)]
+    pub(crate) fn loop_account(&self) -> Option<serde_json::Value> {
+        let report = self.layer_visit_report()?;
+        let memory = self.ctx.memory_info().ok()?;
+        Some(serde_json::json!({
+            "passes": report.passes,
+            "core_layers": report.core_layers,
+            "physical_layers": report.physical_layers,
+            "logical_visits": report.logical_visits,
+            "replay_visits": report.replay_visits,
+            "replay_state_bytes": report.replay_state_bytes,
+            "cells": self.cells(),
+            "resident_bytes": memory.total - memory.free,
+            "device_total_bytes": memory.total,
+            "state_bytes": state_bytes(&self.layers).ok()?,
+            "kv_bytes_per_position": kv_bytes_per_position(&self.layers),
+        }))
+    }
+
+    /// `(block, delta slot)` of every delta visit, in visit order: a looped block appears once
+    /// per pass with its own slot.
+    #[cfg(test)]
+    pub(crate) fn delta_slots(&self) -> Vec<(usize, usize)> {
+        self.layers
+            .iter()
+            .filter_map(|layer| match &layer.mixer {
+                Mixer::Delta { names, slot } => Some((block_of(&names.conv), *slot)),
+                Mixer::Attend { .. } => None,
+            })
+            .collect()
+    }
 }
 
 /// The per-visit state layout of `layers`, derived by the shared step tree from the layer
 /// descriptors: one attention visit per `Attend` visit (a single F16 MLA latent plane) and one
 /// recurrent slot per `Delta` visit, so every pass over the core carries its own state.
+/// The block index of a `blk.{n}....` tensor name.
+#[cfg(test)]
+fn block_of(name: &str) -> usize {
+    name.strip_prefix("blk.")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|block| block.parse().ok())
+        .unwrap_or(usize::MAX)
+}
+
 fn state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
     StepStateLayout::from_step_layers(
         cells,
@@ -2183,6 +2226,26 @@ mod tests {
         for refused in ["", "0", "3", "two"] {
             assert!(parse_loop_passes(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn looped_passes_share_one_expert_entry_per_layer() {
+        use crate::family::step::expert_store::routed_visit_entries;
+        // The second pass reads the same expert stacks: no second upload, no second entry.
+        let (stock, stock_entries) = routed_visit_entries(&visit_layers(1));
+        let (looped, looped_entries) = routed_visit_entries(&visit_layers(2));
+        // 25 physical layers, 11 of them in the looped core: 25 and 36 visits, 24 routed entries.
+        assert_eq!(stock.len(), 25);
+        assert_eq!(looped.len(), 36);
+        assert_eq!(looped_entries, stock_entries);
+        assert_eq!(stock_entries.len(), 24);
+        assert_eq!(looped[12], looped[23]);
+        assert_ne!(looped[12], looped[13]);
+        assert_eq!(looped[35], stock[24]);
+        let (map, routed, _) =
+            routed_visit_map_and_expert_bytes(&visit_layers(2), EXPERTS, |_| Ok(1)).unwrap();
+        assert_eq!(routed, stock_entries.len());
+        assert_eq!(map, looped);
     }
 
     #[test]

@@ -3962,3 +3962,193 @@ fn raon1_measure_nvme_cost_gate_short_medium_long() {
             .expect("write raon cost gate json");
     }
 }
+
+/// Records the loaded device's loop account (visits, replay bytes, resident bytes, admission
+/// figures) to `FIFI_RAON_LOOP_ACCOUNT_OUT` when set, and pins it to the planned depth.
+/// Run once with `FIFI_RAON_LOOP_PASSES` unset and once with `=2`: the two records are the
+/// measured memory accounting (the T = 2 delta must be per-pass state plus attention rows,
+/// never weights).
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn looped_depth_reports_visits_state_and_resident_bytes() {
+    require_device("looped_depth_reports_visits_state_and_resident_bytes");
+    let path = model_path();
+    let device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let account = device.loop_account().expect("loop account");
+    let passes = account["passes"].as_u64().expect("passes");
+    assert!(matches!(passes, 1 | 2), "this build serves 1 and 2");
+    // 25 physical layers, the 11 of layers 12 to 22 visited once per pass.
+    assert_eq!(account["physical_layers"].as_u64(), Some(25));
+    assert_eq!(account["core_layers"].as_u64(), Some(11));
+    let visits = 25 + 11 * (passes - 1);
+    assert_eq!(account["logical_visits"].as_u64(), Some(visits));
+    assert_eq!(account["replay_visits"].as_u64(), Some(11 * (passes - 1)));
+    assert_eq!(
+        account["replay_state_bytes"].as_u64() == Some(0),
+        passes == 1,
+        "replay bytes come from the second pass only"
+    );
+    // One F16 MLA latent row (576 values) per attention visit per position: 7 attention
+    // visits at T = 1, two more per pass (layers 15 and 19 are in the core).
+    let kv = account["kv_bytes_per_position"]
+        .as_u64()
+        .expect("kv per position");
+    assert_eq!(kv, (2 * passes + 5) * 576 * 2);
+    let slots = device.delta_slots().len();
+    assert_eq!(slots, 18 + 9 * (passes as usize - 1));
+    eprintln!("loop account {account}");
+    if let Ok(out) = std::env::var("FIFI_RAON_LOOP_ACCOUNT_OUT") {
+        std::fs::write(
+            &out,
+            serde_json::to_string_pretty(&account).expect("account json"),
+        )
+        .expect("write raon loop account json");
+    }
+}
+
+/// Every pass over the core carries its own state: after a prefill, block 12's first- and
+/// second-pass delta records and convolution rings differ (aliased slots would be identical).
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn looped_passes_hold_independent_state() {
+    use crate::family::step::snapshot::PartKind;
+    require_device("looped_passes_hold_independent_state");
+    let path = model_path();
+    let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let passes = device.loop_account().expect("loop account")["passes"]
+        .as_u64()
+        .expect("passes") as usize;
+    let prompt = synthetic_tokens(48);
+    device.feed(&prompt, 0, HeadRows::None).expect("prefill");
+    let snap = device.export_snapshot(prompt.len()).expect("snapshot");
+    let parts = device
+        .snapshot_shape()
+        .parts(prompt.len())
+        .expect("shape parts");
+    let slots = device.delta_slots();
+    let total = slots.len();
+    assert_eq!(total, 18 + 9 * (passes - 1));
+    let start_of = |kind: PartKind| {
+        let mut offset = 0usize;
+        for part in &parts {
+            if part.kind == kind {
+                return offset;
+            }
+            offset += part.bytes;
+        }
+        panic!("no {kind:?} part in the Raon-1 snapshot")
+    };
+    let each_of = |kind: PartKind| {
+        let bytes = parts.iter().find(|p| p.kind == kind).expect("part").bytes;
+        assert_eq!(bytes % total, 0, "one region per delta visit: {kind:?}");
+        bytes / total
+    };
+    // The delta region of `slot` in a snapshot: the fixed parts come first, so the offset
+    // is the same for a snapshot of any length.
+    fn region<'a>(
+        snap: &'a crate::family::step::snapshot::StateSnapshot,
+        start: usize,
+        each: usize,
+    ) -> impl Fn(usize) -> Vec<u8> + 'a {
+        move |slot| snap.data[start + slot * each..start + (slot + 1) * each].to_vec()
+    }
+    let (record, ring) = (
+        region(&snap, start_of(PartKind::Record), each_of(PartKind::Record)),
+        region(&snap, start_of(PartKind::Ring), each_of(PartKind::Ring)),
+    );
+    let block_12: Vec<usize> = slots
+        .iter()
+        .filter(|(block, _)| *block == 12)
+        .map(|(_, slot)| *slot)
+        .collect();
+    assert_eq!(
+        block_12.len(),
+        passes,
+        "one delta slot per pass over block 12"
+    );
+    let first = record(block_12[0]);
+    eprintln!(
+        "delta slots {total}, block 12 slots {block_12:?}, record slot {} B, ring slot {} B",
+        first.len(),
+        ring(block_12[0]).len()
+    );
+    if let Some(&second) = block_12.get(1) {
+        assert_ne!(
+            first,
+            record(second),
+            "block 12's second pass needs its own record"
+        );
+        assert_ne!(
+            ring(block_12[0]),
+            ring(second),
+            "and its own convolution ring"
+        );
+    }
+    // The slots are live state: a further step moves block 12's first-pass record.
+    device
+        .feed(&[prompt[0]], prompt.len(), HeadRows::None)
+        .expect("decode");
+    let after = device.export_snapshot(prompt.len() + 1).expect("snapshot");
+    let moved = region(
+        &after,
+        start_of(PartKind::Record),
+        each_of(PartKind::Record),
+    );
+    assert_ne!(
+        first,
+        moved(block_12[0]),
+        "a decode step must advance the record"
+    );
+}
+
+/// Incremental decode correctness at the planned depth: a prefill split across two feeds
+/// reproduces the one-shot logits and the next decode step within the rule noise, with the
+/// same greedy pick.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn looped_depth_piecewise_prefill_and_decode_match_one_shot() {
+    require_device("looped_depth_piecewise_prefill_and_decode_match_one_shot");
+    let path = model_path();
+    let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let passes = device.loop_account().expect("loop account")["passes"]
+        .as_u64()
+        .expect("passes");
+    let tokens = synthetic_tokens(64);
+    let cut = 20;
+    let whole = device
+        .feed(&tokens, 0, HeadRows::Last)
+        .expect("one-shot prefill")
+        .remove(0);
+    let whole_step = device
+        .feed(&[tokens[0]], tokens.len(), HeadRows::Last)
+        .expect("one-shot decode")
+        .remove(0);
+    device.reset().expect("reset");
+    device
+        .feed(&tokens[..cut], 0, HeadRows::None)
+        .expect("first piece");
+    let split = device
+        .feed(&tokens[cut..], cut, HeadRows::Last)
+        .expect("second piece")
+        .remove(0);
+    let split_step = device
+        .feed(&[tokens[0]], tokens.len(), HeadRows::Last)
+        .expect("split decode")
+        .remove(0);
+    let (prefill_diff, decode_diff) = (
+        max_abs_diff(&whole, &split),
+        max_abs_diff(&whole_step, &split_step),
+    );
+    eprintln!(
+        "passes {passes}: piecewise prefill max|diff| {prefill_diff:.4}, decode {decode_diff:.4}"
+    );
+    // Twice the activation-rule gap measured on the fixture (1.67) bounds the chunk-shape noise.
+    assert!(prefill_diff <= 4.0, "piecewise prefill diff {prefill_diff}");
+    assert!(decode_diff <= 4.0, "piecewise decode diff {decode_diff}");
+    assert_eq!(top_k(&whole, 1), top_k(&split, 1), "greedy pick");
+    assert_eq!(
+        top_k(&whole_step, 1),
+        top_k(&split_step, 1),
+        "greedy pick after decode"
+    );
+}

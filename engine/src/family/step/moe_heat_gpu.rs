@@ -22,7 +22,8 @@ use crate::family::mem::moe_heat::{
     MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats, MoeHeatMode,
     MoeHeatReport, MoeHeatTracker, MonotonicCounterDiffer,
 };
-use crate::family::step::recipe::{Forward, Layer};
+use crate::family::step::expert_store::routed_visit_entries;
+use crate::family::step::recipe::Layer;
 use crate::kernels::cuda::resident::moe_heat_tally::{
     MAX_MOE_HEAT_TALLY_EXPERTS, MoeHeatTallyCall,
 };
@@ -367,27 +368,20 @@ impl GpuMoeHeatObserver {
     }
 }
 
-/// Maps trunk visit indices to dense routed-layer indices `[0..routed_count)` and computes the
-/// mean weight bytes per routed expert across all `Forward::Routed` visits (accurate for
-/// mixed-quant models).
+/// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)` — visits that read
+/// the same expert stacks (looped passes) share one entry — and computes the mean weight bytes
+/// per routed expert across the distinct `Forward::Routed` layers (accurate for mixed-quant
+/// models).
 pub(crate) fn routed_visit_map_and_expert_bytes(
     layers: &[Layer],
     experts_per_layer: usize,
     mut stack_bytes: impl FnMut(&str) -> Result<u64, EngError>,
 ) -> Result<(Vec<Option<usize>>, usize, u64), EngError> {
-    let mut visit_to_routed = Vec::with_capacity(layers.len());
-    let mut routed_count = 0usize;
+    let (visit_to_routed, entries) = routed_visit_entries(layers);
+    let routed_count = entries.len();
     let mut total_routed_bytes = 0u64;
-    for layer in layers {
-        if let Forward::Routed(names) = &layer.forward {
-            visit_to_routed.push(Some(routed_count));
-            routed_count += 1;
-            for stack in &names.stacks {
-                total_routed_bytes = total_routed_bytes.saturating_add(stack_bytes(stack)?);
-            }
-        } else {
-            visit_to_routed.push(None);
-        }
+    for stack in entries.iter().flatten() {
+        total_routed_bytes = total_routed_bytes.saturating_add(stack_bytes(stack)?);
     }
     let total_experts = (routed_count as u64)
         .saturating_mul(experts_per_layer as u64)
