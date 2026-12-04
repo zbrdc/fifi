@@ -9,7 +9,11 @@
 //! window without a second memory authority: it keeps no figure of the host. It keeps, per
 //! process, the largest host figure that process admitted inside its load window, and
 //! [`super::HostFacts::spare`] and [`super::HostFacts::payload_spare`] subtract the promises of
-//! the other live processes. Every admission caller (each family's load plan, the host store,
+//! the other live processes. Bytes of the need that an allocation materializes inside the
+//! window are reported by that allocation ([`HostLedger::materialized`]) and credited back to
+//! the owner's later checks, so each byte is counted once; no family reports any today (Inkling's
+//! text state grows after its window closes), so the credit is armed and unexercised. Every
+//! admission caller (each family's load plan, the host store,
 //! the KV disk parking, the tier plans, progressive residency) is coordinated through that one
 //! subtraction and through nothing else; a refusal inside another process's window names the
 //! promised bytes. The window covers the synchronous load up to the starter's return; an
@@ -249,12 +253,17 @@ impl HostLedger {
             .min(WINDOW_NEED.load(Ordering::SeqCst))
     }
 
-    /// Reports the bytes an allocation of the open window's need has materialized (pinned
-    /// state, host copies): the owner's later checks of that need count them as taken, and its
-    /// promise file carries the smaller outstanding figure. The resident set cannot stand in
-    /// for this figure: it also grows by the owner's reads of bytes that are not the need, and
-    /// crediting those would under-reserve the need's own allocation. Nothing changes outside
-    /// a window.
+    /// Reports the bytes an allocation of the open window's need has materialized: the owner's
+    /// later checks of that need count them as taken, and its promise file carries the smaller
+    /// outstanding figure. The report must follow the allocation: a report before it credits the
+    /// need's first admission with bytes still free (measured 2026-12-04: two Inkling loads
+    /// admitted where one fits). The resident set cannot stand in for this figure: it also
+    /// grows by the owner's reads of bytes that are not the need, and crediting those would
+    /// under-reserve the need's own allocation. Nothing changes outside a window.
+    #[allow(
+        dead_code,
+        reason = "no allocation of an admitted need falls inside a load window today; Inkling's text state grows after its window closes"
+    )]
     pub(crate) fn materialized(bytes: u64, what: &'static str) {
         if !Self::window_open() {
             return;

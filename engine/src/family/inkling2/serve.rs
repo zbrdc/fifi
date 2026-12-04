@@ -795,8 +795,6 @@ impl TextSettings {
             .host_state_bytes(device_only_kv)?
             .checked_mul(copies)
             .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
-        // The opened forward holds this state on the host: the ledger counts it as taken.
-        crate::family::mem::HostLedger::materialized(state_bytes, "Inkling text state");
         // The draft proposal finishes before the target opens its verification window.
         let verify_bytes = forward.window_workspace_bytes()?;
         let window_bytes = verify_bytes.max(draft_workspace);
