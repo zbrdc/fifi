@@ -317,3 +317,74 @@ floor and 2534408192 bytes promised to other loading engines. Available host/cgr
 against 2417 MiB needed; wa), status 503. The promise stood to 15:12:44.274Z and was withdrawn at
 the load's end with `0 materialized, 0 on the device`; no race process was left. The admitted
 front's readiness was not measured: this case ends at the refused front's outcome and cleans up.
+
+## 15. Rebase, the credit's scope, the two-outcome simultaneous test and the next increment (2026-12-04 20:00Z)
+
+**Rebase.** The branch is replayed onto canonical main `d4a4680072`, 11 commits past the base
+(Raon-1 looped depth, the walk's attention-slot mapping, three inventory regenerations). No Rust
+file of the branch overlaps them; the one shared document, the promotion ledger, merged clean
+(`git merge-tree` rc 0). Eight commits, diffstat unchanged (7 files, +586/−41), worktree clean.
+
+**The credit's scope (review).** The experiment and its evidence stay where they were made: the
+hook binary `f75fe080989e4624` and its three admitted-both races (`credit-simul-t10e`,
+`credit-simul-t11.5c`, `credit-hog-t12d`, `credit-device5.log`, `credit-device6.log`), the
+corrected binary `c3ef6a08dc8aac29` and its one-front race (`credit-simul-t10g`,
+`credit-device7.log`), the container logs `credit2-ctr.log` and `credit3-ctr.log`, all under the
+lane directory, and section 14 above. The ledger-side credit itself is compiled into test builds
+only: `HostLedger::materialized`, its state, its reader and the subtraction in `publish` and in
+`HostFacts::admit_within` are `cfg(test)`, the three tests keep the arithmetic pinned, and a
+production build carries the arithmetic the device qualified, the promise in full and no credit.
+The credit returns to production with its first production caller, the growth report below,
+behind its own measured gate; a hook placed before the allocation it credits is refused.
+
+**The two-outcome simultaneous test.** The simultaneous case of `two_load_race_small.sh` recorded
+the refused front's outcome and cleaned up, so the admitted front's readiness was not measured.
+It now records both: when A is refused, B is polled to ready or to its error, and the receipt
+carries `simultaneous`, `a_refusal_named_the_promise`, `b_ready_at`, `admitted_front` and
+`both_outcomes_verified` (one front ready, the other's refusal naming the ledger's promise). The
+lease case `simul-10h` runs it on the rebased binary; its result follows below.
+
+**The two-outcome race on the rebased tip (binary `02fe563511deba81`, lease `ledger-simul-10h`,
+`credit-device8.log`, rc 0, 20:01:58Z to 20:03:19Z, case `simul-10h`).** Gates on the scoped tree:
+host clippy rc 0 and the `family::mem` tests 233 passed, 0 failed, 2 ignored
+(`credit-host-gates-8.log`); container clippy with `native-cuda` rc 0 (20:00:10Z) and release
+rc 0 (20:01:39Z), `credit4-ctr.log`. The window opened at 11347 MiB (20:03:00.43Z, three
+in-window samples); pid 330272, B's worker, published 2534408192 bytes at 20:03:01.59Z; A was
+refused 2.10 s later (20:03:03.68Z, status 503) by the ledger alone, `needs 2534408192 bytes plus
+8589934592 bytes for the OS floor and 2534408192 bytes promised to other loading engines.
+Available host/cgroup budget: 11474341888 bytes` (10942.79 MiB; bare spare 2750.79 MiB, 333.79 MiB
+under the promise against 2417 MiB needed; the available had fallen 404.21 MiB since the gate;
+wa). The promise stood 6.56 s and was withdrawn at the load's end with `0 materialized, 0 on
+the device`, the production figure. B reached ready at 20:03:09.95Z, 1.81 s after the withdrawal
+and 9.52 s after the gate, and its trigger answered 200. The receipt
+(`credit-simul-t10h/receipt.json`) reads `simultaneous: true`, `admitted_front: B`,
+`a_refusal_named_the_promise: 1`, `both_outcomes_verified: true`, 0 leftover processes. The
+simultaneous gate is measured with both outcomes.
+
+**The next increment: allocation accounting over growth (direction).**
+- Contracts: progressive state growth is accounted through the ones in the tree. Every host
+  admission reads `HostFacts` (the ledger's subtraction is the one authority), every cost
+  prediction goes through `ResourceCostEstimator` and `MemoryHeadroomInput`
+  (`family/mem/resource_cost.rs`), and no second manager is introduced.
+- Lifetime: a commitment outlives the load window while the owner's growth allocations are
+  outstanding. The window stays open over the growth, or the load promise is transferred into a
+  growth commitment (by transfer, not add and remove); the owner's liveness releases it (the
+  stale-file rule of the existing ledger).
+- Reports: each growth allocation (`ensure_progressive_kv_capacity`, the features push) reports
+  after it has taken its bytes. Only verified materialized bytes are credited; a cancelled or
+  failed growth releases its own reservation (ownership survives cancellation); the promise file's
+  outstanding figure is the need less the materialized bytes, so each byte is counted once.
+- Coordination: progressive KV (Inkling `cpu_forward.rs:1578`) is the first caller; LoopArena
+  (planned, `docs/plans/raon1-looped-depth.md`) grows per-pass state under the same window rule;
+  the VirtualExpertPool (planned, section 11) reports expert-cache growth as a materialization of
+  its admitted need; Honeycomb (`sched/honeycomb_sim.rs`, `family/pooled_sessions.rs`,
+  `family/session_park.rs`) keeps pooled and parked session state as retained-session
+  commitments outside any load window (S4); hierarchical residency (`ResidencyManager`,
+  `server/residency.rs:308`; `TierPlan`, `family/mem/moe_context.rs:453`) moves bytes between
+  the host and device figures by transfer.
+- Reference implementations: Qwen4 (`family/qwen`) and MiniCPM5 (the sibling lane
+  `task/minicpm5-slice1`, tip `4a42cc185b`, not on this main) route every host admission and
+  every growth report through these contracts; a family-specific admission is a deviation under
+  the rule of 2026-12-01.
+- Gates: unit tests for ownership, cancellation and single counting; a device race of a second
+  front against a growing first; default-off throughout.
