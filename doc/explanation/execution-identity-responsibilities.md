@@ -171,27 +171,28 @@ pub struct PlanDecision {
 
 ## 7. Kernel-variant record (shared with the MiniCPM5 lane)
 
-Geometry dispatch (which `D`/`G` kernel runs) stays in the shared kernel and is a static decision (`source = Verdict`). Measured selection between alternatives of one shape class belongs to this lane. The record is the evidence a decision cites:
+The decision `attn_decode.geometry` is which form runs for a shape class; it stays in the shared kernel and is static today (`source = Verdict`). Measured selection between the forms of one shape class belongs to this lane (R5). The record is the evidence a decision cites:
 
 ```json
 {
   "schema": "fifi.kernel-variant-record.v1",
   "decision": "attn_decode.geometry",
-  "variant": { "kernel": "attn_decode", "template_args": { "D": 128, "G": 16 }, "dispatch": "geometry" },
+  "variant": { "kernel": "attn_decode", "template_args": { "D": 128, "G": 16 }, "dispatch": "single-group" },
   "shape_class": { "model": "minicpm5", "q_heads": 32, "kv_heads": 2, "head_dim": 128,
-                   "kv_format": "int8-g32", "ctx_bucket": 4096 },
+                   "kv_format": "fp16", "ctx_bucket": 4096 },
   "device": { "uuid": "...", "cc": "8.6", "sm_count": 82, "driver": "...", "cuda_runtime": "..." },
   "build": { "commit": "...", "dirty": false },
-  "measured": { "registers": 0, "spill_bytes": 0, "occupancy_blocks": 0, "dram_bytes_per_token": 0,
-                "us_per_step": 0.0, "repeats": 0, "spread_pct": 0.0 },
+  "measured": { "registers": 0, "reg_spill_bytes": 0, "occupancy_blocks": 0, "dram_bytes_per_token": 0,
+                "us_per_launch": 0.0, "repeats": 0, "spread_pct": 0.0 },
   "numerics": { "class": "BitIdentical", "reference": "split-head-group", "bound": null },
   "vram_bytes": 0
 }
 ```
 
 - `shape_class` carries no live batch size and no position. `numerics.reference` names the alternative it was compared against; `bound` is the tolerance when the class is `Tolerance`.
+- `variant.dispatch` names the form (`single-group`, `split-head-group`). `shape_class.kv_format` is an open vocabulary naming what the measured path reads. `measured.reg_spill_bytes` is register spill, because in fifi `spill_bytes` is KV rows spilled to NVMe (`family/session_park.rs:4097`). `measured.us_per_launch` is one launch of the variant on one layer for one token, never a model-level figure.
 - Until R1 lands, a record is a file in the measuring lane's qualification receipts, in the `run_identity` shape the Flint gate already validates. After R1 it is cited by a `PlanDecision` with `source = Measured`.
-- **Coordination state**: the MiniCPM5 branch (`b931c78894`) has no `KernelVariant`, `VariantRecord` or equivalent vocabulary, so no conflicting representation exists yet. The shape was sent to that lane on 2026-12-04 21:27Z as a reply to its own message (`01a242df-2a81-78c4-a729-67660c0de862`), asking it to name any field conflict; there is no answer yet, and until it answers neither lane should fix a record type in code.
+- **Coordination state**: the MiniCPM5 lane answered on 2026-12-04 (`01a242f6-7273-774a-a554-bbeb862162a2`): no field-name conflict with anything it has written, and it fixes no record type in code before this answer. Four changes from that answer are in the record above: `kv_format` is an open vocabulary (its resident decode reads the `fp16` cache that `attn_prep` writes; `int8-g32` is the chunked-prefill handoff), `spill_bytes` became `reg_spill_bytes`, `us_per_step` became `us_per_launch`, and `dispatch` names the form. Its records stay in its qualification receipts until R5 cites them from a `PlanDecision` with `source = Measured`.
 
 ## 8. Compatibility matrix
 
