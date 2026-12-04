@@ -48,12 +48,17 @@ pub(crate) struct Names {
 }
 
 /// How a sigmoid router rounds its scores and scales its kept weights.
+#[derive(Clone, Copy)]
 pub(crate) enum SigmoidRule {
     /// The kernel's own f32 sigmoid, ties by expert index; the weights are the kept scores
     /// over their sum. The profile Raon-1 serves with.
     Device,
     /// Scores rounded as the Rust host rounds them, ties like `total_cmp`; a weight is `scale`
     /// times its score over the greater of the kept sum and `floor`.
+    #[expect(
+        dead_code,
+        reason = "constructed by the Metal tests; no CUDA profile serves it yet"
+    )]
     Host { floor: f32, scale: f32 },
 }
 
@@ -86,7 +91,7 @@ impl Router {
     /// The f32 tensor the rule reads beside the router matrix.
     pub(crate) fn side(&self) -> &str {
         match self {
-            Self::Sigmoid { bias } => bias,
+            Self::Sigmoid { bias, .. } => bias,
             Self::Softmax { shared_gate } => shared_gate,
             Self::SoftmaxOnly => "",
         }
