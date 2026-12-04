@@ -25,6 +25,12 @@
 //! them however close together they admit. A dead pid's file is ignored and removed by the
 //! next reader, so a crashed or exited process leaves no stale promise. The window's largest
 //! admitted figure stands for the plan because the plan's parts are admitted again inside it.
+//! The window opens before the starter runs and closes when the load ends on whichever thread
+//! runs it: a planned engine spawns its load on the engine thread and its starter returns at
+//! once, so the engine thread takes the window over
+//! ([`HostLedger::engine_thread_takes_window`]) and closes it
+//! ([`HostLedger::engine_thread_ends`]); a synchronous starter's return closes it
+//! ([`HostLedger::end_load`]).
 //!
 //! `FIFI_HOST_LEDGER` is the tri-state switch, `env_override.unwrap_or(qualified_default)` with
 //! `qualified_default = false` until the two-load race is qualified on a device host: `1` on,
@@ -54,6 +60,11 @@ pub(crate) struct HostLedger {
 
 static LEDGER: OnceLock<Option<Arc<HostLedger>>> = OnceLock::new();
 static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether the open window is the engine thread's to close: set when a starter spawns the
+/// load on the engine thread, cleared when that thread's load ends.
+static WINDOW_ON_ENGINE_THREAD: AtomicBool = AtomicBool::new(false);
+/// The open window's promise file, withdrawn when the window closes.
+static WINDOW_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -135,11 +146,40 @@ impl HostLedger {
     }
 
     /// Closes the load window and withdraws this process's promise: its allocation is complete
-    /// and the host figures carry it from now on.
+    /// and the host figures carry it from now on. A load that runs on the engine thread keeps
+    /// the window open here ([`HostLedger::engine_thread_takes_window`]); that thread closes it.
     pub(crate) fn end_load() {
+        if WINDOW_ON_ENGINE_THREAD.load(Ordering::SeqCst) {
+            return;
+        }
+        Self::close_process_window();
+    }
+
+    /// Hands the open window to the engine thread that runs the load: the planned engines spawn
+    /// the load on their thread and the starter returns before it ends, so the starter's return
+    /// must not close the window. Nothing changes when no window is open.
+    pub(crate) fn engine_thread_takes_window() {
+        if Self::window_open() {
+            WINDOW_ON_ENGINE_THREAD.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The engine thread's load ended, ready or failed: the window closes and the promise is
+    /// withdrawn.
+    pub(crate) fn engine_thread_ends() {
+        if WINDOW_ON_ENGINE_THREAD.swap(false, Ordering::SeqCst) {
+            Self::close_process_window();
+        }
+    }
+
+    fn close_process_window() {
         WINDOW_OPEN.store(false, Ordering::SeqCst);
-        if let Some(ledger) = Self::here() {
-            let _ = std::fs::remove_file(ledger.file_of(ledger.pid));
+        let file = WINDOW_FILE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(file) = file {
+            let _ = std::fs::remove_file(file);
         }
     }
 
@@ -192,12 +232,14 @@ impl HostLedger {
 
     fn open_window(&self) {
         let _ = std::fs::remove_file(self.file_of(self.pid));
+        *WINDOW_FILE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(self.file_of(self.pid));
         WINDOW_OPEN.store(true, Ordering::SeqCst);
     }
 
     fn close_window(&self) {
-        WINDOW_OPEN.store(false, Ordering::SeqCst);
-        let _ = std::fs::remove_file(self.file_of(self.pid));
+        Self::close_process_window();
     }
 
     fn others_promised(&self) -> u64 {
@@ -372,5 +414,120 @@ mod tests {
         assert!(!process_alive(u32::MAX));
         assert!(process_alive(OTHER_ALIVE));
         assert!(process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn the_engine_thread_keeps_the_window_open_until_its_load_ends() {
+        let _serialized = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("engine-thread-window");
+        let ledger = HostLedger::new(directory.clone(), std::process::id());
+        ledger.open_window();
+        HostLedger::engine_thread_takes_window();
+        HostLedger::end_load();
+        assert!(
+            HostLedger::window_open(),
+            "the starter returned; the load still runs on the engine thread"
+        );
+        HostLedger::engine_thread_ends();
+        assert!(
+            !HostLedger::window_open(),
+            "the load ended: the window closed"
+        );
+        HostLedger::engine_thread_ends();
+        assert!(!HostLedger::window_open(), "a second end changes nothing");
+        // A synchronous starter: no engine thread took the window, so its return closes it.
+        ledger.open_window();
+        HostLedger::end_load();
+        assert!(!HostLedger::window_open());
+        // No window open at the hand-over: the next starter's return stays in charge.
+        HostLedger::engine_thread_takes_window();
+        ledger.open_window();
+        HostLedger::end_load();
+        assert!(!HostLedger::window_open());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// An executor for a load that needs no device: every operation succeeds with nothing.
+    struct NothingExec;
+
+    impl crate::family::executor::ExecutorOps for NothingExec {
+        type Session = ();
+
+        fn history<'s>(&self, _session: &'s ()) -> &'s [u32] {
+            &[]
+        }
+
+        fn reset(&mut self, _session: &mut ()) -> Result<(), crate::EngError> {
+            Ok(())
+        }
+
+        fn prefill(&mut self, _session: &mut (), _tokens: &[u32]) -> Result<(), crate::EngError> {
+            Ok(())
+        }
+
+        fn decode(
+            &mut self,
+            _session: &mut (),
+            _generation: &mut crate::family::executor::GenerationState,
+        ) -> Result<crate::tokenizer::DecodeBatch, crate::EngError> {
+            Ok(crate::tokenizer::DecodeBatch {
+                tokens: Vec::new(),
+                text: String::new(),
+                finish: None,
+            })
+        }
+
+        fn boundary(&mut self, _session: &mut ()) {}
+    }
+
+    #[test]
+    fn a_spawned_load_keeps_its_promise_until_the_engine_thread_ends_the_load() {
+        let _serialized = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("engine-thread-load");
+        let ledger = Arc::new(HostLedger::new(directory.clone(), std::process::id()));
+        ledger.open_window();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (ended, ended_rx) = std::sync::mpsc::channel::<()>();
+        let publisher = Arc::clone(&ledger);
+        let engine = crate::sched::worker::spawn_engine_noted::<NothingExec, _>(
+            1,
+            Some(Box::new(move |_| {
+                let _ = ended.send(());
+            })),
+            move |_stages| {
+                publisher.promise(1 << 30, "the plan");
+                released.recv().expect("the test's release");
+                Ok((NothingExec, ()))
+            },
+        )
+        .expect("spawn");
+        let file = ledger.file_of(ledger.pid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The starter's return (`start_one`): the engine thread holds the window.
+        HostLedger::end_load();
+        assert!(HostLedger::window_open(), "the load still runs");
+        assert_eq!(promised_bytes(&file), Some(1 << 30));
+        release.send(()).expect("release the load");
+        ended_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the load ended");
+        assert!(
+            !HostLedger::window_open(),
+            "the load ended: the window closed"
+        );
+        assert!(
+            !file.exists(),
+            "the promise is withdrawn, got {:?}",
+            promised_bytes(&file)
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

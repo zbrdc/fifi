@@ -778,17 +778,42 @@ where
     let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new());
     let worker_shared = Arc::clone(&shared);
-    let thread = std::thread::Builder::new()
-        .name("engine".to_string())
-        .spawn(move || run::<E, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk))
-        .map_err(|error| EngError::Backend {
-            operation: "engine_spawn",
-            message: error.to_string(),
-        })?;
+    let thread = spawn_engine_thread(move || {
+        run::<E, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk)
+    })
+    .map_err(|error| EngError::Backend {
+        operation: "engine_spawn",
+        message: error.to_string(),
+    })?;
     Ok(Engine {
         handle: EngineHandle { queue, shared },
         thread,
     })
+}
+
+/// Starts the engine thread of a spawned load. An open host-ledger window
+/// (`family/mem/host_ledger.rs`) becomes the thread's to close when its load ends
+/// ([`load_under_window`]): the starter returns before that.
+fn spawn_engine_thread(
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    crate::family::mem::HostLedger::engine_thread_takes_window();
+    std::thread::Builder::new()
+        .name("engine".to_string())
+        .spawn(body)
+}
+
+/// Runs the load with the host ledger's window: when the starter handed the window to this
+/// thread, the window closes when the load ends, on return or on unwind.
+fn load_under_window<T>(make: impl FnOnce() -> T) -> T {
+    struct Window;
+    impl Drop for Window {
+        fn drop(&mut self) {
+            crate::family::mem::HostLedger::engine_thread_ends();
+        }
+    }
+    let _window = Window;
+    make()
 }
 
 /// One of two concrete [`ExecutorOps`] implementations built on the worker thread after
@@ -821,15 +846,13 @@ where
     let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new());
     let worker_shared = Arc::clone(&shared);
-    let thread = std::thread::Builder::new()
-        .name("engine".to_string())
-        .spawn(move || {
-            run_either::<A, B, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk)
-        })
-        .map_err(|error| EngError::Backend {
-            operation: "engine_spawn",
-            message: error.to_string(),
-        })?;
+    let thread = spawn_engine_thread(move || {
+        run_either::<A, B, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk)
+    })
+    .map_err(|error| EngError::Backend {
+        operation: "engine_spawn",
+        message: error.to_string(),
+    })?;
     Ok(Engine {
         handle: EngineHandle { queue, shared },
         thread,
@@ -911,7 +934,7 @@ fn run_either<A, B, F>(
             shared,
             pending_effective: OnceLock::new(),
         };
-        match make(&stages) {
+        match load_under_window(|| make(&stages)) {
             Ok(BuiltExecutor::First(executor, session)) => work_loaded(
                 ready_note,
                 executor,
@@ -1003,7 +1026,7 @@ fn work<E, F>(
         shared,
         pending_effective: OnceLock::new(),
     };
-    match make(&stages) {
+    match load_under_window(|| make(&stages)) {
         Ok((executor, session)) => work_loaded(
             ready_note,
             executor,
