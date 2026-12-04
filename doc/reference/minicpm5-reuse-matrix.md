@@ -61,8 +61,10 @@ The brief's names, as they exist in this tree:
 | Brief name | In the tree | Role for MiniCPM5 |
 |---|---|---|
 | `TierPlan` | `family/mem/moe_context.rs:453` | the expert tiers of a 27-layer, 160-expert model |
-| `Honeycomb` | the session-parking NVMe spill (`family/step/pooled_host.rs:83`, `state_disk.rs:1192`; quota gauge at `server/metrics.rs:1496`); its state descriptors are the shared parked-state format (`SessionParkStore`, `family/session_park.rs:3430`) and `StepDiskTier` (`state_disk.rs:570`) | MiniCPM5's KV (28 layers, 32/2 heads of 128) is parked through the shared cache types the step owns, never a family layout; off while a drafter runs |
-| `LoopArena`, `ResourceLedger`, `VirtualExpertPool` | doc comments only (`family/mem/phase_residency.rs:761`, `residency_transition.rs:6`) | none yet |
+| `Honeycomb` | KV residency over GPU, peer GPU, host RAM and NVMe: the simulator `sched/honeycomb_sim.rs`, `HoneycombCostShadow` (`family/session_park.rs:1810`), `HoneycombStorageConfig` (`family/step/dormant_stage.rs:53`); the parked-state format is `SessionParkStore` (`session_park.rs:3430`) and `StepDiskTier` (`state_disk.rs:570`) | MiniCPM5's KV (28 layers, 32/2 heads of 128) is parked through the shared cache types the step owns, never a family layout; off while a drafter runs |
+| `VirtualExpertPool` | plan name. Landed as the raw expert staging pool behind `FIFI_EXPERT_RAW_STAGE_POOL` on `task/virtualization-wave1` (commit 444a666a01, worktree `b0a52aa09/virtualization-integrate/wt`), 17 commits ahead of main and unmerged: on neither main nor this tree | consumed through the shared step once the wave lands; no MiniCPM5 version before it |
+| `LoopArena` | plan name. The LoopStep workspace arena behind `FIFI_LOOP_ARENA`, same branch (585b3a7467) | same |
+| `ResourceLedger` | plan name. The accounting lands with c5869895af on the same branch; on main only its admission bridge `MemoryHeadroomInput` (`family/mem/resource_cost.rs:500`), named in comments | the admission input; the ledger itself when the wave lands |
 | | `plan_context` (`family/engine_announce.rs:79`) over `ContextBudget`/`Reserve` | sizes the context from the plan |
 | | `MemoryHeadroomInput` (`family/mem/resource_cost.rs:500`) | the admission input |
 | | `ResidencyManager` (`server/residency.rs:308`) | supervises the worker's resident set |
@@ -84,11 +86,71 @@ quantization and memory machinery executes them.
 | `TierPlan` | `family/mem/moe_context.rs:453` | 27 routed layers of 160 experts (512 intermediate) plus one shared expert; the dense layer 0 |
 | `ResidencyManager` | `server/residency.rs:308` | the resident set the context plan needs (`plan_context`, `MemoryHeadroomInput`) |
 | Honeycomb spill | `SessionParkStore`, `StepDiskTier` | nothing family-specific: the shared cache types are parked |
-| `VirtualExpertPool`, `LoopArena`, `ResourceLedger` | doc comments only (`family/mem/phase_residency.rs:761`, `residency_transition.rs:6`) | consumers when they land as shared modules; no MiniCPM5 version is written before them |
+| `VirtualExpertPool`, `LoopArena`, `ResourceLedger` | `task/virtualization-wave1`, unmerged (`FIFI_EXPERT_RAW_STAGE_POOL`, `FIFI_LOOP_ARENA`, the ledger accounting) | consumers when the wave lands, through the shared step; no MiniCPM5 version is written before them |
 
 MiniCPM5 stays one family among interchangeable models: a session's state,
 parking and residency descriptors are the shared ones, so collaborative
 inference across families is unchanged.
+
+## Audit 2026-12-04, before slice 3
+
+Every row above was re-read in this tree (`090e1cfb7c` plus this slice) and on
+main (`435cf0c8df`); `doc/reference/optimization-switch-lifecycle.md` on main
+names the landed forms.
+
+- **The step already has MiniCPM5's routing form.** `moe::Router::Sigmoid {
+  bias }` (`family/step/moe.rs:54`) selects by sigmoid plus a per-expert bias
+  with the shared expert entering whole, and its launch carries a `scale`
+  (`HostRoundedRoute`, `moe.rs:954`): Inkling-2's `Forward::StackedRouted` runs
+  on it. MiniCPM5's stacks are separate `ffn_gate_exps`/`ffn_up_exps`/
+  `ffn_down_exps` 3-D tensors, which is `Forward::Routed(moe::Names { stacks })`,
+  not the fused gate-up of `StackedRouted`. What stays a gap: the spec-level
+  `Router` (`family/spec.rs:10`) has no biased sigmoid, `FamilySpec` has no
+  scale field, and the kernel's weight normalization and host rounding must be
+  checked against the reference's kept sets and weights on the matched-weight
+  dumps (the exact-tie rule applies) before the reuse is called.
+- **The attention output gate is a gap.** No shared attention path multiplies
+  the attended rows by `sigmoid(gate)` (`attend/latent.rs` gates a latent
+  carried between steps, a different thing). `AttentionWeights` takes an
+  optional gate projection and the shared attention the multiply; MiniCPM5 is
+  the first consumer.
+- **The leading dense layer is a gap.** `FamilySpec` has no field for it; the
+  spec declares the count and `LayerWeights` resolves layer 0 as `Dense`.
+- **Three of the brief's components are in flight, not on main.**
+  `task/virtualization-wave1` (`b0a52aa09/virtualization-integrate/wt`, tip
+  8d84a398dc, 17 commits ahead of main, last touched 2026-12-02) carries the
+  ResourceLedger accounting, the VirtualExpertPool raw staging and the LoopStep
+  workspace arena, each default-off. MiniCPM5 reaches them through the shared
+  step when that branch lands; nothing in the family waits on them.
+- **On main now:** `Recipe`/`Visit`/`Walk` (`family/recipe.rs:61-96`,
+  `family/step/recipe.rs:97,652`), `Mixer::Attend`/`Forward` (`step/recipe.rs:194,219`),
+  `TierPlan`, `ResidencyManager`, the Honeycomb parking types, and the host
+  ledger (`FIFI_HOST_LEDGER`). `LoopStep` is Qwen's concrete step
+  (`family/qwen/cuda/step.rs:95`), the precedent for the device half.
+
+### Slice 3 order
+
+1. Rebase onto main; land the three shared-step gaps above with their existing
+   consumers as regressions (Raon-1 and Inkling-2 for routing, every attention
+   family for the optional gate).
+2. MiniCPM5's `Recipe`: layer 0 `Forward::Dense`, layers 1 to 27
+   `Forward::Routed` with the biased sigmoid router and the shared expert;
+   `Mixer::Attend { scoring: Scoring::Rotary, slot }` with the output gate.
+   The host `Walk` runs against the same dumps under the frozen rule
+   (`qualification/minicpm5-parity/gate-rules.json`), then the device step.
+3. Memory and residency through the shared machinery only: `TierPlan` sizes
+   the 27 by 160 expert tiers, `plan_context` and `MemoryHeadroomInput`
+   admit, `ResidencyManager` supervises, and the shared cache types park through
+   `SessionParkStore` and `StepDiskTier`. No family allocator, expert cache,
+   scheduler or persistence is written.
+4. Matched-weight CUDA parity under the frozen rule, then serving
+   qualification; DSpark last, after the base model serves
+   (`docs/plans/minicpm5-dspark.md`).
+5. The positive architecture ratchet, with the first production step: a test
+   that runs MiniCPM5's recipe through the shared `Walk`/`LoopStep` and
+   asserts the resource owners by name (the arena, the expert pool, the
+   ledgers, the residency manager), so convergence is verified by execution
+   and not only by the line budgets. Qwen4 takes the same test.
 
 ## Qualification order
 

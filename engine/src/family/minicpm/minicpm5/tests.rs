@@ -940,6 +940,23 @@ fn compare_stage(
 
 /// Fraction of positions where the two rows agree on the argmax, and the
 /// positions where they do not.
+/// The diagnostic arm's floor on the top-token agreement: the conversion's
+/// own disagreements between the two Hugging Face runs (`MINICPM5_HF_OTHER`
+/// names the other arm's root), plus one position. Without it, 0.90.
+fn diagnostic_floor(sequence: &HfSequence, vocab: usize) -> f64 {
+    let Ok(other) = std::env::var("MINICPM5_HF_OTHER") else {
+        return 0.90;
+    };
+    let rows = |path: &std::path::Path| rows_of(&read_f32_file(path), vocab);
+    let dequant = std::path::Path::new(&other)
+        .join(&sequence.name)
+        .join("logits.f32");
+    let bf16 = sequence.dir.join("logits.f32");
+    let (conversion_agreement, _) = top_token_agreement(&rows(&dequant), &rows(&bf16));
+    let n = sequence.tokens.len() as f64;
+    ((conversion_agreement * n - 1.0) / n).max(0.0)
+}
+
 fn top_token_agreement(mine: &[Vec<f32>], hf: &[Vec<f32>]) -> (f64, Vec<usize>) {
     let disagreements: Vec<usize> = mine
         .iter()
@@ -995,6 +1012,11 @@ fn router_disagreements(
 /// asserts only the top-token agreement, because it also carries the weight
 /// conversion. Skipped unless `MINICPM5_Q4_KM` and `MINICPM5_HF_DUMPS` are set.
 /// Every stage prints its measurement; `MINICPM5_MEASURE` drops the assertions.
+/// `MINICPM5_JOURNAL` names a directory: after a sequence's stages, the full
+/// forward's logits and the stage lines are written under `<arm>-<sequence>/`,
+/// and a rerun that finds them skips both stage passes and decodes against the
+/// file. The decode prints one line per position, so a runner cap leaves the
+/// positions verified so far in the log.
 /// The dump's kept set is adopted only when the differing experts tie exactly
 /// in f32; every other difference stands. The fixture is the published layer 8
 /// at chat row 24: biases 264.593933 and 264.526459 with sigmoids 0.145598 and
@@ -1052,8 +1074,45 @@ fn the_host_reference_matches_the_hugging_face_dumps() {
     let vocab = spec.vocab as usize;
     let measure = std::env::var("MINICPM5_MEASURE").is_ok();
 
+    let journal = std::env::var("MINICPM5_JOURNAL")
+        .ok()
+        .map(std::path::PathBuf::from);
     for (index, sequence) in hf_sequences(&root).into_iter().enumerate() {
         let routes = assert_values.then(|| hf_routes_of(&sequence, spec));
+        let journal_dir = journal
+            .as_ref()
+            .map(|root| root.join(format!("{arm}-{}", sequence.name)));
+        let full_logits_path = journal_dir.as_ref().map(|dir| dir.join("full-logits.f32"));
+        if let Some(path) = full_logits_path.as_ref().filter(|path| path.exists()) {
+            // The stages are journaled: their lines are in the sidecar, and the
+            // decode runs against the file without the two stage passes.
+            let sidecar = journal_dir.as_ref().expect("a journal directory");
+            eprint!(
+                "{}",
+                std::fs::read_to_string(sidecar.join("stages.txt"))
+                    .expect("the journaled stage lines")
+            );
+            eprintln!(
+                "measure {} stages journaled at {}",
+                sequence.name,
+                path.display()
+            );
+            if index == 0 {
+                let hf = rows_of(&read_f32_file(&sequence.dir.join("logits.f32")), vocab);
+                decode_positions(
+                    &model,
+                    &sequence,
+                    &read_f32_file(path),
+                    &hf,
+                    routes.as_deref(),
+                    loose,
+                    measure,
+                    assert_values,
+                );
+            }
+            continue;
+        }
+        let mut stages = String::new();
         let full = run_reference(&model, &sequence.tokens, routes.as_deref());
         let recorded: Vec<String> = full
             .iter()
@@ -1082,19 +1141,33 @@ fn the_host_reference_matches_the_hugging_face_dumps() {
                 worst_a = (fraction, name);
             }
         }
-        eprintln!(
-            "{}: stage A worst {}/range {:+.3e} (tol {:.0e})",
-            sequence.name, worst_a.1, worst_a.0, loose
+        say(
+            &mut stages,
+            format_args!(
+                "{}: stage A worst {}/range {:+.3e} (tol {:.0e})",
+                sequence.name, worst_a.1, worst_a.0, loose
+            ),
         );
         let hf_logits = rows_of(&read_f32_file(&sequence.dir.join("logits.f32")), vocab);
         let mine_logits = rows_of(reference_stage(&full, "logits"), vocab);
         let (agreement, disagreements) = top_token_agreement(&mine_logits, &hf_logits);
-        eprintln!(
-            "measure {} top-token agreement {agreement:.4} at {:?}",
-            sequence.name, disagreements
+        say(
+            &mut stages,
+            format_args!(
+                "measure {} top-token agreement {agreement:.4} at {:?}",
+                sequence.name, disagreements
+            ),
         );
         if !measure {
-            let floor = if assert_values { 0.99 } else { 0.90 };
+            let floor = if assert_values {
+                0.99
+            } else {
+                diagnostic_floor(&sequence, vocab)
+            };
+            say(
+                &mut stages,
+                format_args!("measure {} top-token floor {floor:.4}", sequence.name),
+            );
             assert!(
                 agreement >= floor,
                 "{}: top-token agreement {agreement:.4} below {floor}",
@@ -1123,16 +1196,22 @@ fn the_host_reference_matches_the_hugging_face_dumps() {
             router_mismatches += diffs.len();
             if !diffs.is_empty() {
                 let gaps: Vec<String> = diffs.iter().map(|(p, g)| format!("{p}:{g:.2e}")).collect();
-                eprintln!(
-                    "measure {} l{layer} router kept sets differ at (position:gap) {}",
-                    sequence.name,
-                    gaps.join(" ")
+                say(
+                    &mut stages,
+                    format_args!(
+                        "measure {} l{layer} router kept sets differ at (position:gap) {}",
+                        sequence.name,
+                        gaps.join(" ")
+                    ),
                 );
             }
         }
-        eprintln!(
-            "measure {} router kept-set mismatches {router_mismatches}",
-            sequence.name
+        say(
+            &mut stages,
+            format_args!(
+                "measure {} router kept-set mismatches {router_mismatches}",
+                sequence.name
+            ),
         );
         let swaps: Vec<(usize, usize)> = (spec.leading_dense..spec.layers)
             .filter_map(|layer| {
@@ -1143,10 +1222,13 @@ fn the_host_reference_matches_the_hugging_face_dumps() {
             .collect();
         let forced: usize = swaps.iter().map(|(_, n)| n).sum();
         let listed: Vec<String> = swaps.iter().map(|(l, n)| format!("l{l}:{n}")).collect();
-        eprintln!(
-            "measure {} router exact-tie swaps forced {forced} ({})",
-            sequence.name,
-            listed.join(" ")
+        say(
+            &mut stages,
+            format_args!(
+                "measure {} router exact-tie swaps forced {forced} ({})",
+                sequence.name,
+                listed.join(" ")
+            ),
         );
         if !measure && assert_values {
             assert_eq!(
@@ -1227,47 +1309,95 @@ fn the_host_reference_matches_the_hugging_face_dumps() {
                 }
             }
         }
-        eprintln!(
-            "{}: stage B worst {}/range {:+.3e} (tol {:.0e})",
-            sequence.name, worst_b.1, worst_b.0, tight
+        say(
+            &mut stages,
+            format_args!(
+                "{}: stage B worst {}/range {:+.3e} (tol {:.0e})",
+                sequence.name, worst_b.1, worst_b.0, tight
+            ),
         );
+
+        if let Some(dir) = &journal_dir {
+            std::fs::create_dir_all(dir).expect("the journal directory");
+            let logits: Vec<u8> = reference_stage(&full, "logits")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            std::fs::write(dir.join("full-logits.f32"), logits).expect("the logits journal");
+            std::fs::write(dir.join("stages.txt"), &stages).expect("the stage lines journal");
+        }
 
         // Incremental decode against the dump's logits, one sequence.
         if index == 0 {
-            let mut decode = reference::Decode::new(&model).expect("the decoder opens");
-            let mut positions_ok = 0usize;
-            for (pos, &token) in sequence.tokens.iter().enumerate() {
-                let logits = decode
-                    .push(token, &mut |_, _| {}, routes.as_deref())
-                    .expect("the decode step succeeds");
-                if logits.as_slice()
-                    == &reference_stage(&full, "logits")[pos * vocab..(pos + 1) * vocab]
-                {
-                    positions_ok += 1;
-                } else {
-                    panic!(
-                        "{}: decode step {pos} differs from the full forward bit for bit",
-                        sequence.name
-                    );
-                }
-                assert!(logits.iter().all(|v| v.is_finite()));
-                let tol = loose * hf_logits[pos].iter().fold(0f32, |m, v| m.max(v.abs()));
-                if !measure && assert_values {
-                    let worst = logits
-                        .iter()
-                        .zip(&hf_logits[pos])
-                        .fold(0f32, |m, (&a, &b)| m.max((a - b).abs()));
-                    assert!(
-                        worst <= tol,
-                        "{}: decode step {pos} logits differ by {worst:.3e}",
-                        sequence.name
-                    );
-                }
-            }
-            eprintln!(
-                "measure {} incremental decode positions {positions_ok} bit-exact with the full forward",
-                sequence.name
+            decode_positions(
+                &model,
+                &sequence,
+                reference_stage(&full, "logits"),
+                &hf_logits,
+                routes.as_deref(),
+                loose,
+                measure,
+                assert_values,
             );
         }
     }
+}
+
+/// Prints a stage line and keeps it for the journal's sidecar.
+fn say(stages: &mut String, args: std::fmt::Arguments<'_>) {
+    eprintln!("{args}");
+    stages.push_str(&args.to_string());
+    stages.push('\n');
+}
+
+/// The incremental decode of one sequence: every position bit-exact with the
+/// full forward's logits (`full_logits`, row-major), and within tolerance of the
+/// dump's. One line per position, so a runner cap leaves the verified positions
+/// in the log.
+#[allow(clippy::too_many_arguments)]
+fn decode_positions(
+    model: &MiniCPM5Model,
+    sequence: &HfSequence,
+    full_logits: &[f32],
+    hf_logits: &[Vec<f32>],
+    routes: reference::Routes<'_>,
+    loose: f32,
+    measure: bool,
+    assert_values: bool,
+) {
+    let vocab = model.spec().vocab as usize;
+    let mut decode = reference::Decode::new(model).expect("the decoder opens");
+    let mut positions_ok = 0usize;
+    for (pos, &token) in sequence.tokens.iter().enumerate() {
+        let logits = decode
+            .push(token, &mut |_, _| {}, routes)
+            .expect("the decode step succeeds");
+        let row = &full_logits[pos * vocab..(pos + 1) * vocab];
+        if logits.as_slice() == row {
+            positions_ok += 1;
+        } else {
+            panic!(
+                "{}: decode step {pos} differs from the full forward bit for bit",
+                sequence.name
+            );
+        }
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let tol = loose * hf_logits[pos].iter().fold(0f32, |m, v| m.max(v.abs()));
+        if !measure && assert_values {
+            let worst = logits
+                .iter()
+                .zip(&hf_logits[pos])
+                .fold(0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                worst <= tol,
+                "{}: decode step {pos} logits differ by {worst:.3e}",
+                sequence.name
+            );
+        }
+        eprintln!("measure {} decode step {pos} bit-exact", sequence.name);
+    }
+    eprintln!(
+        "measure {} incremental decode positions {positions_ok} bit-exact with the full forward",
+        sequence.name
+    );
 }
