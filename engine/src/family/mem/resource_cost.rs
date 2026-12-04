@@ -26,6 +26,11 @@ const EWMA_ALPHA: f64 = 0.25;
 const OVERLAP_EWMA_ALPHA: f64 = 0.20;
 const MIN_RATE_BPS: f64 = 1.0e6; // 1 MB/s floor to prevent divide-by-zero blowups.
 const MAX_RATE_BPS: f64 = 1.0e12; // 1 TB/s ceiling.
+/// Nominal warm weight-upload rate of an integrated CUDA device (`bytes/sec`). The pinned-DMA
+/// promotion of whole layers ran at 474614000 bytes/sec on the AGX Xavier (11275075584 bytes in
+/// 23756.3 ms), so this prior puts the first estimate 5.1 % below that measurement where the
+/// discrete prior is 32 times faster (wa batch 8, lane 435cf0c8df/decode-slowdown-65).
+const INTEGRATED_CUDA_WARM_BPS: f64 = 0.5e9;
 const PRIOR_CONFIDENCE_SCORE: f64 = 0.25;
 const PRIOR_RELATIVE_CI_WIDTH: f64 = 0.50;
 const FULL_CONFIDENCE_SAMPLES: f64 = 16.0;
@@ -72,10 +77,34 @@ pub(crate) enum HardwareClass {
     DiscreteCuda,
     /// Unified-memory Apple Silicon Metal / MLX host.
     UnifiedMlx,
+    /// CUDA device that shares its physical memory with the host (`cudaDevAttrIntegrated`, a
+    /// Jetson): a weight upload is a copy from host memory, not a PCIe transfer.
+    IntegratedCuda,
     /// Host CPU memory / local execution path.
     CpuHost,
     /// Custom or heterogeneous accelerator identifier.
     Custom(u16),
+}
+
+impl HardwareClass {
+    /// The class of a CUDA device from its integrated flag.
+    pub(crate) const fn cuda(integrated: bool) -> Self {
+        if integrated {
+            Self::IntegratedCuda
+        } else {
+            Self::DiscreteCuda
+        }
+    }
+}
+
+/// The warm weight-upload prior (`GiB/s`) before any measurement: the negotiated link's rate
+/// when the sysfs read found one, else 6.0 for a discrete device, else the class nominal.
+pub(crate) fn warm_upload_prior_gib_s(link: Option<PcieLinkState>, hardware: HardwareClass) -> f64 {
+    link.map(|l| l.estimated_effective_gb_s())
+        .unwrap_or(match hardware {
+            HardwareClass::IntegratedCuda => INTEGRATED_CUDA_WARM_BPS / (1024.0 * 1024.0 * 1024.0),
+            _ => 6.0,
+        })
 }
 
 /// Directed transfer channel so asymmetric paths (H2D vs D2H, NVMe read vs write) stay distinct.
@@ -99,6 +128,8 @@ impl TransferChannel {
             (HardwareClass::UnifiedMlx, Self::HostToDevicePcie)
             | (HardwareClass::UnifiedMlx, Self::DeviceToHostPcie)
             | (HardwareClass::UnifiedMlx, Self::UnifiedCopy) => 100.0e9,
+            (HardwareClass::IntegratedCuda, Self::HostToDevicePcie)
+            | (HardwareClass::IntegratedCuda, Self::DeviceToHostPcie) => INTEGRATED_CUDA_WARM_BPS,
             (_, Self::NvmeRead) => 2.5e9,
             (_, Self::NvmeWrite) => 1.5e9,
             (_, Self::HostToDevicePcie) | (_, Self::DeviceToHostPcie) => 12.0e9,
@@ -792,6 +823,13 @@ impl ResourceCostEstimator {
             compute: ComputeThroughputCalibration::default(),
             energy: EnergyProfile::default(),
         }
+    }
+
+    /// The estimator on `hardware`. Transfer calibrations are keyed by class, so the class is
+    /// set before the first observation.
+    pub(crate) fn with_hardware(mut self, hardware: HardwareClass) -> Self {
+        self.hardware = hardware;
+        self
     }
 
     /// Observes the active negotiated PCIe link state. If the link generation or width changed
@@ -1950,5 +1988,55 @@ mod tests {
         );
         // Same 1 GiB preseed on 10 GB/s link (~100 ms transfer) easily clears 500 ms savings.
         assert!(fast.should_preseed_decode_cache(1 << 30, 512, 500.0, 1.25, 12.0));
+    }
+
+    #[test]
+    fn integrated_cuda_weights_travel_at_the_measured_pinned_rate_before_calibration() {
+        // 11275075584 bytes promoted in 23756.3 ms on the AGX Xavier (lane
+        // 435cf0c8df/decode-slowdown-65); the discrete prior made the first estimate 37.3 times
+        // too fast.
+        let bytes = 11_275_075_584;
+        let integrated = ResourceCostEstimator::new(HardwareClass::DiscreteCuda)
+            .with_hardware(HardwareClass::cuda(true));
+        let discrete = ResourceCostEstimator::new(HardwareClass::cuda(false));
+        let (exp_ms, cons_ms, confidence, age_secs) = integrated.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            bytes,
+            ContentionState::Idle,
+            0.0,
+        );
+        assert_eq!(confidence.score, PRIOR_CONFIDENCE_SCORE);
+        assert!(age_secs.is_infinite(), "a prior has no sample age");
+        assert!((22_550.0..=22_551.0).contains(&exp_ms), "{exp_ms}");
+        assert!(cons_ms >= 23_756.3, "{cons_ms}");
+        let (discrete_ms, ..) = discrete.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            bytes,
+            ContentionState::Idle,
+            0.0,
+        );
+        assert!(discrete_ms < exp_ms / 31.0, "{discrete_ms}");
+        assert_eq!(HardwareClass::cuda(true), HardwareClass::IntegratedCuda);
+    }
+
+    #[test]
+    fn warm_upload_prior_follows_the_link_then_the_class() {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        assert_eq!(
+            warm_upload_prior_gib_s(None, HardwareClass::DiscreteCuda),
+            6.0
+        );
+        let integrated = warm_upload_prior_gib_s(None, HardwareClass::IntegratedCuda);
+        assert!((integrated - INTEGRATED_CUDA_WARM_BPS / gib).abs() < 1e-12);
+        assert_eq!(
+            warm_upload_prior_gib_s(
+                Some(PcieLinkState {
+                    generation: 4,
+                    width: 16
+                }),
+                HardwareClass::IntegratedCuda
+            ),
+            22.4
+        );
     }
 }

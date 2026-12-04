@@ -2983,6 +2983,7 @@ impl GgufCuda {
                 DEFAULT_MIN_NET_GAIN_MS, PhaseResidencyConfig, PhaseResidencyController,
                 PhaseThroughput, ResidencyGeometry, ResidencyMode, TransitionCostModel,
             };
+            use crate::family::mem::resource_cost::{HardwareClass, warm_upload_prior_gib_s};
             let mut phase_cfg = PhaseResidencyConfig::from_env()?;
             if packed && !full_expert_fit && routed_layers > 0 && phase_cfg.resolved_enabled(true) {
                 phase_cfg.enabled = true;
@@ -3018,11 +3019,13 @@ impl GgufCuda {
                     expert_budget_bytes,
                 )?;
                 let initial_pcie = crate::family::mem::resource_cost::read_linux_nvidia_pcie_link();
-                let initial_warm_gb_s = initial_pcie
-                    .map(|l| l.estimated_effective_gb_s())
-                    .unwrap_or(6.0);
+                // An unreadable flag counts as integrated, the class with the slower priors.
+                let hardware = HardwareClass::cuda(
+                    crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+                );
+                let initial_warm_gb_s = warm_upload_prior_gib_s(initial_pcie, hardware);
                 let cost_model = TransitionCostModel {
-                    // Initial prior derived from live negotiated PCIe link (refined online via EWMA).
+                    // Prior from the negotiated link or the device class (refined online via EWMA).
                     warm_pcie_gb_s: initial_warm_gb_s,
                     cache_reuse_fraction: 0.0,
                     decode_preseed_fraction: phase_cfg.preseed_fraction,
@@ -3043,7 +3046,8 @@ impl GgufCuda {
                         decode_tok_s: 4.0,
                     },
                     ResidencyMode::DecodeAdaptiveCache,
-                );
+                )
+                .with_hardware(hardware);
                 if let Some(link) = initial_pcie {
                     ctrl.observe_pcie_link(link);
                 }
@@ -3058,7 +3062,8 @@ impl GgufCuda {
                         "preseed_fraction": phase_cfg.preseed_fraction,
                         "pcie_link_gen": initial_pcie.map(|l| l.generation),
                         "pcie_link_width": initial_pcie.map(|l| l.width),
-                        "initial_warm_pcie_gb_s": (initial_warm_gb_s * 100.0).round() / 100.0,
+                        "initial_warm_pcie_gb_s": (initial_warm_gb_s * 1000.0).round() / 1000.0,
+                        "hardware_class": format!("{hardware:?}"),
                         "initial_whole_layers": resident.placement().full_layers(),
                     })
                 );

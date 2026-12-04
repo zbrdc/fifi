@@ -652,6 +652,13 @@ impl PhaseResidencyController {
         &mut self.cost_estimator
     }
 
+    /// The controller on `hardware`: the cost estimator's class, set before the first migration
+    /// is observed.
+    pub(crate) fn with_hardware(mut self, hardware: HardwareClass) -> Self {
+        self.cost_estimator = self.cost_estimator.with_hardware(hardware);
+        self
+    }
+
     /// Observes the negotiated PCIe link state; if link gen/width changed, invalidates stale PCIe
     /// transfer calibration in both the shared [`ResourceCostEstimator`] and the local
     /// [`TransitionCostModel`] prior so residency decisions adapt immediately.
