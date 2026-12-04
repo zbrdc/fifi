@@ -1933,6 +1933,7 @@ mod tests {
                 chosen: "4096 positions".to_string(),
                 alternatives: Vec::new(),
                 fixed_at: PlanFixity::Start,
+                ..Default::default()
             }],
             "a stub note".to_string(),
             super::RowsFit::Fits,
@@ -1959,12 +1960,14 @@ mod tests {
                         reason: "largest multiple of 1024 the same plan admits".to_string(),
                     }],
                     fixed_at: PlanFixity::Start,
+                    ..Default::default()
                 },
                 PlanDecision {
                     name: "K/V".to_string(),
                     chosen: "F16 0.05 GiB".to_string(),
                     alternatives: Vec::new(),
                     fixed_at: PlanFixity::Start,
+                    ..Default::default()
                 },
             ],
             "a stub note".to_string(),

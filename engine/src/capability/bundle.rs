@@ -183,6 +183,12 @@ fn preflight_json(report: &PreflightReport) -> Value {
                     }))
                     .collect::<Vec<_>>(),
                 "fixed_at": serde_json::to_value(decision.fixed_at).unwrap_or(Value::Null),
+                "scope": serde_json::to_value(decision.scope).unwrap_or(Value::Null),
+                "source": serde_json::to_value(decision.source).unwrap_or(Value::Null),
+                "env": decision.env,
+                "numerics": serde_json::to_value(decision.numerics).unwrap_or(Value::Null),
+                "vram_bytes": decision.vram_bytes,
+                "tuning_ms": decision.tuning_ms,
             }))
             .collect::<Vec<_>>(),
         "next_step": report.next_step,

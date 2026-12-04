@@ -978,6 +978,7 @@ impl PlanRows for LoadPlan {
             chosen,
             alternatives: Vec::new(),
             fixed_at,
+            ..Default::default()
         };
         vec![
             row(

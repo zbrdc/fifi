@@ -863,6 +863,7 @@ pub(crate) fn inspect(
         chosen,
         alternatives: Vec::new(),
         fixed_at,
+        ..Default::default()
     };
     let page_size = mac_stage_page_size();
     let staging_bytes = source.one_token_staging_bytes(page_size)?;
@@ -1237,6 +1238,7 @@ fn mlx_budget_row(
             chosen,
             alternatives: Vec::new(),
             fixed_at: PlanFixity::Load,
+            ..Default::default()
         },
         fit,
     ))

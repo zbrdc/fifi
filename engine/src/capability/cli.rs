@@ -618,11 +618,20 @@ pub fn render_preflight(report: &PreflightReport) -> String {
     }
     for decision in &report.decisions {
         out.push_str(&format!(
-            "decision {}: {} (fixed at {})\n",
+            "decision {}: {} (fixed at {}; scope {}, source {}, numerics {})\n",
             decision.name,
             decision.chosen,
-            decision.fixed_at.name()
+            decision.fixed_at.name(),
+            decision.scope.name(),
+            decision.source.name(),
+            decision.numerics.name()
         ));
+        if let Some(bytes) = decision.vram_bytes {
+            out.push_str(&format!("  vram {bytes} B\n"));
+        }
+        if let Some(ms) = decision.tuning_ms {
+            out.push_str(&format!("  tuning {ms} ms\n"));
+        }
         for alternative in &decision.alternatives {
             out.push_str(&format!(
                 "  alternative {}: {} — {}\n",

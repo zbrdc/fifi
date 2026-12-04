@@ -1101,6 +1101,7 @@ fn context_rows(
                         reason: "largest multiple of 1024 the same plan admits; a proposal, never applied — the size rows are this plan's".to_string(),
                     }],
                     fixed_at: PlanFixity::Start,
+                    ..Default::default()
                 };
             }
             // The two rows the plan scales with the context say which

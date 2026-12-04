@@ -814,6 +814,7 @@ pub(crate) fn preflight_plan(context: Option<u32>) -> Result<super::HeaderPlan, 
             chosen,
             alternatives: Vec::new(),
             fixed_at: PlanFixity::Load,
+            ..Default::default()
         }],
         budget_fit,
     })

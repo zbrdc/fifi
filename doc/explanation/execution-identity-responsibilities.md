@@ -165,7 +165,7 @@ pub struct PlanDecision {
 ```
 
 - `Default` yields empty name and choice, `Engine`, `Unclassified`, `Unclassified`, `None`, `None`, `None`. The eight non-test construction sites add `..Default::default()`; the preflight and bundle render the new fields, so unclassified rows are visible as debt rather than silently physical.
-- `capability::tuning::Choice` gains `provenance: PlanSource` set in the branches of `decide` (override → `Env`, mode off or no candidate → `Default`, candidate → the candidate's own tag), and `Decision.candidates` carries a `PlanSource` per candidate. Its only production caller is the diagnostic line, so nothing applied changes.
+- Nothing reads a tuner `Choice` as a decision row yet: its only production caller is the diagnostic line. `Choice.provenance` is added by R5, when a tuner choice first becomes a `PlanDecision` with a `source`; the mapping is fixed now: override → `Env`, mode off or no candidate → `Default`, candidate → `Verdict` for a family's qualified rule and `Measured` for a measured candidate, which means `Decision.candidates` carries a `PlanSource` per candidate from that slice on.
 - `Unclassified` may not be an input to measured selection (R5), and `Tolerance` decisions are never re-tuned without an explicit invalidation decision: the tuner's `piece` decision is one of them, because piece rows are in (A).
 - Serialization is additive: `capability/bundle.rs:173-186` keeps its four keys and gains the six fields.
 
@@ -250,8 +250,8 @@ The Phase 0 audit listed the last five as blueprint names without a definition; 
 |---|---|---|
 | `engine/src/family/execution_identity.rs` (new) | `BuildIdentity`, `DeviceRef`, `ExecutionProfile`, `ExecutionIdentity`, `ExecutionReceipt`, prepared terms, digests | free |
 | `engine/src/family/plan_decision.rs` | three enums, six fields, `Default` | free |
-| `engine/src/capability/tuning.rs` | `Choice.provenance`, tagged candidates | free |
-| `engine/src/capability/bundle.rs`, `cli.rs`, `preflight.rs` | render the new fields | free |
+| `engine/src/capability/tuning.rs` | nothing in R1: a `Choice` becomes a `PlanDecision` row only when R5 applies a tuner choice, and that slice adds `Choice.provenance` then | free |
+| `engine/src/capability/bundle.rs`, `cli.rs` | render the new fields; `preflight.rs` owns the `decisions` column and its stub rows | free |
 | `engine/src/engine/build.rs` | `rustc-env` commit, dirty flag and nvcc version | free |
 | `engine/src/kernels/cuda/context.rs`, `native.rs` | driver and runtime version through two new `extern "C"` declarations | free; CUDA-feature only |
 | `engine/src/family/step/chunk_identity.rs`, `family/session_park.rs`, `family/step/dormant_exec.rs` | optional terms digest in `CausalNamespaceSpec` (five production sites) and one shared `ParkIdentity.cache_config` derivation (three session-park builders) | free |

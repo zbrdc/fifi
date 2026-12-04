@@ -98,6 +98,7 @@ impl MlxExecutionPlan {
                 reason: reason.into(),
             }],
             fixed_at: PlanFixity::Load,
+            ..Default::default()
         };
         Self {
             backend: "mlx",
