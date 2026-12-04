@@ -83,9 +83,11 @@ sizes from the card's total and fails on free VRAM) belongs to the multi-process
   was not exercised for the second family; nothing in it failed.
 - Second host: not measured. The laptop qualification host (RTX 4050, 6141 MiB of device
   memory, 13 GiB available) holds the banked-lane binaries from 2026-11-16, which predate the
-  ledger. The branch is synced there and a binary with the ledger is building. The existing
-  host-banked execution (the `serve-banked.json` configuration of the banked lane) is the
-  calibration subject; model placement changes only for an engine reason.
+  ledger (the EXL3 banked path, out of scope since 2026-12-02). The branch is synced there;
+  the build with the `native-cuda` feature failed at the engine's build script (no CUDA
+  toolkit found under `/usr/local`). The existing GGUF host-banked execution (expert cache
+  placement, host-staged projection groups, the host-expert relief) is the calibration
+  subject; model placement changes only for an engine reason.
 - The host ledger stays default-off and within its qualified scope (Inkling-2-Mini on the 3090
   host).
 
@@ -133,8 +135,8 @@ Implemented and in the measured paths of the 3090 host: the expert cache with pl
 (`Inkling GGUF expert cache` record: bytes, slots, layers, budget after placement, headroom),
 `moe_evict` (conditional default: decode and prefill budgets, at most 25 %), projection groups
 left on the host and staged by prefill (72 of 72 in the hog run), pinned regions, mapped-file
-prefetch, the cross-pass pin, the raw-stage pool switch (opt-in), and the host expert banks of
-the banked binary on the 6 GiB laptop device.
+prefetch, the cross-pass pin, the raw-stage pool switch (opt-in), and the host-expert relief of the
+Qwen3.6 CUDA start.
 
 Planned, not built: the VirtualExpertPool, shared physical expert allocations across models
 under Honeycomb, and hierarchical VRAM, RAM and local NVMe residency. Measured staging and
