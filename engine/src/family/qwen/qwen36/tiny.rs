@@ -42,6 +42,8 @@ const fn model(
         top_k: 2,
         moe_inter: 64,
         shared_inter: 64,
+        leading_dense: 0,
+        leading_dense_inter: 0,
         quant_bits: 4,
         quant_group: 32,
         act: Act::Silu,

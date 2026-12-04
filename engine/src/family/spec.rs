@@ -1,4 +1,5 @@
 use crate::EngError;
+use crate::family::minicpm::minicpm5::{ARCHITECTURE as MINICPM5_ARCHITECTURE, MINICPM5_15B_A2B5};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -6,13 +7,17 @@ pub enum Act {
     GeluApprox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Router {
     SoftmaxTopK {
         renorm: bool,
     },
-    /// Ungrouped sigmoid scores, normalized over the selected experts.
-    SigmoidTopK,
+    /// Ungrouped sigmoid scores, normalized over the selected experts and then scaled by
+    /// `scale`. With `bias`, a per-expert correction joins every score for the choice only.
+    SigmoidTopK {
+        bias: bool,
+        scale: f32,
+    },
     SigmoidGroup {
         groups: u32,
     },
@@ -144,6 +149,10 @@ pub struct FamilySpec {
     pub top_k: u32,
     pub moe_inter: u32,
     pub shared_inter: u32,
+    /// Leading layers with a dense feed-forward of width `leading_dense_inter`, before the
+    /// routed layers. Zero when every layer shares the family's feed-forward.
+    pub leading_dense: u32,
+    pub leading_dense_inter: u32,
     /// Affine bit width the checkpoint must declare. Zero, with `quant_group` zero, means the
     /// family fixes no width and takes it from the pack's `quantization` block.
     pub quant_bits: u32,
@@ -293,6 +302,8 @@ pub const QWEN3_6_35B_A3B: FamilySpec = FamilySpec {
     top_k: 8,
     moe_inter: 512,
     shared_inter: 512,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 4,
     quant_group: 64,
     act: Act::Silu,
@@ -350,6 +361,8 @@ pub const QWEN3_8_27B_DENSE: FamilySpec = FamilySpec {
     top_k: 0,
     moe_inter: 0,
     shared_inter: 0,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 0,
     quant_group: 0,
     act: Act::Silu,
@@ -445,6 +458,8 @@ pub const QWEN3_8_FLASH_NEXT: FamilySpec = FamilySpec {
     top_k: 10,
     moe_inter: 640,
     shared_inter: 640,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 4,
     quant_group: 64,
     act: Act::Silu,
@@ -546,6 +561,8 @@ pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     top_k: 0,
     moe_inter: 0,
     shared_inter: 0,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 0,
     quant_group: 0,
     act: Act::GeluApprox,
@@ -585,6 +602,8 @@ pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
     top_k: 0,
     moe_inter: 0,
     shared_inter: 0,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 0,
     quant_group: 0,
     act: Act::GeluApprox,
@@ -597,10 +616,52 @@ pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
     hyper: None,
 };
 
+const MINICPM5_LAYERS: [AttentionKind; 28] = [AttentionKind::Full; 28];
+
+/// MiniCPM5-15B-A2.5B: every layer attends with an output gate, layer 0 is dense and the 27
+/// routed layers score 160 experts by sigmoid plus a correction bias. The architecture values are
+/// the published Q4_K_M record's ([`MINICPM5_15B_A2B5`]), which the GGUF reader checks a file
+/// against.
+pub const MINICPM5_15B_A2_5B: FamilySpec = FamilySpec {
+    name: "minicpm5_15b_a2_5b",
+    layers: MINICPM5_15B_A2B5.layers as u32,
+    hidden: MINICPM5_15B_A2B5.hidden as u32,
+    heads_q: MINICPM5_15B_A2B5.heads as u32,
+    heads_kv: MINICPM5_15B_A2B5.kv_heads as u32,
+    head_dim: MINICPM5_15B_A2B5.head_dim as u32,
+    global_head_dim: 0,
+    global_heads_kv: 0,
+    rope_theta: MINICPM5_15B_A2B5.rope_theta,
+    rms_norm_eps: MINICPM5_15B_A2B5.rms_eps,
+    model_types: &[MINICPM5_ARCHITECTURE],
+    vocab: MINICPM5_15B_A2B5.vocab as u32,
+    feed_forward: None,
+    experts: MINICPM5_15B_A2B5.experts as u32,
+    top_k: MINICPM5_15B_A2B5.experts_used as u32,
+    moe_inter: MINICPM5_15B_A2B5.moe_inter as u32,
+    shared_inter: (MINICPM5_15B_A2B5.moe_inter * MINICPM5_15B_A2B5.shared_experts) as u32,
+    leading_dense: MINICPM5_15B_A2B5.leading_dense as u32,
+    leading_dense_inter: MINICPM5_15B_A2B5.dense_inter as u32,
+    quant_bits: 0,
+    quant_group: 0,
+    act: Act::Silu,
+    router: Router::SigmoidTopK {
+        bias: true,
+        scale: MINICPM5_15B_A2B5.routed_scale,
+    },
+    mtp: false,
+    layers_attention: &MINICPM5_LAYERS,
+    sliding_window: 0,
+    kv_shared_layers: 0,
+    linear: None,
+    hyper: None,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::family::keys::TierAssignment;
+    use crate::family::keys::validate_family;
 
     #[test]
     fn dense_27b_descriptor_matches_checkpoint_dimensions() {
@@ -709,6 +770,60 @@ mod tests {
         TierAssignment::from_keys(&[], &qwen3_8_flash_next()).expect("valid family");
     }
 
+    fn leading(spec: &FamilySpec, layers: u32, width: u32) -> FamilySpec {
+        FamilySpec {
+            leading_dense: layers,
+            leading_dense_inter: width,
+            ..*spec
+        }
+    }
+
+    #[test]
+    fn minicpm5_declares_one_leading_dense_layer_and_passes_validation() {
+        let spec = MINICPM5_15B_A2_5B;
+        TierAssignment::from_keys(&[], &spec).expect("valid family");
+        assert_eq!(
+            (spec.layers, spec.leading_dense, spec.leading_dense_inter),
+            (28, 1, 8192)
+        );
+        assert_eq!(
+            (spec.experts, spec.top_k, spec.moe_inter, spec.shared_inter),
+            (160, 16, 512, 512)
+        );
+        assert_eq!(spec.model_types, &["minicpm5_moe"]);
+        assert_eq!(
+            spec.router,
+            Router::SigmoidTopK {
+                bias: true,
+                scale: 3.66
+            }
+        );
+    }
+
+    #[test]
+    fn a_sigmoid_router_needs_a_positive_scale() {
+        for scale in [0.0, -1.0, f32::NAN] {
+            let spec = FamilySpec {
+                router: Router::SigmoidTopK { bias: true, scale },
+                ..MINICPM5_15B_A2_5B
+            };
+            assert!(validate_family(&spec).is_err(), "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn leading_dense_layers_are_bounded_and_come_with_a_width() {
+        let dense_family = leading(&QWEN3_8_27B_DENSE, 1, 8192);
+        assert!(validate_family(&dense_family).is_err());
+        let too_many = leading(&MINICPM5_15B_A2_5B, 29, 8192);
+        assert!(validate_family(&too_many).is_err());
+        let no_width = leading(&MINICPM5_15B_A2_5B, 1, 0);
+        assert!(validate_family(&no_width).is_err());
+        let no_count = leading(&MINICPM5_15B_A2_5B, 0, 8192);
+        assert!(validate_family(&no_count).is_err());
+        validate_family(&leading(&MINICPM5_15B_A2_5B, 28, 8192)).expect("every layer dense");
+    }
+
     fn shared_test_spec(
         layers_attention: &'static [AttentionKind],
         sliding_window: u32,
@@ -735,6 +850,8 @@ mod tests {
             top_k: 0,
             moe_inter: 0,
             shared_inter: 0,
+            leading_dense: 0,
+            leading_dense_inter: 0,
             quant_bits: 4,
             quant_group: 64,
             act: Act::Silu,

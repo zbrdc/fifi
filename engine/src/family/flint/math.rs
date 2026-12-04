@@ -27,7 +27,14 @@ pub fn route(logits: &[f32]) -> Result<Routed, EngError> {
         .iter()
         .map(|&x| crate::family::math::sigmoid(x))
         .collect();
-    route_experts(&scores, &Router::SigmoidTopK, 6)
+    route_experts(
+        &scores,
+        &Router::SigmoidTopK {
+            bias: false,
+            scale: 1.0,
+        },
+        6,
+    )
 }
 
 #[cfg(test)]
@@ -80,6 +87,40 @@ mod tests {
         assert!(matches!(
             route(&[-1000.0; 256]),
             Err(EngError::Backend { .. })
+        ));
+    }
+
+    #[test]
+    fn sigmoid_routing_scales_its_weights_and_refuses_a_bias() {
+        let row = [0.1, 0.4, 0.3, 0.2];
+        let plain = route_experts(
+            &row,
+            &Router::SigmoidTopK {
+                bias: false,
+                scale: 1.0,
+            },
+            2,
+        )
+        .unwrap();
+        let scaled = route_experts(
+            &row,
+            &Router::SigmoidTopK {
+                bias: false,
+                scale: 3.66,
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(plain.indices, vec![1, 2]);
+        let expected: Vec<f32> = plain.weights.iter().map(|weight| weight * 3.66).collect();
+        assert_eq!(scaled.weights, expected);
+        let biased = Router::SigmoidTopK {
+            bias: true,
+            scale: 3.66,
+        };
+        assert!(matches!(
+            route_experts(&row, &biased, 2),
+            Err(EngError::Checkpoint(_))
         ));
     }
 

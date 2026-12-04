@@ -11,7 +11,9 @@ pub struct Routed {
 }
 
 /// Selects the top-k experts from softmax probabilities or ungrouped sigmoid scores.
-/// The caller applies the scoring function; this seam never softmaxes logits.
+/// The caller applies the scoring function; this seam never softmaxes logits. A sigmoid
+/// router's weights are scaled by its `scale`; a biased one is refused, because its choice
+/// needs the correction bias this seam does not take.
 ///
 /// Error variants:
 /// - `Checkpoint` when the family declares a router kind this seam cannot route. The router kind
@@ -25,9 +27,14 @@ pub struct Routed {
 ///   native lease becomes unusable. It differs from the terminal `Backend` errors of the MLX
 ///   adapter.
 pub fn route_experts(probs: &[f32], router: &Router, top_k: u32) -> Result<Routed, EngError> {
-    let renorm = match *router {
-        Router::SoftmaxTopK { renorm } => renorm,
-        Router::SigmoidTopK => true,
+    let (renorm, scale) = match *router {
+        Router::SoftmaxTopK { renorm } => (renorm, 1.0),
+        Router::SigmoidTopK { bias: false, scale } => (true, scale),
+        Router::SigmoidTopK { bias: true, .. } => {
+            return Err(EngError::Checkpoint(
+                "a biased sigmoid router needs its correction bias".into(),
+            ));
+        }
         _ => {
             return Err(EngError::Checkpoint(
                 "router kind is not ungrouped top-k".into(),
@@ -69,7 +76,10 @@ pub fn route_experts(probs: &[f32], router: &Router, top_k: u32) -> Result<Route
     });
     ranked.truncate(top_k as usize);
     let indices = ranked.iter().map(|(index, _)| *index).collect();
-    let weights = weights_for(&ranked, renorm)?;
+    let weights = weights_for(&ranked, renorm)?
+        .into_iter()
+        .map(|weight| weight * scale)
+        .collect();
     Ok(Routed { indices, weights })
 }
 

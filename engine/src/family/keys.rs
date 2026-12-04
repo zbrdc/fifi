@@ -158,7 +158,10 @@ pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
                     .any(|dim| *dim != 0)
         }
         None => spec.experts == 0 || spec.moe_inter == 0,
-    };
+    } || matches!(
+        spec.router,
+        super::spec::Router::SigmoidTopK { scale, .. } if !(scale.is_finite() && scale > 0.0)
+    );
     if spec.layers == 0 || spec.hidden == 0 || spec.vocab == 0 || invalid_feed_forward {
         return Err(EngError::Checkpoint(format!(
             "family {} has non-positive dimensions",
@@ -166,6 +169,21 @@ pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
         )));
     }
     let declared = spec.layers_attention.len();
+    if spec.leading_dense > spec.layers {
+        return Err(EngError::Checkpoint(format!(
+            "family {} declares {} leading dense layers over {} layers",
+            spec.name, spec.leading_dense, spec.layers
+        )));
+    }
+    if (spec.leading_dense > 0) != (spec.leading_dense_inter > 0)
+        || (spec.leading_dense > 0 && spec.feed_forward.is_some())
+    {
+        return Err(EngError::Checkpoint(format!(
+            "family {} declares {} leading dense layers of width {}: the count and the width \
+             come together, and a dense family has no leading dense layers",
+            spec.name, spec.leading_dense, spec.leading_dense_inter
+        )));
+    }
     if declared != spec.layers as usize {
         return Err(EngError::Checkpoint(format!(
             "family {} declares {} layers but {} attention kinds",
@@ -406,6 +424,8 @@ mod tests {
         top_k: 4,
         moe_inter: 16,
         shared_inter: 16,
+        leading_dense: 0,
+        leading_dense_inter: 0,
         quant_bits: 4,
         quant_group: 64,
         act: Act::Silu,
@@ -688,6 +708,8 @@ mod tests {
             top_k: 4,
             moe_inter: 16,
             shared_inter: 16,
+            leading_dense: 0,
+            leading_dense_inter: 0,
             quant_bits: 4,
             quant_group: 64,
             act: Act::Silu,

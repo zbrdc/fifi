@@ -32,6 +32,8 @@ static SPEC: FamilySpec = FamilySpec {
     top_k: 2,
     moe_inter: 16,
     shared_inter: 16,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 4,
     quant_group: 64,
     act: Act::Silu,

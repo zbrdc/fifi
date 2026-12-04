@@ -137,7 +137,15 @@ impl Recipe {
             .map(|(layer, &mixer)| Visit {
                 stored: layer as u32,
                 mixer,
-                ffn,
+                // A leading layer has a dense block of its own; the rest share the family's.
+                ffn: if layer < spec.leading_dense as usize {
+                    Ffn::Dense {
+                        intermediate: spec.leading_dense_inter,
+                        act: spec.act,
+                    }
+                } else {
+                    ffn
+                },
             })
             .collect();
         let recipe = Self {
@@ -417,6 +425,42 @@ mod tests {
                 experts: 256,
                 top_k: 8,
                 shared_inter: 512,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn leading_dense_layers_get_a_dense_block_of_their_own() {
+        let recipe = Recipe::from_spec(&crate::family::spec::MINICPM5_15B_A2_5B).unwrap();
+        assert_eq!(recipe.visits.len(), 28);
+        assert_eq!(recipe.count(AttentionKind::Full), 28);
+        assert_eq!(
+            recipe.visits[0].ffn,
+            Ffn::Dense {
+                intermediate: 8192,
+                act: Act::Silu,
+            }
+        );
+        let routed = Ffn::Moe {
+            experts: 160,
+            top_k: 16,
+            inter: 512,
+            shared_inter: 512,
+            router: crate::family::spec::Router::SigmoidTopK {
+                bias: true,
+                scale: 3.66,
+            },
+            act: Act::Silu,
+        };
+        assert!(recipe.visits[1..].iter().all(|visit| visit.ffn == routed));
+        let looped = recipe
+            .visiting(&(0..28).chain(0..28).collect::<Vec<_>>())
+            .unwrap();
+        assert!(matches!(
+            looped.visits[28].ffn,
+            Ffn::Dense {
+                intermediate: 8192,
                 ..
             }
         ));
