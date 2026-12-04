@@ -184,6 +184,21 @@ pub(crate) fn number_slots(layers: &mut [Layer]) {
     }
 }
 
+/// The physical attention layer behind each attention slot of a walk: [`number_slots`] numbers
+/// the walk's attention visits in order, so slot `n` is the `n`th visit whose layer is in
+/// `attention_layers`, and it reads that layer's one weight upload. The `n`th entry is the
+/// index of that visit's layer in `attention_layers`.
+pub(crate) fn attention_slots(visits: &[Visit], attention_layers: &[usize]) -> Vec<usize> {
+    visits
+        .iter()
+        .filter_map(|visit| {
+            attention_layers
+                .iter()
+                .position(|&layer| layer == visit.layer)
+        })
+        .collect()
+}
+
 /// How an attention layer scores its queries against cached keys and values.
 pub(crate) enum Scoring {
     /// Gated full attention with rotary positions, reading the tensors of block `stem`.
@@ -1452,6 +1467,15 @@ mod dense_tensor_tests {
                 .all(|v| v.layer < 12 || v.layer > 22 || v.pass < 2)
         );
         assert_eq!(looped_visits(25, 12..=22, 3).unwrap().len(), 47);
+    }
+
+    #[test]
+    fn attention_slots_follow_each_visits_layer_at_every_depth() {
+        let mla = [3, 7, 11, 15, 19, 23, 24];
+        let order = |passes| attention_slots(&looped_visits(25, 12..=22, passes).unwrap(), &mla);
+        assert_eq!(order(1), (0..mla.len()).collect::<Vec<_>>());
+        // The prelude's 3, 7, 11; the core's 15, 19 on both passes; the tail's 23, 24.
+        assert_eq!(order(2), [0, 1, 2, 3, 4, 3, 4, 5, 6]);
     }
 
     #[test]

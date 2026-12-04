@@ -36,8 +36,8 @@ use crate::family::step::layout::{
 };
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::recipe::{
-    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, layer_visit_report,
-    looped_visits, number_slots,
+    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, attention_slots,
+    layer_visit_report, looped_visits, number_slots,
 };
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
@@ -393,6 +393,8 @@ pub(crate) struct Raon1Device {
     /// The walk `layers` realizes, pinned for the device's lifetime (one session state).
     recurrence: RecurrenceDescriptor,
     mla: Vec<MlaFactors>,
+    /// The physical MLA layer behind each of the walk's attention slots.
+    mla_of_slot: Vec<usize>,
     /// The joined taps of the `[q | k | v]` convolution of every delta-rule layer, by name.
     derived: CudaWeights,
     sc: Scratch,
@@ -511,7 +513,9 @@ impl Raon1Device {
         let evict_cfg = MoeEvictConfig::from_env()?;
         let cold_boot_embed = raon_cold_boot_embed_enabled()?;
         let passes = planned_loop_passes()?;
-        let mut layers: Vec<Layer> = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?
+        let visits = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
+        let mla_of_slot = attention_slots(&visits, spec.mla_layers);
+        let mut layers: Vec<Layer> = visits
             .into_iter()
             .map(|visit| layer_recipe(spec, &hy, visit.layer))
             .collect();
@@ -846,6 +850,7 @@ impl Raon1Device {
             layers,
             recurrence,
             mla,
+            mla_of_slot,
             derived,
             sc,
             state,
@@ -1816,9 +1821,15 @@ impl Model for Raon1Device {
         _n: usize,
     ) -> Result<(latent::Dims, latent::LatentRows<'_>), EngError> {
         let sc = &self.sc;
-        let factors = self.mla.get(slot).ok_or_else(|| {
-            EngError::BadRequest(format!("raon1: no latent attention in slot {slot}"))
-        })?;
+        // Attention slots number the walk's latent visits in order; the factors are the
+        // physical layers' one upload, read through each visit's block.
+        let factors = self
+            .mla_of_slot
+            .get(slot)
+            .and_then(|&layer| self.mla.get(layer))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("raon1: no latent attention in slot {slot}"))
+            })?;
         let layer_cache = self.cells * MLA_ROW * 2;
         let dims = latent::Dims {
             heads: HEADS,
