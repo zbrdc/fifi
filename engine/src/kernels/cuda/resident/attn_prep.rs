@@ -240,10 +240,12 @@ pub(in crate::kernels::cuda) fn check_shape(shape: &AttnPrepShape) -> Result<Att
         ));
     }
     let ld = to_int("ld", shape.ld)?;
+    let head_dim = to_int("head_dim", shape.head_dim)?;
     Ok(AttnInts {
         m,
         n_head,
         n_kv_head,
+        head_dim,
         n_rot,
         rows,
         ld,
@@ -389,10 +391,12 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
         ));
     }
     let ld = rows_to_int("ld", shape.ld)?;
+    let head_dim = rows_to_int("head_dim", HEAD_DIM)?;
     Ok(AttnInts {
         m,
         n_head,
         n_kv_head,
+        head_dim,
         n_rot,
         rows,
         ld,

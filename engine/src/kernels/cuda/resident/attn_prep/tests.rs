@@ -511,11 +511,6 @@ fn attn_prep_handles_other_shapes() {
         Bound::Rp1,
         &mut rep,
     );
-    for (head_dim, n_rot) in [(128, 128), (128, 64), (128, 2)] {
-        let mut narrow = Cfg::new(shape(head_dim, 16, 2, n_rot, 3, 40), 12);
-        narrow.scale = 2.5;
-        case(&narrow, Group::Model, Bound::Rp1, &mut rep);
-    }
     let mut wide = qwen(3, 110);
     wide.ld += 64;
     case(&Cfg::new(wide, 100), Group::Model, Bound::Rp1, &mut rep);
@@ -528,6 +523,23 @@ fn attn_prep_handles_other_shapes() {
         case(&cfg, Group::Model, Bound::Tight, &mut rep);
     }
     rep.print("T2");
+}
+
+/// Head size 128 through the templated kernel, apart from the D256 regression so that each runs on
+/// its own: the MiniCPM5 geometry (32 q heads over 2 kv heads) is not on the device yet, so this
+/// uses 16 over 2 with every rotated width and one long position.
+#[test]
+fn attn_prep_runs_at_head_size_128() {
+    if !testkit::device_present("attn_prep_runs_at_head_size_128") {
+        return;
+    }
+    let mut rep = Report::default();
+    for (n_rot, m, rows, pos) in [(128, 3, 40, 12), (64, 3, 40, 12), (2, 1, 70_004, 70_001)] {
+        let mut narrow = Cfg::new(shape(128, 16, 2, n_rot, m, rows), pos);
+        narrow.scale = 2.5;
+        case(&narrow, Group::Model, Bound::Rp1, &mut rep);
+    }
+    rep.print("D128");
 }
 
 // ---- T3 to T6 ----------------------------------------------------------------------------
@@ -641,7 +653,7 @@ fn shape_rows() -> Vec<Row> {
     let mut add = |label: &str, tag: &str, f: fn(&mut Fx, usize), v: usize| {
         rows.push(row(&format!("{label} {v}"), &format!("attn_prep: {tag}:"), move |fx| f(fx, v)));
     };
-    for v in [128, 0, 512] { add("head_dim", "head_dim", |fx, v| fx.shape.head_dim = v, v); }
+    for v in [0, 64, 512] { add("head_dim", "head_dim", |fx, v| fx.shape.head_dim = v, v); }
     for v in [0, 257, usize::MAX] { add("n_head", "n_head", |fx, v| fx.shape.n_head = v, v); }
     for v in [0, 65] { add("n_kv_head", "n_kv_head", |fx, v| fx.shape.n_kv_head = v, v); }
     for v in [0, 65_536, usize::MAX] { add("m", "m", |fx, v| fx.shape.m = v, v); }

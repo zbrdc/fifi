@@ -19,8 +19,6 @@ use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
-/// The only head size of the vendored kernel.
-const HEAD_DIM: usize = 256;
 /// `slot_mode` of `inference_cuda_attn_prep_args`: the row is the position.
 const SLOT_POSITION: c_int = 0;
 
@@ -77,6 +75,7 @@ pub(in crate::kernels::cuda) struct AttnInts {
     pub(in crate::kernels::cuda) m: c_int,
     pub(in crate::kernels::cuda) n_head: c_int,
     pub(in crate::kernels::cuda) n_kv_head: c_int,
+    pub(in crate::kernels::cuda) head_dim: c_int,
     pub(in crate::kernels::cuda) n_rot: c_int,
     pub(in crate::kernels::cuda) rows: c_int,
     pub(in crate::kernels::cuda) ld: c_int,
@@ -121,15 +120,16 @@ fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
 fn needs(ints: &AttnInts) -> Result<Needs, DeviceFailure> {
     let (m, ld, rows) = (size(ints.m)?, size(ints.ld)?, size(ints.rows)?);
     let (heads, kv_heads) = (size(ints.n_head)?, size(ints.n_kv_head)?);
-    let row_w = product(&[heads * 2 + kv_heads * 2, HEAD_DIM])?;
+    let head_dim = size(ints.head_dim)?;
+    let row_w = product(&[heads * 2 + kv_heads * 2, head_dim])?;
     let proj_floats = product(&[m.saturating_sub(1), ld])?
         .checked_add(row_w)
         .ok_or_else(invalid_argument)?;
     Ok(Needs {
         proj: product(&[proj_floats, 4])?,
-        norm: HEAD_DIM * 4,
-        q: product(&[m, heads, HEAD_DIM, 4])?,
-        cache: product(&[rows, kv_heads, HEAD_DIM, 2])?,
+        norm: head_dim * 4,
+        q: product(&[m, heads, head_dim, 4])?,
+        cache: product(&[rows, kv_heads, head_dim, 2])?,
         inv_freq: product(&[size(ints.n_rot)? / 2, 4])?,
     })
 }
@@ -209,7 +209,7 @@ pub(in crate::kernels::cuda) fn attn_prep_launch(
         m: ints.m,
         n_head: ints.n_head,
         n_kv_head: ints.n_kv_head,
-        head_dim: 256,
+        head_dim: ints.head_dim,
         n_rot: ints.n_rot,
         rows: ints.rows,
         has_gate: 1,
