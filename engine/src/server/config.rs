@@ -34,11 +34,12 @@ impl std::fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// The family names that this build recognizes, including staged backends.
-pub(crate) const FAMILIES: [&str; 12] = [
+pub(crate) const FAMILIES: [&str; 13] = [
     FAKE_FAMILY,
     FLASH_FAMILY,
     Q36_FAMILY,
     DENSE_FAMILY,
+    crate::family::spec::QWEN_FAMILY,
     FLINT_FAMILY,
     NEMOTRON_FAMILY,
     GEMMA4_FAMILY,
@@ -398,10 +399,33 @@ impl Config {
         {
             config.raw_engines = items.clone();
         }
+        config.resolve_qwen_family()?;
         config.resolve_tokenizer_dirs()?;
         config.fold_kv_cache()?;
         config.check()?;
         Ok(config)
+    }
+
+    /// Rewrites every `family: "qwen"` entry to the model its directory holds, so the starters,
+    /// protocols, reuse defaults and option gates keep reading a model's family name. Runs before
+    /// anything reads the name; a directory that names no model of the family is refused here.
+    fn resolve_qwen_family(&mut self) -> Result<(), StartupError> {
+        for (index, engine) in self.engines.iter_mut().enumerate() {
+            if engine.family != crate::family::spec::QWEN_FAMILY {
+                continue;
+            }
+            match crate::family::qwen::identity::identify(&engine.model_dir) {
+                Ok(spec) => engine.family = spec.name.to_owned(),
+                Err(error) => {
+                    return Err(StartupError(format!(
+                        "engines[{index}].model_dir {}: {}",
+                        engine.model_dir.display(),
+                        error.describe()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_tokenizer_dirs(&mut self) -> Result<(), StartupError> {
@@ -1321,6 +1345,59 @@ mod tests {
     const FLASH: &str = r#""family": "qwen3_8_flash_next""#;
 
     #[test]
+    fn a_qwen_entry_takes_the_family_of_the_model_its_directory_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = |extra: &str| {
+            VALID
+                .replace(
+                    r#""family": "fake""#,
+                    &format!(r#""family": "qwen"{extra}"#),
+                )
+                .replace(
+                    r#""model_dir": "m""#,
+                    &format!(r#""model_dir": "{}""#, dir.path().display()),
+                )
+        };
+        let refused = message(load(&text("")));
+        assert!(
+            refused.contains("engines[0]")
+                && refused.contains("family qwen")
+                && refused.contains("names no model"),
+            "{refused}"
+        );
+
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"qwen4_moe"}"#,
+        )
+        .expect("config");
+        let config = load(&text("")).expect("identified");
+        assert_eq!(config.engines[0].family, "qwen3_8_flash_next");
+        // The option gates read the resolved family: a Qwen4 directory takes the next shape,
+        // which reads no `qwen36` block.
+        let gate = message(load(&text(r#", "qwen36": {}"#)));
+        assert!(
+            gate.contains("sets qwen36, which only the qwen3_6_35b_a3b family"),
+            "{gate}"
+        );
+
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"qwen3_5_moe"}"#,
+        )
+        .expect("config");
+        assert_eq!(
+            load(&text("")).expect("identified").engines[0].family,
+            "qwen3_6_35b_a3b"
+        );
+        let gate = message(load(&text(r#", "flash_next": {}"#)));
+        assert!(
+            gate.contains("sets flash_next, which only the qwen3_8_flash_next family"),
+            "{gate}"
+        );
+    }
+
+    #[test]
     fn a_flash_next_entry_reads_its_object_and_names_the_model_after_the_family() {
         let text = VALID.replace(
             r#""family": "fake""#,
@@ -2124,8 +2201,14 @@ mod tests {
             "gamma": "team-shared"
         });
         let cfg = load(&ok_val.to_string()).expect("valid tenant_namespaces");
-        assert_eq!(cfg.tenant_namespaces.get("alpha").map(String::as_str), Some("team-shared"));
-        assert_eq!(cfg.tenant_namespaces.get("gamma").map(String::as_str), Some("team-shared"));
+        assert_eq!(
+            cfg.tenant_namespaces.get("alpha").map(String::as_str),
+            Some("team-shared")
+        );
+        assert_eq!(
+            cfg.tenant_namespaces.get("gamma").map(String::as_str),
+            Some("team-shared")
+        );
 
         let mut empty_label: serde_json::Value = serde_json::from_str(VALID).unwrap();
         empty_label["tenant_namespaces"] = serde_json::json!({"alpha": ""});

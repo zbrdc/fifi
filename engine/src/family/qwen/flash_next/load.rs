@@ -1218,6 +1218,42 @@ mod tests {
     }
 
     #[test]
+    fn model_shape_reads_the_qwen4_config_through_the_same_dimensions() {
+        // Qwen4-35B-A3B is the Flash-Next shape in other sizes; nothing in the step is told
+        // which model it is, every dimension comes from the configuration.
+        let (shape, kinds) = model_shape(include_bytes!(
+            "../../../../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .unwrap();
+        assert_eq!(shape.hyper.branches(), 4, "hyper branches");
+        assert_eq!(shape.hyper.hidden(), 2048, "hidden");
+        assert_eq!(shape.hyper.rank(), 256, "hyper rank");
+        assert_eq!(shape.hyper.width(), 8192, "hyper width");
+        assert_eq!(
+            (shape.moe.experts(), shape.moe.top_k(), shape.moe.inter()),
+            (256, 8, 512)
+        );
+        assert_eq!(
+            (shape.delta.key_heads(), shape.delta.value_heads()),
+            (16, 32)
+        );
+        assert_eq!(shape.ple_layer, 1, "ple layer");
+        assert_eq!(shape.vocab, 248_320, "vocabulary size");
+        assert_eq!(kinds.len(), 40, "layer kind count");
+        let qsa: Vec<usize> = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, is_qsa)| **is_qsa)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            qsa,
+            [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
+            "QSA layer indices"
+        );
+    }
+
+    #[test]
     fn model_shape_rejects_a_missing_field() {
         let mut value: Value = serde_json::from_slice(CONFIG).unwrap();
         value["text_config"]

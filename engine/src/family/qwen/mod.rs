@@ -8,6 +8,8 @@ pub(crate) mod cuda;
     reason = "the factory wires the MLX and the opt-in CUDA executors (`cuda_decode`); the allow covers the pieces still reached only by tests until the family is qualified"
 )]
 pub(crate) mod flash_next;
+/// The `qwen` family: which model a checkpoint is, and which starter serves it.
+pub(crate) mod identity;
 #[allow(
     dead_code,
     reason = "the Q36 host reference serves later work; until it lands, only tests and the Mac reference run call it"

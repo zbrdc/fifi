@@ -209,6 +209,13 @@ impl FamilySpec {
         }
     }
 
+    /// Whether a configuration names this model: one of `seen` (the `model_type` values at
+    /// the root and in `text_config`) is one of `model_types`.
+    pub fn matches_model_type(&self, seen: &[String]) -> bool {
+        seen.iter()
+            .any(|value| self.model_types.contains(&value.as_str()))
+    }
+
     /// The physical layer whose K/V a shared layer attends into: the last layer
     /// before `first_shared_layer` with the same attention kind. Safe on an
     /// unvalidated descriptor: every index is bounds-checked.
@@ -485,6 +492,81 @@ pub fn qwen3_8_flash_next() -> FamilySpec {
     QWEN3_8_FLASH_NEXT
 }
 
+/// Ten QSA (sparse full-attention) layers at indices 3, 7, ..., 39; the rest DeltaNet.
+const QWEN4_35B_A3B_LAYERS: [AttentionKind; 40] = qwen4_attention();
+
+const fn qwen4_attention() -> [AttentionKind; 40] {
+    let mut kinds = [AttentionKind::DeltaNet; 40];
+    let mut index = 3;
+    while index < kinds.len() {
+        kinds[index] = AttentionKind::Qsa;
+        index += 4;
+    }
+    kinds
+}
+
+/// Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`), model type `qwen4_moe`: the Flash-Next shape in
+/// Qwen3.6's dimensions, pinned by `tests/fixtures/qwen4_35b_a3b_config.json`. Forty layers of
+/// DeltaNet with a QSA layer every fourth, four hyper-connection branches of rank 256, a
+/// 3-gram embedding at layer index 1, MoE of 256 experts (top 8, intermediate 512) beside one
+/// shared expert, 16 query and 2 key/value heads of width 256, DeltaNet with 16 key and 32 value
+/// heads of width 128. The configuration names the root model type `qwen4_moe` and the
+/// `text_config` type `qwen4_moe_text`. Its GGUF carries the Flash-Next architecture `qwen4exp`.
+///
+/// The quantization fields are zero: no pack of this model exists yet, so the family fixes no
+/// width. Trained to 1,048,576 positions; the served context is the executor's limit.
+pub const QWEN4_35B_A3B: FamilySpec = FamilySpec {
+    name: "qwen4_35b_a3b",
+    layers: 40,
+    hidden: 2048,
+    heads_q: 16,
+    heads_kv: 2,
+    head_dim: 256,
+    global_head_dim: 0,
+    global_heads_kv: 0,
+    rope_theta: 10_000_000.0,
+    rms_norm_eps: 1e-6,
+    model_types: &["qwen4_moe", "qwen4_moe_text"],
+    vocab: 248_320,
+    feed_forward: None,
+    experts: 256,
+    top_k: 8,
+    moe_inter: 512,
+    shared_inter: 512,
+    quant_bits: 0,
+    quant_group: 0,
+    act: Act::Silu,
+    router: Router::SoftmaxTopK { renorm: true },
+    mtp: true,
+    layers_attention: &QWEN4_35B_A3B_LAYERS,
+    sliding_window: 0,
+    kv_shared_layers: 0,
+    linear: Some(LinearAttention {
+        key_heads: 16,
+        key_head_dim: 128,
+        value_heads: 32,
+        value_head_dim: 128,
+        conv_kernel: 4,
+    }),
+    hyper: Some(HyperConnection {
+        branches: 4,
+        rank: 256,
+    }),
+};
+
+/// The family name of the Qwen lineage. Its models are identified from their checkpoints
+/// (`family::qwen::identity`), never named by the operator.
+pub const QWEN_FAMILY: &str = "qwen";
+
+/// Every model of the Qwen lineage, each a spec over the shared engine. The model types of the
+/// specs are disjoint, so a checkpoint's `model_type` names at most one of them.
+pub const QWEN_VARIANTS: &[FamilySpec] = &[
+    QWEN3_6_35B_A3B,
+    QWEN3_8_27B_DENSE,
+    QWEN3_8_FLASH_NEXT,
+    QWEN4_35B_A3B,
+];
+
 const fn gemma4_attention<const N: usize>() -> [AttentionKind; N] {
     let mut kinds = [AttentionKind::Sliding; N];
     let mut index = 5;
@@ -662,6 +744,117 @@ mod tests {
     use super::*;
     use crate::family::keys::TierAssignment;
     use crate::family::keys::validate_family;
+
+    #[test]
+    fn qwen4_descriptor_matches_the_pinned_checkpoint() {
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("the pinned config.json parses");
+        let text = &config["text_config"];
+        let n = |path: &str| text[path].as_u64().expect("an integer field") as u32;
+        let spec = QWEN4_35B_A3B;
+        assert_eq!(spec.layers, n("num_hidden_layers"));
+        assert_eq!(spec.hidden, n("hidden_size"));
+        assert_eq!(spec.heads_q, n("num_attention_heads"));
+        assert_eq!(spec.heads_kv, n("num_key_value_heads"));
+        assert_eq!(spec.head_dim, n("head_dim"));
+        assert_eq!(spec.vocab, n("vocab_size"));
+        assert_eq!(spec.experts, n("num_experts"));
+        assert_eq!(spec.top_k, n("num_experts_per_tok"));
+        assert_eq!(spec.moe_inter, n("moe_intermediate_size"));
+        assert_eq!(spec.shared_inter, n("shared_expert_intermediate_size"));
+        assert_eq!(
+            spec.rope_theta,
+            text["rope_parameters"]["rope_theta"]
+                .as_f64()
+                .expect("theta") as f32
+        );
+        assert_eq!(
+            spec.rms_norm_eps,
+            text["rms_norm_eps"].as_f64().expect("eps") as f32
+        );
+        let hyper = spec.hyper.expect("hyper-connections");
+        assert_eq!(
+            (hyper.branches, hyper.rank),
+            (n("hc_count"), n("hc_lowrank"))
+        );
+        let linear = spec.linear.expect("DeltaNet");
+        assert_eq!(
+            (
+                linear.key_heads,
+                linear.key_head_dim,
+                linear.value_heads,
+                linear.value_head_dim,
+                linear.conv_kernel
+            ),
+            (
+                n("linear_num_key_heads"),
+                n("linear_key_head_dim"),
+                n("linear_num_value_heads"),
+                n("linear_value_head_dim"),
+                n("linear_conv_kernel_dim")
+            )
+        );
+        // The descriptor's attention table is the configuration's `layer_types`: a QSA layer
+        // where the file says full attention, DeltaNet where it says linear attention.
+        let full: Vec<bool> = text["layer_types"]
+            .as_array()
+            .expect("layer_types")
+            .iter()
+            .map(|kind| kind.as_str() == Some("full_attention"))
+            .collect();
+        assert_eq!(full.len(), spec.layers as usize);
+        assert!(
+            full.iter()
+                .zip(spec.layers_attention.iter())
+                .all(|(full, kind)| *full == (*kind == AttentionKind::Qsa))
+        );
+        let qsa: Vec<usize> = spec
+            .layers_attention
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| **kind == AttentionKind::Qsa)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(qsa, (3..40).step_by(4).collect::<Vec<_>>());
+        assert!(spec.mtp);
+        assert!(spec.reads_quantization_from_pack(), "no pack exists yet");
+        assert_eq!(spec.model_types, ["qwen4_moe", "qwen4_moe_text"]);
+        assert!(
+            config["model_type"]
+                .as_str()
+                .is_some_and(|t| spec.model_types.contains(&t))
+        );
+        assert!(
+            text["model_type"]
+                .as_str()
+                .is_some_and(|t| spec.model_types.contains(&t))
+        );
+        TierAssignment::from_keys(&[], &spec).expect("a valid descriptor");
+    }
+
+    #[test]
+    fn qwen_variants_have_disjoint_model_types_so_a_checkpoint_names_one_model() {
+        for (index, one) in QWEN_VARIANTS.iter().enumerate() {
+            for other in &QWEN_VARIANTS[index + 1..] {
+                assert!(
+                    one.model_types
+                        .iter()
+                        .all(|t| !other.model_types.contains(t)),
+                    "{} and {} share a model type",
+                    one.name,
+                    other.name
+                );
+            }
+        }
+        assert_eq!(QWEN_VARIANTS.len(), 4);
+        let seen = |types: &[&str]| types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert!(QWEN4_35B_A3B.matches_model_type(&seen(&["qwen4_exp", "qwen4_moe"])));
+        assert!(QWEN4_35B_A3B.matches_model_type(&seen(&["qwen4_moe_text"])));
+        assert!(!QWEN4_35B_A3B.matches_model_type(&seen(&["qwen4_exp", "qwen4_moe_vision"])));
+        assert!(!QWEN4_35B_A3B.matches_model_type(&[]));
+    }
 
     #[test]
     fn dense_27b_descriptor_matches_checkpoint_dimensions() {
