@@ -47,11 +47,21 @@ pub(crate) struct Names {
     pub(crate) shared: [String; 3],
 }
 
+/// How a sigmoid router rounds its scores and scales its kept weights.
+pub(crate) enum SigmoidRule {
+    /// The kernel's own f32 sigmoid, ties by expert index; the weights are the kept scores
+    /// over their sum. The profile Raon-1 serves with.
+    Device,
+    /// Scores rounded as the Rust host rounds them, ties like `total_cmp`; a weight is `scale`
+    /// times its score over the greater of the kept sum and `floor`.
+    Host { floor: f32, scale: f32 },
+}
+
 /// How a router turns its logits into the kept experts and their weights.
 pub(crate) enum Router {
     /// A sigmoid per expert; `bias` names what is added to every expert's probability before
     /// the choice. The shared expert's output enters whole.
-    Sigmoid { bias: String },
+    Sigmoid { bias: String, rule: SigmoidRule },
     /// A softmax over the experts, renormalized over the kept ones. The shared expert's output
     /// enters scaled by the sigmoid of the row's product with the vector `shared_gate`.
     Softmax { shared_gate: String },
@@ -295,13 +305,14 @@ pub(crate) fn forward_on<D: Device>(
     };
     let status = D::buffer_range(&sc.status, 0, D::buffer_bytes(&sc.status))?;
     let gated = match (&names.rule, &sc.gated) {
-        (Router::Sigmoid { bias }, _) => {
+        (Router::Sigmoid { bias, rule }, _) => {
             D::router_sigmoid(
                 io,
                 shape,
                 D::buffer_range(x_f32, 0, n * hidden * 4)?,
                 io.raw(&names.router)?,
                 io.raw(bias)?,
+                *rule,
                 D::buffer_range(&sc.logits, 0, n * d.experts * 4)?,
                 D::buffer_range(&sc.ids, 0, n * used * 4)?,
                 D::buffer_range(&sc.weights, 0, n * used * 4)?,
@@ -581,13 +592,14 @@ pub(super) fn run_router_cuda<'a>(
     let ids_range = sc.ids.range(0, n * d.used * 4)?;
     let weights_range = sc.weights.range(0, n * d.used * 4)?;
     match (&names.rule, &sc.gated) {
-        (Router::Sigmoid { bias }, _) => {
+        (Router::Sigmoid { bias, rule }, _) => {
             CudaDev::router_sigmoid(
                 io,
                 shape,
                 x_range,
                 io.raw(&names.router)?,
                 io.raw(bias)?,
+                *rule,
                 sc.logits.range(0, n * d.experts * 4)?,
                 ids_range,
                 weights_range,
@@ -716,9 +728,8 @@ pub(super) fn run_stacks_down_cuda(
     let [gate, up, down] = stacks;
     let gu_row = used * 2 * inner * 4;
     let stride = 2 * inner;
-    let grouped = |w: &crate::kernels::cuda::NativeWeight| {
-        !io.exact && n >= GROUPED_FROM && routed_serves(w)
-    };
+    let grouped =
+        |w: &crate::kernels::cuda::NativeWeight| !io.exact && n >= GROUPED_FROM && routed_serves(w);
     let gate_up = grouped(gate) && grouped(up);
     let down_grouped = grouped(down);
     let ids = if gate_up || down_grouped {

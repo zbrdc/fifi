@@ -146,7 +146,6 @@ use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, DeviceRange as MetalRange,
     ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
     GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
-    dense_gemm_mma_enabled,
     GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
     GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
     GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
@@ -165,7 +164,7 @@ use crate::kernels::metal::{
     ShortConvCall as MetalShortConvCall, SlotMode as MetalSlotMode,
     SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
     SwigluRowsShape as MetalSwigluRowsShape,
-    attn_decode_part_bytes as metal_attn_decode_part_bytes,
+    attn_decode_part_bytes as metal_attn_decode_part_bytes, dense_gemm_mma_enabled,
     moe_bounds_u32_len as metal_moe_bounds_u32_len,
 };
 
@@ -421,6 +420,7 @@ pub(crate) trait Device: Copy + 'static {
         x: Self::Range<'_>,
         w: Self::Range<'_>,
         bias: Self::Range<'_>,
+        rule: moe::SigmoidRule,
         logits: Self::Range<'_>,
         ids: Self::Range<'_>,
         weights: Self::Range<'_>,
@@ -1747,6 +1747,7 @@ impl Device for Cuda {
         x: DeviceRange<'_>,
         w: DeviceRange<'_>,
         bias: DeviceRange<'_>,
+        rule: moe::SigmoidRule,
         logits: DeviceRange<'_>,
         ids: DeviceRange<'_>,
         weights: DeviceRange<'_>,
@@ -1775,7 +1776,14 @@ impl Device for Cuda {
                 ids,
                 weights,
                 status,
-                bias: Some(CudaRouterSigmoidBias::KernelRounded(bias)),
+                bias: Some(match rule {
+                    moe::SigmoidRule::Device => CudaRouterSigmoidBias::KernelRounded(bias),
+                    moe::SigmoidRule::Host { floor, scale } => CudaRouterSigmoidBias::HostRounded {
+                        values: bias,
+                        floor,
+                        scale,
+                    },
+                }),
             },
         )
     }
@@ -3216,6 +3224,7 @@ impl Device for Metal {
         x: MetalRange<'_>,
         w: MetalRange<'_>,
         bias: MetalRange<'_>,
+        rule: moe::SigmoidRule,
         logits: MetalRange<'_>,
         ids: MetalRange<'_>,
         weights: MetalRange<'_>,
@@ -3240,7 +3249,14 @@ impl Device for Metal {
             ids,
             weights,
             status,
-            bias: Some(MetalRouterSigmoidBias::KernelRounded(bias)),
+            bias: Some(match rule {
+                moe::SigmoidRule::Device => MetalRouterSigmoidBias::KernelRounded(bias),
+                moe::SigmoidRule::Host { floor, scale } => MetalRouterSigmoidBias::HostRounded {
+                    values: bias,
+                    floor,
+                    scale,
+                },
+            }),
         })
     }
 

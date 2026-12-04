@@ -1241,6 +1241,7 @@ fn metal_walk_routed_moe_softmax_and_sigmoid_match_cpu_reference() {
                     } else {
                         moe::Router::Sigmoid {
                             bias: side_name.into(),
+                            rule: moe::SigmoidRule::Device,
                         }
                     },
                     stacks: ["moe.gate".into(), "moe.up".into(), "moe.down".into()],

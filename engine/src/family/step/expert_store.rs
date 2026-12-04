@@ -4367,6 +4367,7 @@ mod tests {
             router: "blk.1.ffn_gate_inp.weight".into(),
             rule: moe::Router::Sigmoid {
                 bias: "blk.1.exp_probs_b.bias".into(),
+                rule: moe::SigmoidRule::Device,
             },
             stacks: [
                 "blk.1.ffn_gate_exps.weight".into(),
