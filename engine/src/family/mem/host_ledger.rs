@@ -10,9 +10,11 @@
 //! process, the largest host figure that process admitted inside its load window, and
 //! [`super::HostFacts::spare`] and [`super::HostFacts::payload_spare`] subtract the promises of
 //! the other live processes. Bytes of the need that an allocation materializes inside the
-//! window are reported by that allocation ([`HostLedger::materialized`]) and credited back to
-//! the owner's later checks, so each byte is counted once; no family reports any today (Inkling's
-//! text state grows after its window closes), so the credit is armed and unexercised. Every
+//! window are reported by that allocation (`HostLedger::materialized`) and credited back to
+//! the owner's later checks, so each byte is counted once. No family reports any today
+//! (Inkling's text state grows after its window closes), so the report and the credit are
+//! compiled into test builds only until the first production allocation reports inside a
+//! window; a production promise carries the need in full. Every
 //! admission caller (each family's load plan, the host store,
 //! the KV disk parking, the tier plans, progressive residency) is coordinated through that one
 //! subtraction and through nothing else; a refusal inside another process's window names the
@@ -76,7 +78,9 @@ static WINDOW_NEED: AtomicU64 = AtomicU64::new(0);
 static WINDOW_DEVICE: AtomicU64 = AtomicU64::new(0);
 /// The bytes the owner has reported materialized of the window's need by the allocation that
 /// materialized them ([`HostLedger::materialized`]): the largest figure reported inside the
-/// window.
+/// window. Test builds only: no production allocation reports inside a load window yet, so a
+/// production promise carries the need in full.
+#[cfg(test)]
 static WINDOW_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
 /// The ledger of the open window, which its allocations' reports publish through.
 static WINDOW_LEDGER: std::sync::Mutex<Option<HostLedger>> = std::sync::Mutex::new(None);
@@ -208,7 +212,10 @@ impl HostLedger {
         let released = if need == 0 && device == 0 {
             "closed its load window with no promise".to_string()
         } else {
+            #[cfg(test)]
             let materialized = Self::materialized_of_window();
+            #[cfg(not(test))]
+            let materialized = 0;
             format!(
                 "withdrew its promise of {need} bytes ({materialized} materialized, {device} on the device)"
             )
@@ -239,7 +246,8 @@ impl HostLedger {
 
     /// The bytes the owner has materialized of the window's need: what its allocations
     /// reported, capped at the need; 0 outside a window. A later check of the same need counts
-    /// these bytes as taken already.
+    /// these bytes as taken already. Test builds only.
+    #[cfg(test)]
     pub(crate) fn own_materialized_bytes() -> u64 {
         if !Self::window_open() {
             return 0;
@@ -247,6 +255,7 @@ impl HostLedger {
         Self::materialized_of_window()
     }
 
+    #[cfg(test)]
     fn materialized_of_window() -> u64 {
         WINDOW_MATERIALIZED
             .load(Ordering::SeqCst)
@@ -259,11 +268,11 @@ impl HostLedger {
     /// need's first admission with bytes still free (measured 2026-12-04: two Inkling loads
     /// admitted where one fits). The resident set cannot stand in for this figure: it also
     /// grows by the owner's reads of bytes that are not the need, and crediting those would
-    /// under-reserve the need's own allocation. Nothing changes outside a window.
-    #[allow(
-        dead_code,
-        reason = "no allocation of an admitted need falls inside a load window today; Inkling's text state grows after its window closes"
-    )]
+    /// under-reserve the need's own allocation. Nothing changes outside a window. Test builds
+    /// only: the credit waits for its first production caller, an allocation that reports
+    /// after it has taken the bytes (the withdrawn hook of 2026-12-04 reported before the
+    /// state's admission and admitted two loads where one fits).
+    #[cfg(test)]
     pub(crate) fn materialized(bytes: u64, what: &'static str) {
         if !Self::window_open() {
             return;
@@ -291,12 +300,14 @@ impl HostLedger {
 
     /// Writes the window's outstanding reservation: its need and device figure less what the
     /// owner has materialized of the need. Readers count each byte once, since the materialized
-    /// bytes have already left `MemAvailable`.
+    /// bytes have already left `MemAvailable` (test builds; a production promise is the need
+    /// in full).
     fn publish(&self, what: &str) {
         let outstanding = WINDOW_NEED
             .load(Ordering::SeqCst)
-            .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst))
-            .saturating_sub(Self::materialized_of_window());
+            .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst));
+        #[cfg(test)]
+        let outstanding = outstanding.saturating_sub(Self::materialized_of_window());
         let _ = std::fs::create_dir_all(&self.directory);
         let temporary = self.directory.join(format!(
             "{}.{}.tmp",
@@ -364,6 +375,7 @@ impl HostLedger {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(self.file_of(self.pid));
         WINDOW_NEED.store(0, Ordering::SeqCst);
         WINDOW_DEVICE.store(0, Ordering::SeqCst);
+        #[cfg(test)]
         WINDOW_MATERIALIZED.store(0, Ordering::SeqCst);
         *WINDOW_LEDGER
             .lock()

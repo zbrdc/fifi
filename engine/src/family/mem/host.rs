@@ -379,9 +379,9 @@ impl HostFacts {
     /// The one admission check, under the ledger lock: the other processes' promises are read
     /// again there, since the facts were read before this decision, and a promise published in
     /// between is charged here. The snapshot's own figure stays charged as well: its
-    /// `MemAvailable` predates any allocation a since-withdrawn promise stood for. The owner's
-    /// materialized bytes inside its own window are credited back: `MemAvailable` already lacks
-    /// them, and the window's need is asked for once.
+    /// `MemAvailable` predates any allocation a since-withdrawn promise stood for. Test builds
+    /// credit the owner's materialized bytes inside its own window back (`MemAvailable`
+    /// already lacks them); no production allocation reports inside a window yet.
     fn admit_within(
         &self,
         required: u64,
@@ -392,7 +392,10 @@ impl HostFacts {
             let promised_others = self
                 .others_promised
                 .max(super::host_ledger::HostLedger::others_promised_bytes());
+            #[cfg(test)]
             let materialized = super::host_ledger::HostLedger::own_materialized_bytes();
+            #[cfg(not(test))]
+            let materialized = 0;
             let spare = spare_unreserved
                 .saturating_add(materialized)
                 .saturating_sub(promised_others);
