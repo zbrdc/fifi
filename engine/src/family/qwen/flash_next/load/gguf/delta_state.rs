@@ -117,7 +117,7 @@ impl<'a> StatePlan<'a> {
             raw.resize(count * self.row_bytes, 0);
             self.reader
                 .read(first * self.row_bytes, &mut raw, |src, dst| {
-                    model.weights.read_range(&self.entry.name, src as u64, dst)
+                    self.entry.read_range(&model.weights, src as u64, dst)
                 })?;
             let values = dequantize(self.entry.ty, &raw)?;
             if values.len() != count * self.row_elements {

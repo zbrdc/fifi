@@ -66,11 +66,8 @@ impl<'a> FloatPlan<'a> {
         for first in (0..self.elements).step_by(chunk_elements) {
             let count = chunk_elements.min(self.elements - first);
             raw.resize(count * self.scalar_bytes, 0);
-            model.weights.read_range(
-                &self.entry.name,
-                (first * self.scalar_bytes) as u64,
-                &mut raw,
-            )?;
+            self.entry
+                .read_range(&model.weights, (first * self.scalar_bytes) as u64, &mut raw)?;
             let values = dequantize(self.entry.ty, &raw)?;
             if values.len() != count {
                 return Err(EngError::Checkpoint(format!(

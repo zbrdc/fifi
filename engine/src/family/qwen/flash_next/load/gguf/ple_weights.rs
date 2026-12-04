@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub(super) fn read_floats(weights: &GgufWeights, entry: &Mapped) -> Result<Vec<f32>, EngError> {
-    let (ty, bytes) = weights.read_tensor(&entry.name)?;
+    let (ty, bytes) = entry.read(weights)?;
     let mut values = dequantize(ty, &bytes)?;
     if entry.convention == Convention::GammaOnePlusW {
         for value in &mut values {

@@ -27,7 +27,7 @@ use super::{
 use crate::{
     EngError,
     family::recipe::{Global, Role as Wanted, Site, SiteTensor},
-    weights::{GgufHeader, GgufType},
+    weights::{GgufHeader, GgufTensor, GgufType, GgufWeights, TensorSpan},
 };
 
 /// What a tensor of the file serves: a role of one layer, or a role outside the layers, named as
@@ -110,6 +110,9 @@ pub(in crate::family::qwen::flash_next) struct Mapped {
     pub(in crate::family::qwen::flash_next) ty: GgufType,
     pub(in crate::family::qwen::flash_next) dims: Vec<u64>,
     pub(in crate::family::qwen::flash_next) bytes: u64,
+    /// The stored output row this entry starts at: zero for a whole tensor, the first row of
+    /// its range for a role the file stores fused with another (a fused layout).
+    pub(in crate::family::qwen::flash_next) first_row: u64,
     pub(in crate::family::qwen::flash_next) shard: usize,
     pub(in crate::family::qwen::flash_next) place: Place,
     pub(in crate::family::qwen::flash_next) form: Form,
@@ -151,7 +154,56 @@ impl Mapped {
             })
             .and_then(|bytes| usize::try_from(bytes).ok())
             .ok_or_else(invalid)?;
+        // The entry may be rows of a wider stored tensor.
+        let begin = begin
+            .checked_add(self.first_row.checked_mul(stride).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
         Ok((begin, bytes))
+    }
+
+    /// Stored bytes of one output row of this matrix: `k` elements in whole encoded blocks.
+    fn row_bytes(&self) -> Option<u64> {
+        let k = self.dims.first()?;
+        let block = self.ty.block_elems();
+        if *k == 0 || !k.is_multiple_of(block) {
+            return None;
+        }
+        (k / block).checked_mul(self.ty.block_bytes())
+    }
+
+    /// The stored bytes of this entry: the whole tensor, or its output rows from `first_row`.
+    pub(in crate::family::qwen::flash_next) fn span(&self) -> TensorSpan {
+        let offset = self
+            .row_bytes()
+            .and_then(|stride| stride.checked_mul(self.first_row))
+            .unwrap_or(0);
+        TensorSpan::new(self.name.clone(), offset, self.bytes)
+    }
+
+    /// The entry's stored bytes and their type.
+    pub(in crate::family::qwen::flash_next) fn read(
+        &self,
+        weights: &GgufWeights,
+    ) -> Result<(GgufType, Vec<u8>), EngError> {
+        weights.read_span(&self.span())
+    }
+
+    /// Fills `dst` with the entry's stored bytes that start `begin` bytes into the entry.
+    pub(in crate::family::qwen::flash_next) fn read_range(
+        &self,
+        weights: &GgufWeights,
+        begin: u64,
+        dst: &mut [u8],
+    ) -> Result<(), EngError> {
+        weights.read_span_range(&self.span(), begin, dst)
+    }
+
+    /// The shard that holds the entry and the byte offset in it where the entry starts.
+    pub(in crate::family::qwen::flash_next) fn location(
+        &self,
+        weights: &GgufWeights,
+    ) -> Result<(usize, u64), EngError> {
+        weights.span_location(&self.span())
     }
 
     /// Bytes this tensor takes on the card in its device form (zero off the card): what the
@@ -214,8 +266,48 @@ struct Expect {
     role: Slot,
     layer: Option<usize>,
     names: Vec<String>,
+    /// The role as output rows of a wider stored tensor, for a fused layout.
+    fused: Option<Fused>,
     dims: Vec<u64>,
     kind: Kind,
+}
+
+/// A fused layout's tensor of a role: the stored tensor and the first of the role's output
+/// rows in it.
+struct Fused {
+    name: String,
+    first: u64,
+}
+
+impl Fused {
+    /// The role's rows of the stored tensor when the header has it as `[k, outputs]` with the
+    /// role's `k` and at least the role's rows after `first`, and its rows are whole encoded
+    /// blocks. Returns the tensor, the first row and the role's stored bytes.
+    fn view<'a>(
+        &self,
+        header: &'a GgufHeader,
+        logical: &[u64],
+    ) -> Option<(&'a GgufTensor, u64, u64)> {
+        let tensor = header.tensor(&self.name)?;
+        let [k, outputs] = tensor.dims() else {
+            return None;
+        };
+        let [want_k, rows] = logical else {
+            return None;
+        };
+        if k != want_k || self.first.checked_add(*rows)? > *outputs {
+            return None;
+        }
+        let ty = tensor.ggml_type();
+        let block = ty.block_elems();
+        if *k == 0 || !k.is_multiple_of(block) {
+            return None;
+        }
+        let bytes = (k / block)
+            .checked_mul(ty.block_bytes())?
+            .checked_mul(*rows)?;
+        Some((tensor, self.first, bytes))
+    }
 }
 
 fn site_prefix(site: Site, layer: Option<usize>) -> String {
@@ -242,6 +334,7 @@ fn expected(dims: &Dims, rows_needed: u64) -> Vec<Expect> {
             role,
             layer,
             names,
+            fused: None,
             dims: shape,
             kind,
         });
@@ -554,10 +647,52 @@ fn expected(dims: &Dims, rows_needed: u64) -> Vec<Expect> {
         vec![d(dims.ple_head_dim), rows_needed],
         Kind::Matrix,
     );
+    for want in &mut out {
+        want.fused = fused_of(want.role, want.layer, dims);
+    }
     out
 }
 
-/// The place, device form and value convention of a role.
+/// The fused alternative of a role: the stored tensor of a fused layout and the first of the
+/// role's output rows in it. llama.cpp writes matrices that read one input side by side as one
+/// tensor, `[a | b]` (`conversion/qwen4exp.py`): `attn_qkv_gate` is the qkv projection and
+/// the gate, `ssm_beta_alpha` the beta and the alpha projections, and each layer's
+/// `hc_*_down_inject` its down and inject matrices; `src/models/qwen4exp.cpp` splits the
+/// matmul's output rows in that order.
+fn fused_of(role: Slot, layer: Option<usize>, dims: &Dims) -> Option<Fused> {
+    let d = |v: u32| u64::from(v);
+    let layer = layer?;
+    let (name, first) = match role {
+        Slot::Layer(Wanted::DeltaQkv) => (format!("blk.{layer}.attn_qkv_gate.weight"), 0),
+        Slot::Layer(Wanted::DeltaGate) => (
+            format!("blk.{layer}.attn_qkv_gate.weight"),
+            2 * d(dims.key_heads) * d(dims.key_dim) + d(dims.value_heads) * d(dims.value_dim),
+        ),
+        Slot::Layer(Wanted::DeltaBeta) => (format!("blk.{layer}.ssm_beta_alpha.weight"), 0),
+        Slot::Layer(Wanted::DeltaAlpha) => (
+            format!("blk.{layer}.ssm_beta_alpha.weight"),
+            d(dims.value_heads),
+        ),
+        Slot::Layer(Wanted::Hyper(site, SiteTensor::Down)) => {
+            let site = match site {
+                Site::Mixer => "hc_attn",
+                Site::Ffn => "hc_ffn",
+                Site::Head => return None,
+            };
+            (format!("blk.{layer}.{site}_down_inject.weight"), 0)
+        }
+        Slot::Layer(Wanted::Hyper(Site::Mixer, SiteTensor::Inject)) => (
+            format!("blk.{layer}.hc_attn_down_inject.weight"),
+            d(dims.rank),
+        ),
+        Slot::Layer(Wanted::Hyper(Site::Ffn, SiteTensor::Inject)) => (
+            format!("blk.{layer}.hc_ffn_down_inject.weight"),
+            d(dims.rank),
+        ),
+        _ => return None,
+    };
+    Some(Fused { name, first })
+}
 fn traits_of(role: Slot) -> (Place, Form, Convention) {
     use Convention::{AsStored, GammaOnePlusW};
     use Form::{Blocks, Decay, Float, Half, NormPlusOne};
@@ -617,6 +752,8 @@ pub(super) struct InventoryItem {
     pub(super) role: Slot,
     pub(super) layer: Option<usize>,
     pub(super) name: String,
+    /// The fused layout's tensor of the role and the first of its rows there.
+    pub(super) fused: Option<(String, u64)>,
     pub(super) dims: Vec<u64>,
     pub(super) vector: bool,
 }
@@ -630,6 +767,7 @@ pub(super) fn inventory(config: &GgufConfig) -> Vec<InventoryItem> {
             role: want.role,
             layer: want.layer,
             name: want.names[0].clone(),
+            fused: want.fused.map(|fused| (fused.name, fused.first)),
             dims: want.dims,
             vector: matches!(want.kind, Kind::Vector),
         })
@@ -663,31 +801,52 @@ impl TensorMap {
         let mut problems = Vec::new();
         let mut claimed: HashSet<&str> = HashSet::new();
         for want in &needed {
+            let is_ngram = want.role == Slot::Global(Global::NgramTable);
             let found = want
                 .names
                 .iter()
                 .find_map(|name| header.tensor(name).map(|tensor| (name, tensor)));
-            let Some((name, tensor)) = found else {
-                problems.push(format!("{} is missing", want.names[0]));
-                continue;
+            let (name, tensor, first_row, dims, bytes) = match found {
+                Some((name, tensor)) => {
+                    // The n-gram table may hold more rows than the heads address.
+                    let dims_agree = if is_ngram {
+                        tensor.dims().len() == 2
+                            && tensor.dims()[0] == want.dims[0]
+                            && tensor.dims()[1] >= want.dims[1]
+                    } else {
+                        tensor.dims() == want.dims.as_slice()
+                    };
+                    if !dims_agree {
+                        problems.push(format!(
+                            "{name} has dimensions {:?}, the model needs {:?}",
+                            tensor.dims(),
+                            want.dims
+                        ));
+                        continue;
+                    }
+                    (
+                        name.as_str(),
+                        tensor,
+                        0,
+                        tensor.dims().to_vec(),
+                        tensor.byte_len(),
+                    )
+                }
+                None => {
+                    let Some(fused) = want.fused.as_ref() else {
+                        problems.push(format!("{} is missing", want.names[0]));
+                        continue;
+                    };
+                    let Some((tensor, first, bytes)) = fused.view(header, &want.dims) else {
+                        problems.push(format!(
+                            "{} is missing and {} has no such rows",
+                            want.names[0], fused.name
+                        ));
+                        continue;
+                    };
+                    (fused.name.as_str(), tensor, first, want.dims.clone(), bytes)
+                }
             };
-            let is_ngram = want.role == Slot::Global(Global::NgramTable);
-            // The n-gram table may hold more rows than the heads address.
-            let dims_agree = if is_ngram {
-                tensor.dims().len() == 2
-                    && tensor.dims()[0] == want.dims[0]
-                    && tensor.dims()[1] >= want.dims[1]
-            } else {
-                tensor.dims() == want.dims.as_slice()
-            };
-            if !dims_agree {
-                problems.push(format!(
-                    "{name} has dimensions {:?}, the model needs {:?}",
-                    tensor.dims(),
-                    want.dims
-                ));
-                continue;
-            }
             if matches!(want.kind, Kind::Vector) && !is_float(tensor.ggml_type()) {
                 problems.push(format!(
                     "{name} is {}, the model needs F32, F16 or BF16 values",
@@ -695,15 +854,16 @@ impl TensorMap {
                 ));
                 continue;
             }
-            claimed.insert(name.as_str());
+            claimed.insert(name);
             let (place, form, convention) = traits_of(want.role);
             entries.push(Mapped {
                 role: want.role,
                 layer: want.layer,
-                name: name.clone(),
+                name: name.to_owned(),
                 ty: tensor.ggml_type(),
-                dims: tensor.dims().to_vec(),
-                bytes: tensor.byte_len(),
+                dims,
+                bytes,
+                first_row,
                 shard: tensor.shard(),
                 place,
                 form,
@@ -857,6 +1017,7 @@ mod width_tests {
             ty,
             dims: vec![k, 4],
             bytes: 0,
+            first_row: 0,
             shard: 0,
             place,
             form,

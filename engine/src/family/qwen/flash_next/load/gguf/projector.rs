@@ -4,7 +4,7 @@ use super::{ngram::GgufNgramRows, tensors::Mapped};
 use crate::{
     EngError,
     family::{project::Projector, recipe::Global},
-    weights::{GgufType, GgufWeights, dequantize, dequantize_into},
+    weights::{GgufType, GgufWeights, TensorSpan, dequantize, dequantize_into},
 };
 
 /// Chunk of a tensor decoded at a time, in stored bytes.
@@ -70,6 +70,8 @@ pub(super) fn tile(values: &[f32], unit: usize, key_heads: usize, value_heads: u
 #[derive(Debug, Clone)]
 pub(super) struct Part {
     name: String,
+    /// The part's stored bytes: the whole tensor, or its rows of a fused tensor.
+    span: TensorSpan,
     ty: GgufType,
     pub(super) input: usize,
     pub(super) out: usize,
@@ -91,6 +93,7 @@ impl HostWeight {
             .iter()
             .map(|entry| Part {
                 name: entry.name.clone(),
+                span: entry.span(),
                 ty: entry.ty,
                 input: entry.dims[0] as usize,
                 out: entry.dims.get(1).copied().unwrap_or(1) as usize,
@@ -152,8 +155,8 @@ impl<'a> HostProjector<'a> {
             let rows = per_chunk.min(count - done);
             bytes.resize(rows * row_bytes, 0);
             decoded.resize(rows * part.input, 0f32);
-            weights.read_range(
-                &part.name,
+            weights.read_span_range(
+                &part.span,
                 base + ((first + done) * row_bytes) as u64,
                 &mut bytes,
             )?;
@@ -198,8 +201,11 @@ impl<'a> HostProjector<'a> {
             for first in (0..part.out).step_by(chunk_rows) {
                 let count = chunk_rows.min(part.out - first);
                 bytes.resize(count * row_bytes as usize, 0);
-                self.weights
-                    .read_range(&part.name, base + first as u64 * row_bytes, &mut bytes)?;
+                self.weights.read_span_range(
+                    &part.span,
+                    base + first as u64 * row_bytes,
+                    &mut bytes,
+                )?;
                 let expert_f16 = expert.is_some()
                     && matches!(part.ty, GgufType::Iq2S | GgufType::Iq4Nl)
                     && std::env::var_os("FIFI_FLASH_GGUF_EXPERT_F16").is_some();
@@ -399,8 +405,8 @@ impl Projector for HostProjector<'_> {
                 let block = part.ty.block_elems() as usize;
                 let row_bytes = part.input / block * part.ty.block_bytes() as usize;
                 let mut bytes = vec![0u8; row_bytes];
-                self.weights.read_range(
-                    &part.name,
+                self.weights.read_span_range(
+                    &part.span,
                     u64::from(row) * row_bytes as u64,
                     &mut bytes,
                 )?;

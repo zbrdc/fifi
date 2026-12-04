@@ -58,6 +58,43 @@ pub(crate) struct GgufWeights {
     dense: std::collections::HashSet<String>,
 }
 
+/// A logical tensor over one stored tensor: the whole of it, or a contiguous range of its
+/// rows. A fused checkpoint layout stores matrices that read the same input side by side as
+/// one tensor, and a row of a quantized tensor is whole encoded blocks, so such a range is a
+/// byte span of the stored tensor. A reader goes through the span and sees the logical tensor
+/// whichever way the file stores it.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TensorSpan {
+    /// The stored tensor.
+    pub(crate) name: String,
+    /// Stored bytes before the span: whole rows of the stored tensor.
+    pub(crate) offset: u64,
+    /// Stored bytes of the span.
+    pub(crate) len: u64,
+}
+
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+impl TensorSpan {
+    /// The span of a whole tensor of `len` stored bytes.
+    pub(crate) fn whole(name: impl Into<String>, len: u64) -> Self {
+        Self {
+            name: name.into(),
+            offset: 0,
+            len,
+        }
+    }
+
+    /// The `len` stored bytes of tensor `name` that follow its first `offset` bytes.
+    pub(crate) fn new(name: impl Into<String>, offset: u64, len: u64) -> Self {
+        Self {
+            name: name.into(),
+            offset,
+            len,
+        }
+    }
+}
+
 impl GgufWeights {
     /// Opens `path` and checks the header, the recorded header hash, the split
     /// metadata, every tensor's type, and every tensor's size.
@@ -322,6 +359,66 @@ impl GgufWeights {
             .read_exact_at(buf, at)
             .map_err(|e| read_error(name, &e))?;
         self.check_len(tensor.shard())
+    }
+
+    /// Fills `buf` with the bytes of `span` that start `begin` bytes into the span. The range
+    /// must lie inside the span and fails with `EngError::BadRequest` before any read; the
+    /// stored tensor's checks of [`Self::read_range`] then apply.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn read_span_range(
+        &self,
+        span: &TensorSpan,
+        begin: u64,
+        buf: &mut [u8],
+    ) -> Result<(), EngError> {
+        let len = buf.len() as u64;
+        if begin.checked_add(len).is_none_or(|end| end > span.len) {
+            return Err(EngError::BadRequest(format!(
+                "gguf: range of {len} bytes at offset {begin} lies outside tensor {} of {} bytes",
+                span.name, span.len
+            )));
+        }
+        let at = span.offset.checked_add(begin).ok_or_else(|| {
+            checkpoint(format!(
+                "tensor {} offset {} overflows the file",
+                span.name, begin
+            ))
+        })?;
+        self.read_range(&span.name, at, buf)
+    }
+
+    /// The whole span and the stored tensor's type.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn read_span(&self, span: &TensorSpan) -> Result<(GgufType, Vec<u8>), EngError> {
+        let ty = self.tensor(&span.name)?.ggml_type();
+        let len = usize::try_from(span.len).map_err(|_| {
+            EngError::MemoryPlan(format!("gguf: tensor {} does not fit in memory", span.name))
+        })?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|e| {
+            EngError::MemoryPlan(format!("gguf: tensor {} needs {len} bytes: {e}", span.name))
+        })?;
+        buf.resize(len, 0);
+        self.read_span_range(span, 0, &mut buf)?;
+        Ok((ty, buf))
+    }
+
+    /// The shard that holds `span` and the byte offset in it where the span starts. A span
+    /// that does not lie inside its stored tensor fails with `EngError::Checkpoint`.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn span_location(&self, span: &TensorSpan) -> Result<(usize, u64), EngError> {
+        let tensor = self.tensor(&span.name)?;
+        let end = span.offset.checked_add(span.len);
+        if end.is_none_or(|end| end > tensor.byte_len()) {
+            return Err(checkpoint(format!(
+                "tensor {} of {} bytes has no span of {} bytes at offset {}",
+                span.name,
+                tensor.byte_len(),
+                span.len,
+                span.offset
+            )));
+        }
+        Ok((tensor.shard(), tensor.abs_offset() + span.offset))
     }
 
     /// Default worker count for [`Self::read_range_parallel`].
@@ -1165,6 +1262,38 @@ mod tests {
         }
     }
 
+    /// A span of whole rows of a stored tensor reads as the logical tensor it names, bound
+    /// to the span and not to the stored tensor, and locates itself in the shard.
+    #[test]
+    fn a_tensor_span_reads_its_rows_and_refuses_what_lies_beyond_it() {
+        let (_dir, _path, weights, first, _second) = range_fixture();
+        // Rows of four F32 values: the span is rows 1 and 2 of `first`.
+        let span = TensorSpan::new("first", 16, 32);
+        let (ty, bytes) = weights.read_span(&span).expect("read the span");
+        assert_eq!(ty, GgufType::F32);
+        assert_eq!(bytes, first[16..48]);
+        let mut buf = [0xAAu8; 8];
+        weights
+            .read_span_range(&span, 8, &mut buf)
+            .expect("read inside the span");
+        assert_eq!(buf, first[24..32]);
+        let mut one = [0u8; 1];
+        for begin in [32, 33, u64::MAX] {
+            let result = weights.read_span_range(&span, begin, &mut one);
+            expect_bad_request(result, "of 32 bytes");
+        }
+        let (shard, at) = weights.span_location(&span).expect("locate the span");
+        let stored = weights.header().tensor("first").expect("the stored tensor");
+        assert_eq!((shard, at), (stored.shard(), stored.abs_offset() + 16));
+        let beyond = TensorSpan::new("first", 48, 17);
+        assert!(weights.span_location(&beyond).is_err());
+        let whole = TensorSpan::whole("second", 40);
+        assert_eq!(
+            weights.read_span(&whole).expect("a whole span").1,
+            weights.read_tensor("second").expect("read_tensor").1
+        );
+    }
+
     #[test]
     fn read_range_chunks_concatenate_to_the_whole_tensor() {
         let (_dir, _path, weights, first, _second) = range_fixture();
@@ -1298,7 +1427,14 @@ mod tests {
         weights.read_range("big", 0, &mut baseline).expect("serial");
         assert_eq!(baseline, payload);
 
-        for threads in [0, 1, 2, GgufWeights::DEFAULT_READ_THREADS, GgufWeights::MAX_READ_THREADS, 16] {
+        for threads in [
+            0,
+            1,
+            2,
+            GgufWeights::DEFAULT_READ_THREADS,
+            GgufWeights::MAX_READ_THREADS,
+            16,
+        ] {
             let mut got = vec![0u8; total];
             weights
                 .read_range_parallel("big", 0, &mut got, threads)
@@ -1307,10 +1443,15 @@ mod tests {
         }
 
         // Unaligned sub-range with forced small min_bytes so multiple stripes run on small slices.
-        for (offset, len) in [(0u64, 9_001usize), (1_337, 25_003), (total as u64 - 16_385, 16_385)]
-        {
+        for (offset, len) in [
+            (0u64, 9_001usize),
+            (1_337, 25_003),
+            (total as u64 - 16_385, 16_385),
+        ] {
             let mut want = vec![0u8; len];
-            weights.read_range("big", offset, &mut want).expect("serial sub");
+            weights
+                .read_range("big", offset, &mut want)
+                .expect("serial sub");
             for threads in [1, 2, 4, 8] {
                 let mut got = vec![0u8; len];
                 weights
@@ -1321,7 +1462,8 @@ mod tests {
         }
 
         // Out-of-bounds range is BadRequest, unknown tensor is Checkpoint.
-        let oob = weights.read_range_parallel_with_min("big", total as u64 - 10, &mut [0u8; 32], 4, 1);
+        let oob =
+            weights.read_range_parallel_with_min("big", total as u64 - 10, &mut [0u8; 32], 4, 1);
         assert!(matches!(oob, Err(EngError::BadRequest(_))), "{oob:?}");
         expect_checkpoint(
             weights.read_range_parallel_with_min("missing", 0, &mut [0u8; 16], 4, 1),

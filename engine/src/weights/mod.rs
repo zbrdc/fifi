@@ -93,6 +93,8 @@ pub use gguf_identity::{TENSOR_SAMPLE, gguf_identity_digest};
 #[cfg(test)]
 pub(crate) use gguf_split::write_two_shard_set;
 pub(crate) use gguf_split::{ShardName, shard_name_of};
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) use gguf_weights::TensorSpan;
 pub(crate) use gguf_weights::{GgufLimits, GgufWeights};
 pub use indexed::IndexedWeights;
 pub(crate) use shard::read_stored_header;

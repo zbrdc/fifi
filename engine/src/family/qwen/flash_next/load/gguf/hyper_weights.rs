@@ -123,8 +123,8 @@ impl<'a> Staging<'a> {
         for first in (0..self.blocks).step_by(chunk_blocks) {
             let count = chunk_blocks.min(self.blocks - first);
             raw.resize(count * self.block_bytes, 0);
-            model.weights.read_range(
-                &self.entry.name,
+            model.weights.read_span_range(
+                &self.entry.span(),
                 (first * self.block_bytes) as u64,
                 &mut raw,
             )?;
@@ -165,8 +165,8 @@ impl<'a> Staging<'a> {
         for first in (0..self.blocks).step_by(chunk_blocks) {
             let count = chunk_blocks.min(self.blocks - first);
             raw.resize(count * self.block_bytes, 0);
-            model.weights.read_range(
-                &self.entry.name,
+            model.weights.read_span_range(
+                &self.entry.span(),
                 (first * self.block_bytes) as u64,
                 &mut raw,
             )?;

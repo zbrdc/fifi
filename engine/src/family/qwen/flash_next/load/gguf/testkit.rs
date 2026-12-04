@@ -216,6 +216,8 @@ pub(super) struct Spec {
     pub(super) ngram_rows: u64,
     /// Whether the file carries its own output matrix.
     pub(super) output: bool,
+    /// Whether the four pairs are written fused (`Geometry::fused`) or apart.
+    pub(super) fused: bool,
 }
 
 impl Default for Spec {
@@ -229,6 +231,7 @@ impl Default for Spec {
             extra: Vec::new(),
             ngram_rows: 320_001_536,
             output: true,
+            fused: false,
         }
     }
 }
@@ -239,6 +242,7 @@ impl Spec {
         Self {
             expert_types: geometry.expert_types.clone(),
             ngram_rows: geometry.ngram_rows,
+            fused: geometry.fused,
             ..Self::default()
         }
     }
@@ -286,6 +290,9 @@ pub(in crate::family::qwen::flash_next) struct Geometry {
     pub(in crate::family::qwen::flash_next) image_token: Option<u32>,
     /// The routed-expert types of each layer of the real file: gate and up, then down.
     pub(in crate::family::qwen::flash_next) expert_types: Vec<(GgufType, GgufType)>,
+    /// Whether the real file stores the four pairs fused, as the published Qwen4 file does
+    /// (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), or apart, as Flash-Next's does.
+    pub(in crate::family::qwen::flash_next) fused: bool,
 }
 
 impl Geometry {
@@ -322,11 +329,14 @@ impl Geometry {
             recurrent_layers_key: false,
             image_token: None,
             expert_types: REAL_EXPERT_TYPES.to_vec(),
+            fused: false,
         }
     }
 
     /// Qwen4-35B-A3B as the published Q4_K file carries it (`hf/gguf_header.py` over
-    /// `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`): every expert tensor of every layer Q5_K.
+    /// `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`): every expert tensor of every layer Q4_K
+    /// (the header script's type table had BF16 at code 2 until 2026-12-04; the expert code 12
+    /// is Q4_K, as the engine's `GgufType` and the file's name say).
     pub(in crate::family::qwen::flash_next) fn qwen4() -> Self {
         Self {
             file_stem: "qwen4",
@@ -358,7 +368,8 @@ impl Geometry {
             ngram_rows: 160_003_584,
             recurrent_layers_key: true,
             image_token: Some(248_056),
-            expert_types: vec![(GgufType::Q5K, GgufType::Q5K); 40],
+            expert_types: vec![(GgufType::Q4K, GgufType::Q4K); 40],
+            fused: true,
         }
     }
 
@@ -478,6 +489,8 @@ pub(super) fn flash_tensors(spec: &Spec, config: &GgufConfig) -> Vec<TensorSpec>
                 spec.expert_types[item.layer.unwrap()].0
             }
             Slot::Layer(Wanted::ExpertDown) => spec.expert_types[item.layer.unwrap()].1,
+            // A fused pair has one type: the inject rows take the down matrix's Q8_0.
+            Slot::Layer(Wanted::Hyper(_, SiteTensor::Inject)) if spec.fused => GgufType::Q80,
             Slot::Layer(Wanted::Hyper(_, SiteTensor::Down | SiteTensor::Up))
             | Slot::Global(Global::HeadSite(SiteTensor::Down | SiteTensor::Up))
             | Slot::Layer(Wanted::PleKey)
@@ -513,6 +526,85 @@ pub(super) fn flash_tensors(spec: &Spec, config: &GgufConfig) -> Vec<TensorSpec>
             payload: None,
         });
     }
+    if spec.fused {
+        out = fuse(out, config);
+    }
+    out
+}
+
+/// The tensor list of an apart layout as the fused layout writes it: every pair the inventory
+/// gives a fused tensor for (`tensors::fused_of`) becomes one tensor, named as the fused one,
+/// `[inputs, the rows of both]`, with the first member's type for both and the second member's
+/// rows after the first's. A pair left incomplete by `omit` panics, as does a pair whose members
+/// have different types. Tensors outside a pair keep their place and order.
+pub(super) fn fuse(tensors: Vec<TensorSpec>, config: &GgufConfig) -> Vec<TensorSpec> {
+    use std::collections::{BTreeMap, BTreeSet};
+    // The fused tensor's name -> its members in row order (the apart name, the first row).
+    let mut pairs: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+    for item in super::tensors::inventory(config) {
+        if let Some((fused, first)) = item.fused {
+            pairs.entry(fused).or_default().push((item.name, first));
+        }
+    }
+    let member: BTreeMap<&str, (&str, u64)> = pairs
+        .iter()
+        .flat_map(|(fused, members)| {
+            members
+                .iter()
+                .map(move |(name, first)| (name.as_str(), (fused.as_str(), *first)))
+        })
+        .collect();
+    let order: Vec<String> = tensors.iter().map(|t| t.name.clone()).collect();
+    let mut apart: BTreeMap<String, TensorSpec> =
+        tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(apart.len());
+    for name in &order {
+        match member.get(name.as_str()) {
+            None => out.push(apart.remove(name).expect("the tensor")),
+            Some((_, first)) if *first != 0 => {}
+            Some((fused, _)) => {
+                assert!(seen.insert(*fused), "{fused} has two first members");
+                let members = &pairs[*fused];
+                let leader = &apart[name];
+                let inputs = leader.dims[0];
+                let mut rows = 0;
+                for (part, first) in members {
+                    let spec = apart
+                        .get(part)
+                        .unwrap_or_else(|| panic!("{part} is left out of {fused}"));
+                    assert_eq!(spec.dims[0], inputs, "{part} of {fused}");
+                    assert_eq!(spec.ty, leader.ty, "{part} of {fused} has one type");
+                    rows = rows.max(first + spec.dims[1]);
+                }
+                let block = leader.ty.block_elems();
+                assert!(inputs.is_multiple_of(block), "{fused}: rows are whole blocks");
+                let row_bytes = (inputs / block * leader.ty.block_bytes()) as usize;
+                let payload = leader.payload.as_ref().map(|_| {
+                    let mut bytes = vec![0u8; rows as usize * row_bytes];
+                    for (part, first) in members {
+                        let part = &apart[part];
+                        let data = part.payload.as_ref().expect("every member has data");
+                        assert_eq!(
+                            data.len(),
+                            part.dims[1] as usize * row_bytes,
+                            "{}",
+                            part.name
+                        );
+                        bytes[*first as usize * row_bytes..][..data.len()].copy_from_slice(data);
+                    }
+                    bytes
+                });
+                out.push(TensorSpec {
+                    name: (*fused).to_owned(),
+                    dims: vec![inputs, rows],
+                    ty: leader.ty,
+                    payload,
+                });
+            }
+        }
+    }
+    assert_eq!(seen.len(), pairs.len(), "every pair written");
     out
 }
 
@@ -630,6 +722,7 @@ pub(super) fn tiny_table(ty: GgufType, rows: u64, payload: Vec<u8>) -> TinyTable
         ty,
         dims: vec![160, rows],
         bytes,
+        first_row: 0,
         shard: 0,
         place: Place::Ngram,
         form: Form::None,

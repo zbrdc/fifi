@@ -399,9 +399,10 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                     k,
                     source_len: entry.bytes as usize,
                 };
-                let source = entry.name.clone();
-                let mut read =
-                    |offset: usize, buf: &mut [u8]| weights.read_range(&source, offset as u64, buf);
+                let source = entry.span();
+                let mut read = |offset: usize, buf: &mut [u8]| {
+                    weights.read_span_range(&source, offset as u64, buf)
+                };
                 let native = ctx.upload_native(tensor, chunk_limit, &mut read)?;
                 // The recorded depth is the tensor's own stack dimension, which the MoE block
                 // checks against its rows and the dims' expert count.
@@ -428,7 +429,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                         entry.ty.name()
                     )));
                 }
-                let (_, bytes) = weights.read_tensor(&entry.name)?;
+                let (_, bytes) = entry.read(weights)?;
                 CudaWeight::Raw {
                     name,
                     ty: entry.ty,
@@ -466,7 +467,7 @@ fn widened(
     if minus_one && entry.convention != Convention::GammaOnePlusW {
         return Err(refuse(format!("{} is not a `1 + w` gamma", entry.name)));
     }
-    let (ty, bytes) = weights.read_tensor(&entry.name)?;
+    let (ty, bytes) = entry.read(weights)?;
     let mut values = dequantize(ty, &bytes)?;
     if minus_one {
         for value in &mut values {

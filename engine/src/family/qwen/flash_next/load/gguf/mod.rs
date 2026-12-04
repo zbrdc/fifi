@@ -112,8 +112,9 @@ fn upload_native_head(
         n_rows: usize::try_from(*rows).map_err(|_| bad())?,
         source_len: usize::try_from(head.bytes).map_err(|_| bad())?,
     };
+    let span = head.span();
     let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |offset, buf| {
-        weights.read_range(&head.name, offset as u64, buf)
+        weights.read_span_range(&span, offset as u64, buf)
     })?;
     Ok(crate::family::project::cuda::CudaWeight::Native { name, weight })
 }
@@ -165,10 +166,11 @@ fn upload_indexer_pair(
     let buffer = ctx.allocate(total)?;
     let mut dst = 0;
     for (entry, size) in pair.into_iter().zip(sizes) {
+        let span = entry.span();
         let mut offset = 0;
         while offset < size {
             let take = (size - offset).min(chunk);
-            weights.read_range(&entry.name, offset as u64, &mut staging[..take])?;
+            weights.read_span_range(&span, offset as u64, &mut staging[..take])?;
             buffer.write_at(stream, dst, &staging[..take])?;
             offset += take;
             dst += take;
@@ -376,9 +378,10 @@ impl GgufModel {
                 n_rows: rows,
                 source_len,
             };
+            let span = entry.span();
             let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |offset, out| {
                 plan.read(offset, out, |src, dst| {
-                    self.weights.read_range(&entry.name, src as u64, dst)
+                    self.weights.read_span_range(&span, src as u64, dst)
                 })
             })?;
             Ok(CudaWeight::Native {
@@ -440,9 +443,10 @@ impl GgufModel {
             })?;
             raw.resize(row_bytes, 0);
             let buffer = ctx.allocate(output_bytes)?;
+            let span = entry.span();
             for row in 0..rows {
                 plan.read(row * row_bytes, &mut raw, |src, dst| {
-                    self.weights.read_range(&entry.name, src as u64, dst)
+                    self.weights.read_span_range(&span, src as u64, dst)
                 })?;
                 let values = dequantize(entry.ty, &raw)?;
                 if values.len() != k {
@@ -517,9 +521,10 @@ impl GgufModel {
             n_rows: rows,
             source_len,
         };
+        let span = entry.span();
         let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |offset, out| {
             plan.read(offset, out, |src, dst| {
-                self.weights.read_range(&entry.name, src as u64, dst)
+                self.weights.read_span_range(&span, src as u64, dst)
             })
         })?;
         Ok(CudaWeight::Native {
@@ -624,7 +629,7 @@ impl GgufModel {
                     entry.name
                 )));
             }
-            let (ty, bytes) = self.weights.read_tensor(&entry.name)?;
+            let (ty, bytes) = entry.read(&self.weights)?;
             let mut values = dequantize(ty, &bytes)?;
             if values.len() as u64 != entry.dims[0] {
                 return Err(EngError::Checkpoint(format!(
@@ -778,7 +783,7 @@ impl GgufModel {
                 out.len()
             )));
         }
-        self.weights.read_range(&entry.name, offset, out)
+        self.weights.read_span_range(&entry.span(), offset, out)
     }
 
     /// The tensor types of this file that no CUDA decode kernel reads yet.

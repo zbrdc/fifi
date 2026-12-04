@@ -4042,19 +4042,15 @@ fn the_qwen4_kit_writes_the_published_metadata_and_the_file_names_qwen4() {
     );
 }
 
-/// The Qwen4 kit's tensor table is the published one (882 names with their dimensions, the
-/// n-gram table of 160,003,584 rows included; the fixture is shards 2 and 3 of the same file)
-/// but for the fused tensors of the published file, which the kit writes apart as Flash-Next's
-/// file stores them: `attn_qkv_gate` is `attn_qkv` and `attn_gate` side by side, `ssm_beta_alpha`
-/// is `ssm_beta` and `ssm_alpha`, and each layer's `hc_*_down_inject` is its `hc_*_down` and
-/// `hc_*_inject`.
-/// shortcut: the map claims the pairs apart, so a published Qwen4 file does not load; claiming
-/// the fused layout by presence is the loader's next step, and this is the exact measure of it.
+/// The Qwen4 kit's tensor table is the published one exactly (882 names with their dimensions,
+/// the n-gram table of 160,003,584 rows included; the fixture is shards 2 and 3 of the same
+/// file): the kit writes the four pairs fused as that file does, and the written file maps
+/// every role. Written apart, the Flash-Next layout, the same inventory is 280 tensors more.
 #[test]
-fn the_qwen4_kit_writes_the_published_tensor_table_but_for_the_fused_pairs() {
+fn the_qwen4_kit_writes_the_published_tensor_table() {
     use std::collections::BTreeMap;
     let fixture: serde_json::Value = serde_json::from_str(QWEN4_TENSORS).expect("the fixture");
-    let mut published: BTreeMap<String, Vec<u64>> = fixture["tensors"]
+    let published: BTreeMap<String, Vec<u64>> = fixture["tensors"]
         .as_array()
         .expect("tensors")
         .iter()
@@ -4074,54 +4070,11 @@ fn the_qwen4_kit_writes_the_published_tensor_table_but_for_the_fused_pairs() {
     let geometry = super::testkit::Geometry::qwen4();
     let (_, model) = open_full(&Spec::for_geometry(&geometry), &geometry);
     let tensors = super::testkit::flash_tensors(&Spec::for_geometry(&geometry), model.config());
-    let mut kit: BTreeMap<String, Vec<u64>> = tensors
+    let kit: BTreeMap<String, Vec<u64>> = tensors
         .iter()
         .map(|tensor| (tensor.name.clone(), tensor.dims.clone()))
         .collect();
     assert_eq!(kit.len(), tensors.len(), "the kit names no tensor twice");
-    let mut fused = 0;
-    for (fused_name, parts) in [
-        (
-            "attn_qkv_gate.weight",
-            [("attn_qkv.weight", 8192), ("attn_gate.weight", 4096)],
-        ),
-        (
-            "ssm_beta_alpha.weight",
-            [("ssm_beta.weight", 32), ("ssm_alpha.weight", 32)],
-        ),
-        (
-            "hc_attn_down_inject.weight",
-            [("hc_attn_down.weight", 256), ("hc_attn_inject.weight", 4)],
-        ),
-        (
-            "hc_ffn_down_inject.weight",
-            [("hc_ffn_down.weight", 256), ("hc_ffn_inject.weight", 4)],
-        ),
-    ] {
-        let names: Vec<String> = published
-            .keys()
-            .filter(|name| name.ends_with(fused_name))
-            .cloned()
-            .collect();
-        for name in names {
-            let dims = published.remove(&name).expect("the fused tensor");
-            let mut width = 0;
-            for (part, part_width) in parts {
-                let whole = name.replace(fused_name, part);
-                let got = kit
-                    .remove(&whole)
-                    .unwrap_or_else(|| panic!("the kit's {whole}"));
-                assert_eq!(got, vec![dims[0], part_width], "{whole}");
-                width += part_width;
-            }
-            assert_eq!(dims, vec![dims[0], width], "{name}");
-            fused += 1;
-        }
-    }
-    assert_eq!(
-        fused, 140,
-        "30 DeltaNet layers and 40 layers, two fused tensors each"
-    );
     let only_kit: Vec<&str> = kit
         .keys()
         .filter(|k| !published.contains_key(*k))
@@ -4145,4 +4098,211 @@ fn the_qwen4_kit_writes_the_published_tensor_table_but_for_the_fused_pairs() {
         only_kit.is_empty() && only_published.is_empty() && other_dims.is_empty(),
         "only in the kit {only_kit:?}; only published {only_published:?}; other dims {other_dims:?}"
     );
+    assert_eq!(model.map().mapped(), model.map().total());
+    assert!(
+        model.map().unmapped().is_empty(),
+        "{:?}",
+        model.map().unmapped()
+    );
+    let apart = super::testkit::flash_tensors(
+        &Spec {
+            fused: false,
+            ..Spec::for_geometry(&geometry)
+        },
+        model.config(),
+    );
+    assert_eq!(apart.len(), tensors.len() + 140, "the Flash-Next layout");
+}
+
+/// The small model of a geometry carries the same bytes for every role in both layouts: read
+/// role by role, the fused file and the apart file agree, and the map places each fused role on
+/// its rows of the pair's tensor (the gate after the qkv rows, the alpha after the beta rows,
+/// the inject after the down rows). Qwen4's small geometry in both layouts: the layout is the
+/// file's, not the geometry's. (Flash-Next's small model keeps its inject rows in F32, the pin
+/// below, so it has no byte-identical fused twin.)
+#[test]
+fn a_fused_layout_and_an_apart_layout_carry_the_same_bytes() {
+    use super::smallmodel::{small_qwen4, write_shaped_layout};
+    use crate::weights::GgufType;
+    use std::collections::BTreeSet;
+    for geometry in [small_qwen4()] {
+        let apart = write_shaped_layout(5, &geometry, GgufType::Q80, false);
+        let fused = write_shaped_layout(5, &geometry, GgufType::Q80, true);
+        let open = |path: &std::path::Path| {
+            GgufModel::open(path)
+                .expect("open")
+                .expect("a qwen4exp model")
+        };
+        let (apart, fused) = (open(&apart.first), open(&fused.first));
+        for model in [&apart, &fused] {
+            assert_eq!(model.map().mapped(), model.map().total());
+            assert!(
+                model.map().unmapped().is_empty(),
+                "{:?}",
+                model.map().unmapped()
+            );
+        }
+        let inventory = super::tensors::inventory(fused.config());
+        let paired = inventory.iter().filter(|item| item.fused.is_some()).count();
+        let pairs = inventory
+            .iter()
+            .filter_map(|item| item.fused.as_ref().map(|f| f.0.clone()))
+            .collect::<BTreeSet<_>>()
+            .len();
+        assert!(pairs > 0);
+        assert_eq!(
+            apart.weights.header().tensors().len() - fused.weights.header().tensors().len(),
+            paired - pairs,
+            "{}",
+            geometry.file_stem
+        );
+        assert_eq!(apart.map().entries().len(), fused.map().entries().len());
+        for entry in apart.map().entries() {
+            let view = fused
+                .map()
+                .get(entry.role, entry.layer)
+                .expect("the role maps in the fused file too");
+            assert_eq!(view.dims, entry.dims, "{:?}", entry.role);
+            assert_eq!(view.ty, entry.ty, "{:?}", entry.role);
+            assert_eq!(
+                entry.read(&apart.weights).expect("the apart bytes"),
+                view.read(&fused.weights).expect("the fused bytes"),
+                "{} against {}",
+                entry.name,
+                view.name
+            );
+        }
+        let dims = &fused.config().dims;
+        let d = |v: u32| u64::from(v);
+        let conv =
+            2 * d(dims.key_heads) * d(dims.key_dim) + d(dims.value_heads) * d(dims.value_dim);
+        let value_width = d(dims.value_heads) * d(dims.value_dim);
+        for layer in 0..fused.config().layers() {
+            let name = |part: &str| format!("blk.{layer}.{part}");
+            if let (Some(qkv), Some(gate)) = (
+                fused.map().get(Slot::Layer(Wanted::DeltaQkv), Some(layer)),
+                fused.map().get(Slot::Layer(Wanted::DeltaGate), Some(layer)),
+            ) {
+                assert_eq!(qkv.name, name("attn_qkv_gate.weight"));
+                assert_eq!(qkv.first_row, 0);
+                assert_eq!(qkv.dims, vec![d(dims.hidden), conv]);
+                assert_eq!(gate.name, qkv.name);
+                assert_eq!(gate.first_row, conv, "the gate follows the qkv rows");
+                assert_eq!(gate.dims, vec![d(dims.hidden), value_width]);
+                let beta = fused
+                    .map()
+                    .get(Slot::Layer(Wanted::DeltaBeta), Some(layer))
+                    .unwrap();
+                let alpha = fused
+                    .map()
+                    .get(Slot::Layer(Wanted::DeltaAlpha), Some(layer))
+                    .unwrap();
+                assert_eq!(beta.name, name("ssm_beta_alpha.weight"));
+                assert_eq!(alpha.first_row, d(dims.value_heads));
+                assert_eq!(
+                    apart
+                        .map()
+                        .get(Slot::Layer(Wanted::DeltaQkv), Some(layer))
+                        .unwrap()
+                        .name,
+                    name("attn_qkv.weight")
+                );
+            }
+            for site in [Site::Mixer, Site::Ffn] {
+                let down = fused
+                    .map()
+                    .get(Slot::hyper(site, SiteTensor::Down), Some(layer))
+                    .unwrap();
+                let inject = fused
+                    .map()
+                    .get(Slot::hyper(site, SiteTensor::Inject), Some(layer))
+                    .unwrap();
+                assert_eq!(down.first_row, 0);
+                assert_eq!(inject.name, down.name);
+                assert_eq!(
+                    down.name,
+                    format!(
+                        "blk.{layer}.{}_down_inject.weight",
+                        match site {
+                            Site::Mixer => "hc_attn",
+                            Site::Ffn => "hc_ffn",
+                            Site::Head => unreachable!(),
+                        }
+                    )
+                );
+                assert_eq!(
+                    inject.first_row,
+                    d(dims.rank),
+                    "the inject follows the down rows"
+                );
+            }
+        }
+    }
+}
+
+/// The host forward reads the same values from both layouts: the Qwen4-shaped small model
+/// written fused and apart gives the same logits, bit for bit.
+#[test]
+fn the_host_forward_is_the_same_from_both_layouts() {
+    use super::smallmodel::{small_qwen4, write_shaped_layout};
+    use crate::weights::GgufType;
+    let geometry = small_qwen4();
+    let logits = |fused: bool| {
+        let small = write_shaped_layout(7, &geometry, GgufType::Q80, fused);
+        let model = GgufModel::open(&small.first)
+            .expect("open")
+            .expect("a qwen4exp model");
+        let host = super::host::HostModel::load(&model, 4).expect("host layers");
+        super::host::run(&model, &host, &[5, 9, 200], 2)
+            .expect("host forward")
+            .logits
+    };
+    let (apart, fused) = (logits(false), logits(true));
+    assert_eq!(apart.len(), 3);
+    assert!(apart.iter().flatten().all(|v| v.is_finite()));
+    assert_eq!(apart, fused);
+}
+
+/// The small models' bytes, pinned: SHA-256 over the file's tensors in header order (the name,
+/// each dimension as a u64, the type code as a u32, the stored bytes). Flash-Next's small model
+/// at seed 5 is `7b4540c6...`, as at tip 5e2e574a37 before the layout views; the Qwen4-shaped
+/// small model written apart is `cac79537...` (its inject rows are Q8_0 since the layout views:
+/// `6b49bb4f...` at that tip stored them F32). Written fused, the same bytes come out role for
+/// role (the test above), so its pin differs only by the fused names and dimensions.
+#[test]
+fn the_small_models_bytes_are_pinned() {
+    use super::smallmodel::{small_qwen4, write_shaped_layout, write_small};
+    use crate::weights::GgufType;
+    use sha2::{Digest, Sha256};
+    fn digest(path: &std::path::Path) -> String {
+        let model = GgufModel::open(path)
+            .expect("open")
+            .expect("a qwen4exp model");
+        let mut hash = Sha256::new();
+        for tensor in model.weights.header().tensors() {
+            hash.update(tensor.name().as_bytes());
+            for dim in tensor.dims() {
+                hash.update(dim.to_le_bytes());
+            }
+            hash.update(tensor.ggml_type().id().to_le_bytes());
+            let (_, bytes) = model.weights.read_tensor(tensor.name()).expect("the bytes");
+            hash.update(&bytes);
+        }
+        format!("{:x}", hash.finalize())
+    }
+    let flash = write_small(5);
+    assert_eq!(
+        digest(&flash.first),
+        "7b4540c6ce17615caccdbd0de3f2d6f44a6f1f8483faead14679779541f50ba2",
+        "Flash-Next's small model"
+    );
+    let geometry = small_qwen4();
+    let apart = write_shaped_layout(5, &geometry, GgufType::Q80, false);
+    assert_eq!(
+        digest(&apart.first),
+        "cac79537adb08d06bf8c7634fbb160bc2e3d6b6c0487c9c5c98d979949a9a82c",
+        "the Qwen4-shaped small model apart"
+    );
+    let fused = write_shaped_layout(5, &geometry, GgufType::Q80, true);
+    assert_ne!(digest(&fused.first), digest(&apart.first), "another table");
 }

@@ -770,7 +770,9 @@ fn mapped_blocks(
         };
         model.read_expert_rows(layer, role, expert, rows, &mut blocks)?;
     } else {
-        model.weights.read_range(&tensor.name, begin, &mut blocks)?;
+        model
+            .weights
+            .read_span_range(&tensor.span(), begin, &mut blocks)?;
     }
     Ok(blocks)
 }

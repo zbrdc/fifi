@@ -56,6 +56,7 @@ pub(in crate::family::qwen::flash_next) fn small_geometry() -> Geometry {
         recurrent_layers_key: false,
         image_token: None,
         expert_types: Vec::new(),
+        fused: false,
     }
 }
 
@@ -73,6 +74,7 @@ pub(in crate::family::qwen::flash_next) fn small_qwen4() -> Geometry {
         ssm_inner: 4096,
         hc_low_rank: 256,
         indexer_heads: 4,
+        fused: true,
         ..small_geometry()
     }
 }
@@ -273,6 +275,17 @@ pub(in crate::family::qwen::flash_next) fn write_shaped(
     geometry: &Geometry,
     out_proj: GgufType,
 ) -> Small {
+    write_shaped_layout(seed, geometry, out_proj, geometry.fused)
+}
+
+/// [`write_shaped`] in either layout: `fused` writes the four pairs as the published Qwen4
+/// file does, `!fused` apart as the Flash-Next file does, whatever the geometry.
+pub(in crate::family::qwen::flash_next) fn write_shaped_layout(
+    seed: u64,
+    geometry: &Geometry,
+    out_proj: GgufType,
+    fused: bool,
+) -> Small {
     let dir = tempfile::tempdir().expect("tempdir");
     let kvs = geometry.kvs();
     let config = {
@@ -303,7 +316,11 @@ pub(in crate::family::qwen::flash_next) fn write_shaped(
             Slot::Layer(Wanted::DeltaOut) => out_proj,
             Slot::Global(Global::NgramTable) => GgufType::F16,
             Slot::Layer(Wanted::IndexProj | Wanted::IndexKey) => GgufType::Bf16,
-            Slot::Layer(Wanted::Hyper(_, SiteTensor::Inject)) => GgufType::F32,
+            // A pair has one type in a layout that can fuse: the inject rows take the down
+            // matrix's Q8_0. Flash-Next's geometry keeps them F32 in both layouts.
+            Slot::Layer(Wanted::Hyper(_, SiteTensor::Inject)) if !(fused || geometry.fused) => {
+                GgufType::F32
+            }
             _ if item.vector => GgufType::F32,
             _ => GgufType::Q80,
         };
@@ -316,6 +333,11 @@ pub(in crate::family::qwen::flash_next) fn write_shaped(
             payload: Some(encode(ty, &values)),
         });
     }
+    let tensors = if fused {
+        super::testkit::fuse(tensors, &config)
+    } else {
+        tensors
+    };
     let path = dir.path().join("small.gguf");
     write_gguf(&path, &kvs, &tensors);
     Small { dir, first: path }

@@ -568,9 +568,9 @@ mod tests {
         let items: Vec<_> = entries
             .iter()
             .map(|entry| {
-                let tensor = model.weights.header().tensor(&entry.name).unwrap();
-                serde_json::json!({"name": entry.name, "shard": tensor.shard(),
-                "start": tensor.abs_offset(), "bytes": entry.bytes})
+                let (shard, start) = entry.location(&model.weights).unwrap();
+                serde_json::json!({"name": entry.name, "shard": shard,
+                "start": start, "bytes": entry.bytes})
             })
             .collect();
         let output = std::env::var_os("FIFI_FLASH_DELTA_PLAN").unwrap();
@@ -596,9 +596,9 @@ mod tests {
                 .map()
                 .get(Slot::hyper(Site::Mixer, part), Some(0))
                 .unwrap();
-            let tensor = model.weights.header().tensor(&entry.name).unwrap();
-            serde_json::json!({"name": entry.name, "shard": tensor.shard(),
-                    "start": tensor.abs_offset(), "bytes": entry.bytes})
+            let (shard, start) = entry.location(&model.weights).unwrap();
+            serde_json::json!({"name": entry.name, "shard": shard,
+                    "start": start, "bytes": entry.bytes})
         })
         .collect();
         let output = std::env::var_os("FIFI_FLASH_HYPER_PLAN").unwrap();
@@ -626,7 +626,7 @@ mod tests {
 
     fn verify_delta_fixture(model: &GgufModel) -> Result<(), EngError> {
         for (entry, expected) in delta_entries(model, 0)?.iter().zip(DELTA_DIGESTS) {
-            let (_, data) = model.weights.read_tensor(&entry.name)?;
+            let (_, data) = entry.read(&model.weights)?;
             if !matches_digest(&data, expected) {
                 return Err(refuse(format!(
                     "pinned DeltaNet digest mismatch: {}",
@@ -696,7 +696,7 @@ mod tests {
                     .map()
                     .get(Slot::hyper(Site::Mixer, part), Some(0))
                     .unwrap();
-                let (_, data) = model.weights.read_tensor(&entry.name).unwrap();
+                let (_, data) = entry.read(&model.weights).unwrap();
                 assert!(matches_digest(&data, hash), "corrupt tensor {}", entry.name);
                 entry
             })
