@@ -3942,3 +3942,207 @@ fn the_small_model_opens_maps_and_runs_the_host_forward() {
     // Different tokens give different logits.
     assert_ne!(run.logits[0], run.logits[1]);
 }
+
+/// [`open`] for the full-size file of any geometry.
+fn open_full(
+    spec: &Spec,
+    geometry: &super::testkit::Geometry,
+) -> (super::testkit::Written, GgufModel) {
+    let written = super::testkit::write_full(spec, geometry);
+    let model = GgufModel::open(&written.first)
+        .expect("open")
+        .expect("a qwen4exp model");
+    (written, model)
+}
+
+/// The metadata the kit encodes, key by key, as JSON terms.
+fn kit_metadata(kvs: &[Vec<u8>]) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut out = serde_json::Map::new();
+    for kv in kvs {
+        let mut at = 0;
+        let mut take = |n: usize| {
+            let bytes = &kv[at..at + n];
+            at += n;
+            bytes
+        };
+        let len = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+        let key = String::from_utf8(take(len).to_vec()).unwrap();
+        let ty = u32::from_le_bytes(take(4).try_into().unwrap());
+        let value = match ty {
+            4 => Value::from(u32::from_le_bytes(take(4).try_into().unwrap())),
+            6 => Value::from(f32::from_le_bytes(take(4).try_into().unwrap()) as f64),
+            8 => {
+                let len = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+                Value::String(String::from_utf8(take(len).to_vec()).unwrap())
+            }
+            9 => {
+                let inner = u32::from_le_bytes(take(4).try_into().unwrap());
+                let count = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+                match inner {
+                    4 | 7 | 10 => {}
+                    other => panic!("array element type {other}"),
+                }
+                (0..count)
+                    .map(|_| match inner {
+                        4 => Value::from(u32::from_le_bytes(take(4).try_into().unwrap())),
+                        7 => Value::Bool(take(1)[0] != 0),
+                        _ => Value::from(u64::from_le_bytes(take(8).try_into().unwrap())),
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            }
+            other => panic!("kv type {other}"),
+        };
+        assert_eq!(at, kv.len(), "{key}: {} trailing bytes", kv.len() - at);
+        out.insert(key, value);
+    }
+    out
+}
+
+const QWEN4_KV: &str = include_str!("../../../../../../tests/fixtures/qwen4_35b_a3b_gguf_kv.json");
+const QWEN4_TENSORS: &str =
+    include_str!("../../../../../../tests/fixtures/qwen4_35b_a3b_gguf_tensors.json");
+
+/// The Qwen4 kit writes the published file's `qwen4exp` metadata key for key and value for
+/// value (the fixture is shard 1 of `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`), and the
+/// engine reads the written file as Qwen4's geometry: the Qwen4 spec without a difference,
+/// Flash-Next's with differences, and Qwen4's protocol.
+#[test]
+fn the_qwen4_kit_writes_the_published_metadata_and_the_file_names_qwen4() {
+    use crate::family::qwen::identity::protocol_of_dims;
+    use crate::family::spec::{QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B};
+    let fixture: serde_json::Value = serde_json::from_str(QWEN4_KV).expect("the fixture");
+    let published = fixture["kv"].as_object().expect("kv");
+    let geometry = super::testkit::Geometry::qwen4();
+    let kit = kit_metadata(&geometry.kvs());
+    assert_eq!(
+        kit.len(),
+        published.len() + 1,
+        "the architecture key besides"
+    );
+    assert_eq!(kit["general.architecture"], "qwen4exp");
+    for (key, want) in published {
+        assert_eq!(kit.get(key), Some(want), "{key}");
+    }
+    let (_, model) = open_full(&Spec::for_geometry(&geometry), &geometry);
+    let dims = &model.config().dims;
+    assert!(
+        dims.differences_from(&QWEN4_35B_A3B).is_empty(),
+        "{}",
+        dims.describe()
+    );
+    assert!(
+        !dims.differences_from(&QWEN3_8_FLASH_NEXT).is_empty(),
+        "a Qwen4 file is not Flash-Next's geometry"
+    );
+    assert_eq!(
+        protocol_of_dims(dims).unwrap().name,
+        crate::family::QWEN4_PROTOCOL.name
+    );
+}
+
+/// The Qwen4 kit's tensor table is the published one (882 names with their dimensions, the
+/// n-gram table of 160,003,584 rows included; the fixture is shards 2 and 3 of the same file)
+/// but for the fused tensors of the published file, which the kit writes apart as Flash-Next's
+/// file stores them: `attn_qkv_gate` is `attn_qkv` and `attn_gate` side by side, `ssm_beta_alpha`
+/// is `ssm_beta` and `ssm_alpha`, and each layer's `hc_*_down_inject` is its `hc_*_down` and
+/// `hc_*_inject`.
+/// shortcut: the map claims the pairs apart, so a published Qwen4 file does not load; claiming
+/// the fused layout by presence is the loader's next step, and this is the exact measure of it.
+#[test]
+fn the_qwen4_kit_writes_the_published_tensor_table_but_for_the_fused_pairs() {
+    use std::collections::BTreeMap;
+    let fixture: serde_json::Value = serde_json::from_str(QWEN4_TENSORS).expect("the fixture");
+    let mut published: BTreeMap<String, Vec<u64>> = fixture["tensors"]
+        .as_array()
+        .expect("tensors")
+        .iter()
+        .map(|entry| {
+            (
+                entry[0].as_str().expect("name").to_owned(),
+                entry[1]
+                    .as_array()
+                    .expect("dims")
+                    .iter()
+                    .map(|dim| dim.as_u64().expect("a dimension"))
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(published.len(), 882);
+    let geometry = super::testkit::Geometry::qwen4();
+    let (_, model) = open_full(&Spec::for_geometry(&geometry), &geometry);
+    let tensors = super::testkit::flash_tensors(&Spec::for_geometry(&geometry), model.config());
+    let mut kit: BTreeMap<String, Vec<u64>> = tensors
+        .iter()
+        .map(|tensor| (tensor.name.clone(), tensor.dims.clone()))
+        .collect();
+    assert_eq!(kit.len(), tensors.len(), "the kit names no tensor twice");
+    let mut fused = 0;
+    for (fused_name, parts) in [
+        (
+            "attn_qkv_gate.weight",
+            [("attn_qkv.weight", 8192), ("attn_gate.weight", 4096)],
+        ),
+        (
+            "ssm_beta_alpha.weight",
+            [("ssm_beta.weight", 32), ("ssm_alpha.weight", 32)],
+        ),
+        (
+            "hc_attn_down_inject.weight",
+            [("hc_attn_down.weight", 256), ("hc_attn_inject.weight", 4)],
+        ),
+        (
+            "hc_ffn_down_inject.weight",
+            [("hc_ffn_down.weight", 256), ("hc_ffn_inject.weight", 4)],
+        ),
+    ] {
+        let names: Vec<String> = published
+            .keys()
+            .filter(|name| name.ends_with(fused_name))
+            .cloned()
+            .collect();
+        for name in names {
+            let dims = published.remove(&name).expect("the fused tensor");
+            let mut width = 0;
+            for (part, part_width) in parts {
+                let whole = name.replace(fused_name, part);
+                let got = kit
+                    .remove(&whole)
+                    .unwrap_or_else(|| panic!("the kit's {whole}"));
+                assert_eq!(got, vec![dims[0], part_width], "{whole}");
+                width += part_width;
+            }
+            assert_eq!(dims, vec![dims[0], width], "{name}");
+            fused += 1;
+        }
+    }
+    assert_eq!(
+        fused, 140,
+        "30 DeltaNet layers and 40 layers, two fused tensors each"
+    );
+    let only_kit: Vec<&str> = kit
+        .keys()
+        .filter(|k| !published.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let only_published: Vec<&str> = published
+        .keys()
+        .filter(|k| !kit.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let other_dims: Vec<(&str, &[u64], &[u64])> = kit
+        .iter()
+        .filter_map(|(k, d)| {
+            published
+                .get(k)
+                .filter(|p| *p != d)
+                .map(|p| (k.as_str(), d.as_slice(), p.as_slice()))
+        })
+        .collect();
+    assert!(
+        only_kit.is_empty() && only_published.is_empty() && other_dims.is_empty(),
+        "only in the kit {only_kit:?}; only published {only_published:?}; other dims {other_dims:?}"
+    );
+}

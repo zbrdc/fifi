@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use super::{
     config::GgufConfig,
     tensors::Slot,
-    testkit::{LIMITS, TensorSpec, kv_f32, kv_str, kv_u32, kv_u32s, kv_u64s, write_gguf},
+    testkit::{Geometry, LIMITS, TensorSpec, write_gguf},
 };
 use crate::{
     family::recipe::{Global, Role as Wanted, SiteTensor},
@@ -27,75 +27,70 @@ const PRIMES: [u64; 16] = [
     61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137,
 ];
 
-fn head_ranges() -> (Vec<u64>, Vec<u64>, u64) {
-    let mut offsets = Vec::new();
-    let mut at = 0;
-    for prime in PRIMES {
-        offsets.push(at);
-        at += prime;
+/// The small model's geometry: Flash-Next's structure at CPU size.
+pub(in crate::family::qwen::flash_next) fn small_geometry() -> Geometry {
+    Geometry {
+        file_stem: "small",
+        layers: LAYERS as u32,
+        context_length: 4096,
+        hidden: HIDDEN as u32,
+        vocab: VOCAB as u32,
+        heads: 2,
+        kv_heads: 1,
+        experts: EXPERTS as u32,
+        used_experts: TOP_K as u32,
+        expert_ffn: INTER as u32,
+        shared_ffn: INTER as u32,
+        ssm_heads: 2,
+        ssm_rank: 4,
+        ssm_inner: 512,
+        hc_low_rank: 32,
+        indexer_heads: 2,
+        indexer_top_k: 8,
+        ple_layer: 1,
+        ple_eos: 3,
+        ple_dim: PLE_HEAD_DIM as u32,
+        multipliers: [1_000_003, 7_654_321, 98_765_431],
+        primes: PRIMES.to_vec(),
+        ngram_rows: PRIMES.iter().sum(),
+        recurrent_layers_key: false,
+        image_token: None,
+        expert_types: Vec::new(),
     }
-    (offsets, PRIMES.to_vec(), at)
+}
+
+/// Qwen4's structure at CPU size: the head counts, ranks, hyper-connection rank, expert count
+/// and top-k, indexer heads and PLE placement of the real model, at the small model's hidden
+/// size, layer count, vocabulary and feed-forward width.
+pub(in crate::family::qwen::flash_next) fn small_qwen4() -> Geometry {
+    Geometry {
+        heads: 16,
+        kv_heads: 2,
+        experts: 256,
+        used_experts: 8,
+        ssm_heads: 16,
+        ssm_rank: 32,
+        ssm_inner: 4096,
+        hc_low_rank: 256,
+        indexer_heads: 4,
+        ..small_geometry()
+    }
 }
 
 /// The metadata of the small model.
 pub(super) fn small_kvs() -> Vec<Vec<u8>> {
-    small_kvs_for(LAYERS, 8)
+    small_geometry().kvs()
 }
 
 /// The metadata of a small model of `layers` layers (a QSA layer closes every group of four)
 /// whose indexer keeps `top_k` positions.
 pub(super) fn small_kvs_for(layers: usize, top_k: u32) -> Vec<Vec<u8>> {
-    let (offsets, vocab, _) = head_ranges();
-    vec![
-        kv_str("general.architecture", "qwen4exp"),
-        kv_u32("qwen4exp.block_count", layers as u32),
-        kv_u32("qwen4exp.context_length", 4096),
-        kv_u32("qwen4exp.embedding_length", HIDDEN as u32),
-        kv_u32("qwen4exp.attention.head_count", 2),
-        kv_u32("qwen4exp.attention.head_count_kv", 1),
-        kv_u32s("qwen4exp.rope.dimension_sections", &[11, 11, 10, 0]),
-        kv_f32("qwen4exp.rope.freq_base", 10_000_000.0),
-        kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6),
-        kv_u32("qwen4exp.expert_count", EXPERTS as u32),
-        kv_u32("qwen4exp.expert_used_count", TOP_K as u32),
-        kv_u32("qwen4exp.attention.key_length", 256),
-        kv_u32("qwen4exp.attention.value_length", 256),
-        kv_u32("qwen4exp.expert_feed_forward_length", INTER as u32),
-        kv_u32("qwen4exp.expert_shared_feed_forward_length", INTER as u32),
-        kv_u32("qwen4exp.ssm.conv_kernel", 4),
-        kv_u32("qwen4exp.ssm.state_size", 128),
-        kv_u32("qwen4exp.ssm.group_count", 2),
-        kv_u32("qwen4exp.ssm.time_step_rank", 4),
-        kv_u32("qwen4exp.ssm.inner_size", 512),
-        kv_u32("qwen4exp.full_attention_interval", 4),
-        kv_u32("qwen4exp.rope.dimension_count", 64),
-        kv_u32("qwen4exp.hyper_connection.count", 4),
-        kv_u32("qwen4exp.hyper_connection.low_rank", 32),
-        kv_u32("qwen4exp.attention.indexer.head_count", 2),
-        kv_u32("qwen4exp.attention.indexer.key_length", 128),
-        kv_u32("qwen4exp.attention.indexer.top_k", top_k),
-        kv_u32s(
-            "qwen4exp.attention.compress_ratios",
-            &(0..layers)
-                .map(|layer| if layer % 4 == 3 { 4 } else { 0 })
-                .collect::<Vec<u32>>(),
-        ),
-        kv_u32s("qwen4exp.ple.layers", &[1]),
-        kv_u32("qwen4exp.ple.ngram_size", 3),
-        kv_u32("qwen4exp.ple.heads_per_ngram", 8),
-        kv_u32("qwen4exp.ple.conv_kernel", 4),
-        kv_u32("qwen4exp.ple.eos_token_id", 3),
-        kv_u32(
-            "qwen4exp.embedding_length_per_layer_input",
-            PLE_HEAD_DIM as u32,
-        ),
-        kv_u64s(
-            "qwen4exp.ple.layer_multipliers",
-            &[1_000_003, 7_654_321, 98_765_431],
-        ),
-        kv_u64s("qwen4exp.ple.head_offsets", &offsets),
-        kv_u64s("qwen4exp.ple.head_vocab_sizes", &vocab),
-    ]
+    Geometry {
+        layers: layers as u32,
+        indexer_top_k: top_k,
+        ..small_geometry()
+    }
+    .kvs()
 }
 
 /// A deterministic generator of small floats.
@@ -261,13 +256,30 @@ pub(super) fn write_small_out_proj(seed: u64, out_proj: GgufType) -> Small {
 }
 
 fn write_small_as(seed: u64, layers: usize, top_k: u32, out_proj: GgufType) -> Small {
+    write_shaped(
+        seed,
+        &Geometry {
+            layers: layers as u32,
+            indexer_top_k: top_k,
+            ..small_geometry()
+        },
+        out_proj,
+    )
+}
+
+/// The small model of any geometry, written with `seed`, every matrix Q8_0 but `out_proj`.
+pub(in crate::family::qwen::flash_next) fn write_shaped(
+    seed: u64,
+    geometry: &Geometry,
+    out_proj: GgufType,
+) -> Small {
     let dir = tempfile::tempdir().expect("tempdir");
-    let kvs = small_kvs_for(layers, top_k);
+    let kvs = geometry.kvs();
     let config = {
         let probe = dir.path().join("probe.gguf");
         let embed = TensorSpec {
             name: "token_embd.weight".into(),
-            dims: vec![HIDDEN as u64, VOCAB as u64],
+            dims: vec![geometry.hidden as u64, geometry.vocab as u64],
             ty: GgufType::Q80,
             payload: None,
         };
@@ -278,15 +290,14 @@ fn write_small_as(seed: u64, layers: usize, top_k: u32, out_proj: GgufType) -> S
         config
     };
     let mut rng = Lcg(seed);
-    let (_, _, rows) = head_ranges();
     let mut tensors = Vec::new();
     for item in super::tensors::inventory(&config) {
         let mut dims = item.dims.clone();
         if item.role == Slot::Global(Global::NgramTable) {
-            dims[1] = rows;
+            dims[1] = geometry.ngram_rows;
         }
         if item.role == Slot::Global(Global::Embedding) || item.role == Slot::Global(Global::Head) {
-            dims[1] = VOCAB as u64;
+            dims[1] = geometry.vocab as u64;
         }
         let ty = match item.role {
             Slot::Layer(Wanted::DeltaOut) => out_proj,

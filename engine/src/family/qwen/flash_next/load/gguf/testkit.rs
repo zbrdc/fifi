@@ -71,6 +71,18 @@ pub(super) fn kv_u64s(key: &str, values: &[u64]) -> Vec<u8> {
     out
 }
 
+/// An array of booleans (GGUF element type 7).
+pub(super) fn kv_bools(key: &str, values: &[bool]) -> Vec<u8> {
+    let mut out = string(key);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    for value in values {
+        out.push(u8::from(*value));
+    }
+    out
+}
+
 /// One tensor to write. A `None` payload is a hole of the right size.
 pub(super) struct TensorSpec {
     pub(super) name: String,
@@ -191,7 +203,7 @@ pub(super) struct Spec {
     /// Shard files to split the tensors over (one writes a single file).
     pub(super) shards: usize,
     /// Per-layer routed-expert types: gate and up, then down.
-    pub(super) expert_types: [(GgufType, GgufType); 48],
+    pub(super) expert_types: Vec<(GgufType, GgufType)>,
     /// Tensors to leave out.
     pub(super) omit: Vec<String>,
     /// Tensors to write with other dimensions.
@@ -210,7 +222,7 @@ impl Default for Spec {
     fn default() -> Self {
         Self {
             shards: 1,
-            expert_types: REAL_EXPERT_TYPES,
+            expert_types: REAL_EXPERT_TYPES.to_vec(),
             omit: Vec::new(),
             reshape: Vec::new(),
             retype: Vec::new(),
@@ -221,68 +233,212 @@ impl Default for Spec {
     }
 }
 
-/// The head offsets and vocabulary sizes of the real file's 16 n-gram heads.
-pub(super) fn head_ranges() -> (Vec<u64>, Vec<u64>) {
-    let primes: [u64; 16] = [
-        20_000_003, 20_000_023, 20_000_033, 20_000_047, 20_000_059, 20_000_063, 20_000_069,
-        20_000_077, 20_000_081, 20_000_093, 20_000_107, 20_000_147, 20_000_153, 20_000_159,
-        20_000_161, 20_000_171,
-    ];
-    let mut offsets = Vec::new();
-    let mut at = 0;
-    for prime in primes {
-        offsets.push(at);
-        at += prime;
+impl Spec {
+    /// The default spec of a geometry: its expert types and its n-gram table rows.
+    pub(super) fn for_geometry(geometry: &Geometry) -> Self {
+        Self {
+            expert_types: geometry.expert_types.clone(),
+            ngram_rows: geometry.ngram_rows,
+            ..Self::default()
+        }
     }
-    (offsets, primes.to_vec())
 }
 
-/// The metadata of the real model, without the tokenizer arrays.
+/// The geometry a synthetic file is written for: every value of the `qwen4exp` metadata that
+/// differs between the models. The constants the real models share (convolution kernels of 4, a
+/// state of 128, a QSA layer closing every group of four, 64 rotary values in sections 11/11/10
+/// at base 10^7, four hyper-connection streams, an indexer of 128 values and ratio 4, n-grams of
+/// 3 tokens over 8 heads) stay constants here.
+#[derive(Clone)]
+pub(in crate::family::qwen::flash_next) struct Geometry {
+    /// The stem of the file names the full-size writer uses.
+    pub(in crate::family::qwen::flash_next) file_stem: &'static str,
+    pub(in crate::family::qwen::flash_next) layers: u32,
+    pub(in crate::family::qwen::flash_next) context_length: u32,
+    pub(in crate::family::qwen::flash_next) hidden: u32,
+    pub(in crate::family::qwen::flash_next) vocab: u32,
+    pub(in crate::family::qwen::flash_next) heads: u32,
+    pub(in crate::family::qwen::flash_next) kv_heads: u32,
+    pub(in crate::family::qwen::flash_next) experts: u32,
+    pub(in crate::family::qwen::flash_next) used_experts: u32,
+    pub(in crate::family::qwen::flash_next) expert_ffn: u32,
+    pub(in crate::family::qwen::flash_next) shared_ffn: u32,
+    /// DeltaNet key heads (`ssm.group_count`), the rank of the time step, the value width.
+    pub(in crate::family::qwen::flash_next) ssm_heads: u32,
+    pub(in crate::family::qwen::flash_next) ssm_rank: u32,
+    pub(in crate::family::qwen::flash_next) ssm_inner: u32,
+    pub(in crate::family::qwen::flash_next) hc_low_rank: u32,
+    pub(in crate::family::qwen::flash_next) indexer_heads: u32,
+    pub(in crate::family::qwen::flash_next) indexer_top_k: u32,
+    /// Zero-based, as the file carries it (the HF `ple_layer_ids` entry less one).
+    pub(in crate::family::qwen::flash_next) ple_layer: u32,
+    pub(in crate::family::qwen::flash_next) ple_eos: u32,
+    /// `embedding_length_per_layer_input`: the hidden size over two n-gram sizes times eight
+    /// heads (Flash-Next 160, Qwen4 128).
+    pub(in crate::family::qwen::flash_next) ple_dim: u32,
+    pub(in crate::family::qwen::flash_next) multipliers: [u64; 3],
+    /// The vocabulary size of each n-gram head.
+    pub(in crate::family::qwen::flash_next) primes: Vec<u64>,
+    /// The rows of the n-gram table: the heads' sizes summed, or that sum padded.
+    pub(in crate::family::qwen::flash_next) ngram_rows: u64,
+    /// The keys llama.cpp writes for Qwen4 and not for Flash-Next.
+    pub(in crate::family::qwen::flash_next) recurrent_layers_key: bool,
+    pub(in crate::family::qwen::flash_next) image_token: Option<u32>,
+    /// The routed-expert types of each layer of the real file: gate and up, then down.
+    pub(in crate::family::qwen::flash_next) expert_types: Vec<(GgufType, GgufType)>,
+}
+
+impl Geometry {
+    /// Flash-Next, the real 3-bit mixed-quant file.
+    pub(in crate::family::qwen::flash_next) fn flash_next() -> Self {
+        Self {
+            file_stem: "flash",
+            layers: 48,
+            context_length: 262_144,
+            hidden: 2560,
+            vocab: 248_320,
+            heads: 24,
+            kv_heads: 2,
+            experts: 512,
+            used_experts: 10,
+            expert_ffn: 640,
+            shared_ffn: 640,
+            ssm_heads: 16,
+            ssm_rank: 48,
+            ssm_inner: 6144,
+            hc_low_rank: 320,
+            indexer_heads: 4,
+            indexer_top_k: 2048,
+            ple_layer: 1,
+            ple_eos: 248_044,
+            ple_dim: 160,
+            multipliers: [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            primes: vec![
+                20_000_003, 20_000_023, 20_000_033, 20_000_047, 20_000_059, 20_000_063, 20_000_069,
+                20_000_077, 20_000_081, 20_000_093, 20_000_107, 20_000_147, 20_000_153, 20_000_159,
+                20_000_161, 20_000_171,
+            ],
+            ngram_rows: 320_001_536,
+            recurrent_layers_key: false,
+            image_token: None,
+            expert_types: REAL_EXPERT_TYPES.to_vec(),
+        }
+    }
+
+    /// Qwen4-35B-A3B as the published Q4_K file carries it (`hf/gguf_header.py` over
+    /// `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`): every expert tensor of every layer Q5_K.
+    pub(in crate::family::qwen::flash_next) fn qwen4() -> Self {
+        Self {
+            file_stem: "qwen4",
+            layers: 40,
+            context_length: 1_048_576,
+            hidden: 2048,
+            vocab: 248_320,
+            heads: 16,
+            kv_heads: 2,
+            experts: 256,
+            used_experts: 8,
+            expert_ffn: 512,
+            shared_ffn: 512,
+            ssm_heads: 16,
+            ssm_rank: 32,
+            ssm_inner: 4096,
+            hc_low_rank: 256,
+            indexer_heads: 4,
+            indexer_top_k: 2048,
+            ple_layer: 1,
+            ple_eos: 248_044,
+            ple_dim: 128,
+            multipliers: [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            primes: vec![
+                10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141, 10_000_169,
+                10_000_189, 10_000_223, 10_000_229, 10_000_247, 10_000_253, 10_000_261, 10_000_271,
+                10_000_303, 10_000_339,
+            ],
+            ngram_rows: 160_003_584,
+            recurrent_layers_key: true,
+            image_token: Some(248_056),
+            expert_types: vec![(GgufType::Q5K, GgufType::Q5K); 40],
+        }
+    }
+
+    /// The head offsets and vocabulary sizes of the n-gram heads.
+    pub(in crate::family::qwen::flash_next) fn head_ranges(&self) -> (Vec<u64>, Vec<u64>) {
+        let mut offsets = Vec::new();
+        let mut at = 0;
+        for prime in &self.primes {
+            offsets.push(at);
+            at += prime;
+        }
+        (offsets, self.primes.clone())
+    }
+
+    /// The model's metadata, without the tokenizer arrays, in llama.cpp's order.
+    pub(in crate::family::qwen::flash_next) fn kvs(&self) -> Vec<Vec<u8>> {
+        let (offsets, vocab) = self.head_ranges();
+        let ratios: Vec<u32> = (0..self.layers)
+            .map(|layer| if (layer + 1) % 4 == 0 { 4 } else { 0 })
+            .collect();
+        let mut kvs = vec![
+            kv_str("general.architecture", "qwen4exp"),
+            kv_u32("qwen4exp.block_count", self.layers),
+            kv_u32("qwen4exp.context_length", self.context_length),
+            kv_u32("qwen4exp.embedding_length", self.hidden),
+            kv_u32("qwen4exp.attention.head_count", self.heads),
+            kv_u32("qwen4exp.attention.head_count_kv", self.kv_heads),
+            kv_u32s("qwen4exp.rope.dimension_sections", &[11, 11, 10, 0]),
+            kv_f32("qwen4exp.rope.freq_base", 10_000_000.0),
+            kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6),
+            kv_u32("qwen4exp.expert_count", self.experts),
+            kv_u32("qwen4exp.expert_used_count", self.used_experts),
+            kv_u32("qwen4exp.attention.key_length", 256),
+            kv_u32("qwen4exp.attention.value_length", 256),
+            kv_u32("qwen4exp.expert_feed_forward_length", self.expert_ffn),
+            kv_u32(
+                "qwen4exp.expert_shared_feed_forward_length",
+                self.shared_ffn,
+            ),
+            kv_u32("qwen4exp.ssm.conv_kernel", 4),
+            kv_u32("qwen4exp.ssm.state_size", 128),
+            kv_u32("qwen4exp.ssm.group_count", self.ssm_heads),
+            kv_u32("qwen4exp.ssm.time_step_rank", self.ssm_rank),
+            kv_u32("qwen4exp.ssm.inner_size", self.ssm_inner),
+            kv_u32("qwen4exp.full_attention_interval", 4),
+            kv_u32("qwen4exp.rope.dimension_count", 64),
+            kv_u32("qwen4exp.hyper_connection.count", 4),
+            kv_u32("qwen4exp.hyper_connection.low_rank", self.hc_low_rank),
+            kv_u32("qwen4exp.attention.indexer.head_count", self.indexer_heads),
+            kv_u32("qwen4exp.attention.indexer.key_length", 128),
+            kv_u32("qwen4exp.attention.indexer.top_k", self.indexer_top_k),
+            kv_u32s("qwen4exp.attention.compress_ratios", &ratios),
+        ];
+        if self.recurrent_layers_key {
+            let recurrent: Vec<bool> = (0..self.layers).map(|layer| (layer + 1) % 4 != 0).collect();
+            kvs.push(kv_bools("qwen4exp.attention.recurrent_layers", &recurrent));
+        }
+        kvs.extend([
+            kv_u32s("qwen4exp.ple.layers", &[self.ple_layer]),
+            kv_u32("qwen4exp.ple.ngram_size", 3),
+            kv_u32("qwen4exp.ple.heads_per_ngram", 8),
+            kv_u32("qwen4exp.ple.conv_kernel", 4),
+            kv_u32("qwen4exp.ple.eos_token_id", self.ple_eos),
+        ]);
+        if let Some(token) = self.image_token {
+            kvs.push(kv_u32("qwen4exp.ple.image_token_id", token));
+        }
+        kvs.extend([
+            kv_u32("qwen4exp.embedding_length_per_layer_input", self.ple_dim),
+            kv_u64s("qwen4exp.ple.layer_multipliers", &self.multipliers),
+            kv_u64s("qwen4exp.ple.head_offsets", &offsets),
+            kv_u64s("qwen4exp.ple.head_vocab_sizes", &vocab),
+        ]);
+        kvs
+    }
+}
+
+/// The metadata of Flash-Next, the real file.
 pub(super) fn flash_kvs() -> Vec<Vec<u8>> {
-    let (offsets, vocab) = head_ranges();
-    let ratios: Vec<u32> = (0..48).map(|l| if l % 4 == 3 { 4 } else { 0 }).collect();
-    vec![
-        kv_str("general.architecture", "qwen4exp"),
-        kv_u32("qwen4exp.block_count", 48),
-        kv_u32("qwen4exp.context_length", 262_144),
-        kv_u32("qwen4exp.embedding_length", 2560),
-        kv_u32("qwen4exp.attention.head_count", 24),
-        kv_u32("qwen4exp.attention.head_count_kv", 2),
-        kv_u32s("qwen4exp.rope.dimension_sections", &[11, 11, 10, 0]),
-        kv_f32("qwen4exp.rope.freq_base", 10_000_000.0),
-        kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6),
-        kv_u32("qwen4exp.expert_count", 512),
-        kv_u32("qwen4exp.expert_used_count", 10),
-        kv_u32("qwen4exp.attention.key_length", 256),
-        kv_u32("qwen4exp.attention.value_length", 256),
-        kv_u32("qwen4exp.expert_feed_forward_length", 640),
-        kv_u32("qwen4exp.expert_shared_feed_forward_length", 640),
-        kv_u32("qwen4exp.ssm.conv_kernel", 4),
-        kv_u32("qwen4exp.ssm.state_size", 128),
-        kv_u32("qwen4exp.ssm.group_count", 16),
-        kv_u32("qwen4exp.ssm.time_step_rank", 48),
-        kv_u32("qwen4exp.ssm.inner_size", 6144),
-        kv_u32("qwen4exp.full_attention_interval", 4),
-        kv_u32("qwen4exp.rope.dimension_count", 64),
-        kv_u32("qwen4exp.hyper_connection.count", 4),
-        kv_u32("qwen4exp.hyper_connection.low_rank", 320),
-        kv_u32("qwen4exp.attention.indexer.head_count", 4),
-        kv_u32("qwen4exp.attention.indexer.key_length", 128),
-        kv_u32("qwen4exp.attention.indexer.top_k", 2048),
-        kv_u32s("qwen4exp.attention.compress_ratios", &ratios),
-        kv_u32s("qwen4exp.ple.layers", &[1]),
-        kv_u32("qwen4exp.ple.ngram_size", 3),
-        kv_u32("qwen4exp.ple.heads_per_ngram", 8),
-        kv_u32("qwen4exp.ple.conv_kernel", 4),
-        kv_u32("qwen4exp.ple.eos_token_id", 248_044),
-        kv_u32("qwen4exp.embedding_length_per_layer_input", 160),
-        kv_u64s(
-            "qwen4exp.ple.layer_multipliers",
-            &[23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
-        ),
-        kv_u64s("qwen4exp.ple.head_offsets", &offsets),
-        kv_u64s("qwen4exp.ple.head_vocab_sizes", &vocab),
-    ]
+    Geometry::flash_next().kvs()
 }
 
 pub(super) fn split_kvs(shard: usize, shards: usize, total: usize) -> Vec<Vec<u8>> {
@@ -388,14 +544,19 @@ impl Written {
 /// Writes the model of `spec` into a fresh directory. With several shards, shard 1 holds the
 /// metadata and no tensors and the rest share the tensors in table order.
 pub(super) fn write_flash(spec: &Spec) -> Written {
+    write_full(spec, &Geometry::flash_next())
+}
+
+/// [`write_flash`] for any geometry; the files carry the geometry's stem.
+pub(super) fn write_full(spec: &Spec, geometry: &Geometry) -> Written {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = {
         // The shapes come from the metadata alone, so a header-only file gives the config.
         let probe = dir.path().join("probe.gguf");
-        let kvs = flash_kvs();
+        let kvs = geometry.kvs();
         let embed = TensorSpec {
             name: "token_embd.weight".into(),
-            dims: vec![2560, 248_320],
+            dims: vec![geometry.hidden as u64, geometry.vocab as u64],
             ty: GgufType::Q6K,
             payload: None,
         };
@@ -408,17 +569,19 @@ pub(super) fn write_flash(spec: &Spec) -> Written {
     let tensors = flash_tensors(spec, &config);
     let total = tensors.len();
     let first = if spec.shards <= 1 {
-        let path = dir.path().join("flash.gguf");
-        write_gguf(&path, &flash_kvs(), &tensors);
+        let path = dir.path().join(format!("{}.gguf", geometry.file_stem));
+        write_gguf(&path, &geometry.kvs(), &tensors);
         path
     } else {
         let per_shard = total.div_ceil(spec.shards - 1);
         let mut rest = tensors;
         let name = |n: usize| {
-            dir.path()
-                .join(format!("flash-{n:05}-of-{:05}.gguf", spec.shards))
+            dir.path().join(format!(
+                "{}-{n:05}-of-{:05}.gguf",
+                geometry.file_stem, spec.shards
+            ))
         };
-        let mut kvs = flash_kvs();
+        let mut kvs = geometry.kvs();
         kvs.extend(split_kvs(0, spec.shards, total));
         write_gguf(&name(1), &kvs, &[]);
         for shard in 1..spec.shards {
