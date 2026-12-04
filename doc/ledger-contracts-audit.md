@@ -67,7 +67,7 @@ sizes from the card's total and fails on free VRAM) belongs to the multi-process
 
 | Gate | Status | Where |
 |---|---|---|
-| Two-load refusal, ledger on against off, Inkling-2-Mini IQ1_M, 32768 tokens | measured, 3090 | `bfe81f98b2/host-ledger/LANDING-REPORT-a3c52b98a7.md` |
+| Two-load refusal, ledger on against off, Inkling-2-Mini IQ1_M, 32768 tokens | measured, 3090 | the landing report of the host-ledger slice (`LANDING-REPORT-a3c52b98a7.md`, kept with that slice's qualification records) |
 | Second family | blocked by the CUDA admission on the 3090 (no host-ledger failure); the laptop qualification host next | sections 4 and 8 |
 | Second host (the laptop: RTX 4050 6 GiB) | not measured; branch synced, binary building; one-front calibration first | sections 8 and `NOW.md` |
 | Cancellation, failed-load rollback, simultaneous admission | device runs to add to the race script | C4 |
