@@ -214,8 +214,14 @@ impl MiniCPM5Model {
     /// every tensor's type and dims, and `read_tensor` fails on an unknown name, so
     /// nothing is re-checked here.
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>, EngError> {
-        let (ty, bytes) = self.weights.read_tensor(name)?;
+        let (ty, bytes) = self.read_raw(name)?;
         dequantize(ty, &bytes)
+    }
+
+    /// One tensor's GGUF type and bytes, for the host reference that dequantizes
+    /// expert planes one at a time.
+    pub(crate) fn read_raw(&self, name: &str) -> Result<(GgufType, Vec<u8>), EngError> {
+        self.weights.read_tensor(name)
     }
 }
 
@@ -400,5 +406,7 @@ fn check_tensors(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError
     Ok(())
 }
 
+#[cfg(test)]
+pub mod reference;
 #[cfg(test)]
 mod tests;

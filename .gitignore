@@ -56,6 +56,9 @@ __pycache__/
 # The flash-next quality corpus is tracked in place: moved out of the engine
 # testdata (dead data in the published tree) and kept for reuse, never published.
 !/qualification/flash-next-quality-corpus/
+# The MiniCPM5 Hugging Face parity harness is tracked in place: its two arms
+# are the numerical qualification's reproducible evidence.
+!/qualification/minicpm5-parity/
 .pi-dsh/
 .pi-glla/
 engine/.pi-dsh/

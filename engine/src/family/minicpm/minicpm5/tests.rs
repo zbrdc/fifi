@@ -578,3 +578,696 @@ fn the_published_q4_k_m_file_opens_strictly() {
     };
     assert!(error.contains("header sha256"), "{error}");
 }
+
+// ---- host reference (the qualification oracle) ----
+
+/// The stage names the reference emits for a spec, in order: every layer's
+/// attention stages, the router stages for a routed layer, then the head.
+fn reference_stage_names(spec: &MiniCPM5Spec) -> Vec<String> {
+    let mut names = vec!["embd".to_owned()];
+    for layer in 0..spec.layers {
+        for stage in [
+            "attn_norm",
+            "q_gate",
+            "k",
+            "v",
+            "attn_out",
+            "attn_proj",
+            "resid_attn",
+            "ffn_norm",
+        ] {
+            names.push(format!("l{layer}.{stage}"));
+        }
+        if layer >= spec.leading_dense {
+            for stage in [
+                "router_logits",
+                "topk_ids",
+                "topk_weights",
+                "experts_out",
+                "shexp_out",
+            ] {
+                names.push(format!("l{layer}.{stage}"));
+            }
+        }
+        names.push(format!("l{layer}.ffn_out"));
+        names.push(format!("l{layer}.out"));
+    }
+    names.extend(["final_norm".to_owned(), "logits".to_owned()]);
+    names
+}
+
+/// One row width per stage name for a spec.
+fn reference_stage_width(name: &str, spec: &MiniCPM5Spec) -> usize {
+    let (base, last) = name.rsplit_once('.').unwrap_or((name, ""));
+    match base {
+        "embd" | "final_norm" => spec.hidden as usize,
+        "logits" => spec.vocab as usize,
+        _ => match last {
+            "q_gate" => spec.heads as usize * 2 * spec.head_dim as usize,
+            "k" | "v" => spec.kv_heads as usize * spec.head_dim as usize,
+            "attn_out" => spec.heads as usize * spec.head_dim as usize,
+            "router_logits" => spec.experts as usize,
+            "topk_ids" | "topk_weights" => spec.experts_used as usize,
+            _ => spec.hidden as usize,
+        },
+    }
+}
+
+fn reference_stage<'a>(stages: &'a [(String, Vec<f32>)], name: &str) -> &'a [f32] {
+    stages
+        .iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("stage {name} was not emitted"))
+        .1
+        .as_slice()
+}
+
+fn run_reference(
+    model: &MiniCPM5Model,
+    tokens: &[u32],
+    hf_routes: reference::Routes,
+) -> Vec<(String, Vec<f32>)> {
+    let mut stages = Vec::new();
+    reference::forward(
+        model,
+        tokens,
+        &mut |name, data| {
+            stages.push((name.to_owned(), data.to_vec()));
+        },
+        hf_routes,
+    )
+    .expect("the reference forward succeeds");
+    stages
+}
+
+/// The dump's kept sets, one slice per layer, as the reference's tie oracle.
+fn hf_routes_of(sequence: &HfSequence, spec: MiniCPM5Spec) -> Vec<Vec<Vec<usize>>> {
+    (0..spec.layers)
+        .map(|layer| {
+            let path = sequence.dir.join(format!("l{layer}.topk_ids.f32"));
+            if !path.exists() {
+                return Vec::new();
+            }
+            rows_of(&read_f32_file(&path), spec.experts_used as usize)
+                .iter()
+                .map(|row| row.iter().map(|&e| e as usize).collect())
+                .collect()
+        })
+        .collect()
+}
+
+/// The reference's incremental decode reproduces its full forward bit for bit on
+/// every stage, it emits the modeling code's stage order with finite values of the
+/// pinned widths, and the router keeps its invariants. The tiny member carries
+/// dequantizable junk, so this pins structure and self-consistency; the
+/// numerical oracle is the Hugging Face test below.
+#[test]
+fn the_reference_decodes_bit_for_bit_against_its_full_forward() {
+    let spec = tiny_spec();
+    let path = write(&metadata(spec), &file_tensors(spec), "reference");
+    let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+    let tokens: Vec<u32> = (0..7u32).map(|i| i * 71 % spec.vocab as u32).collect();
+    let positions = tokens.len();
+
+    let full = run_reference(&model, &tokens, None);
+    let names: Vec<&str> = full.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, reference_stage_names(&spec));
+    for (name, data) in &full {
+        assert!(
+            data.iter().all(|v| v.is_finite()),
+            "{name} has non-finite values"
+        );
+        assert_eq!(
+            data.len(),
+            positions * reference_stage_width(name, &spec),
+            "{name}"
+        );
+    }
+    // Handing the reference its own kept sets, and none for the dense layer,
+    // changes nothing and forces no tie.
+    let used = spec.experts_used as usize;
+    let routes: Vec<Vec<Vec<usize>>> = (0..spec.layers)
+        .map(|layer| {
+            let name = format!("l{layer}.topk_ids");
+            full.iter()
+                .find(|(n, _)| n == &name)
+                .map(|(_, data)| {
+                    data.chunks(used)
+                        .map(|c| c.iter().map(|&e| e as usize).collect())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    assert!(run_reference(&model, &tokens, Some(&routes)) == full);
+    for layer in spec.leading_dense..spec.layers {
+        let ids = reference_stage(&full, &format!("l{layer}.topk_ids"));
+        let weights = reference_stage(&full, &format!("l{layer}.topk_weights"));
+        for pos in 0..positions {
+            let ids = &ids[pos * used..(pos + 1) * used];
+            assert!(
+                ids.windows(2).all(|w| w[0] < w[1])
+                    && ids.last().is_some_and(|&e| e < spec.experts as f32),
+                "layer {layer} position {pos}: expert ids {ids:?} must ascend within the roster"
+            );
+            let sum: f32 = weights[pos * used..(pos + 1) * used].iter().sum();
+            assert!(
+                (sum - spec.routed_scale).abs() < 1e-3,
+                "layer {layer} position {pos}: weights sum to {sum}"
+            );
+        }
+    }
+
+    let mut decode = reference::Decode::new(&model).expect("the decoder opens");
+    for (pos, &token) in tokens.iter().enumerate() {
+        let mut step = Vec::new();
+        let logits = decode
+            .push(
+                token,
+                &mut |name, data| step.push((name.to_owned(), data.to_vec())),
+                None,
+            )
+            .expect("the decode step succeeds");
+        assert_eq!(decode.position(), pos + 1);
+        assert_eq!(step.len(), full.len(), "step {pos} emits every stage");
+        for ((name, data), (full_name, full_data)) in step.iter().zip(&full) {
+            assert_eq!(name, full_name);
+            let width = data.len();
+            assert_eq!(width, reference_stage_width(name, &spec));
+            assert_eq!(
+                data.as_slice(),
+                &full_data[pos * width..(pos + 1) * width],
+                "{name} at step {pos}"
+            );
+        }
+        let vocab = spec.vocab as usize;
+        assert_eq!(
+            logits.as_slice(),
+            &reference_stage(&full, "logits")[pos * vocab..(pos + 1) * vocab]
+        );
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Writes one layer's (or, for `global`, every non-layer, for `all`, every)
+/// tensors dequantized to `<MINICPM5_ORACLE_DUMP>/<name>.f32`: little-endian F32
+/// in GGUF order, the exact numbers the reference reads, so the Hugging Face
+/// oracle can run on them. `MINICPM5_ORACLE_ROLE` narrows this to `exps` (the
+/// routed experts, about 2 GB per layer) or `dense` (everything else), so the
+/// oracle can stream one layer's experts at a time. Skipped unless
+/// `MINICPM5_Q4_KM`, `MINICPM5_ORACLE_DUMP` and `MINICPM5_ORACLE_LAYER`
+/// (`<layer>`, `global` or `all`) are set.
+#[test]
+fn the_reference_dumps_tensors_for_the_hf_oracle() {
+    let vars = (
+        std::env::var("MINICPM5_Q4_KM"),
+        std::env::var("MINICPM5_ORACLE_DUMP"),
+        std::env::var("MINICPM5_ORACLE_LAYER"),
+    );
+    let (Ok(model_path), Ok(dir), Ok(layer)) = vars else {
+        eprintln!(
+            "skipped: MINICPM5_Q4_KM, MINICPM5_ORACLE_DUMP and MINICPM5_ORACLE_LAYER are needed"
+        );
+        return;
+    };
+    let role = std::env::var("MINICPM5_ORACLE_ROLE").unwrap_or_default();
+    assert!(
+        matches!(role.as_str(), "" | "exps" | "dense"),
+        "MINICPM5_ORACLE_ROLE is one of exps or dense, got {role:?}"
+    );
+    let model =
+        open_minicpm5_15b_a2b5(Path::new(&model_path), None).expect("the published file opens");
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prefix = if matches!(layer.as_str(), "global" | "all") {
+        String::new()
+    } else {
+        format!("blk.{layer}.")
+    };
+    let in_scope = |name: &str| match layer.as_str() {
+        "global" => !name.starts_with("blk."),
+        "all" => true,
+        _ => name.starts_with(&prefix),
+    };
+    let in_role = |name: &str| match role.as_str() {
+        "exps" => name.starts_with("blk.") && name.contains("_exps."),
+        "dense" => !(name.starts_with("blk.") && name.contains("_exps.")),
+        _ => true,
+    };
+    let names: Vec<String> = MINICPM5_15B_A2B5
+        .inventory()
+        .into_iter()
+        .map(|expected| expected.name)
+        .filter(|name| in_scope(name) && in_role(name))
+        .collect();
+    assert!(
+        !names.is_empty(),
+        "no tensors match layer {layer:?} role {role:?}"
+    );
+    for name in names {
+        let data = model.read_f32(&name).expect("the tensor reads");
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join(format!("{name}.f32")), bytes).unwrap();
+        eprintln!("dump {name} {}", data.len());
+    }
+}
+
+/// A Hugging Face dump set: one directory per sequence, holding `tokens.txt`
+/// and one `<stage>.f32` per recorded stage.
+struct HfSequence {
+    name: String,
+    dir: PathBuf,
+    tokens: Vec<u32>,
+}
+
+fn hf_sequences(root: &std::path::Path) -> Vec<HfSequence> {
+    let mut sequences: Vec<HfSequence> = std::fs::read_dir(root)
+        .unwrap_or_else(|e| panic!("read {}: {e}", root.display()))
+        .filter_map(|entry| {
+            let dir = entry.ok()?.path();
+            let tokens_file = dir.join("tokens.txt");
+            let text = std::fs::read_to_string(tokens_file).ok()?;
+            let tokens = text
+                .split_whitespace()
+                .map(|t| t.parse::<u32>().expect("a token id"))
+                .collect();
+            Some(HfSequence {
+                name: dir.file_name()?.to_str()?.to_owned(),
+                dir,
+                tokens,
+            })
+        })
+        .collect();
+    sequences.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Ok(names) = std::env::var("MINICPM5_SEQUENCES") {
+        // Named sequences only, so a 143-position prompt fits a runner cap.
+        let wanted: Vec<&str> = names.split(',').map(str::trim).collect();
+        sequences.retain(|s| wanted.contains(&s.name.as_str()));
+    }
+    assert!(
+        !sequences.is_empty(),
+        "no sequence directories under {}",
+        root.display()
+    );
+    sequences
+}
+
+fn read_f32_file(path: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+fn rows_of(data: &[f32], width: usize) -> Vec<Vec<f32>> {
+    data.chunks_exact(width).map(<[f32]>::to_vec).collect()
+}
+
+/// The arms a dump set can hold: `dequant` runs Hugging Face on the tensors the
+/// reference reads (the deltas are execution arithmetic alone); `bf16` runs it on
+/// the checkpoint's own bf16 weights (the deltas add the weight conversion).
+fn hf_arm(root: &std::path::Path) -> String {
+    std::fs::read_to_string(root.join("arm.txt"))
+        .unwrap_or_else(|e| panic!("read {}/arm.txt: {e}", root.display()))
+        .trim()
+        .to_owned()
+}
+
+/// Prints the worst difference as a fraction of the dump's range, and asserts
+/// on an arm that asserts values unless `MINICPM5_MEASURE` is set. Returns the
+/// fraction.
+fn compare_stage(
+    sequence: &str,
+    name: &str,
+    mine: &[f32],
+    hf: &[f32],
+    tol: f32,
+    assert_values: bool,
+) -> f32 {
+    assert_eq!(mine.len(), hf.len(), "{sequence} {name}: lengths differ");
+    assert!(
+        mine.iter().all(|v| v.is_finite()),
+        "{sequence} {name}: non-finite reference values"
+    );
+    let (mut worst, mut worst_at) = (0f32, 0usize);
+    for (i, (&a, &b)) in mine.iter().zip(hf).enumerate() {
+        let diff = (a - b).abs();
+        if diff > worst {
+            worst = diff;
+            worst_at = i;
+        }
+    }
+    let range = hf.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+    eprintln!(
+        "measure {sequence} {name}: worst/range {:+.3e} (tol {:.0e})",
+        worst / range,
+        tol
+    );
+    if assert_values && std::env::var("MINICPM5_MEASURE").is_err() {
+        assert!(
+            worst <= tol * range,
+            "{sequence} stage {name} diverged: abs diff {worst:.3e} vs tol {:.3e} at [{worst_at}] (reference {}, hf {})",
+            tol * range,
+            mine[worst_at],
+            hf[worst_at],
+        );
+    }
+    worst / range
+}
+
+/// Fraction of positions where the two rows agree on the argmax, and the
+/// positions where they do not.
+fn top_token_agreement(mine: &[Vec<f32>], hf: &[Vec<f32>]) -> (f64, Vec<usize>) {
+    let disagreements: Vec<usize> = mine
+        .iter()
+        .zip(hf)
+        .enumerate()
+        .filter_map(|(pos, (m, h))| {
+            let argmax = |r: &[f32]| (0..r.len()).max_by(|&a, &b| r[a].total_cmp(&r[b])).unwrap();
+            (argmax(m) != argmax(h)).then_some(pos)
+        })
+        .collect();
+    (
+        1.0 - disagreements.len() as f64 / mine.len() as f64,
+        disagreements,
+    )
+}
+
+/// Positions where the kept expert sets differ, with the gap between the last
+/// kept and the first dropped choice score at each.
+fn router_disagreements(
+    mine_ids: &[Vec<f32>],
+    hf_ids: &[Vec<f32>],
+    logits: &[Vec<f32>],
+    bias: &[f32],
+) -> Vec<(usize, f32)> {
+    mine_ids
+        .iter()
+        .zip(hf_ids)
+        .enumerate()
+        .filter_map(|(pos, (m, h))| {
+            if m == h {
+                return None;
+            }
+            let mut choice: Vec<f32> = logits[pos]
+                .iter()
+                .zip(bias)
+                .map(|(&l, &b)| (1.0 / (1.0 + (-f64::from(l)).exp())) as f32 + b)
+                .collect();
+            choice.sort_by(|a, b| b.total_cmp(a));
+            let kept = m.len();
+            Some((pos, choice[kept - 1] - choice[kept]))
+        })
+        .collect()
+}
+
+/// The published Q4_K_M file against the Hugging Face dumps in two stages.
+///
+/// Stage A runs the whole graph unforced: every recorded stage at a loose
+/// fraction of its range, the router's kept sets, and the top token at every
+/// position. Stage B teacher-forces every layer from the dump's own input rows
+/// at a tight fraction, so one layer's arithmetic is measured alone. Then the
+/// incremental decoder is compared with the dump's logits at every position of
+/// the first sequence. The `dequant` arm asserts; the `bf16` arm measures and
+/// asserts only the top-token agreement, because it also carries the weight
+/// conversion. Skipped unless `MINICPM5_Q4_KM` and `MINICPM5_HF_DUMPS` are set.
+/// Every stage prints its measurement; `MINICPM5_MEASURE` drops the assertions.
+/// The dump's kept set is adopted only when the differing experts tie exactly
+/// in f32; every other difference stands. The fixture is the published layer 8
+/// at chat row 24: biases 264.593933 and 264.526459 with sigmoids 0.145598 and
+/// 0.213062 differ by 1e-5 exactly and round to one f32 score, 264.739532.
+#[test]
+fn route_adopts_the_dump_choice_only_within_an_exact_tie() {
+    let spec = tiny_spec();
+    let hidden = spec.hidden as usize;
+    let logits = [-1.769_550_7, -1.306_563_6, 0.5, 0.25, -0.25, -4.0];
+    let bias = [264.593_93, 264.526_46, 264.9, 264.8, 264.1, 264.0];
+    let mut router = vec![0.0; logits.len() * hidden];
+    for (e, &l) in logits.iter().enumerate() {
+        router[e * hidden] = l;
+    }
+    let mut x = vec![0.0; hidden];
+    x[0] = 1.0;
+    let run = |hf: Option<&[usize]>| reference::route(spec, &router, &bias, &x, hf);
+
+    let (_, own, weights, forced) = run(None);
+    assert_eq!((own.as_slice(), forced), (&[0, 2, 3][..], false));
+
+    let (_, adopted, _, forced) = run(Some(&[1, 2, 3]));
+    assert_eq!((adopted.as_slice(), forced), (&[1, 2, 3][..], true));
+
+    let (_, kept, _, forced) = run(Some(&[1, 2, 5]));
+    assert_eq!((kept.as_slice(), forced), (&[0, 2, 3][..], false));
+
+    let (_, same, _, forced) = run(Some(&[0, 2, 3]));
+    assert_eq!((same.as_slice(), forced), (&[0, 2, 3][..], false));
+    let total: f32 = weights.iter().sum();
+    assert!((total - spec.routed_scale).abs() < 1e-5);
+}
+
+#[test]
+fn the_host_reference_matches_the_hugging_face_dumps() {
+    let (Ok(model_path), Ok(dumps)) = (
+        std::env::var("MINICPM5_Q4_KM"),
+        std::env::var("MINICPM5_HF_DUMPS"),
+    ) else {
+        eprintln!("skipped: MINICPM5_Q4_KM and MINICPM5_HF_DUMPS are unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(dumps);
+    let arm = hf_arm(&root);
+    let (loose, tight, assert_values) = match arm.as_str() {
+        "dequant" => (2e-2, 1e-3, true),
+        "bf16" => (1.0, 1.0, false),
+        other => panic!("unknown dump arm {other:?}"),
+    };
+    let model =
+        open_minicpm5_15b_a2b5(Path::new(&model_path), None).expect("the published file opens");
+    let spec = model.spec();
+    let hidden = spec.hidden as usize;
+    let used = spec.experts_used as usize;
+    let vocab = spec.vocab as usize;
+    let measure = std::env::var("MINICPM5_MEASURE").is_ok();
+
+    for (index, sequence) in hf_sequences(&root).into_iter().enumerate() {
+        let routes = assert_values.then(|| hf_routes_of(&sequence, spec));
+        let full = run_reference(&model, &sequence.tokens, routes.as_deref());
+        let recorded: Vec<String> = full
+            .iter()
+            .filter(|(name, _)| sequence.dir.join(format!("{name}.f32")).exists())
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert!(
+            recorded.len() >= 4,
+            "{}: too few recorded stages",
+            sequence.name
+        );
+
+        // Stage A: the whole graph, unforced.
+        let mut worst_a = (0f32, "");
+        for name in &recorded {
+            let hf = read_f32_file(&sequence.dir.join(format!("{name}.f32")));
+            let fraction = compare_stage(
+                &sequence.name,
+                name,
+                reference_stage(&full, name),
+                &hf,
+                loose,
+                assert_values,
+            );
+            if fraction > worst_a.0 {
+                worst_a = (fraction, name);
+            }
+        }
+        eprintln!(
+            "{}: stage A worst {}/range {:+.3e} (tol {:.0e})",
+            sequence.name, worst_a.1, worst_a.0, loose
+        );
+        let hf_logits = rows_of(&read_f32_file(&sequence.dir.join("logits.f32")), vocab);
+        let mine_logits = rows_of(reference_stage(&full, "logits"), vocab);
+        let (agreement, disagreements) = top_token_agreement(&mine_logits, &hf_logits);
+        eprintln!(
+            "measure {} top-token agreement {agreement:.4} at {:?}",
+            sequence.name, disagreements
+        );
+        if !measure {
+            let floor = if assert_values { 0.99 } else { 0.90 };
+            assert!(
+                agreement >= floor,
+                "{}: top-token agreement {agreement:.4} below {floor}",
+                sequence.name
+            );
+        }
+        let mut router_mismatches = 0usize;
+        for layer in spec.leading_dense..spec.layers {
+            let ids_name = format!("l{layer}.topk_ids");
+            if !sequence.dir.join(format!("{ids_name}.f32")).exists() {
+                continue;
+            }
+            let bias = model
+                .read_f32(&format!("blk.{layer}.exp_probs_b.bias"))
+                .unwrap();
+            let mine_ids = rows_of(reference_stage(&full, &ids_name), used);
+            let hf_ids = rows_of(
+                &read_f32_file(&sequence.dir.join(format!("{ids_name}.f32"))),
+                used,
+            );
+            let logits = rows_of(
+                reference_stage(&full, &format!("l{layer}.router_logits")),
+                spec.experts as usize,
+            );
+            let diffs = router_disagreements(&mine_ids, &hf_ids, &logits, &bias);
+            router_mismatches += diffs.len();
+            if !diffs.is_empty() {
+                let gaps: Vec<String> = diffs.iter().map(|(p, g)| format!("{p}:{g:.2e}")).collect();
+                eprintln!(
+                    "measure {} l{layer} router kept sets differ at (position:gap) {}",
+                    sequence.name,
+                    gaps.join(" ")
+                );
+            }
+        }
+        eprintln!(
+            "measure {} router kept-set mismatches {router_mismatches}",
+            sequence.name
+        );
+        let swaps: Vec<(usize, usize)> = (spec.leading_dense..spec.layers)
+            .filter_map(|layer| {
+                full.iter()
+                    .find(|(name, _)| name == &format!("l{layer}.tie_swaps"))
+                    .map(|(_, data)| (layer, data[0] as usize))
+            })
+            .collect();
+        let forced: usize = swaps.iter().map(|(_, n)| n).sum();
+        let listed: Vec<String> = swaps.iter().map(|(l, n)| format!("l{l}:{n}")).collect();
+        eprintln!(
+            "measure {} router exact-tie swaps forced {forced} ({})",
+            sequence.name,
+            listed.join(" ")
+        );
+        if !measure && assert_values {
+            assert_eq!(
+                router_mismatches, 0,
+                "{}: router kept sets differ",
+                sequence.name
+            );
+        }
+
+        // Stage B: every layer from the dump's own input rows, then the head.
+        let mut worst_b = (0f32, String::new());
+        for layer in 0..spec.layers {
+            let input_name: String = if layer == 0 {
+                "embd".to_owned()
+            } else {
+                format!("l{}.out", layer - 1)
+            };
+            let input_path = sequence.dir.join(format!("{input_name}.f32"));
+            if !input_path.exists() {
+                continue;
+            }
+            let input = rows_of(&read_f32_file(&input_path), hidden);
+            let mut forced = Vec::new();
+            let mut kv = reference::KV::new(spec);
+            reference::layer_forward(
+                &model,
+                spec,
+                layer,
+                &input,
+                &mut kv,
+                &mut |name, data| forced.push((name.to_owned(), data.to_vec())),
+                routes.as_deref().map(|r| r[layer].as_slice()),
+            )
+            .expect("the teacher-forced layer succeeds");
+            for (name, data) in &forced {
+                let path = sequence.dir.join(format!("{name}.f32"));
+                if path.exists() {
+                    let fraction = compare_stage(
+                        &sequence.name,
+                        name,
+                        data,
+                        &read_f32_file(&path),
+                        tight,
+                        assert_values,
+                    );
+                    if fraction > worst_b.0 {
+                        worst_b = (fraction, name.clone());
+                    }
+                }
+            }
+            if layer + 1 == spec.layers {
+                let norm_w = model.read_f32("output_norm.weight").unwrap();
+                let out_w = model.read_f32("output.weight").unwrap();
+                let mut head = Vec::new();
+                let final_rows = reference_stage(&forced, &format!("l{layer}.out")).to_vec();
+                reference::head(
+                    spec,
+                    &rows_of(&final_rows, hidden),
+                    &norm_w,
+                    &out_w,
+                    &mut |name, data| {
+                        head.push((name.to_owned(), data.to_vec()));
+                    },
+                )
+                .unwrap();
+                for (name, data) in &head {
+                    let fraction = compare_stage(
+                        &sequence.name,
+                        name,
+                        data,
+                        &read_f32_file(&sequence.dir.join(format!("{name}.f32"))),
+                        tight,
+                        assert_values,
+                    );
+                    if fraction > worst_b.0 {
+                        worst_b = (fraction, name.clone());
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{}: stage B worst {}/range {:+.3e} (tol {:.0e})",
+            sequence.name, worst_b.1, worst_b.0, tight
+        );
+
+        // Incremental decode against the dump's logits, one sequence.
+        if index == 0 {
+            let mut decode = reference::Decode::new(&model).expect("the decoder opens");
+            let mut positions_ok = 0usize;
+            for (pos, &token) in sequence.tokens.iter().enumerate() {
+                let logits = decode
+                    .push(token, &mut |_, _| {}, routes.as_deref())
+                    .expect("the decode step succeeds");
+                if logits.as_slice()
+                    == &reference_stage(&full, "logits")[pos * vocab..(pos + 1) * vocab]
+                {
+                    positions_ok += 1;
+                } else {
+                    panic!(
+                        "{}: decode step {pos} differs from the full forward bit for bit",
+                        sequence.name
+                    );
+                }
+                assert!(logits.iter().all(|v| v.is_finite()));
+                let tol = loose * hf_logits[pos].iter().fold(0f32, |m, v| m.max(v.abs()));
+                if !measure && assert_values {
+                    let worst = logits
+                        .iter()
+                        .zip(&hf_logits[pos])
+                        .fold(0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                    assert!(
+                        worst <= tol,
+                        "{}: decode step {pos} logits differ by {worst:.3e}",
+                        sequence.name
+                    );
+                }
+            }
+            eprintln!(
+                "measure {} incremental decode positions {positions_ok} bit-exact with the full forward",
+                sequence.name
+            );
+        }
+    }
+}
