@@ -526,7 +526,18 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
         }
     };
 
-    let (new_cache_bytes, new_cache_slots) = target.refill_disposable_cache()?;
+    let (new_cache_bytes, new_cache_slots) = match target.refill_disposable_cache() {
+        Ok(refilled) => refilled,
+        Err(err) => {
+            // The transfers succeeded but the cache rebuild failed. Roll back as after a failed
+            // promotion: promoted layers left resident here would have no receipt, so no later
+            // reset would demote them.
+            let _ = target.synchronize_readers("residency_prefill_rollback_sync");
+            let _ = target.evict_whole_layers(&outcome.promoted_layers);
+            let _ = target.refill_disposable_cache();
+            return Err(err);
+        }
+    };
     if outcome.promoted_layers.is_empty() {
         return Ok(PrefillTransitionOutcome {
             kv_growth,
@@ -753,6 +764,7 @@ mod tests {
         refill_calls: usize,
         fail_kv_resize: bool,
         fail_promote_after: Option<usize>,
+        fail_refill_once: bool,
         fail_preseed: bool,
         preseed_calls: usize,
     }
@@ -786,6 +798,7 @@ mod tests {
                 refill_calls: 0,
                 fail_kv_resize: false,
                 fail_promote_after: None,
+                fail_refill_once: false,
                 fail_preseed: false,
                 preseed_calls: 0,
             }
@@ -851,6 +864,12 @@ mod tests {
 
         fn refill_disposable_cache(&mut self) -> Result<(u64, usize), EngError> {
             self.refill_calls += 1;
+            if std::mem::take(&mut self.fail_refill_once) {
+                return Err(EngError::Backend {
+                    operation: "fake_refill",
+                    message: "simulated OOM".into(),
+                });
+            }
             let avail = self.free_bytes.saturating_sub(self.headroom_bytes);
             let slots = (avail / (2 * MIB)) as usize;
             let bytes = (slots as u64) * (2 * MIB);
@@ -1079,6 +1098,32 @@ mod tests {
             rt.current_mode(),
             ResidencyMode::DecodeAdaptiveCache,
             "mode must not be published on rollback"
+        );
+        assert!(rt.promoted_layers.is_empty(), "zero leaked promoted layers");
+        assert_eq!(target.whole_layers, initial_layers);
+        assert!(target.cache_slots > 0, "disposable cache restored");
+        assert_eq!(
+            target.free_bytes + target.cache_bytes,
+            initial_free,
+            "zero VRAM drift across rollback"
+        );
+    }
+
+    #[test]
+    fn refill_failure_after_promotion_rolls_back_promoted_layers() {
+        let mut target = FakeTarget::new();
+        let initial_layers = target.whole_layers.clone();
+        let initial_free = target.free_bytes + target.workspace_bytes + target.cache_bytes;
+        target.fail_refill_once = true;
+        let mut rt = make_runtime(None);
+
+        let err = execute_prefill_transition(Some(&mut rt), &mut target, 0, 8_000, 8_000, None)
+            .expect_err("the refill failure must propagate");
+        assert!(format!("{err:?}").contains("simulated OOM"));
+        assert_eq!(
+            rt.current_mode(),
+            ResidencyMode::DecodeAdaptiveCache,
+            "mode must not be published when the cache rebuild fails"
         );
         assert!(rt.promoted_layers.is_empty(), "zero leaked promoted layers");
         assert_eq!(target.whole_layers, initial_layers);
