@@ -92,7 +92,7 @@ Two park identity spaces are deliberately left alone: `block_park_key` (`family/
 
 ### Migration
 
-With the switch off, nothing changes. With it on, the session-park namespace and Gemma 4 Bolt's block-pool namespace carry the terms digest, so every existing park and cached block stops matching once: a cold restore, never a wrong restore. Raon-1's prefix store stays unkeyed until it gains a `PrefixPath`; that is a separate slice.
+With the switch off, nothing changes. With it on, the session-park namespace carries the terms digest, so every existing park stops matching once: a cold restore, never a wrong restore, and the miss is reported in the receipt's `restoration` term so the deliberate migration is distinguishable from a bug. That one-time miss is the price of a namespace that recorded no arithmetic terms before; a (B)-only change never causes one, and with the switch off nothing stops matching at all. Gemma 4 Bolt's block pool keeps no terms in R1 and therefore keeps matching. Raon-1's prefix store stays unkeyed until it gains a `PrefixPath`; that is a separate slice.
 
 ## 4. (B) Physical execution profile
 
@@ -140,7 +140,7 @@ Each term is `null` until the subsystem that fills it exists; the contract reser
 | `speculation` | `{ mode, drafter, max_rows, window_rows, verify_numerics }` | R2 |
 | `kvq` | `{ codec, version }` | the KVQ lane |
 | `handoff` | `{ peer_engine, peer_identity_digest, protocol }` | the collaborative-inference lane |
-| `restoration` | `{ source: prefix\|kv_disk\|park\|checkpoint, source_identity_digest, matched }` | this lane, per request |
+| `restoration` | `{ source: prefix\|kv_disk\|park\|checkpoint, source_identity_digest, matched, reason }` | this lane, per request |
 | `topology` | `{ ranks: [DeviceRef], reduction }` | a future distributed slice |
 
 ## 6. `PlanDecision` typed extension
@@ -191,7 +191,7 @@ Geometry dispatch (which `D`/`G` kernel runs) stays in the shared kernel and is 
 
 - `shape_class` carries no live batch size and no position. `numerics.reference` names the alternative it was compared against; `bound` is the tolerance when the class is `Tolerance`.
 - Until R1 lands, a record is a file in the measuring lane's qualification receipts, in the `run_identity` shape the Flint gate already validates. After R1 it is cited by a `PlanDecision` with `source = Measured`.
-- **Coordination state**: the MiniCPM5 branch (`b931c78894`) has no `KernelVariant`, `VariantRecord` or equivalent vocabulary, so no conflicting representation exists yet. The send that offers this shape is queued and undelivered (mesh session closed); until it is delivered, neither lane should fix a record type in code.
+- **Coordination state**: the MiniCPM5 branch (`b931c78894`) has no `KernelVariant`, `VariantRecord` or equivalent vocabulary, so no conflicting representation exists yet. The shape was sent to that lane on 2026-12-04 21:27Z as a reply to its own message (`01a242df-2a81-78c4-a729-67660c0de862`), asking it to name any field conflict; there is no answer yet, and until it answers neither lane should fix a record type in code.
 
 ## 8. Compatibility matrix
 
