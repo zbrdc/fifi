@@ -53,7 +53,6 @@ const STRESS_SANITY: f64 = 1e-2;
 const HEADROOM: f64 = 1.0 / 524_288.0;
 /// fp16 quiet NaN: the content of every cell no token may read.
 const F16_NAN: u16 = 0x7e00;
-const GROUP: usize = 8;
 
 #[derive(Clone)]
 struct Spec {
@@ -79,6 +78,10 @@ impl Spec {
     }
     fn other(head_dim: usize, window: i64, ring: i64, cache_rows: usize, gate: bool) -> Self {
         Self { head_dim, window, ring, cache_rows, gate, ..Self::qwen(1, 1) }
+    }
+    /// MiniCPM5: head 128, 32 query heads over 2 kv heads (16 per kv head), gate, linear cache.
+    fn wide(m: usize, kv_len: i32) -> Self {
+        Self { m, n_head: 32, n_kv_head: 2, head_dim: 128, ..Self::qwen(m, kv_len) }
     }
     fn ld(&self) -> usize { self.n_head * 2 * self.head_dim }
     fn scale(&self) -> f32 { (1.0 / (self.head_dim as f64).sqrt()) as f32 }
@@ -219,7 +222,14 @@ fn try_whole(b: &DeviceBuffer) -> Result<DeviceRange<'_>, EngError> {
 
 fn launch(rig: &Rig, p: &Problem, fill: PartFill) -> Vec<f32> {
     let (ctx, s) = (&rig.ctx, &p.spec);
-    let part_len = attn_part_bytes(s.m, s.n_kv_head, s.head_dim, s.split.max_splits).expect("part");
+    let part_len = attn_part_bytes(
+        s.m,
+        s.n_kv_head,
+        s.head_dim,
+        s.split.max_splits,
+        s.n_head / s.n_kv_head,
+    )
+    .expect("part");
     let out_len = s.m * s.n_head * s.head_dim * 4;
     let q = testkit::upload_f32(ctx, &p.q);
     let proj = s.gate.then(|| testkit::upload_f32(ctx, &p.proj));
@@ -249,7 +259,7 @@ fn launch(rig: &Rig, p: &Problem, fill: PartFill) -> Vec<f32> {
 
 fn reference(p: &Problem, pool: &Pool, t: usize, h: usize) -> Vec<f64> {
     let s = &p.spec;
-    let (d, kvh) = (s.head_dim, h / GROUP);
+    let (d, kvh) = (s.head_dim, h / (s.n_head / s.n_kv_head));
     let q = &p.q[(t * s.n_head + h) * d..][..d];
     let rows: Vec<usize> = s.visible(t).map(|pos| s.row_of(pos)).collect();
     let at = |row: usize| (row * s.n_kv_head + kvh) * d;
@@ -441,6 +451,25 @@ fn attn_decode_matches_the_host_reference_for_head_128_window_ring_and_no_gate()
     report("T1b", &outcomes);
 }
 
+/// T1c: 16 query heads per kv head (MiniCPM5's 32 over 2 at head 128) against the same f64
+/// reference as T1 and T1b.
+#[test]
+fn attn_decode_matches_the_host_reference_for_sixteen_query_heads_per_kv_head() {
+    if !testkit::device_present(
+        "attn_decode_matches_the_host_reference_for_sixteen_query_heads_per_kv_head",
+    ) {
+        return;
+    }
+    let (rig, pool) = (Rig::new(), Pool::new());
+    let mut outcomes = Vec::new();
+    for kv_len in [1, 31, 33, 100, 1025, 4097] {
+        for m in [1, 3] {
+            outcomes.push(check_all(&rig, &pool, &Spec::wide(m, kv_len)));
+        }
+    }
+    report("T1c", &outcomes);
+}
+
 #[test]
 fn attn_decode_is_deterministic() {
     if !testkit::device_present("attn_decode_is_deterministic") {
@@ -515,11 +544,15 @@ fn attn_decode_marks_an_invalid_kv_len_with_nan() {
 
 #[test]
 fn attn_part_bytes_pins_the_scratch_rule() {
-    assert_eq!(attn_part_bytes(1, 2, 256, 64).expect("size"), 1_056_768);
-    assert_eq!(attn_part_bytes(16, 2, 256, 64).expect("size"), 16_908_288);
-    assert_eq!(attn_part_bytes(1, 2, 256, 1).expect("size"), 16_512);
-    assert_eq!(attn_part_bytes(1, 4, 128, 64).expect("size"), 1_064_960);
-    let overflow = attn_part_bytes(usize::MAX / 2, 2, 256, 64);
+    assert_eq!(attn_part_bytes(1, 2, 256, 64, 8).expect("size"), 1_056_768);
+    assert_eq!(
+        attn_part_bytes(16, 2, 256, 64, 8).expect("size"),
+        16_908_288
+    );
+    assert_eq!(attn_part_bytes(1, 2, 256, 1, 8).expect("size"), 16_512);
+    assert_eq!(attn_part_bytes(1, 4, 128, 64, 8).expect("size"), 1_064_960);
+    assert_eq!(attn_part_bytes(1, 2, 256, 64, 16).expect("size"), 2_113_536);
+    let overflow = attn_part_bytes(usize::MAX / 2, 2, 256, 64, 8);
     assert!(matches!(overflow, Err(EngError::BadRequest(m)) if m.contains("size overflow")));
 }
 
@@ -600,7 +633,8 @@ impl Plan {
         self.ld = self.spec.ld();
         let s = &self.spec;
         let heads = s.n_head * s.head_dim;
-        let part_floats = s.m * s.n_kv_head * s.split.max_splits * 8 * (2 + s.head_dim);
+        let part_floats =
+            s.m * s.n_kv_head * s.split.max_splits * (s.n_head / s.n_kv_head) * (2 + s.head_dim);
         let proj = if s.gate {
             (s.m - 1) * s.ld() * 4 + heads * 2 * 4
         } else {
@@ -695,7 +729,7 @@ fn refusals() -> Vec<Row> {
     vec![
         ("m 0", "attn_decode: tokens", |p| p.spec.m = 0),
         ("m 17", "attn_decode: tokens", |p| { p.spec.m = 17; p.fit(); }),
-        ("n_head not 8 times n_kv_head", "attn_decode: heads", |p| { p.spec.n_head = 15; p.fit(); }),
+        ("n_head neither 8 nor 16 times n_kv_head", "attn_decode: heads", |p| { p.spec.n_head = 15; p.fit(); }),
         ("n_kv_head 65", "attn_decode: heads", |p| { (p.spec.n_kv_head, p.spec.n_head) = (65, 520); p.fit(); }),
         ("head_dim 64", "attn_decode: head_dim", |p| { p.spec.head_dim = 64; p.fit(); }),
         ("ld one short", "attn_decode: ld", |p| p.ld -= 1),
@@ -744,6 +778,7 @@ fn accepted() -> Vec<(&'static str, Edit)> {
         ("ring == cache_rows", |p| { (p.spec.window, p.spec.ring, p.spec.cache_rows) = (64, 100, 100); p.fit(); }),
         ("ring == window + m - 1", |p| { (p.spec.window, p.spec.ring, p.spec.m, p.spec.cache_rows) = (64, 79, 16, 100); p.fit(); }),
         ("n_kv_head 64", |p| { (p.spec.n_kv_head, p.spec.n_head) = (64, 512); p.fit(); }),
+        ("16 query heads per kv head", |p| { (p.spec.n_kv_head, p.spec.n_head) = (2, 32); p.fit(); }),
         ("scale 1e29", |p| p.scale = 1e29),
         ("kv_len range of 8 bytes", |p| p.slots[KV].bytes = 8),
     ]
@@ -872,8 +907,14 @@ fn attn_decode_inside_a_capture_follows_the_word() {
     let spec = Spec::qwen(1, 2048);
     let p = problem(&spec, &pool, true);
     let (ctx, stream) = (&rig.ctx, &rig.stream);
-    let part_len = attn_part_bytes(spec.m, spec.n_kv_head, spec.head_dim, spec.split.max_splits)
-        .expect("part bytes");
+    let part_len = attn_part_bytes(
+        spec.m,
+        spec.n_kv_head,
+        spec.head_dim,
+        spec.split.max_splits,
+        spec.n_head / spec.n_kv_head,
+    )
+    .expect("part bytes");
     let out_len = spec.m * spec.n_head * spec.head_dim * 4;
     let (q, proj) = (
         testkit::upload_f32(ctx, &p.q),
@@ -1097,7 +1138,13 @@ fn combine_case(spec: &Spec, pool: &Pool, uniform_q: bool, skew: Skew) -> Combin
 /// drop while panicking latches the backend).
 fn launch_combine(rig: &Rig, case: &CombineCase) -> Result<(Vec<f32>, Vec<f32>), EngError> {
     let (ctx, spec) = (&rig.ctx, &case.spec);
-    let part_bytes = attn_part_bytes(spec.m, spec.n_kv_head, spec.head_dim, spec.split.max_splits)?;
+    let part_bytes = attn_part_bytes(
+        spec.m,
+        spec.n_kv_head,
+        spec.head_dim,
+        spec.split.max_splits,
+        spec.n_head / spec.n_kv_head,
+    )?;
     let out_bytes = spec.m * spec.n_head * spec.head_dim * 4;
     let q = upload_f32(ctx, &case.q)?;
     let proj = spec.gate.then(|| upload_f32(ctx, &case.proj)).transpose()?;
@@ -1135,15 +1182,16 @@ fn launch_combine(rig: &Rig, case: &CombineCase) -> Result<(Vec<f32>, Vec<f32>),
 fn host_combine(spec: &Spec, proj: Option<&[f32]>, part: &[f32]) -> Vec<f32> {
     let (m, heads, kv_heads, d) = (spec.m, spec.n_head, spec.n_kv_head, spec.head_dim);
     let splits = spec.split.max_splits;
-    let stats_end = m * kv_heads * splits * GROUP * 2;
+    let group = heads / kv_heads;
+    let stats_end = m * kv_heads * splits * group * 2;
     let mut out = vec![0.0f32; m * heads * d];
     for t in 0..m {
         let (_, n_active) = host_split_plan(spec.visible(t).count(), &spec.split);
         for h in 0..heads {
-            let (kv_head, g) = (h / GROUP, h % GROUP);
+            let (kv_head, g) = (h / group, h % group);
             let cell0 = (t * kv_heads + kv_head) * splits;
-            let max_of = |s: usize| part[(cell0 + s) * GROUP * 2 + g * 2];
-            let sum_of = |s: usize| part[(cell0 + s) * GROUP * 2 + g * 2 + 1];
+            let max_of = |s: usize| part[(cell0 + s) * group * 2 + g * 2];
+            let sum_of = |s: usize| part[(cell0 + s) * group * 2 + g * 2 + 1];
             let mut top = f32::NEG_INFINITY;
             for s in 0..n_active {
                 top = top.max(max_of(s));
@@ -1154,7 +1202,7 @@ fn host_combine(spec: &Spec, proj: Option<&[f32]>, part: &[f32]) -> Vec<f32> {
                 l = sum_of(s).mul_add(weight(s), l);
             }
             for dim in 0..d {
-                let acc_of = |s: usize| part[stats_end + (cell0 + s) * GROUP * d + g * d + dim];
+                let acc_of = |s: usize| part[stats_end + (cell0 + s) * group * d + g * d + dim];
                 let mut a = 0.0f32;
                 for s in 0..n_active {
                     a = acc_of(s).mul_add(weight(s), a);
@@ -1206,17 +1254,18 @@ fn combine_device_phase<'a>(
 fn combine_l_orders(spec: &Spec, part: &[f32]) -> Vec<(f32, f32)> {
     let (m, heads, kv_heads) = (spec.m, spec.n_head, spec.n_kv_head);
     let splits = spec.split.max_splits;
+    let group = heads / kv_heads;
     let mut orders = Vec::new();
     for t in 0..m {
         let (_, n_active) = host_split_plan(spec.visible(t).count(), &spec.split);
         for h in 0..heads {
-            let (kv_head, g) = (h / GROUP, h % GROUP);
+            let (kv_head, g) = (h / group, h % group);
             let cell0 = (t * kv_heads + kv_head) * splits;
             let maxes: Vec<f32> = (0..n_active)
-                .map(|s| part[(cell0 + s) * GROUP * 2 + g * 2])
+                .map(|s| part[(cell0 + s) * group * 2 + g * 2])
                 .collect();
             let sums: Vec<f32> = (0..n_active)
-                .map(|s| part[(cell0 + s) * GROUP * 2 + g * 2 + 1])
+                .map(|s| part[(cell0 + s) * group * 2 + g * 2 + 1])
                 .collect();
             let top = maxes.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
             let weights: Vec<f32> = maxes.iter().map(|&mx| (mx - top).exp()).collect();
@@ -1274,6 +1323,7 @@ fn attn_decode_combine_is_bit_equal_to_an_index_order_host_combine_of_its_partia
     let raw = [
         (Spec { split: qwen_split, ..Spec::qwen(1, 1025) }, false, Skew::Uniform, "qwen m=1 kv 1025"),
         (Spec { split: qwen_split, ..Spec::qwen(4, 1025) }, false, Skew::Uniform, "qwen m=4 kv 1025"),
+        (Spec { split: qwen_split, ..Spec::wide(1, 1025) }, false, Skew::Uniform, "wide m=1 kv 1025"),
         (Spec { split: AttnSplit { max_splits: 8, min_keys: 32 }, kv_len: 200, ..Spec::other(128, 128, 143, 143, false) }, false, Skew::Uniform, "head 128 window 128 ring 143"),
         (Spec { split: qwen_split, ..Spec::qwen(1, 1025) }, true, Skew::FirstSplit(40.0), "qwen skewed first split x40"),
         (Spec { split: qwen_split, ..Spec::qwen(1, 1025) }, false, Skew::NearHot(50.0), "qwen near-hot tied maxima x50, per-head l sets"),

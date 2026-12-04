@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn attn_decode_part_floats_raw(
         m: c_int,
         n_kv_head: c_int,
+        group: c_int,
         head_dim: c_int,
         max_splits: c_int,
     ) -> usize;
@@ -115,9 +116,15 @@ fn needs(io: &AttnDecodeRaw<'_>) -> Result<Needs, DeviceFailure> {
     let ints = &io.ints;
     let (m, heads, kv_heads) = (size(ints.m)?, size(ints.n_head)?, size(ints.n_kv_head)?);
     let (dim, ld, rows) = (size(ints.head_dim)?, size(ints.ld)?, size(ints.cache_rows)?);
-    // SAFETY: a pure function of its four integers; it reads no memory and needs no device.
+    // SAFETY: a pure function of its five integers; it reads no memory and needs no device.
     let part_floats = unsafe {
-        attn_decode_part_floats_raw(ints.m, ints.n_kv_head, ints.head_dim, ints.max_splits)
+        attn_decode_part_floats_raw(
+            ints.m,
+            ints.n_kv_head,
+            ints.n_head / ints.n_kv_head,
+            ints.head_dim,
+            ints.max_splits,
+        )
     };
     let row_floats = product(&[heads, dim])?;
     let proj = if io.proj.is_some() {

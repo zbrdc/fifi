@@ -421,7 +421,7 @@ struct Fp16Run<'r> {
 
 impl<'r> Fp16Run<'r> {
     fn new(rig: &'r Rig, w: Window, inp: &Inputs, cache: &Fp16Cache) -> Result<Self, EngError> {
-        let part_row = attn_part_bytes(1, N_KV, D, AttnSplit::STAGE1.max_splits)?;
+        let part_row = attn_part_bytes(1, N_KV, D, AttnSplit::STAGE1.max_splits, N_HEAD / N_KV)?;
         Ok(Self {
             rig,
             w,

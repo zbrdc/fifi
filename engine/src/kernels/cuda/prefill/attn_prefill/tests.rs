@@ -1434,6 +1434,7 @@ fn attn_prefill_matches_one_row_attn_decode_on_the_same_cache() {
                 2,
                 D,
                 split.max_splits,
+                8,
             )?,
         );
         let d_out = testkit::upload_filled(&fx.ctx, OUT_FILL, D * 16 * 4);

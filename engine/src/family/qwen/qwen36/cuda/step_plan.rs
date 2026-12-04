@@ -150,6 +150,7 @@ impl KernelScratch {
                     attn.heads_kv,
                     attn.head_dim,
                     AttnSplit::STAGE1.max_splits,
+                    attn.heads_q / attn.heads_kv,
                 )?,
             ),
             KvMode::Int8G32 => (

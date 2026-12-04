@@ -149,7 +149,7 @@ impl Dims {
                 4 if self.head_dim == 256 => {
                     attn_loop_part_bytes(n, self.kv_heads, self.row_splits)
                 }
-                _ => attn_part_bytes(n, self.kv_heads, self.head_dim, self.row_splits),
+                group => attn_part_bytes(n, self.kv_heads, self.head_dim, self.row_splits, group),
             }
         }
         #[cfg(all(
@@ -375,7 +375,7 @@ pub(crate) fn check_loop_geometry(
         return refuse("hidden or feed_forward breaks the norm or swiglu units");
     }
     let part_need = if heads_q == 8 * heads_kv {
-        attn_part_bytes(super::rows::FEW_ROWS, heads_kv, head_dim, row_splits)?
+        attn_part_bytes(super::rows::FEW_ROWS, heads_kv, head_dim, row_splits, 8)?
     } else {
         attn_loop_part_bytes(super::rows::FEW_ROWS, heads_kv, row_splits)?
     };

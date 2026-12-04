@@ -13,7 +13,8 @@ extern "C" {
 #endif
 
 /* Decode attention for a batch of m tokens (m <= 16) over an fp16 KV cache, query heads
- * grouped 8 per kv head (n_head == 8 * n_kv_head), head_dim 128 or 256. q is f32
+ * grouped 8 or 16 per kv head (n_head == 8 * n_kv_head or 16 * n_kv_head), head_dim 128 or
+ * 256. q is f32
  * [m][n_head][head_dim] (attn_prep's q); k_cache and v_cache are fp16
  * [cache_rows][n_kv_head][head_dim], 16-byte aligned. proj is NULL (no output gate) or the f32
  * projection row [m][ld] (ld >= n_head * 2 * head_dim) whose head h gate is at column
@@ -24,7 +25,7 @@ extern "C" {
  * [1, cache_rows - (m - 1)]; ring = R > 0 (needs window > 0 and R >= window + m - 1): position p
  * is cache row p % R and any kv_len >= 1 is valid. A kv_len outside its range makes the output
  * NaN. part is f32 scratch of at least inference_cuda_attn_decode_part_floats(m, n_kv_head,
- * head_dim, max_splits) floats, 16-byte aligned, no initialization needed. out is f32
+ * group, head_dim, max_splits) floats, 16-byte aligned, no initialization needed. out is f32
  * [m][n_head * head_dim] = attention output (times sigmoid(gate) when proj is given).
  * max_splits (1..128) is the grid size; min_keys (a multiple of 32) is the fewest keys worth one
  * split; scale multiplies the scores. Enqueues two kernels on stream (NULL: the default
@@ -49,7 +50,8 @@ typedef struct inference_cuda_attn_decode_args {
     int ring;
     float scale;
 } inference_cuda_attn_decode_args;
-size_t inference_cuda_attn_decode_part_floats(int m, int n_kv_head, int head_dim, int max_splits);
+size_t inference_cuda_attn_decode_part_floats(int m, int n_kv_head, int group, int head_dim,
+                                             int max_splits);
 int inference_cuda_attn_decode_launch(const inference_cuda_attn_decode_args *args, void *stream,
                                       int *out_stage);
 /* One raw, unscaled F32 sink per query head, read-only and disjoint from out and part.

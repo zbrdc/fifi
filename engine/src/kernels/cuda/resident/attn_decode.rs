@@ -43,8 +43,6 @@ use crate::kernels::cuda::native::resident::attn_decode::{
     AttnDecodeRaw, AttnInts, attn_decode_launch, attn_decode_sinks_launch,
 };
 
-/// Query heads per kv head; the lane layout of the kernel needs exactly 8.
-const GROUP: usize = 8;
 /// The most rows one launch scores.
 pub(crate) const MAX_TOKENS: usize = 16;
 /// The most kv heads (the kernel's grid and the part layout are sized for it).
@@ -55,7 +53,7 @@ const TILE_KEYS: usize = 32;
 const MAX_MIN_KEYS: usize = 1 << 20;
 const SCALE_LIMIT: f32 = 1e30;
 
-/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (exactly 8
+/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (8 or 16
 /// per kv head), `head_dim` 128 or 256, a cache of `cache_rows` rows and the row length `ld` of
 /// the projection (0 or unused without `proj`).
 #[derive(Debug, Clone, Copy)]
@@ -136,16 +134,19 @@ fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("attn_decode: {tag}: {detail}"))
 }
 
-/// Bytes of the `part` scratch: `m * n_kv_head * max_splits * 8 * (2 + head_dim) * 4`.
+/// Bytes of the `part` scratch: `m * n_kv_head * max_splits * group * (2 + head_dim) * 4`,
+/// where `group` is the query heads per kv head (8 or 16).
 pub(crate) fn attn_part_bytes(
     m: usize,
     n_kv_head: usize,
     head_dim: usize,
     max_splits: usize,
+    group: usize,
 ) -> Result<usize, EngError> {
     head_dim
         .checked_add(2)
-        .and_then(|row| row.checked_mul(GROUP * 4))
+        .and_then(|row| row.checked_mul(group))
+        .and_then(|row| row.checked_mul(4))
         .and_then(|row| row.checked_mul(max_splits))
         .and_then(|row| row.checked_mul(n_kv_head))
         .and_then(|row| row.checked_mul(m))
@@ -186,11 +187,12 @@ fn check_geometry(call: &AttnDecodeCall<'_>) -> Result<(), EngError> {
         return Err(rule("tokens", &format!("m is {}, not 1 to 16", shape.m)));
     }
     let kv_heads = (1..=MAX_KV_HEADS).contains(&shape.n_kv_head);
-    if !kv_heads || shape.n_head != GROUP * shape.n_kv_head {
+    let grouped = shape.n_head == 8 * shape.n_kv_head || shape.n_head == 16 * shape.n_kv_head;
+    if !kv_heads || !grouped {
         return Err(rule(
             "heads",
             &format!(
-                "n_head {} and n_kv_head {} are not 8 query heads per kv head, 1 to 64 kv heads",
+                "n_head {} and n_kv_head {} are not 8 or 16 query heads per kv head, 1 to 64 kv heads",
                 shape.n_head, shape.n_kv_head
             ),
         ));
@@ -285,7 +287,13 @@ fn needs(call: &AttnDecodeCall<'_>) -> Result<Needs, EngError> {
         q: product(&[shape.m, heads, 4])?,
         proj,
         cache: product(&[shape.cache_rows, shape.n_kv_head, shape.head_dim, 2])?,
-        part: attn_part_bytes(shape.m, shape.n_kv_head, shape.head_dim, split.max_splits)?,
+        part: attn_part_bytes(
+            shape.m,
+            shape.n_kv_head,
+            shape.head_dim,
+            split.max_splits,
+            shape.n_head / shape.n_kv_head,
+        )?,
         out: product(&[shape.m, heads, 4])?,
     })
 }

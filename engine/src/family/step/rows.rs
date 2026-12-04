@@ -2453,7 +2453,7 @@ impl Device for Cuda {
                             out: attended,
                         },
                     ),
-                    8 => io.ctx.attn_decode(
+                    group @ (8 | 16) => io.ctx.attn_decode(
                         io.stream,
                         CudaAttnDecodeCall {
                             shape: CudaAttnShape {
@@ -2472,7 +2472,8 @@ impl Device for Cuda {
                             k_cache,
                             v_cache,
                             kv_len,
-                            part: part.range(0, attn_part_bytes(n, hkv, hd, dims.row_splits)?)?,
+                            part: part
+                                .range(0, attn_part_bytes(n, hkv, hd, dims.row_splits, group)?)?,
                             out: attended,
                         },
                     ),

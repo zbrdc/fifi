@@ -26,7 +26,7 @@ fn phase() -> Result<Report, EngError> {
     let other = Rig::try_new()?;
     let (ctx, stream) = (&rig.ctx, &rig.stream);
     let spec = Spec::other(DIM, 0, 0, CELLS, false);
-    let part_len = attn_part_bytes(1, 2, DIM, spec.split.max_splits)?;
+    let part_len = attn_part_bytes(1, 2, DIM, spec.split.max_splits, HEADS / 2)?;
     let out_len = HEADS * DIM * 4;
     let q = upload_f32(ctx, &vec![0.25; HEADS * DIM])?;
     let k = upload_bytes(ctx, &le_bytes(&vec![f16_bits(0.125); CELLS * 2 * DIM]))?;

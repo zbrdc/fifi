@@ -12,7 +12,8 @@
  * heads. q and the gate come from attn_prep (q after RMSNorm and rope; the gate is the second
  * half of each q row of the projection). Accumulation is f32.
  * Parameters beyond the Qwen3.6 configuration (head 256, gate, linear cache), kept so that a
- * second family needs no rewrite: head_dim 128 or 256 (template), proj == NULL for no
+ * second family needs no rewrite: head_dim 128 or 256 and 8 or 16 query heads per kv head
+ * (both templates), proj == NULL for no
  * output gate, and window / ring for sliding-window layers: with window W > 0 token t sees only
  * the last min(kv_len + t, W) positions (the key at the query's own position counts as the first of
  * them), and with ring R > 0 (window + m - 1 <= R <= cache_rows) position p lives in cell p % R.
@@ -41,7 +42,6 @@
 
 namespace {
 
-constexpr int kGroup = 8;        // query heads per kv head; the lane layout of reduce8 assumes 8
 constexpr int kTile = 32;        // keys per tile; also the granule of a key range
 constexpr int kMaxM = 16;
 constexpr int kMaxSplits = 128;  // one thread per split in the combine statistics step
@@ -154,11 +154,42 @@ __device__ inline float reduce8(const float (&a)[8], int lane, int &head) {
     return d;
 }
 
+// Reduces sixteen per-lane partial sums (one per query head) over the 32 lanes with 16 shuffles
+// instead of 80: each level halves the number of values a lane keeps and doubles the lanes that
+// share a head. On return, lane l with (l & 1) == 0 holds the full sum of head
+// ((l >> 4) & 1) * 8 + ((l >> 3) & 1) * 4 + ((l >> 2) & 1) * 2 + ((l >> 1) & 1); the order is fixed.
+__device__ inline float reduce16(const float (&a)[16], int lane, int &head) {
+    const unsigned full = 0xffffffffu;
+    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4, h2 = lane & 2;
+    float b[8], c[4], d[2];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float keep = h16 ? a[i + 8] : a[i], give = h16 ? a[i] : a[i + 8];
+        b[i] = keep + __shfl_xor_sync(full, give, 16);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float keep = h8 ? b[i + 4] : b[i], give = h8 ? b[i] : b[i + 4];
+        c[i] = keep + __shfl_xor_sync(full, give, 8);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = h4 ? c[i + 2] : c[i], give = h4 ? c[i] : c[i + 2];
+        d[i] = keep + __shfl_xor_sync(full, give, 4);
+    }
+    const float keep = h2 ? d[1] : d[0], give = h2 ? d[0] : d[1];
+    float e = keep + __shfl_xor_sync(full, give, 2);
+    e += __shfl_xor_sync(full, e, 1);
+    head = (h16 ? 8 : 0) + (h8 ? 4 : 0) + (h4 ? 2 : 0) + (h2 ? 1 : 0);
+    return e;
+}
+
 // 128 registers (launch bound 2 blocks per SM) measured faster than 155 with one block per SM.
-template <int D, bool kMany = false>
-__global__ void __launch_bounds__(256, 2) attn_part_k(Args a) {
-    constexpr int G = kGroup, NCH = D / 128;  // NCH chunks of 4 dims per lane: 8 dims (D 256) or 4 (D 128)
+template <int D, int G, bool kMany = false>
+__global__ void __launch_bounds__(256, G == 8 ? 2 : 1) attn_part_k(Args a) {
+    constexpr int NCH = D / 128;  // NCH chunks of 4 dims per lane: 8 dims (D 256) or 4 (D 128)
     static_assert(D == 128 || D == 256, "head_dim 128 or 256");
+    static_assert(G == 8 || G == 16, "8 or 16 query heads per kv head");
     __shared__ float s_sc[G][kTile + 1];  // scores of the tile, head-major, padded
     __shared__ __align__(16) float s_p[kTile][G];  // read as float4 in phase 3; probabilities, key-major so a key's 8 are contiguous
     __shared__ float s_corr[G];
@@ -223,7 +254,7 @@ __global__ void __launch_bounds__(256, 2) attn_part_k(Args a) {
                     kf[4 * c] = h2f(k4.x & 0xffffu); kf[4 * c + 1] = h2f(k4.x >> 16);
                     kf[4 * c + 2] = h2f(k4.y & 0xffffu); kf[4 * c + 3] = h2f(k4.y >> 16);
                 }
-                float dots[8];
+                float dots[G];
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     float p = qv[g][0].x * kf[0];
@@ -237,24 +268,42 @@ __global__ void __launch_bounds__(256, 2) attn_part_k(Args a) {
                     dots[g] = p;
                 }
                 int head;
-                const float sum = reduce8(dots, lane, head);
-                if ((lane & 3) == 0) {
-                    s_sc[head][j] = sum;
+                if constexpr (G == 8) {
+                    const float sum = reduce8(dots, lane, head);
+                    if ((lane & 3) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                } else {
+                    const float sum = reduce16(dots, lane, head);
+                    if ((lane & 1) == 0) {
+                        s_sc[head][j] = sum;
+                    }
                 }
             }
         }
         __syncthreads();
-        // Phase 2: online softmax statistics, warp w for head w.
+        // Phase 2: online softmax statistics, warp w for head w (G 8) or for heads 2w and 2w + 1
+        // (G 16: the two halves of the warp, each over the 16 keys its half owns).
         {
-            const float sc = lane < nvalid ? s_sc[warp][lane] : -INFINITY;
-            const float m_new = fmaxf(m_run, warp_max_a(sc));
+            constexpr int HPW = G / 8;       // heads per warp
+            constexpr int SEG = 32 / HPW;    // lanes per head
+            const int head2 = warp * HPW + lane / SEG;
+            const float sc = lane < nvalid ? s_sc[head2][lane] : -INFINITY;
+            float m_new = m_run;
+#pragma unroll
+            for (int o = SEG / 2; o > 0; o >>= 1) {
+                m_new = fmaxf(m_new, __shfl_xor_sync(0xffffffffu, sc, o));
+            }
             const float p = lane < nvalid ? expf(sc - m_new) : 0.f;
             const float corr = expf(m_run - m_new);
-            l_run = l_run * corr + warp_sum_a(p);
+            float psum = p;
+#pragma unroll
+            for (int o = SEG / 2; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
+            l_run = l_run * corr + psum;
             m_run = m_new;
-            s_p[lane][warp] = p;
-            if (lane == 0) {
-                s_corr[warp] = corr;
+            s_p[lane][head2] = p;
+            if (lane % SEG == 0) {
+                s_corr[head2] = corr;
             }
         }
         __syncthreads();
@@ -266,12 +315,14 @@ __global__ void __launch_bounds__(256, 2) attn_part_k(Args a) {
 #pragma unroll
         for (int j = 0; j < kTile; ++j) {
             const float v = h2f(vr[j]);
-            const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-            const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-            acc[0] = fmaf(pa.x, v, acc[0]); acc[1] = fmaf(pa.y, v, acc[1]);
-            acc[2] = fmaf(pa.z, v, acc[2]); acc[3] = fmaf(pa.w, v, acc[3]);
-            acc[4] = fmaf(pb.x, v, acc[4]); acc[5] = fmaf(pb.y, v, acc[5]);
-            acc[6] = fmaf(pb.z, v, acc[6]); acc[7] = fmaf(pb.w, v, acc[7]);
+#pragma unroll
+            for (int q = 0; q < G / 4; ++q) {
+                const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][4 * q]);
+                acc[4 * q] = fmaf(pa.x, v, acc[4 * q]);
+                acc[4 * q + 1] = fmaf(pa.y, v, acc[4 * q + 1]);
+                acc[4 * q + 2] = fmaf(pa.z, v, acc[4 * q + 2]);
+                acc[4 * q + 3] = fmaf(pa.w, v, acc[4 * q + 3]);
+            }
         }
     }
     // Partial of (token t, kv head, split s): all stats first, then all accumulators.
@@ -279,9 +330,10 @@ __global__ void __launch_bounds__(256, 2) attn_part_k(Args a) {
     const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
     float *ml = a.part + cell * G * 2;
     float *ac = a.part + n_cells * G * 2 + cell * G * D;
-    if (lane == 0) {
-        ml[warp * 2] = m_run;
-        ml[warp * 2 + 1] = l_run;
+    if (lane % (32 / (G / 8)) == 0) {
+        const int head2 = warp * (G / 8) + lane / (32 / (G / 8));
+        ml[head2 * 2] = m_run;
+        ml[head2 * 2 + 1] = l_run;
     }
     if (tid < D) {
 #pragma unroll
@@ -298,9 +350,8 @@ __device__ inline size_t gate_index(const Args &a, int t, int h, int d) {
     return row + (size_t)h * 2 * D + D + d;
 }
 
-template <int D, bool kMany = false>
+template <int D, int G, bool kMany = false>
 __global__ void __launch_bounds__(D) attn_combine_k(Args a) {
-    constexpr int G = kGroup;
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int kvh = h / G, g = h % G;
@@ -377,7 +428,8 @@ bool valid(const inference_cuda_attn_decode_args *a) {
                                            (long long)a->ring >= (long long)a->window + a->m - 1));
     const bool scale_ok = a->scale > 0.f && a->scale < 1e30f;
     return d_ok && gate_ok && ring_ok && a->m >= 1 && a->m <= kMaxM && a->n_kv_head >= 1 &&
-           a->n_kv_head <= 64 && a->n_head == a->n_kv_head * kGroup && a->cache_rows >= 1 &&
+           a->n_kv_head <= 64 && (a->n_head == a->n_kv_head * 8 || a->n_head == a->n_kv_head * 16) &&
+           a->cache_rows >= 1 &&
            a->max_splits >= 1 && a->max_splits <= kMaxSplits && a->min_keys >= kTile &&
            a->min_keys % kTile == 0 && a->min_keys <= (1 << 20) &&
            scale_ok && aligned_to(a->q, 16) && (a->proj == NULL || aligned_to(a->proj, 4)) &&
@@ -385,13 +437,13 @@ bool valid(const inference_cuda_attn_decode_args *a) {
            aligned_to(a->part, 16) && aligned_to(a->out, 4);
 }
 
-template <int D, bool kMany = false>
+template <int D, int G, bool kMany = false>
 Failure enqueue(const Args &a, cudaStream_t s) {
     Failure failure;
-    attn_part_k<D, kMany><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+    attn_part_k<D, G, kMany><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.ok()) {
-        attn_combine_k<D, kMany><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        attn_combine_k<D, G, kMany><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
     return failure;
@@ -400,9 +452,9 @@ Failure enqueue(const Args &a, cudaStream_t s) {
 }  // namespace
 
 // Floats of `part` for the rule above; the Rust side pins the same numbers.
-extern "C" size_t inference_cuda_attn_decode_part_floats(int m, int n_kv_head, int head_dim,
-                                                         int max_splits) {
-    return (size_t)m * n_kv_head * max_splits * kGroup * (2 + head_dim);
+extern "C" size_t inference_cuda_attn_decode_part_floats(int m, int n_kv_head, int group,
+                                                         int head_dim, int max_splits) {
+    return (size_t)m * n_kv_head * max_splits * group * (2 + head_dim);
 }
 
 static int launch_decode(const inference_cuda_attn_decode_args *in,
@@ -418,7 +470,10 @@ static int launch_decode(const inference_cuda_attn_decode_args *in,
                         in->ld, in->m, in->n_head, in->n_kv_head, in->cache_rows,
                         in->max_splits, in->min_keys, in->window, in->ring, in->scale, sinks};
         const cudaStream_t s = (cudaStream_t)stream;
-        const Failure failure = in->head_dim == 128 ? enqueue<128>(a, s) : enqueue<256>(a, s);
+        const bool wide = in->n_head == in->n_kv_head * 16;
+        const Failure failure =
+            in->head_dim == 128 ? (wide ? enqueue<128, 16>(a, s) : enqueue<128, 8>(a, s))
+                                : (wide ? enqueue<256, 16>(a, s) : enqueue<256, 8>(a, s));
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
@@ -492,8 +547,10 @@ extern "C" int inference_cuda_attn_decode_multi_launch(
         a.scale = in->scale;
         a.rows = in->rows;
         const cudaStream_t s = (cudaStream_t)stream;
+        const bool wide = in->n_head == in->n_kv_head * 16;
         const Failure failure =
-            in->head_dim == 128 ? enqueue<128, true>(a, s) : enqueue<256, true>(a, s);
+            in->head_dim == 128 ? (wide ? enqueue<128, 16, true>(a, s) : enqueue<128, 8, true>(a, s))
+                                : (wide ? enqueue<256, 16, true>(a, s) : enqueue<256, 8, true>(a, s));
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

@@ -630,7 +630,9 @@ fn q8_d256_g8_matches_f64_and_staged_fp16_dsplit() {
                 .and_then(|c| c.device_attributes())
                 .map(|a| a.compute_capability)
                 .unwrap_or((0, 0));
-            let fa2_selected = match std::env::var("FIFI_CUDA_ATTN_PREFILL_Q8_FA2").ok().as_deref()
+            let fa2_selected = match std::env::var("FIFI_CUDA_ATTN_PREFILL_Q8_FA2")
+                .ok()
+                .as_deref()
             {
                 Some("0") => false,
                 Some("1") => true,

@@ -4,7 +4,7 @@ mod controls;
 
 fn logits(heads: usize) -> Vec<f32> {
     let values = [-7.0, -1.5, 0.0, 1.25, 3.0, 7.0, 18.0, f32::NEG_INFINITY];
-    (0..heads).map(|h| values[h % GROUP]).collect()
+    (0..heads).map(|h| values[h % values.len()]).collect()
 }
 
 fn cases(pool: &Pool) -> Vec<Problem> {
@@ -54,7 +54,7 @@ fn reference_sink(p: &Problem, pool: &Pool, row: (usize, usize), sink: f32) -> V
     let scores: Vec<f64> = s
         .visible(t)
         .map(|pos| {
-            let at = (s.row_of(pos) * s.n_kv_head + h / GROUP) * d;
+            let at = (s.row_of(pos) * s.n_kv_head + h / (s.n_head / s.n_kv_head)) * d;
             f64::from(s.scale())
                 * q.iter()
                     .zip(&p.k[at..])
@@ -74,7 +74,13 @@ fn reference_sink(p: &Problem, pool: &Pool, row: (usize, usize), sink: f32) -> V
 
 fn launch_sink(rig: &Rig, p: &Problem, sinks: Option<&[f32]>) -> Result<Vec<f32>, EngError> {
     let (ctx, s) = (&rig.ctx, &p.spec);
-    let part_len = attn_part_bytes(s.m, s.n_kv_head, s.head_dim, s.split.max_splits)?;
+    let part_len = attn_part_bytes(
+        s.m,
+        s.n_kv_head,
+        s.head_dim,
+        s.split.max_splits,
+        s.n_head / s.n_kv_head,
+    )?;
     let out_len = s.m * s.n_head * s.head_dim * 4;
     let q = upload_f32(ctx, &p.q)?;
     let proj = s.gate.then(|| upload_f32(ctx, &p.proj)).transpose()?;
