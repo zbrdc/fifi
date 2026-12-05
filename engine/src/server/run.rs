@@ -96,6 +96,8 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             .and_then(|action| crate::capability::cli::run(&action))
             .map_err(StartupError);
     }
+    // One hardware capability record per engine start; it prints itself on every host.
+    crate::family::hardware_capability::record();
     // Validate opt-in NVML telemetry flag early before model loading or port binding.
     let _ =
         super::nvml::read_nvml_telemetry_env().map_err(|error| StartupError(error.describe()))?;

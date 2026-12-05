@@ -301,6 +301,11 @@ impl HostFacts {
     pub(crate) fn process_resident(&self) -> u64 {
         self.process_rss
     }
+    /// The bytes the other live enginesrv processes promised inside their load window when the
+    /// facts were read; zero when the ledger is off.
+    pub(crate) fn others_promised(&self) -> u64 {
+        self.others_promised
+    }
 
     /// What an admission that charges only its payload may spend: [`HostFacts::spare`], and
     /// inside a binding cgroup (where no OS floor is charged) the cgroup's room less the shared

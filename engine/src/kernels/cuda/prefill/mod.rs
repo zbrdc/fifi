@@ -14,8 +14,10 @@
 //!
 //! Prefill is eager and no launch reads or writes a `StepParams` field: `p0` and `m` are
 //! launch arguments, checked by the host before any launch and again on the device, and a
-//! bound violation ORs mask 8 of the optional prefill status word. `kernels::cuda` never
-//! depends on `family`. Every geometry value stays a run-time argument of the entries, the
+//! bound violation ORs mask 8 of the optional prefill status word. `kernels::cuda` calls into
+//! `family` only to name a capability gate's refusal in the hardware capability record, as the
+//! other family-facing helpers here already do (`kv_ring::ring_admits`). Every geometry value
+//! stays a run-time argument of the entries, the
 //! plan and the sizing: head_dim 256 with 8 query heads per kv head is the compiled attention
 //! case, head_dim 128 is the compiled DeltaNet case, and any other value is a typed refusal
 //! before any launch.

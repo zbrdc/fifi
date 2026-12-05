@@ -51,19 +51,6 @@ pub(crate) struct HardwareFacts {
 }
 
 impl HardwareFacts {
-    /// Threads and best SIMD ISA of this host, shared by every topology.
-    // The only caller today is the CUDA start's tuner line; keep it
-    // compiled everywhere so the container and host agree on its bytes.
-    #[cfg_attr(not(feature = "native-cuda"), expect(dead_code))]
-    pub(crate) fn host_side() -> (u32, String) {
-        (
-            std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(1),
-            cpu_isa(),
-        )
-    }
-
     /// The PCIe link of a device from sysfs, given a validated PCI bus
     /// id ("0000:01:00.0") and the sysfs root, so a test can inject one.
     /// Generation comes from `max_link_speed` — a card idles at Gen1
@@ -176,28 +163,6 @@ fn link_generation(text: &str) -> Option<u32> {
         .iter()
         .position(|rate| gts >= *rate)
         .map(|index| (5 - index) as u32)
-}
-
-#[cfg_attr(not(feature = "native-cuda"), expect(dead_code))]
-fn cpu_isa() -> String {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            return "avx512".into();
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return "avx2".into();
-        }
-        "sse2".into()
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        "neon".into()
-    }
-    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
-    {
-        "scalar".into()
-    }
 }
 
 /// The multiprocessor count the decode attention split counts were measured on (an RTX 3090).

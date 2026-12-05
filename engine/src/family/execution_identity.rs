@@ -69,8 +69,8 @@ impl BuildIdentity {
     }
 }
 
-/// The serving device, by fact and never by index, so two GPUs of one model in one host stay
-/// two devices.
+/// One device of this host, by fact and never by index, so two GPUs of one model in one host
+/// stay two devices. The hardware capability record is its only home.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct DeviceRef {
     pub(crate) name: Option<String>,
@@ -92,12 +92,9 @@ pub(crate) struct DeviceRef {
 pub(crate) struct ExecutionProfile {
     pub(crate) schema: u32,
     pub(crate) build: BuildIdentity,
-    /// `None` until a loaded executor reports its device: `/v1/system` probes no device by
-    /// design, so the server never queries one here.
-    pub(crate) device: Option<DeviceRef>,
     pub(crate) decisions: Vec<PlanDecision>,
-    /// The static half of the hardware capability contract; volatile observations never enter
-    /// this profile.
+    /// The static half of the hardware capability contract: the devices and named operations
+    /// of this host. Volatile observations never enter this profile.
     pub(crate) hardware: StaticCapability,
     /// SHA-256 over the domain tag and the canonical JSON of the fields above.
     pub(crate) digest: String,
@@ -106,18 +103,16 @@ pub(crate) struct ExecutionProfile {
 impl ExecutionProfile {
     pub(crate) fn new(
         build: BuildIdentity,
-        device: Option<DeviceRef>,
         decisions: Vec<PlanDecision>,
         hardware: StaticCapability,
     ) -> Self {
         let digest = digest_of(
             "fifi-execution-profile-v1",
-            &(PROFILE_SCHEMA, &build, &device, &decisions, &hardware),
+            &(PROFILE_SCHEMA, &build, &decisions, &hardware),
         );
         Self {
             schema: PROFILE_SCHEMA,
             build,
-            device,
             decisions,
             hardware,
             digest,
@@ -242,17 +237,16 @@ pub(crate) fn restoration(prefix: Option<&PrefixReport>) -> Option<Restoration> 
 static IDENTITY: OnceLock<Option<ExecutionIdentity>> = OnceLock::new();
 
 /// This process's identity, built on the first question, or `None` while the switch is off.
-/// It has no device and no numerical terms until a loaded executor reports them; its decisions
-/// are the capability refusals the record holds when the identity is first asked for.
+/// It has no numerical terms until a loaded executor reports them; its decisions are the
+/// capability refusals the record holds when the identity is first asked for.
 pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
     IDENTITY
         .get_or_init(|| {
             if !ExecutionFingerprint::Enabled.on() {
                 return None;
             }
-            let record = super::hardware_capability::record();
-            eprintln!("hardware capability: {}", record.line());
-            let profile = record.profile(BuildIdentity::of_this_build());
+            let profile =
+                super::hardware_capability::record().profile(BuildIdentity::of_this_build());
             Some(ExecutionIdentity::new(
                 &profile,
                 &[],
@@ -284,6 +278,7 @@ mod tests {
             cpu_threads: Some(16),
             memory_topology: MemoryTopologyClass::Discrete,
             devices: Vec::new(),
+            capabilities: Vec::new(),
         }
     }
 
@@ -326,11 +321,11 @@ mod tests {
 
     #[test]
     fn the_profile_digest_is_stable_and_follows_every_field() {
-        let profile = ExecutionProfile::new(build(), None, Vec::new(), hardware());
+        let profile = ExecutionProfile::new(build(), Vec::new(), hardware());
         assert_eq!(profile.digest.len(), 64);
         assert_eq!(
             profile.digest,
-            ExecutionProfile::new(build(), None, Vec::new(), hardware()).digest
+            ExecutionProfile::new(build(), Vec::new(), hardware()).digest
         );
         let other_commit = BuildIdentity {
             commit: Some("def".into()),
@@ -338,7 +333,7 @@ mod tests {
         };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(other_commit, None, Vec::new(), hardware()).digest
+            ExecutionProfile::new(other_commit, Vec::new(), hardware()).digest
         );
         let device = DeviceRef {
             name: None,
@@ -358,11 +353,15 @@ mod tests {
         };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(build(), None, Vec::new(), other_hardware).digest
+            ExecutionProfile::new(build(), Vec::new(), other_hardware).digest
         );
+        let with_device = StaticCapability {
+            devices: vec![device],
+            ..hardware()
+        };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(build(), Some(device), Vec::new(), hardware()).digest
+            ExecutionProfile::new(build(), Vec::new(), with_device).digest
         );
         let decision = PlanDecision {
             name: "attn.split".into(),
@@ -371,13 +370,13 @@ mod tests {
         };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(build(), None, vec![decision], hardware()).digest
+            ExecutionProfile::new(build(), vec![decision], hardware()).digest
         );
     }
 
     #[test]
     fn the_identity_names_its_profile_and_the_numerical_terms_in_any_order() {
-        let profile = ExecutionProfile::new(build(), None, Vec::new(), hardware());
+        let profile = ExecutionProfile::new(build(), Vec::new(), hardware());
         let bare = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
         assert_eq!(bare.numerical_digest, None);
         let terms = ["q8_kv=1".to_owned(), "attn_split=2".to_owned()];
@@ -400,7 +399,6 @@ mod tests {
                 dirty: true,
                 ..build()
             },
-            None,
             Vec::new(),
             hardware(),
         );
@@ -412,7 +410,7 @@ mod tests {
 
     #[test]
     fn a_receipt_names_its_identity_and_keeps_its_telemetry_out_of_the_digest() {
-        let profile = ExecutionProfile::new(build(), None, Vec::new(), hardware());
+        let profile = ExecutionProfile::new(build(), Vec::new(), hardware());
         let identity = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
         let one = identity.receipt(json!({"request_id": "a"}), PreparedTerms::default());
         let two = identity.receipt(

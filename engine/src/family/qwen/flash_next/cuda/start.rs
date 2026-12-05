@@ -493,7 +493,7 @@ fn log_tuning_line(call: &TuningCall<'_>) {
         TuningOverrides, decide, log_line,
     };
     let (sm_count, compute_capability, pcie_link) = call.projector.device_facts();
-    let (cpu_threads, cpu_isa) = HardwareFacts::host_side();
+    let (cpu_threads, cpu_isa) = crate::capability::host_side();
     let facts = HardwareFacts {
         topology: MemoryTopology::Discrete {
             host_budget_bytes: call.host_budget_bytes,
