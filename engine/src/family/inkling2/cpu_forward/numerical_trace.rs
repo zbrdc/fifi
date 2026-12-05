@@ -26,6 +26,14 @@ fn argmax(row: &[f32]) -> u32 {
         .unwrap()
 }
 
+fn read_ids(path: &std::ffi::OsStr) -> Vec<u32> {
+    fs::read_to_string(path)
+        .unwrap()
+        .split(',')
+        .map(|value| value.trim().parse().unwrap())
+        .collect()
+}
+
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn enable_device(model: &mut CpuForward) -> bool {
     if !flag("FIFI_NUMERICAL_TRACE_CUDA") {
@@ -81,11 +89,10 @@ fn numerical_trace() {
     let input = env::var_os("FIFI_NUMERICAL_TRACE_IN").expect("token id file");
     let output = env::var_os("FIFI_NUMERICAL_TRACE_OUT").expect("output path prefix");
     let directory = env::var_os("FIFI_INKLING_MODEL_DIR").expect("Inkling GGUF directory");
-    let tokens: Vec<u32> = fs::read_to_string(&input)
-        .unwrap()
-        .split(',')
-        .map(|value| value.trim().parse().unwrap())
-        .collect();
+    let tokens = read_ids(&input);
+    let teacher = env::var_os("FIFI_NUMERICAL_TRACE_TEACHER")
+        .map(|path| read_ids(&path))
+        .unwrap_or_default();
     let prefix = number("FIFI_NUMERICAL_TRACE_PREFIX", "1");
     let generate = number("FIFI_NUMERICAL_TRACE_GENERATE", "0");
     let mode = env::var("FIFI_NUMERICAL_TRACE_MODE").unwrap_or_else(|_| "serial".into());
@@ -97,8 +104,16 @@ fn numerical_trace() {
         mode == "serial" || mode == "grouped",
         "mode is serial or grouped"
     );
+    assert!(
+        generate == 0 || teacher.is_empty(),
+        "a teacher sequence replaces generation"
+    );
 
-    let mut model = CpuForward::open(Path::new(&directory), tokens.len() + generate).unwrap();
+    let mut model = CpuForward::open(
+        Path::new(&directory),
+        tokens.len() + generate.max(teacher.len()),
+    )
+    .unwrap();
     let device = enable_device(&mut model);
     let visits = model.state.len();
     assert!(visits > 0, "the model keeps a state per visit");
@@ -107,7 +122,10 @@ fn numerical_trace() {
 
     // `ids` grows by the greedy picks when the path generates its own continuation; every
     // row's logits are kept for the positions from the prefix's last token on.
+    // With a teacher file the arm is fed the reference's whole sequence and its own picks are
+    // only recorded (`argmax`), so a comparison never ends at the first disagreeing token.
     let mut ids = tokens.clone();
+    ids.extend(teacher.iter().copied());
     let mut generated = Vec::new();
     let mut rows = Vec::new();
     let mut fingerprints = Vec::new();
