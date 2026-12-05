@@ -157,6 +157,24 @@ impl RouteScratch {
         ])
     }
 
+    /// The router logits and the selected ids of the routed layer that just completed. The
+    /// scratch holds the logits first and the ids right after them; the download of the layer's
+    /// output ordered the kernels that wrote both.
+    #[cfg(test)]
+    fn read_back(&self, context: &CudaContext) -> Result<(Vec<f32>, Vec<u32>), EngError> {
+        let picks = self.shape.top_k * size_of::<f32>();
+        let mut bytes = vec![0; self.logits_bytes + picks];
+        context.download(&self.scratch, &mut bytes)?;
+        let words = |from: usize, count: usize| {
+            bytes[from..from + count * size_of::<u32>()]
+                .chunks_exact(size_of::<u32>())
+                .map(|raw| u32::from_ne_bytes(raw.try_into().expect("four bytes")))
+        };
+        let logits = words(0, self.shape.n_expert).map(f32::from_bits).collect();
+        let ids = words(self.logits_bytes, self.shape.top_k).collect();
+        Ok((logits, ids))
+    }
+
     pub(super) fn route<'a>(
         &'a self,
         input: RouterInputs<'a>,
@@ -306,11 +324,29 @@ impl GgufCuda {
                 static USED: Once = Once::new();
                 USED.call_once(|| eprintln!("Inkling CUDA used chained MLP experts"));
             }
+            self.trace_device_route(work, route.layer, output.is_some());
             return Ok(output);
         }
-        self.step
+        let output = self
+            .step
             .run_routed_layer(&self.context, route.input, &bias, enqueue)
-            .map(Some)
+            .map(Some);
+        self.trace_device_route(work, route.layer, output.is_ok());
+        output
+    }
+
+    /// Feeds the numerical trace of test builds (`FIFI_NUMERICAL_TRACE_DEVICE_ROUTES`) with the
+    /// router logits and selected ids of the routed layer that just completed.
+    fn trace_device_route(&self, work: &RouteScratch, layer: u32, ran: bool) {
+        #[cfg(test)]
+        if ran && device_routes_on() {
+            let (logits, ids) = work
+                .read_back(&self.context)
+                .expect("CUDA route scratch read-back");
+            DEVICE_ROUTE.with_borrow_mut(|slot| *slot = Some((layer, logits, ids)));
+        }
+        #[cfg(not(test))]
+        let _ = (work, layer, ran);
     }
 }
 
@@ -325,6 +361,27 @@ pub(super) fn gate_schedule() -> GgufGate {
             GgufGate::Packed
         }
     })
+}
+
+// Test tooling of the numerical trace (`FIFI_NUMERICAL_TRACE_DEVICE_ROUTES`): the router logits
+// and the selected ids of the last routed layer, read back after the layer's output reached the
+// host. A trace run takes them.
+#[cfg(test)]
+thread_local! {
+    static DEVICE_ROUTE: std::cell::RefCell<Option<(u32, Vec<f32>, Vec<u32>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the last routed layer's `(layer, logits, ids)`; `None` while the read-back is off.
+#[cfg(test)]
+pub(in crate::family::inkling2) fn take_device_route() -> Option<(u32, Vec<f32>, Vec<u32>)> {
+    DEVICE_ROUTE.with_borrow_mut(std::mem::take)
+}
+
+#[cfg(test)]
+fn device_routes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FIFI_NUMERICAL_TRACE_DEVICE_ROUTES").is_ok_and(|v| v == "1"))
 }
 
 #[cfg(test)]

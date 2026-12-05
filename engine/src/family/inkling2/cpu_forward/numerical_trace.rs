@@ -220,6 +220,21 @@ fn numerical_trace() {
     if !routed_f64.is_empty() {
         fs::write(output.with_extension("routes64"), route_bytes(&routed_f64)).unwrap();
     }
+    // The device decisions whose selected set differs from the host rule's on the same logits.
+    let differs = super::device_rule_differs_take();
+    if !differs.is_empty() {
+        let lines: Vec<String> = differs
+            .iter()
+            .map(|(layer, position, rule, device)| {
+                format!("{layer} {position} {rule:?} {device:?}")
+            })
+            .collect();
+        fs::write(
+            output.with_extension("routes-device-differs"),
+            lines.join("\n"),
+        )
+        .unwrap();
+    }
     let switches: std::collections::BTreeMap<String, String> = env::vars()
         .filter(|(name, _)| name.starts_with("FIFI_"))
         .collect();
@@ -258,11 +273,12 @@ fn numerical_trace() {
     )
     .unwrap();
     eprintln!(
-        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back, {} residual taps of width {hidden}, {} routings recorded",
+        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back, {} residual taps of width {hidden}, {} routings recorded, {} device decisions differ from the host rule",
         rows.len(),
         generated.len(),
         visit_rows.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
         residual.len(),
-        routed.len()
+        routed.len(),
+        differs.len()
     );
 }

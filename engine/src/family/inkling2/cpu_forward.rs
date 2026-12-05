@@ -94,10 +94,43 @@ pub(super) fn routed_f64_take() -> Vec<Routed> {
     ROUTED_F64.with_borrow_mut(std::mem::take)
 }
 
+// Test tooling of the numerical trace: the device decisions whose selected set differs from the
+// host rule's on the same logits, as `(visit, position, rule, device)`.
+#[cfg(test)]
+type DeviceRuleDiffers = (usize, usize, Vec<usize>, Vec<usize>);
+
+#[cfg(test)]
+thread_local! {
+    static DEVICE_RULE_DIFFERS: std::cell::RefCell<Vec<DeviceRuleDiffers>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn device_rule_differs_take() -> Vec<DeviceRuleDiffers> {
+    DEVICE_RULE_DIFFERS.with_borrow_mut(std::mem::take)
+}
+
 #[cfg(test)]
 fn router_f64_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FIFI_NUMERICAL_TRACE_ROUTER_F64").is_ok_and(|v| v == "1"))
+}
+
+/// Stores the f64 routing decision of the keys `sigmoid(logit) + bias` of f64 logits.
+#[cfg(test)]
+fn record_route_f64(
+    layer: usize,
+    position: usize,
+    logits: impl ExactSizeIterator<Item = f64>,
+    bias: &[f32],
+    count: usize,
+) {
+    let keys = logits
+        .zip(bias)
+        .map(|(logit, bias)| (1.0 + (-logit).exp()).recip() + f64::from(*bias))
+        .collect();
+    let (selected, margin) = route_f64(keys, count);
+    ROUTED_F64.with_borrow_mut(|log| log.push((layer, position, selected, margin as f32)));
 }
 
 /// The route of keys in f64: by key descending, ties by the lower expert, as `route`; returns
@@ -2401,13 +2434,65 @@ impl CpuForward {
         let logits = self
             .weights
             .project_f64(&format!("{prefix}.gate.weight"), input, experts)?;
-        let keys = logits
-            .iter()
-            .zip(bias)
-            .map(|(logit, bias)| (1.0 + (-logit).exp()).recip() + f64::from(*bias))
-            .collect();
-        let (selected, margin) = route_f64(keys, self.spec.num_experts_per_tok as usize);
-        ROUTED_F64.with_borrow_mut(|log| log.push((layer, self.position, selected, margin as f32)));
+        record_route_f64(
+            layer,
+            self.position,
+            logits.into_iter(),
+            bias,
+            self.spec.num_experts_per_tok as usize,
+        );
+        Ok(())
+    }
+
+    /// Records the router decision of a routed layer the device ran: its experts as read back,
+    /// with the margin of the host rule on the same device logits, and that rule's f64 decision
+    /// when `FIFI_NUMERICAL_TRACE_ROUTER_F64` is on. Without `FIFI_NUMERICAL_TRACE_DEVICE_ROUTES`
+    /// the device reads nothing back and this writes no record.
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    fn record_device_route(&self, layer: usize, prefix: &str) -> Result<(), EngError> {
+        if self.taps.is_empty() {
+            return Ok(());
+        }
+        let Some((device_layer, logits, ids)) =
+            super::cuda_projection::gguf::router::take_device_route()
+        else {
+            return Ok(());
+        };
+        if device_layer != layer as u32 {
+            return Err(bad("CUDA route read-back belongs to another layer"));
+        }
+        let count = self.spec.num_experts_per_tok as usize;
+        let bias = self.weights.vec(
+            &format!("{prefix}.gate.bias"),
+            self.spec.n_routed_experts as usize,
+        )?;
+        let selected: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+        let route = route_scores(logits.clone(), &bias, count)?;
+        let margin = routing_margin(&route.scores, &bias, count);
+        let mut rule = route.selected.clone();
+        rule.sort_unstable();
+        let mut device = selected.clone();
+        device.sort_unstable();
+        if rule != device {
+            DEVICE_RULE_DIFFERS.with_borrow_mut(|log| {
+                log.push((
+                    layer,
+                    self.position,
+                    route.selected.clone(),
+                    selected.clone(),
+                ))
+            });
+        }
+        record_routed(layer, self.position, &selected, margin);
+        if router_f64_on() {
+            record_route_f64(
+                layer,
+                self.position,
+                logits.into_iter().map(f64::from),
+                &bias,
+                count,
+            );
+        }
         Ok(())
     }
 
@@ -2464,6 +2549,8 @@ impl CpuForward {
                 None,
             )?
         {
+            #[cfg(test)]
+            self.record_device_route(layer, prefix)?;
             return Ok(out);
         }
         let route = self.moe_route(layer, prefix, input)?;
