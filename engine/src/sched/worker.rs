@@ -2073,9 +2073,10 @@ fn fail<E: ExecutorOps>(
 
 /// The qualification seam of the supervised-worker recovery gate
 /// (qualification/native-failed-recovery): with `FIFI_TEST_NATIVE_FAULT=n`, the n-th job of
-/// this worker process fails before any executor call, as a `Backend` error through `fail`, so
-/// the worker latches `NativeFailed` by the ordinary path and a supervised worker exits. Unset,
-/// or before and after the n-th job, nothing is touched.
+/// this worker process fails before any executor call, as a `Backend` error through `fail` (the
+/// sequential worker) or `native_failed` (the batch worker), so the worker latches `NativeFailed`
+/// by the ordinary path and a supervised worker exits. Unset, or before and after the n-th job,
+/// nothing is touched.
 fn injected_fault() -> Option<EngError> {
     static JOBS: AtomicUsize = AtomicUsize::new(0);
     let due = std::env::var("FIFI_TEST_NATIVE_FAULT")

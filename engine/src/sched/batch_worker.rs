@@ -11,8 +11,8 @@
 
 use super::{
     ActiveJob, EngineState, Message, PromptPlan, QueueTicket, Shared, cancel_unstarted, classified,
-    drain, engine_error, evict_for_retry, lock, prompt_tokens, reject, save_points, span,
-    sync_prefix_catalog,
+    drain, engine_error, evict_for_retry, injected_fault, lock, prompt_tokens, reject, save_points,
+    span, sync_prefix_catalog,
 };
 use crate::EngError;
 use crate::family::executor::ExecutorOps;
@@ -1696,6 +1696,16 @@ fn work_loop<E: ExecutorOps>(
                     }
                     crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {}
                 }
+            }
+            // The qualification fault fails this job before any executor call, the way a window's
+            // device error fails the worker.
+            if let Some(error) = injected_fault() {
+                job.generation.cancel.store(true, Ordering::SeqCst);
+                send_terminal(&job.events, JobEvent::Error(copy_error(&error)));
+                drop(ticket);
+                drop(reserve);
+                native_failed(shared, jobs, &error);
+                return;
             }
             // Keep portable handles registered even if session allocation or restore panics.
             let events = job.events.clone();
