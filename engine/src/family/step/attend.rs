@@ -5,7 +5,8 @@
 //! values to the layer's cache; the attention reads the cache and applies the gate; an output
 //! projection returns to the hidden width. One row reads its position from the device words of
 //! the step, so its launches are the same for every token; a chunk takes the position of its
-//! first row as a launch argument.
+//! first row as a launch argument. An indexer-scored visit is [`Scoring::Sparse`]: one of these
+//! reads over the positions its indexer selects, which the walks refuse until they run it.
 
 use super::rows::{DefaultDevice, Device, Map, Out, Rows, StepIo};
 use crate::EngError;
@@ -66,14 +67,7 @@ impl Scoring {
             (Self::Relative, _) => Ok(()),
             (Self::Sparse { attend, indexer }, dims) => {
                 attend.check(map, dims)?;
-                for name in indexer.tensors() {
-                    if name.ends_with("_norm.weight") {
-                        map.raw(&name)?;
-                    } else {
-                        map.native(&name)?;
-                    }
-                }
-                Ok(())
+                check_indexer_on(map, indexer)
             }
         }
     }
@@ -94,8 +88,35 @@ impl Scoring {
                 map.family
             ))),
             (Self::Relative, _) => Ok(()),
+            (Self::Sparse { attend, indexer }, dims) => {
+                attend.check_on(map, dims)?;
+                check_indexer_on(map, indexer)
+            }
         }
     }
+}
+
+/// Resolves the tensors an indexer names: its norms raw, its projections native.
+fn check_indexer_on<D: Device>(
+    map: &Map<'_, D>,
+    indexer: &super::indexer::Indexer,
+) -> Result<(), EngError> {
+    for name in indexer.tensors() {
+        if name.ends_with("_norm.weight") {
+            map.raw(&name)?;
+        } else {
+            map.native(&name)?;
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of an indexer-scored visit by a walk that cannot run it yet. The visit never
+/// falls through to dense attention: a dense result differs from the model's.
+pub(crate) fn sparse_unrun(visit: usize) -> EngError {
+    EngError::BadRequest(format!(
+        "visit {visit} mixes by an indexer-scored attention, which the step does not run yet"
+    ))
 }
 
 /// The weights and the widths of one attention layer.

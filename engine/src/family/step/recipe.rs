@@ -1047,11 +1047,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                     attend::Scoring::QkNorm { .. } => m.qknorm(visit, *slot, n, p0)?,
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
-                    attend::Scoring::Sparse { .. } => {
-                        return Err(EngError::BadRequest(format!(
-                            "visit {visit} mixes by an indexer-scored attention, which the step does not run yet"
-                        )));
-                    }
+                    attend::Scoring::Sparse { .. } => return Err(attend::sparse_unrun(visit)),
                 },
             },
             Half::Forward => match &layer.forward {
@@ -1258,6 +1254,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
                     }
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
+                    attend::Scoring::Sparse { .. } => return Err(attend::sparse_unrun(visit)),
                 },
             },
             Half::Forward => match &layer.forward {
