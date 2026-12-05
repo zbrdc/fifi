@@ -356,7 +356,14 @@ pub(crate) fn start_with_sessions(
             let shape = card.snapshot_shape();
             let t_disk = Instant::now();
             let disk = disk.as_ref().and_then(|plan| {
-                open_card_disk(&card.step, prefix_limits, plan, shared_disk.as_ref(), &model.rope, &shape)
+                open_card_disk(
+                    &card.step,
+                    prefix_limits,
+                    plan,
+                    shared_disk.as_ref(),
+                    &model.rope,
+                    &shape,
+                )
             });
             let kv_disk_open_ms = t_disk.elapsed().as_secs_f64() * 1e3;
             let t_pool = Instant::now();
@@ -504,7 +511,10 @@ fn open_card_disk(
     step: &LoopStep<'static>,
     prefix_limits: StoreLimits,
     plan: &DiskPlan,
-    shared: Option<&(crate::family::kv_disk::Resolved, std::sync::Arc<crate::family::kv_disk::SharedDiskBudget>)>,
+    shared: Option<&(
+        crate::family::kv_disk::Resolved,
+        std::sync::Arc<crate::family::kv_disk::SharedDiskBudget>,
+    )>,
     rope: &RopePlan,
     shape: &SnapshotShape,
 ) -> Option<crate::family::kv_disk::HostStoreDisk> {
@@ -523,7 +533,11 @@ fn open_card_disk(
             rope.freq_base,
             rope.factor,
             rope.original_context,
-            [rope.sections[0] as u32, rope.sections[1] as u32, rope.sections[2] as u32],
+            [
+                rope.sections[0] as u32,
+                rope.sections[1] as u32,
+                rope.sections[2] as u32,
+            ],
             None,
         ),
     )
