@@ -1,5 +1,7 @@
 //! The fixed-loop Inkling 2 Mini text checkpoint and its independent per-visit state.
 
+#[cfg(all(test, target_pointer_width = "64"))]
+mod attention_capture;
 mod checkpoint;
 #[cfg(target_pointer_width = "64")]
 mod cpu_attention;
@@ -19,6 +21,8 @@ mod cuda_projection;
 mod dspark;
 #[cfg(target_pointer_width = "64")]
 mod gguf_weights;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod kvq_holdout;
 #[cfg(target_pointer_width = "64")]
 mod phase_profile;
 #[cfg(all(

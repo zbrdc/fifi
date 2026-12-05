@@ -376,6 +376,21 @@ impl CpuForward {
                 self.math.d_rel * self.math.rel_extent,
             )?;
             let mut out = self.attend(state, heads, &q, &relative, &table, &sinks);
+            #[cfg(test)]
+            super::attention_capture::note(super::attention_capture::Observed {
+                visit,
+                position: state.position(),
+                heads,
+                d_rel: self.math.d_rel,
+                rel_extent: self.math.rel_extent,
+                q: &q,
+                relative: &relative,
+                table: &table,
+                sinks: &sinks,
+                keys: &state.keys,
+                values: &state.values,
+                exact: &out,
+            });
             for (out, gate) in out.iter_mut().zip(gates) {
                 *out *= sigmoid(gate);
             }
