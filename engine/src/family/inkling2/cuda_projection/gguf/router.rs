@@ -167,8 +167,10 @@ impl RouteScratch {
         context.download(&self.scratch, &mut bytes)?;
         let words = |from: usize, count: usize| {
             bytes[from..from + count * size_of::<u32>()]
-                .chunks_exact(size_of::<u32>())
-                .map(|raw| u32::from_ne_bytes(raw.try_into().expect("four bytes")))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|raw| u32::from_ne_bytes(*raw))
         };
         let logits = words(0, self.shape.n_expert).map(f32::from_bits).collect();
         let ids = words(self.logits_bytes, self.shape.top_k).collect();
@@ -367,14 +369,17 @@ pub(super) fn gate_schedule() -> GgufGate {
 // and the selected ids of the last routed layer, read back after the layer's output reached the
 // host. A trace run takes them.
 #[cfg(test)]
+type DeviceRoute = (u32, Vec<f32>, Vec<u32>);
+
+#[cfg(test)]
 thread_local! {
-    static DEVICE_ROUTE: std::cell::RefCell<Option<(u32, Vec<f32>, Vec<u32>)>> =
+    static DEVICE_ROUTE: std::cell::RefCell<Option<DeviceRoute>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Takes the last routed layer's `(layer, logits, ids)`; `None` while the read-back is off.
 #[cfg(test)]
-pub(in crate::family::inkling2) fn take_device_route() -> Option<(u32, Vec<f32>, Vec<u32>)> {
+pub(in crate::family::inkling2) fn take_device_route() -> Option<DeviceRoute> {
     DEVICE_ROUTE.with_borrow_mut(std::mem::take)
 }
 
