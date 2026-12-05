@@ -81,8 +81,11 @@ pub fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / (1u64 << 20) as f64)
 }
 
-/// Threads and best SIMD ISA of this host, shared by every topology: the CUDA start's tuner line
-/// and the hardware capability record read the same figures.
+/// Threads and best SIMD ISA of this host: the CUDA start's tuner line reads both figures.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "its caller is compiled with the CUDA backend")
+)]
 pub(crate) fn host_side() -> (u32, String) {
     (
         std::thread::available_parallelism()
@@ -92,7 +95,8 @@ pub(crate) fn host_side() -> (u32, String) {
     )
 }
 
-fn cpu_isa() -> String {
+/// The best SIMD ISA of this host, a detection result on every architecture.
+pub(crate) fn cpu_isa() -> String {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {

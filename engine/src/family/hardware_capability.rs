@@ -1,10 +1,15 @@
 //! The hardware capability contract: one record per engine start, its static part and its
 //! volatile part kept apart.
 //!
-//! The static part (CPU, topology, devices, named operations) is the authoritative capability
-//! contract and is the only part that enters `ExecutionProfile.digest`. The volatile part
-//! (memory, commitments, storage) is read fresh at engine start from the owners that report it
-//! and never enters a digest. An unknown figure is `None` with the reason, never zero.
+//! The static part (CPU architecture, topology, devices, named operations) is the authoritative
+//! capability contract and is the only part that enters `ExecutionProfile.digest`. The volatile
+//! part (threads, memory, commitments, storage) is read fresh at engine start from the owners
+//! that report it and never enters a digest. An unknown figure is `None` with the reason, never
+//! zero.
+//!
+//! Provenance is each figure's `source` with its sampling instant. Uncertainty is
+//! `unknown_because` for a figure no owner reports and the capability state for an operation; a
+//! measured tolerance arrives with HX-6's measurements.
 //!
 //! A named operation carries one of the five capability states. The list starts with the
 //! operations whose gates exist on main; a device's arithmetic, quantization and execution names
@@ -35,8 +40,9 @@ const HOST: &str = "HostFacts::read";
 const LEDGER: &str = "HostLedger::others_promised";
 const STAT: &str = "stat(2) st_dev";
 const STATVFS: &str = "kv_disk::free_bytes";
+const THREADS: &str = "std::thread::available_parallelism";
 const LABEL: &str = "the hardware capability record";
-const ROOT_LABEL: &str = "capability";
+const ROOT_LABEL: &str = "hardware capability record";
 
 /// One volatile figure with its owner and sampling instant. `value` is `None` when no owner
 /// reported it, and `unknown_because` says why.
@@ -108,6 +114,10 @@ impl Capability {
 /// no owner states the topology before a device is probed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(
+    dead_code,
+    reason = "a class no build constructs today is still part of the vocabulary"
+)]
 pub(crate) enum MemoryTopologyClass {
     #[default]
     Unknown,
@@ -121,7 +131,6 @@ pub(crate) enum MemoryTopologyClass {
 pub(crate) struct StaticCapability {
     pub(crate) cpu_arch: &'static str,
     pub(crate) cpu_isa: Option<String>,
-    pub(crate) cpu_threads: Option<u32>,
     pub(crate) memory_topology: MemoryTopologyClass,
     pub(crate) devices: Vec<DeviceRef>,
     /// The named operations of this build and host, each with its state.
@@ -131,11 +140,9 @@ pub(crate) struct StaticCapability {
 impl StaticCapability {
     /// What this process knows about its host without probing a device.
     pub(crate) fn of_this_process() -> Self {
-        let (threads, isa) = crate::capability::host_side();
         Self {
             cpu_arch: std::env::consts::ARCH,
-            cpu_isa: Some(isa),
-            cpu_threads: Some(threads),
+            cpu_isa: Some(crate::capability::cpu_isa()),
             memory_topology: MemoryTopologyClass::Unknown,
             devices: Vec::new(),
             capabilities: capabilities_of_this_build(),
@@ -164,7 +171,6 @@ impl StaticCapability {
         Self {
             cpu_arch: std::env::consts::ARCH,
             cpu_isa: Some(facts.cpu_isa.clone()),
-            cpu_threads: Some(facts.cpu_threads),
             memory_topology,
             devices,
             capabilities: capabilities_of_this_build(),
@@ -179,7 +185,7 @@ fn capabilities_of_this_build() -> Vec<Capability> {
         Capability::new(
             "cuda:ampere_int8_gemm",
             if cuda {
-                CapabilityState::Unavailable
+                CapabilityState::Unknown
             } else {
                 CapabilityState::Unsupported
             },
@@ -240,7 +246,7 @@ impl StorageMount {
         let probe = nearest_existing(root);
         let filesystem_id = match filesystem_id_of(probe) {
             Some(id) => Observation::known(id, STAT, at),
-            None => Observation::unknown(STAT, "the path has no readable metadata"),
+            None => Observation::unknown(STAT, "no filesystem id is readable for the path"),
         };
         let free_bytes = match super::kv_disk::free_bytes(probe) {
             Some(bytes) => Observation::known(bytes, STATVFS, at),
@@ -295,6 +301,9 @@ fn filesystem_id_of(_path: &Path) -> Option<u64> {
 /// The volatile part: every figure read at engine start, each with its owner and instant.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Observations {
+    /// The threads this process may use now; a CPU quota is a figure of the moment, so it stays
+    /// out of the static part.
+    pub(crate) cpu_threads: Observation<u32>,
     pub(crate) host_memory_total: Observation<u64>,
     pub(crate) host_memory_available: Observation<u64>,
     /// The bytes of the host budget a plan keeps back: the OS floor, or the cgroup's clamp.
@@ -322,6 +331,10 @@ impl Observations {
         // Only the Linux host facts read the ledger, so only there can its figure be reported.
         let ledger_on = cfg!(target_os = "linux") && HostLedger::enabled();
         Self {
+            cpu_threads: match std::thread::available_parallelism() {
+                Ok(threads) => Observation::known(threads.get() as u32, THREADS, at),
+                Err(refusal) => Observation::unknown(THREADS, &refusal.to_string()),
+            },
             host_memory_total: figure(HostFacts::total),
             host_memory_available: figure(HostFacts::budget),
             host_memory_reserved: figure(HostFacts::kept_back),
@@ -362,43 +375,26 @@ fn commitments(host: &Result<HostFacts, EngError>, ledger_on: bool, at: u64) -> 
     }
 }
 
-/// The record: static contract, volatile observations and the refusals named so far.
+/// The record: the static contract and the volatile observations read with it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct CapabilityRecord {
     pub(crate) schema: u32,
     pub(crate) statics: StaticCapability,
     pub(crate) observations: Observations,
-    pub(crate) refusals: Vec<PlanDecision>,
 }
 
 impl CapabilityRecord {
-    pub(crate) fn new(
-        statics: StaticCapability,
-        observations: Observations,
-        refusals: Vec<PlanDecision>,
-    ) -> Self {
+    pub(crate) fn new(statics: StaticCapability, observations: Observations) -> Self {
         Self {
             schema: RECORD_SCHEMA,
             statics,
             observations,
-            refusals,
         }
     }
 
-    /// This process's record: the host's static facts, the observations read now, and the
-    /// refusals named so far.
+    /// This process's record: the host's static facts and the observations read now.
     pub(crate) fn observe() -> Self {
-        Self::new(
-            StaticCapability::of_this_process(),
-            Observations::read(),
-            recorded_refusals(),
-        )
-    }
-
-    /// The execution profile this record implies: the static part and the refusals, never an
-    /// observation.
-    pub(crate) fn profile(&self, build: BuildIdentity) -> ExecutionProfile {
-        ExecutionProfile::new(build, self.refusals.clone(), self.statics.clone())
+        Self::new(StaticCapability::of_this_process(), Observations::read())
     }
 
     /// The whole record on one line, for a start log.
@@ -416,6 +412,14 @@ pub(crate) fn record() -> &'static CapabilityRecord {
         eprintln!("hardware capability: {}", record.line());
         record
     })
+}
+
+/// This process's execution profile as of now: the static part of the record and every refusal
+/// named so far, never an observation. The identity takes it when it is first asked for.
+/// shortcut: an identity already built keeps its digest, so a refusal named after that question
+/// is in the live list and in no emitted digest, upgrade when HX-6 makes an identity rebuildable.
+pub(crate) fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile {
+    ExecutionProfile::new(build, recorded_refusals(), record().statics.clone())
 }
 
 static REFUSALS: Mutex<Vec<PlanDecision>> = Mutex::new(Vec::new());
@@ -460,10 +464,15 @@ fn push_refusal(refusals: &Mutex<Vec<PlanDecision>>, gate: &str, reason: &str) {
     refusals.push(refusal(gate, reason));
 }
 
-/// Names a capability gate's refusal. Called by the gate that refuses, before it returns.
-/// shortcut: the record is a snapshot taken at the first question, so a refusal named later is
-/// in the live list and in no digest already built, upgrade when HX-6 makes an identity
-/// rebuildable.
+/// Names a capability gate's refusal. Called by the gate that refuses, before it returns, so the
+/// next profile of this process carries it.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "the gates that refuse are compiled with the CUDA backend"
+    )
+)]
 pub(crate) fn record_refusal(gate: &str, reason: &str) {
     push_refusal(&REFUSALS, gate, reason);
 }
@@ -506,8 +515,15 @@ mod tests {
         assert!(json["unknown_because"].is_null());
     }
 
-    fn observations(total: u64, available: u64, pressure: u64, promised: u64) -> Observations {
+    fn observations(
+        threads: u32,
+        total: u64,
+        available: u64,
+        pressure: u64,
+        promised: u64,
+    ) -> Observations {
         let mut observations = Observations::read();
+        observations.cpu_threads = Observation::known(threads, THREADS, 1);
         observations.host_memory_total = Observation::known(total, HOST, 1);
         observations.host_memory_available = Observation::known(available, HOST, 1);
         observations.host_pressure = Observation::known(pressure, HOST, 1);
@@ -518,24 +534,32 @@ mod tests {
     #[test]
     fn volatile_observations_leave_the_fingerprints_unchanged() {
         let build = BuildIdentity::of_this_build();
-        let quiet =
-            CapabilityRecord::new(statics(), observations(1 << 40, 30 << 30, 0, 0), Vec::new());
+        let quiet = CapabilityRecord::new(statics(), observations(8, 1 << 40, 30 << 30, 0, 0));
         let busy = CapabilityRecord::new(
             statics(),
-            observations(1 << 40, 2 << 30, 6 << 30, 4 << 30),
-            Vec::new(),
+            observations(2, 1 << 40, 2 << 30, 6 << 30, 4 << 30),
         );
-        let one =
-            ExecutionIdentity::new(&quiet.profile(build.clone()), &[], PreparedTerms::default());
-        let two =
-            ExecutionIdentity::new(&busy.profile(build.clone()), &[], PreparedTerms::default());
+        let one = ExecutionIdentity::new(
+            &ExecutionProfile::new(build.clone(), Vec::new(), quiet.statics.clone()),
+            &[],
+            PreparedTerms::default(),
+        );
+        let two = ExecutionIdentity::new(
+            &ExecutionProfile::new(build.clone(), Vec::new(), busy.statics.clone()),
+            &[],
+            PreparedTerms::default(),
+        );
         assert_eq!(one.profile_digest, two.profile_digest);
         assert_eq!(one.digest, two.digest);
         assert_ne!(quiet.observations, busy.observations);
 
-        let mut other = quiet.clone();
-        other.statics.cpu_threads = Some(1);
-        let three = ExecutionIdentity::new(&other.profile(build), &[], PreparedTerms::default());
+        let mut other = quiet.statics.clone();
+        other.memory_topology = MemoryTopologyClass::Unified;
+        let three = ExecutionIdentity::new(
+            &ExecutionProfile::new(build, Vec::new(), other),
+            &[],
+            PreparedTerms::default(),
+        );
         assert_ne!(one.profile_digest, three.profile_digest);
         assert_ne!(one.digest, three.digest);
     }
@@ -556,22 +580,14 @@ mod tests {
         assert_eq!(refusal_reason(&rows[0]), reason);
 
         let build = BuildIdentity::of_this_build();
-        let without = CapabilityRecord::new(statics(), observations(1, 1, 1, 1), Vec::new());
-        let with = CapabilityRecord::new(statics(), observations(1, 1, 1, 1), rows.clone());
-        assert_ne!(
-            without.profile(build.clone()).digest,
-            with.profile(build.clone()).digest
-        );
+        let without = ExecutionProfile::new(build.clone(), Vec::new(), statics());
+        let with = ExecutionProfile::new(build.clone(), rows.clone(), statics());
+        assert_ne!(without.digest, with.digest);
         // The process resolved a numerical term, so the two numerical digests are real values
         // and a refusal leaves them equal.
         let terms = ["kvq=q8_0".to_owned()];
-        let without_identity = ExecutionIdentity::new(
-            &without.profile(build.clone()),
-            &terms,
-            PreparedTerms::default(),
-        );
-        let with_identity =
-            ExecutionIdentity::new(&with.profile(build), &terms, PreparedTerms::default());
+        let without_identity = ExecutionIdentity::new(&without, &terms, PreparedTerms::default());
+        let with_identity = ExecutionIdentity::new(&with, &terms, PreparedTerms::default());
         assert!(without_identity.numerical_digest.is_some());
         assert_eq!(
             without_identity.numerical_digest,
@@ -582,16 +598,36 @@ mod tests {
 
     #[test]
     fn the_global_list_takes_one_row_per_gate_and_reason_in_a_fixed_order() {
-        let before = recorded_refusals().len();
+        let mine = |rows: &[PlanDecision]| -> Vec<PlanDecision> {
+            rows.iter()
+                .filter(|row| row.name == "test.gate")
+                .cloned()
+                .collect()
+        };
+        let before = mine(&recorded_refusals()).len();
         record_refusal("test.gate", "a reason");
         record_refusal("test.gate", "a reason");
         record_refusal("test.gate", "another reason");
         let rows = recorded_refusals();
-        assert_eq!(rows.len(), before + 2);
-        let mine: Vec<_> = rows.iter().filter(|row| row.name == "test.gate").collect();
-        assert_eq!(mine.len(), 2);
+        let mine = mine(&rows);
+        assert_eq!(mine.len(), before + 2);
         assert_eq!(refusal_reason(mine[0]), "a reason");
         assert_eq!(refusal_reason(mine[1]), "another reason");
+    }
+
+    #[test]
+    fn a_refusal_named_before_the_profile_changes_this_process_profile() {
+        let build = BuildIdentity::of_this_build();
+        let before = profile_of_this_process(build.clone());
+        record_refusal("test.profile", "a reason");
+        let after = profile_of_this_process(build);
+        assert_ne!(before.digest, after.digest);
+        assert!(
+            after
+                .decisions
+                .iter()
+                .any(|row| row.name == "test.profile" && refusal_reason(row) == "a reason")
+        );
     }
 
     #[test]
@@ -634,7 +670,6 @@ mod tests {
             (0, 0),
         )]));
         assert_eq!(reported.memory_topology, MemoryTopologyClass::Discrete);
-        assert_eq!(reported.cpu_threads, Some(16));
         assert_eq!(reported.devices.len(), 1);
         assert_eq!(
             reported.devices[0].compute_capability.as_deref(),
@@ -658,10 +693,11 @@ mod tests {
     fn this_process_has_a_record_and_it_names_what_it_does_not_know() {
         let record = CapabilityRecord::observe();
         assert_eq!(record.statics.cpu_arch, std::env::consts::ARCH);
+        assert!(record.observations.cpu_threads.value.is_some());
         assert_eq!(record.statics.capabilities.len(), 2);
         assert_eq!(record.statics.capabilities[0].name, "cuda:ampere_int8_gemm");
         let expected = if cfg!(feature = "native-cuda") {
-            CapabilityState::Unavailable
+            CapabilityState::Unknown
         } else {
             CapabilityState::Unsupported
         };

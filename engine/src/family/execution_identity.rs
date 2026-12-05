@@ -238,7 +238,7 @@ static IDENTITY: OnceLock<Option<ExecutionIdentity>> = OnceLock::new();
 
 /// This process's identity, built on the first question, or `None` while the switch is off.
 /// It has no numerical terms until a loaded executor reports them; its decisions are the
-/// capability refusals the record holds when the identity is first asked for.
+/// capability refusals named by the time it is first asked for.
 pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
     IDENTITY
         .get_or_init(|| {
@@ -246,7 +246,7 @@ pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
                 return None;
             }
             let profile =
-                super::hardware_capability::record().profile(BuildIdentity::of_this_build());
+                super::hardware_capability::profile_of_this_process(BuildIdentity::of_this_build());
             Some(ExecutionIdentity::new(
                 &profile,
                 &[],
@@ -275,7 +275,6 @@ mod tests {
         StaticCapability {
             cpu_arch: "x86_64",
             cpu_isa: Some("avx2".into()),
-            cpu_threads: Some(16),
             memory_topology: MemoryTopologyClass::Discrete,
             devices: Vec::new(),
             capabilities: Vec::new(),
@@ -348,7 +347,7 @@ mod tests {
             pcie_link: None,
         };
         let other_hardware = StaticCapability {
-            cpu_threads: Some(8),
+            cpu_isa: Some("neon".into()),
             ..hardware()
         };
         assert_ne!(
