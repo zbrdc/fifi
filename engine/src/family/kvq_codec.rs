@@ -775,8 +775,9 @@ mod tests {
     // in tests/fixtures/README.md): every array as an FNV-1a digest of its raw bytes.
     // The digests hold where libm's log2 and hypot are glibc's; other libms differ in
     // the last bit of the eigen basis, so only Linux asserts them. glibc's hypot itself
-    // moved between 2.31 and 2.42, which changes three arrays of `fit_v`, so the fixture
-    // holds the reference's output for both libms.
+    // moved between 2.31 and 2.35, which changes three arrays of `fit_v`, so the fixture
+    // holds two recorded profiles: set 1 for glibc 2.35 and 2.42, set 2 for glibc 2.31
+    // (x86-64 and aarch64). The forward digest of the fitted table selects the profile.
     const GOLDENS: &str = include_str!("../../tests/fixtures/kvq-codec-goldens.txt");
     const GOLDENS_GLIBC_2_31: &str =
         include_str!("../../tests/fixtures/kvq-codec-goldens-glibc-2.31.txt");
@@ -1010,83 +1011,224 @@ mod tests {
         (x, t, codes, gain)
     }
 
+    /// The arrays the reference records for one case, as this libm computes them.
+    struct Computed {
+        is_v: bool,
+        metric: Vec<f64>,
+        x: Vec<f32>,
+        table: Table,
+        codes: Vec<i8>,
+        gain: Vec<f32>,
+        perm: Vec<usize>,
+        rows: Vec<u32>,
+        inv8: Vec<i8>,
+        aux: Vec<f32>,
+        xhat: Vec<f32>,
+        sq_err: f64,
+        sq_dev: f64,
+    }
+
+    fn compute(c: &Case) -> Computed {
+        let metric = if c.is_v {
+            metric_spd(c.n, 3)
+        } else {
+            metric_identity(c.n)
+        };
+        let (x, table, codes, gain) = fitted(c);
+        let perm = pack_perm(&table);
+        let mut rows = vec![0u32; c.n_tok * (c.n_words + usize::from(c.is_v))];
+        pack_rows(&table, &codes, &gain, &mut rows);
+        let mut inv8 = vec![0i8; c.n * c.n];
+        let mut aux = vec![0.0f32; 3 * c.n];
+        pack_table(&table, &mut inv8, &mut aux);
+        let mut xhat = vec![0.0f32; c.n_tok * c.n];
+        decode(&table, &codes, &gain, &mut xhat);
+        // the error sums are f64 reductions of the same rows
+        let (sq_err, sq_dev) = xhat.iter().zip(&x).zip(table.mu.iter().cycle()).fold(
+            (0.0, 0.0),
+            |(se, sd), ((&h, &v), &m)| {
+                (
+                    se + (f64::from(h) - f64::from(v)).powi(2),
+                    sd + (f64::from(v) - f64::from(m)).powi(2),
+                )
+            },
+        );
+        Computed {
+            is_v: c.is_v,
+            metric,
+            x,
+            table,
+            codes,
+            gain,
+            perm,
+            rows,
+            inv8,
+            aux,
+            xhat,
+            sq_err,
+            sq_dev,
+        }
+    }
+
+    /// Every digest the fixture records, under the fixture's names.
+    fn digests(k: &Computed) -> Vec<(&'static str, u64)> {
+        let t = &k.table;
+        let mut d = vec![
+            ("metric", digest(&k.metric)),
+            ("x", digest(&k.x)),
+            ("mu", digest(&t.mu)),
+            ("fwd", digest(&t.fwd)),
+            ("inv", digest(&t.inv)),
+            ("sigma", digest(&t.sigma)),
+            (
+                "bits",
+                digest(&t.bits.iter().map(|&b| i32::from(b)).collect::<Vec<_>>()),
+            ),
+            ("step", digest(&t.step)),
+            ("codes", digest(&k.codes)),
+        ];
+        if k.is_v {
+            d.push(("gain", digest(&k.gain)));
+        }
+        d.extend([
+            (
+                "perm",
+                digest(&k.perm.iter().map(|&p| p as i32).collect::<Vec<_>>()),
+            ),
+            (
+                "rows",
+                digest(&k.rows.iter().map(|&w| w as i32).collect::<Vec<_>>()),
+            ),
+            ("inv8", digest(&k.inv8)),
+            ("aux", digest(&k.aux)),
+            ("xhat", digest(&k.xhat)),
+        ]);
+        d
+    }
+
+    /// The recorded profiles: the libms each set holds on, and the set. Both list the same
+    /// cases in the same order.
+    fn recorded() -> Vec<(&'static str, Vec<Case>)> {
+        vec![
+            ("glibc 2.35 and 2.42", parse_goldens(GOLDENS)),
+            ("glibc 2.31", parse_goldens(GOLDENS_GLIBC_2_31)),
+        ]
+    }
+
+    fn check_recorded(c: &Case, k: &Computed) {
+        assert_eq!(pack_words(&k.table), c.n_words, "{}", c.name);
+        assert_eq!(
+            u64::from(k.table.gain_den.to_bits()),
+            c.expected["gain_den"],
+            "{}: gain_den",
+            c.name
+        );
+        for (what, got) in digests(k) {
+            check(c, what, got);
+        }
+        assert!(
+            (k.sq_err - c.sq_err).abs() <= 1e-12 * c.sq_err,
+            "{}: sq_err {} vs {}",
+            c.name,
+            k.sq_err,
+            c.sq_err
+        );
+        assert!(
+            (k.sq_dev - c.sq_dev).abs() <= 1e-12 * c.sq_dev,
+            "{}: sq_dev {} vs {}",
+            c.name,
+            k.sq_dev,
+            c.sq_dev
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn fit_encode_pack_match_the_reference() {
-        let sets = [parse_goldens(GOLDENS), parse_goldens(GOLDENS_GLIBC_2_31)];
-        for (i, first) in sets[0].iter().enumerate().filter(|(_, c)| c.n_tok > 0) {
-            let x = make_rows(first.n_tok, first.n, first.seed);
-            let metric = if first.is_v {
-                metric_spd(first.n, 3)
-            } else {
-                metric_identity(first.n)
-            };
-            check(first, "metric", digest(&metric));
-            check(first, "x", digest(&x));
-            let (x, t, codes, gain) = fitted(first);
+        let sets = recorded();
+        for (i, first) in sets[0].1.iter().enumerate().filter(|(_, c)| c.n_tok > 0) {
+            let k = compute(first);
             // the reference's arrays on this libm: the set whose forward digest it fits
-            let c = sets
+            let fwd = digest(&k.table.fwd);
+            let found = sets
                 .iter()
-                .map(|s| &s[i])
-                .find(|c| c.expected["fwd"] == digest(&t.fwd))
-                .unwrap_or(first);
-            check(c, "x", digest(&x));
-            check(c, "gain_den", u64::from(t.gain_den.to_bits()));
-            check(c, "mu", digest(&t.mu));
-            check(c, "fwd", digest(&t.fwd));
-            check(c, "inv", digest(&t.inv));
-            check(c, "sigma", digest(&t.sigma));
-            check(
-                c,
-                "bits",
-                digest(&t.bits.iter().map(|&b| i32::from(b)).collect::<Vec<_>>()),
-            );
-            check(c, "step", digest(&t.step));
-            check(c, "codes", digest(&codes));
-            if c.is_v {
-                check(c, "gain", digest(&gain));
+                .find_map(|(libm, s)| (s[i].expected["fwd"] == fwd).then_some((*libm, &s[i])));
+            let Some((_libm, c)) = found else {
+                let libc = std::process::Command::new("getconf")
+                    .arg("GNU_LIBC_VERSION")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .unwrap_or_else(|| "an unknown libc".to_owned());
+                panic!(
+                    "{}: {} on {} has no recorded profile for forward digest {fwd:016x}; recorded: {}",
+                    first.name,
+                    libc,
+                    std::env::consts::ARCH,
+                    sets.iter()
+                        .map(|(libm, s)| format!("{libm} {:016x}", s[i].expected["fwd"]))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            check_recorded(c, &k);
+        }
+    }
+
+    // What holds on every libm: the inverse undoes the forward transform (the columns of
+    // `fwd` are orthonormal in the metric's coordinates, `fwd = L U` with `inv = U^T L^-1`, so
+    // their Euclidean norm is not 1 and `inv^T inv = M^-1` turns that statement into this
+    // one), the codes cost no more error than the spread they describe, and everything
+    // outside the three transform arrays of `fit_v` is set 1 on every recorded glibc.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fit_encode_pack_hold_the_portable_invariants() {
+        for c in parse_goldens(GOLDENS).iter().filter(|c| c.n_tok > 0) {
+            let k = compute(c);
+            assert_eq!(pack_words(&k.table), c.n_words, "{}", c.name);
+            let n = c.n;
+            for i in 0..n {
+                for j in 0..n {
+                    let product: f64 = (0..n)
+                        .map(|r| {
+                            f64::from(k.table.inv[i * n + r]) * f64::from(k.table.fwd[r * n + j])
+                        })
+                        .sum();
+                    let want = f64::from(i == j);
+                    assert!(
+                        (product - want).abs() <= 1e-5,
+                        "{}: inverse times forward at ({i}, {j}) is {product}",
+                        c.name
+                    );
+                }
             }
-            assert_eq!(pack_words(&t), c.n_words, "{}", c.name);
-            check(
-                c,
-                "perm",
-                digest(&pack_perm(&t).iter().map(|&p| p as i32).collect::<Vec<_>>()),
-            );
-            let mut rows = vec![0u32; c.n_tok * (c.n_words + usize::from(c.is_v))];
-            pack_rows(&t, &codes, &gain, &mut rows);
-            check(
-                c,
-                "rows",
-                digest(&rows.iter().map(|&w| w as i32).collect::<Vec<_>>()),
-            );
-            let mut inv8 = vec![0i8; c.n * c.n];
-            let mut aux = vec![0.0f32; 3 * c.n];
-            pack_table(&t, &mut inv8, &mut aux);
-            check(c, "inv8", digest(&inv8));
-            check(c, "aux", digest(&aux));
-            let mut xh = vec![0.0f32; c.n_tok * c.n];
-            decode(&t, &codes, &gain, &mut xh);
-            check(c, "xhat", digest(&xh));
-            // the error sums are f64 reductions of the same rows: compare at 1e-12
-            let (se, sd): (f64, f64) = xh.iter().zip(&x).zip(t.mu.iter().cycle()).fold(
-                (0.0, 0.0),
-                |(se, sd), ((&h, &v), &m)| {
-                    (
-                        se + (f64::from(h) - f64::from(v)).powi(2),
-                        sd + (f64::from(v) - f64::from(m)).powi(2),
-                    )
-                },
-            );
             assert!(
-                (se - c.sq_err).abs() <= 1e-12 * c.sq_err,
-                "{}: sq_err {se} vs {}",
+                k.sq_err <= k.sq_dev,
+                "{}: error {} exceeds the spread {}",
                 c.name,
+                k.sq_err,
+                k.sq_dev
+            );
+            let identical = [
+                "x", "metric", "mu", "bits", "step", "codes", "gain", "perm", "rows", "inv8",
+                "aux", "xhat",
+            ];
+            for (what, got) in digests(&k).into_iter().filter(|d| identical.contains(&d.0)) {
+                check(c, what, got);
+            }
+            assert!(
+                (k.sq_err - c.sq_err).abs() <= 1e-12 * c.sq_err,
+                "{}: sq_err {} vs {}",
+                c.name,
+                k.sq_err,
                 c.sq_err
             );
             assert!(
-                (sd - c.sq_dev).abs() <= 1e-12 * c.sq_dev,
-                "{}: sq_dev {sd} vs {}",
+                (k.sq_dev - c.sq_dev).abs() <= 1e-12 * c.sq_dev,
+                "{}: sq_dev {} vs {}",
                 c.name,
+                k.sq_dev,
                 c.sq_dev
             );
         }

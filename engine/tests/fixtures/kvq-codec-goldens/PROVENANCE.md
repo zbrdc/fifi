@@ -58,6 +58,28 @@ Three lines differ from the glibc 2.42 output, all in `fit_v`:
 
 The reference calls `std::hypot` twice in its QL iteration (`src/llama-kvq-codec.cpp`, lines 272 and 298) and so does the port. The Rust port's forward digest in this image is `e4b9b52817a8c7ab`, the reference's value here. The bit-allocation digests, which depend on `log2`, are the same on both libms.
 
+## Board run (Xavier AGX, aarch64, glibc 2.31), 2026-12-05
+
+- Host: NVIDIA Jetson AGX Xavier (aarch64). Compiler: g++ (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0. libc: `Ubuntu GLIBC 2.31-0ubuntu9.18`. Rust 1.98.1.
+- Command: the Rust test `family::kvq_codec::tests::fit_encode_pack_match_the_reference` of this branch on the board, at 05:49:44Z, through a copy of the test that prints each case's forward digest (kept on the board as `set-probe.log` of the run directory, not shipped).
+- Result: 1 passed. The printed forward digests are `fit_k d0001f006925559c`, `fit_v e4b9b52817a8c7ab`, `fit_k_small e3a6604fd7385c20` and `fit_v_small d77865d31d40a51e`: the second recorded set reproduces on the board. The glibc version selects the set.
+
+## Cause: the libm's `hypot`
+
+The reference's two `std::hypot` calls (`src/llama-kvq-codec.cpp`, lines 272 and 298) were wrapped by a logger in a scratch copy of the reference, and the driver was run with a full dump. The instrumented driver reproduces both golden files byte for byte, so the instrumentation changes nothing. The logged call sequences carry identical arguments up to the first differing result (call 4), diverge from call 6 and keep the same count (24,580).
+
+| Environment | Compiler | libc | Golden set | `hypot` results against the host |
+|---|---|---|---|---|
+| host, x86-64 | g++ 15.2.0 | 2.42 | 1 | reference |
+| gates image `nvidia/cuda:12.6.3-devel-ubuntu22.04` | g++ 11.4.0 | 2.35-0ubuntu3.8 | 1 | 0 of 24,580 differ |
+| `xavier-cross:cuda122-rust1981`, x86-64 | g++ 9.4.0 | 2.31-0ubuntu9.17 | 2 | 3,041 of 24,580 (12.37 %), each 1 ulp |
+| Xavier AGX, aarch64 | g++ 9.4.0 | 2.31-0ubuntu9.18 | 2 | 3,042 differ; 59 of 24,580 (0.24 %) against x86-64 glibc 2.31, each 1 ulp |
+
+- Cause: glibc 2.35 and 2.42 agree on every input; glibc 2.31 differs by one ulp on 12.4 % of them; inside glibc 2.31 the architecture adds 59 one-ulp differences.
+- Effect: 15 elements of 68 arrays. `fit_v`: `fwd` 5 of 16,384 (1 ulp), `inv` 9 of 16,384 (1 ulp), `sigma` 1 of 128 (3 ulp). `fit_k`, `fit_k_small`, `fit_v_small`, and in `fit_v` every other array (`mu`, `bits`, `step`, `codes`, `gain`, `perm`, `rows`, `inv8`, `aux`, `xhat`) and both error sums are bit-identical in both sets.
+- Profiles: set 1 is glibc 2.35 and 2.42; set 2 is glibc 2.31 on x86-64 and aarch64. The recorded arrays are the profile; the libm version explains them and the architecture accounts for the rest at function level.
+- What the Rust test therefore checks on any profile (`fit_encode_pack_hold_the_portable_invariants`): `inv` times `fwd` is the identity within 1e-5, `sq_err` is at most `sq_dev`, and the arrays identical in both sets match set 1. A libm with no recorded profile fails `fit_encode_pack_match_the_reference` with a message that names the libc, the architecture and every recorded profile's forward digest.
+
 ## Inputs
 
 No input data is shipped. `make_rows`, `metric_identity` and `metric_spd` draw from the 64-bit LCG `s = s * 6364136223846793005 + 1442695040888963407`, taking the top 24 bits of each step. The same generator is written out in `engine/src/family/kvq_codec.rs`, and the test regenerates every input from it.
