@@ -89,6 +89,14 @@ pub(crate) mod depth;
     not(test),
     allow(
         dead_code,
+        reason = "staged: the device kernel's parity test is the first reader of the reference"
+    )
+)]
+pub(crate) mod derived_attention;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
         reason = "staged: nothing reads a derived page before the code-domain kernel"
     )
 )]
