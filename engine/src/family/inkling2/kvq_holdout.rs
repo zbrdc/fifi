@@ -47,8 +47,10 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
         .collect();
     assert!(
         ids.len() > 4 * CHUNK + TAIL,
-        "{} ids: the prompt must seal three chunks above the tail",
-        ids.len()
+        "{} ids: the prompt must hold more than {} rows, four chunks above the {}-row tail",
+        ids.len(),
+        4 * CHUNK + TAIL,
+        TAIL
     );
 
     let mut model = CpuForward::open(Path::new(&gguf), ids.len() + 1).expect("open the weights");

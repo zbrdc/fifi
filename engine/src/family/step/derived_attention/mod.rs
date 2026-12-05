@@ -2,9 +2,10 @@
 //!
 //! One query head against one KV head, in f64. Three partitions feed one stable softmax
 //! ([`AttentionPartial`]): fitted pages scored in the compressed domain, precise resident rows
-//! and the recent tail. A resident row replaces its compressed counterpart, so every row is
-//! attended once whatever the caller's sets look like. Exact rows come from the caller, so the
-//! reference owns no state geometry and assumes nothing about placement or logical visits.
+//! and the recent tail. A resident row replaces its compressed counterpart and the tail skips
+//! resident rows; with page pairs of disjoint row ranges, every row is attended once. Exact
+//! rows come from the caller, so the reference owns no state geometry and assumes nothing about
+//! placement or logical visits.
 
 #[cfg(test)]
 mod tests;
@@ -54,7 +55,7 @@ pub(crate) struct Query<'a> {
 /// The rows one query attends to.
 pub(crate) struct Partitions<'a, E> {
     /// Fitted pages: the key page and the value page of one (visit, KV head, row range).
-    /// No page may overlap the tail.
+    /// The pairs cover disjoint row ranges, and no page overlaps the tail.
     pub pages: &'a [(&'a DerivedPage, &'a DerivedPage)],
     /// Precise rows, exact wherever they are placed; sorted, without repeats.
     pub resident: &'a [u64],
@@ -138,11 +139,13 @@ fn page_pair_ends(key: &DerivedPage, value: &DerivedPage, width: usize) -> Resul
 
 /// The score the device kernel forms for one key row from the int8 table and `aux` of
 /// [`DerivedPage::table_words`] alone (`aux` holds `step * scale`, `mu` and `bits`).
-/// `codes` are in codec order; the kernel reads a packed row, whose codes follow `pack_perm`.
-pub(crate) fn kernel_score(
+/// `codes` are in codec order; the kernel reads a packed row, whose codes follow `pack_perm`,
+/// which the caller takes once per page.
+fn kernel_score(
     page: &DerivedPage,
     query: &[f32],
     codes: &[i8],
+    perm: &[usize],
 ) -> Result<f64, EngError> {
     let (inv8, aux) = page.table_words();
     let n = query.len();
@@ -150,12 +153,12 @@ pub(crate) fn kernel_score(
         || page.inputs().row_width != n
         || codes.len() != n
         || aux.len() != 3 * n
+        || perm.len() != n
     {
         return Err(bad("kernel_score takes a key page of the query width"));
     }
     // Kernel component `c` is codec component `perm[c]`; a key table keeps its coefficient
     // (component, dimension `i`) at `i * n + c`.
-    let perm = pack_perm(page.table());
     let mut score = dot(query, &aux[n..2 * n]);
     for (c, &component) in perm.iter().enumerate() {
         let (step, bits) = (&aux[c], &aux[2 * n + c]);
@@ -181,11 +184,11 @@ fn coarse_page(
 ) -> Result<(), EngError> {
     let first = key.inputs().key.first_row;
     let (t, vector) = (key.table(), query.vector);
-    // the kernel's table needs no query-side transform
-    let w = if kernel_table {
-        Vec::new()
+    // the kernel's table needs no query-side transform, but its packed-row order
+    let (w, perm) = if kernel_table {
+        (Vec::new(), pack_perm(t))
     } else {
-        transform(t, vector)
+        (transform(t, vector), Vec::new())
     };
     let (mut codes, mut gain, mut value_row) = (
         vec![0i8; vector.len()],
@@ -199,7 +202,7 @@ fn coarse_page(
         }
         unpack_row(key, r, &mut codes, &mut [])?;
         let score = if kernel_table {
-            kernel_score(key, vector, &codes)?
+            kernel_score(key, vector, &codes, &perm)?
         } else {
             code_score(t, &w, vector, &codes)
         };
@@ -249,6 +252,9 @@ where
     E: Fn(u64) -> Result<(Vec<f32>, Vec<f32>), EngError>,
 {
     let width = query.vector.len();
+    if partitions.resident.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(bad("the resident rows are sorted, without repeats"));
+    }
     let (mut coarse, mut precise) = (AttentionPartial::new(width)?, AttentionPartial::new(width)?);
     for &(key, value) in partitions.pages {
         let end = page_pair_ends(key, value, width)?;

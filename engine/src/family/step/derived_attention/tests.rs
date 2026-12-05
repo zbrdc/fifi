@@ -272,7 +272,7 @@ fn compressed_domain_scores_match_the_decoded_rows_and_bound_the_kernel_table() 
             .map(|(q, x)| f64::from(*q) * x)
             .sum::<f64>();
         assert!((reference - through_rows).abs() <= 1e-9 * (1.0 + through_rows.abs()));
-        let kernel = kernel_score(kp, &query, &codes).unwrap();
+        let kernel = kernel_score(kp, &query, &codes, &kvq_codec::pack_perm(kp.table())).unwrap();
         kernel_error = kernel_error.max((kernel - reference).abs() / (1.0 + reference.abs()));
     }
     // the int8 table kept every score within 2.1e-2 of the f64 reference under a mixed
@@ -426,20 +426,93 @@ fn every_query_head_of_a_group_reads_the_same_kv_head_pages() {
 }
 
 #[test]
-fn the_merge_is_stable_under_shifted_logits() {
+fn the_kernel_path_of_a_whole_call_stays_with_the_codec_path() {
     let (keys, values, query, bias) = scene();
-    let (scale, sink, position) = ((N as f64).sqrt().recip(), 0.75, 12);
-    let plain = attend(
-        &q(&query, scale, bias, position),
+    let (scale, sink, position) = ((N as f64).sqrt().recip(), -0.5, 80);
+    let mut s = store();
+    let m = metric(N);
+    let mut ids = Vec::new();
+    for first in [0u64, 32] {
+        for (plane, flat) in [(Plane::Key, &keys), (Plane::Value, &values)] {
+            ids.push(s.fit(key(plane, first, 32), view(flat), 64, &m).unwrap());
+        }
+    }
+    let pages: Vec<(&DerivedPage, &DerivedPage)> = (0..2)
+        .map(|i| (s.get(&ids[2 * i]).unwrap(), s.get(&ids[2 * i + 1]).unwrap()))
+        .collect();
+    let (resident, query) = ([7u64, 40], q(&query, scale, bias, position));
+    let codec = attend(
+        &query,
         sink,
         Partitions {
-            pages: &[],
-            resident: &[],
-            tail: 0..12,
+            pages: &pages,
+            resident: &resident,
+            tail: 64..80,
             exact: provider(&keys, &values),
         },
     )
     .unwrap();
+    let kernel = attend_kernel(
+        &query,
+        sink,
+        Partitions {
+            pages: &pages,
+            resident: &resident,
+            tail: 64..80,
+            exact: provider(&keys, &values),
+        },
+    )
+    .unwrap();
+    // the int8 inverse table rounds every coefficient of the fitted basis, so the two paths
+    // differ by the kernel table's score error: 2.5e-4 on this scene. A wrong table reading
+    // moved a score by nine tenths.
+    let worst = kernel
+        .iter()
+        .zip(&codec)
+        .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
+        .fold(0.0, f64::max);
+    eprintln!("kernel path of a whole call: worst output difference {worst:e}");
+    assert!(worst <= 1e-2, "worst output difference {worst:e}");
+}
+
+#[test]
+fn the_merge_is_stable_under_shifted_logits() {
+    let (keys, values, query, _) = scene();
+    // table entries in quarters stay exact when the stability test shifts them by 8000;
+    // an extent of 64 covers every attended row, so the shift moves every logit alike
+    let table: Vec<f32> = floats(3 * 64, 7)
+        .into_iter()
+        .map(|x| (x * 4.0).round() / 4.0)
+        .collect();
+    let relative: &[f32] = &[1.0, -0.5, 0.25];
+    let bias = Bias {
+        table: &table,
+        extent: 64,
+        relative,
+    };
+    let (scale, sink, position) = ((N as f64).sqrt().recip(), 0.75, 40);
+    let mut s = store();
+    let m = metric(N);
+    let mut ids = Vec::new();
+    for (plane, flat) in [(Plane::Key, &keys), (Plane::Value, &values)] {
+        ids.push(s.fit(key(plane, 0, 32), view(flat), 40, &m).unwrap());
+    }
+    let pages = [(s.get(&ids[0]).unwrap(), s.get(&ids[1]).unwrap())];
+    // one fitted page pair and an eight-row tail: both partials of the merge are non-empty
+    let run = |bias: Bias<'_>, sink: f64| {
+        attend(
+            &q(&query, scale, bias, position),
+            sink,
+            Partitions {
+                pages: &pages,
+                resident: &[],
+                tail: 32..40,
+                exact: provider(&keys, &values),
+            },
+        )
+        .unwrap()
+    };
+    let plain = run(bias, sink);
     // every table entry moves up by 8000 (6000 / the coefficient sum 0.75, exact in f32 for
     // entries in quarters), so every logit and the sink move up by 6000: exp() overflows
     // without rescaling
@@ -449,22 +522,14 @@ fn the_merge_is_stable_under_shifted_logits() {
         .iter()
         .map(|x| x + (shift / bias.relative.iter().map(|c| f64::from(*c)).sum::<f64>()) as f32)
         .collect();
-    let shifted_bias = Bias {
-        table: &shifted_table,
-        extent: bias.extent,
-        relative: bias.relative,
-    };
-    let shifted = attend(
-        &q(&query, scale, shifted_bias, position),
-        sink + shift,
-        Partitions {
-            pages: &[],
-            resident: &[],
-            tail: 0..12,
-            exact: provider(&keys, &values),
+    let shifted = run(
+        Bias {
+            table: &shifted_table,
+            extent: bias.extent,
+            relative: bias.relative,
         },
-    )
-    .unwrap();
+        sink + shift,
+    );
     assert!(shifted.iter().all(|x| x.is_finite()));
     assert!(close(&shifted, &plain, 1e-9), "{shifted:?} != {plain:?}");
 }
@@ -502,6 +567,123 @@ fn pages_are_refused_ahead_of_the_query_and_over_the_tail() {
         },
     );
     assert!(over.is_err());
+}
+
+#[test]
+fn unsorted_or_repeated_resident_rows_are_refused() {
+    let (keys, values, query, bias) = scene();
+    for resident in [[20u64, 3], [3, 3]] {
+        let got = attend(
+            &q(&query, 1.0, bias, 24),
+            0.0,
+            Partitions {
+                pages: &[],
+                resident: &resident,
+                tail: 0..24,
+                exact: provider(&keys, &values),
+            },
+        );
+        assert!(got.is_err(), "resident {resident:?}");
+    }
+}
+
+#[test]
+fn mismatched_page_pairs_are_refused() {
+    let (keys, values, query, bias) = scene();
+    let mut s = store();
+    let m = metric(N);
+    let (k, v, later) = (
+        s.fit(key(Plane::Key, 0, 32), view(&keys), 64, &m).unwrap(),
+        s.fit(key(Plane::Value, 0, 32), view(&values), 64, &m)
+            .unwrap(),
+        s.fit(key(Plane::Value, 32, 32), view(&values), 64, &m)
+            .unwrap(),
+    );
+    let (k, v, later) = (
+        s.get(&k).unwrap(),
+        s.get(&v).unwrap(),
+        s.get(&later).unwrap(),
+    );
+    for pages in [[(k, k)], [(k, later)], [(v, k)]] {
+        let got = attend(
+            &q(&query, 1.0, bias, 80),
+            0.0,
+            Partitions {
+                pages: &pages,
+                resident: &[],
+                tail: 80..80,
+                exact: provider(&keys, &values),
+            },
+        );
+        assert!(got.is_err());
+    }
+}
+
+#[test]
+fn an_exact_row_ahead_of_the_query_is_refused() {
+    let (keys, values, query, bias) = scene();
+    let got = attend(
+        &q(&query, 1.0, bias, 24),
+        0.0,
+        Partitions {
+            pages: &[],
+            resident: &[25],
+            tail: 0..24,
+            exact: provider(&keys, &values),
+        },
+    );
+    assert!(got.is_err());
+}
+
+#[test]
+fn a_non_finite_row_or_sink_is_refused() {
+    let (_, values, query, bias) = scene();
+    let mut keys = floats(80 * N, 3);
+    keys[5 * N] = f32::NAN;
+    let call = |sink: f64, keys: &[f32]| {
+        attend(
+            &q(&query, 1.0, bias, 24),
+            sink,
+            Partitions {
+                pages: &[],
+                resident: &[],
+                tail: 0..24,
+                exact: provider(keys, &values),
+            },
+        )
+    };
+    assert!(call(0.0, &keys).is_err());
+    assert!(call(f64::NAN, &scene().0).is_err());
+}
+
+#[test]
+fn the_sink_alone_gives_zero() {
+    let (_, _, query, bias) = scene();
+    let got = attend(
+        &q(&query, 1.0, bias, 24),
+        0.5,
+        Partitions {
+            pages: &[],
+            resident: &[],
+            tail: 24..24,
+            exact: |at| -> Result<(Vec<f32>, Vec<f32>), EngError> {
+                panic!("no exact row at {at}")
+            },
+        },
+    )
+    .unwrap();
+    assert!(got.iter().all(|x| *x == 0.0));
+}
+
+#[test]
+fn a_bias_without_extent_adds_nothing() {
+    let bias = Bias {
+        table: &[],
+        extent: 0,
+        relative: &[1.0],
+    };
+    assert_eq!(bias.at(0), 0.0);
+    assert_eq!(bias.at(1000), 0.0);
 }
 
 #[test]
