@@ -221,13 +221,12 @@ pub(crate) struct EngineConfig {
     /// on; `false` renders demoted notices plain for this entry only.
     /// Like `think_replay`, the flag can only opt out: `true` is rejected.
     pub(crate) notice_toolwrap: Option<bool>,
-    /// Opt-in spell checking of user prompts before tokenization: the path of a
-    /// Hunspell `.dic` word list, with the `.aff` rules beside it (same stem)
-    /// applied when present. Every unknown prose word in USER-role content (and
-    /// raw `/v1/completions` and `/v1/token/encode` prompts) takes the
-    /// dictionary's nearest word within one edit before the chat template
-    /// renders; every other role is never touched. Absent: the prompt is
-    /// tokenized as sent.
+    /// Opt-in spell check reporting: the path of a Hunspell `.dic` word list, with
+    /// the `.aff` rules beside it (same stem) applied when present.
+    /// `POST /v1/spell-check` reports the unknown prose words of a text or of
+    /// USER-role message content with the dictionary's nearest words. The engine
+    /// never changes a prompt; whether to apply a suggestion is the client's
+    /// decision. Absent: the route refuses with 400.
     pub(crate) spell_check: Option<PathBuf>,
     /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry
     /// only: `true` marks the prompt boundary so the engine can save and restore a prefix

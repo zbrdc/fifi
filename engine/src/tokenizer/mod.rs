@@ -31,6 +31,7 @@ pub use protocol::{
     CallGrammar, ChatProtocol, HistoryPolicy, LoadVerification, PreservedMarkers, ReasoningEffort,
     ReasoningFraming, ThinkingCapability, ThinkingControl, ThinkingMode, ThinkingSchema,
 };
+pub use spellcheck::SpellingIssue;
 pub use stop::{StopHit, StopMatcher};
 pub use template::ChatTemplate;
 

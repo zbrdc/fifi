@@ -318,10 +318,10 @@ fn apply_replay_overrides(
     }
 }
 
-/// Turns on the per-entry spell check of user prompts and names the
-/// dictionary on stderr, or fails the start when it cannot load. Like the
+/// Attaches the per-entry spell check dictionary for `POST /v1/spell-check` and
+/// names it on stderr, or fails the start when it cannot load. Like the
 /// replay opt-outs, applied while the bundle is still uniquely held: a
-/// check that cannot be attached is a startup error, never a silent skip.
+/// dictionary that cannot be attached is a startup error, never a silent skip.
 fn apply_spell_check(
     id: &str,
     bundle: &mut Arc<TokenizerBundle>,
@@ -341,7 +341,7 @@ fn apply_spell_check(
         }
     }
     eprintln!(
-        "engine {id}: spell check on (dictionary {})",
+        "engine {id}: spell check on (dictionary {}; POST /v1/spell-check reports, prompts are never changed)",
         dictionary.display()
     );
     Ok(())

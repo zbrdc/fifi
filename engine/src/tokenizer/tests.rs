@@ -3773,45 +3773,37 @@ fn the_pinned_template_keeps_a_trailing_assistant_message_inside_the_head() {
     );
 }
 
-/// The spell check sits before the tokenizer step: with a dictionary
-/// attached, every public entry point renders the user content corrected
-/// and encodes exactly what the corrected messages encode without it,
-/// while system content stays as sent and the raw-text path corrects too.
-/// Without a dictionary nothing moves.
+/// Attaching a spell-check dictionary changes nothing about serving: every
+/// public entry point renders and encodes a prompt exactly as the same bundle
+/// without a dictionary does, typo included, and the raw-text encode is the
+/// tokenizer's own. The dictionary is reachable only through `spell_check()`.
 #[test]
-fn spell_check_corrects_user_content_before_every_encode_path() {
+fn a_spell_check_dictionary_never_changes_what_is_rendered_or_encoded() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pin = write_fixture(dir.path());
     std::fs::write(dir.path().join("test.dic"), "2\nhello\nworld\n").expect("write dic");
     let plain = TokenizerBundle::load(dir.path(), &pin).expect("load");
     let mut checked = TokenizerBundle::load(dir.path(), &pin).expect("load");
+    assert!(
+        checked.spell_check().is_none(),
+        "no dictionary until one is attached"
+    );
     checked
         .enable_spell_check(&dir.path().join("test.dic"))
         .expect("enable");
+    assert!(checked.spell_check().is_some());
 
     let typo = [user_message("hello wrold")];
-    let fixed = [user_message("hello world")];
-    assert_eq!(
-        plain
-            .render_prompt(&typo, &[], Thinking::Default)
-            .expect("render"),
-        "hello wrold",
-        "without a dictionary the prompt renders as sent"
-    );
-    assert_eq!(
-        checked
-            .render_prompt(&typo, &[], Thinking::Default)
-            .expect("render"),
-        "hello world"
-    );
-    assert_eq!(
-        checked
-            .render_prompt(&[system_message("hello wrold")], &[], Thinking::Default)
-            .expect("render"),
-        "hello wrold",
-        "system content is never corrected"
-    );
     let tools: &[ToolSpec] = &[];
+    assert_eq!(
+        checked
+            .render_prompt(&typo, tools, Thinking::Default)
+            .expect("render"),
+        plain
+            .render_prompt(&typo, tools, Thinking::Default)
+            .expect("render"),
+        "the prompt renders as sent"
+    );
     type Encode = fn(&TokenizerBundle, &[PromptMessage], &[ToolSpec], Thinking) -> Vec<u32>;
     let full: Encode = |b, m, t, k| b.encode_prompt(m, t, k).expect("encode");
     let with_start: Encode = |b, m, t, k| b.encode_prompt_with_start(m, t, k).expect("encode").0;
@@ -3830,11 +3822,10 @@ fn spell_check_corrects_user_content_before_every_encode_path() {
     ] {
         assert_eq!(
             encode(&checked, &typo, tools, Thinking::Default),
-            encode(&plain, &fixed, tools, Thinking::Default),
+            encode(&plain, &typo, tools, Thinking::Default),
             "{name}"
         );
     }
-    // The warm path seeds through the same corrected messages.
     let mut cache = WarmTurnCache::new();
     let warm = checked
         .encode_prompt_warm_with_start_in_scope(&mut cache, "", &typo, tools, Thinking::Default)
@@ -3843,13 +3834,16 @@ fn spell_check_corrects_user_content_before_every_encode_path() {
     assert_eq!(
         warm,
         plain
-            .encode_prompt(&fixed, tools, Thinking::Default)
+            .encode_prompt(&typo, tools, Thinking::Default)
             .expect("encode"),
         "warm"
     );
-    // A raw prompt (the completions route) corrects through the same check.
-    assert_eq!(
-        checked.encode_text("hello wrold").expect("encode text"),
-        plain.encode_text("hello world").expect("encode text")
-    );
+    // The dictionary itself reports; the reporting is what the route serves.
+    let issues = checked
+        .spell_check()
+        .expect("checker")
+        .issues("hello wrold");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].word, "wrold");
+    assert_eq!(issues[0].suggestions, vec!["world".to_string()]);
 }

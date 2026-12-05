@@ -1,5 +1,5 @@
-//! The tokenizer routes: `POST /v1/token/encode`, `POST /v1/token/decode`, and
-//! `POST /v1/apply-template`.
+//! The tokenizer routes: `POST /v1/token/encode`, `POST /v1/token/decode`,
+//! `POST /v1/apply-template`, and the spell-check report `POST /v1/spell-check`.
 //!
 //! They answer from the tokenizer bundle of the resolved engine and queue no job, so they work in
 //! every engine state, as `count_tokens` does, and each served request writes one request-log
@@ -13,7 +13,8 @@ use super::reqlog::{RequestLog, default_clock};
 use super::state::{AppState, EngineEntry};
 use super::validate::{check_constrained_output, json_object, thinking};
 use crate::EngError;
-use crate::tokenizer::{PromptMessage, ThinkingControl, ToolSpec};
+use crate::tokenizer::SpellingIssue;
+use crate::tokenizer::{PromptMessage, Role, ThinkingControl, ToolSpec};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -113,8 +114,7 @@ pub(crate) async fn encode(
     let entry = entry_of(&state, &object)?;
     let bundle = Arc::clone(&entry.bundle);
     let ids = blocking(move || match source {
-        // Through the engine's spell check, so the ids are the ids a completion would encode.
-        Source::Text(text) => bundle.encode_text(&text),
+        Source::Text(text) => bundle.tokenizer().encode(&text),
         Source::Chat(chat) => bundle.encode_prompt(&chat.messages, &chat.tools, chat.thinking),
     })
     .await?;
@@ -189,6 +189,74 @@ pub(crate) async fn apply_template(
     Ok(Json(json!({"prompt": prompt})))
 }
 
+/// `POST /v1/spell-check`: the suspected misspellings of `text`, or of the user-role
+/// content of `messages`, each with the engine's nearest words. The engine never changes a
+/// prompt; the route only reports, so a client can show the list to the user or ask the
+/// model for a fix. An engine whose entry sets no `spell_check` dictionary gets 400.
+pub(crate) async fn spell_check(
+    State(state): State<Arc<AppState>>,
+    body: Body,
+) -> Result<Json<Value>, ServerError> {
+    let object = json_object(&read_body(body).await?)?;
+    let source = encode_source(&object)?;
+    let entry = entry_of(&state, &object)?;
+    if entry.bundle.spell_check().is_none() {
+        return Err(bad(format!(
+            "engine {} has no spell_check dictionary",
+            entry.id
+        )));
+    }
+    let bundle = Arc::clone(&entry.bundle);
+    let issues = blocking(move || {
+        // Checked above: the engine has a dictionary.
+        let checker = bundle.spell_check().expect("spell_check dictionary");
+        let issue = |index: Option<usize>, found: SpellingIssue| {
+            let SpellingIssue {
+                start,
+                end,
+                word,
+                suggestions,
+            } = found;
+            json!({
+                "index": index,
+                "start": start,
+                "end": end,
+                "word": word,
+                "suggestions": suggestions,
+            })
+        };
+        Ok(match source {
+            Source::Text(text) => checker
+                .issues(&text)
+                .into_iter()
+                .map(|found| issue(None, found))
+                .collect::<Vec<_>>(),
+            // Only what the user wrote: system, developer, assistant and tool
+            // content is the operator's or the model's, never flagged. With
+            // `messages`, `index` is the message's position and the offsets
+            // are into that message's content.
+            Source::Chat(chat) => chat
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| matches!(message.role, Role::User))
+                .filter_map(|(index, message)| {
+                    message.content.as_deref().map(|content| (index, content))
+                })
+                .flat_map(|(index, content)| {
+                    checker
+                        .issues(content)
+                        .into_iter()
+                        .map(move |found| issue(Some(index), found))
+                })
+                .collect(),
+        })
+    })
+    .await?;
+    log_served(&state, &entry, 0, "/v1/spell-check");
+    Ok(Json(json!({ "issues": issues })))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::sched::worker::{Engine, EngineState};
@@ -257,7 +325,12 @@ mod tests {
         let engine = testkit::engine(Vec::new());
         let app = app(&engine);
         let cap = 16 * 1024 * 1024;
-        for uri in ["/v1/token/encode", "/v1/token/decode", "/v1/apply-template"] {
+        for uri in [
+            "/v1/token/encode",
+            "/v1/token/decode",
+            "/v1/apply-template",
+            "/v1/spell-check",
+        ] {
             let head = r#"{"model":"model-a","pad":""#;
             let tail = r#""}"#;
             let fill = "x".repeat(cap - head.len() - tail.len() + 1);
@@ -715,5 +788,90 @@ mod tests {
         )
         .await;
         assert_eq!(chat_bad, StatusCode::BAD_REQUEST, "{chat_reply}");
+    }
+
+    /// A router whose one engine carries a spell-check dictionary
+    /// (`hello`, `world`, `the`, `receive`; no `.aff`).
+    fn spelled_app(engine: &Engine) -> Router {
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", engine, 4_096);
+        let mut bundle = testkit::bundle();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("test.dic"),
+            "4\nhello\nworld\nthe\nreceive\n",
+        )
+        .expect("write dic");
+        Arc::get_mut(&mut bundle)
+            .expect("a fresh bundle")
+            .enable_spell_check(&dir.path().join("test.dic"))
+            .expect("enable");
+        entry.bundle = bundle;
+        router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
+    }
+
+    #[tokio::test]
+    async fn spell_check_reports_the_unknown_words_of_a_text_with_suggestions() {
+        let engine = testkit::engine(Vec::new());
+        let app = spelled_app(&engine);
+        let body = json!({"model": "model-a", "text": "I recieve it, and wrold."});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            reply,
+            json!({"issues": [
+                {"index": null, "start": 2, "end": 9, "word": "recieve", "suggestions": ["receive"]},
+                {"index": null, "start": 18, "end": 23, "word": "wrold", "suggestions": ["world"]},
+            ]}),
+            "byte offsets into the text, `index` null, known words absent"
+        );
+        assert_schema("SpellCheckResponse", &reply);
+    }
+
+    #[tokio::test]
+    async fn spell_check_reports_only_user_messages_by_index() {
+        let engine = testkit::engine(Vec::new());
+        let app = spelled_app(&engine);
+        let body = json!({"model": "model-a", "messages": [
+            {"role": "system", "content": "wrold"},
+            {"role": "user", "content": "hello wrold"},
+            {"role": "assistant", "content": "wrold"},
+        ]});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            reply,
+            json!({"issues": [
+                {"index": 1, "start": 6, "end": 11, "word": "wrold", "suggestions": ["world"]},
+            ]}),
+            "offsets are into the message's content; other roles are never flagged"
+        );
+        assert_schema("SpellCheckResponse", &reply);
+        // The text-or-messages rule of the token routes applies here too.
+        let both = json!({"model": "model-a", "text": "wrold", "messages": hi()});
+        let (status, reply) = post(&app, "/v1/spell-check", &both).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("cannot both be set")
+        );
+    }
+
+    #[tokio::test]
+    async fn spell_check_refuses_an_engine_without_a_dictionary() {
+        let engine = testkit::engine(Vec::new());
+        let app = app(&engine);
+        let body = json!({"model": "model-a", "text": "hello wrold"});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(error_code(&reply), "bad_request");
+        let message = reply["error"]["message"].as_str().expect("message");
+        assert!(message.contains("spell_check"), "{message}");
+        // The same engine's token routes are untouched by the missing dictionary.
+        let (status, reply) = post(&app, "/v1/token/encode", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["length"], 11, "hello wrold encodes as sent");
     }
 }

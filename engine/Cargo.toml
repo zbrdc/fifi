@@ -13,7 +13,7 @@ safetensors = { version = "=0.8.0", path = "vendor/safetensors", default-feature
 sha2 = "=0.10.9"
 
 tokenizers = { version = "=0.21.4", default-features = false, features = ["onig"] }
-# Pure-Rust Hunspell-compatible spell checking of user prompts (opt-in per engine).
+# Pure-Rust Hunspell-compatible spell check reporting for POST /v1/spell-check (opt-in per engine).
 spellbook = "=0.4.2"
 
 serde = { version = "=1.0.229", features = ["derive"] }

@@ -2025,6 +2025,69 @@ components:
         length:
           type: integer
           description: The count of the ids.
+    SpellCheckRequest:
+      type: object
+      description: >-
+        Server extension. Either text or messages, not both: a request
+        that sets both, or neither, gets 400. With messages, the fields and
+        checks of the chat path apply, and only user-role content is checked.
+      properties:
+        model:
+          type: string
+          description: A model name from GET /v1/models, as on the chat path.
+        x-engine:
+          type: string
+          description: >-
+            Server extension. The id of the engine to use. It overrides model,
+            and an unknown id gets 404.
+        x-session:
+          type: string
+          description: >-
+            Server extension. A named session binds to the engine that serves
+            its first request and returns to it afterwards.
+        text:
+          type: string
+          description: The text checked as written.
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+          description: The chat messages whose user-role content is checked.
+    SpellCheckResponse:
+      type: object
+      required: [issues]
+      properties:
+        issues:
+          type: array
+          description: >-
+            Every unknown word under the engine's spell check policy, in
+            text order. Empty for an engine that knows every word of the text.
+          items:
+            type: object
+            required: [index, start, end, word, suggestions]
+            properties:
+              index:
+                type: [integer, "null"]
+                description: >-
+                  The position of the message whose content holds the word
+                  with messages; null with text.
+              start:
+                type: integer
+                description: The byte offset of the word's first byte in the text or message content.
+              end:
+                type: integer
+                description: The byte offset just past the word.
+              word:
+                type: string
+                description: The word as written.
+              suggestions:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  The dictionary's nearest words, best first, at most three;
+                  empty when none is near. The engine applies none of them.
     DecodeRequest:
       type: object
       required: [tokens]
@@ -3242,6 +3305,45 @@ paths:
           $ref: "#/components/responses/NotFound"
         "422":
           $ref: "#/components/responses/CheckpointFailure"
+        "500":
+          $ref: "#/components/responses/BackendFailure"
+  /v1/spell-check:
+    post:
+      operationId: spellCheck
+      summary: Report suspected misspellings (server extension)
+      description: |-
+        Server extension. The unknown words of a text, or of the
+        user-role content of chat messages, each with the engine's nearest
+        words. The engine never changes a prompt: this route reports, and
+        the client decides whether to show the list to the user or to ask
+        the model for a context-aware fix. The route queues no engine job:
+        it answers while an engine loads and after one failed. An engine
+        whose entry sets no spell_check dictionary gets 400. Each served
+        request writes one line to the request log with no finish reason
+        or timings and with prompt_tokens 0, as apply-template does; the
+        request log never shows prompt text.
+      requestBody:
+        description: >-
+          The body may be at most 16 MiB. A larger body gets
+          400 bad_request.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpellCheckRequest"
+      responses:
+        "200":
+          description: The suspected misspellings, in text order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpellCheckResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/BackendFailure"
   /v1/sampler-trace:

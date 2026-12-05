@@ -209,8 +209,7 @@ async fn submit(
     )?;
     let bundle = Arc::clone(&entry.bundle);
     let text = input.prompt;
-    // Spell-checked only when the engine turned the check on; otherwise as written.
-    let prompt = blocking(move || bundle.encode_text(&text)).await?;
+    let prompt = blocking(move || bundle.tokenizer().encode(&text)).await?;
     // No boundary: a raw prompt has no message structure, so the engine neither saves nor
     // restores a prefix for it.
     let admission = Admission {
