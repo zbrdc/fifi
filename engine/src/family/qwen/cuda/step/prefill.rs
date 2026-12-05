@@ -77,7 +77,10 @@ pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<Ind
         else {
             continue;
         };
-        let spec = QsaIndexerSpec::new(indexer.geometry.ratio, indexer.geometry.head_dim).ok()?;
+        // The open path already refused a geometry outside the kernels' limits; a spec that
+        // still refuses here is a programming error, not a reason to run without scratch.
+        let spec = QsaIndexerSpec::new(indexer.geometry.ratio, indexer.geometry.head_dim)
+            .expect("the sparse visit's geometry was admitted at the load");
         let cap_blocks = spec.cap_blocks(cache_rows);
         let budget_blocks =
             (indexer.geometry.budget as usize / spec.ratio as usize).min(cap_blocks);

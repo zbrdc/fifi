@@ -268,11 +268,23 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn default_q8_kv(model: &Model) -> bool {
         let s = &model.shape;
+        // A sparse visit reads f16 keys and values (`mix_sparse` refuses q8_1): a model with one
+        // stays f16 unless the caller asks for q8 explicitly, which then refuses at the walk.
+        let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let sparse = layers.iter().any(|layer| {
+            matches!(
+                layer.mixer,
+                crate::family::step::recipe::Mixer::Attend {
+                    scoring: attend::Scoring::Sparse { .. },
+                    ..
+                }
+            )
+        });
         attend::step_q8_kv_enabled_with_default(
             s.heads_q,
             s.heads_kv,
             s.head_dim,
-            Self::q8_kv_qualified(model),
+            Self::q8_kv_qualified(model) && !sparse,
         )
     }
 

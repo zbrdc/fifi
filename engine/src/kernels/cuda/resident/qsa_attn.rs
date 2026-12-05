@@ -33,7 +33,7 @@ use crate::kernels::cuda::context::{Claim, require_fit};
 /// The limits the QSA attention kernel admits, published for the step's capability check.
 pub(crate) use crate::kernels::cuda::native::resident::qsa_attn::{
     QSA_ATTN_HEAD, QSA_ATTN_MAX_BUDGET, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS,
-    QSA_ATTN_MAX_RATIO, QSA_ATTN_MAX_ROWS, QSA_ATTN_MAX_SPLITS,
+    QSA_ATTN_MAX_RATIO, QSA_ATTN_MAX_ROWS, QSA_ATTN_MAX_SPLITS, QSA_ATTN_PART_STRIDE,
 };
 use crate::kernels::cuda::native::resident::qsa_attn::{
     QsaAttnBytes, QsaAttnDims, QsaAttnRaw, qsa_attn_launch,

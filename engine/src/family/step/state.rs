@@ -274,19 +274,22 @@ impl<B> State<B> {
         Ok(ring_off..ring_off + indexer.raw_ring_bytes()?)
     }
 
-    /// The buffers a sequence cannot cut back to an earlier position: the rings and the records.
+    /// The buffers a sequence cannot cut back to an earlier position: the rings, the records and
+    /// the indexer's raw rings (the open block's keys are written before the block completes).
     pub(crate) fn running(&self) -> impl Iterator<Item = &B> {
-        self.ring.iter().chain(self.record.iter())
+        self.ring
+            .iter()
+            .chain(self.record.iter())
+            .chain(self.raw_rings.iter())
     }
 
-    /// Every carried buffer.
+    /// Every carried buffer. The running ones come first, in `running()`'s order: callers reach
+    /// the positional planes with `skip(running().count())`.
     pub(crate) fn buffers(&self) -> impl Iterator<Item = &B> {
-        let delta = self.ring.iter().chain(self.record.iter());
-        delta
+        self.running()
             .chain(self.keys.iter())
             .chain(self.values.iter().filter_map(Option::as_ref))
             .chain(self.index_keys.iter().filter_map(Option::as_ref))
-            .chain(self.raw_rings.iter())
     }
 
     /// Queues the zeros of a new sequence on `stream` for device `D`.
@@ -1188,7 +1191,8 @@ impl State {
             }
             if let Some(indexer) = spec.indexer {
                 // The snapshot keeps the pooled keys of the blocks covering `0..fed`; a restore
-                // at an earlier position takes the blocks covering that position.
+                // at an earlier position takes the prefix covering that position, while the host
+                // layout advances by the stored rows' full span (the writer's layout).
                 let len = indexer.index_key_bytes(target_fed)?;
                 if len > 0 {
                     spans.push(OwnedSnapshotSpan {
@@ -1197,8 +1201,8 @@ impl State {
                         host_off,
                         len,
                     });
-                    host_off += len;
                 }
+                host_off += indexer.index_key_bytes(snap_rows)?;
             }
         }
         Ok(spans)

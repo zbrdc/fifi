@@ -121,9 +121,10 @@ impl Scoring {
     }
 
     /// An indexer scores a visit over the rotary gated read only: any other read under it is
-    /// refused at the load, before any allocation.
+    /// refused at the load, before any allocation. The kernels read a gate column (a fifth
+    /// quarter of the head), so a rotary read without one would read key data as gates.
     fn check_sparse_inner(attend: &Self) -> Result<(), EngError> {
-        if matches!(attend, Self::Rotary { .. }) {
+        if matches!(attend, Self::Rotary { gate: Some(_), .. }) {
             return Ok(());
         }
         Err(EngError::BadRequest(
@@ -198,7 +199,9 @@ pub(crate) fn resolve_indexer_on<'a, D: Device>(
 
 /// Whether the device reads an indexer-scored visit of this geometry: the attention's widths
 /// and cache rows and the indexer's dims against the kernels' limits. The refusal names every
-/// limit the geometry breaks, so a load stops before any allocation.
+/// limit the geometry breaks, so a load stops before any allocation. `cache_rows = 0` means the
+/// cache is not yet admitted (the load): the cache-dependent bounds are then left to the check
+/// the walk runs with the real `cache.rows` before it queues any call.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn sparse_geometry_ok(
     dims: Dims,
@@ -237,6 +240,12 @@ pub(crate) fn sparse_geometry_ok(
             dims.heads, dims.kv_heads
         ));
     }
+    if dims.heads < dims.kv_heads || !dims.heads.is_multiple_of(dims.kv_heads.max(1)) {
+        broken.push(format!(
+            "a query head count that is a multiple of the kv heads (not {} over {})",
+            dims.heads, dims.kv_heads
+        ));
+    }
     if !(1..=QSA_MAX_HEADS).contains(&heads) {
         broken.push(format!("1 to {QSA_MAX_HEADS} indexer heads (not {heads})"));
     }
@@ -258,13 +267,21 @@ pub(crate) fn sparse_geometry_ok(
         ));
     }
     let max_ratio = QSA_MAX_RATIO.min(QSA_ATTN_MAX_RATIO);
-    if !(1..=max_ratio).contains(&ratio) {
-        broken.push(format!("a block ratio of 1 to {max_ratio} (not {ratio})"));
+    // Ratio 1 has no raw ring (`QsaIndexerSpec::raw_ring_bytes` is 0) and `qsa_index` requires
+    // one, so the geometry is refused here rather than failing in the walk.
+    if !(2..=max_ratio).contains(&ratio) {
+        broken.push(format!("a block ratio of 2 to {max_ratio} (not {ratio})"));
     }
     let cap_blocks = cache_rows.div_ceil(ratio.max(1));
     if cache_rows > QSA_ATTN_MAX_ROWS || cap_blocks > QSA_MAX_CAP_BLOCKS {
         broken.push(format!(
             "a cache of at most 2^30 - 1 rows and 2^24 blocks (not {cache_rows} rows, {cap_blocks} blocks)"
+        ));
+    }
+    if cache_rows != 0 && cache_rows < ratio {
+        // A cache shorter than one block has nothing to select: `cap_blocks` would be 0.
+        broken.push(format!(
+            "a cache of at least one block of {ratio} rows (not {cache_rows})"
         ));
     }
     let budget_blocks = indexer.budget as usize / ratio.max(1);
@@ -1024,7 +1041,26 @@ mod tests {
             0,
         )
         .unwrap_err();
-        assert!(format!("{error:?}").contains("block ratio of 1 to 64 (not 128)"));
+        assert!(format!("{error:?}").contains("block ratio of 2 to 64 (not 128)"));
+        let error = sparse_geometry_ok(
+            dims,
+            IndexerDims::new(4, 128, 1, 2048, 32, 1.0, 1e-6).unwrap(),
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("block ratio of 2 to 64 (not 1)"));
+        let error = sparse_geometry_ok(
+            Dims {
+                heads: 15,
+                ..dims
+            },
+            indexer,
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("multiple of the kv heads (not 15 over 2)"));
+        let error = sparse_geometry_ok(dims, indexer, 3).unwrap_err();
+        assert!(format!("{error:?}").contains("at least one block of 4 rows (not 3)"));
     }
     #[test]
     fn q8_layout_and_geometry_gate() {

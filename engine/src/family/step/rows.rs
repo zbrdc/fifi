@@ -101,7 +101,7 @@ use crate::kernels::cuda::resident::moe_combine::{
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::qsa_attn::QSA_ATTN_MAX_SPLITS;
+use crate::kernels::cuda::resident::qsa_attn::{QSA_ATTN_MAX_SPLITS, QSA_ATTN_PART_STRIDE};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 #[cfg(feature = "native-cuda")]
@@ -1128,6 +1128,8 @@ impl Device for Cuda {
     type RelativeAttentionShape = CudaRelativeAttentionShape;
     type RelativeKvFormat = CudaRelativeKvFormat;
     type AnePending = ();
+
+    const SPARSE_ATTEND: bool = true;
 
     fn buffer_bytes(buffer: &DeviceBuffer) -> usize {
         buffer.bytes()
@@ -2825,7 +2827,20 @@ impl Device for Cuda {
             rows: cache_rows,
             ratio,
             budget_blocks: read.budget_blocks,
-            max_splits: dims.row_splits.min(QSA_ATTN_MAX_SPLITS),
+            // The splits the part buffer holds: `part` is a fixed scratch shared with the dense
+            // read, and a split costs `n * n_head * 258 * 4` bytes.
+            max_splits: {
+                let per_split = n
+                    .saturating_mul(hq)
+                    .saturating_mul(QSA_ATTN_PART_STRIDE)
+                    .saturating_mul(4);
+                let fits = if per_split == 0 {
+                    1
+                } else {
+                    part.bytes() / per_split
+                };
+                fits.clamp(1, dims.row_splits.min(QSA_ATTN_MAX_SPLITS))
+            },
         };
         io.ctx.qsa_attn(
             io.stream,
@@ -3026,7 +3041,6 @@ impl Device for Metal {
     type AnePending = ();
 
     const EXPERT_READS_F32: bool = true;
-    const SPARSE_ATTEND: bool = true;
 
     fn buffer_bytes(buffer: &MetalBuffer) -> usize {
         buffer.bytes()
