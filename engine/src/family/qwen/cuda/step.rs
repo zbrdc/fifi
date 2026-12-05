@@ -28,10 +28,10 @@ use std::rc::Rc;
 use crate::EngError;
 use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictReport};
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
-use crate::family::step::expert_store::CompactedExpertStore;
-use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
+use crate::family::step::expert_store::CompactedExpertStore;
+use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::recipe::Layer;
 #[cfg(test)]
 use crate::family::step::recipe::{Forward, Mixer};
@@ -46,9 +46,7 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 use crate::kernels::cuda::resident::step_params::{
     OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, ensure_rows,
 };
-use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight,
-};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
 
 use crate::family::qwen::recipe::{Blocks, Model};
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
@@ -593,13 +591,18 @@ impl<'a> LoopStep<'a> {
         let (state, dormant) =
             open_step_state_and_dormant(&ctx, &spec, dg, cache_rows, q8_kv, dormant_cfg)?;
         let dormant = dormant.map(Rc::new);
-        let active_dormant_session = dormant.as_ref().map(StepDormantExecutor::root_session_guard);
+        let active_dormant_session = dormant
+            .as_ref()
+            .map(StepDormantExecutor::root_session_guard);
         let experts_per_layer = moe.as_ref().map_or(1, |(d, _)| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
             let mut map_v = Vec::with_capacity(layers.len());
             let mut count = 0usize;
             for layer in &layers {
-                if matches!(layer.forward, crate::family::step::recipe::Forward::Routed(_)) {
+                if matches!(
+                    layer.forward,
+                    crate::family::step::recipe::Forward::Routed(_)
+                ) {
                     map_v.push(Some(count));
                     count += 1;
                 } else {
@@ -644,7 +647,14 @@ impl<'a> LoopStep<'a> {
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = ctx.upload(&le_f32(&yarn_inv_freq(rope)))?;
-        let rows = prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv, prefill_rows)?;
+        let rows = prefill::open_rows(
+            &ctx,
+            shape,
+            ctx.sm_count() as usize,
+            q8_kv,
+            prefill_rows,
+            prefill::indexer_scratch(&layers, cache_rows),
+        )?;
         Ok(Self {
             stream,
             layers,
@@ -1075,11 +1085,7 @@ impl<'a> LoopStep<'a> {
         .is_some()
     }
 
-    pub(crate) fn would_restore_on_slack(
-        &self,
-        slack_bytes: u64,
-        prefill_active: bool,
-    ) -> bool {
+    pub(crate) fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
         if !self.has_evicted_experts() || slack_bytes == 0 {
             return false;
         }

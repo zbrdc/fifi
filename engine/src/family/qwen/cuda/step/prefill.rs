@@ -12,8 +12,9 @@
 
 use super::*;
 use crate::family::speculate::taps::FeatureTapBuffer;
+use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::prefill_geometry::ROW_ADD_MAX;
-use crate::family::step::recipe::{Layer, Model, Walk};
+use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, OnDevice};
 use crate::family::step::spec_host::{
@@ -43,6 +44,62 @@ pub(super) fn exact_gemm() -> bool {
     *ON.get_or_init(|| std::env::var("FIFI_SENSENOVA_PREFILL_GEMM").is_ok_and(|v| v == "dq"))
 }
 
+/// The indexer scratch a model's sparse visits share: the widest indexer of its layers and the
+/// block counts of the cache the step was opened with. Every visitation reads its own geometry;
+/// these sizes hold the largest.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndexerScratch {
+    pub(super) heads: usize,
+    pub(super) dim: usize,
+    /// Blocks the cache completes at its admission, `ceil(rows / ratio)`.
+    pub(super) cap_blocks: usize,
+    /// Blocks one token's selection keeps, at most `cap_blocks`.
+    pub(super) budget_blocks: usize,
+}
+
+/// The indexer's scratch buffers: the queries `f32 [rows][heads][dim]`, the block scores
+/// `f32 [rows][cap_blocks]` and the chosen blocks `i32 [rows][budget_blocks]`.
+pub(super) struct IndexerRows {
+    pub(super) queries: DeviceBuffer,
+    pub(super) scores: DeviceBuffer,
+    pub(super) chosen: DeviceBuffer,
+}
+
+/// The scratch the layers' indexer-scored visits need under a cache of `cache_rows`, or `None`
+/// when no visit scores by an indexer.
+pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<IndexerScratch> {
+    let mut scratch: Option<IndexerScratch> = None;
+    for layer in layers {
+        let Mixer::Attend {
+            scoring: attend::Scoring::Sparse { indexer, .. },
+            ..
+        } = &layer.mixer
+        else {
+            continue;
+        };
+        let spec = QsaIndexerSpec::new(indexer.geometry.ratio, indexer.geometry.head_dim).ok()?;
+        let cap_blocks = spec.cap_blocks(cache_rows);
+        let budget_blocks =
+            (indexer.geometry.budget as usize / spec.ratio as usize).min(cap_blocks);
+        let dims = IndexerScratch {
+            heads: indexer.geometry.heads as usize,
+            dim: indexer.geometry.head_dim as usize,
+            cap_blocks,
+            budget_blocks,
+        };
+        scratch = Some(match scratch {
+            None => dims,
+            Some(seen) => IndexerScratch {
+                heads: seen.heads.max(dims.heads),
+                dim: seen.dim.max(dims.dim),
+                cap_blocks: seen.cap_blocks.max(dims.cap_blocks),
+                budget_blocks: seen.budget_blocks.max(dims.budget_blocks),
+            },
+        });
+    }
+    scratch
+}
+
 /// The prefill scratch: every decode row buffer at `piece_rows` rows (the admitted geometry's
 /// piece size), the MMQ q8_1 columns of the four projection widths, and the attention partials
 /// at the part cap.
@@ -69,6 +126,8 @@ pub(super) struct Rows {
     pub(super) q8f: DeviceBuffer,
     pub(super) part: DeviceBuffer,
     pub(super) kv_q8: Option<(DeviceBuffer, DeviceBuffer)>,
+    /// The indexer's scratch, when the model scores any visit by an indexer.
+    pub(super) indexer: Option<IndexerRows>,
     /// The SM count the attention launch plan fills.
     nsm: usize,
 }
@@ -85,18 +144,23 @@ fn q8_rows(k: usize, rows: usize) -> Result<usize, EngError> {
 }
 
 /// Allocates the scratch for a step of `shape` with prefill pieces of `piece_rows` rows; `nsm`
-/// is the device's SM count.
+/// is the device's SM count, `indexer` the sparse visits' scratch when the model has one.
 pub(super) fn open_rows(
     ctx: &CudaContext,
     shape: &LoopShape,
     nsm: usize,
     q8_kv: bool,
     piece_rows: usize,
+    indexer: Option<IndexerScratch>,
 ) -> Result<Rows, EngError> {
     let (h, ff) = (shape.hidden, shape.feed_forward);
     let value_width = shape.delta_value_heads * shape.delta_value_dim;
     let q_width = shape.heads_q * shape.head_dim;
-    let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads).max(attn_row(shape));
+    // A sparse visit projects the indexer's query and key rows beside q|gate, k and v, in the
+    // same strided row: the row holds the read's columns when the model scores by an indexer.
+    let idx_cols = indexer.map_or(0, |i| i.heads * i.dim + i.dim);
+    let proj_width =
+        (qkvz_row(shape) + 2 * shape.delta_value_heads).max(attn_row(shape) + idx_cols);
     if piece_rows.checked_mul(h).is_none_or(|n| n > ROW_ADD_MAX) {
         return Err(EngError::BadRequest(
             "the Loop shape's hidden breaks row_add's one-launch limit over a prefill chunk"
@@ -128,6 +192,15 @@ pub(super) fn open_rows(
             .then(|| {
                 let w = shape.heads_kv * shape.head_dim;
                 Ok::<_, EngError>((floats(w)?, floats(w)?))
+            })
+            .transpose()?,
+        indexer: indexer
+            .map(|dims| {
+                Ok::<_, EngError>(IndexerRows {
+                    queries: a.zeroed(piece_rows * dims.heads * dims.dim * F32)?,
+                    scores: a.zeroed(piece_rows * dims.cap_blocks * F32)?,
+                    chosen: a.zeroed(piece_rows * dims.budget_blocks * 4)?,
+                })
             })
             .transpose()?,
         nsm,
@@ -337,9 +410,8 @@ impl Model for LoopStep<'_> {
         let io = self.io(self.exact(n));
         let x = self.rows.core.normed_rows();
         let out = &self.rows.core.forward_out;
-        let allow_mailbox = n == 1
-            && self.moe_heat_is_decode.get()
-            && !self.verify_window_active.get();
+        let allow_mailbox =
+            n == 1 && self.moe_heat_is_decode.get() && !self.verify_window_active.get();
         store.forward_routed(
             &io,
             routed_idx,
@@ -427,7 +499,11 @@ impl Model for LoopStep<'_> {
             attended: StepRows::both(&rows.q8a, &rows.attn_out),
             part: &rows.part,
             inv_freq: &self.inv_freq,
-            indexer: None,
+            indexer: rows.indexer.as_ref().map(|i| attend::IndexerRows {
+                queries: &i.queries,
+                scores: &i.scores,
+                chosen: &i.chosen,
+            }),
             out: &rows.core.mix_out,
             q8: rows
                 .kv_q8
@@ -603,8 +679,8 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<u32>, EngError> {
-        let out = self
-            .with_decode_heat(|s| decode_greedy_tapped_model(s, embed_row, pos, taps, vocab))?;
+        let out =
+            self.with_decode_heat(|s| decode_greedy_tapped_model(s, embed_row, pos, taps, vocab))?;
         if out.is_some() {
             self.finish_moe_heat_step(false)?;
         }
