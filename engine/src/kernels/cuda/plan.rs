@@ -448,7 +448,17 @@ mod tests {
         };
         assert!(message.contains("need 1000 bytes"), "{message}");
         assert!(message.contains("headroom 100"), "{message}");
-        assert!(message.ends_with("device has 999 free"), "{message}");
+        // The contract is the device class's: a discrete card is told its free bytes; a
+        // unified-memory device is told they come less the other loading engines' promises.
+        let less = if super::super::device_is_integrated().unwrap_or(false) {
+            " less the other loading engines' promises"
+        } else {
+            ""
+        };
+        assert!(
+            message.ends_with(&format!("device has 999 free{less}")),
+            "{message}"
+        );
     }
 
     #[test]

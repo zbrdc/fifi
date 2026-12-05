@@ -3454,8 +3454,16 @@ mod tests {
             panic!("expected MemoryPlan, got {error:?}");
         };
         assert!(message.contains("headroom"), "{message}");
+        // The contract is the device class's (see `kernels::cuda::plan::admit`): a discrete
+        // card is told its free bytes; a unified-memory device is told they come less the
+        // other loading engines' promises.
+        let less = if crate::kernels::cuda::device_is_integrated().unwrap_or(false) {
+            " less the other loading engines' promises"
+        } else {
+            ""
+        };
         assert!(
-            message.ends_with(&format!("device has {allocations} free")),
+            message.ends_with(&format!("device has {allocations} free{less}")),
             "{message}"
         );
         assert_eq!(
