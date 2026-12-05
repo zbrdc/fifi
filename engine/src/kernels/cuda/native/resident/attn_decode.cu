@@ -289,10 +289,12 @@ __global__ void __launch_bounds__(256, G == 8 ? 2 : 1) attn_part_k(Args a) {
             constexpr int SEG = 32 / HPW;    // lanes per head
             const int head2 = warp * HPW + lane / SEG;
             const float sc = lane < nvalid ? s_sc[head2][lane] : -INFINITY;
-            float m_new = m_run;
+            float m_new = fmaxf(m_run, sc);
 #pragma unroll
             for (int o = SEG / 2; o > 0; o >>= 1) {
-                m_new = fmaxf(m_new, __shfl_xor_sync(0xffffffffu, sc, o));
+                // The running maximum is shuffled, not the score: a lane's score alone would
+                // cover only its own value and its five partners.
+                m_new = fmaxf(m_new, __shfl_xor_sync(0xffffffffu, m_new, o));
             }
             const float p = lane < nvalid ? expf(sc - m_new) : 0.f;
             const float corr = expf(m_run - m_new);
