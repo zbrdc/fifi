@@ -35,6 +35,8 @@ enginesrv --check-config [--config] <path>
 
 ## The support bundle
 
+From the repository root, for example:
+
 ```bash
 enginesrv doctor --bundle fifi-bundle.json --config engine/config/qwen36-cuda-3090-kv8-prefix.json
 ```

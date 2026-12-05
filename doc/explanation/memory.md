@@ -15,7 +15,7 @@ An engine needs room for:
 - **The KV cache.** Attention keys and values up to the context limit (or sliding-window width on local attention layers, and compressed 576-value latent rows on MLA models such as Raon-1).
 - **Recurrent and convolutional state.** Qwen3.6 mixes full attention with recurrent DeltaNet layers (`65,863,680` bytes per session regardless of context length). Raon-1, Nemotron 3.5, and Inkling 2 carry fixed-size DeltaNet, Mamba, or 4-tap short-convolution states.
 - **Working buffers** for chunked prompt processing and token decoding.
-- **Saved prefixes and parked sessions** when [prefix reuse](prefix-reuse.md) or pressure-aware session parking is active.
+- **Saved prefixes and parked sessions** when prefix reuse or pressure-aware session parking is active.
 
 ## Qwen3.6 KV cache
 

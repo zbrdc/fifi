@@ -92,7 +92,7 @@ Prerequisites on Linux:
    | `qwen36-cuda-3090-kv8-prefix-262k.json` | 262,144 | Full 256K ceiling (use `UD-IQ4_XS` / `UD-IQ3_XXS` alongside a desktop GUI, or a headless 24 GB card). |
    | `qwen36-rtx3090-24gb-fp16kv.json` | 98,304 | 16-bit FP16 KV cache on specialist `QwenResidentStep` (port `18795`). |
 
-   See [next-token divergence vs llama.cpp](../explanation/kld-vs-llamacpp.md) and [Benchmarks](../explanation/benchmarks.md#choosing-a-qwen36-quantization-on-24-gb) for Q8 vs FP16 and quantization comparisons.
+   See [Benchmarks](../explanation/benchmarks.md#choosing-a-qwen36-quantization-on-24-gb) for quantization comparisons.
 
 5. Update `model_dir` and `tokenizer_dir` in your chosen profile, then start the server:
 
@@ -106,7 +106,7 @@ To verify the GGUF SHA-256 digest at load, set `Q36_VERIFY_GGUF_SHA256=1` or `qw
 ## Conversation prefix reuse
 
 All shipped CUDA profiles enable `"prefix_reuse": true` (and default-on NVMe `kv_cache` spill plus Ampere+ idle-session parking).
-On Apple Silicon MLX, omitting `prefix_reuse` auto-enables reuse when host memory fits; the shipped `qwen36-mac-studio-36gb.json` sets `"prefix_reuse": false` explicitly to keep `session_cap_bytes` at `4 GiB`. To enable reuse at `262,144` tokens on MLX, set `"prefix_reuse": true` and raise `session_cap_bytes` to at least `5770117120`. On native Metal, `"prefix_reuse": true` checkpoints Q8 KV and DeltaNet state within Metal's remaining working-set budget. See [How conversation reuse works](../explanation/prefix-reuse.md).
+On Apple Silicon MLX, omitting `prefix_reuse` auto-enables reuse when host memory fits; the shipped `qwen36-mac-studio-36gb.json` sets `"prefix_reuse": false` explicitly to keep `session_cap_bytes` at `4 GiB`. To enable reuse at `262,144` tokens on MLX, set `"prefix_reuse": true` and raise `session_cap_bytes` to at least `5770117120`. On native Metal, `"prefix_reuse": true` checkpoints Q8 KV and DeltaNet state within Metal's remaining working-set budget. Reuse is an optimization; clients still need to send conversation history with each request.
 
 ## Troubleshooting startup refusals
 
