@@ -1654,6 +1654,55 @@ mod tests {
             );
         }
 
+        /// The step's admission rate and the routed-expert context budget charge one position of
+        /// Qwen4 the same bytes. Two independent codes decide what a cached position costs — the
+        /// step plan the shared execution allocates against, and `KvGeometry` the Flash-Next
+        /// context plan and `TierPlan` divide the card and the host with — so a change to either
+        /// side that the other does not follow is a divergence, not a tuning difference.
+        #[test]
+        fn the_step_rate_and_the_context_budget_charge_one_qwen4_position_the_same() {
+            use crate::family::mem::moe_context::KvGeometry;
+
+            let recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            let map = qwen4_whole(&recipe);
+            let layers = recipe.layers(&map).unwrap();
+            let g = QWEN4_35B_A3B.indexer.expect("the descriptor's indexer");
+            let linear = QWEN4_35B_A3B.linear.expect("DeltaNet geometry");
+            let conv_dim = 2 * linear.key_heads * linear.key_head_dim
+                + linear.value_heads * linear.value_head_dim;
+            let record =
+                (linear.value_heads * linear.key_head_dim * linear.value_head_dim) as usize;
+            let plan = StepPlanSpec::with_geometry(
+                "qwen4",
+                30,
+                (conv_dim * (linear.conv_kernel - 1)) as usize,
+                record,
+                10,
+                QWEN4_35B_A3B.heads_q as usize,
+                QWEN4_35B_A3B.heads_kv as usize,
+                QWEN4_35B_A3B.head_dim as usize,
+                false,
+                (64, [11, 11, 10, 0], QWEN4_35B_A3B.rope_theta, 1.0, 262_144),
+            )
+            .with_layers_of(&layers)
+            .expect("the recipe's sparse visits set the plan's indexer");
+
+            let geometry = KvGeometry {
+                cached_layers: 10,
+                heads_kv: QWEN4_35B_A3B.heads_kv,
+                head_dim: QWEN4_35B_A3B.head_dim,
+                idx_dim: u64::from(g.head_dim),
+                ratio: u64::from(g.ratio),
+            };
+            assert_eq!(
+                step_bytes_per_position(&plan).expect("the step's rate"),
+                geometry
+                    .position_bytes(crate::family::mem::moe_context::KvFormat::F16)
+                    .expect("the context budget's rate"),
+                "one Qwen4 position costs what the step allocates and what the context plan divides"
+            );
+        }
+
         /// A plan whose visits disagree — one dense attention visit among sparse ones, or two
         /// indexer geometries — is refused by name rather than given a plausible-looking plane.
         #[test]
