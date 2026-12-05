@@ -1467,6 +1467,34 @@ mod tests {
         }
     }
 
+    /// One named engine keeps one identity for its life and a later naming returns the first
+    /// record; an engine started after the first is dropped gets a new identity.
+    #[tokio::test]
+    async fn a_named_engine_keeps_one_identity_and_a_later_engine_gets_another() {
+        let first = testkit::engine(Vec::new());
+        let named = first.handle().name_instance("e1");
+        let again = first.handle().name_instance("e2");
+        assert_eq!(again.instance_id, named.instance_id);
+        assert_eq!(again.configured_id, "e1");
+        assert_eq!(again.sequence, named.sequence);
+        let on = crate::family::engine_identity::EngineIdentity::Enabled.on();
+        assert_eq!(first.handle().instance().is_some(), on);
+        drop(first);
+        let second = testkit::engine(Vec::new());
+        let later = second.handle().name_instance("e1");
+        assert_ne!(later.instance_id, named.instance_id);
+        assert!(later.sequence > named.sequence);
+    }
+
+    /// The on-path of the two engine lists' production callers, in a child process with the
+    /// switch on so no other test's reading of it races.
+    #[test]
+    fn the_instance_rows_are_named_with_the_switch_on() {
+        crate::family::engine_identity::run_test_with_the_switch_on(
+            "engine_rows_name_distinct_instances_exactly_when_the_switch_is_on",
+        );
+    }
+
     #[tokio::test]
     async fn engines_list_carries_the_refusal_of_a_failed_engine() {
         let broken = testkit::failing_engine();

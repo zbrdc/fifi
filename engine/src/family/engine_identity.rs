@@ -75,6 +75,22 @@ fn process_nonce() -> [u8; 32] {
     })
 }
 
+/// This test binary, one named test, with `FIFI_ENGINE_IDENTITY=1`: the on-path of the
+/// production callers without an environment change racing the tests that read the switch.
+#[cfg(test)]
+pub(crate) fn run_test_with_the_switch_on(test: &str) {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([test, "--test-threads=1"])
+        .env("FIFI_ENGINE_IDENTITY", "1")
+        .output()
+        .expect("run the test binary");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{test}: {text}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +112,47 @@ mod tests {
         assert_eq!(first.instance_id.len(), 64);
         assert!(second.sequence > first.sequence);
         assert_ne!(first.instance_id, second.instance_id);
+    }
+
+    /// The child half of the cross-process test: prints one instance id and does nothing else.
+    #[test]
+    fn a_child_process_prints_the_instance_id_of_one_configured_id() {
+        let Some(configured) = std::env::var_os("FIFI_TEST_MINT_CONFIGURED") else {
+            return;
+        };
+        let instance = mint(&configured.to_string_lossy());
+        println!(
+            "fifi-test-instance {} {}",
+            instance.configured_id, instance.instance_id
+        );
+    }
+
+    /// Two processes mint the same configured id: the ids differ, each a full SHA-256 hex.
+    #[test]
+    fn two_processes_mint_different_instance_ids_for_one_configured_id() {
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "a_child_process_prints_the_instance_id_of_one_configured_id",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("FIFI_TEST_MINT_CONFIGURED", "chat")
+                .output()
+                .expect("run the test binary");
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            assert!(output.status.success(), "{text}");
+            let line = text
+                .lines()
+                .find_map(|line| line.strip_prefix("fifi-test-instance "))
+                .expect("the child's line");
+            let (configured, id) = line.split_once(' ').expect("configured id and instance id");
+            assert_eq!(configured, "chat");
+            assert_eq!(id.len(), 64);
+            assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+            ids.push(id.to_string());
+        }
+        assert_ne!(ids[0], ids[1]);
     }
 }

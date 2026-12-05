@@ -1464,6 +1464,65 @@ mod tests {
         assert_eq!(state.session_binding("s1"), None);
     }
 
+    /// The front's row for a supervised worker carries the worker's own instance identity, read
+    /// by the production health poll from the worker's engine row.
+    #[tokio::test]
+    async fn the_front_reports_the_workers_own_instance_identity() {
+        let engine = testkit::engine(testkit::script("unused"));
+        testkit::wait_for_state(&engine.handle(), crate::sched::worker::EngineState::Ready);
+        let entry = testkit::entry("worker-engine", "fake-model", &engine, 128);
+        let own = entry.handle.name_instance(&entry.id).instance_id;
+        let worker_app = router(Arc::new(AppState::new(WORKER_KEY, vec![entry])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind worker port");
+        let addr = listener.local_addr().expect("worker address").to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, worker_app).await;
+        });
+        let state = front_with_worker(&addr);
+        let worker = state
+            .workers()
+            .workers
+            .lock()
+            .unwrap_or_else(poison)
+            .get("w1")
+            .cloned()
+            .expect("the inserted worker");
+        let url = format!("http://{addr}/v1/engines");
+        let observed = tokio::task::spawn_blocking(move || {
+            observe(
+                &url,
+                WORKER_KEY,
+                worker.as_ref(),
+                &Mutex::new(Vec::new()),
+            )
+        })
+        .await
+        .expect("the health poll");
+        assert!(observed);
+        let (status, _headers, bytes) = testkit::send(
+            &router(Arc::clone(&state)),
+            testkit::get("/v1/engines", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let row = testkit::json_of(&bytes)["engines"][0].clone();
+        if crate::family::engine_identity::EngineIdentity::Enabled.on() {
+            assert_eq!(row["instance_id"].as_str(), Some(own.as_str()), "{row}");
+        } else {
+            assert!(row["instance_id"].is_null(), "{row}");
+        }
+    }
+
+    /// The same path with the switch on, in a child process so no other test's reading races.
+    #[test]
+    fn the_front_reports_the_workers_instance_with_the_switch_on() {
+        crate::family::engine_identity::run_test_with_the_switch_on(
+            "the_front_reports_the_workers_own_instance_identity",
+        );
+    }
+
     /// Starts a tiny loopback stub that answers every POST with a fixed status,
     /// optional `Retry-After` header, and JSON body so proxy error forwarding can
     /// be verified independently of worker business logic.
