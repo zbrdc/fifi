@@ -124,6 +124,9 @@ fn load_card_step(
     let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
     let t_ctx = Instant::now();
     let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
+    // The sampler's poller reads only while a context is bound; this binding ends with the
+    // function, before the context changes hands.
+    let sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
     let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
     let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
@@ -237,6 +240,7 @@ fn load_card_step(
             })
         );
     }
+    drop(sampler_binding);
     Ok((ctx, gguf, model, step))
 }
 
@@ -320,7 +324,7 @@ pub(crate) fn start_with_sessions(
     if let Some(seqs) = pooled_seqs {
         return spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
             let began = Instant::now();
-            let (_ctx, gguf, model, step) = load_card_step(
+            let (ctx, gguf, model, step) = load_card_step(
                 &file,
                 limits,
                 effective_trained,
@@ -331,6 +335,8 @@ pub(crate) fn start_with_sessions(
                 &mut guard,
                 geometry,
             )?;
+            // Bound again for the rest of the load: the closure ends before serving begins.
+            let _sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
             crate::family::mem::alloc_sampler::sample("q36_card_step");
             let rows = step.cache_rows();
             let funded = step.funded_sessions().unwrap_or(seqs);
