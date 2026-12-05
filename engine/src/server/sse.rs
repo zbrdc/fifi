@@ -965,7 +965,8 @@ mod tests {
         fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
             let emitted = self.running.fed;
             self.running.fed += 1;
-            let mut row = vec![0.0; 260];
+            // 258 is the fixture tokenizer's vocabulary; a wider row samples ids it cannot decode.
+            let mut row = vec![0.0; 258];
             let pick = if emitted % 3 == 2 {
                 testkit::EOS as usize
             } else {
@@ -1008,7 +1009,7 @@ mod tests {
         ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
             let limits = crate::family::session::Limits {
                 eos: &[testkit::EOS],
-                sampler_vocab: 260,
+                sampler_vocab: 258,
                 context_limit: self.running.cells,
             };
             st.decode(self, generation, &limits)
