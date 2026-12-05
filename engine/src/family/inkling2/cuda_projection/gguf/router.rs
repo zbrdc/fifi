@@ -326,6 +326,7 @@ impl GgufCuda {
                 static USED: Once = Once::new();
                 USED.call_once(|| eprintln!("Inkling CUDA used chained MLP experts"));
             }
+            #[cfg(test)]
             self.trace_device_route(work, route.layer, output.is_some());
             return Ok(output);
         }
@@ -333,22 +334,21 @@ impl GgufCuda {
             .step
             .run_routed_layer(&self.context, route.input, &bias, enqueue)
             .map(Some);
+        #[cfg(test)]
         self.trace_device_route(work, route.layer, output.is_ok());
         output
     }
 
     /// Feeds the numerical trace of test builds (`FIFI_NUMERICAL_TRACE_DEVICE_ROUTES`) with the
     /// router logits and selected ids of the routed layer that just completed.
+    #[cfg(test)]
     fn trace_device_route(&self, work: &RouteScratch, layer: u32, ran: bool) {
-        #[cfg(test)]
         if ran && device_routes_on() {
             let (logits, ids) = work
                 .read_back(&self.context)
                 .expect("CUDA route scratch read-back");
             DEVICE_ROUTE.with_borrow_mut(|slot| *slot = Some((layer, logits, ids)));
         }
-        #[cfg(not(test))]
-        let _ = (work, layer, ran);
     }
 
     /// The same read-back for a resident decode visit, whose MLP half is enqueue-only and
