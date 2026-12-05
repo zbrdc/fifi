@@ -382,7 +382,8 @@ pub(crate) struct Raon1Device {
     active_graph_generation: u64,
     /// Monotonic generation bumped whenever `expert_store` compacts or restores any bank.
     expert_generation: u64,
-    ctx: CudaContext,
+    /// Boxed so the address the allocation sampler binds stays valid for this device's life.
+    ctx: Box<CudaContext>,
     stream: DeviceStream,
     /// Shared lazily allocated 16 MiB double-buffered pinned host stage, copy stream, and fence.
     stage_owner: AsyncStageOwner,
@@ -432,6 +433,13 @@ pub(crate) struct Raon1Device {
     /// True when hardware and actual post-weight VRAM admission qualify Raon-1 for scoped
     /// automatic `Pooled + Auto + R5` defaults without reducing the single-session ceiling.
     auto_park_qualified: bool,
+}
+
+impl Drop for Raon1Device {
+    fn drop(&mut self) {
+        // Runs before the fields drop, so the sampler never keeps this context's address.
+        crate::family::mem::alloc_sampler::unbind_context(&self.ctx);
+    }
 }
 
 /// Session-pooling load mode requested by the Raon-1 serving entry.
@@ -496,7 +504,7 @@ impl Raon1Device {
         let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
         let vocab = spec.vocab as usize;
         let t_ctx = std::time::Instant::now();
-        let ctx = CudaContext::with_admission(&served_admission())?;
+        let ctx = Box::new(CudaContext::with_admission(&served_admission())?);
         crate::family::mem::alloc_sampler::bind_context(&ctx);
         crate::family::mem::alloc_sampler::sample("raon1_context");
         let stream = ctx.stream()?;

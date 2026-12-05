@@ -123,14 +123,18 @@ fn context_memory_info() -> Option<(usize, usize)> {
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: `bind_context` is called with a context that outlives the sampler; the pointer
-    // is cleared by `unbind_context` before that context is dropped.
+    // SAFETY: `bind_context` receives a context at a stable address, boxed by its owner, and
+    // the owner clears the binding in its `Drop`, before the context is dropped.
     let info = unsafe { (*ptr).memory_info() }.ok()?;
     Some((info.free, info.total))
 }
 
-/// Binds the context whose `memory_info` supplies `free_ctx` and `idle`. The context must
-/// outlive the sampler, or [`unbind_context`] must be called before it is dropped.
+/// Binds the context whose `memory_info` supplies `free_ctx` and `idle`. `ctx` must sit at a
+/// stable address until its owner calls [`unbind_context`] from its `Drop`; a local that is
+/// returned by value leaves a dangling address here.
+///
+/// shortcut: one bound context, the latest bound; a per-engine table when two engines are
+/// sampled in one process.
 pub(crate) fn bind_context(ctx: &CudaContext) {
     if !enabled() {
         return;
@@ -138,12 +142,20 @@ pub(crate) fn bind_context(ctx: &CudaContext) {
     CONTEXT.store(std::ptr::from_ref(ctx).cast_mut(), Ordering::Release);
 }
 
-/// Clears a bound context before it is dropped.
-pub(crate) fn unbind_context() {
-    if !enabled() {
-        return;
-    }
-    CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
+/// Clears the binding when it is `ctx`'s; an owner calls it before `ctx` is dropped. A binding
+/// that another engine's context replaced is left alone.
+pub(crate) fn unbind_context(ctx: &CudaContext) {
+    clear_if_bound(&CONTEXT, std::ptr::from_ref(ctx).cast_mut());
+}
+
+fn clear_if_bound(slot: &AtomicPtr<CudaContext>, ptr: *mut CudaContext) -> bool {
+    slot.compare_exchange(
+        ptr,
+        std::ptr::null_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    )
+    .is_ok()
 }
 
 /// Records one sample at `stage`.
@@ -235,7 +247,9 @@ fn start_poller() {
                 let Some(sampler) = sampler() else {
                     return;
                 };
-                let Some((free, total)) = raw_memory_info() else {
+                // The bound context's query serializes with the engine's dispatches and refuses
+                // inside a graph capture window; the raw query does neither.
+                let Some((free, total)) = context_memory_info() else {
                     continue;
                 };
                 let used = total.saturating_sub(free) as u64;
@@ -393,5 +407,17 @@ mod tests {
         phase("ignored");
         sample_once("ignored");
         phase_once("ignored");
+    }
+
+    #[test]
+    fn unbind_clears_only_the_owners_binding() {
+        let owner = 1u8;
+        let other = 2u8;
+        let address = |value: &u8| std::ptr::from_ref(value).cast::<CudaContext>().cast_mut();
+        let slot = AtomicPtr::new(address(&owner));
+        assert!(!clear_if_bound(&slot, address(&other)));
+        assert_eq!(slot.load(Ordering::Acquire), address(&owner));
+        assert!(clear_if_bound(&slot, address(&owner)));
+        assert!(slot.load(Ordering::Acquire).is_null());
     }
 }
