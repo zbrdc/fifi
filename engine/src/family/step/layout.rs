@@ -521,6 +521,13 @@ impl QsaIndexerSpec {
         }
     }
 
+    /// The blocks one token's selection keeps: the budget in blocks, at most the cache's blocks.
+    /// A context shorter than the budget completes fewer blocks, and the selection kernel takes a
+    /// budget of at most the cache's blocks, so both paths make the same selection.
+    pub(crate) fn budget_blocks(self, budget: usize, positions: usize) -> usize {
+        (budget / self.ratio as usize).min(self.cap_blocks(positions))
+    }
+
     /// The planned decision a sparse visit embodies, in the shared [`PlanDecision`] row that the
     /// capability preflight renders and the execution profile carries. The row is the reason a
     /// plan prices pooled keys at all: without it a reader cannot tell an indexer-scored visit
@@ -3335,6 +3342,17 @@ mod tests {
         let expected_at_4097 =
             117_669_888 + (368_640 + 12 * 2_048) + 12 * (2 * 4_097 * 2 * 256 * 2 + 1_025 * 128 * 4);
         assert_eq!(shape.bytes(4_097).unwrap(), expected_at_4097);
+    }
+
+    #[test]
+    fn qsa_indexer_selection_budget_is_the_budget_in_blocks_capped_by_the_cache() {
+        let indexer = QsaIndexerSpec::new(4, 128).unwrap();
+        // A short context completes fewer blocks than the budget; the kernel takes at most the
+        // cache's blocks.
+        assert_eq!(indexer.budget_blocks(512, 40), 10);
+        // A long context is limited by the budget, not by the cache.
+        assert_eq!(indexer.budget_blocks(512, 4_096), 128);
+        assert_eq!(indexer.budget_blocks(0, 4_096), 0);
     }
 
     #[test]

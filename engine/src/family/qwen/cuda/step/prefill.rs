@@ -82,8 +82,7 @@ pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<Ind
         let spec = QsaIndexerSpec::new(indexer.geometry.ratio, indexer.geometry.head_dim)
             .expect("the sparse visit's geometry was admitted at the load");
         let cap_blocks = spec.cap_blocks(cache_rows);
-        let budget_blocks =
-            (indexer.geometry.budget as usize / spec.ratio as usize).min(cap_blocks);
+        let budget_blocks = spec.budget_blocks(indexer.geometry.budget as usize, cache_rows);
         let dims = IndexerScratch {
             heads: indexer.geometry.heads as usize,
             dim: indexer.geometry.head_dim as usize,
