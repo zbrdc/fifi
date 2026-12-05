@@ -74,11 +74,10 @@ fn feed_head(model: &mut CpuForward, head: &[u32], _mode: &str, _device: bool) {
     }
 }
 
-fn write_rows(path: &Path, rows: &[Vec<f32>]) {
+fn write_rows(path: &Path, rows: &[impl AsRef<[f32]>]) {
     let bytes: Vec<u8> = rows
         .iter()
-        .flatten()
-        .flat_map(|value| value.to_le_bytes())
+        .flat_map(|row| row.as_ref().iter().flat_map(|value| value.to_le_bytes()))
         .collect();
     fs::write(path, bytes).unwrap();
 }
@@ -117,8 +116,22 @@ fn numerical_trace() {
     let device = enable_device(&mut model);
     let visits = model.state.len();
     assert!(visits > 0, "the model keeps a state per visit");
+    // Taps keep the residual stream entering every visit and the final hidden state. A device-only
+    // resident token admits no taps, so a tapped arm runs the host-orchestrated visits instead.
+    let slots: Vec<usize> = model
+        .visits
+        .iter()
+        .map(|visit| visit.state_slot as usize)
+        .collect();
+    assert!(
+        slots.iter().enumerate().all(|(index, slot)| index == *slot),
+        "the visits own dense state slots"
+    );
+    model.taps = (0..=visits).collect();
+    let hidden = model.hidden();
     let (head, _) = tokens.split_at(prefix - 1);
     feed_head(&mut model, head, &mode, device);
+    model.features.clear();
 
     // `ids` grows by the greedy picks when the path generates its own continuation; every
     // row's logits are kept for the positions from the prefix's last token on.
@@ -151,6 +164,15 @@ fn numerical_trace() {
 
     // A device arm keeps its K/V rows in the device ring; one readback after the last token
     // gives every visit's rows without touching what the run computed.
+    assert!(
+        model.features.len() == rows.len()
+            && model
+                .features
+                .iter()
+                .all(|row| row.len() == (visits + 1) * hidden),
+        "every emitted position carries its taps"
+    );
+    let residual: Vec<&[f32]> = model.features.iter().map(|row| row.as_ref()).collect();
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     if device {
         model.materialize_resident().unwrap();
@@ -171,6 +193,7 @@ fn numerical_trace() {
     assert!(rows.iter().all(|row| row.len() == vocab));
     let output = Path::new(&output);
     write_rows(&output.with_extension("logits"), &rows);
+    write_rows(&output.with_extension("residual"), &residual);
     let switches: std::collections::BTreeMap<String, String> = env::vars()
         .filter(|(name, _)| name.starts_with("FIFI_"))
         .collect();
@@ -184,6 +207,10 @@ fn numerical_trace() {
         "generated": generated,
         "emitted_from": prefix - 1,
         "positions": rows.len(),
+        // Per emitted position, oldest tap first: the residual entering each visit, then the
+        // final hidden state; `residual_hidden` values per tap.
+        "residual_hidden": hidden,
+        "residual_taps": visits + 1,
         "argmax": rows.iter().map(|row| argmax(row)).collect::<Vec<_>>(),
         "fingerprints": fingerprints
             .iter()
@@ -203,9 +230,10 @@ fn numerical_trace() {
     )
     .unwrap();
     eprintln!(
-        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back",
+        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back, {} residual taps of width {hidden}",
         rows.len(),
         generated.len(),
-        visit_rows.iter().map(|(_, rows)| rows.len()).sum::<usize>()
+        visit_rows.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+        residual.len()
     );
 }
