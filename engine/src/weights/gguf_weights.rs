@@ -84,6 +84,7 @@ pub(crate) struct TensorSpan {
 )]
 impl TensorSpan {
     /// The span of a whole tensor of `len` stored bytes.
+    #[cfg(test)]
     pub(crate) fn whole(name: impl Into<String>, len: u64) -> Self {
         Self {
             name: name.into(),
