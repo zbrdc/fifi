@@ -113,6 +113,8 @@ ExecutionProfile
 
 **Reserved axes.** `PlanScope::Topology` covers a multi-card placement; the device list enters the profile digest, and (A) only when a reduction crosses cards. `depth_batch` (rows carried across depth passes) is a reserved decision name; it is `Tolerance` until proven.
 
+**Rule B4 — host-memory-only rows are outside the profile digest.** A decision row that declares no device bytes (`vram_bytes` `None` or `0`), no numerics (`Informational`) and no tuning cost (`tuning_ms` `None`) changes where host memory or disk is used, never what the device computes or which tokens come out. Such a row is listed in `decisions` and left out of the digest, so a host-memory switch does not change the fingerprint. The digest of `4cc0cac85a` hashes the whole `decisions` vector, which is empty today; the filter lands with the slice that first fills it. `FIFI_KVQ_DERIVED_STATE` is the first such row (§13).
+
 ## 5. (C) Request receipt
 
 ```text
@@ -138,9 +140,9 @@ Each term is `null` until the subsystem that fills it exists; the contract reser
 | `recurrence` | `RecurrenceDescriptor` as it stands (passes, core, adapter digest) | the looped-depth lane |
 | `adapter` | `{ digest, kind }` of real adapter tensors; `null` for every load today, because `CausalNamespaceSpec.adapter_digest` hashes the chat template and generation config, not weights | a future adapter loader |
 | `speculation` | `{ mode, drafter, max_rows, window_rows, verify_numerics }` | R2 |
-| `kvq` | `{ codec, version }` | the KVQ lane |
+| `kvq` | `{ codec, version, config_digest, pages_digest }`; `pages_digest` is `null` until a kernel reads a page | the KVQ lane |
 | `handoff` | `{ peer_engine, peer_identity_digest, protocol }` | the collaborative-inference lane |
-| `restoration` | `{ source: prefix\|kv_disk\|park\|checkpoint, source_identity_digest, matched, reason }` | this lane, per request |
+| `restoration` | `{ source: prefix\|kv_disk\|park\|checkpoint, tier, source_identity_digest, matched, reason }`; `tier` names the Honeycomb block tier that served a park restore (warm device, RAM, NVMe) and is `null` for the other sources | this lane, per request |
 | `topology` | `{ ranks: [DeviceRef], reduction }` | a future distributed slice |
 
 ## 6. `PlanDecision` typed extension
@@ -171,28 +173,46 @@ pub struct PlanDecision {
 
 ## 7. Kernel-variant record (shared with the MiniCPM5 lane)
 
-The decision `attn_decode.geometry` is which form runs for a shape class; it stays in the shared kernel and is static today (`source = Verdict`). Measured selection between the forms of one shape class belongs to this lane (R5). The record is the evidence a decision cites:
+The decision `attn_decode.geometry` is which form runs for a shape class; it stays in the shared kernel and is static today (`source = Verdict`). Measured selection between the forms of one shape class belongs to this lane (§12). The record is the evidence a decision cites. Schema `v2` adds the operation, the typed KV format, the measurement conditions, the numerical qualification provenance and the resource costs:
 
 ```json
 {
-  "schema": "fifi.kernel-variant-record.v1",
+  "schema": "fifi.kernel-variant-record.v2",
   "decision": "attn_decode.geometry",
+  "operation": { "vocab": "fifi.capability-matrix.v1", "id": "decode", "backend": "cuda" },
   "variant": { "kernel": "attn_decode", "template_args": { "D": 128, "G": 16 }, "dispatch": "single-group" },
   "shape_class": { "model": "minicpm5", "q_heads": 32, "kv_heads": 2, "head_dim": 128,
-                   "kv_format": "fp16", "ctx_bucket": 4096 },
+                   "kv_format": { "vocab": "fifi.kv-format.v1", "variant": "F16" },
+                   "kv_format_label": "fp16",
+                   "compress_ratio": 1, "indexer_compress_ratio": 0,
+                   "ctx_bucket": 4096 },
+  "conditions": {
+    "visit": { "pass": 1, "passes": 1, "core": [0, 0] },
+    "depth_batch": { "primary": true, "extra_roles": 0, "bank_blocks": 0 },
+    "expert_residency": { "tier": "card", "mode": "decode_adaptive_cache" },
+    "topology": { "ranks": 1, "memory": "discrete", "pcie_link": [0, 0] },
+    "rows": 1, "positions": 1, "block_tokens": 128,
+    "clock": "locked", "warmup_launches": 0
+  },
   "device": { "uuid": "...", "cc": "8.6", "sm_count": 82, "driver": "...", "cuda_runtime": "..." },
   "build": { "commit": "...", "dirty": false },
   "measured": { "registers": 0, "reg_spill_bytes": 0, "occupancy_blocks": 0, "dram_bytes_per_token": 0,
                 "us_per_launch": 0.0, "repeats": 0, "spread_pct": 0.0 },
-  "numerics": { "class": "BitIdentical", "reference": "split-head-group", "bound": null },
-  "vram_bytes": 0
+  "numerics": { "class": "BitIdentical", "reference": "split-head-group", "bound": null,
+                "qualification": { "receipt": "qual/...", "commit": "...", "gate": "exact-tip-gates", "date": "..." } },
+  "resources": { "device": { "tensors": 0, "kv_cache": 0, "work": 0, "headroom": 0 },
+                 "host_bytes": 0, "disk_bytes": 0 }
 }
 ```
 
-- `shape_class` carries no live batch size and no position. `numerics.reference` names the alternative it was compared against; `bound` is the tolerance when the class is `Tolerance`.
-- `variant.dispatch` names the form (`single-group`, `split-head-group`). `shape_class.kv_format` is an open vocabulary naming what the measured path reads. `measured.reg_spill_bytes` is register spill, because in fifi `spill_bytes` is KV rows spilled to NVMe (`family/session_park.rs:4097`). `measured.us_per_launch` is one launch of the variant on one layer for one token, never a model-level figure.
-- Until R1 lands, a record is a file in the measuring lane's qualification receipts, in the `run_identity` shape the Flint gate already validates. After R1 it is cited by a `PlanDecision` with `source = Measured`.
-- **Coordination state**: the MiniCPM5 lane answered on 2026-12-04 (`01a242f6-7273-774a-a554-bbeb862162a2`): no field-name conflict with anything it has written, and it fixes no record type in code before this answer. Four changes from that answer are in the record above: `kv_format` is an open vocabulary (its resident decode reads the `fp16` cache that `attn_prep` writes; `int8-g32` is the chunked-prefill handoff), `spill_bytes` became `reg_spill_bytes`, `us_per_step` became `us_per_launch`, and `dispatch` names the form. Its records stay in its qualification receipts until R5 cites them from a `PlanDecision` with `source = Measured`.
+- **Versioned identifiers.** `schema` versions the record; a reader refuses an id it does not know. `operation.vocab` and `shape_class.kv_format.vocab` version the vocabularies the record cites, so a later change to either enum leaves older records interpretable. `decision` stays the kernel decision name.
+- **Authoritative vocabularies.** `operation.id` is one of the twelve capability ids of `scripts/arch_matrix.json` (`decode`, `prefill`, `experts`, `kv`, `kvdisk`, `prefix`, `memory`, `sampling`, `batching`, `loading`, `tokenizer`, `quant`) and `operation.backend` one of `cpu`, `cuda`, `metal`, `mlx`. `shape_class.kv_format` is a variant of the shared `family/kv_format.rs` `KvFormat` (`F16`, `F32`, `Bf16`, `Int8 { group, scale_bytes }`, `Int4 { group, scale_bytes }`, `Affine8 { group, param_bytes }`) with its parameters; that module carries the byte arithmetic every family maps onto, so two records naming the same variant and parameters measured the same cache cost. `kv_format_label` keeps the measuring lane's own name (`fp16`, `int8-g32`) for traceability and is never the key. The remaining enums are named by their variants: `PlanNumerics` for `numerics.class`, `ResidencyTier` (`card`, `pinned`, `disk`) and `ResidencyMode` (`decode_adaptive_cache`, `prefill_whole_layer`) for `conditions.expert_residency`, `MemoryTopology` (`cpu_only`, `discrete`, `unified`) for `conditions.topology.memory`.
+- **Shape class and conditions.** `shape_class` is the scope the decision applies to: no live batch size and no position, and the arithmetic constants of the attention, `compress_ratio` and `indexer_compress_ratio` (Flash-Next's `attention.compress_ratios` and `indexer_compress_ratio`; `1` and `0` when the layer does not compress). `conditions` state the state the measurement ran under and are evidence, never scope keys: selection (§12) does not key on `rows`, `positions`, `visit.pass` or the residency tier unless the variant's shape class declares them. `conditions.visit` is `RecurrenceDescriptor` as it stands (`passes`, `core` as first and last layer inclusive); a launch on a later pass reads the previous pass's bank, so a record names the pass it measured. `conditions.depth_batch` describes the batched depth-attention mix of `family/step/depth.rs`: whether a primary `(query, out)` was present, how many `extra_roles`, how many `BankMix.blocks`; "batched depth-bank reads serve one row at a time" is the current limit, so `rows` is `1` for them. `conditions.block_tokens` is the cache's block alignment when the cache is block-addressed (Honeycomb's 128) and `null` otherwise. `conditions.clock` is `locked` or `unlocked`; `warmup_launches` is the number of launches discarded before the repeats. `conditions.topology` is one rank until a distributed slice exists; a multi-rank record states the reduction, because the result then depends on it.
+- **Numerical qualification provenance.** `numerics.qualification` says where the class came from: the path of the receipt in the measuring lane's qualification receipts, the commit that was qualified, the gate (`exact-tip-gates` and its arm) and the date. `numerics.reference` names the alternative compared against; `bound` is the tolerance when the class is `Tolerance`. A record without `qualification` is evidence and may not be cited by a decision.
+- **Resource costs.** `resources.device` uses the four `Demand` fields of `kernels/cuda/plan.rs` (`tensors`, `kv_cache`, `work`, `headroom`) that `admit` sums against free device bytes; a kernel variant normally declares `work` and `headroom` only. `host_bytes` is the figure a load would promise through `HostFacts`/`HostLedger`, `disk_bytes` the figure under `SharedDiskBudget`. The record reports figures and reserves nothing.
+- **Field notes.** `variant.dispatch` names the form (`single-group`, `split-head-group`). `measured.reg_spill_bytes` is register spill, because in fifi `spill_bytes` is KV rows spilled to NVMe (`family/session_park.rs:4097`). `measured.us_per_launch` is one launch of the variant on one layer for one token, never a model-level figure. `vram_bytes` of schema `v1` is replaced by `resources.device`, whose sum a `v1` reader can still show.
+- **Evidence location.** A record is a file in the measuring lane's qualification receipts, in the `run_identity` shape the Flint gate already validates. Nothing in production reads it; the receipts stay the evidence source until §12's consumer lands, and it reads them from local storage.
+- **Coordination state**: the MiniCPM5 lane answered on 2026-12-04 (`01a242f6-7273-774a-a554-bbeb862162a2`): no field-name conflict with anything it has written, and it fixes no record type in code before this answer. Four changes from that answer are in the record above: `kv_format` is an open vocabulary (its resident decode reads the `fp16` cache that `attn_prep` writes; `int8-g32` is the chunked-prefill handoff), `spill_bytes` became `reg_spill_bytes`, `us_per_step` became `us_per_launch`, and `dispatch` names the form. Its records stay in its qualification receipts until §12's consumer cites them from a `PlanDecision` with `source = Measured`. Schema `v2` (2026-12-05) changes `kv_format` from an open string to the shared `KvFormat` vocabulary with the lane's label beside it, and adds `operation`, `conditions`, `numerics.qualification` and `resources`; the lane is told of the change before it writes a record.
 
 ## 8. Compatibility matrix
 
@@ -268,3 +288,54 @@ Switch: `FIFI_EXECUTION_FINGERPRINT` through `switch_table!` (`family/switch_tab
 Tests (host): digest stability and sensitivity per field; rule A4's byte-identity test; `None` terms reproduce today's namespace; the three session-park builders derive the same `cache_config`; the terms digest changes when `numeric_switches()` changes; receipt telemetry never changes the identity digest; `PlanDecision` defaults and serde round trip; `/v1/system` and the header under the switch.
 
 Gates: `cargo check`, clippy, lib tests and fmt on the touched files through the shared build runner with the scratch target directory; token stream unchanged with the switch on and off.
+
+## 12. R5: measured variant selection through `PlanDecision`
+
+**Geometry dispatch stays where it is.** The shared kernel keeps its geometry dispatch (`attn_decode.geometry` is `source = Verdict` today) and no family gains a second dispatch path for it. R5 changes only which form of one shape class the kernel is asked to run; the kernel takes that form from a decision row and keeps every other dispatch rule.
+
+**The decision row.** One `PlanDecision` per decision name and shape class carries the selection:
+
+- `name` is the kernel decision (`attn_decode.geometry`), `scope = ShapeClass`, `fixed_at = Load`.
+- `chosen` is the form (`single-group`); `alternatives` are the other forms, each with its record's schema id and digest.
+- `source` is `Measured` when a qualified record chose it, `Verdict` when the kernel's static rule did, `Default` when no record applies.
+- `numerics` is the record's class (`BitIdentical`, `TokenIdentical`, `Tolerance` with its bound, `Informational`).
+- `vram_bytes` is `resources.device.work + headroom`; `tuning_ms` is the measured campaign's cost for the row.
+- `env` is `FIFI_KERNEL_VARIANT_SELECTION` when the override decided it.
+
+**The consumer.** The first production reader of a kernel-variant record:
+
+1. Reads records from the local receipts directory and refuses a schema id it does not know.
+2. Admits a record as a candidate only when its `device` (uuid, compute capability, sm count, driver, runtime) and `build` (commit, dirty) equal the process's `ExecutionProfile`, its `numerics.qualification` is present, its `numerics.class` is not `Unclassified`, and its matrix cell for (model, operation, backend) is either absent or `qualified`. A model the matrix does not list is admitted on the record's own provenance and the absence is reported.
+3. Among the candidates of one shape class picks the form with the lowest `us_per_launch` inside the spread limit; a tie keeps the kernel's static form.
+4. Refuses a candidate whose `resources.device` sum `kernels/cuda/plan.rs::admit` would not admit against free bytes.
+5. Emits the row with `source = Measured`, the chosen record's digest and the profile digest it was admitted under. A record that fails a step is not a candidate and is reported, so a miss is distinguishable from a store that was never asked.
+
+**Invalidation.** A record is bound to the device and build it names. A retune or a driver change makes it a non-candidate, the row falls back to `Verdict` and says so, and `Tolerance` rows are never re-tuned without an explicit invalidation decision.
+
+**Switch and promotion.** `FIFI_KERNEL_VARIANT_SELECTION` through `switch_table!`, default off; unset resolves through `qualified_default(hardware_profile, execution_path)`; `=0` keeps rollback. The promotion ledger row names the gates: one exact-tip battery on the exact tip, a device run that repeats the records' own measurements on the qualification host, and a check of the combined default-on configuration.
+
+## 13. Coordination with DerivedIdentity, Honeycomb canonical state and the resource contracts
+
+**KVQ `DerivedIdentity`.** The KVQ lane's S1 fits code pages over sealed 8,192-row chunks and reads none of them, so attention output is the exact state's with the switch on or off. For this lane:
+
+- `FIFI_KVQ_DERIVED_STATE` is a host-memory-only decision row (rule B4): `vram_bytes = 0`, `numerics = Informational`, `tuning_ms = None`. It is listed and not hashed, so the fingerprint is the same with the switch on and off.
+- `PreparedTerms.kvq` stays `null` while nothing reads a page. When S2's kernel reads pages, the codec configuration enters `config_digest` and the SHA-256 over the `DerivedIdentity` digests of the pages read enters `pages_digest`; that is the fingerprint's coverage of page identity and codec configuration that the lane requires.
+- `DerivedIdentity` stays a separate type. R1 references it by digest and does not extend `StateIdentity` (device geometry, no row content), `SketchPrefix` (session-private) or `ChunkId` (dormant blocks). One identity type for every derived artifact is Dan's decision; this design recommends keeping them separate.
+
+**Honeycomb canonical state.**
+
+- No identity field enters the canonical state: the `SnapshotShape`/`StateSnapshot` byte order, the `CausalNamespaceSpec` park namespaces and the block keys are unchanged by the switch, so a parked or spilled session restores bit-compatibly whatever the fingerprint says.
+- The receipt's `restoration` term gains `tier` for park restores, named from the Honeycomb block tier that served it (warm device, RAM, NVMe); `prefix`, `kv_disk` and `checkpoint` leave it `null`. R1c reports it from the park store's own restore-source record (`last_restore_source`, `family/session_park.rs:1276`).
+- The staged CoW KV8 pool and block table (`kernels/cuda/resident/gpu_kv_pool.rs`, `kv8_block_table.rs`) carry no identity term until they land.
+
+**Shared resource-management contracts.**
+
+- One authority per resource stays: `HostFacts`/`HostLedger` for host RAM, `ResidencyManager` for VRAM, `TierPlan` for expert tiers, `SharedDiskBudget` for disk, `ResourceCostEstimator`/`MemoryHeadroomInput` for cost prediction, and the CUDA `admit` for the device plan. A kernel-variant record and a `PlanDecision` report figures in those vocabularies and reserve nothing.
+- The record's `resources.device` is `Demand`. `MemoryHeadroomInput` (`capacity_bytes`, `committed_physical_bytes`, `reclaimable_bytes`, `transient_peak_bytes`, `active_sessions`) is the envelope a variant's `work` bytes are checked against when a transition asks for headroom.
+- A variant that changes host or disk figures goes through `HostFacts::admit_*` and `SharedDiskBudget`; there is no second check path.
+
+**Custody, storage and status.**
+
+- This design changes no engine file. R5's consumer will touch `family/plan_decision.rs`, `capability/tuning.rs` and one new module; the step files stay in the convergence lane's custody.
+- Records and the R5 registry are local artifacts: the lanes' qualification receipts on local disk. Nothing is fetched, and nothing is pushed to the GitHub origin.
+- Every switch named here (`FIFI_EXECUTION_FINGERPRINT`, `FIFI_KERNEL_VARIANT_SELECTION`) is experimental and default off.
