@@ -655,8 +655,7 @@ pub(crate) trait Device: Copy + 'static {
         n: usize,
         at: attend::At<'_, Self>,
         proj: Self::Range<'_>,
-        q_norm: Self::Range<'_>,
-        k_norm: Self::Range<'_>,
+        norms: Option<(Self::Range<'_>, Self::Range<'_>)>,
         inv_freq: Self::Range<'_>,
         query: Self::Range<'_>,
         part: &Self::Buffer,
@@ -2282,8 +2281,7 @@ impl Device for Cuda {
         n: usize,
         at: attend::At<'_, Cuda>,
         proj: DeviceRange<'_>,
-        q_norm: DeviceRange<'_>,
-        k_norm: DeviceRange<'_>,
+        norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
         inv_freq: DeviceRange<'_>,
         query: DeviceRange<'_>,
         part: &DeviceBuffer,
@@ -2311,8 +2309,8 @@ impl Device for Cuda {
                     }
                     if let Some((exec, p0)) = q8_cfg.dormant {
                         return exec.rotary_row(
-                            io, dims, cache, q8_cfg, ld, n, p0, proj, q_norm, k_norm, inv_freq,
-                            query, part, attended, pos, kv_len, status,
+                            io, dims, cache, q8_cfg, ld, n, p0, proj, norms, inv_freq, query, part,
+                            attended, pos, kv_len, status,
                         );
                     }
                     let code_bytes = cache_rows * hkv * hd;
@@ -2340,8 +2338,7 @@ impl Device for Cuda {
                             rope,
                             admit_pos: 0,
                             proj,
-                            q_norm,
-                            k_norm,
+                            norms,
                             k_rows,
                             v_rows,
                             q: query,
@@ -2416,8 +2413,7 @@ impl Device for Cuda {
                         rope,
                         admit_pos: 0,
                         proj,
-                        q_norm,
-                        k_norm,
+                        norms,
                         k_cache,
                         v_cache,
                         q: query,
@@ -2514,8 +2510,7 @@ impl Device for Cuda {
                                 },
                                 rope,
                                 proj,
-                                q_norm,
-                                k_norm,
+                                norms,
                                 q: query,
                                 mode: PrepChunkMode::RowsOut { k_rows, v_rows },
                                 status: None,
@@ -2571,8 +2566,7 @@ impl Device for Cuda {
                                 },
                                 rope,
                                 proj,
-                                q_norm,
-                                k_norm,
+                                norms,
                                 q: query,
                                 mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
                                 status: None,
@@ -3760,8 +3754,7 @@ impl Device for Metal {
         n: usize,
         at: attend::At<'_, Metal>,
         proj: MetalRange<'_>,
-        q_norm: MetalRange<'_>,
-        k_norm: MetalRange<'_>,
+        norms: Option<(MetalRange<'_>, MetalRange<'_>)>,
         inv_freq: MetalRange<'_>,
         query: MetalRange<'_>,
         part: &MetalBuffer,
@@ -3773,6 +3766,10 @@ impl Device for Metal {
                 io.family
             )));
         }
+        let (q_norm, k_norm) = match norms {
+            Some((q_norm, k_norm)) => (Some(q_norm), Some(k_norm)),
+            None => (None, None),
+        };
         let cache_rows = cache.rows;
         let (k_cache, v_cache) = (
             cache.k.range(0, cache.k.bytes())?,
@@ -3817,8 +3814,8 @@ impl Device for Metal {
                     shape: prep_shape,
                     rope,
                     proj,
-                    q_norm: Some(q_norm),
-                    k_norm: Some(k_norm),
+                    q_norm,
+                    k_norm,
                     inv_freq: Some(inv_freq),
                     k_cache,
                     v_cache,
@@ -3857,8 +3854,8 @@ impl Device for Metal {
                     rope,
                     p0,
                     proj,
-                    q_norm: Some(q_norm),
-                    k_norm: Some(k_norm),
+                    q_norm,
+                    k_norm,
                     inv_freq: Some(inv_freq),
                     k_cache,
                     v_cache,

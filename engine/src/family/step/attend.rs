@@ -35,8 +35,8 @@ impl Scoring {
                 "{}: an attention layer needs the attention widths",
                 map.family
             ))),
-            (Self::Rotary { stem, gate }, Some(dims)) => {
-                resolve(map, stem, dims, gate.is_some()).map(|_| ())
+            (Self::Rotary { stem, gate, norms }, Some(dims)) => {
+                resolve(map, stem, dims, gate.is_some(), *norms).map(|_| ())
             }
             // The widths differ per layer kind, so the layer resolves its tensors by name and
             // its step checks them when it runs.
@@ -49,7 +49,7 @@ impl Scoring {
                 },
                 _,
             ) => {
-                for name in without_value(tensors(stem), *shared_values) {
+                for name in without_value(tensors(stem, true), *shared_values) {
                     if name.ends_with("_norm.weight") {
                         map.raw(&name)?;
                     } else {
@@ -75,8 +75,8 @@ impl Scoring {
         dims: Option<Dims>,
     ) -> Result<(), EngError> {
         match (self, dims) {
-            (Self::Rotary { stem, gate }, Some(dims)) => {
-                resolve_on(map, stem, dims, gate.is_some()).map(|_| ())
+            (Self::Rotary { stem, gate, norms }, Some(dims)) => {
+                resolve_on(map, stem, dims, gate.is_some(), *norms).map(|_| ())
             }
             (Self::Rotary { .. }, None) => Err(EngError::BadRequest(format!(
                 "{}: an attention layer needs the attention widths",
@@ -93,8 +93,9 @@ pub(crate) struct Attend<'a, D: Device = DefaultDevice> {
     pub(crate) k: &'a D::Weight,
     pub(crate) v: &'a D::Weight,
     pub(crate) o: &'a D::Weight,
-    pub(crate) q_norm: D::Range<'a>,
-    pub(crate) k_norm: D::Range<'a>,
+    /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
+    /// heads are not normalized.
+    pub(crate) norms: Option<(D::Range<'a>, D::Range<'a>)>,
     pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_dim: usize,
@@ -181,8 +182,9 @@ impl Dims {
     }
 }
 
-/// The tensors of the attention layer of block `stem`, by name.
-pub(crate) fn tensors(stem: &str) -> impl Iterator<Item = String> + '_ {
+/// The tensors of the attention layer of block `stem`, by name: the four projections, and the
+/// two per-head norms of a layer whose heads are normalized (`norms`).
+pub(crate) fn tensors(stem: &str, norms: bool) -> impl Iterator<Item = String> + '_ {
     [
         "attn_q",
         "attn_k",
@@ -192,6 +194,7 @@ pub(crate) fn tensors(stem: &str) -> impl Iterator<Item = String> + '_ {
         "attn_k_norm",
     ]
     .into_iter()
+    .filter(move |name| norms || !name.ends_with("_norm"))
     .map(move |name| format!("{stem}.{name}.weight"))
 }
 
@@ -219,18 +222,21 @@ pub(crate) fn resolve<'a>(
     stem: &str,
     dims: Dims,
     gated: bool,
+    norms: bool,
 ) -> Result<Attend<'a, DefaultDevice>, EngError> {
-    resolve_on::<DefaultDevice>(map, stem, dims, gated)
+    resolve_on::<DefaultDevice>(map, stem, dims, gated, norms)
 }
 
 /// The layer of block `stem` over the tensors of `map` on device `D`, under the names a GGUF
 /// gives them. `gated` says the query arrives fused with its gate, as the loader makes it for a
-/// checkpoint that keeps the gate apart.
+/// checkpoint that keeps the gate apart. `norms` says the layer normalizes its query and key
+/// heads with learned weights; without them the prep turns the heads as they are.
 pub(crate) fn resolve_on<'a, D: Device>(
     map: &Map<'a, D>,
     stem: &str,
     dims: Dims,
     gated: bool,
+    norms: bool,
 ) -> Result<Attend<'a, D>, EngError> {
     let native = |name: &str| map.native(&format!("{stem}.{name}.weight"));
     let raw = |name: &str| map.raw(&format!("{stem}.{name}.weight"));
@@ -249,8 +255,11 @@ pub(crate) fn resolve_on<'a, D: Device>(
         k: native("attn_k")?,
         v: native("attn_v")?,
         o: native("attn_output")?,
-        q_norm: raw("attn_q_norm")?,
-        k_norm: raw("attn_k_norm")?,
+        norms: if norms {
+            Some((raw("attn_q_norm")?, raw("attn_k_norm")?))
+        } else {
+            None
+        },
         heads: dims.heads,
         kv_heads: dims.kv_heads,
         head_dim: dims.head_dim,
@@ -512,10 +521,13 @@ pub(crate) fn mix<D: Device>(
         };
         io.project_role_into(role, weight, rows.input, n, out)?;
     }
-    let (q_norm, k_norm) = (
-        D::range_slice(layer.q_norm, 0, hd * F32)?,
-        D::range_slice(layer.k_norm, 0, hd * F32)?,
-    );
+    let norms = match layer.norms {
+        Some((q_norm, k_norm)) => Some((
+            D::range_slice(q_norm, 0, hd * F32)?,
+            D::range_slice(k_norm, 0, hd * F32)?,
+        )),
+        None => None,
+    };
     let inv_freq = floats::<D>(rows.inv_freq, layer.rot_dims / 2)?;
     let (query, attended) = (
         floats::<D>(rows.query, n * width)?,
@@ -530,8 +542,7 @@ pub(crate) fn mix<D: Device>(
         n,
         at,
         proj,
-        q_norm,
-        k_norm,
+        norms,
         inv_freq,
         query,
         rows.part,
@@ -558,6 +569,7 @@ mod tests {
         let rotary = Scoring::Rotary {
             stem: "blk.3".into(),
             gate: None,
+            norms: true,
         };
         assert_eq!(
             rotary.tensors(),
@@ -568,6 +580,20 @@ mod tests {
                 "blk.3.attn_output.weight",
                 "blk.3.attn_q_norm.weight",
                 "blk.3.attn_k_norm.weight",
+            ]
+        );
+        let plain = Scoring::Rotary {
+            stem: "blk.3".into(),
+            gate: None,
+            norms: false,
+        };
+        assert_eq!(
+            plain.tensors(),
+            [
+                "blk.3.attn_q.weight",
+                "blk.3.attn_k.weight",
+                "blk.3.attn_v.weight",
+                "blk.3.attn_output.weight",
             ]
         );
         #[cfg(feature = "native-cuda")]
@@ -812,8 +838,10 @@ mod tests {
                     k: &self.wk,
                     v: &self.wv,
                     o: &self.wo,
-                    q_norm: self.q_norm.range(0, HD * F32)?,
-                    k_norm: self.k_norm.range(0, HD * F32)?,
+                    norms: Some((
+                        self.q_norm.range(0, HD * F32)?,
+                        self.k_norm.range(0, HD * F32)?,
+                    )),
                     heads: HQ,
                     kv_heads: HKV,
                     head_dim: HD,

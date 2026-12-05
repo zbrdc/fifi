@@ -204,7 +204,10 @@ struct PrepMulti {
 };
 
 // attn_prep_k (the f32 rows instance) for one token per row: block (head, row), thread per
-// dimension. The position word and the status word are the row's own.
+// dimension. The position word and the status word are the row's own. kNorm = false is the same
+// kernel for a layer whose query and key heads are not normalized: the rope turns the projection
+// as it is. The kNorm = true instance is the kernel above unchanged.
+template <bool kNorm>
 __global__ void attn_prep_multi_k(PrepMulti a) {
     constexpr int D = kHeadDim;
     __shared__ float x[D];
@@ -227,8 +230,12 @@ __global__ void attn_prep_multi_k(PrepMulti a) {
     }
     const bool is_q = head < a.n_head;
     float v = is_q ? p[head * 2 * D + d] : p[kv_base + (head - a.n_head) * D + d];
-    float rstd = rsqrtf(block_sum_f(v * v) / D + a.eps);
-    x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+    if (kNorm) {
+        float rstd = rsqrtf(block_sum_f(v * v) / D + a.eps);
+        x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+    } else {
+        x[d] = v;
+    }
     __syncthreads();
     float out = x[d];
     const int half = a.n_rot / 2;
@@ -336,14 +343,16 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
                                                      void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (a == NULL || stream == NULL || a->proj == NULL || a->q_norm == NULL || a->k_norm == NULL ||
+        if (a == NULL || stream == NULL || a->proj == NULL ||
+            (a->q_norm == NULL) != (a->k_norm == NULL) ||
             a->k_rows == NULL || a->v_rows == NULL || a->q == NULL || a->rows == NULL ||
             !rows_ok(a->n) || a->head_dim != kHeadDim || a->n_head < 1 || a->n_head > kMaxHeads ||
             a->n_kv_head < 1 || a->n_kv_head > kMaxKvHeads || a->n_rot < 2 || a->n_rot > kHeadDim ||
             (a->n_rot & (a->n_rot - 1)) != 0 || a->cells < 1 || a->cells > kMaxCells ||
             !isfinite(a->eps) || !(a->eps > 0.0f) || !isfinite(a->rope_base) || !(a->rope_base > 1.0f) ||
             (long long)a->ld < ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * kHeadDim ||
-            !aligned(a->proj, 4) || !aligned(a->q_norm, 4) || !aligned(a->k_norm, 4) ||
+            !aligned(a->proj, 4) || (a->q_norm != NULL && !aligned(a->q_norm, 4)) ||
+            (a->k_norm != NULL && !aligned(a->k_norm, 4)) ||
             !aligned(a->q, 16) || !aligned(a->k_rows, 16) || !aligned(a->v_rows, 16) ||
             !aligned(a->rows, 8) || (a->inv_freq != NULL && !aligned(a->inv_freq, 4))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -352,7 +361,14 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
                        (const float *)a->q_norm, (const float *)a->k_norm, a->eps, a->rope_base,
                        (float *)a->q, (float *)a->k_rows, (float *)a->v_rows, a->rows,
                        (const float *)a->inv_freq};
-        attn_prep_multi_k<<<dim3(a->n_head + 2 * a->n_kv_head, a->n), kHeadDim, 0, (cudaStream_t)stream>>>(k);
+        /* A null norm pair selects the instance without the per-head RMS norm. The branch is on
+         * the host, so each instance is compiled as the kernel it is. */
+        if (a->q_norm)
+            attn_prep_multi_k<true>
+                <<<dim3(a->n_head + 2 * a->n_kv_head, a->n), kHeadDim, 0, (cudaStream_t)stream>>>(k);
+        else
+            attn_prep_multi_k<false>
+                <<<dim3(a->n_head + 2 * a->n_kv_head, a->n), kHeadDim, 0, (cudaStream_t)stream>>>(k);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

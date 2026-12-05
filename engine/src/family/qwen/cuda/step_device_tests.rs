@@ -2107,8 +2107,7 @@ fn attn_prep_chunk_applies_the_frequency_table() {
                     rope_base: BASE,
                 },
                 proj: floats(&proj_dev, 0, M * ld).unwrap(),
-                q_norm: floats(&norm, 0, HD).unwrap(),
-                k_norm: floats(&norm, 0, HD).unwrap(),
+                norms: Some((floats(&norm, 0, HD).unwrap(), floats(&norm, 0, HD).unwrap())),
                 q: floats(&q, 0, M * HQ * HD).unwrap(),
                 mode: PrepChunkMode::AppendFp16 {
                     k_cache: bytes_range(&k_cache, cache_bytes).unwrap(),

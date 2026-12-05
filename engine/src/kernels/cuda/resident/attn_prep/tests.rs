@@ -77,6 +77,20 @@ fn ref_head(x: &[f32], w: &[f32], p: usize, n_rot: usize, head_dim: usize) -> Ve
     out
 }
 
+/// The rope alone, for the preparation that runs without the per-head norms.
+fn ref_head_plain(x: &[f32], p: usize, n_rot: usize) -> Vec<f64> {
+    let y: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+    let mut out = y.clone();
+    let half = n_rot / 2;
+    for i in 0..half {
+        let theta = p as f64 * f64::from(BASE).powf(-2.0 * i as f64 / n_rot as f64);
+        let (s, c) = theta.sin_cos();
+        out[i] = y[i] * c - y[i + half] * s;
+        out[i + half] = y[i] * s + y[i + half] * c;
+    }
+    out
+}
+
 fn rp1(reference: &[f64], d: usize, p: usize, n_rot: usize) -> f64 {
     let mut bound = 2f64.powi(-20) * reference[d].abs().max(1.0);
     if d < n_rot {
@@ -318,8 +332,7 @@ impl Fx {
             rope: self.rope,
             admit_pos: self.admit,
             proj: r(PROJ)?,
-            q_norm: r(QN)?,
-            k_norm: r(KN)?,
+            norms: Some((r(QN)?, r(KN)?)),
             k_cache: r(KC)?,
             v_cache: r(VC)?,
             q: r(Q)?,
@@ -328,6 +341,30 @@ impl Fx {
             inv_freq: (self.slots[INV].2 != 0).then(|| r(INV)).transpose()?,
         };
         self.rig.ctx.attn_prep(stream, call)
+    }
+
+    /// The same call without the per-head norms: the buffers still hold them, the launch does not read them.
+    fn run_plain(&self) -> Result<(), EngError> {
+        let r = |i: usize| {
+            let (index, offset, bytes) = self.slots[i];
+            self.bufs[index].range(offset, bytes)
+        };
+        let call = AttnPrepCall {
+            shape: self.shape,
+            rope: self.rope,
+            admit_pos: self.admit,
+            proj: r(PROJ)?,
+            norms: None,
+            k_cache: r(KC)?,
+            v_cache: r(VC)?,
+            q: r(Q)?,
+            pos: r(POS)?,
+            status: r(STATUS)?,
+            inv_freq: (self.slots[INV].2 != 0).then(|| r(INV)).transpose()?,
+        };
+        self.rig.ctx.attn_prep(&self.rig.stream, call)?;
+        self.rig.stream.synchronize().expect("drain");
+        Ok(())
     }
 
     fn run(&self) -> Result<(), EngError> {
@@ -396,11 +433,12 @@ struct Mode {
     group: Group,
     kind: Bound,
     status: i32,
+    plain: bool,
 }
 
 #[rustfmt::skip]
 fn verify(fx: &Fx, pos0: usize, mode: Mode, rep: &mut Report) {
-    let Mode { group, kind, status } = mode;
+    let Mode { group, kind, status, plain } = mode;
     let s = fx.shape;
     let (q, kc, vc) = (fx.q_values(), fx.bytes(KC), fx.bytes(VC));
     let base = fx.cache_range().start;
@@ -410,7 +448,8 @@ fn verify(fx: &Fx, pos0: usize, mode: Mode, rep: &mut Report) {
         let p = pos0 + t;
         let row = &fx.data.proj[t * s.ld..];
         for h in 0..s.n_head {
-            let reference = ref_head(&row[h * 2 * s.head_dim..][..s.head_dim], &fx.data.q_norm, p, s.n_rot, s.head_dim);
+            let q_row = &row[h * 2 * s.head_dim..][..s.head_dim];
+            let reference = if plain { ref_head_plain(q_row, p, s.n_rot) } else { ref_head(q_row, &fx.data.q_norm, p, s.n_rot, s.head_dim) };
             for d in 0..s.head_dim {
                 let b = bound_of(kind, &reference, d, p, s.n_rot);
                 let ratio = (f64::from(q[(t * s.n_head + h) * s.head_dim + d]) - reference[d]).abs() / b;
@@ -419,7 +458,8 @@ fn verify(fx: &Fx, pos0: usize, mode: Mode, rep: &mut Report) {
             }
         }
         for j in 0..s.n_kv_head {
-            let reference = ref_head(&row[kv_base + j * s.head_dim..][..s.head_dim], &fx.data.k_norm, p, s.n_rot, s.head_dim);
+            let k_row = &row[kv_base + j * s.head_dim..][..s.head_dim];
+            let reference = if plain { ref_head_plain(k_row, p, s.n_rot) } else { ref_head(k_row, &fx.data.k_norm, p, s.n_rot, s.head_dim) };
             let at = base + (p * s.n_kv_head + j) * s.head_dim * 2;
             for d in 0..s.head_dim {
                 let b = bound_of(kind, &reference, d, p, s.n_rot);
@@ -449,7 +489,26 @@ fn case(cfg: &Cfg, group: Group, kind: Bound, rep: &mut Report) -> Fx {
     let fx = Fx::new(cfg);
     fx.run().expect("the launch is accepted");
     let pos0 = usize::try_from(cfg.word).expect("a valid word");
-    verify(&fx, pos0, Mode { group, kind, status: cfg.status }, rep);
+    verify(&fx, pos0, Mode { group, kind, status: cfg.status, plain: false }, rep);
+    fx
+}
+
+/// The preparation without the per-head norms: the rope turns the projection as it is.
+fn case_plain(cfg: &Cfg, rep: &mut Report) -> Fx {
+    let fx = Fx::new(cfg);
+    fx.run_plain().expect("the launch is accepted");
+    let pos0 = usize::try_from(cfg.word).expect("a valid word");
+    verify(
+        &fx,
+        pos0,
+        Mode {
+            group: Group::Model,
+            kind: Bound::Rp1,
+            status: cfg.status,
+            plain: true,
+        },
+        rep,
+    );
     fx
 }
 
@@ -542,6 +601,29 @@ fn attn_prep_runs_at_head_size_128() {
     rep.print("D128");
 }
 
+/// The layer kind without the per-head query and key norms: the rope turns the projection as it
+/// is. The float64 reference is the same rotation of the same projection, so a launch that still
+/// normalized would miss every element.
+#[test]
+fn attn_prep_without_norms_rotates_the_projection_as_it_is() {
+    if !testkit::device_present("attn_prep_without_norms_rotates_the_projection_as_it_is") {
+        return;
+    }
+    let mut rep = Report::default();
+    for (head_dim, n_head, n_kv_head, n_rot, m, rows, pos) in [
+        (D, 16, 2, 64, 3, 40, 12),
+        (128, 16, 2, 128, 2, 40, 12),
+        (D, 1, 1, 256, 1, 9, 5),
+    ] {
+        case_plain(
+            &Cfg::new(shape(head_dim, n_head, n_kv_head, n_rot, m, rows), pos),
+            &mut rep,
+        );
+    }
+    rep.print("NONORM");
+    assert!(rep.worst() <= 1.0);
+}
+
 // ---- T3 to T6 ----------------------------------------------------------------------------
 
 #[rustfmt::skip]
@@ -567,7 +649,7 @@ fn the_position_word_drives_the_rope_angle_and_the_row() {
     let mut fx = Fx::new(&Cfg::new(qwen(2, 200), 100));
     fx.admit = 5;
     fx.run().expect("the word is authoritative");
-    verify(&fx, 100, Mode { group: Group::Model, kind: Bound::Rp1, status: 0 }, &mut rep);
+    verify(&fx, 100, Mode { group: Group::Model, kind: Bound::Rp1, status: 0, plain: false }, &mut rep);
     let mut cfg = Cfg::new(qwen(1, 100), 4096);
     cfg.status = 2;
     let mut fx = Fx::new(&cfg);
@@ -1089,8 +1171,7 @@ impl RowsFx {
                 rope: self.rope,
                 admit_pos: self.admit,
                 proj: r(PROJ)?,
-                q_norm: r(QN)?,
-                k_norm: r(KN)?,
+                norms: Some((r(QN)?, r(KN)?)),
                 k_rows: r(KR)?,
                 v_rows: r(VR)?,
                 q: r(Q)?,
@@ -1118,8 +1199,7 @@ impl RowsFx {
                 rope: self.rope,
                 admit_pos: self.admit,
                 proj: self.range(PROJ)?,
-                q_norm: self.range(QN)?,
-                k_norm: self.range(KN)?,
+                norms: Some((self.range(QN)?, self.range(KN)?)),
                 k_cache: self.bufs[KC_FP16].range(off, cache)?,
                 v_cache: self.bufs[VC_FP16].range(off, cache)?,
                 q: self.range(Q)?,

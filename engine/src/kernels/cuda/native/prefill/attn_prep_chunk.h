@@ -14,7 +14,9 @@
  *   proj     [m][ld], ld >= (n_head * 2 + n_kv_head * 2) * head_dim. Per q head at column
  *            h * 2 * head_dim: [q head_dim | gate head_dim]; the gate half is NOT read here;
  *            then n_kv_head k heads of head_dim, then n_kv_head v heads of head_dim.
- *   q_norm, k_norm  head_dim floats each.
+ *   q_norm, k_norm  head_dim floats each, 4-aligned; both NULL for a layer whose query and key
+ *            heads are not normalized (then q and k go to the rope as they are). One NULL alone is
+ *            refused with INFERENCE_CUDA_INVALID_ARGUMENT.
  *   q        [m][n_head][head_dim] out: RMSNorm * weight, then rope. 16-byte aligned.
  *   mode INFERENCE_CUDA_PREP_APPEND_FP16 (0): k_cache and v_cache fp16
  *            [rows][n_kv_head][head_dim], 16-byte aligned, position-major (KvMode::Fp16).

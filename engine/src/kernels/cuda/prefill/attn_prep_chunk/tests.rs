@@ -230,8 +230,7 @@ impl Fx {
             shape: self.shape,
             rope: self.rope,
             proj: r(PROJ)?,
-            q_norm: r(QN)?,
-            k_norm: r(KN)?,
+            norms: Some((r(QN)?, r(KN)?)),
             q: r(Q)?,
             mode,
             status: if self.with_status {
@@ -255,8 +254,7 @@ impl Fx {
             rope: self.rope,
             admit_pos: usize::try_from(self.shape.p0).unwrap_or(0),
             proj: r(PROJ)?,
-            q_norm: r(QN)?,
-            k_norm: r(KN)?,
+            norms: Some((r(QN)?, r(KN)?)),
             k_cache: r(KC)?,
             v_cache: r(VC)?,
             q: r(Q)?,
@@ -337,8 +335,7 @@ impl Fx {
         };
         Ok(AttnPrepChunkRaw {
             proj: raw(PROJ)??,
-            q_norm: raw(QN)??,
-            k_norm: raw(KN)??,
+            norms: Some((raw(QN)??, raw(KN)??)),
             q: raw(Q)??,
             status: if self.with_status {
                 Some(raw(STATUS)??)
@@ -698,8 +695,16 @@ fn attn_prep_chunk_refuses_foreign_buffers_and_streams() {
             let mut call = fx.call()?;
             match slot {
                 PROJ => call.proj = foreign,
-                QN => call.q_norm = foreign,
-                KN => call.k_norm = foreign,
+                QN => {
+                    if let Some((q_norm, _)) = &mut call.norms {
+                        *q_norm = foreign;
+                    }
+                }
+                KN => {
+                    if let Some((_, k_norm)) = &mut call.norms {
+                        *k_norm = foreign;
+                    }
+                }
                 Q => call.q = foreign,
                 KC => {
                     if let PrepChunkMode::AppendFp16 { k_cache, .. } = &mut call.mode {
@@ -1005,6 +1010,77 @@ fn attn_prep_chunk_fp16_rows_pin_the_rounding() {
     }
 }
 
+/// The layer kind without the per-head query and key norms: the rope turns the projection as it
+/// is. Every query and key element is the host rotation of the same projection element and the
+/// values pass through, so a launch that still normalized would miss every element.
+#[test]
+fn attn_prep_chunk_without_norms_rotates_the_projection_as_it_is() {
+    if !testkit::device_present("attn_prep_chunk_without_norms_rotates_the_projection_as_it_is") {
+        return;
+    }
+    let shape = qwen(2, 64, 7);
+    /// (the proj rows, the q rows, the k rows, the v rows) of one run.
+    type Planes = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+    let phase = || -> Result<Planes, EngError> {
+        let fx = Fx::new(shape, Out::Rows, true)?;
+        let proj = testkit::floats(&fx.bytes(PROJ)[..shape.m * shape.ld * 4]);
+        let mut call = fx.call()?;
+        call.norms = None;
+        fx.ctx.attn_prep_chunk(&fx.stream, call)?;
+        fx.stream.synchronize()?;
+        let q = testkit::floats(&fx.bytes(Q)[..q_bytes(shape.m, shape.n_head, D)]);
+        let k = testkit::floats(&fx.bytes(KR)[..q_bytes(shape.m, shape.n_kv_head, D)]);
+        let v = testkit::floats(&fx.bytes(VR)[..q_bytes(shape.m, shape.n_kv_head, D)]);
+        Ok((proj, q, k, v))
+    };
+    let (proj, q, k, v) = phase().expect("the device phase");
+    let kv_base = shape.n_head * 2 * D;
+    let rotate = |src: &[f32], pos: i64, d: usize| -> f64 {
+        if d >= shape.n_rot {
+            return f64::from(src[d]);
+        }
+        let half = shape.n_rot / 2;
+        let i = d % half;
+        let theta = pos as f64 * f64::from(BASE).powf(-2.0 * i as f64 / shape.n_rot as f64);
+        let (sn, cs) = theta.sin_cos();
+        let (x0, x1) = (f64::from(src[i]), f64::from(src[i + half]));
+        if d < half {
+            x0 * cs - x1 * sn
+        } else {
+            x0 * sn + x1 * cs
+        }
+    };
+    for t in 0..shape.m {
+        let row = &proj[t * shape.ld..];
+        let pos = shape.p0 + t as i64;
+        for h in 0..shape.n_head {
+            for d in 0..D {
+                let want = rotate(&row[h * 2 * D..], pos, d);
+                let got = q[(t * shape.n_head + h) * D + d];
+                assert!(
+                    (f64::from(got) - want).abs() <= 1e-5,
+                    "q t {t} head {h} dim {d}: {got}, the rotation of the projection is {want}"
+                );
+            }
+        }
+        for j in 0..shape.n_kv_head {
+            for d in 0..D {
+                let want = rotate(&row[kv_base + j * D..], pos, d);
+                let got = k[(t * shape.n_kv_head + j) * D + d];
+                assert!(
+                    (f64::from(got) - want).abs() <= 1e-5,
+                    "k t {t} head {j} dim {d}: {got}, the rotation of the projection is {want}"
+                );
+                assert_eq!(
+                    v[(t * shape.n_kv_head + j) * D + d],
+                    row[kv_base + (shape.n_kv_head + j) * D + d],
+                    "v t {t} head {j} dim {d}"
+                );
+            }
+        }
+    }
+}
+
 // ---- the fault-qualification guard test ---------------------------------------------------
 
 #[cfg(feature = "cuda-fault-qualification")]
@@ -1137,8 +1213,10 @@ fn attn_prep_chunk_512k_rope_matches_f64_reference() {
             shape,
             rope,
             proj: proj.range(0, proj.bytes()).unwrap(),
-            q_norm: qn.range(0, qn.bytes()).unwrap(),
-            k_norm: kn.range(0, kn.bytes()).unwrap(),
+            norms: Some((
+                qn.range(0, qn.bytes()).unwrap(),
+                kn.range(0, kn.bytes()).unwrap(),
+            )),
             inv_freq: None,
             q: q_out.range(0, q_out.bytes()).unwrap(),
             mode: PrepChunkMode::RowsOut {

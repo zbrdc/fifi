@@ -204,8 +204,14 @@ pub(crate) fn attention_slots(visits: &[Visit], attention_layers: &[usize]) -> V
 pub(crate) enum Scoring {
     /// Gated full attention with rotary positions, reading the tensors of block `stem`. `gate`
     /// is the output gate's tensor when the checkpoint keeps it apart from the query: a loader
-    /// then merges it into the query per head and it never becomes resident.
-    Rotary { stem: String, gate: Option<String> },
+    /// then merges it into the query per head and it never becomes resident. `norms` says the
+    /// layer normalizes its query and key heads with learned weights; a layer without them
+    /// (MiniCPM5) turns the heads as they are.
+    Rotary {
+        stem: String,
+        gate: Option<String>,
+        norms: bool,
+    },
     /// Low-rank latent attention: one cached latent row per position.
     #[cfg(feature = "native-cuda")]
     Latent(Box<attend::latent::Names>),
@@ -229,9 +235,9 @@ impl Scoring {
     /// none here.
     pub(crate) fn tensors(&self) -> Vec<String> {
         match self {
-            Self::Rotary { stem, gate } => {
-                attend::tensors(stem).chain(gate.iter().cloned()).collect()
-            }
+            Self::Rotary { stem, gate, norms } => attend::tensors(stem, *norms)
+                .chain(gate.iter().cloned())
+                .collect(),
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
@@ -241,7 +247,7 @@ impl Scoring {
                 rope_table,
                 shared_values,
                 ..
-            } => attend::without_value(attend::tensors(stem), *shared_values)
+            } => attend::without_value(attend::tensors(stem, true), *shared_values)
                 .chain(rope_table.iter().cloned())
                 .collect(),
         }
@@ -251,7 +257,7 @@ impl Scoring {
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn dense_tensors(&self) -> Vec<String> {
         match self {
-            Self::Rotary { stem, gate } => attend::dense_tensors(stem)
+            Self::Rotary { stem, gate, .. } => attend::dense_tensors(stem)
                 .chain(gate.iter().cloned())
                 .collect(),
             #[cfg(feature = "native-cuda")]
@@ -277,6 +283,7 @@ impl Scoring {
             Self::Rotary {
                 stem,
                 gate: Some(gate),
+                ..
             } => vec![GateFuse {
                 query: format!("{stem}.attn_q.weight"),
                 gate: gate.clone(),
@@ -984,9 +991,10 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary { stem, gate } => {
+                    attend::Scoring::Rotary { stem, gate, norms } => {
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved = attend::resolve(&io.map(), stem, dims, gate.is_some())?;
+                        let resolved =
+                            attend::resolve(&io.map(), stem, dims, gate.is_some(), *norms)?;
                         let mut cache = m.state().cache(*slot)?;
                         cache.window = m.attend_window(*slot);
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
@@ -1192,9 +1200,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     delta::mix(&io, &resolved, &rows, state, n, p0)?;
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary { stem, gate } => {
+                    attend::Scoring::Rotary { stem, gate, norms } => {
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved = attend::resolve_on(&io.map(), stem, dims, gate.is_some())?;
+                        let resolved =
+                            attend::resolve_on(&io.map(), stem, dims, gate.is_some(), *norms)?;
                         let mut cache = m.state().cache_for::<D>(*slot)?;
                         cache.window = m.attend_window(*slot);
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
@@ -1431,6 +1440,7 @@ mod dense_tensor_tests {
             scoring: attend::Scoring::Rotary {
                 stem: "blk.3".to_owned(),
                 gate: None,
+                norms: true,
             },
             slot: 0,
         };
@@ -1548,6 +1558,7 @@ mod gate_fuse_tests {
         let gated = Scoring::Rotary {
             stem: "blk.3".into(),
             gate: Some(gate.clone()),
+            norms: true,
         };
         assert_eq!(gated.tensors().last(), Some(&gate));
         assert_eq!(
@@ -1561,6 +1572,7 @@ mod gate_fuse_tests {
         let ungated = Scoring::Rotary {
             stem: "blk.3".into(),
             gate: None,
+            norms: true,
         };
         assert!(ungated.fuses(128).is_empty());
         assert_eq!(

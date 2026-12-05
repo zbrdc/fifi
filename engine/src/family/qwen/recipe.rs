@@ -244,6 +244,7 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
                         scoring: Scoring::Rotary {
                             stem: stem.clone(),
                             gate: None,
+                            norms: true,
                         },
                         slot,
                     }

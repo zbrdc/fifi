@@ -400,8 +400,9 @@ pub(in crate::kernels::cuda) fn gdn_delta_multi_launch(
 
 pub(in crate::kernels::cuda) struct PrepMultiRaw<'a> {
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
-    pub(in crate::kernels::cuda) q_norm: RawRange<'a>,
-    pub(in crate::kernels::cuda) k_norm: RawRange<'a>,
+    /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
+    /// heads are not normalized.
+    pub(in crate::kernels::cuda) norms: Option<(RawRange<'a>, RawRange<'a>)>,
     pub(in crate::kernels::cuda) k_rows: RawRange<'a>,
     pub(in crate::kernels::cuda) v_rows: RawRange<'a>,
     pub(in crate::kernels::cuda) q: RawRange<'a>,
@@ -431,8 +432,10 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
     let inv_freq_need = (call.n_rot / 2) * f;
     let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
         && fits(&call.proj, proj_need, 4)
-        && fits(&call.q_norm, D * f, 4)
-        && fits(&call.k_norm, D * f, 4)
+        && call
+            .norms
+            .as_ref()
+            .is_none_or(|(q_norm, k_norm)| fits(q_norm, D * f, 4) && fits(k_norm, D * f, 4))
         && fits(&call.q, q_need, 16)
         && fits(&call.k_rows, kv_need, 16)
         && fits(&call.v_rows, kv_need, 16)
@@ -448,10 +451,12 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
     ];
     let mut reads = vec![
         Span::of(&call.proj, proj_need),
-        Span::of(&call.q_norm, D * f),
-        Span::of(&call.k_norm, D * f),
         Span::of(&call.table, call.n * KV_ROW_BYTES),
     ];
+    if let Some((q_norm, k_norm)) = &call.norms {
+        reads.push(Span::of(q_norm, D * f));
+        reads.push(Span::of(k_norm, D * f));
+    }
     if let Some(inv_freq) = &call.inv_freq {
         reads.push(Span::of(inv_freq, inv_freq_need));
     }
@@ -461,10 +466,11 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
     if !(sized && apart) {
         return Err(invalid_argument());
     }
+    let norms = call.norms.as_ref();
     let args = PrepArgsRaw {
         proj: call.proj.address().cast_const(),
-        q_norm: call.q_norm.address().cast_const(),
-        k_norm: call.k_norm.address().cast_const(),
+        q_norm: norms.map_or(std::ptr::null(), |(q, _)| q.address().cast_const()),
+        k_norm: norms.map_or(std::ptr::null(), |(_, k)| k.address().cast_const()),
         k_rows: call.k_rows.address(),
         v_rows: call.v_rows.address(),
         q: call.q.address(),

@@ -181,7 +181,10 @@ __global__ void __launch_bounds__(kStateDim) gated_delta_k(DeltaArgs a) {
 // writes no cache byte. The kRows = false instance is the original kernel unchanged.
 // ATTN-PREP-HEAD-DIM: D is the head size (128 or 256). The D = 256 instance is the kernel above
 // unchanged.
-template <bool kRows, int D>
+// ATTN-PREP-NO-HEAD-NORM: kNorm = false is the same kernel for a layer whose query and key heads
+// are not normalized: the rope turns the projection as it is. The kNorm = true instance is the
+// kernel above unchanged.
+template <bool kRows, int D, bool kNorm>
 __global__ void attn_prep_k(AttnArgs a) {
   __shared__ float x[D];
   int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
@@ -212,8 +215,12 @@ __global__ void attn_prep_k(AttnArgs a) {
   }
   bool is_q = head < a.n_head;
   float v = is_q ? p[head * 2 * D + d] : p[kv_base + (head - a.n_head) * D + d];
-  float rstd = rsqrtf(block_sum(v * v) / D + a.eps);
-  x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+  if (kNorm) {
+    float rstd = rsqrtf(block_sum(v * v) / D + a.eps);
+    x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+  } else {
+    x[d] = v;
+  }
   __syncthreads();
   float out = x[d];
   int half = a.n_rot / 2;
@@ -231,6 +238,16 @@ __global__ void attn_prep_k(AttnArgs a) {
     a.k_rows[((size_t)t * a.n_kv_head + head - a.n_head) * D + d] = out;
   else
     a.k_cache[((size_t)pos * a.n_kv_head + head - a.n_head) * D + d] = __float2half(out);
+}
+
+// ATTN-PREP-NO-HEAD-NORM: a null q_norm and k_norm pair selects the instance without the
+// per-head RMS norm. The branch is on the host, so each instance is compiled as the kernel it is.
+template <bool kRows, int D>
+void attn_prep_launch(const AttnArgs& a, dim3 grid, cudaStream_t stream) {
+  if (a.q_norm && a.k_norm)
+    attn_prep_k<kRows, D, true><<<grid, D, 0, stream>>>(a);
+  else
+    attn_prep_k<kRows, D, false><<<grid, D, 0, stream>>>(a);
 }
 
 }  // namespace
@@ -278,14 +295,14 @@ cudaError_t attn_prep(const AttnArgs& a, cudaStream_t stream) {
   dim3 grid(a.n_head + 2 * a.n_kv_head, a.m);
   if (a.head_dim == 128) {
     if (a.k_rows)
-      attn_prep_k<true, 128><<<grid, 128, 0, stream>>>(a);
+      attn_prep_launch<true, 128>(a, grid, stream);
     else
-      attn_prep_k<false, 128><<<grid, 128, 0, stream>>>(a);
+      attn_prep_launch<false, 128>(a, grid, stream);
   } else if (a.head_dim == kHeadDim) {
     if (a.k_rows)
-      attn_prep_k<true, kHeadDim><<<grid, kHeadDim, 0, stream>>>(a);
+      attn_prep_launch<true, kHeadDim>(a, grid, stream);
     else
-      attn_prep_k<false, kHeadDim><<<grid, kHeadDim, 0, stream>>>(a);
+      attn_prep_launch<false, kHeadDim>(a, grid, stream);
   } else {
     return cudaErrorInvalidValue;
   }

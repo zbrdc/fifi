@@ -23,10 +23,14 @@ constexpr int kStatusInvalidStepState = 4;
 
 bool aligned_to(const void *p, uintptr_t a) { return ((uintptr_t)p & (a - 1)) == 0; }
 
+/* The norm pair is both present or both absent: a layer whose query and key heads are not
+ * normalized passes two null pointers (attn_prep.h). */
 bool valid_pointers(const inference_cuda_attn_prep_args *a) {
-    return a->proj != NULL && a->q_norm != NULL && a->k_norm != NULL && a->k_cache != NULL &&
-           a->v_cache != NULL && a->q != NULL && a->pos != NULL && a->status != NULL && aligned_to(a->proj, 4) &&
-           aligned_to(a->q_norm, 4) && aligned_to(a->k_norm, 4) && aligned_to(a->pos, 4) &&
+    const bool norms = (a->q_norm == NULL) == (a->k_norm == NULL);
+    return norms && a->proj != NULL && a->k_cache != NULL && a->v_cache != NULL && a->q != NULL &&
+           a->pos != NULL && a->status != NULL && aligned_to(a->proj, 4) &&
+           (a->q_norm == NULL || aligned_to(a->q_norm, 4)) &&
+           (a->k_norm == NULL || aligned_to(a->k_norm, 4)) && aligned_to(a->pos, 4) &&
            aligned_to(a->status, 4) &&
            aligned_to(a->q, 16) && aligned_to(a->k_cache, 16) && aligned_to(a->v_cache, 16) &&
            (a->inv_freq == NULL || aligned_to(a->inv_freq, 4));
@@ -110,10 +114,11 @@ constexpr int kMaxDecodeTokens = 16;  // kv8_append's decode bound: rows 1..=16 
  * conjuncts read fields of *a; the fp16 entry leads with the same test as its first conjunct. */
 bool valid_attn_prep_rows(const inference_cuda_attn_prep_rows_args *a) {
     if (a == NULL) return false;
-    const bool pointers = a->proj != NULL && a->q_norm != NULL && a->k_norm != NULL &&
+    const bool pointers = a->proj != NULL && (a->q_norm == NULL) == (a->k_norm == NULL) &&
                           a->k_rows != NULL && a->v_rows != NULL && a->q != NULL && a->pos != NULL &&
-                          a->status != NULL && aligned_to(a->proj, 4) && aligned_to(a->q_norm, 4) &&
-                          aligned_to(a->k_norm, 4) && aligned_to(a->pos, 4) &&
+                          a->status != NULL && aligned_to(a->proj, 4) &&
+                          (a->q_norm == NULL || aligned_to(a->q_norm, 4)) &&
+                          (a->k_norm == NULL || aligned_to(a->k_norm, 4)) && aligned_to(a->pos, 4) &&
                           aligned_to(a->status, 4) && aligned_to(a->q, 16) &&
                           aligned_to(a->k_rows, 16) && aligned_to(a->v_rows, 16) &&
                           (a->inv_freq == NULL || aligned_to(a->inv_freq, 4));

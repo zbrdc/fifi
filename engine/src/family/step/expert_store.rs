@@ -3500,6 +3500,7 @@ mod tests {
                 site: crate::family::step::recipe::Site::Plain,
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
+                        norms: true,
                         stem: name(""),
                         gate: None,
                     },
@@ -3638,6 +3639,7 @@ mod tests {
                 site: crate::family::step::recipe::Site::Plain,
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
+                        norms: true,
                         stem: format!("blk.{l}"),
                         gate: None,
                     },
@@ -3988,6 +3990,7 @@ mod tests {
             site: crate::family::step::recipe::Site::Plain,
             mixer: crate::family::step::recipe::Mixer::Attend {
                 scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
                     stem: "blk.0".into(),
                     gate: None,
                 },
@@ -4393,6 +4396,7 @@ mod tests {
                 site: crate::family::step::recipe::Site::Plain,
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
+                        norms: true,
                         stem: "blk.0".into(),
                         gate: None,
                     },
@@ -4410,6 +4414,7 @@ mod tests {
                 site: crate::family::step::recipe::Site::Plain,
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
+                        norms: true,
                         stem: "blk.1".into(),
                         gate: None,
                     },
@@ -4871,6 +4876,7 @@ mod tests {
             site: crate::family::step::recipe::Site::Plain,
             mixer: crate::family::step::recipe::Mixer::Attend {
                 scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
                     stem: "blk.0".into(),
                     gate: None,
                 },
@@ -5581,6 +5587,7 @@ mod tests {
             site: crate::family::step::recipe::Site::Plain,
             mixer: crate::family::step::recipe::Mixer::Attend {
                 scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
                     stem: "blk.0".into(),
                     gate: None,
                 },

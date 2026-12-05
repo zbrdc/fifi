@@ -7,7 +7,9 @@
  *   proj     [m][ld], ld >= n_head * 2 * 256 + 2 * n_kv_head * 256. Per q head h at column h * 512:
  *            [q 256 | gate 256]; then n_kv_head k heads of 256, then n_kv_head v heads of 256.
  *            The gate half is NOT read here; attn_decode reads it from the same row.
- *   q_norm, k_norm  256 floats each.
+ *   q_norm, k_norm  head_dim floats each, 4-aligned; both NULL for a layer whose query and key
+ *            heads are not normalized (then q and k go to the rope as they are). One NULL alone is
+ *            refused with INFERENCE_CUDA_INVALID_ARGUMENT.
  *   q        [m][n_head][256] out: RMSNorm * weight, then rope. 16-byte aligned; the input of
  *            attn_decode.
  *   k_cache, v_cache  fp16 [rows][n_kv_head][256], 16-byte aligned. Row *pos + t of both caches

@@ -1212,8 +1212,9 @@ unsafe extern "C" {
 /// `ints.rows` is the plane cell count, not the rows-buffer row count.
 pub(in crate::kernels::cuda) struct AttnPrepRowsRaw<'a> {
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
-    pub(in crate::kernels::cuda) q_norm: RawRange<'a>,
-    pub(in crate::kernels::cuda) k_norm: RawRange<'a>,
+    /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
+    /// heads are not normalized.
+    pub(in crate::kernels::cuda) norms: Option<(RawRange<'a>, RawRange<'a>)>,
     pub(in crate::kernels::cuda) k_rows: RawRange<'a>,
     pub(in crate::kernels::cuda) v_rows: RawRange<'a>,
     pub(in crate::kernels::cuda) q: RawRange<'a>,
@@ -1246,8 +1247,10 @@ fn check_attn_prep_rows(io: &AttnPrepRowsRaw<'_>) -> Result<(), DeviceFailure> {
         range.bytes >= bytes && range.offset.is_multiple_of(align)
     };
     if !(fits(&io.proj, proj, 4)
-        && fits(&io.q_norm, norm, 4)
-        && fits(&io.k_norm, norm, 4)
+        && io
+            .norms
+            .as_ref()
+            .is_none_or(|(q_norm, k_norm)| fits(q_norm, norm, 4) && fits(k_norm, norm, 4))
         && fits(&io.q, q, 16)
         && fits(&io.k_rows, rows, 16)
         && fits(&io.v_rows, rows, 16)
@@ -1266,12 +1269,11 @@ fn check_attn_prep_rows(io: &AttnPrepRowsRaw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&io.v_rows, rows),
         Span::of(&io.status, 4),
     ];
-    let read = [
-        Span::of(&io.proj, proj),
-        Span::of(&io.q_norm, norm),
-        Span::of(&io.k_norm, norm),
-        Span::of(&io.pos, 4),
-    ];
+    let mut read = vec![Span::of(&io.proj, proj), Span::of(&io.pos, 4)];
+    if let Some((q_norm, k_norm)) = &io.norms {
+        read.push(Span::of(q_norm, norm));
+        read.push(Span::of(k_norm, norm));
+    }
     if let Some(range) = &io.inv_freq {
         let span = Span::of(range, inv_freq);
         // A read may overlap another read; only the written extents must stay apart.
@@ -1295,10 +1297,11 @@ pub(in crate::kernels::cuda) fn attn_prep_rows_launch(
 ) -> Result<(), DeviceFailure> {
     check_attn_prep_rows(&call)?;
     let ints = call.ints;
+    let norms = call.norms.as_ref();
     let args = AttnPrepRowsArgsRaw {
         proj: call.proj.address().cast_const(),
-        q_norm: call.q_norm.address().cast_const(),
-        k_norm: call.k_norm.address().cast_const(),
+        q_norm: norms.map_or(std::ptr::null(), |(q, _)| q.address().cast_const()),
+        k_norm: norms.map_or(std::ptr::null(), |(_, k)| k.address().cast_const()),
         k_rows: call.k_rows.address(),
         v_rows: call.v_rows.address(),
         q: call.q.address(),

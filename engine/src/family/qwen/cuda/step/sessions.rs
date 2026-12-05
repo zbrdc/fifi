@@ -234,12 +234,13 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         &self,
         stem: &str,
         gated: bool,
+        norms: bool,
         slot: usize,
         n: usize,
     ) -> Result<(), EngError> {
         let step = self.0;
         let io = step.io(false);
-        let resolved = attend::resolve(&io.map(), stem, step.attn_dims, gated)?;
+        let resolved = attend::resolve(&io.map(), stem, step.attn_dims, gated, norms)?;
         let core = &step.rows.core;
         let (hq, hkv, hd) = (resolved.heads, resolved.kv_heads, resolved.head_dim);
         let (q_rows, kv_rows) = (
@@ -265,6 +266,12 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         })?;
         let query = bytes_range(&step.rows.q_out, n * width * F32)?;
         let inv_freq = bytes_range(&step.inv_freq, (resolved.rot_dims / 2) * F32)?;
+        let norms = match resolved.norms {
+            Some((q_norm, k_norm)) => {
+                Some((q_norm.slice(0, hd * F32)?, k_norm.slice(0, hd * F32)?))
+            }
+            None => None,
+        };
         step.ctx.attn_prep_multi(
             &step.stream,
             PrepMultiCall {
@@ -277,8 +284,7 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
                     rope_base: resolved.freq_base,
                 },
                 proj,
-                q_norm: resolved.q_norm.slice(0, hd * F32)?,
-                k_norm: resolved.k_norm.slice(0, hd * F32)?,
+                norms,
                 k_rows: self.1.k_rows,
                 v_rows: self.1.v_rows,
                 q: query,
@@ -371,9 +377,9 @@ impl Visits for WindowWalk<'_, '_, '_> {
             Half::Mixer => match &self.layer(visit)?.mixer {
                 Mixer::Delta { names, slot } => self.mix_delta_multi(names, *slot, n),
                 Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { stem, gate },
+                    scoring: attend::Scoring::Rotary { stem, gate, norms },
                     slot,
-                } => self.mix_attend_multi(stem, gate.is_some(), *slot, n),
+                } => self.mix_attend_multi(stem, gate.is_some(), *norms, *slot, n),
                 Mixer::Attend { .. } => Err(EngError::BadRequest(format!(
                     "{}: batched window decode supports rotary gated attention only",
                     self.0.family

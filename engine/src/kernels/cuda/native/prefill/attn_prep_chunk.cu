@@ -45,12 +45,15 @@ struct ChunkArgs {
 bool aligned_to(const void *p, uintptr_t a) { return ((uintptr_t)p & (a - 1)) == 0; }
 
 /* Pointers of one mode, exactly where the mode leaves them: the unused pair must be NULL
- * (the Rust side models this with an enum, so an inconsistent struct can only come from C). */
+ * (the Rust side models this with an enum, so an inconsistent struct can only come from C).
+ * The norm pair is both present or both absent: a layer whose query and key heads are not
+ * normalized passes two null pointers (attn_prep_chunk.h). */
 bool valid_pointers(const inference_cuda_attn_prep_chunk_args *a) {
-    if (a->proj == NULL || a->q_norm == NULL || a->k_norm == NULL || a->q == NULL) {
+    if (a->proj == NULL || (a->q_norm == NULL) != (a->k_norm == NULL) || a->q == NULL) {
         return false;
     }
-    if (!aligned_to(a->proj, 4) || !aligned_to(a->q_norm, 4) || !aligned_to(a->k_norm, 4) ||
+    if (!aligned_to(a->proj, 4) || (a->q_norm != NULL && !aligned_to(a->q_norm, 4)) ||
+        (a->k_norm != NULL && !aligned_to(a->k_norm, 4)) ||
         !aligned_to(a->q, 16) || (a->status != NULL && !aligned_to(a->status, 4)) ||
         (a->inv_freq != NULL && !aligned_to(a->inv_freq, 4))) {
         return false;
@@ -116,7 +119,10 @@ __device__ float block_sum(float v) {
 
 // Block (head, token), thread per dim: RMSNorm, NEOX rope over the first n_rot dims at the
 // position p0 + t. Heads are the n_head queries, then n_kv_head keys, then values — the
-// vendored attn_prep_k with p0 a launch argument and the outputs chosen by the mode.
+// vendored attn_prep_k with p0 a launch argument and the outputs chosen by the mode. kNorm =
+// false is the same kernel for a layer whose query and key heads are not normalized: the rope
+// turns the projection as it is. The kNorm = true instance is the kernel above unchanged.
+template <bool kNorm>
 __global__ void attn_prep_chunk_k(ChunkArgs a) {
     constexpr int D = kHeadDim;
     __shared__ float x[D];
@@ -146,8 +152,12 @@ __global__ void attn_prep_chunk_k(ChunkArgs a) {
     }
     bool is_q = head < a.n_head;
     float v = is_q ? p[head * 2 * D + d] : p[kv_base + (head - a.n_head) * D + d];
-    float rstd = rsqrtf(block_sum(v * v) / D + a.eps);
-    x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+    if (kNorm) {
+        float rstd = rsqrtf(block_sum(v * v) / D + a.eps);
+        x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+    } else {
+        x[d] = v;
+    }
     __syncthreads();
     float out = x[d];
     int half = a.n_rot / 2;
@@ -193,10 +203,16 @@ ChunkArgs to_chunk_args(const inference_cuda_attn_prep_chunk_args *a) {
     return k;
 }
 
+/* A null norm pair selects the instance without the per-head RMS norm. The branch is on the
+ * host, so each instance is compiled as the kernel it is. */
 Failure launch_chunk(const ChunkArgs &k, void *stream) {
     Failure failure;
-    attn_prep_chunk_k<<<dim3(k.n_head + 2 * k.n_kv_head, k.m), kHeadDim, 0, (cudaStream_t)stream>>>(
-        k);
+    if (k.q_norm)
+        attn_prep_chunk_k<true>
+            <<<dim3(k.n_head + 2 * k.n_kv_head, k.m), kHeadDim, 0, (cudaStream_t)stream>>>(k);
+    else
+        attn_prep_chunk_k<false>
+            <<<dim3(k.n_head + 2 * k.n_kv_head, k.m), kHeadDim, 0, (cudaStream_t)stream>>>(k);
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }

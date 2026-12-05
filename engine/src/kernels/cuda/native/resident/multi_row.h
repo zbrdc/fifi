@@ -97,7 +97,8 @@ int inference_cuda_gdn_delta_multi_ieee_launch(const inference_cuda_gdn_delta_mu
 /* attn_prep_rows for n rows of n sequences: row r takes the position word of rows[r].step. */
 typedef struct inference_cuda_attn_prep_multi_args {
     const void *proj;     /* f32 [n][ld] */
-    const void *q_norm;
+    const void *q_norm;   /* 256 floats, or NULL together with k_norm for a layer whose query
+                           * and key heads are not normalized; one NULL alone is refused */
     const void *k_norm;
     void *k_rows;         /* f32 [n][n_kv_head][256] */
     void *v_rows;

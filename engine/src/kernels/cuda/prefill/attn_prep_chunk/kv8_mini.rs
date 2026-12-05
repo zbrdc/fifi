@@ -142,8 +142,10 @@ impl Mini {
                     rope_base: BASE,
                 },
                 proj: self.proj.range(0, self.proj.bytes())?,
-                q_norm: self.qn.range(0, self.qn.bytes())?,
-                k_norm: self.kn.range(0, self.kn.bytes())?,
+                norms: Some((
+                    self.qn.range(0, self.qn.bytes())?,
+                    self.kn.range(0, self.kn.bytes())?,
+                )),
                 q: self.q.range(0, self.q.bytes())?,
                 mode: PrepChunkMode::RowsOut {
                     k_rows: self.k.range(0, self.k.bytes())?,
@@ -181,8 +183,10 @@ impl Mini {
                 proj: self
                     .proj
                     .range(row * self.shape.ld * 4, self.shape.ld * 4)?,
-                q_norm: self.qn.range(0, self.qn.bytes())?,
-                k_norm: self.kn.range(0, self.kn.bytes())?,
+                norms: Some((
+                    self.qn.range(0, self.qn.bytes())?,
+                    self.kn.range(0, self.kn.bytes())?,
+                )),
                 q: self.q.range(
                     row * q_bytes(1, 16, self.shape.head_dim),
                     q_bytes(1, 16, self.shape.head_dim),

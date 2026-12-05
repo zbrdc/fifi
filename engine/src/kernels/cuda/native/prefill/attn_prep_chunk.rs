@@ -122,8 +122,9 @@ pub(in crate::kernels::cuda) enum PrepChunkOut<'a> {
 
 pub(in crate::kernels::cuda) struct AttnPrepChunkRaw<'a> {
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
-    pub(in crate::kernels::cuda) q_norm: RawRange<'a>,
-    pub(in crate::kernels::cuda) k_norm: RawRange<'a>,
+    /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
+    /// heads are not normalized.
+    pub(in crate::kernels::cuda) norms: Option<(RawRange<'a>, RawRange<'a>)>,
     pub(in crate::kernels::cuda) q: RawRange<'a>,
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) out: PrepChunkOut<'a>,
@@ -187,8 +188,10 @@ fn check_prep_chunk(io: &AttnPrepChunkRaw<'_>) -> Result<(), DeviceFailure> {
         PrepChunkOut::RowsOut { .. } => 4,
     };
     let sized = io.proj.bytes() >= need.proj
-        && io.q_norm.bytes() >= norm
-        && io.k_norm.bytes() >= norm
+        && io
+            .norms
+            .as_ref()
+            .is_none_or(|(q_norm, k_norm)| q_norm.bytes() >= norm && k_norm.bytes() >= norm)
         && io.q.bytes() >= need.q
         && kv_a.bytes() >= need.kv
         && kv_b.bytes() >= need.kv
@@ -198,8 +201,9 @@ fn check_prep_chunk(io: &AttnPrepChunkRaw<'_>) -> Result<(), DeviceFailure> {
             .as_ref()
             .is_none_or(|range| range.bytes() >= need.inv_freq);
     let aligned = io.proj.offset().is_multiple_of(4)
-        && io.q_norm.offset().is_multiple_of(4)
-        && io.k_norm.offset().is_multiple_of(4)
+        && io.norms.as_ref().is_none_or(|(q_norm, k_norm)| {
+            q_norm.offset().is_multiple_of(4) && k_norm.offset().is_multiple_of(4)
+        })
         && io.q.offset().is_multiple_of(16)
         && kv_a.offset().is_multiple_of(kv_align)
         && kv_b.offset().is_multiple_of(kv_align)
@@ -220,11 +224,11 @@ fn check_prep_chunk(io: &AttnPrepChunkRaw<'_>) -> Result<(), DeviceFailure> {
     if let Some(status) = &io.status {
         written.push(Span::of(status, 4));
     }
-    let mut reads = vec![
-        Span::of(&io.proj, need.proj),
-        Span::of(&io.q_norm, norm),
-        Span::of(&io.k_norm, norm),
-    ];
+    let mut reads = vec![Span::of(&io.proj, need.proj)];
+    if let Some((q_norm, k_norm)) = &io.norms {
+        reads.push(Span::of(q_norm, norm));
+        reads.push(Span::of(k_norm, norm));
+    }
     if let Some(range) = &io.inv_freq {
         reads.push(Span::of(range, need.inv_freq));
     }
@@ -255,8 +259,14 @@ fn c_args(io: &AttnPrepChunkRaw<'_>) -> AttnPrepChunkArgsRaw {
     };
     AttnPrepChunkArgsRaw {
         proj: io.proj.address().cast_const(),
-        q_norm: io.q_norm.address().cast_const(),
-        k_norm: io.k_norm.address().cast_const(),
+        q_norm: io
+            .norms
+            .as_ref()
+            .map_or(std::ptr::null(), |(q, _)| q.address().cast_const()),
+        k_norm: io
+            .norms
+            .as_ref()
+            .map_or(std::ptr::null(), |(_, k)| k.address().cast_const()),
         k_cache,
         v_cache,
         q: io.q.address(),

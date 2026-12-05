@@ -94,7 +94,9 @@ pub(crate) enum PrepChunkMode<'b> {
 /// - `proj`: f32 `[m][ld]` with `ld >= (n_head * 2 + n_kv_head * 2) * 256`, 4-byte aligned;
 ///   per q head `[q 256 | gate 256]` (the gate half is not read here), then the k heads, then
 ///   the v heads. The row layout is `attn_prep`'s.
-/// - `q_norm`, `k_norm`: f32 256 each, 4-byte aligned; they may alias each other.
+/// - `norms`: the per-head RMSNorm weights of the query and key heads, f32 256 each, 4-byte
+///   aligned; they may alias each other. `None` for a layer whose heads are not normalized:
+///   q and k go to the rope as they are.
 /// - `q`: f32 `[m][n_head][256]`, 16-byte aligned; NaN on a refused launch.
 /// - `status`: `None`, or one device `i32` — the prefill status word — that receives mask 8
 ///   on a refused launch and is untouched by a valid one.
@@ -102,8 +104,9 @@ pub(crate) struct AttnPrepChunkCall<'b> {
     pub(crate) shape: AttnPrepChunkShape,
     pub(crate) rope: RopeParams,
     pub(crate) proj: DeviceRange<'b>,
-    pub(crate) q_norm: DeviceRange<'b>,
-    pub(crate) k_norm: DeviceRange<'b>,
+    /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
+    /// heads are not normalized.
+    pub(crate) norms: Option<(DeviceRange<'b>, DeviceRange<'b>)>,
     pub(crate) q: DeviceRange<'b>,
     pub(crate) mode: PrepChunkMode<'b>,
     pub(crate) status: Option<DeviceRange<'b>>,
@@ -199,8 +202,10 @@ fn check_fit(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
     let norm = HEAD_DIM * 4;
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
-    require_fit("q_norm", &call.q_norm, norm, 4)?;
-    require_fit("k_norm", &call.k_norm, norm, 4)?;
+    if let Some((q_norm, k_norm)) = &call.norms {
+        require_fit("q_norm", q_norm, norm, 4)?;
+        require_fit("k_norm", k_norm, norm, 4)?;
+    }
     require_fit(
         "q",
         &call.q,
@@ -252,11 +257,15 @@ fn check_apart(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     if let Some(status) = &call.status {
         written.push(Claim::of("status", status, 4));
     }
-    let mut read = vec![
-        Claim::of("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w)),
-        Claim::of("q_norm", &call.q_norm, HEAD_DIM * 4),
-        Claim::of("k_norm", &call.k_norm, HEAD_DIM * 4),
-    ];
+    let mut read = vec![Claim::of(
+        "proj",
+        &call.proj,
+        proj_bytes(shape.m, shape.ld, row_w),
+    )];
+    if let Some((q_norm, k_norm)) = &call.norms {
+        read.push(Claim::of("q_norm", q_norm, HEAD_DIM * 4));
+        read.push(Claim::of("k_norm", k_norm, HEAD_DIM * 4));
+    }
     if let Some(inv_freq) = &call.inv_freq {
         read.push(Claim::of("inv_freq", inv_freq, shape.n_rot / 2 * 4));
     }
@@ -292,8 +301,10 @@ impl CudaContext {
             PrepChunkMode::RowsOut { .. } => MODE_ROWS_OUT,
         };
         let proj = self.raw_range(&call.proj)?;
-        let q_norm = self.raw_range(&call.q_norm)?;
-        let k_norm = self.raw_range(&call.k_norm)?;
+        let norms = match &call.norms {
+            Some((q_norm, k_norm)) => Some((self.raw_range(q_norm)?, self.raw_range(k_norm)?)),
+            None => None,
+        };
         let q = self.raw_range(&call.q)?;
         let inv_freq = call
             .inv_freq
@@ -326,8 +337,7 @@ impl CudaContext {
                 raw,
                 AttnPrepChunkRaw {
                     proj,
-                    q_norm,
-                    k_norm,
+                    norms,
                     q,
                     status,
                     out,

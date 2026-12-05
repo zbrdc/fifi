@@ -1332,11 +1332,12 @@ impl<'a> LoopStep<'a> {
                     weights.extend(resolved.projections());
                 }
                 Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { stem, gate },
+                    scoring: attend::Scoring::Rotary { stem, gate, norms },
                     ..
                 } => {
-                    let resolved = attend::resolve(&map, stem, self.attn_dims, gate.is_some())
-                        .expect("a layer");
+                    let resolved =
+                        attend::resolve(&map, stem, self.attn_dims, gate.is_some(), *norms)
+                            .expect("a layer");
                     weights.extend(resolved.projections());
                 }
                 Mixer::Attend { .. } => {}

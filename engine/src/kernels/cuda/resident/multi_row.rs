@@ -431,8 +431,9 @@ pub(crate) struct PrepMultiCall<'b> {
     pub(crate) ld: usize,
     pub(crate) rope: RopeParams,
     pub(crate) proj: DeviceRange<'b>,
-    pub(crate) q_norm: DeviceRange<'b>,
-    pub(crate) k_norm: DeviceRange<'b>,
+    /// The per-head RMSNorm weights of the query and key heads, f32 256 each, or `None` for a
+    /// layer whose heads are not normalized.
+    pub(crate) norms: Option<(DeviceRange<'b>, DeviceRange<'b>)>,
     pub(crate) k_rows: DeviceRange<'b>,
     pub(crate) v_rows: DeviceRange<'b>,
     pub(crate) q: DeviceRange<'b>,
@@ -618,8 +619,10 @@ impl CudaContext {
         }
         let f = size_of::<f32>();
         require_fit("proj", &call.proj, ((n - 1) * call.ld + row_w) * f, 4)?;
-        require_fit("q_norm", &call.q_norm, HEAD_DIM * f, 4)?;
-        require_fit("k_norm", &call.k_norm, HEAD_DIM * f, 4)?;
+        if let Some((q_norm, k_norm)) = &call.norms {
+            require_fit("q_norm", q_norm, HEAD_DIM * f, 4)?;
+            require_fit("k_norm", k_norm, HEAD_DIM * f, 4)?;
+        }
         let q_bytes = n * call.n_head * HEAD_DIM * f;
         let kv_bytes = n * call.n_kv_head * HEAD_DIM * f;
         require_fit("q", &call.q, q_bytes, 16)?;
@@ -634,11 +637,15 @@ impl CudaContext {
         if let Some(inv_freq) = &call.inv_freq {
             require_fit("inv_freq", inv_freq, inv_freq_bytes, 4)?;
         }
-        let mut reads = vec![
-            Claim::of("proj", &call.proj, ((n - 1) * call.ld + row_w) * f),
-            Claim::of("q_norm", &call.q_norm, HEAD_DIM * f),
-            Claim::of("k_norm", &call.k_norm, HEAD_DIM * f),
-        ];
+        let mut reads = vec![Claim::of(
+            "proj",
+            &call.proj,
+            ((n - 1) * call.ld + row_w) * f,
+        )];
+        if let Some((q_norm, k_norm)) = &call.norms {
+            reads.push(Claim::of("q_norm", q_norm, HEAD_DIM * f));
+            reads.push(Claim::of("k_norm", k_norm, HEAD_DIM * f));
+        }
         if let Some(inv_freq) = &call.inv_freq {
             reads.push(Claim::of("inv_freq", inv_freq, inv_freq_bytes));
         }
@@ -661,20 +668,26 @@ impl CudaContext {
         ] {
             apart_from_rows_per_cell(call.rows, name, range, bytes, per_cell)?;
         }
-        for (name, range, bytes) in [
-            ("proj", &call.proj, ((n - 1) * call.ld + row_w) * f),
-            ("q_norm", &call.q_norm, HEAD_DIM * f),
-            ("k_norm", &call.k_norm, HEAD_DIM * f),
-        ] {
-            apart_from_rows(call.rows, name, range, bytes, None)?;
+        apart_from_rows(
+            call.rows,
+            "proj",
+            &call.proj,
+            ((n - 1) * call.ld + row_w) * f,
+            None,
+        )?;
+        if let Some((q_norm, k_norm)) = &call.norms {
+            apart_from_rows(call.rows, "q_norm", q_norm, HEAD_DIM * f, None)?;
+            apart_from_rows(call.rows, "k_norm", k_norm, HEAD_DIM * f, None)?;
         }
         if let Some(inv_freq) = &call.inv_freq {
             apart_from_rows(call.rows, "inv_freq", inv_freq, inv_freq_bytes, None)?;
         }
         let raw = PrepMultiRaw {
             proj: self.raw_range(&call.proj)?,
-            q_norm: self.raw_range(&call.q_norm)?,
-            k_norm: self.raw_range(&call.k_norm)?,
+            norms: match &call.norms {
+                Some((q_norm, k_norm)) => Some((self.raw_range(q_norm)?, self.raw_range(k_norm)?)),
+                None => None,
+            },
             k_rows: self.raw_range(&call.k_rows)?,
             v_rows: self.raw_range(&call.v_rows)?,
             q: self.raw_range(&call.q)?,

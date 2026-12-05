@@ -43,7 +43,7 @@
     "src/ops.cu": {
       "restored_from": "src/kernels.cu",
       "vendored_sha256": "e514e857b4d0472a79d373157e49bc4d0bc62a86a4363a596d1d56eb32b76b1b",
-      "patched_sha256": "25b1a55b94dcdebb766ba5c56587c22ea602b881f138e6563ddd99f84a9f465e"
+      "patched_sha256": "c092aa1c89f8e2e483189fc548113a626142b075209c5594ccee1aaee0821700"
     },
     "src/ops.h": {
       "restored_from": "src/kernels.h",
@@ -286,6 +286,17 @@
         "src/ops.h": {
           "before_sha256": "d8dbbad576003911ba868e474392745d6204994a1c08c50abf2fda2c03b85460",
           "after_sha256": "f4bd52adb7dae4720a94823fec5e49023cfc325041c4545fb1af0bf5cd1d74e3"
+        }
+      }
+    },
+    {
+      "id": "ATTN-PREP-NO-HEAD-NORM",
+      "description": "attn_prep runs the per-head RMSNorm of the query and key heads only when both norm pointers are non-null; a null pair selects the instance without it (a layer whose heads are not normalized, MiniCPM5). The instance with the norm is the kernel before this patch, unchanged.",
+      "diff": "patches/ATTN-PREP-NO-HEAD-NORM.patch",
+      "files": {
+        "src/ops.cu": {
+          "before_sha256": "25b1a55b94dcdebb766ba5c56587c22ea602b881f138e6563ddd99f84a9f465e",
+          "after_sha256": "c092aa1c89f8e2e483189fc548113a626142b075209c5594ccee1aaee0821700"
         }
       }
     }

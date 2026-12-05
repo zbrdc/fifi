@@ -425,8 +425,7 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
                 ld: ATTN_LD,
                 rope: ROPE,
                 proj: proj_b.range(0, proj_bytes).unwrap(),
-                q_norm: qn_b.range(0, D * 4).unwrap(),
-                k_norm: kn_b.range(0, D * 4).unwrap(),
+                norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
@@ -502,8 +501,7 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
                     // The host's advisory position: the refusal under test is the kernel's.
                     admit_pos: 0,
                     proj: proj_row,
-                    q_norm: qn_b.range(0, D * 4).unwrap(),
-                    k_norm: kn_b.range(0, D * 4).unwrap(),
+                    norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
                     k_rows: k.range(0, kv_row_bytes).unwrap(),
                     v_rows: v.range(0, kv_row_bytes).unwrap(),
                     q: q.range(0, q_row).unwrap(),
@@ -1345,8 +1343,10 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
                 ld: ATTN_LD,
                 rope: ROPE,
                 proj: proj.range(0, ((n - 1) * ATTN_LD + ATTN_LD) * 4).unwrap(),
-                q_norm: q_norm.range(0, D * 4).unwrap(),
-                k_norm: k_norm.range(0, D * 4).unwrap(),
+                norms: Some((
+                    q_norm.range(0, D * 4).unwrap(),
+                    k_norm.range(0, D * 4).unwrap(),
+                )),
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
@@ -1399,8 +1399,10 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
                     rope: ROPE,
                     admit_pos: 0,
                     proj: proj.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap(),
-                    q_norm: q_norm.range(0, D * 4).unwrap(),
-                    k_norm: k_norm.range(0, D * 4).unwrap(),
+                    norms: Some((
+                        q_norm.range(0, D * 4).unwrap(),
+                        k_norm.range(0, D * 4).unwrap(),
+                    )),
                     k_rows: k.range(0, kv_row_bytes).unwrap(),
                     v_rows: v.range(0, kv_row_bytes).unwrap(),
                     q: q.range(0, q_row).unwrap(),
@@ -2553,8 +2555,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                     ld: ATTN_LD,
                     rope: ROPE,
                     proj: proj_b.range(0, proj_bytes).unwrap(),
-                    q_norm: qn_b.range(0, D * 4).unwrap(),
-                    k_norm: kn_b.range(0, D * 4).unwrap(),
+                    norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
                     k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                     v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                     q: q_m.range(0, n * q_row).unwrap(),
@@ -2575,8 +2576,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                 ld: ATTN_LD,
                 rope: ROPE,
                 proj: proj_b.range(0, proj_bytes).unwrap(),
-                q_norm: qn_b.range(0, D * 4).unwrap(),
-                k_norm: kn_b.range(0, D * 4).unwrap(),
+                norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
@@ -2595,8 +2595,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                 ld: ATTN_LD,
                 rope: ROPE,
                 proj: proj_b.range(0, proj_bytes).unwrap(),
-                q_norm: qn_b.range(0, D * 4).unwrap(),
-                k_norm: kn_b.range(0, D * 4).unwrap(),
+                norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
                 k_rows: k_base.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_base.range(0, n * kv_row_bytes).unwrap(),
                 q: q_base.range(0, n * q_row).unwrap(),
@@ -2632,8 +2631,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                     rope: ROPE,
                     admit_pos: p as usize,
                     proj: proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap(),
-                    q_norm: qn_b.range(0, D * 4).unwrap(),
-                    k_norm: kn_b.range(0, D * 4).unwrap(),
+                    norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
                     k_rows: k_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
                     v_rows: v_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
                     q: q_s.range(r * q_row, q_row).unwrap(),
@@ -2671,4 +2669,125 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
         rig.read(&q_base, n * q_row),
         "YaRN q must differ from unscaled q at 300K/512K"
     );
+}
+
+/// The layer kind without the per-head query and key norms: the rope turns the projection as it
+/// is. The single-row entry is the reference of the many-rows one, and the first query head of
+/// the first row is the host rotation of the same projection floats.
+#[test]
+fn attn_prep_without_norms_matches_single_row_and_the_host_rotation() {
+    if !testkit::device_present("attn_prep_without_norms_matches_single_row_and_the_host_rotation")
+    {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x0e0e_0a0a);
+    let positions = [5_i32, 70_i32];
+    let n = positions.len();
+    let rows: Vec<RowBytes> = positions
+        .iter()
+        .map(|&p| row_bytes(&mut rng, p, p + 1))
+        .collect();
+    let proj = normal(&mut rng, n * ATTN_LD, 1.0);
+    let proj_b = rig.up(&proj);
+    let q_row = N_HEAD * D * 4;
+    let kv_row_bytes = N_KV * D * 4;
+    let many: Vec<RowBuffers> = rows.iter().map(|r| upload_row(&rig, r)).collect();
+    let table = rig
+        .ctx
+        .kv_rows(&many.iter().map(kv_row).collect::<Vec<_>>())
+        .expect("kv table");
+    let (q_m, k_m, v_m) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+    rig.ctx
+        .attn_prep_multi(
+            &rig.stream,
+            PrepMultiCall {
+                n_head: N_HEAD,
+                n_kv_head: N_KV,
+                n_rot: 64,
+                ld: ATTN_LD,
+                rope: ROPE,
+                proj: proj_b.range(0, n * ATTN_LD * 4).unwrap(),
+                norms: None,
+                k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
+                v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
+                q: q_m.range(0, n * q_row).unwrap(),
+                rows: &table,
+                inv_freq: None,
+            },
+        )
+        .expect("prep many without norms");
+    let (q_s, k_s, v_s) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+    for (r, &p) in positions.iter().enumerate() {
+        rig.ctx
+            .attn_prep_rows(
+                &rig.stream,
+                AttnPrepRowsCall {
+                    shape: AttnPrepShape {
+                        m: 1,
+                        n_head: N_HEAD,
+                        n_kv_head: N_KV,
+                        head_dim: D,
+                        n_rot: 64,
+                        has_gate: true,
+                        slot: SlotMode::Position,
+                        rows: CELLS,
+                        ld: ATTN_LD,
+                    },
+                    rope: ROPE,
+                    admit_pos: p as usize,
+                    proj: proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap(),
+                    norms: None,
+                    k_rows: k_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
+                    v_rows: v_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
+                    q: q_s.range(r * q_row, q_row).unwrap(),
+                    pos: many[r].step.range(4, 4).unwrap(),
+                    status: many[r].step.range(16, 4).unwrap(),
+                    inv_freq: None,
+                },
+            )
+            .expect("single row without norms");
+    }
+    for (name, got, want, len) in [
+        ("q", &q_m, &q_s, n * q_row),
+        ("k", &k_m, &k_s, n * kv_row_bytes),
+        ("v", &v_m, &v_s, n * kv_row_bytes),
+    ] {
+        assert_eq!(
+            rig.read(got, len),
+            rig.read(want, len),
+            "{name} without norms: many rows differ from single rows"
+        );
+    }
+    let got = rig.read(&q_m, q_row);
+    for d in 0..D {
+        let want = if d < 64 {
+            let half = 32;
+            let i = d % half;
+            let theta =
+                f64::from(positions[0]) * f64::from(ROPE.rope_base).powf(-2.0 * i as f64 / 64.0);
+            let (sn, cs) = theta.sin_cos();
+            let (x0, x1) = (f64::from(proj[i]), f64::from(proj[i + half]));
+            if d < half {
+                x0 * cs - x1 * sn
+            } else {
+                x0 * sn + x1 * cs
+            }
+        } else {
+            f64::from(proj[d])
+        };
+        let got = f32::from_le_bytes(got[d * 4..d * 4 + 4].try_into().unwrap());
+        assert!(
+            (f64::from(got) - want).abs() <= 1e-5,
+            "q[{d}] is {got}, the rotation of the projection is {want}"
+        );
+    }
 }

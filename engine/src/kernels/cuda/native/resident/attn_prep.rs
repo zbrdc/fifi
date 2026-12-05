@@ -83,8 +83,9 @@ pub(in crate::kernels::cuda) struct AttnInts {
 
 pub(in crate::kernels::cuda) struct AttnPrepRaw<'a> {
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
-    pub(in crate::kernels::cuda) q_norm: RawRange<'a>,
-    pub(in crate::kernels::cuda) k_norm: RawRange<'a>,
+    /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
+    /// heads are not normalized.
+    pub(in crate::kernels::cuda) norms: Option<(RawRange<'a>, RawRange<'a>)>,
     pub(in crate::kernels::cuda) k_cache: RawRange<'a>,
     pub(in crate::kernels::cuda) v_cache: RawRange<'a>,
     pub(in crate::kernels::cuda) q: RawRange<'a>,
@@ -140,8 +141,10 @@ fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
 
 fn check_fit(io: &AttnPrepRaw<'_>, need: &Needs) -> bool {
     fits(&io.proj, need.proj, 4)
-        && fits(&io.q_norm, need.norm, 4)
-        && fits(&io.k_norm, need.norm, 4)
+        && io
+            .norms
+            .as_ref()
+            .is_none_or(|(q, k)| fits(q, need.norm, 4) && fits(k, need.norm, 4))
         && fits(&io.q, need.q, 16)
         && fits(&io.k_cache, need.cache, 16)
         && fits(&io.v_cache, need.cache, 16)
@@ -166,12 +169,11 @@ fn check_attn_prep(io: &AttnPrepRaw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&io.v_cache, need.cache),
         Span::of(&io.status, 4),
     ];
-    let read = [
-        Span::of(&io.proj, need.proj),
-        Span::of(&io.q_norm, need.norm),
-        Span::of(&io.k_norm, need.norm),
-        Span::of(&io.pos, 4),
-    ];
+    let mut read = vec![Span::of(&io.proj, need.proj), Span::of(&io.pos, 4)];
+    if let Some((q_norm, k_norm)) = &io.norms {
+        read.push(Span::of(q_norm, need.norm));
+        read.push(Span::of(k_norm, need.norm));
+    }
     if let Some(range) = &io.inv_freq {
         let span = Span::of(range, need.inv_freq);
         // A read may overlap another read; only the written extents must stay apart.
@@ -196,10 +198,11 @@ pub(in crate::kernels::cuda) fn attn_prep_launch(
 ) -> Result<(), DeviceFailure> {
     check_attn_prep(&call)?;
     let ints = call.ints;
+    let norms = call.norms.as_ref();
     let args = AttnPrepArgsRaw {
         proj: call.proj.address().cast_const(),
-        q_norm: call.q_norm.address().cast_const(),
-        k_norm: call.k_norm.address().cast_const(),
+        q_norm: norms.map_or(std::ptr::null(), |(q, _)| q.address().cast_const()),
+        k_norm: norms.map_or(std::ptr::null(), |(_, k)| k.address().cast_const()),
         k_cache: call.k_cache.address(),
         v_cache: call.v_cache.address(),
         q: call.q.address(),
