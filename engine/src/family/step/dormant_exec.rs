@@ -3601,7 +3601,9 @@ impl StepPlanSpec {
 
     /// d3: the planned decision a sparse plan embodies, in the shared row the capability
     /// preflight renders and the execution profile carries. A plan without an indexer has no such
-    /// row: there is no sparse decision to record.
+    /// row: there is no sparse decision to record. Under cfg(test) while the tests are its only
+    /// callers; its documented consumers stay the capability preflight and the execution profile.
+    #[cfg(test)]
     pub(crate) fn sparse_decision(&self) -> Option<crate::family::plan_decision::PlanDecision> {
         self.indexer.map(|i| i.decision(self.attend_slots))
     }
@@ -4740,7 +4742,7 @@ mod tests {
         match refused {
             Err(EngError::MemoryPlan(msg)) => {
                 assert!(
-                    msg.contains(&plan.family),
+                    msg.contains(plan.family),
                     "the refusal names the family: {msg}"
                 )
             }

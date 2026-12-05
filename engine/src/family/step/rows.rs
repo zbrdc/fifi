@@ -2834,11 +2834,7 @@ impl Device for Cuda {
                     .saturating_mul(hq)
                     .saturating_mul(QSA_ATTN_PART_STRIDE)
                     .saturating_mul(4);
-                let fits = if per_split == 0 {
-                    1
-                } else {
-                    part.bytes() / per_split
-                };
+                let fits = part.bytes().checked_div(per_split).unwrap_or(1);
                 fits.clamp(1, dims.row_splits.min(QSA_ATTN_MAX_SPLITS))
             },
         };

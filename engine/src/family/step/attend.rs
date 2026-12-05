@@ -1845,7 +1845,7 @@ mod tests {
                     attended: Rows::both(&self.att_q8, &self.att_f32),
                     part: &self.part,
                     inv_freq: &self.inv_freq,
-                    indexer: scored.then(|| IndexerRows {
+                    indexer: scored.then_some(IndexerRows {
                         queries: &self.iq,
                         scores: &self.iscores,
                         chosen: &self.ichosen,
