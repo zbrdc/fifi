@@ -1899,6 +1899,10 @@ mod tests {
                         break;
                     }
                 }
+                // The kernel's ordered compaction emits the chosen blocks in ascending index
+                // (`qsa_select` walks the blocks in order after the radix select); the score order
+                // only decides which blocks are in the set.
+                blocks.sort_unstable();
                 Ok(blocks)
             }
 
