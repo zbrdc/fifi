@@ -3484,7 +3484,6 @@ impl StepPlanSpec {
             heads_kv,
             head_dim,
             q8_default_on,
-            indexer: None,
             rope_params,
         )
     }
