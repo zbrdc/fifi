@@ -13,7 +13,12 @@
 // The facts are read by the CUDA-build starts; the host build compiles them without a reader.
 #![allow(dead_code, reason = "the CUDA-build starts read the facts")]
 
+// The sampler reads the CUDA driver. The host and Mac builds compile the names the schedulers
+// call as no-ops, so the schedulers keep one call path on every build.
 #[cfg(feature = "native-cuda")]
+pub(crate) mod alloc_sampler;
+#[cfg(not(feature = "native-cuda"))]
+#[path = "alloc_sampler_host.rs"]
 pub(crate) mod alloc_sampler;
 pub(crate) mod card_short;
 mod device;
