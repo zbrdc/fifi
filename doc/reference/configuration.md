@@ -40,6 +40,7 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | `think_replay` | no | `false` drops prior assistant reasoning from rendered prompts for this engine (`true` is rejected; omit for the default). |
 | `notice_toolwrap` | no | `false` renders system messages after assistant turns as plain system text (`true` is rejected; omit for the default). |
 | `prefix_reuse` | no | `true` or `false` for this engine only, overriding top-level `prefix_reuse` and the family default. |
+| `spell_check` | no | Path of a Hunspell `.dic` word list (the `.aff` rules beside it, same stem, apply when present). Misspelled prose words in **user** messages and raw `/v1/completions` prompts take the dictionary's first correction before tokenization; system, developer, assistant and tool content is never changed. Only lowercase or capitalized words of four or more letters between whitespace or prose punctuation are candidates, so acronyms, CamelCase, identifiers, paths and URLs stay as sent. Off when absent. Startup fails if the file is unreadable or malformed. |
 
 ### Local storage
 

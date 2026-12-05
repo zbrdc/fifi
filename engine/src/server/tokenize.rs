@@ -113,7 +113,8 @@ pub(crate) async fn encode(
     let entry = entry_of(&state, &object)?;
     let bundle = Arc::clone(&entry.bundle);
     let ids = blocking(move || match source {
-        Source::Text(text) => bundle.tokenizer().encode(&text),
+        // Through the engine's spell check, so the ids are the ids a completion would encode.
+        Source::Text(text) => bundle.encode_text(&text),
         Source::Chat(chat) => bundle.encode_prompt(&chat.messages, &chat.tools, chat.thinking),
     })
     .await?;

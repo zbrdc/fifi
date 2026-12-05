@@ -9,6 +9,7 @@ mod output;
 pub mod protocol;
 mod pyjson;
 mod pystr;
+mod spellcheck;
 mod stop;
 mod template;
 pub mod toolcall;

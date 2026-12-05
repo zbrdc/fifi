@@ -318,6 +318,35 @@ fn apply_replay_overrides(
     }
 }
 
+/// Turns on the per-entry spell check of user prompts and names the
+/// dictionary on stderr, or fails the start when it cannot load. Like the
+/// replay opt-outs, applied while the bundle is still uniquely held: a
+/// check that cannot be attached is a startup error, never a silent skip.
+fn apply_spell_check(
+    id: &str,
+    bundle: &mut Arc<TokenizerBundle>,
+    config: &EngineConfig,
+) -> Result<(), StartupError> {
+    let Some(dictionary) = &config.spell_check else {
+        return Ok(());
+    };
+    match Arc::get_mut(bundle) {
+        Some(bundle) => bundle.enable_spell_check(dictionary).map_err(|error| {
+            StartupError(format!("engine {id} failed to start: {}", describe(&error)))
+        })?,
+        None => {
+            return Err(StartupError(format!(
+                "engine {id} failed to start: the spell check could not be applied (the bundle is already shared)"
+            )));
+        }
+    }
+    eprintln!(
+        "engine {id}: spell check on (dictionary {})",
+        dictionary.display()
+    );
+    Ok(())
+}
+
 /// Renders engine loading stages on stderr while any engine is still
 /// loading: one line per real stage transition (the family's own start
 /// code announces them; nothing is invented here), then one ready line
@@ -594,6 +623,7 @@ pub(crate) fn start_one(
     // The env rollback (ENGINESRV_THINK_REPLAY=0) resolved inside
     // the template already wins over anything set here.
     apply_replay_overrides(&config.id, &mut bundle, config)?;
+    apply_spell_check(&config.id, &mut bundle, config)?;
     // The label comes from the loader result, not from a second `exists` call, so the file
     // cannot change between the read and the log line.
     eprintln!(
@@ -1413,6 +1443,7 @@ mod tests {
             family: "fake".to_string(),
             think_replay: None,
             notice_toolwrap: None,
+            spell_check: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,
@@ -1488,6 +1519,7 @@ mod tests {
             family: family.to_string(),
             think_replay: None,
             notice_toolwrap: None,
+            spell_check: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,

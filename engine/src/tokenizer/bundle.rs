@@ -2,10 +2,12 @@ use super::{
     ChatTemplate, IncrementalDecoder, PromptMessage, Role, Tokenizer, ToolSpec,
     encode::ByteOffsets,
     protocol::{ChatProtocol, PreservedMarkers, ThinkingControl},
+    spellcheck::SpellChecker,
     toolcall::Start,
 };
 use crate::{EngError, checkpoint_json::UniqueValue};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -56,6 +58,10 @@ pub struct TokenizerBundle {
     template: ChatTemplate,
     preserved: PreservedMarkers,
     notes: Vec<String>,
+    /// Corrects user-role content before any render; `None` until an
+    /// engine's `spell_check` key names a dictionary (off by default: the
+    /// correction rewrites what the user wrote).
+    spell_check: Option<SpellChecker>,
     /// Bundle-local render/encode counter for the work comparison between
     /// the derived and three-pass boundary paths (the work tests pin
     /// derived <= reference on the deriving, ineligible-fallback,
@@ -386,6 +392,13 @@ fn empty_render() -> EngError {
     EngError::BadRequest("rendered prompt is empty".to_string())
 }
 
+/// One stderr line per request whose prompt the spell check changed.
+fn report_corrections(replaced: usize) {
+    if replaced > 0 && !cfg!(test) {
+        eprintln!("spell check: corrected {replaced} word(s) in the prompt before tokenization");
+    }
+}
+
 impl TokenizerBundle {
     /// Loads the tokenizer files of `dir`. The pin names the revision the engine was qualified on.
     /// A file whose bytes differ from the pin, a vocabulary size that differs from the pinned
@@ -585,6 +598,7 @@ impl TokenizerBundle {
             template,
             preserved,
             notes,
+            spell_check: None,
             #[cfg(test)]
             counts: std::sync::Mutex::new((0, 0)),
         })
@@ -699,11 +713,50 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: impl Into<ThinkingControl>,
     ) -> Result<String, EngError> {
+        let msgs = &self.checked(msgs);
         let rendered = self.template.render(msgs, tools, thinking.into())?;
         if rendered.is_empty() {
             return Err(empty_render());
         }
         Ok(rendered)
+    }
+
+    /// Turns on spell checking of user prompts from the Hunspell dictionary
+    /// at `dic` (see [`SpellChecker::load`]); every prompt's user content is
+    /// corrected before the template renders it. Called while the bundle is
+    /// still uniquely held, at engine start: a bad dictionary fails the start.
+    pub fn enable_spell_check(&mut self, dic: &Path) -> Result<(), EngError> {
+        self.spell_check = Some(SpellChecker::load(dic)?);
+        Ok(())
+    }
+
+    /// The request's messages with their user content spell-checked when the
+    /// engine turned the check on; the borrowed input otherwise. Runs once
+    /// per request at the public entry points, so every downstream path
+    /// (full, head, derived, warm) renders the same text and the warm cache's
+    /// key and digest cover the corrected messages. A request whose text
+    /// changed leaves one stderr line, so a rewritten prompt is never silent.
+    fn checked<'a>(&self, msgs: &'a [PromptMessage]) -> Cow<'a, [PromptMessage]> {
+        let Some(checker) = &self.spell_check else {
+            return Cow::Borrowed(msgs);
+        };
+        let (corrected, replaced) = checker.correct_messages(msgs);
+        report_corrections(replaced);
+        corrected
+    }
+
+    /// Encodes one raw prompt (`/v1/completions`) as written, after the spell
+    /// check the engine turned on; without one, exactly `tokenizer().encode`.
+    pub fn encode_text(&self, text: &str) -> Result<Vec<u32>, EngError> {
+        let text = match &self.spell_check {
+            Some(checker) => {
+                let (corrected, replaced) = checker.correct_text(text);
+                report_corrections(replaced);
+                corrected
+            }
+            None => Cow::Borrowed(text),
+        };
+        self.tokenizer.encode(&text)
     }
 
     pub fn encode_prompt(
@@ -712,7 +765,7 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: impl Into<ThinkingControl>,
     ) -> Result<Vec<u32>, EngError> {
-        self.encode_prompt_control(msgs, tools, thinking.into())
+        self.encode_prompt_control(&self.checked(msgs), tools, thinking.into())
     }
 
     fn encode_prompt_control(
@@ -737,6 +790,7 @@ impl TokenizerBundle {
         thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, Start), EngError> {
         let control = thinking.into();
+        let msgs = &self.checked(msgs);
         let rendered = self.counted_render(msgs, tools, control)?;
         if rendered.is_empty() {
             return Err(empty_render());
@@ -769,6 +823,7 @@ impl TokenizerBundle {
         thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
         let control = thinking.into();
+        let msgs = &self.checked(msgs);
         let ids = self.encode_prompt_control(msgs, tools, control)?;
         let head = self.counted_head_render(msgs, tools, control)?;
         let head_ids = self.counted_encode(&head)?;
@@ -954,6 +1009,7 @@ impl TokenizerBundle {
         thinking: ThinkingControl,
     ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
         self.template.protocol.validate_thinking(thinking)?;
+        let msgs = &self.checked(msgs);
         // At most one tools serialization and one digest per request: the
         // key reuses the JSON string, the digest hashes it, and `warm_turn`
         // stores the already-computed digest instead of re-deriving it
@@ -1320,6 +1376,7 @@ impl TokenizerBundle {
         thinking: ThinkingControl,
         suffix_override: Option<&[u32]>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
+        let msgs = &self.checked(msgs);
         // The full prompt renders once; the ids, the suffix step and the
         // fallback all reuse it. The head renders once, reused by both the
         // suffix step and the fallback encode — the fallback's renders and
