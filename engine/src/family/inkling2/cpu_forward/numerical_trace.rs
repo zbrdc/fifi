@@ -149,6 +149,24 @@ fn numerical_trace() {
         rows.push(logits);
     }
 
+    // A device arm keeps its K/V rows in the device ring; one readback after the last token
+    // gives every visit's rows without touching what the run computed.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    if device {
+        model.materialize_resident().unwrap();
+    }
+    let visit_rows: Vec<(usize, Vec<[f32; 4]>)> = model
+        .state
+        .iter()
+        .map(|visit| visit.parity_row_stats())
+        .collect();
+    assert!(
+        visit_rows
+            .iter()
+            .all(|(first, rows)| *first + rows.len() == next),
+        "every visit's rows end at the last position"
+    );
+
     let vocab = model.vocab_size() as usize;
     assert!(rows.iter().all(|row| row.len() == vocab));
     let output = Path::new(&output);
@@ -172,6 +190,12 @@ fn numerical_trace() {
             .map(|row| row.iter().map(|value| format!("{value:016x}")).collect::<Vec<_>>())
             .collect::<Vec<_>>(),
         "switches": switches,
+        // Per visit: the position of the oldest kept row and, oldest first, the L2 norm and
+        // the maximum magnitude of the K row and of the V row.
+        "visit_rows": visit_rows
+            .iter()
+            .map(|(first, rows)| serde_json::json!([first, rows]))
+            .collect::<Vec<_>>(),
     });
     fs::write(
         output.with_extension("json"),
@@ -179,8 +203,9 @@ fn numerical_trace() {
     )
     .unwrap();
     eprintln!(
-        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}",
+        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back",
         rows.len(),
-        generated.len()
+        generated.len(),
+        visit_rows.iter().map(|(_, rows)| rows.len()).sum::<usize>()
     );
 }

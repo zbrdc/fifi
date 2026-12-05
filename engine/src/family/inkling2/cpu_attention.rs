@@ -1393,6 +1393,31 @@ impl VisitState {
         hash.finish()
     }
 
+    /// Quantitative twin of [`Self::parity_fingerprint`] for the trace: the position of the
+    /// oldest kept row and, per row oldest first, the L2 norm and the maximum magnitude of its
+    /// K and V rows. A visit whose rows only the device ring holds reports no rows.
+    #[cfg(test)]
+    pub(super) fn parity_row_stats(&self) -> (usize, Vec<[f32; 4]>) {
+        fn stats(row: &[f32]) -> [f32; 2] {
+            let norm = row.iter().map(|value| value * value).sum::<f32>().sqrt();
+            let max = row.iter().fold(0.0f32, |max, value| max.max(value.abs()));
+            [norm, max]
+        }
+        let first = self.position.saturating_sub(self.keys.len());
+        let rows = self
+            .keys
+            .iter()
+            .rev()
+            .zip(self.values.iter().rev())
+            .map(|(key, value)| {
+                let [key_norm, key_max] = stats(key);
+                let [value_norm, value_max] = stats(value);
+                [key_norm, key_max, value_norm, value_max]
+            })
+            .collect();
+        (first, rows)
+    }
+
     pub(super) fn checkpoint(&self, capacity: usize) -> VisitUndo {
         self.checkpoint_attention(capacity).with_mlp(self)
     }
