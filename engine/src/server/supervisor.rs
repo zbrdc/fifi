@@ -1465,7 +1465,8 @@ mod tests {
     }
 
     /// The front's row for a supervised worker carries the worker's own instance identity, read
-    /// by the production health poll from the worker's engine row.
+    /// by the production health poll from the worker's engine row, and only with the front's
+    /// switch on.
     #[tokio::test]
     async fn the_front_reports_the_workers_own_instance_identity() {
         let engine = testkit::engine(testkit::script("unused"));
@@ -1490,12 +1491,16 @@ mod tests {
             .unwrap_or_else(poison)
             .insert("w1".to_string(), Arc::clone(&worker));
         let url = format!("http://{addr}/v1/engines");
+        let polled = Arc::clone(&worker);
         let observed = tokio::task::spawn_blocking(move || {
-            observe(&url, WORKER_KEY, worker.as_ref(), &Mutex::new(Vec::new()))
+            observe(&url, WORKER_KEY, polled.as_ref(), &Mutex::new(Vec::new()))
         })
         .await
         .expect("the health poll");
         assert!(observed);
+        // A worker that reports an identity although the front has the switch off does not
+        // change the front's row: the gate is the front's own switch.
+        worker.status.lock().unwrap_or_else(poison).instance_id = Some(own.clone());
         let (status, _headers, bytes) = testkit::send(
             &router(Arc::clone(&state)),
             testkit::get("/v1/engines", Some(testkit::API_KEY)),
