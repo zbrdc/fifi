@@ -521,6 +521,48 @@ impl QsaIndexerSpec {
         }
     }
 
+    /// The planned decision a sparse visit embodies, in the shared [`PlanDecision`] row that the
+    /// capability preflight renders and the execution profile carries. The row is the reason a
+    /// plan prices pooled keys at all: without it a reader cannot tell an indexer-scored visit
+    /// from a dense one, and the alternative it refuses is named with its cost.
+    pub(crate) fn decision(
+        self,
+        attend_slots: usize,
+    ) -> crate::family::plan_decision::PlanDecision {
+        use crate::family::plan_decision::{
+            PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
+        };
+        let pooled_per_position = self.idx_dim as u64 * 4 / self.ratio.max(1) as u64;
+        PlanDecision {
+            name: "attention scoring".to_owned(),
+            chosen: format!(
+                "indexer-scored sparse attention: {slots} visits, one pooled key each {ratio} positions at {dim} f32 ({pooled_per} B per position), f16 K/V",
+                slots = attend_slots,
+                ratio = self.ratio,
+                dim = self.idx_dim,
+                pooled_per = pooled_per_position,
+            ),
+            alternatives: vec![PlanAlternative {
+                option: "dense rotary attention over the whole cache".to_owned(),
+                verdict: "does not fit".to_owned(),
+                reason: format!(
+                    "a {dim}-wide f32 pooled key is {pooled_per} B per position per visit; a dense \
+                     read prices no pooled key and the visit's selection has nothing to read",
+                    dim = self.idx_dim,
+                    pooled_per = pooled_per_position,
+                ),
+            }],
+            fixed_at: PlanFixity::Load,
+            scope: PlanScope::ShapeClass,
+            source: PlanSource::Measured,
+            env: None,
+            numerics: PlanNumerics::Tolerance,
+            // Per position, per visit: the amortized pooled key the rate carries.
+            vram_bytes: Some(pooled_per_position.saturating_mul(attend_slots as u64)),
+            tuning_ms: None,
+        }
+    }
+
     /// Bytes of the pooled indexer key cache `f32 [cap_blocks][idx_dim]` for `positions` rows.
     pub(crate) fn index_key_bytes(self, positions: usize) -> Result<usize, EngError> {
         self.validate()?;
@@ -2292,6 +2334,41 @@ mod tests {
             heads_kv: 2,
             head_dim: 256,
         }
+    }
+
+    /// d3: the sparse visit's planned decision is a shared row, and a plan without an indexer
+    /// produces none — a dense visit has no indexer to decide about.
+    #[test]
+    fn a_sparse_visit_reports_its_planned_decision_as_a_shared_row() {
+        use crate::family::plan_decision::{PlanFixity, PlanNumerics, PlanScope, PlanSource};
+
+        let spec = QsaIndexerSpec::new(4, 128).expect("the Qwen4 geometry");
+        let row = spec.decision(10);
+        assert_eq!(row.name, "attention scoring");
+        assert!(row.chosen.contains("10 visits"), "{}", row.chosen);
+        assert!(row.chosen.contains("4 positions"), "{}", row.chosen);
+        assert!(
+            row.chosen.contains("128 f32"),
+            "the pooled key's width is named: {}",
+            row.chosen
+        );
+        // 128 f32 per pooled key, one key per four positions: 128 B per position per visit.
+        assert_eq!(row.vram_bytes, Some(10 * 128));
+        assert_eq!(row.fixed_at, PlanFixity::Load);
+        assert_eq!(row.scope, PlanScope::ShapeClass);
+        assert_eq!(row.source, PlanSource::Measured);
+        assert_eq!(row.numerics, PlanNumerics::Tolerance);
+        assert_eq!(row.alternatives.len(), 1);
+        assert_eq!(row.alternatives[0].verdict, "does not fit");
+        assert!(
+            row.alternatives[0].reason.contains("128 B per position"),
+            "the refused alternative carries its cost: {}",
+            row.alternatives[0].reason
+        );
+
+        // A one-position block pools every position, so the row's own number follows the ratio.
+        let unit = QsaIndexerSpec::new(1, 64).expect("a unit ratio");
+        assert_eq!(unit.decision(1).vram_bytes, Some(64 * 4));
     }
 
     #[test]

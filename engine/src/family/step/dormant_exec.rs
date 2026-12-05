@@ -3599,6 +3599,13 @@ impl StepPlanSpec {
         Ok(found.map(|(spec, _)| spec))
     }
 
+    /// d3: the planned decision a sparse plan embodies, in the shared row the capability
+    /// preflight renders and the execution profile carries. A plan without an indexer has no such
+    /// row: there is no sparse decision to record.
+    pub(crate) fn sparse_decision(&self) -> Option<crate::family::plan_decision::PlanDecision> {
+        self.indexer.map(|i| i.decision(self.attend_slots))
+    }
+
     /// Sets the plan's indexer from the layers it places, so a builder that hands the plan its
     /// recipe — rather than a hand-set field — still yields the pooled key plane the sparse read
     /// needs, and only where a visit scores sparsely.
@@ -4424,6 +4431,26 @@ mod tests {
                 .expect("every attention visit carries the indexer");
             assert_eq!((got.ratio, got.idx_dim), (4, 128));
         }
+
+        // d3: the row exists for the indexed plan and not for the dense one, and it names the
+        // same pooled key the layout allocates.
+        assert!(
+            qwen36_plan_spec().sparse_decision().is_none(),
+            "a plan without an indexer records no sparse decision"
+        );
+        let row = qwen36_plan_spec()
+            .with_indexer(indexer)
+            .sparse_decision()
+            .expect("an indexed plan records its decision");
+        assert_eq!(row.name, "attention scoring");
+        assert_eq!(
+            row.vram_bytes,
+            Some(
+                qwen36_plan_spec().attend_slots as u64 * u64::from(indexer.idx_dim) * 4
+                    / u64::from(indexer.ratio)
+            ),
+            "the row prices the same pooled key the layout allocates"
+        );
 
         let plain = Count::default();
         State::from_layout(&plain, &without).expect("state without an indexer");
