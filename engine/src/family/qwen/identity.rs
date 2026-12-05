@@ -141,12 +141,10 @@ pub(crate) fn protocol_of_config(config: &[u8]) -> Result<ChatProtocol, EngError
     Ok(protocol_of(by_dims(&Dims::read(config)?, Shape::Next)?))
 }
 
-/// The protocol of the next-shape model a GGUF's declared geometry identifies.
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
-))]
+/// The protocol of the next-shape model a GGUF's declared geometry identifies. Its callers are
+/// the CUDA start of a GGUF and the GGUF tests; a Metal start widens this when it reads the
+/// geometry.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen) fn protocol_of_dims(dims: &Dims) -> Result<ChatProtocol, EngError> {
     Ok(protocol_of(by_dims(dims, Shape::Next)?))
 }
