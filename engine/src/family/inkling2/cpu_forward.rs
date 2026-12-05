@@ -18,6 +18,8 @@ use crate::{EngError, expert_tier::ExpertId};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod controller_batch;
 mod depth_mix;
+#[cfg(test)]
+mod numerical_trace;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod prefill;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]

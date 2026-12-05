@@ -1371,7 +1371,7 @@ impl VisitState {
         ]
     }
 
-    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn parity_fingerprint(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();

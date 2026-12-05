@@ -1,0 +1,176 @@
+//! Numerical qualification trace (Dan, 2026-12-05): one token sequence on the CPU serial
+//! path or on the CUDA path, writing per-position logits and per-visit state fingerprints so
+//! the comparator can place the earliest divergence between residency configurations. The
+//! sequence is the same file for every path, so token ids, positions, weights and numerical
+//! configuration are matched by construction. Test-only tooling.
+
+use super::CpuForward;
+use std::{env, fs, path::Path};
+
+fn number(name: &str, default: &str) -> usize {
+    env::var(name)
+        .unwrap_or_else(|_| default.to_string())
+        .parse()
+        .unwrap_or_else(|err| panic!("{name}: {err}"))
+}
+
+fn flag(name: &str) -> bool {
+    env::var(name).as_deref() == Ok("1")
+}
+
+fn argmax(row: &[f32]) -> u32 {
+    row.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(index, _)| index as u32)
+        .unwrap()
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn enable_device(model: &mut CpuForward) -> bool {
+    if !flag("FIFI_NUMERICAL_TRACE_CUDA") {
+        return false;
+    }
+    model.enable_cuda(0).unwrap();
+    assert!(model.supports_grouped_prefill());
+    true
+}
+
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+fn enable_device(_model: &mut CpuForward) -> bool {
+    assert!(
+        !flag("FIFI_NUMERICAL_TRACE_CUDA"),
+        "this build has no native-cuda feature"
+    );
+    false
+}
+
+/// Feeds the rows before the first logits position: one grouped prefill in `grouped` mode on
+/// the device, else token by token.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn feed_head(model: &mut CpuForward, head: &[u32], mode: &str, device: bool) {
+    if mode == "grouped" && device {
+        assert!(head.len() >= 2, "a grouped prefill needs two or more rows");
+        model.prefill_grouped(head).unwrap();
+    } else {
+        for &token in head {
+            model.token(token, false).unwrap();
+        }
+    }
+}
+
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+fn feed_head(model: &mut CpuForward, head: &[u32], _mode: &str, _device: bool) {
+    for &token in head {
+        model.token(token, false).unwrap();
+    }
+}
+
+fn write_rows(path: &Path, rows: &[Vec<f32>]) {
+    let bytes: Vec<u8> = rows
+        .iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+#[ignore = "tooling: set FIFI_NUMERICAL_TRACE_IN, FIFI_NUMERICAL_TRACE_OUT and FIFI_INKLING_MODEL_DIR; minutes per sequence"]
+fn numerical_trace() {
+    let input = env::var_os("FIFI_NUMERICAL_TRACE_IN").expect("token id file");
+    let output = env::var_os("FIFI_NUMERICAL_TRACE_OUT").expect("output path prefix");
+    let directory = env::var_os("FIFI_INKLING_MODEL_DIR").expect("Inkling GGUF directory");
+    let tokens: Vec<u32> = fs::read_to_string(&input)
+        .unwrap()
+        .split(',')
+        .map(|value| value.trim().parse().unwrap())
+        .collect();
+    let prefix = number("FIFI_NUMERICAL_TRACE_PREFIX", "1");
+    let generate = number("FIFI_NUMERICAL_TRACE_GENERATE", "0");
+    let mode = env::var("FIFI_NUMERICAL_TRACE_MODE").unwrap_or_else(|_| "serial".into());
+    let taps = flag("FIFI_NUMERICAL_TRACE_TAPS");
+    assert!(
+        (1..=tokens.len()).contains(&prefix),
+        "the prefix is 1..=the sequence length"
+    );
+    assert!(
+        mode == "serial" || mode == "grouped",
+        "mode is serial or grouped"
+    );
+
+    let mut model = CpuForward::open(Path::new(&directory), tokens.len() + generate).unwrap();
+    let device = enable_device(&mut model);
+    let visits = model.state.len();
+    assert!(visits > 0, "the model keeps a state per visit");
+    let (head, _) = tokens.split_at(prefix - 1);
+    feed_head(&mut model, head, &mode, device);
+
+    // `ids` grows by the greedy picks when the path generates its own continuation; every
+    // row's logits are kept for the positions from the prefix's last token on.
+    let mut ids = tokens.clone();
+    let mut generated = Vec::new();
+    let mut rows = Vec::new();
+    let mut fingerprints = Vec::new();
+    let mut tap_rows = Vec::new();
+    let mut next = prefix - 1;
+    while next < ids.len() {
+        let logits = model.token(ids[next], true).unwrap().unwrap();
+        next += 1;
+        assert_eq!(model.position(), next);
+        fingerprints.push(
+            model
+                .state
+                .iter()
+                .map(|visit| visit.parity_fingerprint())
+                .collect::<Vec<_>>(),
+        );
+        if taps {
+            tap_rows.push(model.features[next - 1].to_vec());
+        }
+        if next == ids.len() && generated.len() < generate {
+            let picked = argmax(&logits);
+            generated.push(picked);
+            ids.push(picked);
+        }
+        rows.push(logits);
+    }
+
+    let vocab = model.vocab_size() as usize;
+    assert!(rows.iter().all(|row| row.len() == vocab));
+    let output = Path::new(&output);
+    write_rows(&output.with_extension("logits"), &rows);
+    if taps {
+        write_rows(&output.with_extension("taps"), &tap_rows);
+    }
+    let switches: std::collections::BTreeMap<String, String> = env::vars()
+        .filter(|(name, _)| name.starts_with("FIFI_"))
+        .collect();
+    let meta = serde_json::json!({
+        "model_dir": directory.to_string_lossy(),
+        "mode": mode,
+        "device": device,
+        "vocab": vocab,
+        "visits": visits,
+        "ids": tokens,
+        "generated": generated,
+        "emitted_from": prefix - 1,
+        "positions": rows.len(),
+        "argmax": rows.iter().map(|row| argmax(row)).collect::<Vec<_>>(),
+        "fingerprints": fingerprints
+            .iter()
+            .map(|row| row.iter().map(|value| format!("{value:016x}")).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        "switches": switches,
+    });
+    fs::write(
+        output.with_extension("json"),
+        serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+    eprintln!(
+        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}",
+        rows.len(),
+        generated.len()
+    );
+}
