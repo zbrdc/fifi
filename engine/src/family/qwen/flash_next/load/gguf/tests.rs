@@ -4152,6 +4152,43 @@ fn qwen4_recipe_reads_only_tensors_its_file_holds_in_both_layouts() {
     }
 }
 
+/// The published Qwen4 file serves its recipe: the three Q4_K shards of
+/// `ggml-org/Qwen4-35B-A3B-GGUF` (the S4c package's checkpoints, 882 tensors in shards 2 and 3)
+/// opened by the production loader, checked by the Qwen4 recipe through the production path,
+/// and every published tensor named by the map. Runs when `QWEN4_PUBLISHED` names the directory
+/// holding the shards; prints and returns otherwise.
+#[test]
+fn the_published_file_serves_the_qwen4_recipe() {
+    use crate::family::recipe::Recipe;
+    use crate::family::spec::QWEN4_35B_A3B;
+    use std::collections::BTreeSet;
+    let Some(dir) = std::env::var_os("QWEN4_PUBLISHED") else {
+        eprintln!("skipped: QWEN4_PUBLISHED does not name the published shards");
+        return;
+    };
+    let first = std::path::Path::new(&dir).join("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf");
+    let model = GgufModel::open(&first)
+        .expect("open")
+        .expect("a qwen4exp model");
+    Recipe::from_spec(&QWEN4_35B_A3B)
+        .unwrap()
+        .with_ngram_rows(1)
+        .unwrap()
+        .check_map(model.map())
+        .expect("every role is named by the published file");
+    let named: BTreeSet<&str> = model
+        .map()
+        .entries()
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(
+        named.len(),
+        882,
+        "every published tensor is one the map reads"
+    );
+}
+
 /// The small model of a geometry carries the same bytes for every role in both layouts: read
 /// role by role, the fused file and the apart file agree, and the map places each fused role on
 /// its rows of the pair's tensor (the gate after the qkv rows, the alpha after the beta rows,
