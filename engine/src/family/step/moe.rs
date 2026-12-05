@@ -59,7 +59,7 @@ pub(crate) enum SigmoidRule {
         not(test),
         expect(
             dead_code,
-            reason = "constructed by the Metal device and by MiniCPM5's recipe tests; no served CUDA profile uses it yet"
+            reason = "constructed only by MiniCPM5's recipe, which no served profile runs yet, and by its tests"
         )
     )]
     Host { floor: f32, scale: f32 },

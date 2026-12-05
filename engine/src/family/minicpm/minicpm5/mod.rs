@@ -88,14 +88,17 @@ pub const MINICPM5_15B_A2B5: MiniCPM5Spec = MiniCPM5Spec {
     down_q6k_layers: &[1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27],
 };
 
-/// The floor the modeling code adds to the sum of the kept router scores. The reference reads
-/// it in every test build; the recipe reads it where the shared step is compiled.
+/// The floor under the sum of the kept router scores. The reference adds it to the sum; the
+/// shared step divides by the greater of the sum and it
+/// (`kernels/cuda/native/resident/router.cu`). The two forms agree for every kept sum above
+/// 6.7e-13 (`wa`: 1e-20 * 2^26). The reference reads it in every test build; the recipe reads
+/// it where the shared step is compiled.
 #[cfg(any(
     test,
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-pub const ROUTED_SUM_FLOOR: f32 = 1e-20;
+const ROUTED_SUM_FLOOR: f32 = 1e-20;
 
 impl MiniCPM5Spec {
     /// The query, gate and output width of the attention: `heads * head_dim` (4,096).

@@ -35,6 +35,8 @@ pub(crate) fn layers(spec: MiniCPM5Spec) -> Vec<Layer> {
                 forward: if spec.moe(layer) {
                     Forward::Routed(moe::Names {
                         router: name("ffn_gate_inp.weight"),
+                        // `Host`, not `Device`: the reference rounds its sigmoid and its scores as
+                        // Rust does, so parity is judged against this rule before the kernel's own.
                         rule: moe::Router::Sigmoid {
                             bias: name("exp_probs_b.bias"),
                             rule: moe::SigmoidRule::Host {
@@ -67,8 +69,6 @@ pub(crate) fn layers(spec: MiniCPM5Spec) -> Vec<Layer> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use crate::family::minicpm::minicpm5::MINICPM5_15B_A2B5;
 
@@ -150,31 +150,26 @@ mod tests {
                 panic!("block {layer} does not score by sigmoid with the host's rule");
             };
             assert_eq!(bias, &format!("blk.{layer}.exp_probs_b.bias"));
-            assert_eq!(
-                (*floor, *scale),
-                (ROUTED_SUM_FLOOR, MINICPM5_15B_A2B5.routed_scale)
-            );
+            // Literals, not the recipe's own constants: this pins the checkpoint's rule.
+            assert_eq!((*floor, *scale), (1e-20, 3.66));
         }
     }
 
     #[test]
     fn the_layers_name_exactly_the_checkpoint_tensors_beside_the_embedding() {
         let spec = MINICPM5_15B_A2B5;
-        let inventory: BTreeSet<String> = spec
+        let mut inventory: Vec<String> = spec
             .inventory()
             .into_iter()
             .map(|tensor| tensor.name)
             .collect();
         assert_eq!(inventory.len(), 418);
-        let mut named: BTreeSet<String> = layers(spec).iter().flat_map(Layer::tensors).collect();
+        inventory.retain(|name| name != "token_embd.weight");
+        let mut named: Vec<String> = layers(spec).iter().flat_map(Layer::tensors).collect();
         named.extend(["output.weight".to_owned(), "output_norm.weight".to_owned()]);
-        let embedding = BTreeSet::from(["token_embd.weight".to_owned()]);
-        assert_eq!(
-            named,
-            inventory
-                .difference(&embedding)
-                .cloned()
-                .collect::<BTreeSet<String>>()
-        );
+        // Sorted lists with duplicates kept: a set comparison would hide a tensor named twice.
+        inventory.sort();
+        named.sort();
+        assert_eq!(named, inventory);
     }
 }
