@@ -72,7 +72,7 @@ impl Scoring {
                 Self::check_sparse_device::<DefaultDevice>(map.family)?;
                 #[cfg(feature = "native-cuda")]
                 if let Some(dims) = dims {
-                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, 0)?;
+                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, None)?;
                 }
                 attend.check(map, dims)?;
                 check_indexer_on(map, indexer)
@@ -101,7 +101,7 @@ impl Scoring {
                 Self::check_sparse_device(map.family)?;
                 #[cfg(feature = "native-cuda")]
                 if let Some(dims) = dims {
-                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, 0)?;
+                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, None)?;
                 }
                 attend.check_on(map, dims)?;
                 check_indexer_on(map, indexer)
@@ -120,11 +120,12 @@ impl Scoring {
         )))
     }
 
-    /// An indexer scores a visit over the rotary gated read only: any other read under it is
-    /// refused at the load, before any allocation. The kernels read a gate column (a fifth
-    /// quarter of the head), so a rotary read without one would read key data as gates.
+    /// An indexer scores a visit over the rotary read only: any other read under it is refused at
+    /// the load, before any allocation. `gate: None` is the normal case: the loader merges a
+    /// separate gate tensor into the query projection, so the read is gated either way — what the
+    /// kernels need is the double-width query row, checked by [`sparse_query_rows_ok`].
     fn check_sparse_inner(attend: &Self) -> Result<(), EngError> {
-        if matches!(attend, Self::Rotary { gate: Some(_), .. }) {
+        if matches!(attend, Self::Rotary { .. }) {
             return Ok(());
         }
         Err(EngError::BadRequest(
@@ -199,14 +200,14 @@ pub(crate) fn resolve_indexer_on<'a, D: Device>(
 
 /// Whether the device reads an indexer-scored visit of this geometry: the attention's widths
 /// and cache rows and the indexer's dims against the kernels' limits. The refusal names every
-/// limit the geometry breaks, so a load stops before any allocation. `cache_rows = 0` means the
-/// cache is not yet admitted (the load): the cache-dependent bounds are then left to the check
-/// the walk runs with the real `cache.rows` before it queues any call.
+/// limit the geometry breaks, so a load stops before any allocation. `cache_rows: None` means the
+/// cache is not admitted yet; a caller that knows it (`Some(rows)`, the walk and the opens that
+/// take a cache capacity) gets the cache-dependent bounds too, and `Some(0)` is refused.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn sparse_geometry_ok(
     dims: Dims,
     indexer: IndexerDims,
-    cache_rows: usize,
+    cache_rows: Option<usize>,
 ) -> Result<(), EngError> {
     use crate::kernels::cuda::resident::qsa_attn::{
         QSA_ATTN_HEAD, QSA_ATTN_MAX_BUDGET, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS,
@@ -272,17 +273,19 @@ pub(crate) fn sparse_geometry_ok(
     if !(2..=max_ratio).contains(&ratio) {
         broken.push(format!("a block ratio of 2 to {max_ratio} (not {ratio})"));
     }
-    let cap_blocks = cache_rows.div_ceil(ratio.max(1));
-    if cache_rows > QSA_ATTN_MAX_ROWS || cap_blocks > QSA_MAX_CAP_BLOCKS {
-        broken.push(format!(
-            "a cache of at most 2^30 - 1 rows and 2^24 blocks (not {cache_rows} rows, {cap_blocks} blocks)"
-        ));
-    }
-    if cache_rows != 0 && cache_rows < ratio {
-        // A cache shorter than one block has nothing to select: `cap_blocks` would be 0.
-        broken.push(format!(
-            "a cache of at least one block of {ratio} rows (not {cache_rows})"
-        ));
+    if let Some(rows) = cache_rows {
+        let cap_blocks = rows.div_ceil(ratio.max(1));
+        if rows > QSA_ATTN_MAX_ROWS || cap_blocks > QSA_MAX_CAP_BLOCKS {
+            broken.push(format!(
+                "a cache of at most 2^30 - 1 rows and 2^24 blocks (not {rows} rows, {cap_blocks} blocks)"
+            ));
+        }
+        if rows < ratio {
+            // A cache shorter than one block has nothing to select: `cap_blocks` would be 0.
+            broken.push(format!(
+                "a cache of at least one block of {ratio} rows (not {rows})"
+            ));
+        }
     }
     let budget_blocks = indexer.budget as usize / ratio.max(1);
     if budget_blocks > QSA_ATTN_MAX_BUDGET {
@@ -296,6 +299,25 @@ pub(crate) fn sparse_geometry_ok(
     Err(EngError::BadRequest(format!(
         "an indexer-scored visit on this device needs {}",
         broken.join("; ")
+    )))
+}
+
+/// A sparse visit reads the gate half of every head's query row (`h * 2 * head_dim + head_dim`
+/// in the row, as `qsa_attn` reads it), so the query projection must carry `2 * heads * head_dim`
+/// rows: a separate gate tensor is merged into it by the loader.
+pub(crate) fn sparse_query_rows_ok(
+    q_rows: usize,
+    heads: usize,
+    head_dim: usize,
+    family: &str,
+) -> Result<(), EngError> {
+    if q_rows == 2 * heads * head_dim {
+        return Ok(());
+    }
+    Err(EngError::Checkpoint(format!(
+        "{family}: an indexer-scored visit reads queries fused with their gate: the query weight\
+         has {q_rows} rows, not the {} of {heads} heads",
+        2 * heads * head_dim
     )))
 }
 
@@ -840,6 +862,8 @@ pub(crate) fn mix_sparse<'a, D: Device>(
     }
     let (hq, hd) = (layer.heads, layer.head_dim);
     let (q_rows, kv_rows) = (D::weight_rows(layer.q), D::weight_rows(layer.k));
+    // Before any call: the kernels read each head's gate out of the query row.
+    sparse_query_rows_ok(q_rows, hq, hd, io.family)?;
     let idx_off = q_rows + 2 * kv_rows;
     let idx_q = D::weight_rows(indexer.query);
     let (ld, hidden, width) = (
@@ -1006,7 +1030,8 @@ mod tests {
             row_splits: 1,
         };
         let indexer = IndexerDims::new(4, 128, 4, 2048, 64, 10_000.0, 1e-6).unwrap();
-        assert!(sparse_geometry_ok(dims, indexer, 1 << 20).is_ok());
+        assert!(sparse_geometry_ok(dims, indexer, None).is_ok());
+        assert!(sparse_geometry_ok(dims, indexer, Some(1 << 20)).is_ok());
 
         let error = sparse_geometry_ok(
             Dims {
@@ -1014,7 +1039,7 @@ mod tests {
                 ..dims
             },
             indexer,
-            0,
+            None,
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("head of 256 values (not 128)"));
@@ -1031,21 +1056,21 @@ mod tests {
         let error = sparse_geometry_ok(
             dims,
             IndexerDims::new(4, 100, 4, 2048, 32, 1.0, 1e-6).unwrap(),
-            0,
+            None,
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("multiple of 32 from 32 to 1024 (not 100)"));
         let error = sparse_geometry_ok(
             dims,
             IndexerDims::new(4, 128, 128, 2048, 32, 1.0, 1e-6).unwrap(),
-            0,
+            None,
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("block ratio of 2 to 64 (not 128)"));
         let error = sparse_geometry_ok(
             dims,
             IndexerDims::new(4, 128, 1, 2048, 32, 1.0, 1e-6).unwrap(),
-            0,
+            None,
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("block ratio of 2 to 64 (not 1)"));
@@ -1055,12 +1080,16 @@ mod tests {
                 ..dims
             },
             indexer,
-            0,
+            None,
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("multiple of the kv heads (not 15 over 2)"));
-        let error = sparse_geometry_ok(dims, indexer, 3).unwrap_err();
+        let error = sparse_geometry_ok(dims, indexer, Some(3)).unwrap_err();
         assert!(format!("{error:?}").contains("at least one block of 4 rows (not 3)"));
+        // The gate rule: a sparse read needs the fused double-width query row.
+        assert!(sparse_query_rows_ok(2 * 16 * 256, 16, 256, "qwen").is_ok());
+        let error = sparse_query_rows_ok(16 * 256, 16, 256, "qwen").unwrap_err();
+        assert!(format!("{error:?}").contains("fused with their gate"));
     }
     #[test]
     fn q8_layout_and_geometry_gate() {

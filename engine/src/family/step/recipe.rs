@@ -1064,7 +1064,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                         let mut cache = m.state().cache(*slot)?;
                         cache.window = m.attend_window(*slot);
                         let keys = m.state().indexer_cache(*slot)?;
-                        attend::sparse_geometry_ok(dims, indexer_dims, cache.rows)?;
+                        attend::sparse_geometry_ok(dims, indexer_dims, Some(cache.rows))?;
                         attend::mix_sparse(
                             &io,
                             &resolved,
