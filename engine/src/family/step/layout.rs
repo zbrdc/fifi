@@ -2336,6 +2336,48 @@ mod tests {
         }
     }
 
+    /// d3, item 7: the row travels the shared contract end to end — into the profile, into the
+    /// profile's digest, into the identity and into the per-request receipt. What this does *not*
+    /// show is a production reporter: `process_identity()` (`family/execution_identity.rs:235`)
+    /// builds its identity once with `device: None` and `decisions: Vec::new()`, and no code fills
+    /// either in afterwards, so a served `/v1/system` block carries an empty `decisions` array
+    /// today. The contract carries the row; the reporting of a loaded executor is the missing
+    /// piece, and it belongs to the execution-identity owner.
+    #[test]
+    fn the_sparse_decision_travels_the_execution_profile_identity_and_receipt() {
+        use crate::family::execution_identity::{
+            BuildIdentity, ExecutionIdentity, ExecutionProfile, PreparedTerms,
+        };
+
+        let row = QsaIndexerSpec::new(4, 128)
+            .expect("the Qwen4 geometry")
+            .decision(10);
+        let build = BuildIdentity::of_this_build();
+        let bare = ExecutionProfile::new(build.clone(), None, Vec::new());
+        let with_row = ExecutionProfile::new(build, None, vec![row]);
+        assert_ne!(
+            bare.digest, with_row.digest,
+            "the row is part of the profile's identity digest"
+        );
+
+        let json = serde_json::to_value(&with_row).expect("a profile serializes");
+        assert_eq!(json["decisions"][0]["name"], "attention scoring");
+        assert_eq!(
+            json["decisions"][0]["numerics"], "tolerance",
+            "a tolerance decision contributes a numeric term"
+        );
+        assert_eq!(json["decisions"][0]["scope"], "shape_class");
+
+        let identity = ExecutionIdentity::new(&with_row, &[], PreparedTerms::default());
+        assert_eq!(identity.profile_digest, with_row.digest);
+        let receipt = identity.receipt(serde_json::json!({}), PreparedTerms::default());
+        let receipt_json = serde_json::to_value(&receipt).expect("a receipt serializes");
+        assert_eq!(
+            receipt_json["identity"], identity.digest,
+            "the request receipt names the identity that carries the row"
+        );
+    }
+
     /// d3: the sparse visit's planned decision is a shared row, and a plan without an indexer
     /// produces none — a dense visit has no indexer to decide about.
     #[test]
