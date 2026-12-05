@@ -186,6 +186,30 @@ pub(crate) struct IndexerAttend<'a, D: Device = DefaultDevice> {
     pub(crate) k_norm: D::Range<'a>,
 }
 
+/// The rows an indexer's two projections must have: `heads * head_dim` for the query projection,
+/// whose rows carry every indexer head, and `head_dim` for the key projection, which pools one
+/// key head. Pure, so a load refuses a checkpoint whose indexer tensors do not match the
+/// geometry it declares before any weight is read on the device — and so the rule is tested on
+/// the host.
+pub(crate) fn indexer_rows_ok(
+    family: &str,
+    q_rows: usize,
+    k_rows: usize,
+    dims: IndexerDims,
+) -> Result<(), EngError> {
+    let (q_width, k_width) = (
+        dims.heads as usize * dims.head_dim as usize,
+        dims.head_dim as usize,
+    );
+    if q_rows != q_width || k_rows != k_width {
+        return Err(EngError::Checkpoint(format!(
+            "{family}: the indexer projections have {q_rows} and {k_rows} rows, not {q_width} \
+             and {k_width}"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolves the indexer's weights over the tensors of `map`, checking the projections' rows
 /// against its heads and its norm widths.
 pub(crate) fn resolve_indexer_on<'a, D: Device>(
@@ -197,18 +221,12 @@ pub(crate) fn resolve_indexer_on<'a, D: Device>(
         map.native(&indexer.names.query)?,
         map.native(&indexer.names.key)?,
     );
-    let (q_width, k_width) = (
-        dims.heads as usize * dims.head_dim as usize,
-        dims.head_dim as usize,
-    );
-    if D::weight_rows(query) != q_width || D::weight_rows(key) != k_width {
-        return Err(EngError::Checkpoint(format!(
-            "{}: the indexer projections have {} and {} rows, not {q_width} and {k_width}",
-            map.family,
-            D::weight_rows(query),
-            D::weight_rows(key)
-        )));
-    }
+    indexer_rows_ok(
+        map.family,
+        D::weight_rows(query),
+        D::weight_rows(key),
+        dims,
+    )?;
     let width = dims.head_dim as usize * F32;
     Ok(IndexerAttend {
         query,
@@ -1110,6 +1128,31 @@ mod tests {
         assert!(sparse_query_rows_ok(2 * 16 * 256, 16, 256, "qwen").is_ok());
         let error = sparse_query_rows_ok(16 * 256, 16, 256, "qwen").unwrap_err();
         assert!(format!("{error:?}").contains("fused with their gate"));
+    }
+
+    /// The indexer's projections are resolved against the geometry the visit declares: the query
+    /// projection carries every indexer head (`heads * head_dim` rows), the key projection one
+    /// pooled key head (`head_dim`). A checkpoint that stores either at another width stops the
+    /// load, not the first token — Qwen4's 4 x 128 and 128 are the admitted shape.
+    #[test]
+    fn the_indexer_projections_must_match_the_declared_geometry() {
+        let dims = IndexerDims::new(4, 128, 4, 2048, 64, 10_000.0, 1e-6).unwrap();
+        assert!(indexer_rows_ok("qwen", 4 * 128, 128, dims).is_ok());
+        let error = indexer_rows_ok("qwen", 3 * 128, 128, dims).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("384 and 128 rows, not 512 and 128"),
+            "{error:?}"
+        );
+        let error = indexer_rows_ok("qwen", 512, 64, dims).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("512 and 64 rows, not 512 and 128"),
+            "{error:?}"
+        );
+        // The key width follows the indexer's head, not the attention's 256-value head: an
+        // indexer declared at 64 admits 4 x 64 and 64 rows, and refuses the 128-wide tensors.
+        let narrow = IndexerDims::new(4, 64, 4, 2048, 64, 10_000.0, 1e-6).unwrap();
+        assert!(indexer_rows_ok("qwen", 4 * 64, 64, narrow).is_ok());
+        assert!(indexer_rows_ok("qwen", 4 * 128, 128, narrow).is_err());
     }
     #[test]
     fn q8_layout_and_geometry_gate() {

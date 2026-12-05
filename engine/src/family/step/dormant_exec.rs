@@ -3771,7 +3771,7 @@ fn count_state_bytes(spec: &StepPlanSpec, rows: usize, q8_kv: bool) -> Result<u6
 /// Fixed device bytes per [`State`] independent of KV cache row count (e.g., DeltaNet recurrent
 /// rings and records), derived directly from [`StepPlanSpec::state_layout`] and
 /// [`State::from_layout`].
-pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
+pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {    let at_one = count_state_bytes(spec, 1, q8_kv)?;
     let at_one = count_state_bytes(spec, 1, q8_kv)?;
     let at_two = count_state_bytes(spec, 2, q8_kv)?;
     let per_pos = at_two.checked_sub(at_one).ok_or_else(|| {
@@ -3832,6 +3832,27 @@ fn step_pooled_session_reserve_parts(
     Ok((total, per_session_fixed, idle_kv_bytes))
 }
 
+/// The indexer's own fixed bytes: each indexed visit's open-block raw-key ring plus its first
+/// pooled key block, measured as the difference between the layout's fixed bytes with and
+/// without the indexer — so the alignment padding the layout charges is counted too, and a plan
+/// without a sparse visit costs nothing. These bytes do not grow with the row count: the ring
+/// backs the open block at every capacity, and the block overhang is one block per visit.
+fn step_indexer_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
+    if spec.indexer.is_none() {
+        return Ok(0);
+    }
+    let indexed = step_session_fixed_bytes(spec, q8_kv)?;
+    let mut plain = spec.clone();
+    plain.indexer = None;
+    let dense = step_session_fixed_bytes(&plain, q8_kv)?;
+    indexed.checked_sub(dense).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: indexer fixed bytes underflow ({indexed} < {dense})",
+            spec.family
+        ))
+    })
+}
+
 /// Additional device bytes that must stay free beyond the single-session probe [`State`] when
 /// hosting `sessions` concurrent sessions in [`crate::family::pooled_sessions::PooledSessions`].
 /// Single-session serving (`sessions <= 1`) builds no `PooledSessions` and no idle part (`0` B).
@@ -3890,12 +3911,24 @@ pub(crate) fn plan_step_rows_for_free(
     let try_plan = |candidate: usize| -> Result<StepSessionPlan, EngError> {
         let (session_reserve, per_session_fixed, idle_kv_bytes) =
             step_pooled_session_reserve_parts(spec, q8_kv, candidate)?;
+        // With one session nothing else reserves the visit's own fixed bytes: the pooled part is
+        // not built (`session_reserve` is zero) and the probe state opens and drops before the
+        // free-byte measurement. Charge the indexer's raw ring and its open key block here, so a
+        // sparse plan's rows are priced against the bytes its state allocates. With more than one
+        // session the pooled part (`per_session_fixed`, measured from the same layout) carries
+        // them already.
+        let indexer_room = if candidate == 1 {
+            step_indexer_fixed_bytes(spec, q8_kv)?
+        } else {
+            0
+        };
         let fixed = keep_free
             .checked_add(dormant_fixed)
             .and_then(|v| v.checked_add(session_reserve))
+            .and_then(|v| v.checked_add(indexer_room))
             .ok_or_else(|| {
                 EngError::MemoryPlan(format!(
-                    "{}: reserved memory budget overflow ({keep_free} + {dormant_fixed} + {session_reserve})",
+                    "{}: reserved memory budget overflow ({keep_free} + {dormant_fixed} + {session_reserve} + {indexer_room})",
                     spec.family
                 ))
             })?;
@@ -4420,6 +4453,46 @@ mod tests {
             indexed.state_layout(8, true).is_err(),
             "an indexed layout must refuse the 8-bit KV cache"
         );
+    }
+
+    /// Capacity planning prices the indexer the way the state allocates it: the per-position rate
+    /// carries the amortized pooled key, the fixed reservation carries each indexed visit's raw
+    /// ring and one open key block, and the predicted footprint at any row count is at least the
+    /// layout's own count — the block rounding's overhang bounded by one block per visit.
+    #[test]
+    fn an_indexed_plan_is_priced_against_the_layout_it_allocates() {
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
+        let plan = qwen36_plan_spec().with_indexer(indexer);
+        let q8 = plan.q8_kv();
+        let rate = step_bytes_per_position(&plan).expect("indexed rate");
+        let fixed = step_session_fixed_bytes(&plan, q8).expect("indexed fixed bytes");
+
+        let block = u64::from(indexer.idx_dim) * 4;
+        let ring = u64::from(indexer.ratio) * block;
+        assert_eq!(
+            step_indexer_fixed_bytes(&plan, q8).expect("indexer fixed bytes"),
+            10 * (ring + block),
+            "ten indexed visits, each a raw ring and its open key block"
+        );
+        assert_eq!(
+            step_indexer_fixed_bytes(&qwen36_plan_spec(), false).expect("dense fixed bytes"),
+            0,
+            "a plan without a sparse visit reserves nothing for an indexer"
+        );
+
+        for rows in [1usize, 2, 3, 4, 5, 4_097] {
+            let actual = count_state_bytes(&plan, rows, q8).expect("layout bytes");
+            let predicted = fixed + rate * rows as u64;
+            assert!(
+                predicted >= actual,
+                "rows {rows}: predicted {predicted} B does not cover the state's {actual} B"
+            );
+            assert!(
+                predicted - actual <= 10 * block,
+                "rows {rows}: predicted {predicted} B over the state's {actual} B by more than one \
+                 key block per visit"
+            );
+        }
     }
 
     #[test]
