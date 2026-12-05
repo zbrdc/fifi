@@ -2439,7 +2439,7 @@ mod tests {
         // And one key is `idx_dim` f32 wide, so the plane is blocks x width.
         assert_eq!(
             spec.index_key_bytes(4).unwrap(),
-            1 * 128 * 4,
+            128 * 4,
             "one block of one key at the declared width"
         );
     }
