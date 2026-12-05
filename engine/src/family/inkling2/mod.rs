@@ -7,7 +7,12 @@ mod checkpoint;
 mod cpu_attention;
 #[cfg(target_pointer_width = "64")]
 mod cpu_forward;
-#[cfg(all(test, feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(
+    test,
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
 pub(crate) use cpu_forward::metal_prefill_stage_profile;
 #[cfg(target_pointer_width = "64")]
 mod cpu_weights;
@@ -41,11 +46,7 @@ mod serve;
 #[cfg(target_pointer_width = "64")]
 mod switches;
 
-#[cfg(all(
-    feature = "native-metal",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use cpu_forward::CpuForward;
 #[cfg(target_pointer_width = "64")]
 pub(crate) use cpu_forward::{inspect_cpu_config, inspect_gguf_config};
