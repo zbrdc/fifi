@@ -1576,6 +1576,7 @@ mod tests {
         /// carries one pooled key plane per attending visit — not one per layer, and none for the
         /// thirty DeltaNet visits — and the descriptor's geometry (ratio 4, 128-wide pooled key)
         /// is what the layout charges.
+        #[cfg(feature = "native-cuda")]
         #[test]
         fn the_qwen4_recipe_sets_the_step_plan_indexer_from_its_sparse_visits() {
             use crate::family::step::dormant_exec::{StepPlanSpec, step_bytes_per_position};
@@ -1664,6 +1665,7 @@ mod tests {
         /// step plan the shared execution allocates against, and `KvGeometry` the Flash-Next
         /// context plan and `TierPlan` divide the card and the host with — so a change to either
         /// side that the other does not follow is a divergence, not a tuning difference.
+        #[cfg(feature = "native-cuda")]
         #[test]
         fn the_step_rate_and_the_context_budget_charge_one_qwen4_position_the_same() {
             use crate::family::mem::moe_context::KvGeometry;
@@ -1711,6 +1713,7 @@ mod tests {
 
         /// A plan whose visits disagree — one dense attention visit among sparse ones, or two
         /// indexer geometries — is refused by name rather than given a plausible-looking plane.
+        #[cfg(feature = "native-cuda")]
         #[test]
         fn a_step_plan_refuses_visits_that_disagree_about_their_indexer() {
             use crate::family::step::dormant_exec::StepPlanSpec;

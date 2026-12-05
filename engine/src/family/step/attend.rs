@@ -115,7 +115,7 @@ impl Scoring {
             (Self::Relative, _) => Ok(()),
             (Self::Sparse { attend, indexer }, dims) => {
                 Self::check_sparse_inner(attend)?;
-                Self::check_sparse_device(map.family)?;
+                Self::check_sparse_device::<D>(map.family)?;
                 // No geometry or query-width check here: both are the CUDA kernels' bounds and
                 // this arm runs only where those kernels are not compiled.
                 attend.check_on(map, dims)?;
