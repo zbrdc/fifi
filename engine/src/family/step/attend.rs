@@ -1573,5 +1573,385 @@ mod tests {
                 "Q8 chunk vs 96x 1-row Q8 mismatch: cos={cos:.6} rel_l2={rel:.6} max_diff={diff:.6}"
             );
         }
+        // ---- S5.3d: the shared sparse-attention seam at Qwen4's own geometry ----
+        //
+        // Qwen4's recipe names its visit `Rotary { gate: None }` and fuses the gate into the
+        // query projection (`attn_q` = 2 x heads x head_dim rows); its indexer reads 4 heads of
+        // 128 values over pools of 4 positions. These constants are those numbers: a rig that
+        // drifts from the real visit stops proving the seam.
+        const IH: usize = 4;
+        const IDIM: usize = 128;
+        const IRATIO: usize = 4;
+        const IBUDGET: usize = 32;
+        const IROWS: usize = 8;
+
+        struct Sparse {
+            ctx: CudaContext,
+            stream: DeviceStream,
+            empty: CudaWeights,
+            wq: NativeWeight,
+            wk: NativeWeight,
+            wv: NativeWeight,
+            wo: NativeWeight,
+            wi_q: NativeWeight,
+            wi_k: NativeWeight,
+            q_norm: DeviceBuffer,
+            k_norm: DeviceBuffer,
+            iq_norm: DeviceBuffer,
+            ik_norm: DeviceBuffer,
+            inv_freq: DeviceBuffer,
+            in_f32: DeviceBuffer,
+            in_q8: DeviceBuffer,
+            proj: DeviceBuffer,
+            query: DeviceBuffer,
+            att_f32: DeviceBuffer,
+            att_q8: DeviceBuffer,
+            part: DeviceBuffer,
+            out: DeviceBuffer,
+            iq: DeviceBuffer,
+            iscores: DeviceBuffer,
+            ichosen: DeviceBuffer,
+            ikeys: DeviceBuffer,
+            irings: DeviceBuffer,
+            product_q8: DeviceBuffer,
+            fixup: DeviceBuffer,
+            host_inputs: Vec<f32>,
+        }
+
+        fn le_i32(bytes: &[u8]) -> Vec<i32> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .collect()
+        }
+
+        impl Sparse {
+            fn width() -> usize {
+                HQ * HD
+            }
+
+            /// The strided projection row: `[query and gate | key | value | index_q | index_k]`.
+            fn ld() -> usize {
+                2 * HQ * HD + 2 * HKV * HD + IH * IDIM + IDIM
+            }
+
+            fn cap_blocks() -> usize {
+                QsaIndexerSpec::new(IRATIO as u32, IDIM as u32)
+                    .unwrap()
+                    .cap_blocks(IROWS)
+            }
+
+            fn open() -> Result<Self, EngError> {
+                let ctx = CudaContext::new()?;
+                let stream = ctx.stream()?;
+                let wq = synth_q8_0_weight(&ctx, "attn_q", 2 * HQ * HD, HIDDEN, 11, 0.0015)?;
+                let wk = synth_q8_0_weight(&ctx, "attn_k", HKV * HD, HIDDEN, 23, 0.0015)?;
+                let wv = synth_q8_0_weight(&ctx, "attn_v", HKV * HD, HIDDEN, 37, 0.0015)?;
+                let wo = synth_q8_0_weight(&ctx, "attn_output", HIDDEN, HQ * HD, 53, 0.0005)?;
+                let wi_q = synth_q8_0_weight(&ctx, "attn_index_q", IH * IDIM, HIDDEN, 67, 0.0015)?;
+                let wi_k = synth_q8_0_weight(&ctx, "attn_index_k", IDIM, HIDDEN, 79, 0.0015)?;
+                let mut rng = 97u64;
+                let qn: Vec<f32> = (0..HD).map(|_| 1.0 + 0.1 * lcg_next(&mut rng)).collect();
+                let kn: Vec<f32> = (0..HD).map(|_| 1.0 + 0.1 * lcg_next(&mut rng)).collect();
+                let iqn: Vec<f32> = (0..IDIM).map(|_| 1.0 + 0.1 * lcg_next(&mut rng)).collect();
+                let ikn: Vec<f32> = (0..IDIM).map(|_| 1.0 + 0.1 * lcg_next(&mut rng)).collect();
+                let inv: Vec<f32> = (0..ROT_DIMS / 2)
+                    .map(|i| 10000.0_f32.powf(-((2 * i) as f32) / ROT_DIMS as f32))
+                    .collect();
+                let host_inputs: Vec<f32> = (0..IROWS * HIDDEN)
+                    .map(|_| 0.5 * lcg_next(&mut rng))
+                    .collect();
+                let (ld, width, cap) = (Self::ld(), Self::width(), Self::cap_blocks());
+                let sm_count = ctx.sm_count() as usize;
+                Ok(Self {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wi_q,
+                    wi_k,
+                    q_norm: ctx.upload(&le_f32(&qn))?,
+                    k_norm: ctx.upload(&le_f32(&kn))?,
+                    iq_norm: ctx.upload(&le_f32(&iqn))?,
+                    ik_norm: ctx.upload(&le_f32(&ikn))?,
+                    inv_freq: ctx.upload(&le_f32(&inv))?,
+                    in_f32: ctx.allocate(IROWS * HIDDEN * F32)?,
+                    in_q8: ctx.allocate(q8(HIDDEN, IROWS))?,
+                    proj: ctx.allocate(IROWS * ld * F32)?,
+                    query: ctx.allocate(IROWS * width * F32)?,
+                    att_f32: ctx.allocate(IROWS * width * F32)?,
+                    att_q8: ctx.allocate(q8(width, IROWS))?,
+                    part: ctx.allocate(CPF_ATTN_PART_CAP)?,
+                    out: ctx.allocate(IROWS * HIDDEN * F32)?,
+                    iq: ctx.allocate(IROWS * IH * IDIM * F32)?,
+                    iscores: ctx.allocate(IROWS * cap * F32)?,
+                    ichosen: ctx.allocate(IROWS * (IBUDGET / IRATIO) * 4)?,
+                    ikeys: ctx.allocate(cap * IDIM * F32)?,
+                    irings: ctx.allocate(IRATIO * IDIM * F32)?,
+                    product_q8: ctx.allocate(gemm_q_act_bytes(width, IROWS)?)?,
+                    fixup: ctx.allocate(gemm_q_fixup_bytes_for_sm(sm_count)?)?,
+                    empty: CudaWeights::from_weights(Vec::new())?,
+                    ctx,
+                    stream,
+                    host_inputs,
+                })
+            }
+
+            fn layer(&self) -> Attend<'_> {
+                Attend {
+                    q: &self.wq,
+                    k: &self.wk,
+                    v: &self.wv,
+                    o: &self.wo,
+                    norms: Some((
+                        self.q_norm.range(0, HD * F32).unwrap(),
+                        self.k_norm.range(0, HD * F32).unwrap(),
+                    )),
+                    heads: HQ,
+                    kv_heads: HKV,
+                    head_dim: HD,
+                    scale: 1.0 / (HD as f32).sqrt(),
+                    eps: 1e-6,
+                    rot_dims: ROT_DIMS,
+                    freq_base: 10000.0,
+                    row_splits: 64,
+                }
+            }
+
+            fn dims() -> IndexerDims {
+                IndexerDims::new(
+                    IH as u32,
+                    IDIM as u32,
+                    IRATIO as u32,
+                    IBUDGET as u32,
+                    ROT_DIMS as u32,
+                    10000.0,
+                    1e-6,
+                )
+                .unwrap()
+            }
+
+            fn indexer(&self) -> IndexerAttend<'_> {
+                IndexerAttend {
+                    query: &self.wi_q,
+                    key: &self.wi_k,
+                    q_norm: self.iq_norm.range(0, IDIM * F32).unwrap(),
+                    k_norm: self.ik_norm.range(0, IDIM * F32).unwrap(),
+                }
+            }
+
+            fn io(&self) -> StepIo<'_> {
+                StepIo {
+                    family: "sparse_seam_test",
+                    ctx: &self.ctx,
+                    stream: &self.stream,
+                    weights: &self.empty,
+                    derived: None,
+                    product_q8: &self.product_q8,
+                    fixup: &self.fixup,
+                    exact: false,
+                }
+            }
+
+            fn rows(&self, scored: bool) -> AttendRows<'_> {
+                AttendRows {
+                    input: Rows::both(&self.in_q8, &self.in_f32),
+                    proj: &self.proj,
+                    query: &self.query,
+                    attended: Rows::both(&self.att_q8, &self.att_f32),
+                    part: &self.part,
+                    inv_freq: &self.inv_freq,
+                    indexer: scored.then(|| IndexerRows {
+                        queries: &self.iq,
+                        scores: &self.iscores,
+                        chosen: &self.ichosen,
+                    }),
+                    out: &self.out,
+                    q8: None,
+                }
+            }
+
+            fn keys(&self) -> IndexerCache<'_> {
+                IndexerCache {
+                    spec: QsaIndexerSpec::new(IRATIO as u32, IDIM as u32).unwrap(),
+                    keys: &self.ikeys,
+                    rings: &self.irings,
+                    ring_off: 0,
+                }
+            }
+
+            /// One read of `n` rows from the start of a fresh cache. `dims` is `None` for the
+            /// dense read of the same rows, `Some` for the shared sparse read.
+            fn run(
+                &self,
+                cache: &Cache<'_>,
+                n: usize,
+                dims: Option<IndexerDims>,
+            ) -> Result<Vec<f32>, EngError> {
+                self.in_f32.write_at_enqueue(
+                    &self.stream,
+                    0,
+                    &le_f32(&self.host_inputs[..n * HIDDEN]),
+                )?;
+                let io = self.io();
+                if io.reads_q8(&self.wq, self.rows(dims.is_some()).input, n) {
+                    self.ctx.quantize_q8_1(
+                        &self.stream,
+                        QuantizeCall {
+                            x: self.in_f32.range(0, n * HIDDEN * F32)?,
+                            y: self.in_q8.range(0, q8(HIDDEN, n))?,
+                            k: HIDDEN,
+                            ncols: n,
+                        },
+                    )?;
+                }
+                let sm_count = self.ctx.sm_count() as usize;
+                match dims {
+                    Some(dims) => mix_sparse(
+                        &io,
+                        &self.layer(),
+                        &self.indexer(),
+                        dims,
+                        &self.rows(true),
+                        *cache,
+                        self.keys(),
+                        n,
+                        At::Chunk { p0: 0, sm_count },
+                    )?,
+                    None => mix(
+                        &io,
+                        &self.layer(),
+                        &self.rows(false),
+                        *cache,
+                        n,
+                        At::Chunk { p0: 0, sm_count },
+                    )?,
+                }
+                self.stream.synchronize()?;
+                let mut bytes = vec![0u8; n * HIDDEN * F32];
+                self.out.read_at(&self.stream, 0, &mut bytes)?;
+                Ok(from_le_f32(&bytes))
+            }
+
+            fn chosen(&self, n: usize, blocks: usize) -> Result<Vec<i32>, EngError> {
+                let mut bytes = vec![0u8; n * blocks * 4];
+                self.ichosen.read_at(&self.stream, 0, &mut bytes)?;
+                Ok(le_i32(&bytes))
+            }
+        }
+
+        fn fresh_cache(ctx: &CudaContext, rows: usize) -> DeviceBuffer {
+            ctx.upload(&vec![0u8; plane_bytes(rows, HKV, HD, false)])
+                .unwrap()
+        }
+
+        #[test]
+        fn cuda_qwen4_sparse_visit_executes_and_matches_the_dense_read() {
+            if !device_present("step::attend sparse seam at Qwen4 geometry") {
+                return;
+            }
+            let rig = Sparse::open().unwrap();
+            let rows = IRATIO * 2; // eight positions: two complete indexer blocks
+            let (k, v) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
+            let dense = rig
+                .run(
+                    &Cache {
+                        slot: 0,
+                        k: &k,
+                        v: &v,
+                        rows,
+                        window: None,
+                    },
+                    rows,
+                    None,
+                )
+                .unwrap();
+            // The selection covers every complete block here, so the sparse read must reach the
+            // same keys as the dense one: the comparison proves the seam's row layout, the
+            // fused-gate offsets and the block arithmetic at once.
+            let (k2, v2) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
+            let sparse = rig
+                .run(
+                    &Cache {
+                        slot: 0,
+                        k: &k2,
+                        v: &v2,
+                        rows,
+                        window: None,
+                    },
+                    rows,
+                    Some(Sparse::dims()),
+                )
+                .unwrap();
+            let (cos, rel, diff) = parity_metrics(&sparse, &dense);
+            assert!(
+                cos > 0.9999 && rel < 2e-3 && diff < 5e-2,
+                "sparse vs dense at Qwen4 geometry: cos={cos:.6} rel_l2={rel:.6} max_diff={diff:.6}"
+            );
+            let cap = Sparse::cap_blocks();
+            let budget_blocks = (IBUDGET / IRATIO).min(cap);
+            let chosen = rig.chosen(rows, budget_blocks).unwrap();
+            assert!(
+                chosen.iter().all(|&b| (-1..cap as i32).contains(&b)),
+                "the selected blocks stay inside the cache: {chosen:?} of {cap}"
+            );
+        }
+
+        #[test]
+        fn cuda_qwen4_sparse_visit_restricts_to_its_budget() {
+            if !device_present("step::attend sparse budget at Qwen4 geometry") {
+                return;
+            }
+            let rig = Sparse::open().unwrap();
+            let rows = IRATIO * 2;
+            let (k, v) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
+            let all = rig
+                .run(
+                    &Cache {
+                        slot: 0,
+                        k: &k,
+                        v: &v,
+                        rows,
+                        window: None,
+                    },
+                    rows,
+                    None,
+                )
+                .unwrap();
+            // A budget of one block: a row past the first block keeps one of the two blocks that
+            // the dense read saw, so its output must differ from the dense row's.
+            let mut one_block = Sparse::dims();
+            one_block.budget = IRATIO as u32;
+            let (k2, v2) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
+            let kept = rig
+                .run(
+                    &Cache {
+                        slot: 0,
+                        k: &k2,
+                        v: &v2,
+                        rows,
+                        window: None,
+                    },
+                    rows,
+                    Some(one_block),
+                )
+                .unwrap();
+            let tail = IRATIO * HIDDEN;
+            let differs = kept[tail..]
+                .iter()
+                .zip(&all[tail..])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                kept.iter().all(|v| v.is_finite()),
+                "the budgeted read must produce finite rows"
+            );
+            assert!(
+                differs > 1e-3,
+                "a one-block budget must not reproduce the read over two blocks"
+            );
+        }
     }
 }
