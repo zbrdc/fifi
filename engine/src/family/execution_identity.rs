@@ -287,13 +287,16 @@ const RESIDENCY_SCHEMA: u32 = 1;
 /// The arithmetic terms one engine instance loads with. A term is never a tier, slot, device
 /// index, budget or promotion count, so two instances that load the same weights with the same
 /// arithmetic have equal terms whatever their residency (N2). The terms are read once, when
-/// the engine's identity is built, and never again (N1).
+/// the engine's identity is built, and never again (N1). Every string below carries arithmetic
+/// content only: a store, tier or device label belongs in the residency condition, never in a
+/// term, and a physical switch is not an arithmetic switch (C2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct NumericalTerms {
     /// Weights identity: the prefix identity or the GGUF identity digest.
     pub(crate) weights: Option<String>,
-    /// The numeric path of the instance's own store, in that store's words.
+    /// The numeric path of the instance's own store, in that store's words and without the
+    /// store's tier label: the card-disk composite names its tier first.
     pub(crate) numeric_path: Option<String>,
     /// The rope-and-layout digest: KV precision and geometry.
     pub(crate) kv: Option<String>,
@@ -322,6 +325,14 @@ pub(crate) struct EngineNumericalIdentity {
 }
 
 impl EngineNumericalIdentity {
+    /// The contract's comparison: two engines have equal numerical identities exactly when
+    /// their digests are equal. Record equality is stricter, because it also compares the
+    /// recorded unproven switches, which gate nothing (C3).
+    #[allow(dead_code)]
+    pub(crate) fn same_arithmetic(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+
     #[allow(dead_code)]
     pub(crate) fn new(mut terms: NumericalTerms) -> Self {
         terms.switches.sort();
@@ -362,21 +373,26 @@ pub(crate) struct TierPlanRecord {
     pub(crate) store_tier: String,
 }
 
+/// The store tier a plan chose, with its figures, in one stable string. Staged with the
+/// records above: its only caller is the staged conversion.
+#[allow(dead_code)]
+fn store_tier_label(choice: &crate::family::expert_bank::bank_tier::TierChoice) -> String {
+    use crate::family::expert_bank::bank_tier::TierChoice;
+    match choice {
+        TierChoice::Inclusive => "inclusive".to_string(),
+        TierChoice::Exclusive { spare_places } => format!("exclusive:spare_places={spare_places}"),
+        TierChoice::Disk => "disk".to_string(),
+        TierChoice::CardTiered { slots, host_bytes } => {
+            format!("card_tiered:slots={slots},host_bytes={host_bytes}")
+        }
+        TierChoice::CardDisk { slots } => format!("card_disk:slots={slots}"),
+    }
+}
+
 impl From<&crate::family::mem::moe_context::TierPlan> for TierPlanRecord {
     fn from(plan: &crate::family::mem::moe_context::TierPlan) -> Self {
-        use crate::family::expert_bank::bank_tier::TierChoice;
         let shape = plan.shape();
-        let store_tier = match plan.store_tier() {
-            TierChoice::Inclusive => "inclusive".to_string(),
-            TierChoice::Exclusive { spare_places } => {
-                format!("exclusive:spare_places={spare_places}")
-            }
-            TierChoice::Disk => "disk".to_string(),
-            TierChoice::CardTiered { slots, host_bytes } => {
-                format!("card_tiered:slots={slots},host_bytes={host_bytes}")
-            }
-            TierChoice::CardDisk { slots } => format!("card_disk:slots={slots}"),
-        };
+        let store_tier = store_tier_label(&plan.store_tier());
         Self {
             layers: shape.layers,
             experts: shape.experts,
@@ -392,10 +408,13 @@ impl From<&crate::family::mem::moe_context::TierPlan> for TierPlanRecord {
     }
 }
 
-/// The promotion fractions a load runs with.
+/// The promotion fractions a load runs with, and whether the phase controller ran at all.
+/// The configuration's decision fields (override, margin, minimum gain, dwell, smoothing) are
+/// not recorded.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct PromotionFractions {
+    pub(crate) enabled: bool,
     pub(crate) decode_cache_fraction: f64,
     pub(crate) prefill_cache_fraction: f64,
     pub(crate) preseed_fraction: f64,
@@ -405,6 +424,7 @@ pub(crate) struct PromotionFractions {
 impl From<&crate::family::mem::phase_residency::PhaseResidencyConfig> for PromotionFractions {
     fn from(config: &crate::family::mem::phase_residency::PhaseResidencyConfig) -> Self {
         Self {
+            enabled: config.enabled,
             decode_cache_fraction: config.decode_cache_fraction,
             prefill_cache_fraction: config.prefill_cache_fraction,
             preseed_fraction: config.preseed_fraction,
@@ -414,6 +434,9 @@ impl From<&crate::family::mem::phase_residency::PhaseResidencyConfig> for Promot
 }
 
 /// The transition priors a load's cost model uses, with the warm-upload prior beside them.
+/// `From<&TransitionCostModel>` leaves the prior empty, because the cost model does not hold
+/// the link and hardware facts it is computed from; a caller that knows it fills it with
+/// [`with_warm_upload_prior`](Self::with_warm_upload_prior).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct TransitionPriors {
@@ -427,6 +450,14 @@ pub(crate) struct TransitionPriors {
     pub(crate) temp_headroom_bytes: u64,
     /// The load's warm-upload prior, when the load knew it.
     pub(crate) warm_upload_prior_gib_s: Option<f64>,
+}
+
+impl TransitionPriors {
+    #[allow(dead_code)]
+    pub(crate) fn with_warm_upload_prior(mut self, prior_gib_s: f64) -> Self {
+        self.warm_upload_prior_gib_s = Some(prior_gib_s);
+        self
+    }
 }
 
 impl From<&crate::family::mem::phase_residency::TransitionCostModel> for TransitionPriors {
@@ -955,10 +986,21 @@ mod tests {
         ] {
             assert_ne!(one.digest, EngineNumericalIdentity::new(changed).digest);
         }
-        // An unproven switch is recorded and never in the digest.
+        // An unproven switch is recorded and never in the digest, so the contract's
+        // comparison holds where record equality does not.
         let mut unproven = numerical_terms();
         unproven.unproven = vec!["FIFI_GDN_CONV_PREFILL=0".into()];
-        assert_eq!(one.digest, EngineNumericalIdentity::new(unproven).digest);
+        let two = EngineNumericalIdentity::new(unproven);
+        assert_eq!(one.digest, two.digest);
+        assert!(one.same_arithmetic(&two));
+        assert_ne!(one, two);
+        // Both lists are stored sorted.
+        let mut unsorted = numerical_terms();
+        unsorted.unproven = vec!["B=1".into(), "A=0".into()];
+        assert_eq!(
+            EngineNumericalIdentity::new(unsorted).terms.unproven,
+            ["A=0", "B=1"]
+        );
     }
 
     #[test]
@@ -991,15 +1033,49 @@ mod tests {
             ..Default::default()
         };
         assert_ne!(whole, tiered);
+        // shortcut: no caller builds terms from a load yet, so both identities come from one
+        // fixture; build them from two loads differing only in residency when the receipt step
+        // lands.
         let one = EngineNumericalIdentity::new(numerical_terms());
         let two = EngineNumericalIdentity::new(numerical_terms());
         assert_eq!(one.digest, two.digest);
-        // No placement is a term.
         let json = serde_json::to_value(&one).expect("json");
         assert_eq!(json["schema"], 1);
         assert_eq!(json["terms"]["weights"], "weights-a");
-        for key in ["tier_plan", "residency", "slots_per_layer", "device"] {
+        // The record's keys and its terms are exactly these: a field added to either is a
+        // deliberate change this test forces its author to look at.
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<String> =
+                value.as_object().expect("object").keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&json), ["digest", "schema", "terms"]);
+        assert_eq!(
+            keys(&json["terms"]),
+            [
+                "kv",
+                "numeric_path",
+                "recurrence",
+                "switches",
+                "unproven",
+                "weights"
+            ]
+        );
+        // No placement, in the contract's own words, is a term.
+        for key in [
+            "tier",
+            "tier_plan",
+            "residency",
+            "slot",
+            "slots_per_layer",
+            "device",
+            "device_index",
+            "budget",
+            "promotion",
+        ] {
             assert!(json["terms"].get(key).is_none(), "{key}: {json}");
+            assert!(json.get(key).is_none(), "{key}: {json}");
         }
     }
 
@@ -1028,19 +1104,46 @@ mod tests {
             "{}",
             record.store_tier
         );
+        use crate::family::expert_bank::bank_tier::TierChoice;
+        assert_eq!(store_tier_label(&TierChoice::Inclusive), "inclusive");
+        assert_eq!(
+            store_tier_label(&TierChoice::Exclusive { spare_places: 2 }),
+            "exclusive:spare_places=2"
+        );
+        assert_eq!(store_tier_label(&TierChoice::Disk), "disk");
+        assert_eq!(
+            store_tier_label(&TierChoice::CardTiered {
+                slots: 3,
+                host_bytes: 4096
+            }),
+            "card_tiered:slots=3,host_bytes=4096"
+        );
+        assert_eq!(
+            store_tier_label(&TierChoice::CardDisk { slots: 5 }),
+            "card_disk:slots=5"
+        );
         let config = PhaseResidencyConfig::default();
-        let priors = TransitionPriors::from(&TransitionCostModel::default());
+        let model = TransitionCostModel::default();
+        let priors = TransitionPriors::from(&model);
+        let promoted = ResidencyAllocation {
+            whole_layers: vec![0],
+            whole_bytes: 1024,
+            cache_slots: 3,
+            cache_bytes: 3072,
+            visit_coverage_ratio: 0.5,
+        };
+        let headroom_in = MemoryHeadroomInput {
+            capacity_bytes: 24 << 30,
+            committed_physical_bytes: 10 << 30,
+            reclaimable_bytes: 1 << 30,
+            transient_peak_bytes: 2 << 30,
+            active_sessions: 1,
+        };
         let condition = ResidencyCondition {
             tier_plan: Some(record),
             promotion: Some(PromotionFractions::from(&config)),
             priors: Some(priors.clone()),
-            allocation: Some(PromotedAllocation::from(&ResidencyAllocation {
-                whole_layers: vec![0],
-                whole_bytes: 1024,
-                cache_slots: 3,
-                cache_bytes: 3072,
-                visit_coverage_ratio: 0.5,
-            })),
+            allocation: Some(PromotedAllocation::from(&promoted)),
             expert_placement: Some(ExpertPlacement {
                 mode: ExpertPlacementMode::Resident,
                 vram_bytes: Some(4096),
@@ -1048,17 +1151,12 @@ mod tests {
                 disk_bytes: None,
                 slots_per_layer: Some(1),
             }),
-            headroom: Some(HeadroomAtAdmission::from(&MemoryHeadroomInput {
-                capacity_bytes: 24 << 30,
-                committed_physical_bytes: 10 << 30,
-                reclaimable_bytes: 1 << 30,
-                transient_peak_bytes: 2 << 30,
-                active_sessions: 1,
-            })),
+            headroom: Some(HeadroomAtAdmission::from(&headroom_in)),
             ..Default::default()
         };
         assert_eq!(condition.schema, 1);
         let promotion = condition.promotion.as_ref().expect("promotion");
+        assert_eq!(promotion.enabled, config.enabled);
         assert_eq!(
             promotion.decode_cache_fraction,
             config.decode_cache_fraction
@@ -1069,25 +1167,46 @@ mod tests {
         );
         assert_eq!(promotion.preseed_fraction, config.preseed_fraction);
         assert_eq!(promotion.preseed_override, config.preseed_override);
-        assert_eq!(priors.warm_pcie_gb_s, 10.0);
-        assert_eq!(priors.temp_headroom_bytes, 0);
+        assert_eq!(priors.warm_pcie_gb_s, model.warm_pcie_gb_s);
+        assert_eq!(priors.cold_nvme_gb_s, model.cold_nvme_gb_s);
+        assert_eq!(priors.cache_reuse_fraction, model.cache_reuse_fraction);
+        assert_eq!(
+            priors.decode_preseed_fraction,
+            model.decode_preseed_fraction
+        );
+        assert_eq!(priors.slot_rebuild_ms, model.slot_rebuild_ms);
+        assert_eq!(priors.graph_invalidate_ms, model.graph_invalidate_ms);
+        assert_eq!(priors.alloc_sync_ms, model.alloc_sync_ms);
+        assert_eq!(priors.temp_headroom_bytes, model.temp_headroom_bytes);
         assert_eq!(priors.warm_upload_prior_gib_s, None);
         assert_eq!(
-            condition
-                .allocation
-                .as_ref()
-                .expect("allocation")
-                .cache_slots,
-            3
+            priors
+                .clone()
+                .with_warm_upload_prior(6.0)
+                .warm_upload_prior_gib_s,
+            Some(6.0)
         );
+        let allocation = condition.allocation.as_ref().expect("allocation");
+        assert_eq!(allocation.whole_layers, promoted.whole_layers);
+        assert_eq!(allocation.whole_bytes, promoted.whole_bytes);
+        assert_eq!(allocation.cache_slots, promoted.cache_slots);
+        assert_eq!(allocation.cache_bytes, promoted.cache_bytes);
         assert_eq!(
-            condition
-                .headroom
-                .as_ref()
-                .expect("headroom")
-                .active_sessions,
-            1
+            allocation.visit_coverage_ratio,
+            promoted.visit_coverage_ratio
         );
+        let headroom = condition.headroom.as_ref().expect("headroom");
+        assert_eq!(headroom.capacity_bytes, headroom_in.capacity_bytes);
+        assert_eq!(
+            headroom.committed_physical_bytes,
+            headroom_in.committed_physical_bytes
+        );
+        assert_eq!(headroom.reclaimable_bytes, headroom_in.reclaimable_bytes);
+        assert_eq!(
+            headroom.transient_peak_bytes,
+            headroom_in.transient_peak_bytes
+        );
+        assert_eq!(headroom.active_sessions, headroom_in.active_sessions);
         let json = serde_json::to_value(&condition).expect("json");
         assert_eq!(json["schema"], 1);
         assert_eq!(json["headroom"]["capacity_bytes"], 24_u64 << 30);
