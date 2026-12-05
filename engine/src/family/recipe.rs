@@ -607,7 +607,11 @@ impl Recipe {
                     ))
                 })?
                 .to_owned();
-            let scoring = Scoring::Rotary { stem };
+            let scoring = Scoring::Rotary {
+                stem,
+                gate: None,
+                norms: true,
+            };
             let named = ATTENTION
                 .iter()
                 .map(|role| name(*role))
@@ -1365,7 +1369,14 @@ mod tests {
             let Scoring::Sparse { attend, indexer } = scoring else {
                 panic!("an indexer-scored scoring");
             };
-            assert!(matches!(**attend, Scoring::Rotary { ref stem } if stem == "blk.3"));
+            assert!(matches!(
+                **attend,
+                Scoring::Rotary {
+                    ref stem,
+                    gate: None,
+                    norms: true
+                } if stem == "blk.3"
+            ));
             assert_eq!(indexer.geometry, QWEN4_35B_A3B.indexer.unwrap());
             assert_eq!(
                 indexer.tensors(),
@@ -1509,7 +1520,14 @@ mod tests {
                             panic!("stored layer {} attends by the indexer", visit.stored);
                         };
                         assert!(
-                            matches!(&**attend, Scoring::Rotary { stem } if *stem == format!("blk.{}", visit.stored)),
+                            matches!(
+                                &**attend,
+                                Scoring::Rotary {
+                                    stem,
+                                    gate: None,
+                                    norms: true
+                                } if *stem == format!("blk.{}", visit.stored)
+                            ),
                             "stored layer {}",
                             visit.stored
                         );
