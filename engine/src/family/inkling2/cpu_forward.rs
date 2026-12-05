@@ -2125,7 +2125,7 @@ impl CpuForward {
             )
         };
         let names = control_names(layer, Role::Mlp);
-        weights.device_routed_experts(
+        let out = weights.device_routed_experts(
             prefix,
             RouteInput {
                 layer: physical as u32,
@@ -2146,7 +2146,12 @@ impl CpuForward {
                     gamma: &gamma,
                 },
             }),
-        )
+        )?;
+        #[cfg(test)]
+        if out.is_some() {
+            self.record_device_route(physical, prefix)?;
+        }
+        Ok(out)
     }
 
     fn mlp_residual(

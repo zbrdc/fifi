@@ -326,6 +326,11 @@ impl CpuForward {
         let _span = self.phase_span(Work::ResidentVisit);
         let result = workspace.run(cuda, state, (depth, bank));
         let output = result.inspect_err(|_| self.invalidate_device_attention())?;
+        #[cfg(test)]
+        {
+            let prefix = format!("model.llm.layers.{}.mlp", visit.weight_layer);
+            self.record_device_route(visit.weight_layer, &prefix)?;
+        }
         cuda.publish_local_decode(visit, position);
         state.publish_resident_visit(
             output.history,
@@ -497,6 +502,8 @@ impl Workspace {
         })();
         self.transfer
             .synchronize_after_enqueue(&self.stream, queued)?;
+        #[cfg(test)]
+        cuda.trace_resident_route(self.plan.visit.weight_layer as u32);
         self.readback(&self.transfer, 0)
     }
 

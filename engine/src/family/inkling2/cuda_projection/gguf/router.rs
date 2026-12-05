@@ -350,6 +350,16 @@ impl GgufCuda {
         #[cfg(not(test))]
         let _ = (work, layer, ran);
     }
+
+    /// The same read-back for a resident decode visit, whose MLP half is enqueue-only and
+    /// routes through the same scratch: the caller invokes this after the visit's completion
+    /// fence has synchronized its stream.
+    #[cfg(test)]
+    pub(in crate::family::inkling2) fn trace_resident_route(&self, layer: u32) {
+        if let Some(work) = self.route_scratch.as_ref() {
+            self.trace_device_route(work, layer, true);
+        }
+    }
 }
 
 pub(super) fn gate_schedule() -> GgufGate {
