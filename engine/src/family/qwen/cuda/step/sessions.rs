@@ -380,6 +380,10 @@ impl Visits for WindowWalk<'_, '_, '_> {
                     scoring: attend::Scoring::Rotary { stem, gate, norms },
                     slot,
                 } => self.mix_attend_multi(stem, gate.is_some(), *norms, *slot, n),
+                Mixer::Attend {
+                    scoring: attend::Scoring::Sparse { .. },
+                    ..
+                } => Err(attend::sparse_unrun(visit)),
                 Mixer::Attend { .. } => Err(EngError::BadRequest(format!(
                     "{}: batched window decode supports rotary gated attention only",
                     self.0.family
@@ -427,7 +431,8 @@ impl LoopStep<'_> {
         for layer in &self.layers {
             if !matches!(layer.site, Site::Plain | Site::Routed { .. }) {
                 return Err(EngError::BadRequest(
-                    "engine config: max_seqs above 1 requires plain or routed residual sites".into(),
+                    "engine config: max_seqs above 1 requires plain or routed residual sites"
+                        .into(),
                 ));
             }
             match &layer.mixer {
@@ -735,7 +740,9 @@ impl LoopStep<'_> {
     /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
     /// recall splits state outside the resident planes.
     pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
-        self.dormant.is_none().then_some((&self.state, &self.stream))
+        self.dormant
+            .is_none()
+            .then_some((&self.state, &self.stream))
     }
 
     /// Resets the step residual cursor after a snapshot or anchor state restore.

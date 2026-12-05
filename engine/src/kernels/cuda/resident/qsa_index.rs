@@ -25,17 +25,16 @@
 //! Every refusal is a `BadRequest` and happens before any native call, because a status from the
 //! native layer other than an allocation failure latches the backend terminal. A refused call
 //! changes nothing.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the Flash-Next CUDA step")
-)]
 
 use std::ffi::c_int;
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
-use crate::kernels::cuda::native::resident::qsa_index::{
+/// The limits the indexer kernels admit, published for the step's capability check.
+pub(crate) use crate::kernels::cuda::native::resident::qsa_index::{
     QSA_MAX_CAP_BLOCKS, QSA_MAX_DIM, QSA_MAX_HEADS, QSA_MAX_M, QSA_MAX_QUERY_FLOATS, QSA_MAX_RATIO,
+};
+use crate::kernels::cuda::native::resident::qsa_index::{
     QsaDims, QsaIndexRaw, QsaRope, QsaRows, QsaScoreRaw, index_need, qsa_index_launch,
     qsa_score_launch,
 };
@@ -78,6 +77,7 @@ impl QsaIndexer {
 }
 
 /// The position of token 0 of a call.
+#[derive(Clone, Copy)]
 pub(crate) enum QsaPosition<'b> {
     /// A host value, passed to the kernel.
     Host(usize),

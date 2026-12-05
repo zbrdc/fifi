@@ -30,9 +30,13 @@ use std::ffi::c_int;
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_fit};
+/// The limits the QSA attention kernel admits, published for the step's capability check.
+pub(crate) use crate::kernels::cuda::native::resident::qsa_attn::{
+    QSA_ATTN_HEAD, QSA_ATTN_MAX_BUDGET, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS,
+    QSA_ATTN_MAX_RATIO, QSA_ATTN_MAX_ROWS, QSA_ATTN_MAX_SPLITS,
+};
 use crate::kernels::cuda::native::resident::qsa_attn::{
-    QSA_ATTN_MAX_BUDGET, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS, QSA_ATTN_MAX_RATIO,
-    QSA_ATTN_MAX_ROWS, QSA_ATTN_MAX_SPLITS, QsaAttnBytes, QsaAttnDims, QsaAttnRaw, qsa_attn_launch,
+    QsaAttnBytes, QsaAttnDims, QsaAttnRaw, qsa_attn_launch,
 };
 use crate::kernels::cuda::resident::qsa_index::{
     QsaPosition, check_tokens, position_word, require_all_apart,

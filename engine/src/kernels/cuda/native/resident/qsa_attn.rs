@@ -22,15 +22,15 @@ use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, inval
 use crate::kernels::cuda::native::resident::qsa_index::{QSA_MAX_M, all_apart, optional};
 
 /// Limits of `qsa_attn.h`.
-pub(in crate::kernels::cuda) const QSA_ATTN_HEAD: usize = 256;
-pub(in crate::kernels::cuda) const QSA_ATTN_MAX_GROUP: usize = 32;
-pub(in crate::kernels::cuda) const QSA_ATTN_MAX_KV_HEADS: usize = 64;
-pub(in crate::kernels::cuda) const QSA_ATTN_MAX_ROWS: usize = (1 << 30) - 1;
-pub(in crate::kernels::cuda) const QSA_ATTN_MAX_RATIO: usize = 64;
-pub(in crate::kernels::cuda) const QSA_ATTN_MAX_BUDGET: usize = 1 << 24;
-pub(in crate::kernels::cuda) const QSA_ATTN_MAX_SPLITS: usize = 128;
+pub(crate) const QSA_ATTN_HEAD: usize = 256;
+pub(crate) const QSA_ATTN_MAX_GROUP: usize = 32;
+pub(crate) const QSA_ATTN_MAX_KV_HEADS: usize = 64;
+pub(crate) const QSA_ATTN_MAX_ROWS: usize = (1 << 30) - 1;
+pub(crate) const QSA_ATTN_MAX_RATIO: usize = 64;
+pub(crate) const QSA_ATTN_MAX_BUDGET: usize = 1 << 24;
+pub(crate) const QSA_ATTN_MAX_SPLITS: usize = 128;
 /// Floats per split of the scratch: a max, a sum and one partial value per dimension.
-pub(in crate::kernels::cuda) const QSA_ATTN_PART_STRIDE: usize = QSA_ATTN_HEAD + 2;
+pub(crate) const QSA_ATTN_PART_STRIDE: usize = QSA_ATTN_HEAD + 2;
 
 const FLOAT: usize = 4;
 const WIDE: usize = 16;

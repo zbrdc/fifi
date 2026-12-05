@@ -19,7 +19,7 @@
     )),
     allow(
         dead_code,
-        reason = "the sparse scoring of the step layer is staged; its tests call the rest"
+        reason = "the plain build reaches the indexer's math through its tests; a device build                   runs it through the step's sparse visit"
     )
 )]
 
@@ -44,10 +44,6 @@ pub(crate) struct IndexerDims {
 }
 
 impl IndexerDims {
-    #[allow(
-        dead_code,
-        reason = "the step's sparse visit validates its indexer dims through this once it runs"
-    )]
     pub(crate) fn new(
         heads: u32,
         head_dim: u32,
@@ -89,6 +85,26 @@ impl IndexerDims {
             theta,
             eps,
         })
+    }
+
+    /// The dims of a checkpoint's `geometry` under the attention of `dims`: the indexer takes the
+    /// attention's rotary rule (its width, theta and epsilon) over its own heads.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn of(
+        geometry: &IndexerGeometry,
+        dims: super::attend::Dims,
+    ) -> Result<Self, EngError> {
+        Self::new(
+            geometry.heads,
+            geometry.head_dim,
+            geometry.ratio,
+            geometry.budget,
+            u32::try_from(dims.rot_dims).map_err(|_| {
+                EngError::BadRequest("attention rotary width exceeds u32".to_owned())
+            })?,
+            dims.freq_base,
+            dims.eps,
+        )
     }
 }
 

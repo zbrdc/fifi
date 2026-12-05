@@ -3,11 +3,13 @@
 //! A delta-rule visit keeps a convolution ring and a record, an attention visit a plane of keys
 //! and one of values. Each visit of a kind owns a slot. A new sequence starts from zeros.
 
-use super::attend::Cache;
+use super::attend::{Cache, IndexerCache};
 use super::delta::{Delta, DeltaState};
 #[cfg(feature = "native-cuda")]
 use super::layout::{CheckpointPlan, ring_cell_runs, standalone_plane_layout};
-use super::layout::{PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout};
+use super::layout::{
+    PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow, StepStateLayout,
+};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 #[cfg(all(test, feature = "native-cuda"))]
@@ -30,6 +32,8 @@ pub(crate) struct VisitStateSpec {
     pub(crate) k_scales_offset: usize,
     pub(crate) v_scales_offset: usize,
     pub(crate) sliding: Option<SlidingWindow>,
+    /// The pooled indexer keys a sparse-attention visit carries, `None` for a dense visit.
+    pub(crate) indexer: Option<QsaIndexerSpec>,
 }
 
 pub(crate) struct State<B = DefaultBuffer> {
@@ -60,6 +64,10 @@ pub(crate) struct State<B = DefaultBuffer> {
     record: Option<B>,
     keys: Vec<B>,
     values: Vec<Option<B>>,
+    /// Pooled indexer keys per attention slot (`f32 [cap_blocks][idx_dim]`, `None` when dense).
+    index_keys: Vec<Option<B>>,
+    /// The open-block raw-key rings of every sparse visit, laid out in visit order.
+    raw_rings: Option<B>,
 }
 
 impl<B> State<B> {
@@ -74,12 +82,16 @@ impl<B> State<B> {
         layout: &StepStateLayout,
     ) -> Result<Self, EngError> {
         layout.verify_layout()?;
-        if layout.extra_fixed().bytes > 0 || layout.qsa_raw_rings_bytes() > 0 {
+        if layout.extra_fixed().bytes > 0 {
             return Err(EngError::BadRequest(
-                "standalone step::State does not allocate QSA indexer or auxiliary fixed rings"
-                    .to_owned(),
+                "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
             ));
         }
+        let raw_rings = if layout.qsa_raw_rings_bytes() == 0 {
+            None
+        } else {
+            Some(a.zeroed(layout.qsa_raw_rings_bytes())?)
+        };
         let rec = layout.recurrent();
         let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
         let ring = if rec.slots == 0 {
@@ -97,6 +109,7 @@ impl<B> State<B> {
         let mut visit_meta = Vec::with_capacity(attention.len());
         let mut keys = Vec::with_capacity(attention.len());
         let mut values = Vec::with_capacity(attention.len());
+        let mut index_keys = Vec::with_capacity(attention.len());
         for visit in attention {
             visit_meta.push(VisitStateSpec {
                 row_shape: visit.row_shape,
@@ -106,6 +119,7 @@ impl<B> State<B> {
                 k_scales_offset: visit.k_plane_scales_offset,
                 v_scales_offset: visit.v_plane_scales_offset,
                 sliding: visit.sliding,
+                indexer: visit.indexer,
             });
             keys.push(a.zeroed(visit.k_plane_bytes)?);
             let value = if visit.v_format.is_some() {
@@ -114,6 +128,11 @@ impl<B> State<B> {
                 None
             };
             values.push(value);
+            let index_key = match visit.indexer {
+                Some(indexer) => Some(a.zeroed(indexer.index_key_bytes(visit.physical_rows)?)?),
+                None => None,
+            };
+            index_keys.push(index_key);
         }
 
         Ok(Self {
@@ -126,6 +145,8 @@ impl<B> State<B> {
             record,
             keys,
             values,
+            index_keys,
+            raw_rings,
         })
     }
 
@@ -190,6 +211,69 @@ impl<B> State<B> {
             .ok_or_else(|| Self::missing("attention value plane"))
     }
 
+    /// The indexer state of attention slot `slot`: its pooled keys, the visits' raw rings and
+    /// this visit's offset in them. Refused for a visit the layout gives no indexer.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "indexer state accessor used on CUDA and tests")
+    )]
+    pub(crate) fn indexer_cache_for<D: Device<Buffer = B>>(
+        &self,
+        slot: usize,
+    ) -> Result<IndexerCache<'_, D>, EngError> {
+        let keys = self.indexer_key_plane(slot)?;
+        let rings = self
+            .raw_rings
+            .as_ref()
+            .ok_or_else(|| Self::missing("attention indexer raw ring"))?;
+        let ring_off = self.indexer_ring(slot)?.start;
+        Ok(IndexerCache {
+            spec: self
+                .visit_spec(slot)?
+                .indexer
+                .expect("checked with the plane"),
+            keys,
+            rings,
+            ring_off,
+        })
+    }
+
+    /// The pooled keys of attention slot `slot`, `f32 [cap_blocks][head_dim]`; refused for a
+    /// visit the layout gives no indexer.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "indexer state accessor used on CUDA and tests")
+    )]
+    pub(crate) fn indexer_key_plane(&self, slot: usize) -> Result<&B, EngError> {
+        if self.visit_spec(slot)?.indexer.is_none() {
+            return Err(Self::missing("attention indexer"));
+        }
+        self.index_keys
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Self::missing("attention indexer key plane"))
+    }
+
+    /// The bytes of attention slot `slot` in the raw rings, `f32 [ratio][head_dim]` for the
+    /// visits with an indexer in visit order.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "indexer state accessor used on CUDA and tests")
+    )]
+    pub(crate) fn indexer_ring(&self, slot: usize) -> Result<std::ops::Range<usize>, EngError> {
+        let indexer = self
+            .visit_spec(slot)?
+            .indexer
+            .ok_or_else(|| Self::missing("attention indexer"))?;
+        let mut ring_off = 0usize;
+        for earlier in &self.visit_meta[..slot] {
+            if let Some(indexer) = earlier.indexer {
+                ring_off += indexer.raw_ring_bytes()?;
+            }
+        }
+        Ok(ring_off..ring_off + indexer.raw_ring_bytes()?)
+    }
+
     /// The buffers a sequence cannot cut back to an earlier position: the rings and the records.
     pub(crate) fn running(&self) -> impl Iterator<Item = &B> {
         self.ring.iter().chain(self.record.iter())
@@ -201,6 +285,8 @@ impl<B> State<B> {
         delta
             .chain(self.keys.iter())
             .chain(self.values.iter().filter_map(Option::as_ref))
+            .chain(self.index_keys.iter().filter_map(Option::as_ref))
+            .chain(self.raw_rings.iter())
     }
 
     /// Queues the zeros of a new sequence on `stream` for device `D`.
@@ -332,6 +418,15 @@ impl State<DefaultBuffer> {
         self.cache_for::<DefaultDevice>(slot)
     }
 
+    /// The indexer state of attention slot `slot`: its pooled keys, the visits' raw rings and
+    /// this visit's offset in them. Refused for a visit the layout gives no indexer.
+    pub(crate) fn indexer_cache(
+        &self,
+        slot: usize,
+    ) -> Result<IndexerCache<'_, DefaultDevice>, EngError> {
+        self.indexer_cache_for::<DefaultDevice>(slot)
+    }
+
     /// The ring and record buffers of delta-rule visits, if the model has any.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn delta_buffers_opt(&self) -> Option<(&DefaultBuffer, &DefaultBuffer)> {
@@ -365,6 +460,8 @@ impl State<DefaultBuffer> {
         )?;
         if self.ring.as_ref().map(|b| b.bytes()) != grown.ring.as_ref().map(|b| b.bytes())
             || self.record.as_ref().map(|b| b.bytes()) != grown.record.as_ref().map(|b| b.bytes())
+            || self.raw_rings.as_ref().map(|b| b.bytes())
+                != grown.raw_rings.as_ref().map(|b| b.bytes())
             || self.visit_meta.len() != grown.visit_meta.len()
         {
             return Err(EngError::BadRequest(
@@ -378,6 +475,7 @@ impl State<DefaultBuffer> {
                 || src_spec.k_format != dst_spec.k_format
                 || src_spec.v_format != dst_spec.v_format
                 || src_spec.sliding != dst_spec.sliding
+                || src_spec.indexer != dst_spec.indexer
             {
                 return Err(EngError::BadRequest(format!(
                     "step state grow: attention visit {slot} geometry mismatch"
@@ -401,6 +499,13 @@ impl State<DefaultBuffer> {
         if fed == 0 {
             return Ok(grown);
         }
+        if let (Some(src), Some(dst)) = (&self.raw_rings, &grown.raw_rings) {
+            ctx.copy_device(
+                stream,
+                src.range(0, src.bytes())?,
+                dst.range(0, dst.bytes())?,
+            )?;
+        }
         for (slot, (src_spec, dst_spec)) in
             self.visit_meta.iter().zip(&grown.visit_meta).enumerate()
         {
@@ -413,6 +518,9 @@ impl State<DefaultBuffer> {
                 )?;
                 if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
                     ctx.copy_device(stream, sv.range(0, sv.bytes())?, dv.range(0, dv.bytes())?)?;
+                }
+                if let (Some(si), Some(di)) = (&self.index_keys[slot], &grown.index_keys[slot]) {
+                    ctx.copy_device(stream, si.range(0, si.bytes())?, di.range(0, di.bytes())?)?;
                 }
                 continue;
             }
@@ -452,6 +560,16 @@ impl State<DefaultBuffer> {
                     fed,
                 )?;
             }
+            // The open block's key is rewritten when the block completes, so the pooled keys of
+            // the blocks covering `0..fed` carry over whole.
+            if let (Some(si), Some(di), Some(indexer)) = (
+                &self.index_keys[slot],
+                &grown.index_keys[slot],
+                src_spec.indexer,
+            ) {
+                let bytes = indexer.index_key_bytes(fed)?;
+                ctx.copy_device(stream, si.range(0, bytes)?, di.range(0, bytes)?)?;
+            }
         }
         Ok(grown)
     }
@@ -489,7 +607,7 @@ impl State<DefaultBuffer> {
             recurrent_kind: self.recurrent_kind,
             ring: self.ring.as_ref().map(|buffer| buffer.bytes()),
             record: self.record.as_ref().map(|buffer| buffer.bytes()),
-            extra_fixed: None,
+            extra_fixed: self.raw_rings.as_ref().map(|buffer| buffer.bytes()),
             visits: self
                 .visit_meta
                 .iter()
@@ -501,7 +619,7 @@ impl State<DefaultBuffer> {
                         window: sw.window,
                         rollback_slack,
                     }),
-                    indexer: None,
+                    indexer: spec.indexer,
                 })
                 .collect(),
             position_encoding: self.position_encoding.clone(),
@@ -519,7 +637,10 @@ impl State<DefaultBuffer> {
                 self.rows
             )));
         }
-        if self.keys.len() != self.values.len() || self.keys.len() != self.visit_meta.len() {
+        if self.keys.len() != self.values.len()
+            || self.keys.len() != self.visit_meta.len()
+            || self.keys.len() != self.index_keys.len()
+        {
             return Err(EngError::BadRequest(
                 "step state snapshot: attention visit count mismatch".into(),
             ));
@@ -553,6 +674,22 @@ impl State<DefaultBuffer> {
                 _ => {
                     return Err(EngError::BadRequest(format!(
                         "step state snapshot: visit {slot} value plane presence mismatch"
+                    )));
+                }
+            }
+            match (spec.indexer, self.index_keys.get(slot)) {
+                (Some(indexer), Some(Some(ib))) => {
+                    let i_bytes = indexer.index_key_bytes(spec.physical_rows)?;
+                    if ib.bytes() != i_bytes {
+                        return Err(EngError::BadRequest(format!(
+                            "step state snapshot: visit {slot} indexer key plane layout drift"
+                        )));
+                    }
+                }
+                (None, None | Some(None)) => {}
+                _ => {
+                    return Err(EngError::BadRequest(format!(
+                        "step state snapshot: visit {slot} indexer key plane presence mismatch"
                     )));
                 }
             }
@@ -607,6 +744,19 @@ impl State<DefaultBuffer> {
                 "step state restore: recurrent state kind or size mismatch".into(),
             ));
         }
+        if snap.shape.extra_fixed != self.raw_rings.as_ref().map(|b| b.bytes()) {
+            return Err(EngError::BadRequest(
+                "step state restore: auxiliary fixed rings mismatch".into(),
+            ));
+        }
+        // A shortened restore would leave the open block's raw ring and the pooled key of the
+        // block holding `target_fed` describing positions beyond it; re-pooling is not offered.
+        if target_fed < snap.fed && self.raw_rings.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: indexer keys require exact restore at {} (got {target_fed})",
+                snap.fed
+            )));
+        }
         if snap.shape.position_encoding != self.position_encoding {
             return Err(EngError::BadRequest(
                 "step state restore: position encoding mismatch".into(),
@@ -651,6 +801,11 @@ impl State<DefaultBuffer> {
             if snap_v.k_format != dst_spec.k_format || snap_v.v_format != dst_spec.v_format {
                 return Err(EngError::BadRequest(format!(
                     "step state restore: visit {slot} KV format mismatch"
+                )));
+            }
+            if snap_v.indexer != dst_spec.indexer {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} indexer geometry mismatch"
                 )));
             }
             match (snap_v.window, dst_spec.sliding) {
@@ -957,6 +1112,17 @@ impl State {
                 host_off += len;
             }
         }
+        if let Some(buf) = &self.raw_rings
+            && buf.bytes() > 0
+        {
+            spans.push(OwnedSnapshotSpan {
+                target: SpanTarget::ExtraFixed,
+                dev_off: 0,
+                host_off,
+                len: buf.bytes(),
+            });
+            host_off += buf.bytes();
+        }
         for (visit, ((spec, snap_v), (_, v_buf))) in self
             .visit_meta
             .iter()
@@ -1019,6 +1185,20 @@ impl State {
                     &mut host_off,
                     &mut spans,
                 )?;
+            }
+            if let Some(indexer) = spec.indexer {
+                // The snapshot keeps the pooled keys of the blocks covering `0..fed`; a restore
+                // at an earlier position takes the blocks covering that position.
+                let len = indexer.index_key_bytes(target_fed)?;
+                if len > 0 {
+                    spans.push(OwnedSnapshotSpan {
+                        target: SpanTarget::IndexKeys(visit),
+                        dev_off: 0,
+                        host_off,
+                        len,
+                    });
+                    host_off += len;
+                }
             }
         }
         Ok(spans)
@@ -1266,6 +1446,18 @@ impl State {
             SpanTarget::Record => self.record.as_ref().ok_or_else(|| {
                 EngError::BadRequest("step state restore: missing record buffer".into())
             }),
+            SpanTarget::ExtraFixed => self.raw_rings.as_ref().ok_or_else(|| {
+                EngError::BadRequest("step state restore: missing auxiliary rings".into())
+            }),
+            SpanTarget::IndexKeys(visit) => self
+                .index_keys
+                .get(visit)
+                .and_then(|keys| keys.as_ref())
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!(
+                        "step state restore: missing indexer key plane {visit}"
+                    ))
+                }),
             SpanTarget::Key(visit) => self.keys.get(visit).ok_or_else(|| {
                 EngError::BadRequest(format!("step state restore: missing key plane {visit}"))
             }),
@@ -1288,6 +1480,8 @@ impl State {
 enum SpanTarget {
     Ring,
     Record,
+    ExtraFixed,
+    IndexKeys(usize),
     Key(usize),
     Value(usize),
 }
@@ -1939,6 +2133,37 @@ mod tests {
         assert_eq!(spec.k_format, KvFormat::F16);
         assert_eq!(spec.v_format, None);
         assert_eq!(state.buffers().count(), 1);
+    }
+
+    #[test]
+    fn from_layout_allocates_indexer_keys_and_the_raw_ring_beside_the_planes() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 128,
+        };
+        let indexer = QsaIndexerSpec::new(4, 128).unwrap();
+        let layout = StepStateLayout::builder(1_024)
+            .push_attention(
+                AttentionSpec::uniform(KvFormat::F16, shape, None).with_indexer(indexer),
+            )
+            .push_attention(AttentionSpec::uniform(KvFormat::F16, shape, None))
+            .finalize()
+            .unwrap();
+
+        let count = Count::default();
+        let state = State::from_layout(&count, &layout).unwrap();
+        // Two f16 planes per visit, then the pooled keys of the sparse visit (256 blocks of
+        // 128 f32) and one raw ring (4 x 128 f32).
+        assert_eq!(
+            count.total(),
+            2 * 2 * 1_024 * 2 * 128 * 2 + 256 * 128 * 4 + 4 * 128 * 4
+        );
+        assert_eq!(state.visit_spec(0).unwrap().indexer, Some(indexer));
+        assert_eq!(state.visit_spec(1).unwrap().indexer, None);
+        assert_eq!(state.indexer_ring(0).unwrap(), 0..4 * 128 * 4);
+        assert!(state.indexer_key_plane(1).is_err());
+        assert!(state.indexer_ring(1).is_err());
+        assert_eq!(state.buffers().count(), 6);
     }
 
     #[cfg(feature = "native-cuda")]

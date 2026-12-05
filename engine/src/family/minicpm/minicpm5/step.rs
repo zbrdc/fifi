@@ -410,6 +410,7 @@ impl Model for MiniCPM5Step {
             attended: Rows::both(&self.attended_q8, &self.attended),
             part: &self.part,
             inv_freq: &self.inv_freq,
+            indexer: None,
             out: &self.core.mix_out,
             q8: None,
         };

@@ -101,6 +101,8 @@ use crate::kernels::cuda::resident::moe_combine::{
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::qsa_attn::QSA_ATTN_MAX_SPLITS;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::relative_attention::{
@@ -203,6 +205,9 @@ pub(crate) trait Device: Copy + 'static {
 
     /// Whether per-token routed-expert projections read f32 rows directly instead of q8_1 rows.
     const EXPERT_READS_F32: bool = false;
+
+    /// Whether this device runs an indexer-scored attention visit (`sparse_attend`).
+    const SPARSE_ATTEND: bool = false;
 
     fn buffer_bytes(buffer: &Self::Buffer) -> usize;
 
@@ -661,6 +666,32 @@ pub(crate) trait Device: Copy + 'static {
         part: &Self::Buffer,
         attended: Self::Range<'_>,
     ) -> Result<(), EngError>;
+
+    /// One indexer-scored attention visit over `n` rows: the rotary read's append of the keys
+    /// and values, then the indexer's queries, block scores and selection, and the attention
+    /// over the chosen blocks. A backend that does not run it refuses the visit by name.
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_attend(
+        io: &StepIo<'_, Self>,
+        _dims: attend::Dims,
+        _indexer: attend::IndexerDims,
+        _read: attend::IndexerRead<'_, Self>,
+        _cache: attend::Cache<'_, Self>,
+        _ld: usize,
+        _n: usize,
+        _at: attend::At<'_, Self>,
+        _proj: Self::Range<'_>,
+        _norms: Option<(Self::Range<'_>, Self::Range<'_>)>,
+        _inv_freq: Self::Range<'_>,
+        _query: Self::Range<'_>,
+        _part: &Self::Buffer,
+        _attended: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not run an indexer-scored attention",
+            io.family
+        )))
+    }
 
     fn quantize_q8_1_rows(
         _io: &StepIo<'_, Self>,
@@ -2622,6 +2653,199 @@ impl Device for Cuda {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_attend(
+        io: &StepIo<'_, Cuda>,
+        dims: attend::Dims,
+        indexer: attend::IndexerDims,
+        read: attend::IndexerRead<'_, Cuda>,
+        cache: attend::Cache<'_, Cuda>,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Cuda>,
+        proj: DeviceRange<'_>,
+        norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+        inv_freq: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::qsa_attn::{QsaAttnCall, QsaAttnShape};
+        use crate::kernels::cuda::resident::qsa_index::{
+            QsaIndexCall, QsaIndexer, QsaPosition, QsaScoreCall, QsaSelectCall,
+        };
+
+        let cache_rows = cache.rows;
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let rope = CudaRopeParams {
+            eps: dims.eps,
+            rope_base: dims.freq_base,
+        };
+        let inv_freq = Some(inv_freq);
+        let (k_cache, v_cache) = (
+            cache.k.range(0, cache.k.bytes())?,
+            cache.v.range(0, cache.v.bytes())?,
+        );
+        // The keys and values are appended as the rotary read appends them: the one-row form
+        // reads its position from the step's device words, a chunk takes its first row's.
+        let (position, status) = match at {
+            attend::At::Row { pos, status, .. } => {
+                io.ctx.attn_prep(
+                    io.stream,
+                    CudaAttnPrepCall {
+                        shape: CudaAttnPrepShape {
+                            m: n,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            n_rot: dims.rot_dims,
+                            has_gate: true,
+                            slot: CudaSlotMode::Position,
+                            rows: cache_rows,
+                            ld,
+                        },
+                        rope,
+                        admit_pos: 0,
+                        proj,
+                        norms,
+                        k_cache,
+                        v_cache,
+                        q: query,
+                        pos,
+                        status,
+                        inv_freq,
+                    },
+                )?;
+                (
+                    QsaPosition::Device {
+                        word: pos,
+                        admit: 0,
+                    },
+                    Some(status),
+                )
+            }
+            attend::At::Chunk { p0, .. } => {
+                io.ctx.attn_prep_chunk(
+                    io.stream,
+                    AttnPrepChunkCall {
+                        shape: AttnPrepChunkShape {
+                            m: n,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            n_rot: dims.rot_dims,
+                            rows: cache_rows,
+                            ld,
+                            p0: p0 as i64,
+                        },
+                        rope,
+                        proj,
+                        norms,
+                        q: query,
+                        mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
+                        status: None,
+                        inv_freq,
+                    },
+                )?;
+                (QsaPosition::Host(p0), None)
+            }
+        };
+        let spec = read.cache.spec;
+        let (ratio, cap_blocks) = (spec.ratio as usize, spec.cap_blocks(cache_rows));
+        let indexer = QsaIndexer {
+            heads: indexer.heads as usize,
+            dim: indexer.head_dim as usize,
+            rotary_dim: indexer.rotary_dim as usize,
+            theta: indexer.theta,
+            eps: indexer.eps,
+            ratio,
+            cap_blocks,
+        };
+        let (keys, ring) = (
+            read.cache
+                .keys
+                .range(0, spec.index_key_bytes(cache_rows)?)?,
+            read.cache
+                .rings
+                .range(read.cache.ring_off, spec.raw_ring_bytes()?)?,
+        );
+        let idx_cols = indexer.heads * indexer.dim + indexer.dim;
+        if ld < idx_cols {
+            return Err(EngError::BadRequest(format!(
+                "{}: the attention row of {ld} values cannot hold the indexer's {idx_cols}",
+                io.family
+            )));
+        }
+        io.ctx.qsa_index(
+            io.stream,
+            QsaIndexCall {
+                indexer,
+                m: n,
+                ld,
+                col_off: ld - idx_cols,
+                position,
+                proj,
+                q_norm: read.q_norm,
+                k_norm: read.k_norm,
+                queries: read.queries,
+                ring,
+                keys,
+                status,
+                inv_freq,
+            },
+        )?;
+        io.ctx.qsa_score(
+            io.stream,
+            QsaScoreCall {
+                indexer,
+                m: n,
+                position,
+                queries: read.queries,
+                keys,
+                scores: read.scores,
+                status,
+            },
+        )?;
+        io.ctx.qsa_select(
+            io.stream,
+            QsaSelectCall {
+                indexer,
+                m: n,
+                budget_blocks: read.budget_blocks,
+                position,
+                scores: read.scores,
+                blocks: read.chosen,
+                status,
+            },
+        )?;
+        let shape = QsaAttnShape {
+            m: n,
+            n_head: hq,
+            n_kv_head: hkv,
+            rows: cache_rows,
+            ratio,
+            budget_blocks: read.budget_blocks,
+            max_splits: dims.row_splits.min(QSA_ATTN_MAX_SPLITS),
+        };
+        io.ctx.qsa_attn(
+            io.stream,
+            QsaAttnCall {
+                shape,
+                ld,
+                scale: dims.scale,
+                position,
+                q: query,
+                proj,
+                k_cache,
+                v_cache,
+                chosen: read.chosen,
+                part: part.range(0, shape.part_bytes()?)?,
+                out: attended,
+                status,
+            },
+        )
+    }
+
     fn quantize_q8_1_rows(
         io: &StepIo<'_, Cuda>,
         x: DeviceRange<'_>,
@@ -2802,6 +3026,7 @@ impl Device for Metal {
     type AnePending = ();
 
     const EXPERT_READS_F32: bool = true;
+    const SPARSE_ATTEND: bool = true;
 
     fn buffer_bytes(buffer: &MetalBuffer) -> usize {
         buffer.bytes()

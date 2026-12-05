@@ -1047,7 +1047,36 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                     attend::Scoring::QkNorm { .. } => m.qknorm(visit, *slot, n, p0)?,
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
-                    attend::Scoring::Sparse { .. } => return Err(attend::sparse_unrun(visit)),
+                    attend::Scoring::Sparse { attend, indexer } => {
+                        let attend::Scoring::Rotary { stem, gate, norms } = attend.as_ref() else {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: visit {visit} scores by an indexer over a read the step does not run",
+                                m.family()
+                            )));
+                        };
+                        let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
+                        let resolved =
+                            attend::resolve(&io.map(), stem, dims, gate.is_some(), *norms)?;
+                        let indexer_dims =
+                            super::indexer::IndexerDims::of(&indexer.geometry, dims)?;
+                        let resolved_indexer =
+                            attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
+                        let mut cache = m.state().cache(*slot)?;
+                        cache.window = m.attend_window(*slot);
+                        let keys = m.state().indexer_cache(*slot)?;
+                        attend::sparse_geometry_ok(dims, indexer_dims, cache.rows)?;
+                        attend::mix_sparse(
+                            &io,
+                            &resolved,
+                            &resolved_indexer,
+                            indexer_dims,
+                            &rows,
+                            cache,
+                            keys,
+                            n,
+                            at,
+                        )?;
+                    }
                 },
             },
             Half::Forward => match &layer.forward {

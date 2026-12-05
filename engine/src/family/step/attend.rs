@@ -8,6 +8,8 @@
 //! first row as a launch argument. An indexer-scored visit is [`Scoring::Sparse`]: one of these
 //! reads over the positions its indexer selects, which the walks refuse until they run it.
 
+pub(crate) use super::indexer::IndexerDims;
+use super::layout::QsaIndexerSpec;
 use super::rows::{DefaultDevice, Device, Map, Out, Rows, StepIo};
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
@@ -66,6 +68,12 @@ impl Scoring {
             (Self::Latent(names), _) => names.check(map),
             (Self::Relative, _) => Ok(()),
             (Self::Sparse { attend, indexer }, dims) => {
+                Self::check_sparse_inner(attend)?;
+                Self::check_sparse_device::<DefaultDevice>(map.family)?;
+                #[cfg(feature = "native-cuda")]
+                if let Some(dims) = dims {
+                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, 0)?;
+                }
                 attend.check(map, dims)?;
                 check_indexer_on(map, indexer)
             }
@@ -89,10 +97,38 @@ impl Scoring {
             ))),
             (Self::Relative, _) => Ok(()),
             (Self::Sparse { attend, indexer }, dims) => {
+                Self::check_sparse_inner(attend)?;
+                Self::check_sparse_device(map.family)?;
+                #[cfg(feature = "native-cuda")]
+                if let Some(dims) = dims {
+                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, 0)?;
+                }
                 attend.check_on(map, dims)?;
                 check_indexer_on(map, indexer)
             }
         }
+    }
+
+    /// A device without the sparse read refuses an indexer-scored visit at the load; the CUDA
+    /// geometry (the kernels' bounds over the model's widths) is checked beside it.
+    fn check_sparse_device<D: Device>(family: &'static str) -> Result<(), EngError> {
+        if D::SPARSE_ATTEND {
+            return Ok(());
+        }
+        Err(EngError::BadRequest(format!(
+            "{family}: an indexer-scored attention does not run on this device"
+        )))
+    }
+
+    /// An indexer scores a visit over the rotary gated read only: any other read under it is
+    /// refused at the load, before any allocation.
+    fn check_sparse_inner(attend: &Self) -> Result<(), EngError> {
+        if matches!(attend, Self::Rotary { .. }) {
+            return Ok(());
+        }
+        Err(EngError::BadRequest(
+            "an indexer-scored visit scores the rotary gated attention only".into(),
+        ))
     }
 }
 
@@ -111,12 +147,182 @@ fn check_indexer_on<D: Device>(
     Ok(())
 }
 
-/// The refusal of an indexer-scored visit by a walk that cannot run it yet. The visit never
-/// falls through to dense attention: a dense result differs from the model's.
+/// The refusal of an indexer-scored visit by a walk or a backend that cannot run it. The visit
+/// never falls through to dense attention: a dense result differs from the model's.
 pub(crate) fn sparse_unrun(visit: usize) -> EngError {
     EngError::BadRequest(format!(
-        "visit {visit} mixes by an indexer-scored attention, which the step does not run yet"
+        "visit {visit} mixes by an indexer-scored attention, which this path does not run"
     ))
+}
+
+/// The weights of one layer's indexer: its query and raw-key projections and its two head
+/// norms.
+pub(crate) struct IndexerAttend<'a, D: Device = DefaultDevice> {
+    pub(crate) query: &'a D::Weight,
+    pub(crate) key: &'a D::Weight,
+    pub(crate) q_norm: D::Range<'a>,
+    pub(crate) k_norm: D::Range<'a>,
+}
+
+/// Resolves the indexer's weights over the tensors of `map`, checking the projections' rows
+/// against its heads and its norm widths.
+pub(crate) fn resolve_indexer_on<'a, D: Device>(
+    map: &Map<'a, D>,
+    indexer: &super::indexer::Indexer,
+    dims: IndexerDims,
+) -> Result<IndexerAttend<'a, D>, EngError> {
+    let (query, key) = (
+        map.native(&indexer.names.query)?,
+        map.native(&indexer.names.key)?,
+    );
+    let (q_width, k_width) = (
+        dims.heads as usize * dims.head_dim as usize,
+        dims.head_dim as usize,
+    );
+    if D::weight_rows(query) != q_width || D::weight_rows(key) != k_width {
+        return Err(EngError::Checkpoint(format!(
+            "{}: the indexer projections have {} and {} rows, not {q_width} and {k_width}",
+            map.family,
+            D::weight_rows(query),
+            D::weight_rows(key)
+        )));
+    }
+    let width = dims.head_dim as usize * F32;
+    Ok(IndexerAttend {
+        query,
+        key,
+        q_norm: D::range_slice(map.raw(&indexer.names.q_norm)?, 0, width)?,
+        k_norm: D::range_slice(map.raw(&indexer.names.k_norm)?, 0, width)?,
+    })
+}
+
+/// Whether the device reads an indexer-scored visit of this geometry: the attention's widths
+/// and cache rows and the indexer's dims against the kernels' limits. The refusal names every
+/// limit the geometry breaks, so a load stops before any allocation.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn sparse_geometry_ok(
+    dims: Dims,
+    indexer: IndexerDims,
+    cache_rows: usize,
+) -> Result<(), EngError> {
+    use crate::kernels::cuda::resident::qsa_attn::{
+        QSA_ATTN_HEAD, QSA_ATTN_MAX_BUDGET, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS,
+        QSA_ATTN_MAX_RATIO, QSA_ATTN_MAX_ROWS,
+    };
+    use crate::kernels::cuda::resident::qsa_index::{
+        QSA_MAX_CAP_BLOCKS, QSA_MAX_DIM, QSA_MAX_HEADS, QSA_MAX_QUERY_FLOATS, QSA_MAX_RATIO,
+    };
+
+    let (heads, dim, ratio) = (
+        indexer.heads as usize,
+        indexer.head_dim as usize,
+        indexer.ratio as usize,
+    );
+    let mut broken = Vec::new();
+    if dims.head_dim != QSA_ATTN_HEAD {
+        broken.push(format!(
+            "an attention head of {QSA_ATTN_HEAD} values (not {})",
+            dims.head_dim
+        ));
+    }
+    if !(1..=QSA_ATTN_MAX_KV_HEADS).contains(&dims.kv_heads) {
+        broken.push(format!(
+            "1 to {QSA_ATTN_MAX_KV_HEADS} kv heads (not {})",
+            dims.kv_heads
+        ));
+    }
+    if dims.kv_heads == 0 || dims.heads.div_ceil(dims.kv_heads) > QSA_ATTN_MAX_GROUP {
+        broken.push(format!(
+            "at most {QSA_ATTN_MAX_GROUP} query heads a kv head (not {} over {})",
+            dims.heads, dims.kv_heads
+        ));
+    }
+    if !(1..=QSA_MAX_HEADS).contains(&heads) {
+        broken.push(format!("1 to {QSA_MAX_HEADS} indexer heads (not {heads})"));
+    }
+    if !dim.is_multiple_of(32) || !(32..=QSA_MAX_DIM).contains(&dim) {
+        broken.push(format!(
+            "an indexer head that is a multiple of 32 from 32 to {QSA_MAX_DIM} (not {dim})"
+        ));
+    }
+    if heads * dim > QSA_MAX_QUERY_FLOATS {
+        broken.push(format!(
+            "at most {QSA_MAX_QUERY_FLOATS} indexer query values (not {})",
+            heads * dim
+        ));
+    }
+    if !indexer.rotary_dim.is_multiple_of(2) || indexer.rotary_dim > indexer.head_dim {
+        broken.push(format!(
+            "an even indexer rotary width at most the head (not {} of {dim})",
+            indexer.rotary_dim
+        ));
+    }
+    let max_ratio = QSA_MAX_RATIO.min(QSA_ATTN_MAX_RATIO);
+    if !(1..=max_ratio).contains(&ratio) {
+        broken.push(format!("a block ratio of 1 to {max_ratio} (not {ratio})"));
+    }
+    let cap_blocks = cache_rows.div_ceil(ratio.max(1));
+    if cache_rows > QSA_ATTN_MAX_ROWS || cap_blocks > QSA_MAX_CAP_BLOCKS {
+        broken.push(format!(
+            "a cache of at most 2^30 - 1 rows and 2^24 blocks (not {cache_rows} rows, {cap_blocks} blocks)"
+        ));
+    }
+    let budget_blocks = indexer.budget as usize / ratio.max(1);
+    if budget_blocks > QSA_ATTN_MAX_BUDGET {
+        broken.push(format!(
+            "a budget of at most 2^24 blocks (not {budget_blocks})"
+        ));
+    }
+    if broken.is_empty() {
+        return Ok(());
+    }
+    Err(EngError::BadRequest(format!(
+        "an indexer-scored visit on this device needs {}",
+        broken.join("; ")
+    )))
+}
+
+/// The indexer state of one sparse visit in the step's state: its pooled keys, the visits' raw
+/// rings and where this visit's ring sits in them.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexerCache<'a, D: Device = DefaultDevice> {
+    pub(crate) spec: QsaIndexerSpec,
+    /// The pooled keys, `f32 [cap_blocks][idx_dim]`.
+    pub(crate) keys: &'a D::Buffer,
+    /// The raw rings of the sparse visits in visit order, `f32 [ratio][idx_dim]` each.
+    pub(crate) rings: &'a D::Buffer,
+    /// The byte offset of this visit's ring in `rings`.
+    pub(crate) ring_off: usize,
+}
+
+/// The indexer's scratch of a visit: the queries `f32 [n][heads][dim]`, the block scores
+/// `f32 [n][cap_blocks]` and the chosen blocks `i32 [n][budget_blocks]`.
+pub(crate) struct IndexerRows<'a, D: Device = DefaultDevice> {
+    pub(crate) queries: &'a D::Buffer,
+    pub(crate) scores: &'a D::Buffer,
+    pub(crate) chosen: &'a D::Buffer,
+}
+
+impl<D: Device> Clone for IndexerRows<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for IndexerRows<'_, D> {}
+
+/// What the device read of an indexer-scored visit takes beyond the rotary read's arguments:
+/// the visit's indexer state, the blocks one token's selection keeps, the indexer's two head
+/// norms, and the three scratch ranges cut for `n` rows.
+pub(crate) struct IndexerRead<'a, D: Device = DefaultDevice> {
+    pub(crate) cache: IndexerCache<'a, D>,
+    /// The blocks one token's selection keeps: the budget, at most the cache's blocks.
+    pub(crate) budget_blocks: usize,
+    pub(crate) q_norm: D::Range<'a>,
+    pub(crate) k_norm: D::Range<'a>,
+    pub(crate) queries: D::Range<'a>,
+    pub(crate) scores: D::Range<'a>,
+    pub(crate) chosen: D::Range<'a>,
 }
 
 /// The weights and the widths of one attention layer.
@@ -468,6 +674,8 @@ pub(crate) struct AttendRows<'a, D: Device = DefaultDevice> {
     pub(crate) part: &'a D::Buffer,
     /// The inverse frequencies of the rotary positions, one per turned pair.
     pub(crate) inv_freq: &'a D::Buffer,
+    /// The indexer's scratch; `None` for a visit that is not indexer-scored.
+    pub(crate) indexer: Option<IndexerRows<'a, D>>,
     /// The mixer output rows, hidden wide.
     pub(crate) out: &'a D::Buffer,
     /// Opt-in `Int8G32` scratch and scale-plane layout (`None` keeps `F16`).
@@ -592,6 +800,117 @@ pub(crate) fn mix<D: Device>(
     )
 }
 
+/// One indexer-scored attention visit over `n` rows: the rotary read's projections and the
+/// indexer's into one strided row (`[query and gate | key | value | indexer queries | raw
+/// indexer key]`), then the device read of [`Device::sparse_attend`] over the chosen blocks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_sparse<'a, D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Attend<'a, D>,
+    indexer: &IndexerAttend<'a, D>,
+    dims: IndexerDims,
+    rows: &AttendRows<'a, D>,
+    cache: Cache<'a, D>,
+    keys: IndexerCache<'a, D>,
+    n: usize,
+    at: At<'a, D>,
+) -> Result<(), EngError> {
+    if rows.q8.is_some() {
+        return Err(EngError::BadRequest(format!(
+            "{}: an indexer-scored visit reads f16 keys and values, not q8_1",
+            io.family
+        )));
+    }
+    let (hq, hd) = (layer.heads, layer.head_dim);
+    let (q_rows, kv_rows) = (D::weight_rows(layer.q), D::weight_rows(layer.k));
+    let idx_off = q_rows + 2 * kv_rows;
+    let idx_q = D::weight_rows(indexer.query);
+    let (ld, hidden, width) = (
+        idx_off + idx_q + D::weight_rows(indexer.key),
+        D::weight_rows(layer.o),
+        hq * hd,
+    );
+    let Some(attended_f32) = rows.attended.f32 else {
+        return Err(EngError::BadRequest(format!(
+            "{}: the attention needs f32 rows for its output",
+            io.family
+        )));
+    };
+    let Some(scratch) = &rows.indexer else {
+        return Err(EngError::BadRequest(format!(
+            "{}: the visit's rows carry no indexer scratch",
+            io.family
+        )));
+    };
+    let proj = floats::<D>(rows.proj, n * ld)?;
+    for (role, weight, col_off) in [
+        ("attn_q", layer.q, 0),
+        ("attn_k", layer.k, q_rows),
+        ("attn_v", layer.v, q_rows + kv_rows),
+        ("attn_index_q", indexer.query, idx_off),
+        ("attn_index_k", indexer.key, idx_off + idx_q),
+    ] {
+        let out = Out {
+            dst: proj,
+            ld,
+            col_off,
+        };
+        io.project_role_into(role, weight, rows.input, n, out)?;
+    }
+    let norms = match layer.norms {
+        Some((q_norm, k_norm)) => Some((
+            D::range_slice(q_norm, 0, hd * F32)?,
+            D::range_slice(k_norm, 0, hd * F32)?,
+        )),
+        None => None,
+    };
+    let inv_freq = floats::<D>(rows.inv_freq, layer.rot_dims / 2)?;
+    let (query, attended) = (
+        floats::<D>(rows.query, n * width)?,
+        floats::<D>(attended_f32, n * width)?,
+    );
+    let (heads, idx_dim) = (dims.heads as usize, dims.head_dim as usize);
+    // A context shorter than the budget completes fewer blocks than the budget: the same
+    // selection over what the cache holds.
+    let cap_blocks = keys.spec.cap_blocks(cache.rows);
+    let budget_blocks = (dims.budget as usize / keys.spec.ratio as usize).min(cap_blocks);
+    let read = IndexerRead {
+        cache: keys,
+        budget_blocks,
+        q_norm: D::range_slice(indexer.q_norm, 0, idx_dim * F32)?,
+        k_norm: D::range_slice(indexer.k_norm, 0, idx_dim * F32)?,
+        queries: floats::<D>(scratch.queries, n * heads * idx_dim)?,
+        scores: floats::<D>(scratch.scores, n * cap_blocks)?,
+        chosen: D::buffer_range(scratch.chosen, 0, n * budget_blocks * 4)?,
+    };
+    D::sparse_attend(
+        io,
+        layer.dims(),
+        dims,
+        read,
+        cache,
+        ld,
+        n,
+        at,
+        proj,
+        norms,
+        inv_freq,
+        query,
+        rows.part,
+        attended,
+    )?;
+    if io.reads_q8(layer.o, rows.attended, n) {
+        D::quantize_q8_1_rows(io, attended, rows.attended.q8, width, n)?;
+    }
+    io.project_role_into(
+        "attn_output",
+        layer.o,
+        rows.attended,
+        n,
+        Out::packed(rows.out, n, hidden)?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +961,70 @@ mod tests {
             assert_eq!(latent.tensors(), ["ql", "qn", "q", "kv", "kvn", "g", "o"]);
         }
         assert!(Scoring::Relative.tensors().is_empty());
+    }
+
+    #[test]
+    fn a_sparse_scoring_refuses_every_read_but_the_rotary_one() {
+        let rotary = Scoring::Rotary {
+            stem: "blk.3".into(),
+            gate: None,
+            norms: true,
+        };
+        assert!(Scoring::check_sparse_inner(&rotary).is_ok());
+        let error = Scoring::check_sparse_inner(&Scoring::Relative).unwrap_err();
+        assert!(format!("{error:?}").contains("scores the rotary gated attention only"));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn the_sparse_geometry_admits_qwen4_and_names_what_it_refuses() {
+        let dims = Dims {
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            scale: 0.0,
+            eps: 1e-6,
+            rot_dims: 64,
+            freq_base: 10_000.0,
+            row_splits: 1,
+        };
+        let indexer = IndexerDims::new(4, 128, 4, 2048, 64, 10_000.0, 1e-6).unwrap();
+        assert!(sparse_geometry_ok(dims, indexer, 1 << 20).is_ok());
+
+        let error = sparse_geometry_ok(
+            Dims {
+                head_dim: 128,
+                ..dims
+            },
+            indexer,
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("head of 256 values (not 128)"));
+        let error = sparse_geometry_ok(
+            Dims {
+                kv_heads: 0,
+                ..dims
+            },
+            indexer,
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("1 to 64 kv heads (not 0)"));
+        let error = sparse_geometry_ok(
+            dims,
+            IndexerDims::new(4, 100, 4, 2048, 32, 1.0, 1e-6).unwrap(),
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("multiple of 32 from 32 to 1024 (not 100)"));
+        let error = sparse_geometry_ok(
+            dims,
+            IndexerDims::new(4, 128, 128, 2048, 32, 1.0, 1e-6).unwrap(),
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("block ratio of 1 to 64 (not 128)"));
     }
     #[test]
     fn q8_layout_and_geometry_gate() {
@@ -906,6 +1289,7 @@ mod tests {
                     attended: Rows::both(&self.att_q8, &self.att_f32),
                     part: &self.part,
                     inv_freq: &self.inv_freq,
+                    indexer: None,
                     out: &self.out,
                     q8: use_q8.then(|| Q8Attend {
                         k_rows: &self.k_rows,

@@ -23,12 +23,12 @@ use std::ptr;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Limits of `qsa_index.h`.
-pub(in crate::kernels::cuda) const QSA_MAX_M: usize = 32768;
-pub(in crate::kernels::cuda) const QSA_MAX_HEADS: usize = 64;
-pub(in crate::kernels::cuda) const QSA_MAX_DIM: usize = 1024;
-pub(in crate::kernels::cuda) const QSA_MAX_QUERY_FLOATS: usize = 8192;
-pub(in crate::kernels::cuda) const QSA_MAX_RATIO: usize = 64;
-pub(in crate::kernels::cuda) const QSA_MAX_CAP_BLOCKS: usize = 1 << 24;
+pub(crate) const QSA_MAX_M: usize = 32768;
+pub(crate) const QSA_MAX_HEADS: usize = 64;
+pub(crate) const QSA_MAX_DIM: usize = 1024;
+pub(crate) const QSA_MAX_QUERY_FLOATS: usize = 8192;
+pub(crate) const QSA_MAX_RATIO: usize = 64;
+pub(crate) const QSA_MAX_CAP_BLOCKS: usize = 1 << 24;
 
 const FLOAT: usize = 4;
 

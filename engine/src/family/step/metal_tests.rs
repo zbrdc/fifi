@@ -1839,6 +1839,7 @@ impl Model<Metal> for HybridMetalModel {
             attended: Rows::both(&self.core.read_q8, &self.core.read),
             part: &self.attn_part,
             inv_freq: &self.inv_freq,
+            indexer: None,
             out: &self.core.mix_out,
             q8: None,
         };

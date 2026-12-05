@@ -427,6 +427,7 @@ impl Model for LoopStep<'_> {
             attended: StepRows::both(&rows.q8a, &rows.attn_out),
             part: &rows.part,
             inv_freq: &self.inv_freq,
+            indexer: None,
             out: &rows.core.mix_out,
             q8: rows
                 .kv_q8
