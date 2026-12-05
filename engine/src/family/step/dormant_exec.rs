@@ -3554,6 +3554,19 @@ impl StepPlanSpec {
         self
     }
 
+    /// Whether this plan's KV cache is the 8-bit one. An indexer-scored plan is always f16: the
+    /// sparse read refuses 8-bit keys and values by name, so the qualification of a dense step
+    /// does not carry over to one whose visits are indexed.
+    pub(crate) fn q8_kv(&self) -> bool {
+        self.indexer.is_none()
+            && attend::step_q8_kv_enabled_with_default(
+                self.heads_q,
+                self.heads_kv,
+                self.head_dim,
+                self.q8_default_on,
+            )
+    }
+
     /// Binds this plan spec to an opened GGUF checkpoint/tokenizer, adapter, and tenant scope.
     pub(crate) fn apply_gguf_identity(
         &mut self,
@@ -3639,6 +3652,14 @@ impl StepPlanSpec {
             );
         }
         if self.attend_slots > 0 {
+            // The sparse read refuses 8-bit keys and values by name (attend::mix_sparse); an
+            // indexed plan that asked for them would build a state that cannot run a token.
+            if self.indexer.is_some() && q8_kv {
+                return Err(EngError::BadRequest(format!(
+                    "{}: an indexer-scored attention visit needs f16 KV, not the 8-bit cache",
+                    self.family
+                )));
+            }
             let fmt = if q8_kv { KV_INT8_G32 } else { KvFormat::F16 };
             let shape = KvRowShape {
                 heads_kv: self.heads_kv as u64,
@@ -3657,12 +3678,7 @@ impl StepPlanSpec {
 }
 
 pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngError> {
-    let q8 = attend::step_q8_kv_enabled_with_default(
-        spec.heads_q,
-        spec.heads_kv,
-        spec.head_dim,
-        spec.q8_default_on,
-    );
+    let q8 = spec.q8_kv();
     let dormant = DormantExecConfig::from_env()?;
     if dormant.is_some() && !q8 {
         return Err(EngError::BadRequest(
@@ -3677,31 +3693,12 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
             StepDormantExecutor::per_position_bytes(spec.attend_slots, spec.heads_kv, c.rank)
         }
     });
-    let counted = |rows: usize| -> Result<u64, EngError> {
-        let count = Count::default();
-        let layout = spec.state_layout(rows, q8)?;
-        State::from_layout(&count, &layout)?;
-        let rows_u64 = u64::try_from(rows).map_err(|_| {
-            EngError::MemoryPlan(format!("{}: row count overflow ({rows})", spec.family))
-        })?;
-        let sparse = rows_u64.checked_mul(sparse_per_pos).ok_or_else(|| {
-            EngError::MemoryPlan(format!(
-                "{}: sparse per-position byte overflow ({rows_u64} * {sparse_per_pos})",
-                spec.family
-            ))
-        })?;
-        count.total().checked_add(sparse).ok_or_else(|| {
-            EngError::MemoryPlan(format!(
-                "{}: step per-position total byte overflow",
-                spec.family
-            ))
-        })
-    };
-    let at_one = counted(1)?;
-    let at_two = counted(2)?;
-    at_two.checked_sub(at_one).ok_or_else(|| {
+    // The layout's own rate, not a one-row difference: the pooled indexer keys are allocated in
+    // blocks of `ratio` positions, so a one-row difference charges none of them.
+    let per_position = spec.state_layout(1, q8)?.kv_bytes_per_position()?;
+    per_position.checked_add(sparse_per_pos).ok_or_else(|| {
         EngError::MemoryPlan(format!(
-            "{}: canonical state layout byte count was non-monotonic ({at_one} -> {at_two})",
+            "{}: step per-position total byte overflow",
             spec.family
         ))
     })
@@ -3919,12 +3916,7 @@ pub(crate) fn plan_step_rows<P>(
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
 ) -> Result<(usize, usize, bool, Option<DormantExecConfig>), EngError> {
     let per_position = step_bytes_per_position(spec)?;
-    let q8 = attend::step_q8_kv_enabled_with_default(
-        spec.heads_q,
-        spec.heads_kv,
-        spec.head_dim,
-        spec.q8_default_on,
-    );
+    let q8 = spec.q8_kv();
     let dormant = DormantExecConfig::from_env()?;
     let dormant_fixed = dormant.as_ref().map_or(0, |c| {
         if c.mode == DormantMode::Exact {
@@ -4350,6 +4342,25 @@ mod tests {
             "the pooled indexer keys must cost bytes: {} vs {}",
             pooled.total(),
             plain.total()
+        );
+
+        // The per-position rate the plan is admitted against must charge the pooled keys too:
+        // one block of `idx_dim` f32 per `ratio` positions, per attention visit.
+        let per_visit = u64::from(indexer.idx_dim) * 4 / u64::from(indexer.ratio);
+        let unindexed = qwen36_plan_spec();
+        let indexed = qwen36_plan_spec().with_indexer(indexer);
+        assert_eq!(
+            unindexed.attend_slots as u64 * per_visit,
+            step_bytes_per_position(&indexed).expect("indexed rate")
+                - step_bytes_per_position(&unindexed).expect("plain rate"),
+            "the indexer's pooled keys must be charged at {per_visit} bytes per position per visit"
+        );
+        // An indexer-scored plan is f16 KV whatever the dense qualification says, and the layout
+        // refuses the 8-bit cache it cannot run.
+        assert!(!indexed.q8_kv(), "an indexed plan never takes the 8-bit cache");
+        assert!(
+            indexed.state_layout(8, true).is_err(),
+            "an indexed layout must refuse the 8-bit KV cache"
         );
     }
 

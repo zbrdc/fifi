@@ -72,7 +72,11 @@ impl Scoring {
                 Self::check_sparse_device::<DefaultDevice>(map.family)?;
                 #[cfg(feature = "native-cuda")]
                 if let Some(dims) = dims {
-                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, None)?;
+                    let idx = IndexerDims::of(&indexer.geometry, dims)?;
+                    sparse_geometry_ok(dims, idx, None)?;
+                    // The indexer's own projections and norms are the next first-token failure
+                    // after the fused query row: resolve them here too.
+                    resolve_indexer_on::<DefaultDevice>(map, indexer, idx)?;
                     // The kernels read each head's gate out of a query row of
                     // `2 * heads * head_dim` values; refusing a checkpoint that lacks it here
                     // stops the load rather than the first token.
@@ -117,10 +121,8 @@ impl Scoring {
             (Self::Sparse { attend, indexer }, dims) => {
                 Self::check_sparse_inner(attend)?;
                 Self::check_sparse_device(map.family)?;
-                #[cfg(feature = "native-cuda")]
-                if let Some(dims) = dims {
-                    sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, None)?;
-                }
+                // No geometry or query-width check here: both are the CUDA kernels' bounds and
+                // this arm runs only where those kernels are not compiled.
                 attend.check_on(map, dims)?;
                 check_indexer_on(map, indexer)
             }
@@ -1638,6 +1640,12 @@ mod tests {
             host_inputs: Vec<f32>,
         }
 
+        /// A selection buffer of `n` unselected slots: the kernel never writes `-1`, so a `-1`
+        /// that survives a read is a slot the kernel did not fill.
+        fn poisoned_blocks(n: usize) -> Vec<u8> {
+            (-1i32).to_le_bytes().repeat(n)
+        }
+
         fn le_i32(bytes: &[u8]) -> Vec<i32> {
             bytes
                 .as_chunks::<4>()
@@ -1886,7 +1894,7 @@ mod tests {
                     ik.extend_from_slice(&proj[at..at + idx_k]);
                 }
                 let receipt = crate::family::step::indexer::select(dims, ip, &self.iqn, &ik, &self.ikn, t as u32)?;
-                let ratio = IRATIO;
+                let ratio = dims.ratio as usize;
                 let completed = (t + 1) / ratio;
                 let keep = budget_blocks.min(completed);
                 let mut blocks: Vec<usize> = Vec::new();
@@ -2032,6 +2040,11 @@ mod tests {
                 .unwrap();
             let mut one_block = Sparse::dims();
             one_block.budget = IRATIO as u32;
+            // Poison the selection buffer: it is zero-allocated at open and block 0 is a valid
+            // answer, so an unwritten slot and "block 0" are indistinguishable below otherwise.
+            rig.ichosen
+                .write_at_enqueue(&rig.stream, 0, &poisoned_blocks(IROWS * (IBUDGET / IRATIO)))
+                .expect("poison the selection buffer");
             let (k2, v2) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
             let kept = rig
                 .run(
@@ -2060,6 +2073,10 @@ mod tests {
                 .expect("host selection of one block");
             assert_eq!(host_one.len(), 1, "one block of budget at three blocks seen");
             let chosen = rig.chosen(rows, 1).unwrap();
+            assert!(
+                chosen[rows - 1] >= 0,
+                "the last row must have a written selection, not the poisoned slot"
+            );
             assert_eq!(
                 chosen[rows - 1] as usize, host_one[0],
                 "the kept block of the last row must be the one the indexer ranks first"
