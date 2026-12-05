@@ -768,6 +768,24 @@ pub(crate) async fn proxy_to_worker(
 /// receipt of its own, and a worker's receipt stops here as well.
 const PASSTHROUGH_HEADERS: [&str; 2] = ["x-fifi-execution-identity", "x-fifi-budget"];
 
+/// The receipt headers a front forwards from its worker's answer. The front's own switch is the only input: a
+/// worker with its switch on behind a front with it off yields nothing, and this is a pure function so a test
+/// can drive both states in one process, where the process-wide switch cannot be flipped.
+fn receipt_headers(headers: &axum::http::HeaderMap, switch_on: bool) -> Vec<(&'static str, String)> {
+    if !switch_on {
+        return Vec::new();
+    }
+    PASSTHROUGH_HEADERS
+        .iter()
+        .filter_map(|name| {
+            headers
+                .get(*name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| (*name, value.to_string()))
+        })
+        .collect()
+}
+
 /// Forward one request to its worker and stream the answer back. The
 /// worker's own auth is the front's secret, so the caller's key never
 /// reaches the child and the child's key never reaches the caller.
@@ -843,17 +861,7 @@ async fn forward(
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         let switch_on = crate::family::execution_identity::process_identity().is_some();
-        let receipts: Vec<(&'static str, String)> = PASSTHROUGH_HEADERS
-            .iter()
-            .filter(|_| switch_on)
-            .filter_map(|name| {
-                response
-                    .headers()
-                    .get(*name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(|value| (*name, value.to_string()))
-            })
-            .collect();
+        let receipts = receipt_headers(response.headers(), switch_on);
         Ok::<_, String>((
             status,
             content_type,
@@ -1633,5 +1641,38 @@ mod tests {
                 None => assert_eq!(value, None, "{name}: the front's switch is off"),
             }
         }
+    }
+
+    /// Switch on forwards both allowed receipts, switch off forwards none, and a header outside the
+    /// allowlist never passes: the path no gate configuration reaches through the process switch.
+    #[test]
+    fn receipt_headers_follow_the_fronts_own_switch() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-fifi-execution-identity",
+            "sha256:47d81c0382bf".parse::<axum::http::HeaderValue>().expect("value"),
+        );
+        headers.insert(
+            "x-fifi-budget",
+            "3 of 3".parse::<axum::http::HeaderValue>().expect("value"),
+        );
+        headers.insert(
+            "x-not-allowed",
+            "leak".parse::<axum::http::HeaderValue>().expect("value"),
+        );
+
+        let on = receipt_headers(&headers, true);
+        assert_eq!(
+            on,
+            vec![
+                ("x-fifi-execution-identity", "sha256:47d81c0382bf".to_string()),
+                ("x-fifi-budget", "3 of 3".to_string()),
+            ],
+            "the switch-on path must forward exactly the allowlist"
+        );
+        assert!(
+            receipt_headers(&headers, false).is_empty(),
+            "a front with its switch off forwarded a receipt"
+        );
     }
 }
