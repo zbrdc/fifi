@@ -74,6 +74,23 @@ fn feed_head(model: &mut CpuForward, head: &[u32], _mode: &str, _device: bool) {
     }
 }
 
+/// The routings as u32: `count`, then `visit position k margin ids...` for each, in routing
+/// order (the margin as f32 bits).
+fn route_bytes(routed: &[super::Routed]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(routed.len() as u32).to_le_bytes());
+    for (layer, position, selected, margin) in routed {
+        for value in [layer, position, &selected.len()] {
+            out.extend_from_slice(&(*value as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&margin.to_bits().to_le_bytes());
+        for id in selected {
+            out.extend_from_slice(&(*id as u32).to_le_bytes());
+        }
+    }
+    out
+}
+
 fn write_rows(path: &Path, rows: &[impl AsRef<[f32]>]) {
     let bytes: Vec<u8> = rows
         .iter()
@@ -124,11 +141,7 @@ fn numerical_trace() {
     assert!(visits > 0, "the model keeps a state per visit");
     // Taps keep the residual stream entering every visit and the final hidden state. A device-only
     // resident token admits no taps, so a tapped arm runs the host-orchestrated visits instead.
-    let slots: Vec<usize> = model
-        .visits
-        .iter()
-        .map(|visit| visit.state_slot)
-        .collect();
+    let slots: Vec<usize> = model.visits.iter().map(|visit| visit.state_slot).collect();
     assert!(
         slots.iter().enumerate().all(|(index, slot)| index == *slot),
         "the visits own dense state slots"
@@ -200,21 +213,13 @@ fn numerical_trace() {
     let output = Path::new(&output);
     write_rows(&output.with_extension("logits"), &rows);
     write_rows(&output.with_extension("residual"), &residual);
-    // The routings as u32: `count`, then `visit position k margin ids...` for each, in routing
-    // order (the margin as f32 bits).
+    // The f64 decisions of the run sit beside the f32 ones when it records them.
     let routed = super::routed_take();
-    let mut route_bytes = Vec::new();
-    route_bytes.extend_from_slice(&(routed.len() as u32).to_le_bytes());
-    for (layer, position, selected, margin) in &routed {
-        for value in [layer, position, &selected.len()] {
-            route_bytes.extend_from_slice(&(*value as u32).to_le_bytes());
-        }
-        route_bytes.extend_from_slice(&margin.to_bits().to_le_bytes());
-        for id in selected {
-            route_bytes.extend_from_slice(&(*id as u32).to_le_bytes());
-        }
+    fs::write(output.with_extension("routes"), route_bytes(&routed)).unwrap();
+    let routed_f64 = super::routed_f64_take();
+    if !routed_f64.is_empty() {
+        fs::write(output.with_extension("routes64"), route_bytes(&routed_f64)).unwrap();
     }
-    fs::write(output.with_extension("routes"), route_bytes).unwrap();
     let switches: std::collections::BTreeMap<String, String> = env::vars()
         .filter(|(name, _)| name.starts_with("FIFI_"))
         .collect();

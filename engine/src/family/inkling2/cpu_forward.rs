@@ -81,6 +81,43 @@ fn record_routed(layer: usize, position: usize, selected: &[usize], margin: f32)
     ROUTED.with_borrow_mut(|log| log.push((layer, position, selected.to_vec(), margin)));
 }
 
+// The f64 routing decision of the same router inputs (`FIFI_NUMERICAL_TRACE_ROUTER_F64`): the
+// operands both sides use, each product exact in f64, so the decision carries the order alone.
+#[cfg(test)]
+thread_local! {
+    static ROUTED_F64: std::cell::RefCell<Vec<Routed>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn routed_f64_take() -> Vec<Routed> {
+    ROUTED_F64.with_borrow_mut(std::mem::take)
+}
+
+#[cfg(test)]
+fn router_f64_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FIFI_NUMERICAL_TRACE_ROUTER_F64").is_ok_and(|v| v == "1"))
+}
+
+/// The route of keys in f64: by key descending, ties by the lower expert, as `route`; returns
+/// the selected experts and the gap between the last selected key and the first unselected one.
+#[cfg(test)]
+fn route_f64(keys: Vec<f64>, count: usize) -> (Vec<usize>, f64) {
+    let mut order: Vec<(usize, f64)> = keys.into_iter().enumerate().collect();
+    order.sort_unstable_by(|(left_id, left), (right_id, right)| {
+        right.total_cmp(left).then_with(|| left_id.cmp(right_id))
+    });
+    let margin = order
+        .get(count.wrapping_sub(1))
+        .zip(order.get(count))
+        .map_or(f64::INFINITY, |(kept, next)| kept.1 - next.1);
+    (
+        order.into_iter().take(count).map(|(id, _)| id).collect(),
+        margin,
+    )
+}
+
 /// The gap between the last selected key and the first unselected one; a routing changes when a
 /// perturbation of the keys exceeds it.
 #[cfg(test)]
@@ -2342,7 +2379,36 @@ impl CpuForward {
             .weights
             .project(&format!("{prefix}.gate.weight"), input, experts)?;
         let bias = self.weights.vec(&format!("{prefix}.gate.bias"), experts)?;
-        self.moe_route_from_logits(layer, logits, &bias)
+        let route = self.moe_route_from_logits(layer, logits, &bias)?;
+        #[cfg(test)]
+        self.record_router_f64(layer, prefix, input, &bias)?;
+        Ok(route)
+    }
+
+    /// Records the f64 routing decision of the same router inputs beside the f32 one.
+    #[cfg(test)]
+    fn record_router_f64(
+        &self,
+        layer: usize,
+        prefix: &str,
+        input: &[f32],
+        bias: &[f32],
+    ) -> Result<(), EngError> {
+        if self.taps.is_empty() || !router_f64_on() {
+            return Ok(());
+        }
+        let experts = self.spec.n_routed_experts as usize;
+        let logits = self
+            .weights
+            .project_f64(&format!("{prefix}.gate.weight"), input, experts)?;
+        let keys = logits
+            .iter()
+            .zip(bias)
+            .map(|(logit, bias)| (1.0 + (-logit).exp()).recip() + f64::from(*bias))
+            .collect();
+        let (selected, margin) = route_f64(keys, self.spec.num_experts_per_tok as usize);
+        ROUTED_F64.with_borrow_mut(|log| log.push((layer, self.position, selected, margin as f32)));
+        Ok(())
     }
 
     fn moe_route_from_logits(
@@ -2780,6 +2846,18 @@ fn routing_uses_bias_to_rank_and_orders_ties_by_expert() {
     assert_eq!(
         route(&[0.9, 0.2, 0.5, 0.5], &[0.0, 1.0, 0.0, 0.0], 3).unwrap(),
         [1, 0, 2]
+    );
+}
+
+#[test]
+fn route_f64_ranks_like_route_and_measures_the_margin() {
+    let (selected, margin) = route_f64(vec![0.875, 1.25, 0.5, 0.125], 3);
+    assert_eq!(selected, [1, 0, 2]);
+    assert_eq!(margin, 0.375);
+    // Equal keys keep the lower expert first.
+    assert_eq!(
+        route_f64(vec![0.875, 1.25, 0.5, 0.5, 0.125], 4).0,
+        [1, 0, 2, 3]
     );
 }
 

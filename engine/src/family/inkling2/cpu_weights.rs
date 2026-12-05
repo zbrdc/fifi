@@ -69,6 +69,21 @@ impl Weights {
         }
     }
 
+    /// `project` with each row's sum in f64: the router's decision reference of the numerical
+    /// trace, for the GGUF weights and the test builds only.
+    #[cfg(test)]
+    pub(super) fn project_f64(
+        &self,
+        name: &str,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f64>, EngError> {
+        match self {
+            Self::Gguf(w) => w.project_f64(name, x, rows),
+            Self::Native(_) => Err(bad("the f64 projection serves the GGUF weights only")),
+        }
+    }
+
     pub(super) fn attention_projections<const N: usize>(
         &self,
         inputs: [&[f32]; 3],

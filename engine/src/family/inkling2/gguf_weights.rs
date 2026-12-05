@@ -965,6 +965,22 @@ impl GgufTextWeights {
         project_rows(tensor, bytes, x, rows)
     }
 
+    /// `project` with the sum of each row in f64 over the same f32 values: the router's
+    /// decision reference of the numerical trace, for the test builds only.
+    #[cfg(test)]
+    pub(super) fn project_f64(
+        &self,
+        name: &str,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f64>, EngError> {
+        let (tensor, bytes) = self.tensor(name)?;
+        if tensor.columns != x.len() || rows > tensor.rows || tensor.planes != 1 {
+            return Err(bad(format!("bad GGUF projection shape for {name}")));
+        }
+        project_rows_f64(tensor, bytes, x, rows)
+    }
+
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn attention_projections<const N: usize>(
         &self,
@@ -1184,6 +1200,29 @@ fn project_rows(
         .collect()
 }
 
+/// An f32 product is exact in f64, so this sum carries the rounding of the order alone.
+#[cfg(test)]
+fn project_rows_f64(
+    tensor: &Tensor,
+    bytes: &[u8],
+    x: &[f32],
+    rows: usize,
+) -> Result<Vec<f64>, EngError> {
+    let stride = bytes.len() / tensor.rows;
+    let mut w = vec![0.0; x.len()];
+    bytes
+        .chunks_exact(stride)
+        .take(rows)
+        .map(|row| {
+            dequantize_into(tensor.kind, row, &mut w)?;
+            Ok(w.iter()
+                .zip(x)
+                .map(|(w, x)| f64::from(*w) * f64::from(*x))
+                .sum())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EngError, GgufHeader, HEADER_LIMIT, layout, text_spec};
@@ -1204,6 +1243,36 @@ mod tests {
         out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&value.to_le_bytes());
         out
+    }
+
+    /// The f64 projection keeps what the sequential f32 dot of the same f32 values loses: a
+    /// unit beside 1e8.
+    #[test]
+    fn f64_projection_keeps_the_unit_the_f32_dot_loses() {
+        use super::{GgufType, Tensor, VectorOrder, project_rows_f64};
+
+        let row = [1.0f32, 1.0, 1.0];
+        let x = [1e8f32, 1.0, -1e8];
+        let bytes: Vec<u8> = row
+            .iter()
+            .chain(&[0.0f32; 3])
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let tensor = Tensor {
+            kind: GgufType::F32,
+            bytes: 0..bytes.len(),
+            columns: 3,
+            rows: 2,
+            planes: 1,
+            vector_order: VectorOrder::Stored,
+            decoded: None,
+        };
+        assert_eq!(super::super::cpu_forward::dot(&row, &x), 0.0);
+        assert_eq!(
+            project_rows_f64(&tensor, &bytes, &x, 1).unwrap(),
+            [1.0],
+            "the products are exact in f64"
+        );
     }
 
     /// A version-3 GGUF with no tensors, so the loop geometry is all it carries.
