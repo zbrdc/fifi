@@ -2345,23 +2345,25 @@ mod tests {
 
     /// d3, item 7: the row travels the shared contract end to end — into the profile, into the
     /// profile's digest, into the identity and into the per-request receipt. What this does *not*
-    /// show is a production reporter: `process_identity()` (`family/execution_identity.rs:235`)
-    /// builds its identity once with `device: None` and `decisions: Vec::new()`, and no code fills
-    /// either in afterwards, so a served `/v1/system` block carries an empty `decisions` array
-    /// today. The contract carries the row; the reporting of a loaded executor is the missing
-    /// piece, and it belongs to the execution-identity owner.
+    /// show is a production reporter: `process_identity()` (`family/execution_identity.rs:242`)
+    /// builds its identity once from the hardware capability record with the refusals named by
+    /// then, and no code fills the decisions in afterwards, so a served `/v1/system` block
+    /// carries only those refusals today. The contract carries the row; the reporting of a
+    /// loaded executor is the missing piece, and it belongs to the execution-identity owner.
     #[test]
     fn the_sparse_decision_travels_the_execution_profile_identity_and_receipt() {
         use crate::family::execution_identity::{
             BuildIdentity, ExecutionIdentity, ExecutionProfile, PreparedTerms,
         };
+        use crate::family::hardware_capability::StaticCapability;
 
         let row = QsaIndexerSpec::new(4, 128)
             .expect("the Qwen4 geometry")
             .decision(10);
         let build = BuildIdentity::of_this_build();
-        let bare = ExecutionProfile::new(build.clone(), None, Vec::new());
-        let with_row = ExecutionProfile::new(build, None, vec![row]);
+        let hardware = StaticCapability::of_this_process();
+        let bare = ExecutionProfile::new(build.clone(), Vec::new(), hardware.clone());
+        let with_row = ExecutionProfile::new(build, vec![row], hardware);
         assert_ne!(
             bare.digest, with_row.digest,
             "the row is part of the profile's identity digest"

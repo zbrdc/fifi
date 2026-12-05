@@ -635,8 +635,8 @@ mod tests {
         let rows = recorded_refusals();
         let mine = mine(&rows);
         assert_eq!(mine.len(), before + 2);
-        assert_eq!(refusal_reason(mine[0]), "a reason");
-        assert_eq!(refusal_reason(mine[1]), "another reason");
+        assert_eq!(refusal_reason(&mine[0]), "a reason");
+        assert_eq!(refusal_reason(&mine[1]), "another reason");
     }
 
     #[test]
