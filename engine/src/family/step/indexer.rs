@@ -5,7 +5,8 @@
 //! (their mean, then the norm, then rope at the block's first position); a block's score is the
 //! f64 sum over the heads of `max(query . key, 0)`, over `sqrt(head_dim)`. The token attends to
 //! the positions of the best `budget / ratio` blocks in ranked order, then to the open tail after
-//! the last complete block, which is always attended. Qwen4's reference indexer
+//! the last complete block, which is always attended; [`read_selected`] is the attention over
+//! those positions. Qwen4's reference indexer
 //! (`Qwen4MoeTextQSAIndexer` and `select_compression_indices` with its tail) is the source of
 //! every rule; Flash-Next's QSA step runs it.
 
@@ -23,7 +24,7 @@
 )]
 
 use crate::EngError;
-use crate::family::math::{dot, expect_len, rms0, rope_half};
+use crate::family::math::{dot, expect_len, rms0, rope_half, sigmoid};
 use crate::family::spec::IndexerGeometry;
 
 /// The shape an indexer selection runs under: the model's geometry, the norm epsilon and the
@@ -239,6 +240,134 @@ pub(crate) fn select_positions(
     }
     selected.extend(tail..visible);
     Ok(selected)
+}
+
+/// The receipt of one selection: what the geometry asked for, what the position offered and
+/// what the token attends to. The budget is the geometry's, in positions; the capacity is the
+/// blocks it holds (`budget / ratio`), which no selection exceeds; the visible blocks are the
+/// complete ones at the position, the groups the selection chose among.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the device visit's observer reports the three figures (S5.3c's device arm)"
+    )
+)]
+pub(crate) struct Receipt {
+    pub(crate) budget: usize,
+    pub(crate) capacity: usize,
+    pub(crate) visible: usize,
+    /// The positions kept: each kept block's `ratio` positions in ranked order, then the open
+    /// tail after the last complete block.
+    pub(crate) positions: Vec<usize>,
+}
+
+/// The selection of the token at `pos` with its receipt: the indexer queries of its projection
+/// row `ip` ([`queries`]), the scores of every complete block of the indexer keys `ik`
+/// (`[position][head_dim]`, one raw key per cached position; [`block_scores`]) and the positions
+/// kept ([`select_positions`]).
+pub(crate) fn select(
+    dims: IndexerDims,
+    ip: &[f32],
+    q_norm: &[f32],
+    ik: &[f32],
+    k_norm: &[f32],
+    pos: u32,
+) -> Result<Receipt, EngError> {
+    let queries = queries(dims, ip, q_norm, pos)?;
+    let score = block_scores(dims, &queries, ik, k_norm, pos)?;
+    let positions = select_positions(dims, &score, pos)?;
+    let ratio = dims.ratio as usize;
+    Ok(Receipt {
+        budget: dims.budget as usize,
+        capacity: dims.budget as usize / ratio,
+        visible: (pos as usize + 1) / ratio,
+        positions,
+    })
+}
+
+/// The widths of the attention that reads the selected positions, with its rotary rule: the
+/// query and gate projection is `[heads][head_dim | head_dim]`, the keys and values have
+/// `kv_heads` heads, `scale` multiplies every score, `eps` is the norm's, and the rope
+/// (`rotary_dim`, `theta`) is the rule the indexer's own shares.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttentionDims {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub scale: f32,
+    pub eps: f32,
+    pub rotary_dim: usize,
+    pub theta: f32,
+}
+
+/// The attention of the token at `pos` over the cache positions `selected`, in their order:
+/// from the query and gate projection `qp` (`[heads][head_dim | head_dim]`) with the query norm
+/// `q_norm`, against `kv`, the key and value planes `[position][kv_heads][head_dim]`. Returns
+/// `[heads][head_dim]`, the input of the output projection.
+pub(crate) fn read_selected(
+    dims: AttentionDims,
+    qp: &[f32],
+    q_norm: &[f32],
+    kv: (&[f32], &[f32]),
+    selected: &[usize],
+    pos: u32,
+) -> Result<Vec<f32>, EngError> {
+    let (keys, values) = kv;
+    let (heads, kv_heads, head_dim) = (dims.heads, dims.kv_heads, dims.head_dim);
+    expect_len(q_norm, head_dim, "sparse attention query norm")?;
+    if kv_heads == 0 || heads % kv_heads != 0 {
+        return Err(EngError::BadRequest(format!(
+            "sparse attention has {heads} query heads over {kv_heads} kv heads"
+        )));
+    }
+    if selected.is_empty() {
+        return Err(EngError::BadRequest(format!(
+            "sparse attention at position {pos} selects no position"
+        )));
+    }
+    let rep = heads / kv_heads;
+    let mut out = Vec::with_capacity(heads * head_dim);
+    for h in 0..heads {
+        let qraw = qp
+            .get(h * 2 * head_dim..(h + 1) * 2 * head_dim)
+            .ok_or_else(|| {
+                EngError::BadRequest("sparse attention query projection is short".to_owned())
+            })?;
+        let mut qh = rms0(&qraw[..head_dim], q_norm, dims.eps)?;
+        rope_half(&mut qh, dims.rotary_dim, pos, dims.theta)?;
+        let g = h / rep;
+        let mut scores = Vec::with_capacity(selected.len());
+        for &j in selected {
+            scores.push(
+                dot(&qh, kv_row(keys, (j * kv_heads + g) * head_dim, head_dim)?)? * dims.scale,
+            );
+        }
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut o = vec![0.0f32; head_dim];
+        for (&e, &j) in exps.iter().zip(selected) {
+            let w = e / sum;
+            let value = kv_row(values, (j * kv_heads + g) * head_dim, head_dim)?;
+            for (o, v) in o.iter_mut().zip(value) {
+                *o += w * v;
+            }
+        }
+        for (o, gate) in o.iter_mut().zip(&qraw[head_dim..]) {
+            *o *= sigmoid(*gate);
+        }
+        out.extend_from_slice(&o);
+    }
+    Ok(out)
+}
+
+/// The `len` cached values from `at` on, refused when the plane is shorter.
+fn kv_row(plane: &[f32], at: usize, len: usize) -> Result<&[f32], EngError> {
+    plane
+        .get(at..at + len)
+        .ok_or_else(|| EngError::BadRequest(format!("sparse attention plane holds no row at {at}")))
 }
 
 /// The relative gap between the last block kept and the first dropped, at each selection that
@@ -584,6 +713,53 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_names_its_budget_its_visible_blocks_and_its_positions() {
+        let record = Record::parse(RECORD);
+        let dims = record_dims(&record, "a");
+        let (heads, head_dim, ratio) = (
+            dims.heads as usize,
+            dims.head_dim as usize,
+            dims.ratio as usize,
+        );
+        let tokens = record.case("a", "tokens");
+        let budget = record.case("a", "budget");
+        let q_norm = record.f32("a.q_norm");
+        let k_norm = record.f32("a.k_norm");
+        let qk = record.f32("a.qk");
+        let row = qk.len() / tokens;
+        let ik: Vec<f32> = (0..tokens)
+            .flat_map(|t| {
+                qk[t * row + heads * head_dim..(t + 1) * row]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let selected = record.i32("a.selected");
+        let selected_row = selected.len() / tokens;
+        for pos in 0..tokens {
+            let receipt = select(
+                dims,
+                &qk[pos * row..(pos + 1) * row],
+                &q_norm,
+                &ik,
+                &k_norm,
+                pos as u32,
+            )
+            .expect("selection");
+            assert_eq!(receipt.budget, budget, "the case's budget");
+            assert_eq!(receipt.capacity, 64 / ratio);
+            assert_eq!(receipt.visible, (pos + 1) / ratio);
+            assert_eq!(
+                receipt.positions,
+                positions(&selected[pos * selected_row..(pos + 1) * selected_row]),
+                "token {pos}"
+            );
+            // The open tail aside, a selection keeps no more blocks than the budget holds.
+            assert!(receipt.positions.len() < receipt.capacity * ratio + ratio);
+        }
+    }
+
+    #[test]
     fn the_selection_holds_the_models_budget_on_the_reference_scores() {
         let record = Record::parse(RECORD);
         let dims = record_dims(&record, "b");
@@ -611,5 +787,62 @@ mod tests {
             !margins::take().is_empty(),
             "the checked tokens include ones that drop blocks"
         );
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// One query head over one kv head, `head_dim` 2, no gain on the norm, rope at the origin.
+    fn dims() -> AttentionDims {
+        AttentionDims {
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 2,
+            scale: 2.0_f32.sqrt().recip(),
+            eps: 1e-6,
+            rotary_dim: 2,
+            theta: 10_000.0,
+        }
+    }
+
+    #[test]
+    fn the_read_attends_to_the_selected_positions_only() {
+        // Rope at position zero is the identity and the norm's weight of zero is a unit gain.
+        // The raw query [1, 0] norms to [sqrt(2), 0] up to the epsilon, so the key [1, 0] scores
+        // 1 and the key [0, 1] scores 0. Over both positions the weights are 1 and e^-1; over
+        // the second alone the output is its value. The gate of zero halves every output.
+        let (k, v) = ([1.0f32, 0.0, 0.0, 1.0], [1.0f32, 2.0, 3.0, 4.0]);
+        let (qp, norm) = ([1.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0]);
+        let one = read_selected(dims(), &qp, &norm, (&k, &v), &[1], 0).expect("one position");
+        let e = (-1.0f32).exp();
+        let both = read_selected(dims(), &qp, &norm, (&k, &v), &[0, 1], 0).expect("two positions");
+        let expected = [(1.0 + e).recip(), e / (1.0 + e)];
+        for (i, got) in one.iter().enumerate() {
+            assert!((got - 0.5 * v[2 + i]).abs() < 1e-6, "{got}");
+        }
+        for (i, got) in both.iter().enumerate() {
+            let want = 0.5 * (expected[0] * v[i] + expected[1] * v[2 + i]);
+            assert!((got - want).abs() < 1e-5, "{got} against {want}");
+        }
+    }
+
+    #[test]
+    fn the_read_refuses_an_empty_selection_and_a_short_plane() {
+        let (k, v) = ([1.0f32, 0.0], [1.0f32, 2.0]);
+        let (qp, norm) = ([1.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0]);
+        assert!(matches!(
+            read_selected(dims(), &qp, &norm, (&k, &v), &[], 0),
+            Err(EngError::BadRequest(message)) if message.contains("selects no position")
+        ));
+        assert!(matches!(
+            read_selected(dims(), &qp, &norm, (&k, &v), &[1], 0),
+            Err(EngError::BadRequest(message)) if message.contains("holds no row at 2")
+        ));
+        assert!(matches!(
+            read_selected(dims(), &qp[..3], &norm, (&k, &v), &[0], 0),
+            Err(EngError::BadRequest(message)) if message.contains("projection is short")
+        ));
     }
 }

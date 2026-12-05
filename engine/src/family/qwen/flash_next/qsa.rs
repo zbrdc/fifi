@@ -1,9 +1,9 @@
 //! Flash-Next QSA decode step (design section "QSA").
 
 use crate::EngError;
-use crate::family::math::{dot, expect_len, rms0, rope_half, sigmoid};
+use crate::family::math::{expect_len, rms0, rope_half};
 use crate::family::project::Projector;
-use crate::family::step::indexer::{self, IndexerDims};
+use crate::family::step::indexer::{self, AttentionDims, IndexerDims};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QsaDims {
@@ -245,16 +245,20 @@ fn attend<P: Projector>(
     let dims = shape.dims;
     let hidden = dims.hidden as usize;
 
-    let queries = indexer_queries(dims, ip, weights.idx_q_norm, pos)?;
-    let score = block_scores(dims, &queries, &cache.ik, weights.idx_k_norm, pos)?;
-    let selected = select_positions(dims, &score, pos)?;
-
-    let heads = attend_selected(
-        dims,
+    let receipt = indexer::select(
+        indexer_dims(dims),
+        ip,
+        weights.idx_q_norm,
+        &cache.ik,
+        weights.idx_k_norm,
+        pos,
+    )?;
+    let heads = indexer::read_selected(
+        attention_dims(dims),
         qp,
         weights.q_norm,
         (&cache.k, &cache.v),
-        &selected,
+        &receipt.positions,
         pos,
     )?;
 
@@ -263,62 +267,20 @@ fn attend<P: Projector>(
     Ok(out)
 }
 
-/// The gated attention of the token at `pos` over the cache positions `selected`, in that order:
-/// per query head, rms0 with the query norm and rope at `pos` of its slice of the query and gate
-/// projection `qp` (`[heads_q][q head_dim | gate head_dim]`), softmax over `q . k / sqrt(head_dim)`
-/// against the keys of its kv head (`h / (heads_q / heads_kv)`), the weighted sum of the values,
-/// times `sigmoid(gate)`. `kv` holds the keys and values `[position][heads_kv][head_dim]`.
-/// Returns `[heads_q][head_dim]`, the input of the output projection.
-pub(super) fn attend_selected(
-    dims: QsaDims,
-    qp: &[f32],
-    q_norm: &[f32],
-    kv: (&[f32], &[f32]),
-    selected: &[usize],
-    pos: u32,
-) -> Result<Vec<f32>, EngError> {
-    let (keys, values) = kv;
-    let heads_q = dims.heads_q as usize;
-    let heads_kv = dims.heads_kv as usize;
-    let head_dim = dims.head_dim as usize;
-    let rep = heads_q / heads_kv;
-    let scale = (head_dim as f32).sqrt();
-    let mut heads = Vec::with_capacity(heads_q * head_dim);
-    for h in 0..heads_q {
-        let qraw = qp
-            .get(h * 2 * head_dim..(h + 1) * 2 * head_dim)
-            .ok_or_else(|| EngError::BadRequest("qsa query projection is short".to_owned()))?;
-        let mut qh = rms0(&qraw[..head_dim], q_norm, dims.eps)?;
-        rope_half(&mut qh, dims.rotary_dim as usize, pos, dims.theta)?;
-        let g = h / rep;
-        let mut scores = Vec::with_capacity(selected.len());
-        for &j in selected {
-            scores.push(dot(&qh, kv_row(keys, (j * heads_kv + g) * head_dim, head_dim)?)? / scale);
-        }
-        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-        let sum: f32 = exps.iter().sum();
-        let mut oh = vec![0.0f32; head_dim];
-        for (&e, &j) in exps.iter().zip(selected) {
-            let w = e / sum;
-            let value = kv_row(values, (j * heads_kv + g) * head_dim, head_dim)?;
-            for (o, v) in oh.iter_mut().zip(value) {
-                *o += w * v;
-            }
-        }
-        for (i, o) in oh.iter_mut().enumerate() {
-            *o *= sigmoid(qraw[head_dim + i]);
-        }
-        heads.extend_from_slice(&oh);
+/// The widths and the rotary rule of this attention for the shared step's read of the
+/// selected positions. The scale is the multiplier of the shared attention: the reference
+/// multiplies the query by `head_dim^-0.5`, where the step of this module divided by
+/// `head_dim^0.5`.
+fn attention_dims(dims: QsaDims) -> AttentionDims {
+    AttentionDims {
+        heads: dims.heads_q as usize,
+        kv_heads: dims.heads_kv as usize,
+        head_dim: dims.head_dim as usize,
+        scale: 1.0 / (dims.head_dim as f32).sqrt(),
+        eps: dims.eps,
+        rotary_dim: dims.rotary_dim as usize,
+        theta: dims.theta,
     }
-    Ok(heads)
-}
-
-/// The `len` cached values from `at` on, refused when the cache is shorter.
-fn kv_row(cache: &[f32], at: usize, len: usize) -> Result<&[f32], EngError> {
-    cache
-        .get(at..at + len)
-        .ok_or_else(|| EngError::BadRequest(format!("qsa cache holds no row at {at}")))
 }
 
 /// The indexer selection of this step is the shared one (`family::step::indexer`), under this

@@ -23,9 +23,10 @@
 //!   order, and the compact rows keep the device's order.
 
 use super::cuda_tests::{Rng, download, f32_bytes, uniform};
-use super::{QsaDims, attend_selected, select_positions};
+use super::{QsaDims, attention_dims, select_positions};
 use crate::EngError;
 use crate::family::math::{rms0, rope_half};
+use crate::family::step::indexer;
 use crate::kernels::cuda::resident::qsa_attn::{QsaAttnCall, QsaAttnShape};
 use crate::kernels::cuda::resident::qsa_index::QsaPosition;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, device_present};
@@ -125,7 +126,7 @@ fn token(
     let blocks = (pos + 1) / geom.ratio;
     let score: Vec<f64> = (0..blocks).map(|_| rng.unit()).collect();
     let selected = select_positions(dims, &score, at)?;
-    let host = attend_selected(dims, &qp, q_norm, host_kv, &selected, at)?;
+    let host = indexer::read_selected(attention_dims(dims), &qp, q_norm, host_kv, &selected, at)?;
     let take = blocks.min(geom.budget_blocks);
     let mut chosen: Vec<i32> = selected[..take * geom.ratio]
         .iter()
@@ -594,8 +595,8 @@ fn cuda_qsa_attention_reads_rows_past_2_pow_31_cache_values() -> Result<(), EngE
     let score: Vec<f64> = (0..blocks).map(|b| (blocks - b) as f64).collect();
     let selected = select_positions(compact.host_dims(), &score, at_u32)?;
     assert_eq!(selected, (0..rows.len()).collect::<Vec<_>>());
-    let host = attend_selected(
-        compact.host_dims(),
+    let host = indexer::read_selected(
+        attention_dims(compact.host_dims()),
         &qp,
         &q_norm,
         (&host_kv, &host_kv),
