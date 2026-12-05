@@ -252,6 +252,18 @@ impl SnapshotShape {
         self
     }
 
+    /// Whether both shapes describe the same buffer: every field but the looped-depth walk's
+    /// descriptor. A device export stamps the stock descriptor whatever the load, so the walk a
+    /// snapshot was built under is the family's own, never the snapshot's.
+    pub(crate) fn same_layout(&self, other: &SnapshotShape) -> bool {
+        self.recurrent_kind == other.recurrent_kind
+            && self.ring == other.ring
+            && self.record == other.record
+            && self.extra_fixed == other.extra_fixed
+            && self.visits == other.visits
+            && self.position_encoding == other.position_encoding
+    }
+
     /// Uniform-visit constructor for tests of snapshot layout and disk persistence.
     #[cfg(test)]
     pub(crate) fn for_test(

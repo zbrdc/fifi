@@ -149,13 +149,18 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
     type Landing = Vec<u8>;
 
     /// A stored snapshot offers its buffer: the writer copies it out while the store still holds
-    /// it, so a spill makes no packed copy. A snapshot laid out otherwise is not this load's.
+    /// it, so a spill makes no packed copy. A snapshot laid out otherwise is not this load's. The
+    /// walk the load loops under is this family's: the disk namespace is bound to it, and a device
+    /// export stamps every snapshot with the stock descriptor.
     fn view(&self, snapshot: &StateSnapshot) -> Option<SnapshotView> {
-        (snapshot.shape() == self.shape).then(|| SnapshotView {
-            positions: snapshot.fed(),
-            bytes: snapshot.payload_bytes(),
-            slot: snapshot.hold() as Rc<dyn SlotBytes>,
-        })
+        snapshot
+            .shape()
+            .same_layout(self.shape)
+            .then(|| SnapshotView {
+                positions: snapshot.fed(),
+                bytes: snapshot.payload_bytes(),
+                slot: snapshot.hold() as Rc<dyn SlotBytes>,
+            })
     }
 
     fn host_available(&self) -> Option<u64> {
@@ -1912,6 +1917,30 @@ mod tests {
         let whole = vec![0u8; shape.bytes(1_100).unwrap()];
         let landed = family.finish_landing(whole, 1_100).unwrap();
         assert_eq!((landed.fed(), landed.shape()), (1_100, &shape));
+    }
+
+    #[test]
+    fn a_snapshot_of_a_looped_load_is_offered_whatever_descriptor_its_export_stamped() {
+        let looped = crate::family::kv_disk::RecurrenceDescriptor {
+            passes: 2,
+            core: (3, 20),
+            adapter: "ab".to_string(),
+        };
+        let stock = shape(true);
+        let looped_shape = stock.clone().with_recurrence(looped.clone());
+        let family = StateFamily::<u8>::new(&looped_shape, 1 << 20);
+        let exported = snapshot(&stock, 1_100, 1);
+        let view = family
+            .view(&exported)
+            .expect("the stock export of this load is offered");
+        assert_eq!(view.positions, 1_100);
+        let landed = snapshot(&looped_shape, 1_100, 1);
+        assert_eq!(family.view(&landed).map(|view| view.positions), Some(1_100));
+        let other = shape_with(Some(4_096), None, true).with_recurrence(looped);
+        assert!(
+            family.view(&snapshot(&other, 1_100, 1)).is_none(),
+            "the same walk does not make another layout this load's"
+        );
     }
 
     #[test]
