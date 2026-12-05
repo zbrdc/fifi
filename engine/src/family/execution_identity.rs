@@ -272,6 +272,256 @@ pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
         .as_ref()
 }
 
+// ---------------------------------------------------------------------------
+// Contract 1: numerical compatibility per engine, and the residency condition a claim was
+// measured under. Rules N1 to N4 and section 3.2 of `doc/explanation/identity-contracts.md`.
+// ---------------------------------------------------------------------------
+
+// Every record below is staged for the engine's receipt step and has no production caller yet,
+// so `dead_code` is allowed for each of them, and for nothing else in this file.
+#[allow(dead_code)]
+const NUMERICAL_SCHEMA: u32 = 1;
+#[allow(dead_code)]
+const RESIDENCY_SCHEMA: u32 = 1;
+
+/// The arithmetic terms one engine instance loads with. A term is never a tier, slot, device
+/// index, budget or promotion count, so two instances that load the same weights with the same
+/// arithmetic have equal terms whatever their residency (N2). The terms are read once, when
+/// the engine's identity is built, and never again (N1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct NumericalTerms {
+    /// Weights identity: the prefix identity or the GGUF identity digest.
+    pub(crate) weights: Option<String>,
+    /// The numeric path of the instance's own store, in that store's words.
+    pub(crate) numeric_path: Option<String>,
+    /// The rope-and-layout digest: KV precision and geometry.
+    pub(crate) kv: Option<String>,
+    /// The recurrence descriptor's digest.
+    pub(crate) recurrence: Option<String>,
+    /// Arithmetic switches as `name=value`, sorted: each one selects a different kernel or
+    /// kernel form whose effect on the numbers is proven.
+    pub(crate) switches: Vec<String>,
+    /// Switches whose effect on the numbers is unproven: recorded, never in the digest.
+    pub(crate) unproven: Vec<String>,
+}
+
+/// Contract 1's record: equal terms give equal digests, and one differing arithmetic term gives
+/// another. It gates nothing, reads no saved state and changes no namespace (N4).
+///
+/// Staged: no production caller yet. The engine's receipt step, joint with the
+/// elastic-adaptive-execution lane, reports it beside the instance identity, and each identity
+/// system of section 3.3 adopts it in the stages its owner chooses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct EngineNumericalIdentity {
+    pub(crate) schema: u32,
+    pub(crate) terms: NumericalTerms,
+    /// SHA-256 over the domain tag and the arithmetic terms in canonical order.
+    pub(crate) digest: String,
+}
+
+impl EngineNumericalIdentity {
+    #[allow(dead_code)]
+    pub(crate) fn new(mut terms: NumericalTerms) -> Self {
+        terms.switches.sort();
+        terms.unproven.sort();
+        let digest = digest_of(
+            "fifi-engine-numerical-v1",
+            &(
+                NUMERICAL_SCHEMA,
+                &terms.weights,
+                &terms.numeric_path,
+                &terms.kv,
+                &terms.recurrence,
+                &terms.switches,
+            ),
+        );
+        Self {
+            schema: NUMERICAL_SCHEMA,
+            terms,
+            digest,
+        }
+    }
+}
+
+/// The tier plan a load chose, by the plan's own accessors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct TierPlanRecord {
+    pub(crate) layers: usize,
+    pub(crate) experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) expert_bytes: u64,
+    pub(crate) slots_per_layer: usize,
+    pub(crate) bank_bytes: u64,
+    pub(crate) cold_bytes: u64,
+    pub(crate) host_spare_bytes: u64,
+    pub(crate) vram_left_bytes: u64,
+    /// `inclusive`, `exclusive`, `disk`, `card_tiered` or `card_disk`, with its figures.
+    pub(crate) store_tier: String,
+}
+
+impl From<&crate::family::mem::moe_context::TierPlan> for TierPlanRecord {
+    fn from(plan: &crate::family::mem::moe_context::TierPlan) -> Self {
+        use crate::family::expert_bank::bank_tier::TierChoice;
+        let shape = plan.shape();
+        let store_tier = match plan.store_tier() {
+            TierChoice::Inclusive => "inclusive".to_string(),
+            TierChoice::Exclusive { spare_places } => {
+                format!("exclusive:spare_places={spare_places}")
+            }
+            TierChoice::Disk => "disk".to_string(),
+            TierChoice::CardTiered { slots, host_bytes } => {
+                format!("card_tiered:slots={slots},host_bytes={host_bytes}")
+            }
+            TierChoice::CardDisk { slots } => format!("card_disk:slots={slots}"),
+        };
+        Self {
+            layers: shape.layers,
+            experts: shape.experts,
+            top_k: shape.top_k,
+            expert_bytes: shape.expert_bytes,
+            slots_per_layer: plan.slots_per_layer(),
+            bank_bytes: plan.bank_bytes(),
+            cold_bytes: plan.cold_bytes(),
+            host_spare_bytes: plan.host_spare_bytes(),
+            vram_left_bytes: plan.vram_left(),
+            store_tier,
+        }
+    }
+}
+
+/// The promotion fractions a load runs with.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct PromotionFractions {
+    pub(crate) decode_cache_fraction: f64,
+    pub(crate) prefill_cache_fraction: f64,
+    pub(crate) preseed_fraction: f64,
+    pub(crate) preseed_override: Option<f64>,
+}
+
+impl From<&crate::family::mem::phase_residency::PhaseResidencyConfig> for PromotionFractions {
+    fn from(config: &crate::family::mem::phase_residency::PhaseResidencyConfig) -> Self {
+        Self {
+            decode_cache_fraction: config.decode_cache_fraction,
+            prefill_cache_fraction: config.prefill_cache_fraction,
+            preseed_fraction: config.preseed_fraction,
+            preseed_override: config.preseed_override,
+        }
+    }
+}
+
+/// The transition priors a load's cost model uses, with the warm-upload prior beside them.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct TransitionPriors {
+    pub(crate) warm_pcie_gb_s: f64,
+    pub(crate) cold_nvme_gb_s: f64,
+    pub(crate) cache_reuse_fraction: f64,
+    pub(crate) decode_preseed_fraction: f64,
+    pub(crate) slot_rebuild_ms: f64,
+    pub(crate) graph_invalidate_ms: f64,
+    pub(crate) alloc_sync_ms: f64,
+    pub(crate) temp_headroom_bytes: u64,
+    /// The load's warm-upload prior, when the load knew it.
+    pub(crate) warm_upload_prior_gib_s: Option<f64>,
+}
+
+impl From<&crate::family::mem::phase_residency::TransitionCostModel> for TransitionPriors {
+    fn from(model: &crate::family::mem::phase_residency::TransitionCostModel) -> Self {
+        Self {
+            warm_pcie_gb_s: model.warm_pcie_gb_s,
+            cold_nvme_gb_s: model.cold_nvme_gb_s,
+            cache_reuse_fraction: model.cache_reuse_fraction,
+            decode_preseed_fraction: model.decode_preseed_fraction,
+            slot_rebuild_ms: model.slot_rebuild_ms,
+            graph_invalidate_ms: model.graph_invalidate_ms,
+            alloc_sync_ms: model.alloc_sync_ms,
+            temp_headroom_bytes: model.temp_headroom_bytes,
+            warm_upload_prior_gib_s: None,
+        }
+    }
+}
+
+/// What a load promoted: the layers held wholly resident and the adaptive cache slots.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct PromotedAllocation {
+    pub(crate) whole_layers: Vec<usize>,
+    pub(crate) whole_bytes: u64,
+    pub(crate) cache_slots: usize,
+    pub(crate) cache_bytes: u64,
+    pub(crate) visit_coverage_ratio: f64,
+}
+
+impl From<&crate::family::mem::phase_residency::ResidencyAllocation> for PromotedAllocation {
+    fn from(allocation: &crate::family::mem::phase_residency::ResidencyAllocation) -> Self {
+        Self {
+            whole_layers: allocation.whole_layers.clone(),
+            whole_bytes: allocation.whole_bytes,
+            cache_slots: allocation.cache_slots,
+            cache_bytes: allocation.cache_bytes,
+            visit_coverage_ratio: allocation.visit_coverage_ratio,
+        }
+    }
+}
+
+/// The headroom a load was admitted under: the configuration observed at admission, never the
+/// placement after later transitions, and never an admission input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct HeadroomAtAdmission {
+    pub(crate) capacity_bytes: u64,
+    pub(crate) committed_physical_bytes: u64,
+    pub(crate) reclaimable_bytes: u64,
+    pub(crate) transient_peak_bytes: u64,
+    pub(crate) active_sessions: usize,
+}
+
+impl From<&crate::family::mem::resource_cost::MemoryHeadroomInput> for HeadroomAtAdmission {
+    fn from(input: &crate::family::mem::resource_cost::MemoryHeadroomInput) -> Self {
+        Self {
+            capacity_bytes: input.capacity_bytes,
+            committed_physical_bytes: input.committed_physical_bytes,
+            reclaimable_bytes: input.reclaimable_bytes,
+            transient_peak_bytes: input.transient_peak_bytes,
+            active_sessions: input.active_sessions,
+        }
+    }
+}
+
+/// Section 3.2: the residency configuration a numerical claim was measured under. It is a
+/// condition beside the digest, never a term of it (N3), and it reserves nothing.
+///
+/// Staged: no production caller yet, like the digest above.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct ResidencyCondition {
+    pub(crate) schema: u32,
+    pub(crate) tier_plan: Option<TierPlanRecord>,
+    pub(crate) promotion: Option<PromotionFractions>,
+    pub(crate) priors: Option<TransitionPriors>,
+    pub(crate) allocation: Option<PromotedAllocation>,
+    pub(crate) expert_placement: Option<crate::family::expert_placement::ExpertPlacement>,
+    pub(crate) headroom: Option<HeadroomAtAdmission>,
+}
+
+impl Default for ResidencyCondition {
+    fn default() -> Self {
+        Self {
+            schema: RESIDENCY_SCHEMA,
+            tier_plan: None,
+            promotion: None,
+            priors: None,
+            allocation: None,
+            expert_placement: None,
+            headroom: None,
+        }
+    }
+}
+
 pub(crate) fn digest_of(tag: &str, value: &impl Serialize) -> String {
     let mut hasher = sha2::Sha256::new();
     hasher.update(tag.as_bytes());
@@ -633,6 +883,215 @@ mod tests {
             value["state"]["budget"],
             serde_json::json!({"dropped": {"reason": "no_owner_reported"}})
         );
+
+    fn numerical_terms() -> NumericalTerms {
+        NumericalTerms {
+            weights: Some("weights-a".into()),
+            numeric_path: Some("q8_kv=1".into()),
+            kv: Some("rope-layout-a".into()),
+            recurrence: Some("recurrence-a".into()),
+            switches: vec![
+                "FIFI_CUDA_GEMM_FP_TC=0".into(),
+                "FIFI_GDN_SCAN_CHUNK=1".into(),
+            ],
+            unproven: vec!["FIFI_GDN_CONV_PREFILL=1".into()],
+        }
+    }
+
+    /// A tier plan with exactly `slots` experts per layer on the card, as the tier plan's own
+    /// tests build one.
+    fn tier_plan(slots: usize) -> crate::family::mem::moe_context::TierPlan {
+        use crate::family::device_budget::KvPlan;
+        use crate::family::mem::HostMemory;
+        use crate::family::mem::moe_context::{HostFrame, TierInputs, TierShape};
+        use crate::family::tier_budget::VramBudget;
+        let shape = TierShape::from_pack(2, 4, 1, 8 * 1024).expect("shape");
+        crate::family::mem::moe_context::TierPlan::new(&TierInputs {
+            shape,
+            vram: VramBudget {
+                usable: 1 + slots as u64 * shape.slot_cost(),
+                non_expert: 0,
+                state: 0,
+                arena: 0,
+                desktop_reserve: 0,
+            },
+            kv: KvPlan {
+                positions: 1,
+                bytes_per_position: 1,
+            },
+            host: HostFrame::with_default_terms(HostMemory::from_pair(256 << 30, 256 << 30)),
+            ring_backing_bytes: 0,
+        })
+        .expect("tier plan")
+    }
+
+    #[test]
+    fn equal_terms_give_equal_digests_and_one_differing_arithmetic_switch_gives_another() {
+        let one = EngineNumericalIdentity::new(numerical_terms());
+        let mut reordered = numerical_terms();
+        reordered.switches.reverse();
+        reordered.unproven.reverse();
+        assert_eq!(one.digest, EngineNumericalIdentity::new(reordered).digest);
+        let mut other = numerical_terms();
+        other.switches[1] = "FIFI_GDN_SCAN_CHUNK=0".into();
+        assert_ne!(one.digest, EngineNumericalIdentity::new(other).digest);
+        for changed in [
+            NumericalTerms {
+                weights: Some("weights-b".into()),
+                ..numerical_terms()
+            },
+            NumericalTerms {
+                numeric_path: Some("q8_kv=0".into()),
+                ..numerical_terms()
+            },
+            NumericalTerms {
+                kv: Some("rope-layout-b".into()),
+                ..numerical_terms()
+            },
+            NumericalTerms {
+                recurrence: Some("recurrence-b".into()),
+                ..numerical_terms()
+            },
+        ] {
+            assert_ne!(one.digest, EngineNumericalIdentity::new(changed).digest);
+        }
+        // An unproven switch is recorded and never in the digest.
+        let mut unproven = numerical_terms();
+        unproven.unproven = vec!["FIFI_GDN_CONV_PREFILL=0".into()];
+        assert_eq!(one.digest, EngineNumericalIdentity::new(unproven).digest);
+    }
+
+    #[test]
+    fn a_residency_change_leaves_the_numerical_digest_unchanged() {
+        use crate::family::mem::phase_residency::{
+            PhaseResidencyConfig, ResidencyAllocation, TransitionCostModel,
+        };
+        let whole = ResidencyCondition {
+            tier_plan: Some(TierPlanRecord::from(&tier_plan(4))),
+            allocation: Some(PromotedAllocation::from(&ResidencyAllocation {
+                whole_layers: vec![0, 1],
+                whole_bytes: 2048,
+                cache_slots: 0,
+                cache_bytes: 0,
+                visit_coverage_ratio: 1.0,
+            })),
+            ..Default::default()
+        };
+        let tiered = ResidencyCondition {
+            tier_plan: Some(TierPlanRecord::from(&tier_plan(1))),
+            promotion: Some(PromotionFractions::from(&PhaseResidencyConfig::default())),
+            priors: Some(TransitionPriors::from(&TransitionCostModel::default())),
+            allocation: Some(PromotedAllocation::from(&ResidencyAllocation {
+                whole_layers: vec![0],
+                whole_bytes: 1024,
+                cache_slots: 3,
+                cache_bytes: 3072,
+                visit_coverage_ratio: 0.5,
+            })),
+            ..Default::default()
+        };
+        assert_ne!(whole, tiered);
+        let one = EngineNumericalIdentity::new(numerical_terms());
+        let two = EngineNumericalIdentity::new(numerical_terms());
+        assert_eq!(one.digest, two.digest);
+        // No placement is a term.
+        let json = serde_json::to_value(&one).expect("json");
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["terms"]["weights"], "weights-a");
+        for key in ["tier_plan", "residency", "slots_per_layer", "device"] {
+            assert!(json["terms"].get(key).is_none(), "{key}: {json}");
+        }
+    }
+
+    #[test]
+    fn the_residency_condition_mirrors_what_the_load_chose() {
+        use crate::family::expert_placement::{ExpertPlacement, ExpertPlacementMode};
+        use crate::family::mem::phase_residency::{
+            PhaseResidencyConfig, ResidencyAllocation, TransitionCostModel,
+        };
+        use crate::family::mem::resource_cost::MemoryHeadroomInput;
+        let plan = tier_plan(1);
+        let record = TierPlanRecord::from(&plan);
+        assert_eq!(record.layers, 2);
+        assert_eq!(record.experts, 4);
+        assert_eq!(record.top_k, 1);
+        assert_eq!(record.expert_bytes, 1024);
+        assert_eq!(record.slots_per_layer, plan.slots_per_layer());
+        assert_eq!(record.bank_bytes, plan.bank_bytes());
+        assert_eq!(record.cold_bytes, plan.cold_bytes());
+        assert_eq!(record.host_spare_bytes, plan.host_spare_bytes());
+        assert_eq!(record.vram_left_bytes, plan.vram_left());
+        assert!(
+            ["inclusive", "exclusive", "disk", "card_tiered", "card_disk"]
+                .iter()
+                .any(|label| record.store_tier.starts_with(label)),
+            "{}",
+            record.store_tier
+        );
+        let config = PhaseResidencyConfig::default();
+        let priors = TransitionPriors::from(&TransitionCostModel::default());
+        let condition = ResidencyCondition {
+            tier_plan: Some(record),
+            promotion: Some(PromotionFractions::from(&config)),
+            priors: Some(priors.clone()),
+            allocation: Some(PromotedAllocation::from(&ResidencyAllocation {
+                whole_layers: vec![0],
+                whole_bytes: 1024,
+                cache_slots: 3,
+                cache_bytes: 3072,
+                visit_coverage_ratio: 0.5,
+            })),
+            expert_placement: Some(ExpertPlacement {
+                mode: ExpertPlacementMode::Resident,
+                vram_bytes: Some(4096),
+                ram_bytes: None,
+                disk_bytes: None,
+                slots_per_layer: Some(1),
+            }),
+            headroom: Some(HeadroomAtAdmission::from(&MemoryHeadroomInput {
+                capacity_bytes: 24 << 30,
+                committed_physical_bytes: 10 << 30,
+                reclaimable_bytes: 1 << 30,
+                transient_peak_bytes: 2 << 30,
+                active_sessions: 1,
+            })),
+            ..Default::default()
+        };
+        assert_eq!(condition.schema, 1);
+        let promotion = condition.promotion.as_ref().expect("promotion");
+        assert_eq!(
+            promotion.decode_cache_fraction,
+            config.decode_cache_fraction
+        );
+        assert_eq!(
+            promotion.prefill_cache_fraction,
+            config.prefill_cache_fraction
+        );
+        assert_eq!(promotion.preseed_fraction, config.preseed_fraction);
+        assert_eq!(promotion.preseed_override, config.preseed_override);
+        assert_eq!(priors.warm_pcie_gb_s, 10.0);
+        assert_eq!(priors.temp_headroom_bytes, 0);
+        assert_eq!(priors.warm_upload_prior_gib_s, None);
+        assert_eq!(
+            condition
+                .allocation
+                .as_ref()
+                .expect("allocation")
+                .cache_slots,
+            3
+        );
+        assert_eq!(
+            condition
+                .headroom
+                .as_ref()
+                .expect("headroom")
+                .active_sessions,
+            1
+        );
+        let json = serde_json::to_value(&condition).expect("json");
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["headroom"]["capacity_bytes"], 24_u64 << 30);
+        assert_eq!(json["expert_placement"]["mode"], "resident");
     }
 
     #[test]
