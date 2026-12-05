@@ -93,12 +93,12 @@ pub use gguf_identity::{TENSOR_SAMPLE, gguf_identity_digest};
 #[cfg(test)]
 pub(crate) use gguf_split::write_two_shard_set;
 pub(crate) use gguf_split::{ShardName, shard_name_of};
-pub(crate) use gguf_weights::{GgufLimits, GgufWeights};
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     expect(unused_imports, reason = "the Qwen loader is its first user")
 )]
 pub(crate) use gguf_weights::TensorSpan;
+pub(crate) use gguf_weights::{GgufLimits, GgufWeights};
 pub use indexed::IndexedWeights;
 pub(crate) use shard::read_stored_header;
 pub use shard::{HeaderEntry, ShardHeader};

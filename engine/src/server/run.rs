@@ -495,13 +495,7 @@ pub(crate) fn start_one(
     let flint_opt_in = config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled();
     let inkling_metal_prefix_allowed = if config.family == inkling2_mini::FAMILY {
         inkling2_mini::factory::prefix_reuse_metal_enabled(&config.model_dir, config.context_limit)
-            .map_err(|error| {
-                StartupError(format!(
-                    "engine {}: {}",
-                    config.id,
-                    describe(&error)
-                ))
-            })?
+            .map_err(|error| StartupError(format!("engine {}: {}", config.id, describe(&error))))?
     } else {
         false
     };
@@ -568,7 +562,10 @@ pub(crate) fn start_one(
     };
     let accepted = crate::family::protocols_for_family(&config.family);
     if !accepted.is_empty() && !accepted.contains(&bundle.protocol()) {
-        let expected = accepted.iter().map(|protocol| protocol.name).collect::<Vec<_>>();
+        let expected = accepted
+            .iter()
+            .map(|protocol| protocol.name)
+            .collect::<Vec<_>>();
         return Err(StartupError(format!(
             "engine {} ({}): starter bound protocol {:?}, expected one of {expected:?}",
             config.id,

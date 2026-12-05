@@ -578,7 +578,10 @@ pub(super) fn fuse(tensors: Vec<TensorSpec>, config: &GgufConfig) -> Vec<TensorS
                     rows = rows.max(first + spec.dims[1]);
                 }
                 let block = leader.ty.block_elems();
-                assert!(inputs.is_multiple_of(block), "{fused}: rows are whole blocks");
+                assert!(
+                    inputs.is_multiple_of(block),
+                    "{fused}: rows are whole blocks"
+                );
                 let row_bytes = (inputs / block * leader.ty.block_bytes()) as usize;
                 let payload = leader.payload.as_ref().map(|_| {
                     let mut bytes = vec![0u8; rows as usize * row_bytes];

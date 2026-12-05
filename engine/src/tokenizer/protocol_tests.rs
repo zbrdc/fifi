@@ -15,8 +15,9 @@ use crate::{
     EngError,
     family::{
         FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL,
-        RAON1_PROTOCOL, chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
+        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL,
+        QWEN4_PROTOCOL, RAON1_PROTOCOL,
+        chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
         protocol_for_family,
     },
 };
