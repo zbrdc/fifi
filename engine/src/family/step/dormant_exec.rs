@@ -4624,16 +4624,17 @@ mod tests {
             admitted.rows, rows,
             "the admitted rows are the requested rows"
         );
-        // The boundary, not a tautology: `generous - keep` is exactly `need`, and the admitted
-        // rows equal the requested rows, so asserting the admitted state fits that budget asserts
-        // `need <= need`. One position's rate less than the state costs is the smallest budget
-        // that must refuse a row (`CLOSURE-CHECK-CORRECTIVE.md`, O5).
+        // The boundary, not a tautology (`CLOSURE-CHECK-CORRECTIVE.md`, O5). The first draft used
+        // `generous - rate` and the device arm refused it: `need` exceeds `rows * rate` by the
+        // plan's fixed bytes, so subtracting one rate still funds every requested row and the
+        // assertion tested the `requested` cap instead of the budget. The budget that must refuse a
+        // row is one byte short of funding `rows` rows at the declared rate.
         let tight = plan_step_rows_for_free(
             &plan,
             q8,
             rate,
             0,
-            generous - rate,
+            rate * rows as u64 - 1 + keep,
             keep,
             65_536,
             Some(rows),
@@ -4642,18 +4643,17 @@ mod tests {
             true,
             false,
         )
-        .expect("a budget one position's rate short still admits what it funds");
+        .expect("a budget one byte short of funding every row still admits what it funds");
         assert!(
             tight.rows < rows,
-            "a budget one position's rate short of the state must not admit every requested \
-             row: admitted {} of {}",
-            tight.rows,
-            rows
+            "one byte short of funding {} rows at the declared rate must refuse a row: admitted {}",
+            rows,
+            tight.rows
         );
         assert!(
             count_state_bytes(&plan, tight.rows, q8).expect("state bytes")
-                <= generous - rate - keep,
-            "the rows admitted against the tight budget fit it"
+                <= rate * tight.rows as u64,
+            "the rows admitted against the tight budget cost no more than their own rate"
         );
 
         // Exhaustion: half the state's bytes cannot fund the floor, and the refusal names the
