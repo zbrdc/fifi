@@ -127,6 +127,7 @@ fn load_card_step(
     // The sampler's poller reads only while a context is bound; this binding ends with the
     // function, before the context changes hands.
     let sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
+    crate::family::mem::alloc_sampler::sample("q36_context");
     let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
     let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
@@ -174,6 +175,7 @@ fn load_card_step(
     };
     guard.commit();
     let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
+    crate::family::mem::alloc_sampler::sample("q36_weights");
     let t_step = Instant::now();
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let table = (!dflash2)
@@ -224,6 +226,7 @@ fn load_card_step(
         Err(error) => return Err(error),
     };
     step.configure_dormant_identity(gguf.header(), true)?;
+    crate::family::mem::alloc_sampler::sample("q36_step_resources");
     if profile_on {
         let step_init_ms = t_step.elapsed().as_secs_f64() * 1e3;
         let r = |v: f64| (v * 10.0).round() / 10.0;
@@ -337,7 +340,6 @@ pub(crate) fn start_with_sessions(
             )?;
             // Bound again for the rest of the load: the closure ends before serving begins.
             let _sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
-            crate::family::mem::alloc_sampler::sample("q36_card_step");
             let rows = step.cache_rows();
             let funded = step.funded_sessions().unwrap_or(seqs);
             let kv_fmt = step.kv_format_label();
