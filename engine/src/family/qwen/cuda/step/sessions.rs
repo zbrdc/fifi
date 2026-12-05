@@ -414,7 +414,11 @@ impl LoopStep<'_> {
             head_dim: self.spec.head_dim as u64,
         };
         StepStateLayout::from_step_layers(cells, &self.layers, recurrent, |_, _| {
-            Ok(AttentionSpec::uniform(fmt, row_shape, None))
+            let spec = AttentionSpec::uniform(fmt, row_shape, None);
+            Ok(match self.spec.indexer {
+                Some(i) => spec.with_indexer(i),
+                None => spec,
+            })
         })
     }
 

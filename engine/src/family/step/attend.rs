@@ -81,13 +81,8 @@ impl Scoring {
                     // `2 * heads * head_dim` values; refusing a checkpoint that lacks it here
                     // stops the load rather than the first token.
                     if let Self::Rotary { stem, gate, norms } = attend.as_ref() {
-                        let resolved = resolve_on::<DefaultDevice>(
-                            map,
-                            stem,
-                            dims,
-                            gate.is_some(),
-                            *norms,
-                        )?;
+                        let resolved =
+                            resolve_on::<DefaultDevice>(map, stem, dims, gate.is_some(), *norms)?;
                         sparse_query_rows_ok(
                             DefaultDevice::weight_rows(resolved.q),
                             dims.heads,
@@ -221,12 +216,7 @@ pub(crate) fn resolve_indexer_on<'a, D: Device>(
         map.native(&indexer.names.query)?,
         map.native(&indexer.names.key)?,
     );
-    indexer_rows_ok(
-        map.family,
-        D::weight_rows(query),
-        D::weight_rows(key),
-        dims,
-    )?;
+    indexer_rows_ok(map.family, D::weight_rows(query), D::weight_rows(key), dims)?;
     let width = dims.head_dim as usize * F32;
     Ok(IndexerAttend {
         query,
@@ -1112,15 +1102,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("block ratio of 2 to 64 (not 1)"));
-        let error = sparse_geometry_ok(
-            Dims {
-                heads: 15,
-                ..dims
-            },
-            indexer,
-            None,
-        )
-        .unwrap_err();
+        let error = sparse_geometry_ok(Dims { heads: 15, ..dims }, indexer, None).unwrap_err();
         assert!(format!("{error:?}").contains("multiple of the kv heads (not 15 over 2)"));
         let error = sparse_geometry_ok(dims, indexer, Some(3)).unwrap_err();
         assert!(format!("{error:?}").contains("at least one block of 4 rows (not 3)"));
@@ -1936,7 +1918,9 @@ mod tests {
                     let at = p * ld + idx_off + idx_q;
                     ik.extend_from_slice(&proj[at..at + idx_k]);
                 }
-                let receipt = crate::family::step::indexer::select(dims, ip, &self.iqn, &ik, &self.ikn, t as u32)?;
+                let receipt = crate::family::step::indexer::select(
+                    dims, ip, &self.iqn, &ik, &self.ikn, t as u32,
+                )?;
                 let ratio = dims.ratio as usize;
                 let completed = (t + 1) / ratio;
                 let keep = budget_blocks.min(completed);
@@ -2114,14 +2098,19 @@ mod tests {
             let host_one = rig
                 .host_blocks(&proj, rows - 1, one_block, 1)
                 .expect("host selection of one block");
-            assert_eq!(host_one.len(), 1, "one block of budget at three blocks seen");
+            assert_eq!(
+                host_one.len(),
+                1,
+                "one block of budget at three blocks seen"
+            );
             let chosen = rig.chosen(rows, 1).unwrap();
             assert!(
                 chosen[rows - 1] >= 0,
                 "the last row must have a written selection, not the poisoned slot"
             );
             assert_eq!(
-                chosen[rows - 1] as usize, host_one[0],
+                chosen[rows - 1] as usize,
+                host_one[0],
                 "the kept block of the last row must be the one the indexer ranks first"
             );
             let last = (rows - 1) * HIDDEN;

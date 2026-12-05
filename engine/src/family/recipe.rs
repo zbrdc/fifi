@@ -1585,10 +1585,12 @@ mod tests {
             let map = qwen4_whole(&recipe);
             let layers = recipe.layers(&map).unwrap();
             assert_eq!(layers.len(), 40);
-            let (delta, attend) = layers.iter().fold((0, 0), |(d, a), layer| match layer.mixer {
-                Mixer::Delta { .. } => (d + 1, a),
-                Mixer::Attend { .. } => (d, a + 1),
-            });
+            let (delta, attend) = layers
+                .iter()
+                .fold((0, 0), |(d, a), layer| match layer.mixer {
+                    Mixer::Delta { .. } => (d + 1, a),
+                    Mixer::Attend { .. } => (d, a + 1),
+                });
             assert_eq!((delta, attend), (30, 10));
 
             let g = QWEN4_35B_A3B.indexer.expect("the descriptor's indexer");
@@ -1620,10 +1622,14 @@ mod tests {
             );
 
             // Only the ten attending visits get a pooled key plane, and each carries the geometry.
-            let layout = plan.state_layout(8, false).expect("the plan's state layout");
+            let layout = plan
+                .state_layout(8, false)
+                .expect("the plan's state layout");
             assert_eq!(layout.attention().len(), 10);
             for visit in layout.attention() {
-                let idx = visit.indexer.expect("every attention visit carries the indexer");
+                let idx = visit
+                    .indexer
+                    .expect("every attention visit carries the indexer");
                 assert_eq!((idx.ratio, idx.idx_dim), (g.ratio, g.head_dim));
             }
             assert!(
@@ -1648,8 +1654,7 @@ mod tests {
             let pooled_per_position = u64::from(g.head_dim) * 4 / u64::from(g.ratio);
             assert_eq!(
                 u64::from(attend as u32) * pooled_per_position,
-                step_bytes_per_position(&plan).unwrap()
-                    - step_bytes_per_position(&dense).unwrap(),
+                step_bytes_per_position(&plan).unwrap() - step_bytes_per_position(&dense).unwrap(),
                 "ten visits, one pooled block per four positions each"
             );
         }
@@ -1750,10 +1755,7 @@ mod tests {
             let error = StepPlanSpec::indexer_of_layers(&layers)
                 .unwrap_err()
                 .describe();
-            assert!(
-                error.contains("two indexer geometries"),
-                "{error}"
-            );
+            assert!(error.contains("two indexer geometries"), "{error}");
             let Mixer::Attend { scoring, .. } = &mut layers[sparse].mixer else {
                 unreachable!()
             };

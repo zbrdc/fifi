@@ -3585,7 +3585,7 @@ impl StepPlanSpec {
                 Some((prev, heads)) if prev != spec || heads != g.heads => {
                     return Err(EngError::BadRequest(
                         "the visits name two indexer geometries; one plan carries one".to_owned(),
-                    ))
+                    ));
                 }
                 Some(_) => {}
             }
@@ -3771,7 +3771,7 @@ fn count_state_bytes(spec: &StepPlanSpec, rows: usize, q8_kv: bool) -> Result<u6
 /// Fixed device bytes per [`State`] independent of KV cache row count (e.g., DeltaNet recurrent
 /// rings and records), derived directly from [`StepPlanSpec::state_layout`] and
 /// [`State::from_layout`].
-pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {    let at_one = count_state_bytes(spec, 1, q8_kv)?;
+pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
     let at_one = count_state_bytes(spec, 1, q8_kv)?;
     let at_two = count_state_bytes(spec, 2, q8_kv)?;
     let per_pos = at_two.checked_sub(at_one).ok_or_else(|| {
@@ -4013,7 +4013,9 @@ pub(crate) fn plan_step_rows<P>(
             StepDormantExecutor::fixed_bytes(spec.heads_kv, spec.head_dim, c)
         }
     });
-    let dormant_allows_sessions = dormant.as_ref().is_none_or(|c| c.mode == DormantMode::Exact);
+    let dormant_allows_sessions = dormant
+        .as_ref()
+        .is_none_or(|c| c.mode == DormantMode::Exact);
     // Validate static bounds, arithmetic, and cell-floor constraints before touching the device.
     let _ = plan_step_rows_for_free(
         spec,
@@ -4417,7 +4419,9 @@ mod tests {
             .expect("layout");
         assert_eq!(with.attention().len(), 10);
         for visit in with.attention() {
-            let got = visit.indexer.expect("every attention visit carries the indexer");
+            let got = visit
+                .indexer
+                .expect("every attention visit carries the indexer");
             assert_eq!((got.ratio, got.idx_dim), (4, 128));
         }
 
@@ -4448,7 +4452,10 @@ mod tests {
         );
         // An indexer-scored plan is f16 KV whatever the dense qualification says, and the layout
         // refuses the 8-bit cache it cannot run.
-        assert!(!indexed.q8_kv(), "an indexed plan never takes the 8-bit cache");
+        assert!(
+            !indexed.q8_kv(),
+            "an indexed plan never takes the 8-bit cache"
+        );
         assert!(
             indexed.state_layout(8, true).is_err(),
             "an indexed layout must refuse the 8-bit KV cache"
@@ -4586,7 +4593,10 @@ mod tests {
             false,
         )
         .expect("a budget that covers the state admits it");
-        assert_eq!(admitted.rows, rows, "the admitted rows are the requested rows");
+        assert_eq!(
+            admitted.rows, rows,
+            "the admitted rows are the requested rows"
+        );
         assert!(
             count_state_bytes(&plan, admitted.rows, q8).expect("state bytes") <= generous - keep,
             "the admitted state fits the budget it was admitted against"
@@ -4610,7 +4620,10 @@ mod tests {
         );
         match refused {
             Err(EngError::MemoryPlan(msg)) => {
-                assert!(msg.contains(&plan.family), "the refusal names the family: {msg}")
+                assert!(
+                    msg.contains(&plan.family),
+                    "the refusal names the family: {msg}"
+                )
             }
             other => panic!("an unfunded floor must be refused, got {other:?}"),
         }
@@ -4744,7 +4757,10 @@ mod tests {
                 ((free - keep_free) / per_pos) as usize,
                 "single-session context capacity must be unchanged"
             );
-            assert_eq!((p2.funded_sessions, p4.funded_sessions, p8.funded_sessions), (2, 4, 8));
+            assert_eq!(
+                (p2.funded_sessions, p4.funded_sessions, p8.funded_sessions),
+                (2, 4, 8)
+            );
             assert!(
                 p1.session_reserve < p2.session_reserve
                     && p2.session_reserve < p4.session_reserve
@@ -4770,7 +4786,8 @@ mod tests {
             false,
             (128, [0; 4], 1_000_000.0, 1.0, 32_768),
         );
-        let idle_kv_deep = (crate::family::cell_pool::INITIAL_CELLS as u64) * (64 * 2 * 8 * 128 * 2);
+        let idle_kv_deep =
+            (crate::family::cell_pool::INITIAL_CELLS as u64) * (64 * 2 * 8 * 128 * 2);
         assert_eq!(
             step_pooled_session_reserve(&deep_attn, false, 4).unwrap(),
             slack + idle_kv_deep
@@ -4936,7 +4953,8 @@ mod tests {
 
         // 2. allow_single with tight VRAM steps down from 8 -> 4 -> 1 (single-session reserve = 0).
         let res_4 = step_pooled_session_reserve(&spec, q8_kv, 4).unwrap();
-        let free_for_4 = keep_free + res_4 + (4 * crate::family::cell_pool::INITIAL_CELLS as u64) * per_pos;
+        let free_for_4 =
+            keep_free + res_4 + (4 * crate::family::cell_pool::INITIAL_CELLS as u64) * per_pos;
         let plan_vram4 = plan_step_rows_for_free(
             &spec, q8_kv, per_pos, 0, free_for_4, keep_free, trained, None, floor, 8, false, true,
         )

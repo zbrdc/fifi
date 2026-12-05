@@ -19,7 +19,8 @@
     )),
     allow(
         dead_code,
-        reason = "the plain build reaches the indexer's math through its tests; a device build                   runs it through the step's sparse visit"
+        reason = "the plain build reaches the indexer's math through its tests; a device build \
+                  runs it through the step's sparse visit"
     )
 )]
 
