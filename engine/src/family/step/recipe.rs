@@ -54,6 +54,17 @@ pub(crate) enum Site {
     /// each half.
     #[cfg(feature = "native-cuda")]
     Mixed { halves: [[String; 3]; 2] },
+    /// A gated residual of streams. Each half norms the streams in groups and reads their mean
+    /// under learned mixes into its branch input; its branch reaches each stream under a gate
+    /// the same mixes produce. `halves` names, per half, the norm weight, the mix's down and up
+    /// matrices and the gate's inject matrix; a file that stores down and inject as one tensor
+    /// names it twice. The site's read writes the normed branch input, so the layer's norms are
+    /// `None`. The walks refuse it until a model provides its read.
+    #[allow(
+        dead_code,
+        reason = "constructed by Recipe::layers until a model opens from a recipe"
+    )]
+    Gated { halves: [[String; 4]; 2] },
     /// One stream whose branch rows are RMS-normed before they join it. `post` names the norm
     /// weight of each half's branch rows and `scale` the layer's output scale, a raw tensor of
     /// one value the model reads by name ([`Model::scalar`]). The feed-forward half scales its
@@ -359,6 +370,7 @@ impl Layer {
             Site::Routed { routers, .. } => names.extend(routers.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
+            Site::Gated { halves } => names.extend(halves.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
             Site::PostNorm { post, scale } => {
                 names.extend(post.iter().cloned());
@@ -448,6 +460,13 @@ impl Layer {
             Site::Plain => Vec::new(),
             Site::Routed { routers, .. } => routers.iter().flatten().collect(),
             Site::Mixed { halves } => halves.iter().flatten().collect(),
+            Site::Gated { halves } => {
+                halves
+                    .iter()
+                    .flat_map(|half| &half[1..])
+                    .try_for_each(|matrix| map.native(matrix).map(drop))?;
+                halves.iter().map(|half| &half[0]).collect()
+            }
             Site::PostNorm { post, scale } => post.iter().chain(std::iter::once(scale)).collect(),
             Site::DepthAttention {
                 queries: [None, None],
@@ -521,6 +540,13 @@ impl Layer {
         }
         let raws: Vec<&String> = match &self.site {
             Site::Plain => Vec::new(),
+            Site::Gated { halves } => {
+                halves
+                    .iter()
+                    .flat_map(|half| &half[1..])
+                    .try_for_each(|matrix| map.native(matrix).map(drop))?;
+                halves.iter().map(|half| &half[0]).collect()
+            }
             Site::DepthAttention {
                 queries: [None, None],
                 seal: false,
@@ -915,6 +941,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                 mixed.read(&io, weights, cur, n)?;
                 (mixed.input.range(0, n * h * 4)?, None)
             }
+            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
                     return m.tap(visit, half, Stage::Read);
@@ -1059,6 +1086,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                 mixed.apply(&io, &core.resid[cur], &core.resid[next], branch, n)?;
                 core.cur.set(next);
             }
+            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
             Site::PostNorm { post, scale } => {
                 let len = n * h;
                 let normed = core.normed.range(0, len * 4)?;
@@ -1141,6 +1169,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 };
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
             }
+            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
                     return m.tap(visit, half, Stage::Read);
@@ -1246,6 +1275,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
                 core.cur.set(next);
             }
+            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
             Site::DepthAttention { seal, .. } => {
                 let site = m.depth_site()?;
                 let at = site_at(&site, visit)?;
@@ -1311,6 +1341,34 @@ mod dense_tensor_tests {
     use crate::family::qwen::recipe::{Blocks, every_nth_attends, layers};
     use crate::family::spec::QWEN3_6_35B_A3B;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_gated_site_names_its_eight_tensors_and_takes_no_norms() {
+        let half = |site: &str| {
+            ["norm", "down", "up", "inject"].map(|part| format!("blk.0.hc_{site}_{part}.weight"))
+        };
+        let layer = Layer {
+            norms: [None, None],
+            site: Site::Gated {
+                halves: [half("attn"), half("ffn")],
+            },
+            mixer: Mixer::relative(0),
+            forward: Forward::StackedRouted,
+        };
+        assert_eq!(
+            layer.tensors(),
+            [
+                "blk.0.hc_attn_norm.weight",
+                "blk.0.hc_attn_down.weight",
+                "blk.0.hc_attn_up.weight",
+                "blk.0.hc_attn_inject.weight",
+                "blk.0.hc_ffn_norm.weight",
+                "blk.0.hc_ffn_down.weight",
+                "blk.0.hc_ffn_up.weight",
+                "blk.0.hc_ffn_inject.weight",
+            ]
+        );
+    }
 
     #[test]
     fn qwen36_dense_tensors_match_specialist_inventory() {

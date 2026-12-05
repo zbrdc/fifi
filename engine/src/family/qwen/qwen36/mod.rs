@@ -16,7 +16,7 @@ mod host_real;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 mod pair_router_report;
 #[cfg(test)]
-mod recipe_map;
+pub(crate) mod recipe_map;
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")

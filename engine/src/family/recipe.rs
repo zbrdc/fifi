@@ -26,6 +26,15 @@
 
 use crate::EngError;
 use crate::family::spec::{Act, AttentionKind, FamilySpec, HyperConnection, Router};
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+use crate::family::step::{
+    delta::{DeltaNames, RuleNames},
+    moe,
+    recipe::{Forward, Layer, Mixer, Scoring, Site as StepSite},
+};
 use crate::weights::GgufType;
 
 /// The form of the residual stream through the visits.
@@ -549,6 +558,167 @@ impl Recipe {
     }
 }
 
+/// The builds that compile the step's recipe; the builder below names its types.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+impl Recipe {
+    /// The step's layers, one per visit, each tensor named through `map`: the naming convention
+    /// stays the map's and the step reads names. A file that fuses the delta rule's inputs, or a
+    /// site's down and inject matrices, names the fused tensor twice. Refuses by stored layer
+    /// and role the first tensor the map lacks, and what the step does not place from a recipe:
+    /// a `Sliding` or `Qsa` visit (the indexer waits for the sparse scoring), n-gram input rows,
+    /// a visit without a feed-forward, and a router that does not renormalize or has no shared
+    /// expert. The state slots are [`Self::stateful_visits`], delta and attention counted apart.
+    #[allow(
+        dead_code,
+        reason = "a model opens from a recipe in a later slice; its tests call it until then"
+    )]
+    pub(crate) fn layers(&self, map: &dyn WeightMap) -> Result<Vec<Layer>, EngError> {
+        if let InputRows::Ngram { layer } = self.input {
+            return Err(refuse(format!(
+                "n-gram rows after stored layer {layer}: the step has no input rows yet"
+            )));
+        }
+        let (mut delta, mut attend) = (0, 0);
+        self.visits
+            .iter()
+            .map(|visit| {
+                let stored = visit.stored;
+                let name = |role: Role| {
+                    map.layer(stored, role)
+                        .ok_or_else(|| refuse(format!("stored layer {stored} has no {role:?}")))
+                };
+                let (norms, site) = match self.residual {
+                    Residual::Hyper(_) => {
+                        let half = |site: Site| -> Result<[String; 4], EngError> {
+                            Ok([
+                                name(Role::Hyper(site, SiteTensor::Norm))?,
+                                name(Role::Hyper(site, SiteTensor::Down))?,
+                                name(Role::Hyper(site, SiteTensor::Up))?,
+                                name(Role::Hyper(site, SiteTensor::Inject))?,
+                            ])
+                        };
+                        (
+                            [None, None],
+                            StepSite::Gated {
+                                halves: [half(Site::Mixer)?, half(Site::Ffn)?],
+                            },
+                        )
+                    }
+                    Residual::Plain => (
+                        [Some(name(Role::AttnNorm)?), Some(name(Role::FfnNorm)?)],
+                        StepSite::Plain,
+                    ),
+                };
+                let mixer = match visit.mixer {
+                    AttentionKind::DeltaNet => {
+                        let (qkv, gate) = (name(Role::DeltaQkv)?, name(Role::DeltaGate)?);
+                        let (beta, alpha) = (name(Role::DeltaBeta)?, name(Role::DeltaAlpha)?);
+                        let inputs = if qkv == gate && beta == alpha {
+                            vec![qkv, beta]
+                        } else {
+                            vec![qkv, gate, beta, alpha]
+                        };
+                        let slot = delta;
+                        delta += 1;
+                        Mixer::Delta {
+                            names: Box::new(DeltaNames {
+                                rule: RuleNames::Heads { inputs },
+                                out: name(Role::DeltaOut)?,
+                                conv: name(Role::DeltaConv)?,
+                                a: name(Role::DeltaDecay)?,
+                                dt_bias: name(Role::DeltaDtBias)?,
+                                norm: name(Role::DeltaNorm)?,
+                            }),
+                            slot,
+                        }
+                    }
+                    AttentionKind::Full => {
+                        // The rotary scoring names a block's tensors from its stem, so the
+                        // map's names must be that block's.
+                        let stem = name(Role::QProj)?
+                            .strip_suffix(".attn_q.weight")
+                            .ok_or_else(|| {
+                                refuse(format!(
+                                    "stored layer {stored} names its queries outside a block"
+                                ))
+                            })?
+                            .to_owned();
+                        let scoring = Scoring::Rotary { stem };
+                        let named = ATTENTION
+                            .iter()
+                            .map(|role| name(*role))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if scoring.tensors() != named {
+                            return Err(refuse(format!(
+                                "stored layer {stored} names its attention outside the step's block convention"
+                            )));
+                        }
+                        let slot = attend;
+                        attend += 1;
+                        Mixer::Attend { scoring, slot }
+                    }
+                    AttentionKind::Sliding | AttentionKind::Qsa => {
+                        return Err(refuse(format!(
+                            "stored layer {stored} mixes by {:?}, which the step does not place from a recipe yet",
+                            visit.mixer
+                        )));
+                    }
+                };
+                let forward = match visit.ffn {
+                    Ffn::None => {
+                        return Err(refuse(format!("stored layer {stored} has no feed-forward")));
+                    }
+                    Ffn::Dense { .. } => Forward::Dense([
+                        name(Role::DenseGate)?,
+                        name(Role::DenseUp)?,
+                        name(Role::DenseDown)?,
+                    ]),
+                    Ffn::Moe {
+                        shared_inter: 0, ..
+                    } => {
+                        return Err(refuse(format!(
+                            "stored layer {stored} routes without a shared expert, which the step does not place from a recipe yet"
+                        )));
+                    }
+                    Ffn::Moe {
+                        router: Router::SoftmaxTopK { renorm: true },
+                        ..
+                    } => Forward::Routed(moe::Names {
+                        router: name(Role::Router)?,
+                        rule: moe::Router::Softmax {
+                            shared_gate: name(Role::SharedRouterGate)?,
+                        },
+                        stacks: [
+                            name(Role::ExpertGate)?,
+                            name(Role::ExpertUp)?,
+                            name(Role::ExpertDown)?,
+                        ],
+                        shared: [
+                            name(Role::SharedGate)?,
+                            name(Role::SharedUp)?,
+                            name(Role::SharedDown)?,
+                        ],
+                    }),
+                    Ffn::Moe { router, .. } => {
+                        return Err(refuse(format!(
+                            "stored layer {stored} routes by {router:?}, which the step does not place from a recipe yet"
+                        )));
+                    }
+                };
+                Ok(Layer {
+                    norms,
+                    site,
+                    mixer,
+                    forward,
+                })
+            })
+            .collect()
+    }
+}
+
 fn refuse(detail: String) -> EngError {
     EngError::Checkpoint(format!("recipe: {detail}"))
 }
@@ -827,5 +997,240 @@ mod tests {
         );
         let error = format!("{:?}", recipe.check_map(&Layers).unwrap_err());
         assert!(error.contains("the checkpoint has no Embedding"), "{error}");
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    mod step_layers {
+        use super::*;
+        use crate::family::gguf_model::Inventory;
+        use crate::family::qwen::qwen36::recipe_map::Qwen36GgufMap;
+        use crate::family::qwen::recipe::{Blocks, every_nth_attends, layers as specialist};
+
+        fn mixer(layer: &Layer) -> (&'static str, usize) {
+            match &layer.mixer {
+                Mixer::Delta { slot, .. } => ("delta", *slot),
+                Mixer::Attend { slot, .. } => ("attend", *slot),
+            }
+        }
+
+        #[test]
+        fn the_shared_builder_reproduces_the_specialist_layers_of_qwen36() {
+            let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
+            let types = |_: &str| None;
+            let map = Qwen36GgufMap::new(&inventory, &types);
+            let shared = Recipe::from_spec(&QWEN3_6_35B_A3B)
+                .unwrap()
+                .layers(&map)
+                .unwrap();
+            let (specialist, slots) = specialist(
+                &every_nth_attends(40, 4),
+                Blocks {
+                    split_delta_inputs: true,
+                    experts: true,
+                },
+            );
+            assert_eq!(shared.len(), specialist.len());
+            for (index, (a, b)) in shared.iter().zip(&specialist).enumerate() {
+                assert!(matches!(a.site, StepSite::Plain), "visit {index}");
+                assert_eq!(
+                    a.tensors(),
+                    b.tensors(),
+                    "visit {index}: tensors in load order"
+                );
+                assert_eq!(mixer(a), mixer(b), "visit {index}: the mixer's slot");
+            }
+            assert_eq!((slots.delta, slots.attend), (30, 10));
+        }
+
+        /// A map of names by layer and role.
+        struct Named(Vec<(u32, Role, String)>);
+
+        impl WeightMap for Named {
+            fn layer(&self, layer: u32, role: Role) -> Option<String> {
+                self.0
+                    .iter()
+                    .find(|(l, r, _)| *l == layer && *r == role)
+                    .map(|(_, _, name)| name.clone())
+            }
+            fn global(&self, _: Global) -> Option<String> {
+                None
+            }
+            fn storage(&self, _: u32, _: Role) -> Option<GgufType> {
+                None
+            }
+        }
+
+        /// The tensors of a Qwen4 DeltaNet visit of stored layer 0: as the published file
+        /// stores them (the delta inputs fused, down and inject one matrix) or apart.
+        /// The map of one stored DeltaNet layer of Qwen4 in either layout.
+        fn qwen4_layer(apart: bool, stored: u32) -> Named {
+            let (qkv, gate, beta, alpha) = if apart {
+                ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha")
+            } else {
+                (
+                    "attn_qkv_gate",
+                    "attn_qkv_gate",
+                    "ssm_beta_alpha",
+                    "ssm_beta_alpha",
+                )
+            };
+            let (down, inject) = if apart {
+                ("down", "inject")
+            } else {
+                ("down_inject", "down_inject")
+            };
+            let mut names = Vec::new();
+            for (site, half) in [(Site::Mixer, "attn"), (Site::Ffn, "ffn")] {
+                for (part, tensor) in [
+                    (SiteTensor::Norm, format!("hc_{half}_norm")),
+                    (SiteTensor::Down, format!("hc_{half}_{down}")),
+                    (SiteTensor::Up, format!("hc_{half}_up")),
+                    (SiteTensor::Inject, format!("hc_{half}_{inject}")),
+                ] {
+                    names.push((
+                        stored,
+                        Role::Hyper(site, part),
+                        format!("blk.{stored}.{tensor}.weight"),
+                    ));
+                }
+            }
+            names.extend(
+                [
+                    (Role::DeltaQkv, qkv),
+                    (Role::DeltaGate, gate),
+                    (Role::DeltaBeta, beta),
+                    (Role::DeltaAlpha, alpha),
+                    (Role::DeltaOut, "ssm_out"),
+                    (Role::DeltaConv, "ssm_conv1d"),
+                ]
+                .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight"))),
+            );
+            names.push((stored, Role::DeltaDecay, format!("blk.{stored}.ssm_a")));
+            names.extend(
+                [
+                    (Role::DeltaDtBias, "ssm_dt.bias"),
+                    (Role::DeltaNorm, "ssm_norm.weight"),
+                ]
+                .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}"))),
+            );
+            names.extend(
+                [
+                    (Role::Router, "ffn_gate_inp"),
+                    (Role::SharedRouterGate, "ffn_gate_inp_shexp"),
+                    (Role::ExpertGate, "ffn_gate_exps"),
+                    (Role::ExpertUp, "ffn_up_exps"),
+                    (Role::ExpertDown, "ffn_down_exps"),
+                    (Role::SharedGate, "ffn_gate_shexp"),
+                    (Role::SharedUp, "ffn_up_shexp"),
+                    (Role::SharedDown, "ffn_down_shexp"),
+                ]
+                .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight"))),
+            );
+            Named(names)
+        }
+
+        fn qwen4(apart: bool) -> Named {
+            qwen4_layer(apart, 0)
+        }
+
+        /// The Qwen4 shape with one DeltaNet visit of stored layer 0.
+        fn one_delta_visit() -> Recipe {
+            let mut recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            recipe.visits = vec![Visit {
+                stored: 0,
+                mixer: AttentionKind::DeltaNet,
+                ffn: recipe.visits[0].ffn,
+            }];
+            recipe
+        }
+
+        #[test]
+        fn a_qwen4_visit_builds_from_the_map_in_either_layout() {
+            for apart in [false, true] {
+                let layers = one_delta_visit().layers(&qwen4(apart)).unwrap();
+                assert_eq!(layers.len(), 1);
+                let layer = &layers[0];
+                assert_eq!(layer.norms, [None, None]);
+                let StepSite::Gated { halves } = &layer.site else {
+                    panic!("a hyper-connected recipe gives a gated site");
+                };
+                assert_eq!(halves[0][0], "blk.0.hc_attn_norm.weight");
+                assert_eq!(
+                    halves[1][3],
+                    if apart {
+                        "blk.0.hc_ffn_inject.weight"
+                    } else {
+                        "blk.0.hc_ffn_down_inject.weight"
+                    }
+                );
+                let Mixer::Delta { names, slot } = &layer.mixer else {
+                    panic!("a DeltaNet visit");
+                };
+                let RuleNames::Heads { inputs } = &names.rule else {
+                    panic!("the head rule");
+                };
+                assert_eq!(inputs.len(), if apart { 4 } else { 2 });
+                assert_eq!(*slot, 0);
+                assert_eq!(names.a, "blk.0.ssm_a");
+                let Forward::Routed(names) = &layer.forward else {
+                    panic!("a routed feed-forward");
+                };
+                assert_eq!(names.rule.side(), "blk.0.ffn_gate_inp_shexp.weight");
+                assert_eq!(
+                    names.stacks,
+                    [
+                        "blk.0.ffn_gate_exps.weight",
+                        "blk.0.ffn_up_exps.weight",
+                        "blk.0.ffn_down_exps.weight",
+                    ]
+                );
+                // Eight site names, the delta tensors, and the router, its side, the stacks
+                // and the shared expert: eight.
+                let delta_tensors = if apart { 9 } else { 7 };
+                assert_eq!(layer.tensors().len(), 16 + delta_tensors);
+            }
+        }
+
+        #[test]
+        fn what_the_step_cannot_place_is_refused_by_name() {
+            let recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            // The walk names a visit's site before it reads its mixer, so the map holds
+            // layers 0 to 2 in full and layer 3, the model's first full-attention layer,
+            // with the site names the published file gives it.
+            let four_visits = Named(
+                (0u32..4)
+                    .flat_map(|stored| qwen4_layer(false, stored).0)
+                    .collect(),
+            );
+            let error = format!("{:?}", recipe.layers(&four_visits).err().unwrap());
+            assert!(error.contains("stored layer 3 mixes by Qsa"), "{error}");
+            let error = format!(
+                "{:?}",
+                recipe
+                    .clone()
+                    .with_ngram_rows(1)
+                    .unwrap()
+                    .layers(&four_visits)
+                    .err()
+                    .unwrap()
+            );
+            assert!(
+                error.contains("n-gram rows after stored layer 1"),
+                "{error}"
+            );
+            let mut missing = qwen4(false).0;
+            missing.retain(|(_, role, _)| *role != Role::Hyper(Site::Mixer, SiteTensor::Up));
+            let error = format!(
+                "{:?}",
+                one_delta_visit().layers(&Named(missing)).err().unwrap()
+            );
+            assert!(
+                error.contains("stored layer 0 has no Hyper(Mixer, Up)"),
+                "{error}"
+            );
+        }
     }
 }
