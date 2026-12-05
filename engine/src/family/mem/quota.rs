@@ -28,7 +28,12 @@ impl Quota {
         self.limit
     }
 
-    fn take(&self, bytes: usize) -> Result<(), EngError> {
+    /// Bytes currently owned against the limit.
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self, bytes: usize) -> Result<(), EngError> {
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= self.limit)
@@ -52,6 +57,11 @@ impl Charge {
             quota: Arc::clone(quota),
             bytes,
         })
+    }
+
+    /// The quota this charge holds its bytes against.
+    pub(crate) fn quota(&self) -> &Arc<Quota> {
+        &self.quota
     }
 
     pub(crate) fn grow(&mut self, bytes: usize) -> Result<(), EngError> {

@@ -1,10 +1,7 @@
 //! Immutable page versions and allocation charges retained by their last shared owner.
 use std::{
     mem::size_of,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use crate::EngError;
@@ -59,7 +56,7 @@ pub(super) struct Snapshot(Arc<Saved>);
 
 impl Snapshot {
     pub(super) fn charge(&self, bytes: usize) -> Result<Charge, EngError> {
-        Charge::new(&self.0._charge.quota, bytes)
+        Charge::new(self.0._charge.quota(), bytes)
     }
 }
 
@@ -118,7 +115,7 @@ impl Backing {
     }
 
     pub(super) fn owned_bytes(&self) -> usize {
-        self.quota.used.load(Ordering::Acquire)
+        self.quota.used()
     }
 
     pub(super) fn bytes(&self, index: usize) -> &[u8] {
@@ -177,7 +174,7 @@ impl Backing {
     }
 
     pub(super) fn same_domain(&self, snapshot: &Snapshot) -> bool {
-        Arc::ptr_eq(&self.quota, &snapshot.0._charge.quota)
+        Arc::ptr_eq(&self.quota, snapshot.0._charge.quota())
     }
 
     /// The caller validated geometry and drained the owned stream before publication.
@@ -253,7 +250,7 @@ impl SpillBacking {
     }
 
     pub(super) fn owned_bytes(&self) -> usize {
-        self.quota.used.load(Ordering::Acquire)
+        self.quota.used()
     }
 
     fn vacant(&self, index: usize) -> Result<(), EngError> {
@@ -275,7 +272,7 @@ impl SpillBacking {
 
     pub(super) fn publish(&mut self, index: usize, page: Page) -> Result<(), EngError> {
         self.vacant(index)?;
-        if !Arc::ptr_eq(&self.quota, &page._charge.quota) || page.bytes.len() != self.page_bytes {
+        if !Arc::ptr_eq(&self.quota, page._charge.quota()) || page.bytes.len() != self.page_bytes {
             return Err(EngError::BadRequest(
                 "paged KV spill page has a different owner or geometry".to_owned(),
             ));
