@@ -160,6 +160,21 @@ fn file_tensors(spec: MiniCPM5Spec) -> Vec<FileTensor> {
 /// One deterministic byte per position; the content is dequantizable junk, only the
 /// block structure must be valid.
 fn gguf_file(kvs: &[Vec<u8>], tensors: &[FileTensor]) -> Vec<u8> {
+    gguf_file_with(kvs, tensors, |_, data| {
+        for (index, byte) in data.iter_mut().enumerate() {
+            // bytes stay <= 0x3E so no F16/F32 halfword lands in the NaN/Inf
+            // exponent range while still varying across every quant block
+            *byte = (index % 63) as u8;
+        }
+    })
+}
+
+/// The file of `kvs` and `tensors`, with `fill` writing each tensor's bytes.
+fn gguf_file_with(
+    kvs: &[Vec<u8>],
+    tensors: &[FileTensor],
+    mut fill: impl FnMut(&FileTensor, &mut [u8]),
+) -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3u32.to_le_bytes());
     out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
@@ -189,11 +204,7 @@ fn gguf_file(kvs: &[Vec<u8>], tensors: &[FileTensor]) -> Vec<u8> {
     for tensor in tensors {
         let start = out.len();
         out.resize(start + tensor.byte_len(), 0);
-        for (index, byte) in out[start..].iter_mut().enumerate() {
-            // bytes stay <= 0x3E so no F16/F32 halfword lands in the NaN/Inf
-            // exponent range while still varying across every quant block
-            *byte = (index % 63) as u8;
-        }
+        fill(tensor, &mut out[start..]);
         while !out.len().is_multiple_of(ALIGN) {
             out.push(0);
         }
@@ -1400,4 +1411,235 @@ fn decode_positions(
         "measure {} incremental decode positions {positions_ok} bit-exact with the full forward",
         sequence.name
     );
+}
+
+/// The step on a CUDA device. Each test skips when no device is visible.
+#[cfg(feature = "native-cuda")]
+mod device {
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::family::minicpm::minicpm5::step::{self, CHUNK, MiniCPM5Step};
+    use crate::kernels::cuda::{CudaContext, device_present};
+    use crate::weights::GgufWeights;
+
+    /// A stage of the f32 routes may differ from the reference by this fraction of its range.
+    const EXACT_TOL: f32 = 1e-2;
+    /// The same for the quantized routes, on the chunk of one row: a quantized row errs by a
+    /// few percent of its own scale, and a norm or an expert amplifies that on the rows of a
+    /// multi-row chunk that are smaller than the chunk's largest, where the bound is the
+    /// chunk's range. Measured on the RTX 3090: that chunk's worst stage is at 1.5e-2.
+    const QUANTIZED_TOL: f32 = 5e-2;
+
+    /// The tiny member on a device: head size 128 with 16 query heads over one key head, the
+    /// geometry the row attention admits. The rest is [`tiny_spec`].
+    fn device_spec() -> MiniCPM5Spec {
+        MiniCPM5Spec {
+            head_dim: 128,
+            heads: 16,
+            kv_heads: 1,
+            ..tiny_spec()
+        }
+    }
+
+    /// The tiny member with mild weights: every quant block's scale is 1/8192 (a Q4_K block's
+    /// minimum is zero) and every plain float lies in -2..2, so no stage leaves f16 range.
+    /// The scale keeps the attention scores of order one, as a trained model's are. At 1/256
+    /// the query and key rows reach 100 and the scores thousands: the softmax is then a near
+    /// argmax, and a near tie turns the binary16 rounding of a key row into another winning
+    /// key, which no f32 reference can reproduce.
+    fn mild_file(spec: MiniCPM5Spec) -> Vec<u8> {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let f16 = |x: f32| half::f16::from_f32(x).to_le_bytes();
+        gguf_file_with(&metadata(spec), &file_tensors(spec), |tensor, data| {
+            if tensor.ty == GgufType::F32 {
+                for value in data.as_chunks_mut::<4>().0 {
+                    *value = ((next() as i32 - 128) as f32 / 64.0).to_le_bytes();
+                }
+                return;
+            }
+            for byte in data.iter_mut() {
+                *byte = next();
+            }
+            // Q4_K: `d` then `dmin` lead a 144-byte block. Q6_K: `d` ends a 210-byte block.
+            let (block, scale_at) = match tensor.ty {
+                GgufType::Q4K => (144, 0),
+                GgufType::Q6K => (210, 208),
+                _ => unreachable!("the tiny member has only Q4_K, Q6_K and F32 tensors"),
+            };
+            for bytes in data.chunks_exact_mut(block) {
+                bytes[scale_at..scale_at + 2].copy_from_slice(&f16(1.0 / 8192.0));
+                if tensor.ty == GgufType::Q4K {
+                    bytes[2..4].copy_from_slice(&f16(0.0));
+                }
+            }
+        })
+    }
+
+    fn context() -> Option<Rc<CudaContext>> {
+        if !device_present("the MiniCPM5 step gate") {
+            println!("SKIPPED minicpm5 step gate: no CUDA device");
+            return None;
+        }
+        Some(Rc::new(CudaContext::new().expect("CUDA context")))
+    }
+
+    /// The step's trace of `tokens`, chunk by chunk: full chunks, a short chunk, then the last
+    /// token alone, so the one-row route runs too. Each chunk holds its stages in the walk's
+    /// order; a layer stage holds that chunk's rows, the head's two stages the last row.
+    fn device_chunks(
+        ctx: &Rc<CudaContext>,
+        path: &Path,
+        spec: MiniCPM5Spec,
+        tokens: &[u32],
+        embd: &[f32],
+        exact: bool,
+    ) -> Vec<(usize, step::Trace)> {
+        let file = GgufWeights::open(path, LIMITS, None).expect("the file opens");
+        let weights = step::load(ctx, &file, spec).expect("the device load");
+        let mut step = MiniCPM5Step::new(Rc::clone(ctx), weights, spec, tokens.len())
+            .expect("the step admits the member");
+        step.set_exact(exact);
+        let h = spec.hidden as usize;
+        let last = tokens.len() - 1;
+        let mut counts: Vec<usize> = vec![CHUNK; last / CHUNK];
+        if !last.is_multiple_of(CHUNK) {
+            counts.push(last % CHUNK);
+        }
+        counts.push(1);
+        let mut chunks = Vec::new();
+        let mut pos0 = 0;
+        for n in counts {
+            let rows: Vec<f32> = tokens[pos0..pos0 + n]
+                .iter()
+                .flat_map(|&t| embd[t as usize * h..(t as usize + 1) * h].iter().copied())
+                .collect();
+            step.trace_next();
+            step.run(&rows, pos0).expect("the chunk runs");
+            if pos0 + n == tokens.len() {
+                step.logits_row(n - 1).expect("the logits row");
+            }
+            chunks.push((pos0, step.take_trace().expect("the trace")));
+            pos0 += n;
+        }
+        chunks
+    }
+
+    /// The worst difference between two equal-length stages over the reference's range, and
+    /// where it is.
+    fn gap(mine: &[f32], theirs: &[f32]) -> (f32, usize) {
+        assert_eq!(mine.len(), theirs.len());
+        assert!(
+            mine.iter().all(|v| v.is_finite()),
+            "a device value is not finite"
+        );
+        let range = theirs.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+        let (mut worst, mut at) = (0f32, 0);
+        for (i, (a, b)) in mine.iter().zip(theirs).enumerate() {
+            let difference = (a - b).abs() / range;
+            if difference > worst {
+                (worst, at) = (difference, i);
+            }
+        }
+        (worst, at)
+    }
+
+    #[test]
+    fn the_step_matches_the_reference_on_a_tiny_member() {
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let path = temp_path("step-device");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+        let tokens: Vec<u32> = (0..37u32).map(|i| i * 71 % spec.vocab as u32).collect();
+        let embd = model.read_f32("token_embd.weight").expect("the embedding");
+        let reference = run_reference(&model, &tokens, None);
+        let assert_values = std::env::var("MINICPM5_MEASURE").is_err();
+        let last = tokens.len() - 1;
+
+        for (exact, tol) in [(true, EXACT_TOL), (false, QUANTIZED_TOL)] {
+            let chunks = device_chunks(&ctx, &path, spec, &tokens, &embd, exact);
+            // The walk leaves no row for the stages inside its kernels.
+            const INSIDE: [&str; 5] = [
+                "router_logits",
+                "topk_ids",
+                "topk_weights",
+                "experts_out",
+                "shexp_out",
+            ];
+            // The head's two stages close the last chunk, the chunk of one row.
+            const HEAD: [&str; 2] = ["final_norm", "logits"];
+            let expected: Vec<String> = reference_stage_names(&spec)
+                .into_iter()
+                .filter(|name| {
+                    !HEAD.contains(&name.as_str())
+                        && !name
+                            .rsplit_once('.')
+                            .is_some_and(|(_, stage)| INSIDE.contains(&stage))
+                })
+                .collect();
+            let expected_last: Vec<String> = expected
+                .iter()
+                .cloned()
+                .chain(HEAD.iter().map(|stage| stage.to_string()))
+                .collect();
+            let mut worst = (0f32, "", 0usize);
+            for (ci, (pos0, stages)) in chunks.iter().enumerate() {
+                let names: Vec<String> = stages.iter().map(|(name, _)| name.clone()).collect();
+                let want = if ci + 1 == chunks.len() {
+                    &expected_last
+                } else {
+                    &expected
+                };
+                assert_eq!(
+                    &names, want,
+                    "exact = {exact}: chunk {ci} records the reference's stages"
+                );
+                for (name, mine) in stages {
+                    let width = reference_stage_width(name, &spec);
+                    assert_eq!(
+                        mine.len() % width,
+                        0,
+                        "exact = {exact}: {name} holds whole rows"
+                    );
+                    let rows = mine.len() / width;
+                    let base = if HEAD.contains(&name.as_str()) {
+                        last
+                    } else {
+                        *pos0
+                    };
+                    let theirs =
+                        &reference_stage(&reference, name)[base * width..(base + rows) * width];
+                    let (fraction, _) = gap(mine, theirs);
+                    if (exact || rows == 1) && fraction > worst.0 {
+                        worst = (fraction, name, ci);
+                    }
+                }
+            }
+            if assert_values {
+                assert!(
+                    worst.0 <= tol,
+                    "exact = {exact}: chunk {} stage {} differs by {:.3e} of its range",
+                    worst.2,
+                    worst.1,
+                    worst.0
+                );
+            } else {
+                eprintln!(
+                    "measure exact={exact}: worst/range {:.3e} at chunk {} stage {}",
+                    worst.0, worst.2, worst.1
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -470,6 +470,39 @@ fn attn_decode_matches_the_host_reference_for_sixteen_query_heads_per_kv_head() 
     report("T1c", &outcomes);
 }
 
+/// The MiniCPM5 step's geometry: 16 query heads over one kv head at head size 128, a 37-row
+/// cache, 128 splits and mild queries, at the row and key counts of its chunks.
+#[test]
+fn attn_decode_matches_the_host_reference_for_the_minicpm5_chunk_geometry() {
+    if !testkit::device_present(
+        "attn_decode_matches_the_host_reference_for_the_minicpm5_chunk_geometry",
+    ) {
+        return;
+    }
+    let (rig, pool) = (Rig::new(), Pool::new());
+    let mut outcomes = Vec::new();
+    for (m, kv_len) in [(16, 1), (16, 17), (4, 33), (1, 37)] {
+        let spec = Spec {
+            m,
+            n_head: 16,
+            n_kv_head: 1,
+            head_dim: 128,
+            cache_rows: 37,
+            window: 0,
+            ring: 0,
+            gate: true,
+            kv_len,
+            split: AttnSplit {
+                max_splits: 128,
+                min_keys: 32,
+            },
+            qsd: 0.1,
+        };
+        outcomes.push(check_all(&rig, &pool, &spec));
+    }
+    report("T1d", &outcomes);
+}
+
 #[test]
 fn attn_decode_is_deterministic() {
     if !testkit::device_present("attn_decode_is_deterministic") {

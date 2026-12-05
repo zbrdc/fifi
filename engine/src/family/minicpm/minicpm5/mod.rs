@@ -425,10 +425,12 @@ fn check_tensors(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError
 ))]
 #[allow(
     dead_code,
-    reason = "the device step that runs this list is the next slice; the tests are its reader until then"
+    reason = "on builds without the native CUDA step only the tests read this list"
 )]
 mod recipe;
 #[cfg(test)]
 pub mod reference;
+#[cfg(feature = "native-cuda")]
+mod step;
 #[cfg(test)]
 mod tests;
