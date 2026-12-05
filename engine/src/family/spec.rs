@@ -590,6 +590,8 @@ pub const QWEN4_35B_A3B: FamilySpec = FamilySpec {
     top_k: 8,
     moe_inter: 512,
     shared_inter: 512,
+    leading_dense: 0,
+    leading_dense_inter: 0,
     quant_bits: 0,
     quant_group: 0,
     act: Act::Silu,
@@ -803,6 +805,7 @@ pub const MINICPM5_15B_A2_5B: FamilySpec = FamilySpec {
     kv_shared_layers: 0,
     linear: None,
     hyper: None,
+    indexer: None,
 };
 
 #[cfg(test)]
