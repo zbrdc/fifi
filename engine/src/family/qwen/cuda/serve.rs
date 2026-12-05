@@ -308,7 +308,6 @@ pub(crate) fn start_with_sessions(
     disk: Option<DiskPlan>,
     geometry: PrefillGeometry,
 ) -> Result<(Engine, u32), EngError> {
-    crate::family::mem::alloc_sampler::phase("load");
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     crate::family::yarn_policy::validate_routed_yarn_override(
         &file,
@@ -327,6 +326,7 @@ pub(crate) fn start_with_sessions(
     if let Some(seqs) = pooled_seqs {
         return spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
             let began = Instant::now();
+            crate::family::mem::alloc_sampler::phase("load");
             let (ctx, gguf, model, step) = load_card_step(
                 &file,
                 limits,
@@ -403,6 +403,7 @@ pub(crate) fn start_with_sessions(
     }
     spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
         let began = Instant::now();
+        crate::family::mem::alloc_sampler::phase("load");
         let (ctx, gguf, model, mut step) = load_card_step(
             &file,
             limits,

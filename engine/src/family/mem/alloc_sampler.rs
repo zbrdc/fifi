@@ -9,12 +9,16 @@
 //! A request runs the phases `prefill`, then `decode`, then `idle` again when its
 //! [`RequestScope`] drops, on a finished answer, an error or a cancellation alike. The schedulers
 //! enter `prefill` and `decode` at their prefill and decode calls, whatever the family and the
-//! route, and a family's loader enters `load`. The serial
-//! worker holds one scope per job and each slot of the batch worker holds its own, so the phase
-//! ends when the last open request of the engine ends. The record of a phase that ends therefore
-//! carries the high-water marks of the requests that ran in it, in device-wide used bytes and in
-//! the allocator's live bytes. With concurrent requests the phase follows the last step taken,
-//! so interleaved slots write a record at each flip; per-request peaks need a phase per slot.
+//! route, and a family's loader enters `load`. The serial worker holds one scope per job and
+//! each slot of the batch worker holds its own, so the phase ends when the last open request of
+//! the engine ends. The record of a phase that ends therefore carries the high-water marks of the
+//! requests that ran in it, in device-wide used bytes and in the allocator's live bytes. With
+//! concurrent requests the phase follows the last step taken, so interleaved slots write a
+//! record at each flip; per-request peaks need a phase per slot. A route whose only binding
+//! ends with its load, such as the shared card route, has no bound context while it serves,
+//! so its serving records carry the readings at the flip alone: `peak_used_bytes`,
+//! `peak_stage` and `peak_live_bytes` are 0 or empty there, and `free_ctx` and `idle` are
+//! null. The peaks of those phases stay with the device-wide card series.
 //!
 //! A loader binds its context with [`bind_context`], which returns a [`Binding`] that unbinds
 //! when dropped: a load that fails after the bind leaves no address for the poller to read. A

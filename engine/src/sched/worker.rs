@@ -1998,6 +1998,7 @@ fn prefill_chunks<E: ExecutorOps>(
             ));
         }
         let (piece, rest) = remaining.split_at(rows.min(remaining.len()));
+        crate::family::mem::alloc_sampler::phase("prefill");
         if pieces.count == 0
             && piece.len() >= 3
             && (2..=rows).contains(&rest.len())
@@ -2016,7 +2017,6 @@ fn prefill_chunks<E: ExecutorOps>(
         // The executor's prefill error passes through unchanged: this is shared scheduler
         // code, and a piece-index prefix would reach HTTP 400 clients of every family on
         // default-off paths. The piece shape is recorded in the request log instead.
-        crate::family::mem::alloc_sampler::phase("prefill");
         if final_tail && rest.is_empty() && !cancel.load(Ordering::SeqCst) {
             executor.prefill_for_decode(session, piece)?;
         } else {

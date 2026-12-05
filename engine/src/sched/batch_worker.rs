@@ -2408,7 +2408,10 @@ fn work_loop<E: ExecutorOps>(
             executor.decode_window(&mut sessions, &mut generations)
         };
         let dec_elapsed = called.elapsed();
-        if entered && batches.is_ok() {
+        let stepped = batches
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(Result::is_ok));
+        if entered && stepped {
             crate::family::mem::alloc_sampler::sample("decode_steady");
         }
         tick.executor_call(called);
