@@ -1049,7 +1049,7 @@ mod tests {
                 ..dims
             },
             indexer,
-            0,
+            None,
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("1 to 64 kv heads (not 0)"));
