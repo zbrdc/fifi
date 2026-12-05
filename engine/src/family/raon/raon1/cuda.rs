@@ -507,7 +507,7 @@ impl Raon1Device {
         let vocab = spec.vocab as usize;
         let t_ctx = std::time::Instant::now();
         let ctx = Box::new(CudaContext::with_admission(&served_admission())?);
-        crate::family::mem::alloc_sampler::bind_context(&ctx);
+        let binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
         crate::family::mem::alloc_sampler::sample("raon1_context");
         let stream = ctx.stream()?;
         let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
@@ -863,6 +863,8 @@ impl Raon1Device {
                 })
             );
         }
+        // The device owns the context from here and unbinds it in its `Drop`.
+        std::mem::forget(binding);
         Ok(Self {
             decode_replay: Replay::default(),
             tail_replay: Replay::default(),

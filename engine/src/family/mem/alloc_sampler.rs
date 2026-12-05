@@ -7,16 +7,25 @@
 //! used and live bytes every 20 ms.
 //!
 //! A request runs the phases `prefill`, then `decode`, then `idle` again when its
-//! [`RequestScope`] drops, on a finished answer, an error or a cancellation alike. The record
-//! of a phase that ends therefore carries that request's high-water marks, in device-wide used
-//! bytes and in the allocator's live bytes.
+//! [`RequestScope`] drops, on a finished answer, an error or a cancellation alike. The serial
+//! worker holds one scope per job and each slot of the batch worker holds its own, so the phase
+//! ends when the last open request of the engine ends. The record of a phase that ends therefore
+//! carries the high-water marks of the requests that ran in it, in device-wide used bytes and in
+//! the allocator's live bytes. With concurrent requests the phase follows the last step taken,
+//! so interleaved slots write a record at each flip; per-request peaks need a phase per slot.
+//!
+//! A loader binds its context with [`bind_context`], which returns a [`Binding`] that unbinds
+//! when dropped: a load that fails after the bind leaves no address for the poller to read. A
+//! loader that hands the context to a longer-lived owner forgets the binding, and that owner's
+//! `Drop` calls [`unbind_context`] before the context drops.
 //!
 //! The used/free pair comes from the RAW `cudaMemGetInfo` (`inference_cuda_memory_info`, the
 //! symbol behind `kernels::cuda::native::memory_info`), never from `CudaContext::memory_info`,
 //! which adds allocation-cache idle bytes back into `free` and would hide them. The bound
-//! context's `memory_info` supplies the pair that does include them, `free_ctx` and `idle`.
-//! Every query error is ignored: the raw call legitimately fails inside a CUDA graph capture
-//! window.
+//! context's `memory_info` supplies the pair that does include them, `free_ctx` and `idle`;
+//! only the engine thread queries it, and `peak_used_bytes` is the largest `used_raw` the
+//! poller saw in the phase. Every query error is ignored: the raw call legitimately fails
+//! inside a CUDA graph capture window.
 
 #![allow(unsafe_code)]
 
@@ -52,7 +61,8 @@ static CONTEXT: AtomicPtr<CudaContext> = AtomicPtr::new(std::ptr::null_mut());
 /// An unbind is its owner's last act before the context drops, so it returns only once no query
 /// is in flight, and a query that starts after it finds the slot empty. A reader admitted while
 /// the writer waits still addresses a live context: the writer cannot run before that reader
-/// leaves, whichever side the lock prefers.
+/// leaves, whichever side the lock prefers. The poller takes no part in this: it reads the slot
+/// for a null check only, so its query never waits for the engine's dispatch lock.
 static CONTEXT_GUARD: RwLock<()> = RwLock::new(());
 /// Whether the poller thread has been started.
 static POLLER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -73,6 +83,8 @@ struct Sampler {
     peak_live: u64,
     /// Stage and phase names already emitted, for the once-only entry points.
     seen: HashSet<String>,
+    /// Requests whose sampler lifetime is open; the phase returns to `idle` when it reaches zero.
+    open_requests: usize,
 }
 
 static SAMPLER: OnceLock<Option<Mutex<Sampler>>> = OnceLock::new();
@@ -106,6 +118,7 @@ fn sampler() -> Option<&'static Mutex<Sampler>> {
                 peak_stage: String::new(),
                 peak_live: 0,
                 seen: HashSet::new(),
+                open_requests: 0,
             }))
         })
         .as_ref()
@@ -150,7 +163,8 @@ fn raw_memory_info() -> Option<(usize, usize)> {
 }
 
 /// The context-level `(free, total)` of the bound context, or `None` when no context is bound
-/// or the call fails (it refuses inside a graph capture window).
+/// or the call fails (it refuses on a thread that has a graph capture window open). Called on
+/// the engine thread only; the poller does not query the context.
 fn context_memory_info() -> Option<(usize, usize)> {
     slot_memory_info(&CONTEXT_GUARD, &CONTEXT)
 }
@@ -166,28 +180,74 @@ fn slot_memory_info(guard: &RwLock<()>, slot: &AtomicPtr<CudaContext>) -> Option
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: the address is stable for its owner's life, which boxes its context, and the owner
-    // clears the slot under the write guard before the context drops. The read guard held here
-    // keeps that clear from completing while the query runs.
+    // SAFETY: the context is thread-confined and this runs on its own thread, the engine's. The
+    // address is stable for its owner's life (an Rc allocation or a box), and it is cleared under
+    // the write guard before the context drops: by the binding's drop on a failed load, by the
+    // owner's `Drop` otherwise. The read guard held here keeps that clear from completing while
+    // the query runs.
     let info = unsafe { (*ptr).memory_info() }.ok()?;
     Some((info.free, info.total))
 }
 
-/// Binds the context whose `memory_info` supplies `free_ctx` and `idle`. `ctx` must sit at a
-/// stable address until its owner calls [`unbind_context`] from its `Drop`; a local that is
-/// returned by value, or an owner that moves on, leaves a dangling address here.
+/// A loader's binding of its context, whose `memory_info` supplies `free_ctx` and `idle`. The
+/// drop unbinds, so a load that fails after the bind leaves no address for the poller; a loader
+/// that hands the context to a longer-lived owner forgets the binding, and that owner's `Drop`
+/// calls [`unbind_context`] before the context drops. The borrow keeps the owner from moving
+/// while the binding lives.
 ///
 /// shortcut: one bound context, the latest bound; a per-engine table when two engines are
 /// sampled in one process.
-pub(crate) fn bind_context(ctx: &CudaContext) {
-    if !enabled() {
-        return;
-    }
-    bind_slot(&CONTEXT_GUARD, &CONTEXT, std::ptr::from_ref(ctx).cast_mut());
+#[must_use = "its drop unbinds; forget it only once an owner that unbinds holds the context"]
+pub(crate) struct Binding<'a> {
+    context: &'a CudaContext,
+    guard: &'static RwLock<()>,
+    slot: &'static AtomicPtr<CudaContext>,
 }
 
-/// Clears the binding when it is `ctx`'s; an owner calls it before `ctx` is dropped. A binding
-/// that another engine's context replaced is left alone.
+impl<'a> Binding<'a> {
+    fn new(
+        context: &'a CudaContext,
+        guard: &'static RwLock<()>,
+        slot: &'static AtomicPtr<CudaContext>,
+    ) -> Self {
+        Self {
+            context,
+            guard,
+            slot,
+        }
+    }
+
+    fn bind(self) -> Self {
+        bind_slot(
+            self.guard,
+            self.slot,
+            std::ptr::from_ref(self.context).cast_mut(),
+        );
+        self
+    }
+}
+
+impl Drop for Binding<'_> {
+    fn drop(&mut self) {
+        clear_binding(
+            self.guard,
+            self.slot,
+            std::ptr::from_ref(self.context).cast_mut(),
+        );
+    }
+}
+
+/// Binds `ctx`; see [`Binding`].
+pub(crate) fn bind_context(ctx: &CudaContext) -> Binding<'_> {
+    let binding = Binding::new(ctx, &CONTEXT_GUARD, &CONTEXT);
+    if !enabled() {
+        return binding;
+    }
+    binding.bind()
+}
+
+/// Clears the binding when it is `ctx`'s; an owner calls it from its `Drop`, before `ctx` is
+/// dropped. A binding that another engine's context replaced is left alone.
 pub(crate) fn unbind_context(ctx: &CudaContext) {
     if !enabled() {
         return;
@@ -253,20 +313,6 @@ pub(crate) fn sample_once(stage: &str) {
     sample(stage);
 }
 
-/// Records a phase change the first time this phase is entered, and never again.
-pub(crate) fn phase_once(name: &str) {
-    let Some(sampler) = sampler() else {
-        return;
-    };
-    {
-        let mut guard = lock(sampler);
-        if !guard.seen.insert(format!("phase:{name}")) {
-            return;
-        }
-    }
-    phase(name);
-}
-
 /// Records a phase change and emits the high-water marks of the phase that just ended. Returns
 /// whether the phase changed: entering the phase already current writes nothing.
 pub(crate) fn phase(name: &str) -> bool {
@@ -284,31 +330,47 @@ fn set_phase(sampler: &mut Sampler, name: &str) -> bool {
     if sampler.phase == name {
         return false;
     }
-    let ended = std::mem::replace(&mut sampler.phase, name.to_string());
+    let started = std::mem::replace(&mut sampler.phase, name.to_string());
     sampler.stage.clear();
     sampler.stage.push_str("phase_peak");
     // The record belongs to the phase that just ended, so it carries that name.
-    sampler.phase = ended;
+    let ended = std::mem::replace(&mut sampler.phase, started);
     write_record(sampler, &[]);
-    sampler.phase = name.to_string();
+    sampler.phase = ended;
     sampler.peak_used = 0;
     sampler.peak_stage = String::new();
     sampler.peak_live = 0;
     true
 }
 
-/// Returns the sampler to the `idle` phase when dropped. [`request_scope`] makes one at the
-/// start of a request, so each of its exits ends its `decode` phase.
+/// Ends one open request. The phase returns to `idle` when the last one ends, so a batch keeps
+/// its `decode` phase until every request of it is done.
+fn request_ended(sampler: &mut Sampler) {
+    sampler.open_requests = sampler.open_requests.saturating_sub(1);
+    if sampler.open_requests == 0 {
+        set_phase(sampler, "idle");
+    }
+}
+
+/// A request's open sampler lifetime. The value ends it when dropped, whichever way the request
+/// ended: a finished answer, an error, a cancellation or the engine's shutdown.
+#[must_use = "the scope ends its request when dropped; keep it for the request's life"]
 pub(crate) struct RequestScope;
 
 impl Drop for RequestScope {
     fn drop(&mut self) {
-        phase("idle");
+        let Some(sampler) = sampler() else {
+            return;
+        };
+        request_ended(&mut lock(sampler));
     }
 }
 
-/// Opens a request's sampler lifetime; the value returns the sampler to `idle` when dropped.
+/// Opens a request's sampler lifetime; see [`RequestScope`].
 pub(crate) fn request_scope() -> RequestScope {
+    if let Some(sampler) = sampler() {
+        lock(sampler).open_requests += 1;
+    }
     RequestScope
 }
 
@@ -325,9 +387,13 @@ fn start_poller() {
                 let Some(sampler) = sampler() else {
                     return;
                 };
-                // The bound context's query serializes with the engine's dispatches and refuses
-                // inside a graph capture window; the raw query does neither.
-                let Some((free, total)) = context_memory_info() else {
+                // The null check is the only look at the engine's thread-confined context, and the
+                // raw query takes no dispatch lock: the poller neither dereferences that context
+                // nor waits for the engine it measures.
+                if CONTEXT.load(Ordering::Acquire).is_null() {
+                    continue;
+                }
+                let Some((free, total)) = raw_memory_info() else {
                     continue;
                 };
                 let used = total.saturating_sub(free) as u64;
@@ -401,7 +467,6 @@ fn write_record(sampler: &mut Sampler, extras: &[(&str, i64)]) {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     fn sampler_to(path: &std::path::Path) -> Sampler {
         Sampler {
@@ -418,6 +483,7 @@ mod tests {
             peak_stage: String::new(),
             peak_live: 0,
             seen: HashSet::new(),
+            open_requests: 0,
         }
     }
 
@@ -505,7 +571,6 @@ mod tests {
         sample_with("ignored", &[("bytes", 1)]);
         assert!(!phase("ignored"));
         sample_once("ignored");
-        phase_once("ignored");
         drop(request_scope());
     }
 
@@ -518,6 +583,19 @@ mod tests {
         assert_eq!(slot.load(Ordering::Acquire), address(&owner));
         assert!(clear_if_bound(&slot, address(&owner)));
         assert!(slot.load(Ordering::Acquire).is_null());
+    }
+
+    #[test]
+    fn a_binding_unbinds_when_its_loader_drops_it() {
+        let owner = Box::new(5u8);
+        // SAFETY: the sampler only compares this address; nothing reads through it, and the
+        // pointee is a `u8` standing at the context's address.
+        let context = unsafe { &*address(&owner).cast_const() };
+        let pair: &'static (RwLock<()>, AtomicPtr<CudaContext>) = Box::leak(Box::default());
+        let binding = Binding::new(context, &pair.0, &pair.1).bind();
+        assert_eq!(pair.1.load(Ordering::Acquire), address(&owner));
+        drop(binding);
+        assert!(pair.1.load(Ordering::Acquire).is_null());
     }
 
     #[test]
@@ -564,6 +642,32 @@ mod tests {
         unbinder.join().expect("unbinder");
         assert!(cleared.load(Ordering::Acquire));
         assert!(slot.load(Ordering::Acquire).is_null());
+    }
+
+    #[test]
+    fn the_phase_returns_to_idle_when_the_last_open_request_ends() {
+        let dir =
+            std::env::temp_dir().join(format!("fifi-alloc-sampler-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("records.jsonl");
+        let mut sampler = sampler_to(&path);
+        assert!(set_phase(&mut sampler, "decode"));
+        // Two requests overlap; the first ends while the second is still in decode.
+        sampler.open_requests = 2;
+        request_ended(&mut sampler);
+        assert_eq!(sampler.phase, "decode");
+        // Entering `decode` ended the initial phase, which wrote its own record.
+        let before = records(&path).len();
+        request_ended(&mut sampler);
+        assert_eq!(sampler.phase, "idle");
+        let written = records(&path);
+        assert_eq!(written.len(), before + 1);
+        assert_eq!(written.last().unwrap()["phase"], "decode");
+        // An exit that arrives with no request open, such as a shutdown after the last answer,
+        // writes nothing more.
+        request_ended(&mut sampler);
+        assert_eq!(records(&path).len(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -57,6 +57,8 @@ struct Slot<S> {
     exhausted_restart: bool,
     /// RAII SLO prefill/in-flight reservation; dropping the slot releases all reserved tokens.
     reserve: crate::sched::slo::PrefillReserve,
+    /// Ends the request's sampler lifetime when the slot leaves, however the request ended.
+    sampler: crate::family::mem::alloc_sampler::RequestScope,
 }
 
 impl<S> Slot<S> {
@@ -692,6 +694,7 @@ fn build_slot<E: ExecutorOps>(
         slot_id: 0,
         session,
         job,
+        sampler: crate::family::mem::alloc_sampler::request_scope(),
         cursor: 0,
         points: VecDeque::new(),
         pending_save: None,
