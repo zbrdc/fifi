@@ -103,6 +103,12 @@ fn numerical_trace() {
         mode == "serial" || mode == "grouped",
         "mode is serial or grouped"
     );
+    // `serial` feeds the head token by token on the device kernels; the default groups it.
+    let head_mode = env::var("FIFI_NUMERICAL_TRACE_HEAD").unwrap_or_default();
+    assert!(
+        head_mode.is_empty() || head_mode == "serial",
+        "head is grouped or serial"
+    );
     assert!(
         generate == 0 || teacher.is_empty(),
         "a teacher sequence replaces generation"
@@ -130,7 +136,7 @@ fn numerical_trace() {
     model.taps = (0..=visits).collect();
     let hidden = model.hidden();
     let (head, _) = tokens.split_at(prefix - 1);
-    feed_head(&mut model, head, &mode, device);
+    feed_head(&mut model, head, &mode, device && head_mode != "serial");
     model.features.clear();
 
     // `ids` grows by the greedy picks when the path generates its own continuation; every
@@ -164,6 +170,10 @@ fn numerical_trace() {
 
     // A device arm keeps its K/V rows in the device ring; one readback after the last token
     // gives every visit's rows without touching what the run computed.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    if device {
+        model.materialize_resident().unwrap();
+    }
     assert!(
         model.features.len() == rows.len()
             && model
@@ -173,10 +183,6 @@ fn numerical_trace() {
         "every emitted position carries its taps"
     );
     let residual: Vec<&[f32]> = model.features.iter().map(|row| row.as_ref()).collect();
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    if device {
-        model.materialize_resident().unwrap();
-    }
     let visit_rows: Vec<(usize, Vec<[f32; 4]>)> = model
         .state
         .iter()
@@ -200,6 +206,7 @@ fn numerical_trace() {
     let meta = serde_json::json!({
         "model_dir": directory.to_string_lossy(),
         "mode": mode,
+        "head": if head_mode == "serial" { "serial" } else { mode.as_str() },
         "device": device,
         "vocab": vocab,
         "visits": visits,
