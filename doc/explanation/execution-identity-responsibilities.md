@@ -2,6 +2,7 @@
 
 - **Slice**: R1 of the shared execution optimization research plan (`docs/plans/shared-execution-optimization-research-plan.md`), base `main` `d4a4680072`.
 - **Status**: design, with R1a and R1b landed (`a6d1f0d7fc`, `4cc0cac85a`) behind `FIFI_EXECUTION_FINGERPRINT`, default off; R1c (the park terms digest) is not built. §11 says what each row delivered.
+- **Numbering**: slice numbers follow the plan's renumbering of 2026-12-05 (identity contracts per engine instance are R2; the former R2 to R6 are R3 to R7). The slice references in this document were updated on that date.
 - **Rule of the design**: the existing identity structures stay the only authorities. This document assigns each of them one responsibility and adds typed fields and digests that *reference* them. No new key decides whether saved state may be reused.
 
 ## 1. Three responsibilities
@@ -57,7 +58,7 @@ Read first-hand at `d4a4680072`; paths are `engine/src/` unless stated.
 
 **Rule A1 — participate by default, exempt by qualification.** Every decision that changes arithmetic contributes a term to the applicable numeric path. A decision contributes no term only where a device test proves byte equality for the shape class in use. The proof is per family and per geometry, never global.
 
-**Rule A2 — terms are captured when state is saved.** A store pins its terms when it opens and refuses to write under different terms; a runtime-mutable term (`exact`) that changes after open closes the store for writes with a logged reason, the way dormant recall already closes the disk tier. Enforcement touches the Qwen step files and is deferred until the convergence lane's custody clears (R4's gate).
+**Rule A2 — terms are captured when state is saved.** A store pins its terms when it opens and refuses to write under different terms; a runtime-mutable term (`exact`) that changes after open closes the store for writes with a logged reason, the way dormant recall already closes the disk tier. Enforcement touches the Qwen step files and is deferred until the convergence lane's custody clears (R5's gate).
 
 **Rule A3 — every identity space moves together.** The audit found three, not two.
 
@@ -80,12 +81,12 @@ Two park identity spaces are deliberately left alone: `block_park_key` (`family/
 | routing mode | `Tolerance` | yes | yes | — |
 | exact transcendentals, rounded q8_1 sums, q5k and codebook GEMM, decode dq roles | `Tolerance` | yes (`numeric_switches()`) | yes, and in the park digest | — |
 | TF32 prefill GEMM (`FIFI_CUDA_GEMM_FP_TC`) | `Tolerance` | yes (disk string) | yes, and in the park digest | — |
-| batched window (`FIFI_STEP_BATCHED_WINDOW`) | `BitIdentical` for Qwen3.6 rows ≤ 8 by device test; `Unclassified` elsewhere | yes (disk string) | yes until R3 widens the proof | exemption is R3's deliverable, per family and geometry |
+| batched window (`FIFI_STEP_BATCHED_WINDOW`) | `BitIdentical` for Qwen3.6 rows ≤ 8 by device test; `Unclassified` elsewhere | yes (disk string) | yes until R4 widens the proof | exemption is R4's deliverable, per family and geometry |
 | recurrence depth | `Tolerance` | disk tier only (`LoadIdentity.recurrence`) | also in the park digest | — |
-| attention split count | `Unclassified` (Gemma names it in its KV-tier path) | family-specific | unchanged until classified | R3 classifies: `atomicAdd` split is `Tolerance` |
-| EXL3 rows 9..=144, grouped MoE dispatch, decode split-K | `Unclassified` | no | R3 adds terms when it qualifies the switches | — |
+| attention split count | `Unclassified` (Gemma names it in its KV-tier path) | family-specific | unchanged until classified | R4 classifies: `atomicAdd` split is `Tolerance` |
+| EXL3 rows 9..=144, grouped MoE dispatch, decode split-K | `Unclassified` | no | R4 adds terms when it qualifies the switches | — |
 | KVQ codec | `Unclassified` | no | term when KVQ is enabled | — |
-| speculative verification | `BitIdentical` where the window is row-invariant; `Tolerance` otherwise | no | term only for a non-row-invariant window | R2 measures |
+| speculative verification | `BitIdentical` where the window is row-invariant; `Tolerance` otherwise | no | term only for a non-row-invariant window | R3 measures |
 | tensor-parallel reduction split | `Tolerance` unless fixed-order | — | term when topology is used | future |
 | continuous depth batching | `Tolerance` unless proven | — | term when enabled | future; speculation off at `T ≥ 2` |
 | kernel choice among bit-identical alternatives, tile sizes, placement that preserves reduction order, graph capture, tuning | `BitIdentical` or `Informational` | no | no | (B) only |
@@ -105,7 +106,7 @@ ExecutionProfile
   digest        [u8; 32]          SHA-256 over "fifi-execution-profile-v1" and the canonical JSON of the rest
 ```
 
-**Rule B1 — where (B) may appear.** `/v1/system`, the request receipt, the tuning persistence key (R5), and the graph replay generation (R5: a retune invalidates captured graphs by generation, never state). Sizing and admission records already are physical (`TierPlan`, `MemoryHeadroomInput`) and may read it.
+**Rule B1 — where (B) may appear.** `/v1/system`, the request receipt, the tuning persistence key (R6), and the graph replay generation (R6: a retune invalidates captured graphs by generation, never state). Sizing and admission records already are physical (`TierPlan`, `MemoryHeadroomInput`) and may read it.
 
 **Rule B2 — where (B) may not appear.** Every key in §2. Captured graphs bake device addresses (`kernels/cuda/resident/gpu_kv_pool.rs:108-113`), so a (B) change that reallocates device tables invalidates graphs through the existing generation, not through a key.
 
@@ -139,7 +140,7 @@ Each term is `null` until the subsystem that fills it exists; the contract reser
 |---|---|---|
 | `recurrence` | `RecurrenceDescriptor` as it stands (passes, core, adapter digest) | the looped-depth lane |
 | `adapter` | `{ digest, kind }` of real adapter tensors; `null` for every load today, because `CausalNamespaceSpec.adapter_digest` hashes the chat template and generation config, not weights | a future adapter loader |
-| `speculation` | `{ mode, drafter, max_rows, window_rows, verify_numerics }` | R2 |
+| `speculation` | `{ mode, drafter, max_rows, window_rows, verify_numerics }` | R3 |
 | `kvq` | `{ codec, version, config_digest, pages_digest }`; `pages_digest` is `null` until a kernel reads a page | the KVQ lane |
 | `handoff` | `{ peer_engine, peer_identity_digest, protocol }` | the collaborative-inference lane |
 | `restoration` | `{ source: prefix\|kv_disk\|park\|checkpoint, tier, source_identity_digest, matched, reason }`; `tier` names the Honeycomb block tier that served a park restore (warm device, RAM, NVMe) and is `null` for the other sources | this lane, per request |
@@ -167,8 +168,8 @@ pub struct PlanDecision {
 ```
 
 - `Default` yields empty name and choice, `Engine`, `Unclassified`, `Unclassified`, `None`, `None`, `None`. The eight non-test construction sites add `..Default::default()`; the preflight and bundle render the new fields, so unclassified rows are visible as debt rather than silently physical.
-- Nothing reads a tuner `Choice` as a decision row yet: its only production caller is the diagnostic line. `Choice.provenance` is added by R5, when a tuner choice first becomes a `PlanDecision` with a `source`; the mapping is fixed now: override → `Env`, mode off or no candidate → `Default`, candidate → `Verdict` for a family's qualified rule and `Measured` for a measured candidate, which means `Decision.candidates` carries a `PlanSource` per candidate from that slice on.
-- `Unclassified` may not be an input to measured selection (R5), and `Tolerance` decisions are never re-tuned without an explicit invalidation decision: the tuner's `piece` decision is one of them, because piece rows are in (A).
+- Nothing reads a tuner `Choice` as a decision row yet: its only production caller is the diagnostic line. `Choice.provenance` is added by R6, when a tuner choice first becomes a `PlanDecision` with a `source`; the mapping is fixed now: override → `Env`, mode off or no candidate → `Default`, candidate → `Verdict` for a family's qualified rule and `Measured` for a measured candidate, which means `Decision.candidates` carries a `PlanSource` per candidate from that slice on.
+- `Unclassified` may not be an input to measured selection (R6), and `Tolerance` decisions are never re-tuned without an explicit invalidation decision: the tuner's `piece` decision is one of them, because piece rows are in (A).
 - Serialization is additive: `capability/bundle.rs:173-186` keeps its four keys and gains the six fields.
 
 ## 7. Kernel-variant record (shared with the MiniCPM5 lane)
@@ -226,7 +227,7 @@ The decision `attn_decode.geometry` is which form runs for a shape class; it sta
 | TierPlan / ResidencyManager | `family/mem/*`, `server/residency.rs` | may read (B) | invariant 3: numerical precision is preserved independently of residency (`family/mem/residency_transition.rs:15`) |
 | ARC | `task/adaptive-reasoning-control` at `b89c89c5a9`, no engine code | nothing to keep compatible yet | its own design wants a weights digest in the state identity before a controller-driven restore; that is an (A) field this design provides |
 
-## 9. R2: production callers, integration order, screening
+## 9. R3: production callers, integration order, screening
 
 ### 9.1 Caller audit (verified at `d4a4680072`)
 
@@ -243,7 +244,7 @@ The decision `attn_decode.geometry` is which form runs for a shape class; it sta
 1. Attach the existing pricer to the n-gram path behind a `spec.price` decision; give the model a per-model prior and persist its buckets with the profile. No new optimizer.
 2. Qualify the existing 8-row envelope: the end-to-end verify-window state test (1+k rows leave recurrent state, KV and sampler state byte-equal to k sequential decodes), the acceptance curve by position for `RepeatIndex` with and without the hybrid tail, and the cost curve `c(k)` for rows 1..=8.
 3. Make the multi-lane planner reachable only after a live pooled verify path exists; the blueprint's pooled route is in a file under the convergence lane's custody.
-4. Larger layouts are separate qualifications: 9..=16 rows need the EXL3 mid-row path and the graph layout qualified first (R3); nothing in R2 assumes them.
+4. Larger layouts are separate qualifications: 9..=16 rows need the EXL3 mid-row path and the graph layout qualified first (R4); nothing in R3 assumes them.
 
 ### 9.3 Screening campaign before the full benchmark
 
@@ -271,7 +272,7 @@ The Phase 0 audit listed the last five as blueprint names without a definition; 
 |---|---|---|
 | `engine/src/family/execution_identity.rs` (new) | `BuildIdentity`, `DeviceRef`, `ExecutionProfile`, `ExecutionIdentity`, `ExecutionReceipt`, prepared terms, digests (done in `4cc0cac85a`; `device`, `decisions` and `numerical_digest` are empty until a loaded executor reports them) | free |
 | `engine/src/family/plan_decision.rs` | three enums, six fields, `Default` | free |
-| `engine/src/capability/tuning.rs` | nothing in R1: a `Choice` becomes a `PlanDecision` row only when R5 applies a tuner choice, and that slice adds `Choice.provenance` then | free |
+| `engine/src/capability/tuning.rs` | nothing in R1: a `Choice` becomes a `PlanDecision` row only when R6 applies a tuner choice, and that slice adds `Choice.provenance` then | free |
 | `engine/src/capability/bundle.rs`, `cli.rs` | render the new fields; `preflight.rs` owns the `decisions` column and its stub rows | free |
 | `engine/src/engine/build.rs` | `rustc-env` commit, dirty flag and rustc version (done); the nvcc version is not captured, so `cuda_toolkit` stays `None` | free |
 | `engine/src/kernels/cuda/context.rs`, `native.rs` | driver and runtime version through two new `extern "C"` declarations: deferred, because only a native-cuda build verifies them; until then every version field is `None` | free; CUDA-feature only |
@@ -289,9 +290,9 @@ Tests (host): digest stability and sensitivity per field; rule A4's byte-identit
 
 Gates: `cargo check`, clippy, lib tests and fmt on the touched files through the shared build runner with the scratch target directory; token stream unchanged with the switch on and off.
 
-## 12. R5: measured variant selection through `PlanDecision`
+## 12. R6: measured variant selection through `PlanDecision`
 
-**Geometry dispatch stays where it is.** The shared kernel keeps its geometry dispatch (`attn_decode.geometry` is `source = Verdict` today) and no family gains a second dispatch path for it. R5 changes only which form of one shape class the kernel is asked to run; the kernel takes that form from a decision row and keeps every other dispatch rule.
+**Geometry dispatch stays where it is.** The shared kernel keeps its geometry dispatch (`attn_decode.geometry` is `source = Verdict` today) and no family gains a second dispatch path for it. R6 changes only which form of one shape class the kernel is asked to run; the kernel takes that form from a decision row and keeps every other dispatch rule.
 
 **The decision row.** One `PlanDecision` per decision name and shape class carries the selection:
 
@@ -336,6 +337,6 @@ Gates: `cargo check`, clippy, lib tests and fmt on the touched files through the
 
 **Custody, storage and status.**
 
-- This design changes no engine file. R5's consumer will touch `family/plan_decision.rs`, `capability/tuning.rs` and one new module; the step files stay in the convergence lane's custody.
-- Records and the R5 registry are local artifacts: the lanes' qualification receipts on local disk. Nothing is fetched, and nothing is pushed to the GitHub origin.
+- This design changes no engine file. R6's consumer will touch `family/plan_decision.rs`, `capability/tuning.rs` and one new module; the step files stay in the convergence lane's custody.
+- Records and the R6 registry are local artifacts: the lanes' qualification receipts on local disk. Nothing is fetched, and nothing is pushed to the GitHub origin.
 - Every switch named here (`FIFI_EXECUTION_FINGERPRINT`, `FIFI_KERNEL_VARIANT_SELECTION`) is experimental and default off.
