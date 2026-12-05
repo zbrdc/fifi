@@ -252,6 +252,36 @@ pub(super) async fn send(
     (parts.status, parts.headers, bytes)
 }
 
+/// The `x-fifi-budget` header of a reply that asked for `max_tokens: 3`, read against the
+/// process's fingerprint switch: the plan as admission made it while the switch is on, absent
+/// while it is off. The switch is fixed per process, so a run with each state covers both.
+pub(super) fn assert_budget_header(headers: &HeaderMap, context_limit: u32, prompt_tokens: u32) {
+    use crate::server::budget::BudgetPlan;
+    match crate::family::execution_identity::process_identity() {
+        Some(_) => {
+            let planned = serde_json::to_value(BudgetPlan::new(
+                3,
+                3,
+                "max_tokens",
+                context_limit,
+                prompt_tokens,
+                false,
+            ))
+            .expect("plain data");
+            let json: Value = serde_json::from_str(
+                headers
+                    .get("x-fifi-budget")
+                    .expect("budget header")
+                    .to_str()
+                    .expect("ascii"),
+            )
+            .expect("json header");
+            assert_eq!(json, planned);
+        }
+        None => assert!(headers.get("x-fifi-budget").is_none()),
+    }
+}
+
 pub(super) fn json_of(bytes: &Bytes) -> Value {
     serde_json::from_slice(bytes).expect("json body")
 }

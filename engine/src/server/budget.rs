@@ -3,6 +3,11 @@
 //! request ended. Planned at admission and completed when the request's line is written
 //! (`docs/plans/elastic-adaptive-execution.md`, section 7, E2). The budget fields carry the
 //! continuation harness's receipt names, so the two records join without a translation.
+//!
+//! The plan attaches to the request's log after the prompt-length check: a refusal before it
+//! carries no `fifi_budget`, and a refusal after it carries the planned part with
+//! `termination: error`. The `x-fifi-budget` header carries the planned part on the chat and
+//! completion responses only.
 
 use serde::Serialize;
 
@@ -37,7 +42,10 @@ pub(crate) enum Termination {
     ModelStop,
     /// The cap that bounded the budget was reached.
     BudgetExhausted,
-    /// The context limit, not the request's cap, was reached.
+    /// The context limit, not the request's cap, was reached: a `length` finish under a clamped
+    /// cap. The cap then equals the context's room, and the job's context limit is the entry's
+    /// (`factory::start_engine` gives both one value), so the context ends the job with the cap.
+    /// A cap that equals the room without a clamp ends as `budget_exhausted`.
     ContextExhausted,
     Cancelled,
     Error,
@@ -71,9 +79,6 @@ pub(crate) struct BudgetPlan {
     /// `shared` when thinking is on, else `answer_only`.
     pub(crate) capacity_policy: &'static str,
     pub(crate) expansion_eligibility: ExpansionEligibility,
-    /// The context limit set the effective cap below the requested one.
-    #[serde(skip)]
-    clamped_by_context: bool,
 }
 
 /// The plan and what the request made of it.
@@ -141,8 +146,12 @@ impl BudgetPlan {
                 eligible: blocked_by.is_empty(),
                 blocked_by,
             },
-            clamped_by_context,
         }
+    }
+
+    /// The context limit set the effective cap below the requested one.
+    fn clamped_by_context(&self) -> bool {
+        self.effective_budget < self.requested_budget
     }
 
     /// The receipt when the line is written. `outcome` is the request log's (`ok`, `error`
@@ -157,7 +166,7 @@ impl BudgetPlan {
         let termination = match (outcome, finish_reason) {
             ("error", _) => Termination::Error,
             ("cancelled", _) | (_, None) => Termination::Cancelled,
-            (_, Some(FinishReason::Length)) if self.clamped_by_context => {
+            (_, Some(FinishReason::Length)) if self.clamped_by_context() => {
                 Termination::ContextExhausted
             }
             (_, Some(FinishReason::Length)) => Termination::BudgetExhausted,

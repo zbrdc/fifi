@@ -364,6 +364,29 @@ mod tests {
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
     }
 
+    #[tokio::test]
+    async fn the_reply_and_the_stream_carry_the_planned_budget_while_the_switch_is_on() {
+        let engine = testkit::engine(testkit::script("abcdefgh"));
+        let app = app(&engine, 4_096);
+        let (status, reply, _) = testkit::send(
+            &app,
+            testkit::post_json("/v1/completions", &request(json!({"max_tokens": 3}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, stream, _) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/completions",
+                &request(json!({"max_tokens": 3, "stream": true})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        testkit::assert_budget_header(&reply, 4_096, 2);
+        testkit::assert_budget_header(&stream, 4_096, 2);
+    }
+
     async fn stream(app: &Router, body: &Value) -> (String, Vec<testkit::SseEvent>) {
         let (status, headers, bytes) =
             testkit::send(app, testkit::post_json("/v1/completions", body)).await;
