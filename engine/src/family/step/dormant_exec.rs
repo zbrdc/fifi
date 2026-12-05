@@ -23,6 +23,7 @@ use super::dormant_stage::{
 };
 use super::layout::{AttentionSpec, KV_INT8_G32, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use super::peer_tier::{PeerTierConfig, SharedPeerPool};
+use super::recipe::{Layer, Mixer, Scoring};
 use super::rows::{Cuda, StepIo};
 use super::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
 use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
@@ -3554,6 +3555,60 @@ impl StepPlanSpec {
         self
     }
 
+    /// The one indexer geometry the built layers' sparse visits agree on, or `None` when every
+    /// attention visit is dense. One plan carries one indexer for all its attention slots, so
+    /// visits that mix indexed and dense attention, or that name two geometries, are refused by
+    /// name: a plan must not give a dense visit a pooled key plane, nor guess which of two
+    /// geometries a slot runs.
+    pub(crate) fn indexer_of_layers(layers: &[Layer]) -> Result<Option<QsaIndexerSpec>, EngError> {
+        let mut found: Option<(QsaIndexerSpec, u32)> = None;
+        let (mut dense, mut sparse) = (0usize, 0usize);
+        for layer in layers {
+            let Mixer::Attend { scoring, .. } = &layer.mixer else {
+                continue;
+            };
+            let Scoring::Sparse { indexer, .. } = scoring else {
+                dense += 1;
+                continue;
+            };
+            sparse += 1;
+            let g = indexer.geometry;
+            if g.key_heads != 1 {
+                return Err(EngError::BadRequest(format!(
+                    "the shared step pools one indexer key head; the visit declares {}",
+                    g.key_heads
+                )));
+            }
+            let spec = QsaIndexerSpec::new(g.ratio, g.head_dim)?;
+            match found {
+                None => found = Some((spec, g.heads)),
+                Some((prev, heads)) if prev != spec || heads != g.heads => {
+                    return Err(EngError::BadRequest(
+                        "the visits name two indexer geometries; one plan carries one".to_owned(),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        if sparse > 0 && dense > 0 {
+            return Err(EngError::BadRequest(format!(
+                "the visits mix {sparse} indexer-scored and {dense} dense attention layers; one \
+                 plan carries one indexer"
+            )));
+        }
+        Ok(found.map(|(spec, _)| spec))
+    }
+
+    /// Sets the plan's indexer from the layers it places, so a builder that hands the plan its
+    /// recipe — rather than a hand-set field — still yields the pooled key plane the sparse read
+    /// needs, and only where a visit scores sparsely.
+    pub(crate) fn with_layers_of(mut self, layers: &[Layer]) -> Result<Self, EngError> {
+        if let Some(indexer) = Self::indexer_of_layers(layers)? {
+            self = self.with_indexer(indexer);
+        }
+        Ok(self)
+    }
+
     /// Whether this plan's KV cache is the 8-bit one. An indexer-scored plan is always f16: the
     /// sparse read refuses 8-bit keys and values by name, so the qualification of a dense step
     /// does not carry over to one whose visits are indexed.
@@ -4345,10 +4400,13 @@ mod tests {
         );
 
         // The per-position rate the plan is admitted against must charge the pooled keys too:
-        // one block of `idx_dim` f32 per `ratio` positions, per attention visit.
+        // one block of `idx_dim` f32 per `ratio` positions, per attention visit. Compare two f16
+        // plans: an indexer-scored plan is f16 whatever the dense qualification says, so a plan
+        // that leaves the indexer off would otherwise also charge the 8-bit cache's smaller rows.
         let per_visit = u64::from(indexer.idx_dim) * 4 / u64::from(indexer.ratio);
-        let unindexed = qwen36_plan_spec();
-        let indexed = qwen36_plan_spec().with_indexer(indexer);
+        let mut unindexed = qwen36_plan_spec();
+        unindexed.q8_default_on = false;
+        let indexed = unindexed.clone().with_indexer(indexer);
         assert_eq!(
             unindexed.attend_slots as u64 * per_visit,
             step_bytes_per_position(&indexed).expect("indexed rate")

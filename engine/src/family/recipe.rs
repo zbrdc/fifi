@@ -1570,5 +1570,160 @@ mod tests {
                 read.difference(&stored).collect::<Vec<_>>()
             );
         }
+
+        /// The plan the shared step builds for a model whose visits are indexer-scored takes its
+        /// indexer from those visits. Ten of Qwen4's forty layers score sparsely, so the plan
+        /// carries one pooled key plane per attending visit — not one per layer, and none for the
+        /// thirty DeltaNet visits — and the descriptor's geometry (ratio 4, 128-wide pooled key)
+        /// is what the layout charges.
+        #[test]
+        fn the_qwen4_recipe_sets_the_step_plan_indexer_from_its_sparse_visits() {
+            use crate::family::step::dormant_exec::{StepPlanSpec, step_bytes_per_position};
+            use crate::family::step::layout::QsaIndexerSpec;
+
+            let recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            let map = qwen4_whole(&recipe);
+            let layers = recipe.layers(&map).unwrap();
+            assert_eq!(layers.len(), 40);
+            let (delta, attend) = layers.iter().fold((0, 0), |(d, a), layer| match layer.mixer {
+                Mixer::Delta { .. } => (d + 1, a),
+                Mixer::Attend { .. } => (d, a + 1),
+            });
+            assert_eq!((delta, attend), (30, 10));
+
+            let g = QWEN4_35B_A3B.indexer.expect("the descriptor's indexer");
+            let linear = QWEN4_35B_A3B.linear.expect("DeltaNet geometry");
+            let conv_dim = 2 * linear.key_heads * linear.key_head_dim
+                + linear.value_heads * linear.value_head_dim;
+            let record =
+                (linear.value_heads * linear.key_head_dim * linear.value_head_dim) as usize;
+            let plan = StepPlanSpec::with_geometry(
+                "qwen4",
+                delta,
+                (conv_dim * (linear.conv_kernel - 1)) as usize,
+                record,
+                attend,
+                QWEN4_35B_A3B.heads_q as usize,
+                QWEN4_35B_A3B.heads_kv as usize,
+                QWEN4_35B_A3B.head_dim as usize,
+                false,
+                (64, [11, 11, 10, 0], QWEN4_35B_A3B.rope_theta, 1.0, 262_144),
+            )
+            .with_layers_of(&layers)
+            .expect("the recipe's sparse visits set the plan's indexer");
+            assert_eq!(plan.attend_slots, 10);
+            assert_eq!(plan.delta_slots, 30);
+            assert_eq!(
+                plan.indexer,
+                Some(QsaIndexerSpec::new(g.ratio, g.head_dim).unwrap()),
+                "the plan's indexer is the descriptor's geometry, derived from the visits"
+            );
+
+            // Only the ten attending visits get a pooled key plane, and each carries the geometry.
+            let layout = plan.state_layout(8, false).expect("the plan's state layout");
+            assert_eq!(layout.attention().len(), 10);
+            for visit in layout.attention() {
+                let idx = visit.indexer.expect("every attention visit carries the indexer");
+                assert_eq!((idx.ratio, idx.idx_dim), (g.ratio, g.head_dim));
+            }
+            assert!(
+                layout.recurrent().slots == 30,
+                "the thirty DeltaNet visits keep their recurrent state"
+            );
+
+            // The admission rate charges the pooled keys of the ten visits, and only those: the
+            // same plan without the derivation differs by exactly that block-rounded cost.
+            let dense = StepPlanSpec::with_geometry(
+                "qwen4",
+                delta,
+                (conv_dim * (linear.conv_kernel - 1)) as usize,
+                record,
+                attend,
+                QWEN4_35B_A3B.heads_q as usize,
+                QWEN4_35B_A3B.heads_kv as usize,
+                QWEN4_35B_A3B.head_dim as usize,
+                false,
+                (64, [11, 11, 10, 0], QWEN4_35B_A3B.rope_theta, 1.0, 262_144),
+            );
+            let pooled_per_position = u64::from(g.head_dim) * 4 / u64::from(g.ratio);
+            assert_eq!(
+                u64::from(attend as u32) * pooled_per_position,
+                step_bytes_per_position(&plan).unwrap()
+                    - step_bytes_per_position(&dense).unwrap(),
+                "ten visits, one pooled block per four positions each"
+            );
+        }
+
+        /// A plan whose visits disagree — one dense attention visit among sparse ones, or two
+        /// indexer geometries — is refused by name rather than given a plausible-looking plane.
+        #[test]
+        fn a_step_plan_refuses_visits_that_disagree_about_their_indexer() {
+            use crate::family::step::dormant_exec::StepPlanSpec;
+
+            let recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            let map = qwen4_whole(&recipe);
+            let mut layers = recipe.layers(&map).unwrap();
+            let sparse = layers
+                .iter()
+                .position(|layer| matches!(layer.mixer, Mixer::Attend { .. }))
+                .expect("a sparse visit");
+            let Mixer::Attend { scoring, .. } = &layers[sparse].mixer else {
+                unreachable!()
+            };
+            let Scoring::Sparse { attend, .. } = scoring else {
+                unreachable!()
+            };
+            let Scoring::Rotary { stem, .. } = &**attend else {
+                panic!("the sparse visit attends by rotary over the blocks it selects")
+            };
+            let dense_scoring = Scoring::Rotary {
+                stem: stem.clone(),
+                gate: None,
+                norms: true,
+            };
+
+            // One geometry is fine.
+            assert!(
+                StepPlanSpec::indexer_of_layers(&layers)
+                    .expect("the recipe's visits agree")
+                    .is_some()
+            );
+
+            // Two geometries are refused.
+            let Mixer::Attend { scoring, .. } = &mut layers[sparse].mixer else {
+                unreachable!()
+            };
+            let Scoring::Sparse { indexer, .. } = scoring else {
+                unreachable!()
+            };
+            indexer.geometry.ratio += 1;
+            let error = StepPlanSpec::indexer_of_layers(&layers)
+                .unwrap_err()
+                .describe();
+            assert!(
+                error.contains("two indexer geometries"),
+                "{error}"
+            );
+            let Mixer::Attend { scoring, .. } = &mut layers[sparse].mixer else {
+                unreachable!()
+            };
+            let Scoring::Sparse { indexer, .. } = scoring else {
+                unreachable!()
+            };
+            indexer.geometry.ratio -= 1;
+
+            // A dense attention visit among sparse ones is refused: one plan, one indexer.
+            let Mixer::Attend { scoring, .. } = &mut layers[sparse].mixer else {
+                unreachable!()
+            };
+            *scoring = dense_scoring;
+            let error = StepPlanSpec::indexer_of_layers(&layers)
+                .unwrap_err()
+                .describe();
+            assert!(
+                error.contains("mix 1 indexer-scored and 1 dense"),
+                "{error}"
+            );
+        }
     }
 }

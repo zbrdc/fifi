@@ -279,26 +279,27 @@ impl<'a> LoopStep<'a> {
         )
     }
 
-    pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> u64 {
-        let spec = Self::plan_spec(model);
+    pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> Result<u64, EngError> {
+        let spec = Self::plan_spec(model)?;
         let q8 = Self::default_q8_kv(model);
         let plane_cell_bytes = attend::plane_bytes(2, spec.heads_kv, spec.head_dim, q8)
             .saturating_sub(attend::plane_bytes(1, spec.heads_kv, spec.head_dim, q8));
-        (spec.attend_slots as u64)
+        Ok((spec.attend_slots as u64)
             .saturating_mul(2)
             .saturating_mul(plane_cell_bytes as u64)
-            .max(1)
+            .max(1))
     }
 
-    fn plan_spec(model: &Model) -> StepPlanSpec {
+    fn plan_spec(model: &Model) -> Result<StepPlanSpec, EngError> {
         let (s, r) = (&model.shape, &model.rope);
-        let (_, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let (layers, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
         let q8 = Self::q8_kv_qualified(model);
         let oc = r.original_context;
         let rp = (r.dims, r.sections, r.freq_base, r.factor, oc);
         let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;
         let a = [sl.delta, s.conv_dim() * (s.conv_kernel - 1), rec, sl.attend];
         StepPlanSpec::from_parts(model.family, a, [s.heads_q, s.heads_kv, s.head_dim], q8, rp)
+            .with_layers_of(&layers)
     }
 
     pub(crate) fn configure_dormant_identity(
@@ -314,7 +315,7 @@ impl<'a> LoopStep<'a> {
     /// attention visits.
     #[cfg(test)]
     pub(crate) fn bytes_per_position(model: &Model) -> Result<u64, EngError> {
-        step_bytes_per_position(&Self::plan_spec(model))
+        step_bytes_per_position(&Self::plan_spec(model)?)
     }
 
     /// The executor with the deepest cache the device admits, up to `trained` (or an explicit
@@ -368,7 +369,7 @@ impl<'a> LoopStep<'a> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
         let floor = requested.unwrap_or(trained).min(prefill_rows);
-        let spec = Self::plan_spec(model);
+        let spec = Self::plan_spec(model)?;
         let (rows, funded_sessions, q8, dormant) = plan_step_rows(
             &ctx,
             &spec,
@@ -588,7 +589,7 @@ impl<'a> LoopStep<'a> {
         layers.iter().try_for_each(|layer| {
             layer.check_with_external_routed(&map, dims, Some(attn_dims), external_routed)
         })?;
-        let spec = Self::plan_spec(model);
+        let spec = Self::plan_spec(model)?;
         let (d, a, ff) = (dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
         let (state, dormant) =

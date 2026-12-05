@@ -145,7 +145,7 @@ fn load_card_step(
             used,
             gated_shared: true,
         };
-        let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model);
+        let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
         let store = crate::family::step::expert_store::CompactedExpertStore::from_gguf(
             &ctx,
             Arc::clone(&gguf),
