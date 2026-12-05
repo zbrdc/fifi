@@ -820,6 +820,15 @@ impl CpuForward {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
         self.record_prefill_routes(layer, routes.iter().map(|route| route.selected.as_slice()));
+        // The rows are `self.position` onward; the position moves only when the piece commits.
+        #[cfg(test)]
+        if !self.taps.is_empty() {
+            let base = self.position;
+            for (index, route) in routes.iter().enumerate() {
+                let margin = super::routing_margin(&route.scores, bias, top_k);
+                super::record_routed(layer, base + index, &route.selected, margin);
+            }
+        }
         Ok(routes)
     }
 

@@ -58,6 +58,44 @@ fn route_scores(mut scores: Vec<f32>, bias: &[f32], top_k: usize) -> Result<MoeR
     })
 }
 
+/// One recorded routing of a tapped run: visit, position, selected experts, selection margin.
+#[cfg(test)]
+type Routed = (usize, usize, Vec<usize>, f32);
+
+// Test tooling of the numerical trace: the experts every visit routed for every row, as
+// `(visit, position, selected, margin)` in routing order. A tapped run records; `routed_take`
+// drains.
+#[cfg(test)]
+thread_local! {
+    static ROUTED: std::cell::RefCell<Vec<Routed>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn routed_take() -> Vec<Routed> {
+    ROUTED.with_borrow_mut(std::mem::take)
+}
+
+#[cfg(test)]
+fn record_routed(layer: usize, position: usize, selected: &[usize], margin: f32) {
+    ROUTED.with_borrow_mut(|log| log.push((layer, position, selected.to_vec(), margin)));
+}
+
+/// The gap between the last selected key and the first unselected one; a routing changes when a
+/// perturbation of the keys exceeds it.
+#[cfg(test)]
+fn routing_margin(scores: &[f32], bias: &[f32], count: usize) -> f32 {
+    let mut keys: Vec<f32> = scores
+        .iter()
+        .zip(bias)
+        .map(|(score, bias)| score + bias)
+        .collect();
+    keys.sort_by(|left, right| right.total_cmp(left));
+    keys.get(count.wrapping_sub(1))
+        .zip(keys.get(count))
+        .map_or(f32::INFINITY, |(kept, next)| kept - next)
+}
+
 #[derive(Deserialize)]
 struct CpuConfig {
     eos_token_id: u32,
@@ -2315,6 +2353,11 @@ impl CpuForward {
     ) -> Result<MoeRoute, EngError> {
         let route = route_scores(scores, bias, self.spec.num_experts_per_tok as usize)?;
         self.observe_route(layer, &route.selected);
+        #[cfg(test)]
+        if !self.taps.is_empty() {
+            let margin = routing_margin(&route.scores, bias, route.selected.len());
+            record_routed(layer, self.position, &route.selected, margin);
+        }
         Ok(route)
     }
 

@@ -200,6 +200,21 @@ fn numerical_trace() {
     let output = Path::new(&output);
     write_rows(&output.with_extension("logits"), &rows);
     write_rows(&output.with_extension("residual"), &residual);
+    // The routings as u32: `count`, then `visit position k margin ids...` for each, in routing
+    // order (the margin as f32 bits).
+    let routed = super::routed_take();
+    let mut route_bytes = Vec::new();
+    route_bytes.extend_from_slice(&(routed.len() as u32).to_le_bytes());
+    for (layer, position, selected, margin) in &routed {
+        for value in [layer, position, &selected.len()] {
+            route_bytes.extend_from_slice(&(*value as u32).to_le_bytes());
+        }
+        route_bytes.extend_from_slice(&margin.to_bits().to_le_bytes());
+        for id in selected {
+            route_bytes.extend_from_slice(&(*id as u32).to_le_bytes());
+        }
+    }
+    fs::write(output.with_extension("routes"), route_bytes).unwrap();
     let switches: std::collections::BTreeMap<String, String> = env::vars()
         .filter(|(name, _)| name.starts_with("FIFI_"))
         .collect();
@@ -218,6 +233,7 @@ fn numerical_trace() {
         // final hidden state; `residual_hidden` values per tap.
         "residual_hidden": hidden,
         "residual_taps": visits + 1,
+        "routes": routed.len(),
         "argmax": rows.iter().map(|row| argmax(row)).collect::<Vec<_>>(),
         "fingerprints": fingerprints
             .iter()
@@ -237,10 +253,11 @@ fn numerical_trace() {
     )
     .unwrap();
     eprintln!(
-        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back, {} residual taps of width {hidden}",
+        "numerical trace: mode {mode}, device {device}, {} positions, {visits} visits, {} generated, vocab {vocab}, {} visit rows read back, {} residual taps of width {hidden}, {} routings recorded",
         rows.len(),
         generated.len(),
         visit_rows.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
-        residual.len()
+        residual.len(),
+        routed.len()
     );
 }
