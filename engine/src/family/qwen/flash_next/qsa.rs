@@ -3,6 +3,7 @@
 use crate::EngError;
 use crate::family::math::{dot, expect_len, rms0, rope_half, sigmoid};
 use crate::family::project::Projector;
+use crate::family::step::indexer::{self, IndexerDims};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QsaDims {
@@ -320,55 +321,41 @@ fn kv_row(cache: &[f32], at: usize, len: usize) -> Result<&[f32], EngError> {
         .ok_or_else(|| EngError::BadRequest(format!("qsa cache holds no row at {at}")))
 }
 
-/// The indexer queries of the token at `pos`, one per indexer head: rms0 of the head's slice of
-/// the indexer projection row `ip` with the indexer query norm, then rope at `pos`.
+/// The indexer selection of this step is the shared one (`family::step::indexer`), under this
+/// layer's indexer widths and its attention's rotary rule.
+fn indexer_dims(dims: QsaDims) -> IndexerDims {
+    IndexerDims {
+        heads: dims.idx_heads,
+        head_dim: dims.idx_dim,
+        ratio: dims.ratio,
+        budget: dims.budget,
+        rotary_dim: dims.rotary_dim,
+        theta: dims.theta,
+        eps: dims.eps,
+    }
+}
+
+/// The indexer queries of the token at `pos`, one per indexer head.
 pub(super) fn indexer_queries(
     dims: QsaDims,
     ip: &[f32],
     q_norm: &[f32],
     pos: u32,
 ) -> Result<Vec<Vec<f32>>, EngError> {
-    let idx_dim = dims.idx_dim as usize;
-    let mut queries = Vec::with_capacity(dims.idx_heads as usize);
-    for h in 0..dims.idx_heads as usize {
-        let raw = ip.get(h * idx_dim..(h + 1) * idx_dim).ok_or_else(|| {
-            EngError::BadRequest("qsa indexer projection row is short".to_owned())
-        })?;
-        let mut qi = rms0(raw, q_norm, dims.eps)?;
-        rope_half(&mut qi, dims.rotary_dim as usize, pos, dims.theta)?;
-        queries.push(qi);
-    }
-    Ok(queries)
+    indexer::queries(indexer_dims(dims), ip, q_norm, pos)
 }
 
-/// The indexer key of block `b` from its `ratio` raw indexer keys `raw` (`[r][idx_dim]`, the
-/// block's positions in order): each divided by `ratio` and summed in position order, then rms0
-/// with the indexer key norm and rope at the block's first position.
+/// The indexer key of block `b`.
 pub(super) fn block_key(
     dims: QsaDims,
     raw: &[f32],
     b: usize,
     k_norm: &[f32],
 ) -> Result<Vec<f32>, EngError> {
-    let ratio = dims.ratio as usize;
-    let idx_dim = dims.idx_dim as usize;
-    expect_len(raw, ratio * idx_dim, "qsa block raw keys")?;
-    let mut pool = vec![0.0f32; idx_dim];
-    for r in 0..ratio {
-        for (i, p) in pool.iter_mut().enumerate() {
-            *p += raw[r * idx_dim + i] / ratio as f32;
-        }
-    }
-    let mut pk = rms0(&pool, k_norm, dims.eps)?;
-    let first = b * ratio;
-    let block_pos = u32::try_from(first)
-        .map_err(|_| EngError::BadRequest(format!("qsa block position {first} exceeds u32")))?;
-    rope_half(&mut pk, dims.rotary_dim as usize, block_pos, dims.theta)?;
-    Ok(pk)
+    indexer::block_key(indexer_dims(dims), raw, b, k_norm)
 }
 
-/// The score of every block completed at `pos` (`b < (pos + 1) / ratio`): the f64 sum over the
-/// indexer heads of `max(query . key, 0)`, divided by `sqrt(idx_dim)`.
+/// The score of every block completed at `pos`.
 pub(super) fn block_scores(
     dims: QsaDims,
     queries: &[Vec<f32>],
@@ -376,79 +363,16 @@ pub(super) fn block_scores(
     k_norm: &[f32],
     pos: u32,
 ) -> Result<Vec<f64>, EngError> {
-    let blocks = (pos as usize + 1) / dims.ratio as usize;
-    let mut score = Vec::with_capacity(blocks);
-    for b in 0..blocks {
-        let width = dims.ratio as usize * dims.idx_dim as usize;
-        let raw = ik
-            .get(b * width..(b + 1) * width)
-            .ok_or_else(|| EngError::BadRequest(format!("qsa block {b} is not complete")))?;
-        let pk = block_key(dims, raw, b, k_norm)?;
-        let mut total = 0.0f64;
-        for qi in queries {
-            total += f64::from(dot(qi, &pk)?).max(0.0);
-        }
-        score.push(total / (dims.idx_dim as f64).sqrt());
-    }
-    Ok(score)
+    indexer::block_scores(indexer_dims(dims), queries, ik, k_norm, pos)
 }
 
-/// The positions the token at `pos` attends to: the `budget / ratio` best blocks by `score`
-/// (descending, the lower block first on ties), each as its `ratio` positions in the ranked
-/// order, then the open tail of positions after the last completed block.
+/// The positions the token at `pos` attends to.
 pub(super) fn select_positions(
     dims: QsaDims,
     score: &[f64],
     pos: u32,
 ) -> Result<Vec<usize>, EngError> {
-    let ratio = dims.ratio as usize;
-    let visible = pos as usize + 1;
-    let blocks = visible / ratio;
-    if score.len() != blocks {
-        return Err(EngError::BadRequest(format!(
-            "qsa selection takes {blocks} block scores, got {}",
-            score.len()
-        )));
-    }
-    let tail = blocks * ratio;
-    let take = blocks.min(dims.budget as usize / ratio);
-    let mut order: Vec<usize> = (0..blocks).collect();
-    order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
-    #[cfg(test)]
-    if take > 0 && take < blocks {
-        let last = score[order[take - 1]];
-        let next = score[order[take]];
-        margins::push(pos, (last - next) / last.abs().max(f64::MIN_POSITIVE));
-    }
-    let mut selected = Vec::new();
-    for &block in order.iter().take(take) {
-        for r in 0..ratio {
-            selected.push(block * ratio + r);
-        }
-    }
-    selected.extend(tail..visible);
-    Ok(selected)
-}
-
-/// The relative gap between the last block kept and the first dropped, at each selection that
-/// drops blocks, so a test can tell a selection that the activation rounding of another
-/// implementation may flip from one it cannot.
-#[cfg(test)]
-pub(super) mod margins {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static LOG: RefCell<Vec<(u32, f64)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(in crate::family::qwen::flash_next) fn push(pos: u32, gap: f64) {
-        LOG.with(|log| log.borrow_mut().push((pos, gap)));
-    }
-
-    /// The `(position, gap)` pairs recorded since the last take.
-    pub(in crate::family::qwen::flash_next) fn take() -> Vec<(u32, f64)> {
-        LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
-    }
+    indexer::select_positions(indexer_dims(dims), score, pos)
 }
 
 #[cfg(test)]

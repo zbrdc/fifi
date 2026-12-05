@@ -127,6 +127,7 @@ pub(crate) mod head;
     reason = "portable host recurrent and KV state backing adopted across CPU and hybrid families"
 )]
 pub(crate) mod host_state;
+pub(crate) mod indexer;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(
     dead_code,

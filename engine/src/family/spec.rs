@@ -125,6 +125,57 @@ pub struct DenseMlp {
     pub context_limit: u32,
 }
 
+/// The geometry of an indexer-scored sparse attention's indexer, read from the checkpoint
+/// configuration (`indexer_n_heads`, `indexer_kv_heads`, `indexer_head_dim`,
+/// `indexer_compress_ratio`, `indexer_budget`). The indexer pools the keys of every `ratio`
+/// positions, scores the pools against its `heads` normed and roped queries and keeps the
+/// positions of the best `budget / ratio` pools; a `Qsa` visit then attends over those
+/// positions and the open tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexerGeometry {
+    /// Query heads of the indexer.
+    pub heads: u32,
+    /// Key heads of the indexer. The reference pools one key head; more are refused.
+    pub key_heads: u32,
+    /// Width of one indexer head.
+    pub head_dim: u32,
+    /// Positions per pooled group.
+    pub ratio: u32,
+    /// Positions the selection keeps, at least `ratio`.
+    pub budget: u32,
+}
+
+impl IndexerGeometry {
+    pub(crate) fn validate(&self) -> Result<(), EngError> {
+        for (field, value) in [
+            ("heads", self.heads),
+            ("key heads", self.key_heads),
+            ("head dimension", self.head_dim),
+            ("pool ratio", self.ratio),
+            ("budget", self.budget),
+        ] {
+            if value == 0 {
+                return Err(EngError::Checkpoint(format!(
+                    "indexer {field} must exceed zero"
+                )));
+            }
+        }
+        if self.key_heads != 1 {
+            return Err(EngError::Checkpoint(format!(
+                "indexer key heads {}: the reference pools one key head",
+                self.key_heads
+            )));
+        }
+        if self.budget < self.ratio {
+            return Err(EngError::Checkpoint(format!(
+                "indexer budget {} is below the pool ratio {}",
+                self.budget, self.ratio
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FamilySpec {
     pub name: &'static str,
@@ -173,6 +224,9 @@ pub struct FamilySpec {
     /// Required when any layer uses `AttentionKind::DeltaNet`.
     pub linear: Option<LinearAttention>,
     pub hyper: Option<HyperConnection>,
+    /// The geometry of the indexer of `AttentionKind::Qsa` layers when the family fixes it
+    /// here; `None` for a family that reads it from its checkpoint.
+    pub indexer: Option<IndexerGeometry>,
 }
 
 impl FamilySpec {
@@ -327,6 +381,7 @@ pub const QWEN3_6_35B_A3B: FamilySpec = FamilySpec {
         conv_kernel: 4,
     }),
     hyper: None,
+    indexer: None,
 };
 
 const fn dense_27b_attention() -> [AttentionKind; 64] {
@@ -387,6 +442,7 @@ pub const QWEN3_8_27B_DENSE: FamilySpec = FamilySpec {
         conv_kernel: 4,
     }),
     hyper: None,
+    indexer: None,
 };
 
 /// The twelve QSA (sparse full-attention) layers sit at indices 3, 7, ..., 47.
@@ -486,6 +542,7 @@ pub const QWEN3_8_FLASH_NEXT: FamilySpec = FamilySpec {
         branches: 4,
         rank: 320,
     }),
+    indexer: None,
 };
 
 pub fn qwen3_8_flash_next() -> FamilySpec {
@@ -551,6 +608,13 @@ pub const QWEN4_35B_A3B: FamilySpec = FamilySpec {
     hyper: Some(HyperConnection {
         branches: 4,
         rank: 256,
+    }),
+    indexer: Some(IndexerGeometry {
+        heads: 4,
+        key_heads: 1,
+        head_dim: 128,
+        ratio: 4,
+        budget: 2048,
     }),
 };
 
@@ -656,6 +720,7 @@ pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     kv_shared_layers: 18,
     linear: None,
     hyper: None,
+    indexer: None,
 };
 
 /// Google's Gemma 4 31B-it text stack. The fifty sliding layers have sixteen KV
@@ -696,6 +761,7 @@ pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
     kv_shared_layers: 0,
     linear: None,
     hyper: None,
+    indexer: None,
 };
 
 const MINICPM5_LAYERS: [AttentionKind; 28] = [AttentionKind::Full; 28];
@@ -796,6 +862,26 @@ mod tests {
                 n("linear_conv_kernel_dim")
             )
         );
+        let indexer = spec.indexer.expect("the QSA indexer");
+        assert_eq!(
+            (
+                indexer.heads,
+                indexer.key_heads,
+                indexer.head_dim,
+                indexer.ratio,
+                indexer.budget
+            ),
+            (
+                n("indexer_n_heads"),
+                n("indexer_kv_heads"),
+                n("indexer_head_dim"),
+                n("indexer_compress_ratio"),
+                n("indexer_budget")
+            )
+        );
+        indexer
+            .validate()
+            .expect("the pinned indexer geometry validates");
         // The descriptor's attention table is the configuration's `layer_types`: a QSA layer
         // where the file says full attention, DeltaNet where it says linear attention.
         let full: Vec<bool> = text["layer_types"]
@@ -1055,6 +1141,7 @@ mod tests {
             kv_shared_layers,
             linear: None,
             hyper: None,
+            indexer: None,
         }
     }
 

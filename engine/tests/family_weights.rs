@@ -117,6 +117,7 @@ const TINY: FamilySpec = FamilySpec {
         conv_kernel: 4,
     }),
     hyper: None,
+    indexer: None,
 };
 
 fn load_index(shard: &str, index: &'static [u8], data: &'static [u8]) -> IndexedWeights {
@@ -691,6 +692,7 @@ const RATIO: FamilySpec = FamilySpec {
     kv_shared_layers: 0,
     linear: Some(RATIO_LINEAR),
     hyper: None,
+    indexer: None,
 };
 
 fn ratio_plan() -> WeightPlan {

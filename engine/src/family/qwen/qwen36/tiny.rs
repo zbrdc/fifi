@@ -60,6 +60,7 @@ const fn model(
             conv_kernel: 4,
         }),
         hyper: None,
+        indexer: None,
     }
 }
 

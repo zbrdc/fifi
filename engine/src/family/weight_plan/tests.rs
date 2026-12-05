@@ -43,6 +43,7 @@ static SPEC: FamilySpec = FamilySpec {
     kv_shared_layers: 0,
     linear: None,
     hyper: None,
+    indexer: None,
 };
 
 const INT4: ModuleQuantization = ModuleQuantization::Quantized(QuantizationSpec {

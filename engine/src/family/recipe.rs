@@ -25,13 +25,16 @@
 //! This module is pure data and checks: no card types, so the rules are tested on the host.
 
 use crate::EngError;
-use crate::family::spec::{Act, AttentionKind, FamilySpec, HyperConnection, Router};
+use crate::family::spec::{
+    Act, AttentionKind, FamilySpec, HyperConnection, IndexerGeometry, Router,
+};
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 use crate::family::step::{
     delta::{DeltaNames, RuleNames},
+    indexer::{Indexer, IndexerNames},
     moe,
     recipe::{Forward, Layer, Mixer, Scoring, Site as StepSite},
 };
@@ -106,6 +109,9 @@ pub(crate) struct Recipe {
     pub(crate) hidden: u32,
     pub(crate) vocab: u32,
     pub(crate) residual: Residual,
+    /// The geometry of the indexer of `Qsa` visits when the family fixes it in its spec;
+    /// `None` for a family that reads it from its checkpoint, or when no visit mixes by Qsa.
+    pub(crate) indexer: Option<IndexerGeometry>,
     pub(crate) input: InputRows,
     pub(crate) visits: Vec<Visit>,
     pub(crate) head: Head,
@@ -161,6 +167,7 @@ impl Recipe {
             hidden: spec.hidden,
             vocab: spec.vocab,
             residual: spec.hyper.map_or(Residual::Plain, Residual::Hyper),
+            indexer: spec.indexer,
             input: InputRows::None,
             visits,
             head: Head {
@@ -305,6 +312,9 @@ impl Recipe {
                 "a hyper-connected stream needs 2 or more branches, got {}",
                 hyper.branches
             )));
+        }
+        if let Some(indexer) = &self.indexer {
+            indexer.validate()?;
         }
         Ok(())
     }
@@ -568,9 +578,10 @@ impl Recipe {
     /// stays the map's and the step reads names. A file that fuses the delta rule's inputs, or a
     /// site's down and inject matrices, names the fused tensor twice. Refuses by stored layer
     /// and role the first tensor the map lacks, and what the step does not place from a recipe:
-    /// a `Sliding` or `Qsa` visit (the indexer waits for the sparse scoring), n-gram input rows,
-    /// a visit without a feed-forward, and a router that does not renormalize or has no shared
-    /// expert. The state slots are [`Self::stateful_visits`], delta and attention counted apart.
+    /// a `Sliding` visit, a `Qsa` visit without an indexer ([`FamilySpec::indexer`]), n-gram
+    /// input rows, a visit without a feed-forward, and a router that does not renormalize or
+    /// has no shared expert. The state slots are [`Self::stateful_visits`], delta and attention
+    /// counted apart.
     #[allow(
         dead_code,
         reason = "a model opens from a recipe in a later slice; its tests call it until then"
@@ -580,6 +591,33 @@ impl Recipe {
             return Err(refuse(format!(
                 "n-gram rows after stored layer {layer}: the step has no input rows yet"
             )));
+        }
+        // The rotary scoring names a block's tensors from its stem, so the map's names must be
+        // that block's.
+        fn rotary(map: &dyn WeightMap, stored: u32) -> Result<Scoring, EngError> {
+            let name = |role: Role| {
+                map.layer(stored, role)
+                    .ok_or_else(|| refuse(format!("stored layer {stored} has no {role:?}")))
+            };
+            let stem = name(Role::QProj)?
+                .strip_suffix(".attn_q.weight")
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "stored layer {stored} names its queries outside a block"
+                    ))
+                })?
+                .to_owned();
+            let scoring = Scoring::Rotary { stem };
+            let named = ATTENTION
+                .iter()
+                .map(|role| name(*role))
+                .collect::<Result<Vec<_>, _>>()?;
+            if scoring.tensors() != named {
+                return Err(refuse(format!(
+                    "stored layer {stored} names its attention outside the step's block convention"
+                )));
+            }
+            Ok(scoring)
         }
         let (mut delta, mut attend) = (0, 0);
         self.visits
@@ -636,19 +674,36 @@ impl Recipe {
                         }
                     }
                     AttentionKind::Full => {
-                        // The rotary scoring names a block's tensors from its stem, so the
-                        // map's names must be that block's.
-                        let stem = name(Role::QProj)?
-                            .strip_suffix(".attn_q.weight")
-                            .ok_or_else(|| {
-                                refuse(format!(
-                                    "stored layer {stored} names its queries outside a block"
-                                ))
-                            })?
-                            .to_owned();
-                        let scoring = Scoring::Rotary { stem };
+                        let scoring = rotary(map, stored)?;
+                        let slot = attend;
+                        attend += 1;
+                        Mixer::Attend { scoring, slot }
+                    }
+                    AttentionKind::Qsa => {
+                        // The sparse visit is the rotary scoring over the positions its
+                        // indexer selects.
+                        let geometry = self.indexer.ok_or_else(|| {
+                            refuse(format!(
+                                "stored layer {stored} mixes by Qsa but the recipe declares no indexer"
+                            ))
+                        })?;
+                        let attention = rotary(map, stored)?;
+                        let indexer = Indexer {
+                            names: IndexerNames {
+                                query: name(Role::IndexProj)?,
+                                key: name(Role::IndexKey)?,
+                                q_norm: name(Role::IndexQNorm)?,
+                                k_norm: name(Role::IndexKNorm)?,
+                            },
+                            geometry,
+                        };
+                        let scoring = Scoring::Sparse {
+                            attend: Box::new(attention),
+                            indexer: Box::new(indexer),
+                        };
                         let named = ATTENTION
                             .iter()
+                            .chain(INDEXER.iter())
                             .map(|role| name(*role))
                             .collect::<Result<Vec<_>, _>>()?;
                         if scoring.tensors() != named {
@@ -660,10 +715,9 @@ impl Recipe {
                         attend += 1;
                         Mixer::Attend { scoring, slot }
                     }
-                    AttentionKind::Sliding | AttentionKind::Qsa => {
+                    AttentionKind::Sliding => {
                         return Err(refuse(format!(
-                            "stored layer {stored} mixes by {:?}, which the step does not place from a recipe yet",
-                            visit.mixer
+                            "stored layer {stored} mixes by Sliding, which the step does not place from a recipe yet"
                         )));
                     }
                 };
@@ -1008,6 +1062,7 @@ mod tests {
         use crate::family::gguf_model::Inventory;
         use crate::family::qwen::qwen36::recipe_map::Qwen36GgufMap;
         use crate::family::qwen::recipe::{Blocks, every_nth_attends, layers as specialist};
+        use std::collections::BTreeSet;
 
         fn mixer(layer: &Layer) -> (&'static str, usize) {
             match &layer.mixer {
@@ -1063,20 +1118,9 @@ mod tests {
             }
         }
 
-        /// The tensors of a Qwen4 DeltaNet visit of stored layer 0: as the published file
-        /// stores them (the delta inputs fused, down and inject one matrix) or apart.
-        /// The map of one stored DeltaNet layer of Qwen4 in either layout.
-        fn qwen4_layer(apart: bool, stored: u32) -> Named {
-            let (qkv, gate, beta, alpha) = if apart {
-                ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha")
-            } else {
-                (
-                    "attn_qkv_gate",
-                    "attn_qkv_gate",
-                    "ssm_beta_alpha",
-                    "ssm_beta_alpha",
-                )
-            };
+        /// The hyper-connection site names of a stored layer: the published file's fused
+        /// layout names down and inject one matrix, the apart layout two.
+        fn qwen4_site(stored: u32, apart: bool) -> Vec<(u32, Role, String)> {
             let (down, inject) = if apart {
                 ("down", "inject")
             } else {
@@ -1097,17 +1141,32 @@ mod tests {
                     ));
                 }
             }
-            names.extend(
-                [
-                    (Role::DeltaQkv, qkv),
-                    (Role::DeltaGate, gate),
-                    (Role::DeltaBeta, beta),
-                    (Role::DeltaAlpha, alpha),
-                    (Role::DeltaOut, "ssm_out"),
-                    (Role::DeltaConv, "ssm_conv1d"),
-                ]
-                .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight"))),
-            );
+            names
+        }
+
+        /// The DeltaNet tensors of a stored layer: the delta inputs fused with their gates, or
+        /// apart.
+        fn qwen4_delta(stored: u32, apart: bool) -> Vec<(u32, Role, String)> {
+            let (qkv, gate, beta, alpha) = if apart {
+                ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha")
+            } else {
+                (
+                    "attn_qkv_gate",
+                    "attn_qkv_gate",
+                    "ssm_beta_alpha",
+                    "ssm_beta_alpha",
+                )
+            };
+            let mut names: Vec<_> = [
+                (Role::DeltaQkv, qkv),
+                (Role::DeltaGate, gate),
+                (Role::DeltaBeta, beta),
+                (Role::DeltaAlpha, alpha),
+                (Role::DeltaOut, "ssm_out"),
+                (Role::DeltaConv, "ssm_conv1d"),
+            ]
+            .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight")))
+            .into();
             names.push((stored, Role::DeltaDecay, format!("blk.{stored}.ssm_a")));
             names.extend(
                 [
@@ -1116,19 +1175,31 @@ mod tests {
                 ]
                 .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}"))),
             );
-            names.extend(
-                [
-                    (Role::Router, "ffn_gate_inp"),
-                    (Role::SharedRouterGate, "ffn_gate_inp_shexp"),
-                    (Role::ExpertGate, "ffn_gate_exps"),
-                    (Role::ExpertUp, "ffn_up_exps"),
-                    (Role::ExpertDown, "ffn_down_exps"),
-                    (Role::SharedGate, "ffn_gate_shexp"),
-                    (Role::SharedUp, "ffn_up_shexp"),
-                    (Role::SharedDown, "ffn_down_shexp"),
-                ]
-                .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight"))),
-            );
+            names
+        }
+
+        /// The router, its side, the expert stacks and the shared expert of a stored layer.
+        fn qwen4_moe(stored: u32) -> Vec<(u32, Role, String)> {
+            [
+                (Role::Router, "ffn_gate_inp"),
+                (Role::SharedRouterGate, "ffn_gate_inp_shexp"),
+                (Role::ExpertGate, "ffn_gate_exps"),
+                (Role::ExpertUp, "ffn_up_exps"),
+                (Role::ExpertDown, "ffn_down_exps"),
+                (Role::SharedGate, "ffn_gate_shexp"),
+                (Role::SharedUp, "ffn_up_shexp"),
+                (Role::SharedDown, "ffn_down_shexp"),
+            ]
+            .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight")))
+            .into()
+        }
+
+        /// The map of one stored DeltaNet layer of Qwen4 in either layout, as the published
+        /// file stores it.
+        fn qwen4_layer(apart: bool, stored: u32) -> Named {
+            let mut names = qwen4_site(stored, apart);
+            names.extend(qwen4_delta(stored, apart));
+            names.extend(qwen4_moe(stored));
             Named(names)
         }
 
@@ -1206,7 +1277,24 @@ mod tests {
                     .collect(),
             );
             let error = format!("{:?}", recipe.layers(&four_visits).err().unwrap());
-            assert!(error.contains("stored layer 3 mixes by Qsa"), "{error}");
+            assert!(error.contains("stored layer 3 has no QProj"), "{error}");
+            // A Qsa visit without an indexer geometry is refused where it is placed, once
+            // the walk reaches it: layers 0 to 2 in full, layer 3 with every name it has.
+            let mut bare = QWEN4_35B_A3B;
+            bare.indexer = None;
+            let mut bare = Recipe::from_spec(&bare).unwrap();
+            bare.visits.truncate(4);
+            let named = Named(
+                (0u32..3)
+                    .flat_map(|stored| qwen4_layer(false, stored).0)
+                    .chain(qwen4_sparse(3).0)
+                    .collect(),
+            );
+            let error = format!("{:?}", bare.layers(&named).err().unwrap());
+            assert!(
+                error.contains("stored layer 3 mixes by Qsa but the recipe declares no indexer"),
+                "{error}"
+            );
             let error = format!(
                 "{:?}",
                 recipe
@@ -1230,6 +1318,238 @@ mod tests {
             assert!(
                 error.contains("stored layer 0 has no Hyper(Mixer, Up)"),
                 "{error}"
+            );
+        }
+
+        /// A stored layer that attends: its site names, its router and experts, and the
+        /// attention and indexer names the published file gives it, with no DeltaNet tensor.
+        fn qwen4_sparse(stored: u32) -> Named {
+            let mut map = Named(qwen4_site(stored, false));
+            map.0.extend(qwen4_moe(stored));
+            let names = [
+                (Role::QProj, "attn_q"),
+                (Role::KProj, "attn_k"),
+                (Role::VProj, "attn_v"),
+                (Role::OProj, "attn_output"),
+                (Role::QNorm, "attn_q_norm"),
+                (Role::KNorm, "attn_k_norm"),
+                (Role::IndexProj, "indexer.q_proj"),
+                (Role::IndexKey, "indexer.k_proj"),
+                (Role::IndexQNorm, "indexer.q_norm"),
+                (Role::IndexKNorm, "indexer.k_norm"),
+            ];
+            map.0.extend(
+                names
+                    .into_iter()
+                    .map(|(role, tensor)| (stored, role, format!("blk.{stored}.{tensor}.weight"))),
+            );
+            map
+        }
+
+        #[test]
+        fn a_qwen4_sparse_visit_builds_over_the_indexer() {
+            let mut recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            recipe.visits.truncate(4);
+            let four_visits = Named(
+                (0u32..3)
+                    .flat_map(|stored| qwen4_layer(false, stored).0)
+                    .chain(qwen4_sparse(3).0)
+                    .collect(),
+            );
+            let layers = recipe.layers(&four_visits).unwrap();
+            assert_eq!(layers.len(), 4);
+            let Mixer::Attend { scoring, slot } = &layers[3].mixer else {
+                panic!("a Qsa visit attends");
+            };
+            assert_eq!(*slot, 0);
+            let Scoring::Sparse { attend, indexer } = scoring else {
+                panic!("an indexer-scored scoring");
+            };
+            assert!(matches!(**attend, Scoring::Rotary { ref stem } if stem == "blk.3"));
+            assert_eq!(indexer.geometry, QWEN4_35B_A3B.indexer.unwrap());
+            assert_eq!(
+                indexer.tensors(),
+                [
+                    "blk.3.indexer.q_proj.weight",
+                    "blk.3.indexer.k_proj.weight",
+                    "blk.3.indexer.q_norm.weight",
+                    "blk.3.indexer.k_norm.weight",
+                ]
+            );
+            // The scoring's tensors are the attention's, then the indexer's, and the layer
+            // reads them in that order.
+            let scoring_tensors = scoring.tensors();
+            assert_eq!(scoring_tensors.len(), ATTENTION.len() + INDEXER.len());
+            assert_eq!(scoring_tensors[ATTENTION.len()..], indexer.tensors());
+            let tensors = layers[3].tensors();
+            assert!(
+                tensors
+                    .windows(scoring_tensors.len())
+                    .any(|window| window == scoring_tensors),
+                "the layer reads the scoring's tensors in the order a load takes them"
+            );
+        }
+
+        /// The published file's tensors: shards 2 and 3 of `ggml-org/Qwen4-35B-A3B-GGUF` as
+        /// the S4c package read them, every name of every layer.
+        fn published() -> BTreeSet<String> {
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../tests/fixtures/qwen4_35b_a3b_gguf_tensors.json"
+            ))
+            .expect("the fixture");
+            fixture["tensors"]
+                .as_array()
+                .expect("tensors")
+                .iter()
+                .map(|tensor| tensor[0].as_str().expect("a name").to_owned())
+                .collect()
+        }
+
+        /// The published layer names and the published globals.
+        struct Published {
+            layers: Named,
+            globals: [(Global, &'static str); 6],
+        }
+
+        impl WeightMap for Published {
+            fn layer(&self, layer: u32, role: Role) -> Option<String> {
+                self.layers.layer(layer, role)
+            }
+            fn global(&self, role: Global) -> Option<String> {
+                self.globals
+                    .iter()
+                    .find(|(wanted, _)| *wanted == role)
+                    .map(|(_, name)| format!("{name}.weight"))
+            }
+            fn storage(&self, _: u32, _: Role) -> Option<GgufType> {
+                None
+            }
+        }
+
+        /// Every stored layer of Qwen4 as the published file names it, the fused layout: the
+        /// DeltaNet visits as `qwen4_layer` writes them, the visits that attend as `qwen4_sparse`
+        /// does, the n-gram block of stored layer 1, and the file's six globals.
+        fn qwen4_whole(recipe: &Recipe) -> Published {
+            let mut names: Vec<_> = recipe
+                .visits
+                .iter()
+                .flat_map(|visit| match visit.mixer {
+                    AttentionKind::DeltaNet => qwen4_layer(false, visit.stored).0,
+                    AttentionKind::Qsa => qwen4_sparse(visit.stored).0,
+                    other => panic!("stored layer {}: {other:?}", visit.stored),
+                })
+                .collect();
+            names.extend(
+                [
+                    (Role::PleKey, "ple_key"),
+                    (Role::PleValue, "ple_value"),
+                    (Role::PleNormKey, "ple_norm_key"),
+                    (Role::PleNormQuery, "ple_norm_query"),
+                    (Role::PleNormConv, "ple_norm_conv"),
+                    (Role::PleConv, "ple_conv1d"),
+                ]
+                .map(|(role, tensor)| (1, role, format!("blk.1.{tensor}.weight"))),
+            );
+            Published {
+                layers: Named(names),
+                globals: [
+                    (Global::Embedding, "token_embd"),
+                    (Global::Head, "output"),
+                    (Global::HeadSite(SiteTensor::Norm), "output_hc_norm"),
+                    (Global::HeadSite(SiteTensor::Down), "output_hc_down"),
+                    (Global::HeadSite(SiteTensor::Up), "output_hc_up"),
+                    (Global::NgramTable, "per_layer_token_embd"),
+                ],
+            }
+        }
+
+        /// The whole Qwen4 recipe builds over the published file: forty visits, thirty that mix
+        /// by DeltaNet and ten by indexer-scored full attention, every tensor the recipe names is
+        /// one the file stores, and every tensor the file stores in a layer is one the recipe
+        /// reads, the n-gram block of stored layer 1 apart (the step places it in a later slice;
+        /// `check_map` names it). The routing is the file's: the layers whose names include an
+        /// indexer are the visits that attend.
+        #[test]
+        fn the_whole_qwen4_recipe_builds_over_the_published_file() {
+            let recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            let map = qwen4_whole(&recipe);
+            let published = published();
+            let named: BTreeSet<String> = map
+                .layers
+                .0
+                .iter()
+                .map(|(_, _, name)| name.clone())
+                .collect();
+            assert!(
+                named.is_subset(&published),
+                "not in the published file: {:?}",
+                named.difference(&published).collect::<Vec<_>>()
+            );
+            recipe
+                .clone()
+                .with_ngram_rows(1)
+                .unwrap()
+                .check_map(&map)
+                .expect("the published file names every role of the recipe");
+            let layers = recipe.layers(&map).unwrap();
+            assert_eq!(layers.len(), 40);
+            let (mut delta, mut attend) = (0, 0);
+            let mut read: BTreeSet<String> = BTreeSet::new();
+            for (visit, layer) in recipe.visits.iter().zip(&layers) {
+                read.extend(layer.tensors());
+                match &layer.mixer {
+                    Mixer::Delta { slot, .. } => {
+                        assert_eq!(*slot, delta, "stored layer {}", visit.stored);
+                        delta += 1;
+                    }
+                    Mixer::Attend { slot, scoring } => {
+                        assert_eq!(*slot, attend, "stored layer {}", visit.stored);
+                        attend += 1;
+                        let Scoring::Sparse { attend, indexer } = scoring else {
+                            panic!("stored layer {} attends by the indexer", visit.stored);
+                        };
+                        assert!(
+                            matches!(&**attend, Scoring::Rotary { stem } if *stem == format!("blk.{}", visit.stored)),
+                            "stored layer {}",
+                            visit.stored
+                        );
+                        assert_eq!(indexer.geometry, QWEN4_35B_A3B.indexer.unwrap());
+                    }
+                }
+            }
+            assert_eq!((delta, attend), (30, 10));
+            let indexered: BTreeSet<u32> = published
+                .iter()
+                .filter(|name| name.ends_with(".indexer.q_proj.weight"))
+                .filter_map(|name| name.split('.').nth(1).and_then(|n| n.parse().ok()))
+                .collect();
+            let attending: BTreeSet<u32> = recipe
+                .visits
+                .iter()
+                .filter(|visit| matches!(visit.mixer, AttentionKind::Qsa))
+                .map(|visit| visit.stored)
+                .collect();
+            assert_eq!(indexered, attending, "the file's routing is the recipe's");
+            let stored: BTreeSet<String> = published
+                .iter()
+                .filter(|name| name.starts_with("blk."))
+                .cloned()
+                .collect();
+            let ngram: BTreeSet<String> = stored
+                .iter()
+                .filter(|name| name.starts_with("blk.1.ple_"))
+                .cloned()
+                .collect();
+            assert_eq!(ngram.len(), 6);
+            assert_eq!(
+                stored.difference(&read).cloned().collect::<BTreeSet<_>>(),
+                ngram,
+                "every published tensor of a layer is read, the n-gram block apart"
+            );
+            assert!(
+                read.is_subset(&stored),
+                "read but not published: {:?}",
+                read.difference(&stored).collect::<Vec<_>>()
             );
         }
     }

@@ -484,6 +484,7 @@ mod tests {
             conv_kernel: 4,
         }),
         hyper: None,
+        indexer: None,
     };
 
     fn config_json() -> Value {

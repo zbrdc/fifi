@@ -442,6 +442,7 @@ mod tests {
             conv_kernel: 4,
         }),
         hyper: None,
+        indexer: None,
     };
 
     fn assignment(keys: &[&str]) -> Result<TierAssignment, EngError> {
@@ -720,6 +721,7 @@ mod tests {
             kv_shared_layers: 0,
             linear: None,
             hyper: None,
+            indexer: None,
         };
         let error = TierAssignment::from_keys(&[], &BROKEN).unwrap_err();
         let EngError::Checkpoint(message) = error else {

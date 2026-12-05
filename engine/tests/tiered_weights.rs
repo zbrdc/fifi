@@ -44,6 +44,7 @@ static SPEC: FamilySpec = FamilySpec {
     kv_shared_layers: 0,
     linear: None,
     hyper: None,
+    indexer: None,
 };
 
 const CONFIG: &str = r#"{"quantization":{"mode":"affine","bits":4,"group_size":64}}"#;

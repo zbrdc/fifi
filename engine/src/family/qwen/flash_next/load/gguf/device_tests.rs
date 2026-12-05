@@ -112,14 +112,14 @@ fn agreement(small: &Small, layers: usize, tokens: &[u32]) -> Agreement {
     ));
     let mut driver = driver_of(small, tokens.len() + 8);
     let reference = host::HostModel::load(model, layers).expect("host layers");
-    crate::family::qwen::flash_next::qsa::margins::take();
+    crate::family::step::indexer::margins::take();
     let want = host::run(model, &reference, tokens, 2).expect("host forward");
     // A selection whose last kept block leads the first dropped one by less than twice the
     // bound's relative error can flip under the device's activation rounding; a flip changes
     // the attended positions, so the position is not a test of the arithmetic.
     let flip_gap = 2.0 * f64::from(bound(layers, 1.0));
     let mut sensitive = std::collections::BTreeSet::new();
-    for (pos, gap) in crate::family::qwen::flash_next::qsa::margins::take() {
+    for (pos, gap) in crate::family::step::indexer::margins::take() {
         if gap < flip_gap {
             sensitive.insert(pos as usize);
         }

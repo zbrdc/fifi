@@ -64,6 +64,17 @@ impl Scoring {
             #[cfg(feature = "native-cuda")]
             (Self::Latent(names), _) => names.check(map),
             (Self::Relative, _) => Ok(()),
+            (Self::Sparse { attend, indexer }, dims) => {
+                attend.check(map, dims)?;
+                for name in indexer.tensors() {
+                    if name.ends_with("_norm.weight") {
+                        map.raw(&name)?;
+                    } else {
+                        map.native(&name)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 

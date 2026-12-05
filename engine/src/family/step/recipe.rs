@@ -229,6 +229,11 @@ pub(crate) enum Scoring {
     /// Relative-position attention over K/V rings with learned distance bias, sinks, output
     /// gate and K/V/output short convolutions.
     Relative,
+    /// Indexer-scored sparse attention: `attend` over the positions its indexer selects.
+    Sparse {
+        attend: Box<Scoring>,
+        indexer: Box<super::indexer::Indexer>,
+    },
     /// Full attention under per-head query and key norms and a model's own rotary rule: the
     /// projections and the head norms of block `stem`, an optional divisor mask of the rotary
     /// frequencies (`rope_table`). `shared_values`: the layer has no value projection and reads
@@ -252,6 +257,11 @@ impl Scoring {
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
+            Self::Sparse { attend, indexer } => attend
+                .tensors()
+                .into_iter()
+                .chain(indexer.tensors())
+                .collect(),
             #[cfg(feature = "native-cuda")]
             Self::QkNorm {
                 stem,
@@ -278,6 +288,11 @@ impl Scoring {
                 .map(str::to_owned)
                 .collect(),
             Self::Relative => Vec::new(),
+            Self::Sparse { attend, indexer } => attend
+                .dense_tensors()
+                .into_iter()
+                .chain(indexer.dense_tensors())
+                .collect(),
             #[cfg(feature = "native-cuda")]
             Self::QkNorm {
                 stem,
@@ -1032,6 +1047,11 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                     attend::Scoring::QkNorm { .. } => m.qknorm(visit, *slot, n, p0)?,
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
+                    attend::Scoring::Sparse { .. } => {
+                        return Err(EngError::BadRequest(format!(
+                            "visit {visit} mixes by an indexer-scored attention, which the step does not run yet"
+                        )));
+                    }
                 },
             },
             Half::Forward => match &layer.forward {
