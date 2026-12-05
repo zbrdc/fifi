@@ -3842,7 +3842,7 @@ fn a_spell_check_dictionary_never_changes_what_is_rendered_or_encoded() {
     let issues = checked
         .spell_check()
         .expect("checker")
-        .issues("hello wrold");
+        .issues("hello wrold", true);
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].word, "wrold");
     assert_eq!(issues[0].suggestions, vec!["world".to_string()]);

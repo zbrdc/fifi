@@ -199,13 +199,28 @@ pub(crate) async fn spell_check(
 ) -> Result<Json<Value>, ServerError> {
     let object = json_object(&read_body(body).await?)?;
     let source = encode_source(&object)?;
+    // `suggestions: false` reports detection only: a lookup per word, where a
+    // suggestion search costs about 15 ms per unknown word on en_US.
+    let want_suggestions = match object.get("suggestions") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(bad("suggestions must be a boolean")),
+    };
     let entry = entry_of(&state, &object)?;
-    if entry.bundle.spell_check().is_none() {
+    let Some(checker) = entry.bundle.spell_check() else {
         return Err(bad(format!(
             "engine {} has no spell_check dictionary",
             entry.id
         )));
-    }
+    };
+    // Provenance: which dictionary produced the suggestions, so a client can
+    // record it next to a decision it made on them.
+    let dictionary = checker.dictionary().display().to_string();
+    let dictionary_sha256: String = checker
+        .dictionary_sha256()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let bundle = Arc::clone(&entry.bundle);
     let issues = blocking(move || {
         // Checked above: the engine has a dictionary.
@@ -227,7 +242,7 @@ pub(crate) async fn spell_check(
         };
         Ok(match source {
             Source::Text(text) => checker
-                .issues(&text)
+                .issues(&text, want_suggestions)
                 .into_iter()
                 .map(|found| issue(None, found))
                 .collect::<Vec<_>>(),
@@ -245,7 +260,7 @@ pub(crate) async fn spell_check(
                 })
                 .flat_map(|(index, content)| {
                     checker
-                        .issues(content)
+                        .issues(content, want_suggestions)
                         .into_iter()
                         .map(move |found| issue(Some(index), found))
                 })
@@ -253,8 +268,14 @@ pub(crate) async fn spell_check(
         })
     })
     .await?;
+    let count = issues.len();
     log_served(&state, &entry, 0, "/v1/spell-check");
-    Ok(Json(json!({ "issues": issues })))
+    Ok(Json(json!({
+        "dictionary": dictionary,
+        "dictionary_sha256": dictionary_sha256,
+        "count": count,
+        "issues": issues,
+    })))
 }
 
 #[cfg(test)]
@@ -267,6 +288,7 @@ mod tests {
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
     const PROMPT_OF_HI: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
@@ -792,38 +814,46 @@ mod tests {
 
     /// A router whose one engine carries a spell-check dictionary
     /// (`hello`, `world`, `the`, `receive`; no `.aff`).
-    fn spelled_app(engine: &Engine) -> Router {
+    fn spelled_app(engine: &Engine) -> (Router, Value) {
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let mut entry = testkit::entry("e1", "model-a", engine, 4_096);
         let mut bundle = testkit::bundle();
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("test.dic"),
-            "4\nhello\nworld\nthe\nreceive\n",
-        )
-        .expect("write dic");
+        let dic = "4\nhello\nworld\nthe\nreceive\n";
+        std::fs::write(dir.path().join("test.dic"), dic).expect("write dic");
         Arc::get_mut(&mut bundle)
             .expect("a fresh bundle")
             .enable_spell_check(&dir.path().join("test.dic"))
             .expect("enable");
         entry.bundle = bundle;
-        router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
+        // The provenance the response must echo: the path and the digest of
+        // the dictionary bytes (no `.aff`).
+        let provenance = json!({
+            "dictionary": dir.path().join("test.dic").display().to_string(),
+            "dictionary_sha256": format!("{:x}", Sha256::digest(dic)),
+        });
+        (
+            router(Arc::new(AppState::new(testkit::API_KEY, vec![entry]))),
+            provenance,
+        )
     }
 
     #[tokio::test]
     async fn spell_check_reports_the_unknown_words_of_a_text_with_suggestions() {
         let engine = testkit::engine(Vec::new());
-        let app = spelled_app(&engine);
+        let (app, provenance) = spelled_app(&engine);
         let body = json!({"model": "model-a", "text": "I recieve it, and wrold."});
         let (status, reply) = post(&app, "/v1/spell-check", &body).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
+        let mut expected = provenance;
+        expected["count"] = json!(2);
+        expected["issues"] = json!([
+            {"index": null, "start": 2, "end": 9, "word": "recieve", "suggestions": ["receive"]},
+            {"index": null, "start": 18, "end": 23, "word": "wrold", "suggestions": ["world"]},
+        ]);
         assert_eq!(
-            reply,
-            json!({"issues": [
-                {"index": null, "start": 2, "end": 9, "word": "recieve", "suggestions": ["receive"]},
-                {"index": null, "start": 18, "end": 23, "word": "wrold", "suggestions": ["world"]},
-            ]}),
-            "byte offsets into the text, `index` null, known words absent"
+            reply, expected,
+            "byte offsets into the text, `index` null, known words absent, provenance echoed"
         );
         assert_schema("SpellCheckResponse", &reply);
     }
@@ -831,7 +861,7 @@ mod tests {
     #[tokio::test]
     async fn spell_check_reports_only_user_messages_by_index() {
         let engine = testkit::engine(Vec::new());
-        let app = spelled_app(&engine);
+        let (app, provenance) = spelled_app(&engine);
         let body = json!({"model": "model-a", "messages": [
             {"role": "system", "content": "wrold"},
             {"role": "user", "content": "hello wrold"},
@@ -839,11 +869,14 @@ mod tests {
         ]});
         let (status, reply) = post(&app, "/v1/spell-check", &body).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["count"], 1);
+        assert_eq!(reply["dictionary"], provenance["dictionary"]);
+        assert_eq!(reply["dictionary_sha256"], provenance["dictionary_sha256"]);
         assert_eq!(
-            reply,
-            json!({"issues": [
+            reply["issues"],
+            json!([
                 {"index": 1, "start": 6, "end": 11, "word": "wrold", "suggestions": ["world"]},
-            ]}),
+            ]),
             "offsets are into the message's content; other roles are never flagged"
         );
         assert_schema("SpellCheckResponse", &reply);
@@ -856,6 +889,30 @@ mod tests {
                 .as_str()
                 .expect("message")
                 .contains("cannot both be set")
+        );
+    }
+
+    #[tokio::test]
+    async fn spell_check_reports_detection_only_on_request() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _provenance) = spelled_app(&engine);
+        let mut body = json!({"model": "model-a", "text": "I recieve it, and wrold."});
+        body["suggestions"] = json!(false);
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["count"], 2);
+        assert_eq!(reply["issues"][0]["word"], "recieve");
+        assert_eq!(reply["issues"][0]["suggestions"], json!([]));
+        assert_eq!(reply["issues"][1]["suggestions"], json!([]));
+        assert_schema("SpellCheckResponse", &reply);
+        body["suggestions"] = json!("no");
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("suggestions must be a boolean")
         );
     }
 

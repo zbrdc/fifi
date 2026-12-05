@@ -13,22 +13,31 @@
 //! attention and a wrong suggestion can mislead them. A letter run is reported
 //! only when it has at least `MIN_WORD_LEN` letters, is lowercase or has one
 //! leading capital (acronyms and CamelCase are never reported), sits between
-//! whitespace or prose quotes and punctuation (runs glued to `_`, `-`, `/` or
-//! digits are never reported), and is unknown to the dictionary. Suggestions
+//! whitespace or prose quotes and punctuation (runs glued to `_`, `-` or
+//! digits are never reported), lies outside code and outside any token that
+//! holds a path, a domain, a file name or a URL (see [`non_prose_ranges`]),
+//! and is unknown to the dictionary. Suggestions
 //! are the suggester's nearest words, at most `MAX_SUGGESTIONS`, without ngram
 //! similarity (slow and far from the word) and without a candidate that splits
 //! the run in two on a space or a hyphen; a reported run may have no
-//! suggestion at all. A dictionary
+//! suggestion at all: every issue past the first `MAX_SUGGESTED`, and every
+//! issue of a caller that asks for detection only (a lookup per word; a
+//! suggestion search costs about 15 ms per unknown word on en_US). A dictionary
 //! cannot tell a typo from a domain term it does not know: with en_US, `numpy`
 //! is reported next to `lumpy` and `nicht` next to `niche`. Use a dictionary
 //! that matches the prompt's language and add domain terms to a custom `.dic`.
 
 use crate::EngError;
+use sha2::{Digest, Sha256};
 use spellbook::Dictionary;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MIN_WORD_LEN: usize = 4;
 const MAX_SUGGESTIONS: usize = 3;
+/// Issues per request that get a suggestion search; the rest are reported
+/// with none. Measured on en_US, a search costs about 15 ms per unknown word,
+/// so an unbounded list on a long prompt runs for seconds.
+const MAX_SUGGESTED: usize = 32;
 
 /// One suspected misspelling: a letter run the dictionary does not know.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -46,6 +55,10 @@ pub struct SpellingIssue {
 #[derive(Debug)]
 pub struct SpellChecker {
     dictionary: Dictionary,
+    path: PathBuf,
+    /// SHA-256 of the `.dic` bytes followed by the `.aff` bytes, so a client
+    /// can record which dictionary produced the suggestions it acted on.
+    sha256: [u8; 32],
 }
 
 impl SpellChecker {
@@ -76,15 +89,44 @@ impl SpellChecker {
                 dic.display()
             ))
         })?;
-        Ok(Self { dictionary })
+        let mut hasher = Sha256::new();
+        hasher.update(&words);
+        hasher.update(&affix);
+        Ok(Self {
+            dictionary,
+            path: dic.to_path_buf(),
+            sha256: hasher.finalize().into(),
+        })
+    }
+
+    /// The word list the checker loaded, as the engine's `spell_check` key named it.
+    pub fn dictionary(&self) -> &Path {
+        &self.path
+    }
+
+    /// The identity of the loaded dictionary and affix bytes.
+    pub fn dictionary_sha256(&self) -> [u8; 32] {
+        self.sha256
     }
 
     /// The suspected misspellings of `text`, in text order, under the policy
-    /// above. The text is read, never changed.
-    pub fn issues(&self, text: &str) -> Vec<SpellingIssue> {
+    /// above. The text is read, never changed. With `with_suggestions`, the
+    /// first `MAX_SUGGESTED` issues carry the dictionary's nearest words; the
+    /// rest, and every issue without it, carry none. Detection alone is a
+    /// dictionary lookup per word; the suggestion search is the cost.
+    pub fn issues(&self, text: &str, with_suggestions: bool) -> Vec<SpellingIssue> {
+        let excluded = non_prose_ranges(text);
+        let mut skip = excluded.iter().peekable();
         let mut suggestions = Vec::new();
         let mut issues = Vec::new();
+        let mut suggested = 0;
         for (start, word, before, after) in letter_runs(text) {
+            // Runs arrive in order and so do the merged ranges: step past the
+            // ones that end before this run, then test the first that may hold it.
+            while skip.next_if(|&&(_, to)| to <= start).is_some() {}
+            if skip.peek().is_some_and(|&&(from, _)| from <= start) {
+                continue;
+            }
             if word.chars().count() < MIN_WORD_LEN
                 || !opens(before)
                 || !closes(after)
@@ -93,12 +135,16 @@ impl SpellChecker {
             {
                 continue;
             }
-            self.dictionary
-                .suggester()
-                .with_ngram_suggestions(false)
-                .suggest(word, &mut suggestions);
-            suggestions.retain(|s| s != word && !s.contains([' ', '-']));
-            suggestions.truncate(MAX_SUGGESTIONS);
+            suggestions.clear();
+            if with_suggestions && suggested < MAX_SUGGESTED {
+                suggested += 1;
+                self.dictionary
+                    .suggester()
+                    .with_ngram_suggestions(false)
+                    .suggest(word, &mut suggestions);
+                suggestions.retain(|s| s != word && !s.contains([' ', '-']));
+                suggestions.truncate(MAX_SUGGESTIONS);
+            }
             issues.push(SpellingIssue {
                 start,
                 end: start + word.len(),
@@ -108,6 +154,80 @@ impl SpellChecker {
         }
         issues
     }
+}
+
+/// The byte ranges of `text` that are never prose: fenced code blocks
+/// (three or more backticks), inline code spans (one or two backticks), and
+/// whitespace-delimited tokens holding a path, a domain, a file name or a
+/// URL: a `.`, `/` or `\` followed by more token text (`name.ext`,
+/// `host.tld`, `a/b`, `https://x.y/z`). A sentence-final period is not a
+/// separator: `wrold.` is a word, `wrold.rs` is a file. An unclosed fence or
+/// span runs to the end of the text, as a renderer would show it. Sorted and
+/// non-overlapping.
+fn non_prose_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let (mut fence, mut inline) = (None, None);
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if ch != '`' {
+            continue;
+        }
+        let mut run = 1;
+        while matches!(chars.peek(), Some(&(_, '`'))) {
+            chars.next();
+            run += 1;
+        }
+        if run >= 3 {
+            match fence.take() {
+                Some(from) => ranges.push((from, index + run)),
+                None => fence = Some(index),
+            }
+        } else if let Some(from) = inline.take() {
+            ranges.push((from, index + run));
+        } else {
+            inline = Some(index);
+        }
+    }
+    if let Some(from) = fence {
+        ranges.push((from, text.len()));
+    }
+    if let Some(from) = inline {
+        ranges.push((from, text.len()));
+    }
+
+    let (mut start, mut path_like, mut previous) = (None, false, None);
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(from) = start.take()
+                && path_like
+            {
+                ranges.push((from, index));
+            }
+            path_like = false;
+            previous = None;
+            continue;
+        }
+        start.get_or_insert(index);
+        if matches!(previous, Some('.' | '/' | '\\')) && ch.is_alphanumeric() {
+            path_like = true;
+        }
+        previous = Some(ch);
+    }
+    if let Some(from) = start
+        && path_like
+    {
+        ranges.push((from, text.len()));
+    }
+
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match merged.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    merged
 }
 
 /// Every maximal letter run of `text` with its byte offset and the
@@ -172,7 +292,7 @@ mod tests {
 
     fn reported<'a>(checker: &SpellChecker, text: &'a str) -> Vec<(usize, &'a str, Vec<String>)> {
         checker
-            .issues(text)
+            .issues(text, true)
             .into_iter()
             .map(|issue| {
                 let run = &text[issue.start..issue.end];
@@ -202,11 +322,14 @@ mod tests {
             "offsets are bytes, not characters"
         );
         assert_eq!(
-            checker.issues("hello, world"),
+            checker.issues("hello, world", true),
             vec![],
             "known words stay quiet"
         );
-        assert_eq!(checker.issues("(wrold)")[0].suggestions, vec!["world"]);
+        assert_eq!(
+            checker.issues("(wrold)", true)[0].suggestions,
+            vec!["world"]
+        );
     }
 
     #[test]
@@ -226,14 +349,67 @@ mod tests {
             "hello.wrold",     // the segment after a `.` is a path part
         ] {
             assert!(
-                checker.issues(quiet).is_empty(),
+                checker.issues(quiet, true).is_empty(),
                 "{quiet:?} must stay quiet"
             );
         }
-        // The stem before a `.` is a word; the segment after it is not.
+        // A sentence-final period is prose; a file, domain or path token is not
+        // (the next test).
         assert_eq!(
-            reported(&checker, "wrold.rs"),
+            reported(&checker, "wrold."),
             vec![(0, "wrold", vec!["world".to_string()])]
+        );
+        assert_eq!(
+            reported(&checker, "(wrold.)"),
+            vec![(1, "wrold", vec!["world".to_string()])]
+        );
+    }
+
+    /// Code, file names, domains, URLs and paths are never reported, while
+    /// quoted prose still is: every `recieve`/`wrold` below would be
+    /// reported in plain prose.
+    #[test]
+    fn code_files_domains_urls_and_paths_are_never_reported() {
+        let checker = checker();
+        for quiet in [
+            "wrold.rs",
+            "recieve.info",
+            "https://recieve.example.com/wrold?q=1",
+            "www.recieve.org",
+            "etc/recieve/wrold.conf",
+            "run `recieve --wrold` now",
+            "```rust\nlet wrold = recieve();\n```\n",
+            "```\nfix wrold here\n~~~ not a fence\n```",
+            "the ```fence keeps wrold and recieve hello",
+            "```a``` ```b``` the `c` and `d` and ``e`f``",
+            "recieve_var = 1",
+            "recieve-again",
+            "C:\\Users\\recieve\\wrold.txt",
+        ] {
+            assert!(
+                checker.issues(quiet, true).is_empty(),
+                "{quiet:?} must stay quiet"
+            );
+        }
+        // Prose before and after a fenced block is still prose.
+        assert_eq!(
+            reported(
+                &checker,
+                "I recieve.\n```\nlet wrold = 1;\n```\nThe wrold hello."
+            ),
+            vec![
+                (2, "recieve", vec!["receive".to_string()]),
+                (38, "wrold", vec!["world".to_string()]),
+            ]
+        );
+        // A quoted word is prose in quotes: reported, with the quotes kept
+        // out of the range.
+        assert_eq!(
+            reported(&checker, "hello 'wrold' and the \"recieve\""),
+            vec![
+                (7, "wrold", vec!["world".to_string()]),
+                (23, "recieve", vec!["receive".to_string()]),
+            ]
         );
     }
 
@@ -274,11 +450,41 @@ mod tests {
         std::fs::write(dir.path().join("many.aff"), AFF).expect("write aff");
         // `wrold` is a word here, so `wrolds` (unknown) has several one-edit neighbours.
         let checker = SpellChecker::load(&dir.path().join("many.dic")).expect("load");
-        let issues = checker.issues("wrolds");
+        let issues = checker.issues("wrolds", true);
         assert_eq!(issues.len(), 1);
         assert!(
             !issues[0].suggestions.is_empty() && issues[0].suggestions.len() <= MAX_SUGGESTIONS,
             "{issues:?}"
+        );
+    }
+
+    /// Detection is a lookup per word; the suggestion search is the cost, so
+    /// only the first `MAX_SUGGESTED` issues carry suggestions, and a caller
+    /// that asks for none gets the same issues with empty lists.
+    #[test]
+    fn only_the_first_max_suggested_issues_carry_suggestions() {
+        let checker = checker();
+        let text = "wrold ".repeat(MAX_SUGGESTED + 8);
+        let issues = checker.issues(&text, true);
+        assert_eq!(issues.len(), MAX_SUGGESTED + 8);
+        assert_eq!(
+            issues[MAX_SUGGESTED - 1].suggestions,
+            vec!["world".to_string()]
+        );
+        assert_eq!(issues[MAX_SUGGESTED].suggestions, Vec::<String>::new());
+        let detected = checker.issues(&text, false);
+        assert_eq!(
+            detected.len(),
+            issues.len(),
+            "detection alone finds every word"
+        );
+        assert!(
+            detected.iter().all(|issue| issue.suggestions.is_empty()),
+            "no suggestion search was run"
+        );
+        assert_eq!(
+            detected[0].start, issues[0].start,
+            "the detection-only report is otherwise the same"
         );
     }
 
