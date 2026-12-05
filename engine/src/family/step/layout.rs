@@ -2413,6 +2413,37 @@ mod tests {
         assert_eq!(unit.decision(1).vram_bytes, Some(64 * 4));
     }
 
+    /// Item 2's block-rounding half, on the host: the pooled key plane is a whole number of
+    /// `ratio`-position blocks, so positions inside an open block cost no extra backing and the
+    /// plane never prices a partial key.
+    #[test]
+    fn the_pooled_key_plane_is_block_rounded_and_flat_inside_a_block() {
+        let spec = QsaIndexerSpec::new(4, 128).expect("the Qwen4 geometry");
+        for positions in [0usize, 1, 3, 4, 5, 4_096, 4_097, 4_100] {
+            assert_eq!(
+                spec.cap_blocks(positions),
+                positions.div_ceil(4),
+                "blocks cover {positions} positions"
+            );
+        }
+        // Inside one open block the backing does not move: three positions cost what four do.
+        assert_eq!(
+            spec.index_key_bytes(4_097).unwrap(),
+            spec.index_key_bytes(4_100).unwrap(),
+            "an open block's partial rows cost no extra backing"
+        );
+        assert!(
+            spec.index_key_bytes(4_101).unwrap() > spec.index_key_bytes(4_100).unwrap(),
+            "the next block does cost another key"
+        );
+        // And one key is `idx_dim` f32 wide, so the plane is blocks x width.
+        assert_eq!(
+            spec.index_key_bytes(4).unwrap(),
+            1 * 128 * 4,
+            "one block of one key at the declared width"
+        );
+    }
+
     #[test]
     fn f16_and_int8_g32_layout_parity_and_standalone_bytes() {
         let rows = 4_096;

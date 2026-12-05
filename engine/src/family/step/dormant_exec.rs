@@ -4656,6 +4656,37 @@ mod tests {
             "the rows admitted against the tight budget cost no more than their own rate"
         );
 
+        // Item 2: the boundary is only non-vacuous if the plan's fixed costs are real. The state
+        // costs strictly more than its positions' rate, which is why a budget of `rate * rows`
+        // cannot fund `rows` rows at all.
+        assert!(
+            need > rate * rows as u64,
+            "the plan's fixed and block-rounded costs ({need}) must exceed the linear rate for \
+             {rows} rows ({})",
+            rate * rows as u64
+        );
+        // And the requested rows cap admission even when the budget would fund more.
+        let doubled = plan_step_rows_for_free(
+            &plan,
+            q8,
+            rate,
+            0,
+            2 * need + keep,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+        )
+        .expect("a budget for twice the state admits the request");
+        assert_eq!(
+            doubled.rows, rows,
+            "the requested rows cap admission: a budget for twice the state admits the request, \
+             not more"
+        );
+
         // Exhaustion: half the state's bytes cannot fund the floor, and the refusal names the
         // family instead of shrinking the plan below what the caller asked for.
         let refused = plan_step_rows_for_free(
