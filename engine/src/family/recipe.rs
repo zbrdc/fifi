@@ -1662,6 +1662,7 @@ mod tests {
         #[test]
         fn the_step_rate_and_the_context_budget_charge_one_qwen4_position_the_same() {
             use crate::family::mem::moe_context::KvGeometry;
+            use crate::family::step::dormant_exec::{StepPlanSpec, step_bytes_per_position};
 
             let recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
             let map = qwen4_whole(&recipe);
@@ -1689,8 +1690,8 @@ mod tests {
 
             let geometry = KvGeometry {
                 cached_layers: 10,
-                heads_kv: QWEN4_35B_A3B.heads_kv,
-                head_dim: QWEN4_35B_A3B.head_dim,
+                heads_kv: u64::from(QWEN4_35B_A3B.heads_kv),
+                head_dim: u64::from(QWEN4_35B_A3B.head_dim),
                 idx_dim: u64::from(g.head_dim),
                 ratio: u64::from(g.ratio),
             };

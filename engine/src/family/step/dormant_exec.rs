@@ -4495,6 +4495,147 @@ mod tests {
         }
     }
 
+    /// The indexer's accounting holds at every context length and on both sides of every block
+    /// boundary: each indexed visit's pooled keys are a whole number of blocks sized for `rows`,
+    /// sit on the state slab's alignment grid, and the state's own byte count is the slab plus the
+    /// raw rings that live outside it — nothing is dropped between the layout and the allocator.
+    #[test]
+    fn an_indexed_plan_is_accounted_at_every_context_length_and_block_boundary() {
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
+        let plan = qwen36_plan_spec().with_indexer(indexer);
+        let q8 = plan.q8_kv();
+        let block = u64::from(indexer.idx_dim) * 4;
+        let ratio = u64::from(indexer.ratio);
+        let visits = u64::from(plan.attend_slots);
+
+        let mut checked = 0;
+        for rows in [
+            1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 255, 256, 257, 4_095, 4_096, 4_097, 32_768,
+            131_072,
+        ] {
+            let layout = plan.state_layout(rows, q8).expect("layout");
+            let mut pooled = 0u64;
+            for visit in layout.attention() {
+                let keys = (rows as u64).div_ceil(ratio) * block;
+                assert_eq!(
+                    visit.index_key_bytes as u64, keys,
+                    "rows {rows}: a visit's pooled keys are its blocks for this context"
+                );
+                assert_eq!(
+                    visit.index_keys.offset % 256,
+                    0,
+                    "rows {rows}: the pooled keys start on the slab's alignment grid"
+                );
+                assert_eq!(
+                    visit.index_keys.aligned_bytes, visit.index_keys.bytes,
+                    "rows {rows}: a whole-block span needs no alignment padding"
+                );
+                assert!(
+                    visit.raw_ring_bytes as u64 == ratio * block,
+                    "rows {rows}: the open-block ring is one whole block of rows"
+                );
+                pooled += keys;
+            }
+            // The state's count is what the slab carries plus the rings it keeps outside it.
+            let count = count_state_bytes(&plan, rows, q8).expect("state bytes");
+            assert_eq!(
+                count,
+                layout.total_slab_bytes() as u64 + layout.qsa_raw_rings_bytes() as u64,
+                "rows {rows}: the state's bytes are its slab plus its raw rings"
+            );
+            assert_eq!(
+                layout.qsa_raw_rings_bytes() as u64,
+                visits * ratio * block,
+                "rows {rows}: every indexed visit owns one raw ring"
+            );
+            assert!(layout.has_recurrent(), "the raw rings are recurrent state");
+            assert!(
+                pooled == visits * (rows as u64).div_ceil(ratio) * block,
+                "rows {rows}: pooled keys are counted once per visit"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 19, "every listed context length was checked");
+    }
+
+    /// Admission prices the rings and the open block, refuses a floor it cannot fund by name, and
+    /// leaves nothing behind: the same budget admits the same rows again after a refusal.
+    #[test]
+    fn an_indexed_plan_is_admitted_only_when_its_rings_and_pooled_keys_fit() {
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
+        let plan = qwen36_plan_spec().with_indexer(indexer);
+        let q8 = plan.q8_kv();
+        let rate = step_bytes_per_position(&plan).expect("indexed rate");
+        let rows = 4_096usize;
+        let need = count_state_bytes(&plan, rows, q8).expect("state bytes");
+        let keep = 8 * 1024 * 1024;
+
+        let generous = need + keep;
+        let admitted = plan_step_rows_for_free(
+            &plan,
+            q8,
+            rate,
+            0,
+            generous,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+        )
+        .expect("a budget that covers the state admits it");
+        assert_eq!(admitted.rows, rows, "the admitted rows are the requested rows");
+        assert!(
+            count_state_bytes(&plan, admitted.rows, q8).expect("state bytes") <= generous - keep,
+            "the admitted state fits the budget it was admitted against"
+        );
+
+        // Exhaustion: half the state's bytes cannot fund the floor, and the refusal names the
+        // family instead of shrinking the plan below what the caller asked for.
+        let refused = plan_step_rows_for_free(
+            &plan,
+            q8,
+            rate,
+            0,
+            need / 2,
+            0,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+        );
+        match refused {
+            Err(EngError::MemoryPlan(msg)) => {
+                assert!(msg.contains(&plan.family), "the refusal names the family: {msg}")
+            }
+            other => panic!("an unfunded floor must be refused, got {other:?}"),
+        }
+
+        // Rollback: the refusal left no reservation behind — the same generous budget admits the
+        // same rows again.
+        let again = plan_step_rows_for_free(
+            &plan,
+            q8,
+            rate,
+            0,
+            generous,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+        )
+        .expect("the budget still admits after a refusal");
+        assert_eq!(again.rows, admitted.rows);
+        assert_eq!(again.session_reserve, admitted.session_reserve);
+    }
+
     #[test]
     fn step_session_fixed_bytes_matches_canonical_recurrent_layout_across_cells_and_kv_formats() {
         let spec = qwen36_plan_spec();
