@@ -21,7 +21,7 @@ use super::chunk_identity::{
 use super::dormant_stage::{
     AdaptiveTopkPolicy, BlockPlaneLayout, ChunkId, DormantRecallStage, HoneycombStorageConfig,
 };
-use super::layout::{KV_INT8_G32, RecurrentKind, StepStateLayout};
+use super::layout::{AttentionSpec, KV_INT8_G32, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use super::peer_tier::{PeerTierConfig, SharedPeerPool};
 use super::rows::{Cuda, StepIo};
 use super::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
@@ -3452,6 +3452,9 @@ pub(crate) struct StepPlanSpec {
     pub(crate) heads_kv: usize,
     pub(crate) head_dim: usize,
     pub(crate) q8_default_on: bool,
+    /// Sparse-attention indexer geometry, when the model's visits are indexer-scored: without it
+    /// the layout gives the attention visits no pooled key plane and the walk refuses the read.
+    pub(crate) indexer: Option<QsaIndexerSpec>,
     /// `(rot_dims, sections, freq_base, factor, original_context)`.
     pub(crate) rope_params: (usize, [usize; 4], f32, f32, usize),
     pub(crate) model_digest: [u8; 32],
@@ -3481,6 +3484,7 @@ impl StepPlanSpec {
             heads_kv,
             head_dim,
             q8_default_on,
+            indexer: None,
             rope_params,
         )
     }
@@ -3535,6 +3539,7 @@ impl StepPlanSpec {
             heads_kv,
             head_dim,
             q8_default_on,
+            indexer: None,
             rope_params,
             model_digest,
             tokenizer_digest: Sha256::digest(b"fifi-default-tokenizer-v1").into(),
@@ -3542,6 +3547,12 @@ impl StepPlanSpec {
             rope_digest,
             tenant_scope: Sha256::digest(b"fifi-default-tenant-v1").into(),
         }
+    }
+
+    /// Declares the sparse-attention indexer of this plan's attention visits.
+    pub(crate) fn with_indexer(mut self, indexer: QsaIndexerSpec) -> Self {
+        self.indexer = Some(indexer);
+        self
     }
 
     /// Binds this plan spec to an opened GGUF checkpoint/tokenizer, adapter, and tenant scope.
@@ -3630,15 +3641,17 @@ impl StepPlanSpec {
         }
         if self.attend_slots > 0 {
             let fmt = if q8_kv { KV_INT8_G32 } else { KvFormat::F16 };
-            builder = builder.attention_uniform(
-                self.attend_slots,
-                fmt,
-                KvRowShape {
-                    heads_kv: self.heads_kv as u64,
-                    head_dim: self.head_dim as u64,
-                },
-                None,
-            );
+            let shape = KvRowShape {
+                heads_kv: self.heads_kv as u64,
+                head_dim: self.head_dim as u64,
+            };
+            builder = match self.indexer {
+                Some(indexer) => {
+                    let spec = AttentionSpec::uniform(fmt, shape, None).with_indexer(indexer);
+                    (0..self.attend_slots).fold(builder, |b, _| b.push_attention(spec))
+                }
+                None => builder.attention_uniform(self.attend_slots, fmt, shape, None),
+            };
         }
         builder.finalize()
     }
@@ -4307,6 +4320,38 @@ mod tests {
             true,
             (64, [11, 11, 10, 0], 10_000_000.0, 1.0, 262_144),
         )
+    }
+
+    /// A plan spec that declares an indexer-scored visit carries its indexer into every attention
+    /// visit of the step's state, so a step-built state allocates the pooled key plane the sparse
+    /// read needs — not only the rig's hand-built layout.
+    #[test]
+    fn a_plan_spec_with_an_indexer_gives_its_attention_visits_pooled_keys() {
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
+        let without = qwen36_plan_spec().state_layout(8, false).expect("layout");
+        assert_eq!(without.attention().len(), 10);
+        assert!(without.attention().iter().all(|v| v.indexer.is_none()));
+
+        let with = qwen36_plan_spec()
+            .with_indexer(indexer)
+            .state_layout(8, false)
+            .expect("layout");
+        assert_eq!(with.attention().len(), 10);
+        for visit in with.attention() {
+            let got = visit.indexer.expect("every attention visit carries the indexer");
+            assert_eq!((got.ratio, got.idx_dim), (4, 128));
+        }
+
+        let plain = Count::default();
+        State::from_layout(&plain, &without).expect("state without an indexer");
+        let pooled = Count::default();
+        State::from_layout(&pooled, &with).expect("state with the indexer planes");
+        assert!(
+            pooled.total() > plain.total(),
+            "the pooled indexer keys must cost bytes: {} vs {}",
+            pooled.total(),
+            plain.total()
+        );
     }
 
     #[test]

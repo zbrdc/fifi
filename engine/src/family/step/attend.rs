@@ -73,6 +73,24 @@ impl Scoring {
                 #[cfg(feature = "native-cuda")]
                 if let Some(dims) = dims {
                     sparse_geometry_ok(dims, IndexerDims::of(&indexer.geometry, dims)?, None)?;
+                    // The kernels read each head's gate out of a query row of
+                    // `2 * heads * head_dim` values; refusing a checkpoint that lacks it here
+                    // stops the load rather than the first token.
+                    if let Self::Rotary { stem, gate, norms } = attend.as_ref() {
+                        let resolved = resolve_on::<DefaultDevice>(
+                            map,
+                            stem,
+                            dims,
+                            gate.is_some(),
+                            *norms,
+                        )?;
+                        sparse_query_rows_ok(
+                            DefaultDevice::weight_rows(resolved.q),
+                            dims.heads,
+                            dims.head_dim,
+                            map.family,
+                        )?;
+                    }
                 }
                 attend.check(map, dims)?;
                 check_indexer_on(map, indexer)
@@ -1583,7 +1601,7 @@ mod tests {
         const IDIM: usize = 128;
         const IRATIO: usize = 4;
         const IBUDGET: usize = 32;
-        const IROWS: usize = 8;
+        const IROWS: usize = 12;
 
         struct Sparse {
             ctx: CudaContext,
@@ -1613,6 +1631,8 @@ mod tests {
             ichosen: DeviceBuffer,
             ikeys: DeviceBuffer,
             irings: DeviceBuffer,
+            iqn: Vec<f32>,
+            ikn: Vec<f32>,
             product_q8: DeviceBuffer,
             fixup: DeviceBuffer,
             host_inputs: Vec<f32>,
@@ -1690,6 +1710,8 @@ mod tests {
                     ichosen: ctx.allocate(IROWS * (IBUDGET / IRATIO) * 4)?,
                     ikeys: ctx.allocate(cap * IDIM * F32)?,
                     irings: ctx.allocate(IRATIO * IDIM * F32)?,
+                    iqn,
+                    ikn,
                     product_q8: ctx.allocate(gemm_q_act_bytes(width, IROWS)?)?,
                     fixup: ctx.allocate(gemm_q_fixup_bytes_for_sm(sm_count)?)?,
                     empty: CudaWeights::from_weights(Vec::new())?,
@@ -1835,6 +1857,51 @@ mod tests {
                 Ok(from_le_f32(&bytes))
             }
 
+            fn projection(&self, n: usize) -> Result<Vec<f32>, EngError> {
+                let mut bytes = vec![0u8; n * Self::ld() * F32];
+                self.proj.read_at(&self.stream, 0, &mut bytes)?;
+                Ok(from_le_f32(&bytes))
+            }
+
+            /// The blocks the shared host math selects for row `t`, from the projection row the
+            /// device wrote: the indexer's query columns of that row, and the indexer's key
+            /// columns of every row up to `t` as the per-position raw keys. This is the reference
+            /// the device's `chosen` must equal — it re-runs the rope, the pooling, the scores
+            /// and the top-k on the CPU, so a wrong column offset or a wrong norm on the device
+            /// changes the answer.
+            fn host_blocks(
+                &self,
+                proj: &[f32],
+                t: usize,
+                dims: IndexerDims,
+                budget_blocks: usize,
+            ) -> Result<Vec<usize>, EngError> {
+                let ld = Self::ld();
+                let (idx_off, idx_q, idx_k) = (2 * HQ * HD + 2 * HKV * HD, IH * IDIM, IDIM);
+                let row = &proj[t * ld..(t + 1) * ld];
+                let ip = &row[idx_off..idx_off + idx_q];
+                let mut ik = Vec::with_capacity((t + 1) * idx_k);
+                for p in 0..=t {
+                    let at = p * ld + idx_off + idx_q;
+                    ik.extend_from_slice(&proj[at..at + idx_k]);
+                }
+                let receipt = crate::family::step::indexer::select(dims, ip, &self.iqn, &ik, &self.ikn, t as u32)?;
+                let ratio = IRATIO;
+                let completed = (t + 1) / ratio;
+                let keep = budget_blocks.min(completed);
+                let mut blocks: Vec<usize> = Vec::new();
+                for pos in receipt.positions {
+                    let b = pos / ratio;
+                    if b < completed && !blocks.contains(&b) {
+                        blocks.push(b);
+                    }
+                    if blocks.len() == keep {
+                        break;
+                    }
+                }
+                Ok(blocks)
+            }
+
             fn chosen(&self, n: usize, blocks: usize) -> Result<Vec<i32>, EngError> {
                 let mut bytes = vec![0u8; n * blocks * 4];
                 self.ichosen.read_at(&self.stream, 0, &mut bytes)?;
@@ -1869,8 +1936,8 @@ mod tests {
                 )
                 .unwrap();
             // The selection covers every complete block here, so the sparse read must reach the
-            // same keys as the dense one: the comparison proves the seam's row layout, the
-            // fused-gate offsets and the block arithmetic at once.
+            // same keys as the dense one: the comparison proves the seam's row layout and the
+            // fused-gate offsets.
             let (k2, v2) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
             let sparse = rig
                 .run(
@@ -1890,13 +1957,52 @@ mod tests {
                 cos > 0.9999 && rel < 2e-3 && diff < 5e-2,
                 "sparse vs dense at Qwen4 geometry: cos={cos:.6} rel_l2={rel:.6} max_diff={diff:.6}"
             );
-            let cap = Sparse::cap_blocks();
-            let budget_blocks = (IBUDGET / IRATIO).min(cap);
+        }
+
+        #[test]
+        fn cuda_qwen4_sparse_visit_selects_the_blocks_its_indexer_scores() {
+            if !device_present("step::attend sparse selection at Qwen4 geometry") {
+                return;
+            }
+            let rig = Sparse::open().unwrap();
+            let rows = IROWS; // twelve positions: three complete indexer blocks
+            // Two blocks of budget against three complete blocks: the read must drop exactly the
+            // block its indexer ranks last, which is where a wrong indexer column offset, a wrong
+            // norm or a wrong score shows up.
+            let mut dims = Sparse::dims();
+            dims.budget = 2 * IRATIO as u32;
+            let budget_blocks = 2;
+            let (k, v) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
+            rig.run(
+                &Cache {
+                    slot: 0,
+                    k: &k,
+                    v: &v,
+                    rows,
+                    window: None,
+                },
+                rows,
+                Some(dims),
+            )
+            .unwrap();
+            let proj = rig.projection(rows).unwrap();
             let chosen = rig.chosen(rows, budget_blocks).unwrap();
-            assert!(
-                chosen.iter().all(|&b| (-1..cap as i32).contains(&b)),
-                "the selected blocks stay inside the cache: {chosen:?} of {cap}"
-            );
+            for t in 0..rows {
+                let completed = (t + 1) / IRATIO;
+                let take = budget_blocks.min(completed);
+                let host = rig.host_blocks(&proj, t, dims, budget_blocks).unwrap();
+                let device: Vec<usize> = chosen[t * budget_blocks..t * budget_blocks + take]
+                    .iter()
+                    .map(|&b| b as usize)
+                    .collect();
+                assert_eq!(
+                    device, host,
+                    "row {t}: the device selected blocks {device:?}, the shared host math {host:?}"
+                );
+                if completed > budget_blocks {
+                    assert!(take == budget_blocks, "row {t} must keep a full budget");
+                }
+            }
         }
 
         #[test]
@@ -1905,7 +2011,7 @@ mod tests {
                 return;
             }
             let rig = Sparse::open().unwrap();
-            let rows = IRATIO * 2;
+            let rows = IROWS;
             let (k, v) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
             let all = rig
                 .run(
@@ -1920,8 +2026,6 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            // A budget of one block: a row past the first block keeps one of the two blocks that
-            // the dense read saw, so its output must differ from the dense row's.
             let mut one_block = Sparse::dims();
             one_block.budget = IRATIO as u32;
             let (k2, v2) = (fresh_cache(&rig.ctx, rows), fresh_cache(&rig.ctx, rows));
@@ -1938,19 +2042,33 @@ mod tests {
                     Some(one_block),
                 )
                 .unwrap();
-            let tail = IRATIO * HIDDEN;
-            let differs = kept[tail..]
-                .iter()
-                .zip(&all[tail..])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
             assert!(
                 kept.iter().all(|v| v.is_finite()),
                 "the budgeted read must produce finite rows"
             );
+            // The last row has seen all three blocks; a one-block budget keeps exactly the block
+            // its indexer ranks first, and drops the other two. The identity of the kept block is
+            // asserted, not just "the row differs": a read that picked the wrong block would also
+            // differ from the unfiltered row.
+            let proj = rig.projection(rows).unwrap();
+            let host_one = rig
+                .host_blocks(&proj, rows - 1, one_block, 1)
+                .expect("host selection of one block");
+            assert_eq!(host_one.len(), 1, "one block of budget at three blocks seen");
+            let chosen = rig.chosen(rows, 1).unwrap();
+            assert_eq!(
+                chosen[rows - 1] as usize, host_one[0],
+                "the kept block of the last row must be the one the indexer ranks first"
+            );
+            let last = (rows - 1) * HIDDEN;
+            let differs = kept[last..]
+                .iter()
+                .zip(&all[last..])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             assert!(
                 differs > 1e-3,
-                "a one-block budget must not reproduce the read over two blocks"
+                "a one-block budget must not reproduce the read over three blocks"
             );
         }
     }
