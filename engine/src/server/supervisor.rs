@@ -771,7 +771,10 @@ const PASSTHROUGH_HEADERS: [&str; 2] = ["x-fifi-execution-identity", "x-fifi-bud
 /// The receipt headers a front forwards from its worker's answer. The front's own switch is the only input: a
 /// worker with its switch on behind a front with it off yields nothing, and this is a pure function so a test
 /// can drive both states in one process, where the process-wide switch cannot be flipped.
-fn receipt_headers(headers: &axum::http::HeaderMap, switch_on: bool) -> Vec<(&'static str, String)> {
+fn receipt_headers(
+    headers: &axum::http::HeaderMap,
+    switch_on: bool,
+) -> Vec<(&'static str, String)> {
     if !switch_on {
         return Vec::new();
     }
@@ -1650,7 +1653,9 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "x-fifi-execution-identity",
-            "sha256:47d81c0382bf".parse::<axum::http::HeaderValue>().expect("value"),
+            "sha256:47d81c0382bf"
+                .parse::<axum::http::HeaderValue>()
+                .expect("value"),
         );
         headers.insert(
             "x-fifi-budget",
@@ -1665,7 +1670,10 @@ mod tests {
         assert_eq!(
             on,
             vec![
-                ("x-fifi-execution-identity", "sha256:47d81c0382bf".to_string()),
+                (
+                    "x-fifi-execution-identity",
+                    "sha256:47d81c0382bf".to_string()
+                ),
                 ("x-fifi-budget", "3 of 3".to_string()),
             ],
             "the switch-on path must forward exactly the allowlist"
