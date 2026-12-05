@@ -89,7 +89,6 @@ fn numerical_trace() {
     let prefix = number("FIFI_NUMERICAL_TRACE_PREFIX", "1");
     let generate = number("FIFI_NUMERICAL_TRACE_GENERATE", "0");
     let mode = env::var("FIFI_NUMERICAL_TRACE_MODE").unwrap_or_else(|_| "serial".into());
-    let taps = flag("FIFI_NUMERICAL_TRACE_TAPS");
     assert!(
         (1..=tokens.len()).contains(&prefix),
         "the prefix is 1..=the sequence length"
@@ -112,7 +111,6 @@ fn numerical_trace() {
     let mut generated = Vec::new();
     let mut rows = Vec::new();
     let mut fingerprints = Vec::new();
-    let mut tap_rows = Vec::new();
     let mut next = prefix - 1;
     while next < ids.len() {
         let logits = model.token(ids[next], true).unwrap().unwrap();
@@ -125,9 +123,6 @@ fn numerical_trace() {
                 .map(|visit| visit.parity_fingerprint())
                 .collect::<Vec<_>>(),
         );
-        if taps {
-            tap_rows.push(model.features[next - 1].to_vec());
-        }
         if next == ids.len() && generated.len() < generate {
             let picked = argmax(&logits);
             generated.push(picked);
@@ -140,9 +135,6 @@ fn numerical_trace() {
     assert!(rows.iter().all(|row| row.len() == vocab));
     let output = Path::new(&output);
     write_rows(&output.with_extension("logits"), &rows);
-    if taps {
-        write_rows(&output.with_extension("taps"), &tap_rows);
-    }
     let switches: std::collections::BTreeMap<String, String> = env::vars()
         .filter(|(name, _)| name.starts_with("FIFI_"))
         .collect();
