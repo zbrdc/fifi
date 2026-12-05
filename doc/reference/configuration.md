@@ -40,6 +40,7 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | `think_replay` | no | `false` drops prior assistant reasoning from rendered prompts for this engine (`true` is rejected; omit for the default). |
 | `notice_toolwrap` | no | `false` renders system messages after assistant turns as plain system text (`true` is rejected; omit for the default). |
 | `prefix_reuse` | no | `true` or `false` for this engine only, overriding top-level `prefix_reuse` and the family default. |
+| `spell_check` | no | Path of a Hunspell `.dic` word list (the `.aff` rules beside it, same stem, apply when present). Turns on `POST /v1/spell-check`, which reports every **unknown** lowercase or capitalized word of four or more letters in `text` or in **user** message content that sits between whitespace or prose punctuation, with up to three nearest words; code blocks, inline code, tokens holding a path, domain, file name or URL, acronyms, CamelCase and runs glued to `_`, `-` or digits are never reported. The engine never changes a prompt: whether to apply a suggestion is the client's decision. A dictionary cannot tell a typo from a domain term it does not know (`numpy` is reported next to `lumpy` with `en_US`), so use one that matches the prompt's language and add product and domain names to a custom `.dic`. Absent: the route answers 400. Startup fails if the file is unreadable or malformed. |
 
 ### Local storage
 

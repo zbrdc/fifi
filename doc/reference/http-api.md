@@ -22,6 +22,7 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 | `POST /v1/token/encode` | yes | Token IDs of raw `text` or template-rendered `messages`. |
 | `POST /v1/token/decode` | yes | Decoded text of an array of token IDs. |
 | `POST /v1/apply-template` | yes | Rendered prompt string produced by the chat template. |
+| `POST /v1/spell-check` | yes | Suspected misspellings of `text` or of user message content, with suggestions; prompts are never changed. |
 | `GET /v1/sampler-trace` | yes (tenant-scoped) | Armed sampler-trace packet `?id=<reply id>`. See [Sampler trace](#sampler-trace). |
 | `GET /v1/telemetry` | yes | GPU rows sampled via `nvidia-smi`. See [Monitor routes](#monitor-routes). |
 | `GET /v1/recent-requests` | yes | Last 64 completed request-log rows plus active in-flight requests. See [Monitor routes](#monitor-routes). |
@@ -92,14 +93,14 @@ Reply messages include `content`, optional `tool_calls`, and optional `reasoning
 
 Accepted fields: `model`, `prompt`, `stream`, `max_tokens` (default `2,048`), `temperature`, `top_p`, `top_k`, `stop`, `x-engine`, and `x-session`. `n != 1`, `echo: true`, and non-null `logprobs`, `best_of`, or `suffix` return `400`. Request bodies over `16 MiB` return `400`.
 
-## Token and template routes
+## Token, template and spell-check routes
 
-`POST /v1/token/encode`, `POST /v1/token/decode`, and `POST /v1/apply-template` run on the selected engine's tokenizer and chat template without queuing a GPU job (answering even while an engine loads or after load failure):
+`POST /v1/token/encode`, `POST /v1/token/decode`, `POST /v1/apply-template`, and `POST /v1/spell-check` run on the selected engine's tokenizer, chat template or spell-check dictionary without queuing a GPU job (answering even while an engine loads or after load failure):
 
 - `POST /v1/token/encode`: takes `text` or `messages` (never both, plus optional `tools`, `tool_choice`, `x-thinking`, `chat_template_kwargs`, `reasoning_effort` with `messages`) and returns `{"tokens": [...], "length": n}`.
 - `POST /v1/token/decode`: takes `tokens` (integers `0..vocab_size`, up to `context_limit` items) and returns `{"text": "..."}` with special tokens omitted.
 - `POST /v1/apply-template`: takes `messages` (and optional template controls) and returns `{"prompt": "..."}`.
-
+- `POST /v1/spell-check`: takes `text` or `messages` (the checks of the chat route apply to `messages`) and an optional `suggestions` (default `true`; `false` reports detection only), and returns `{"dictionary", "dictionary_sha256", "count", "issues": [...]}`: the loaded word list's path and SHA-256 (the provenance of every suggestion), the issue count, and each issue `{"index", "start", "end", "word", "suggestions"}` — `start` and `end` are byte offsets of the unknown word, `suggestions` holds up to three nearest words from the engine's dictionary for at most the first 32 issues in text order (possibly none; none at all with `suggestions: false`), and `index` is the message's position for `messages` (`null` for `text`). Detection is a dictionary lookup per word; a suggestion search costs about 15 ms per unknown word on `en_US`, so a composer checks as the user types with `suggestions: false` and asks for suggestions for one word at a time. With `messages` only user-role content is checked. Code blocks, inline code, and any token holding a path, domain, file name or URL are never reported; acronyms, CamelCase and identifiers are never reported. The engine never changes a prompt: this route reports, and the client decides, whether by showing the list to the user or by asking the model for a context-aware fix. An engine whose entry sets no `spell_check` dictionary gets 400.
 ## Messages
 
 `POST /v1/messages` and `POST /v1/messages/count_tokens` implement the Anthropic Messages API. `model` (unless bound via `x-session` or `x-engine`), `max_tokens`, and `messages` are required; `system`, `stop_sequences`, `temperature`, `top_p`, `top_k`, `stream`, `tools`, `tool_choice` (`auto` or `none`), `thinking` (`enabled`, `adaptive`, or `disabled`), and `metadata` are optional.

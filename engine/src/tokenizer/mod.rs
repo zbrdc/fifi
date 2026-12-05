@@ -9,6 +9,7 @@ mod output;
 pub mod protocol;
 mod pyjson;
 mod pystr;
+mod spellcheck;
 mod stop;
 mod template;
 pub mod toolcall;
@@ -30,6 +31,7 @@ pub use protocol::{
     CallGrammar, ChatProtocol, HistoryPolicy, LoadVerification, PreservedMarkers, ReasoningEffort,
     ReasoningFraming, ThinkingCapability, ThinkingControl, ThinkingMode, ThinkingSchema,
 };
+pub use spellcheck::SpellingIssue;
 pub use stop::{StopHit, StopMatcher};
 pub use template::ChatTemplate;
 

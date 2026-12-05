@@ -1,7 +1,7 @@
 use super::{
     ChatTemplate, DecodeBatch, DecodeFinish, IncrementalDecoder, OutputAssembler, OutputDelta,
     PromptMessage, Role, StopHit, StopMatcher, Thinking, Tokenizer, TokenizerBundle, TokenizerPin,
-    ToolCallSpec, ToolSpec,
+    ToolCallSpec, ToolSpec, WarmTurnCache,
 };
 use crate::EngError;
 use crate::exec_fake::FakeExecutor;
@@ -3771,4 +3771,79 @@ fn the_pinned_template_keeps_a_trailing_assistant_message_inside_the_head() {
         full,
         format!("{head}{GENERATION_MARKER}{EMPTY_THINK_BLOCK}")
     );
+}
+
+/// Attaching a spell-check dictionary changes nothing about serving: every
+/// public entry point renders and encodes a prompt exactly as the same bundle
+/// without a dictionary does, typo included, and the raw-text encode is the
+/// tokenizer's own. The dictionary is reachable only through `spell_check()`.
+#[test]
+fn a_spell_check_dictionary_never_changes_what_is_rendered_or_encoded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pin = write_fixture(dir.path());
+    std::fs::write(dir.path().join("test.dic"), "2\nhello\nworld\n").expect("write dic");
+    let plain = TokenizerBundle::load(dir.path(), &pin).expect("load");
+    let mut checked = TokenizerBundle::load(dir.path(), &pin).expect("load");
+    assert!(
+        checked.spell_check().is_none(),
+        "no dictionary until one is attached"
+    );
+    checked
+        .enable_spell_check(&dir.path().join("test.dic"))
+        .expect("enable");
+    assert!(checked.spell_check().is_some());
+
+    let typo = [user_message("hello wrold")];
+    let tools: &[ToolSpec] = &[];
+    assert_eq!(
+        checked
+            .render_prompt(&typo, tools, Thinking::Default)
+            .expect("render"),
+        plain
+            .render_prompt(&typo, tools, Thinking::Default)
+            .expect("render"),
+        "the prompt renders as sent"
+    );
+    type Encode = fn(&TokenizerBundle, &[PromptMessage], &[ToolSpec], Thinking) -> Vec<u32>;
+    let full: Encode = |b, m, t, k| b.encode_prompt(m, t, k).expect("encode");
+    let with_start: Encode = |b, m, t, k| b.encode_prompt_with_start(m, t, k).expect("encode").0;
+    let with_boundary: Encode =
+        |b, m, t, k| b.encode_prompt_with_boundary(m, t, k).expect("encode").0;
+    let derived: Encode = |b, m, t, k| {
+        b.encode_prompt_with_derived_boundary_and_start(m, t, k)
+            .expect("encode")
+            .0
+    };
+    for (name, encode) in [
+        ("encode_prompt", full),
+        ("encode_prompt_with_start", with_start),
+        ("encode_prompt_with_boundary", with_boundary),
+        ("encode_prompt_with_derived_boundary_and_start", derived),
+    ] {
+        assert_eq!(
+            encode(&checked, &typo, tools, Thinking::Default),
+            encode(&plain, &typo, tools, Thinking::Default),
+            "{name}"
+        );
+    }
+    let mut cache = WarmTurnCache::new();
+    let warm = checked
+        .encode_prompt_warm_with_start_in_scope(&mut cache, "", &typo, tools, Thinking::Default)
+        .expect("warm encode")
+        .0;
+    assert_eq!(
+        warm,
+        plain
+            .encode_prompt(&typo, tools, Thinking::Default)
+            .expect("encode"),
+        "warm"
+    );
+    // The dictionary itself reports; the reporting is what the route serves.
+    let issues = checked
+        .spell_check()
+        .expect("checker")
+        .issues("hello wrold", true);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].word, "wrold");
+    assert_eq!(issues[0].suggestions, vec!["world".to_string()]);
 }

@@ -2,6 +2,7 @@ use super::{
     ChatTemplate, IncrementalDecoder, PromptMessage, Role, Tokenizer, ToolSpec,
     encode::ByteOffsets,
     protocol::{ChatProtocol, PreservedMarkers, ThinkingControl},
+    spellcheck::SpellChecker,
     toolcall::Start,
 };
 use crate::{EngError, checkpoint_json::UniqueValue};
@@ -56,6 +57,10 @@ pub struct TokenizerBundle {
     template: ChatTemplate,
     preserved: PreservedMarkers,
     notes: Vec<String>,
+    /// The Hunspell dictionary `POST /v1/spell-check` reports through; `None`
+    /// until an engine's `spell_check` key names one. The bundle never
+    /// changes a prompt: rendering and encoding read the messages as sent.
+    spell_check: Option<SpellChecker>,
     /// Bundle-local render/encode counter for the work comparison between
     /// the derived and three-pass boundary paths (the work tests pin
     /// derived <= reference on the deriving, ineligible-fallback,
@@ -585,6 +590,7 @@ impl TokenizerBundle {
             template,
             preserved,
             notes,
+            spell_check: None,
             #[cfg(test)]
             counts: std::sync::Mutex::new((0, 0)),
         })
@@ -693,6 +699,19 @@ impl TokenizerBundle {
 
     /// Renders the chat template to the prompt text that `encode_prompt` tokenizes, without
     /// tokenizing it. An empty render is refused, as `encode_prompt` refuses it.
+    /// Attaches the Hunspell dictionary at `dic` (see [`SpellChecker::load`])
+    /// for `POST /v1/spell-check`. Called while the bundle is still uniquely
+    /// held, at engine start: a bad dictionary fails the start.
+    pub fn enable_spell_check(&mut self, dic: &Path) -> Result<(), EngError> {
+        self.spell_check = Some(SpellChecker::load(dic)?);
+        Ok(())
+    }
+
+    /// The attached spell checker, for the report route.
+    pub fn spell_check(&self) -> Option<&SpellChecker> {
+        self.spell_check.as_ref()
+    }
+
     pub fn render_prompt(
         &self,
         msgs: &[PromptMessage],
