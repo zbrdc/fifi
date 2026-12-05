@@ -124,9 +124,22 @@ Rules.
 - **S1. Digests are taken at checkpoints, never per token.** The hot path carries `(fed, epoch)`. A checkpoint (a park write, a restore, the end of a verify window, the start of a continuation) takes the digests over the range it needs. The spill tier already computes a SHA-256 per 128-token block on write (`family/session_park.rs:2142`); R2 reads those digests instead of rehashing.
 - **S2. Logical, not physical.** The digest covers rows in logical position order. Moving KV between device, host and NVMe does not change it, and two instances holding equal state have equal identities.
 - **S3. Recurrent bytes are hashed, not their basis.** `advance_recurrent_basis` hashes the token chain and the delta slots (`family/step/chunk_identity.rs:66`), so two states with equal `ChunkId`s may hold different recurrent bytes. `PoisonChecksum` (`family/step/layout.rs:2195`) is the digest of the bytes; R2 wires it through the keep and restore path, which is unwired today (`family/step/keep.rs:20`).
-- **S4. Sampler state is named, not carried.** A sampler is built per request (`server/chat.rs:487`) and nothing carries it across requests. `checkpoint_state` and `rollback_state` have no production caller (`family/sampler.rs:719`, `:733`), and the generator word is readable in tests only (`:833`). R2 adds one production accessor, `Sampler::state_identity() -> SamplerStateIdentity { seed, rng_state, tokens_drawn }`, so a test or a receipt can tell a continued sampler from a restarted one. R2 does not make the sampler serializable and does not carry it; carrying is the reasoning-continuation lane's feature.
+- **S4. Sampler state is named, not carried.** A sampler is built per request (`server/chat.rs:487`) and nothing carries it across requests. `checkpoint_state` and `rollback_state` have no production caller (`family/sampler.rs:719`, `:733`), and the generator word is readable in tests only (`:833`). R2 adds one production accessor, `Sampler::state_identity()`, with the terms the reasoning-continuation lane named (section 9):
+
+```text
+SamplerStateIdentity {
+    seed, rng_state, tokens_drawn
+    params_digest, logit_bias_digest, token_counts_digest
+    grammar: Option<GrammarStateIdentity { phase, kmp_state, checkpoint_depth }>
+}
+```
+
+  `pending_logprobs` and `logprobs_top_k` change the emitted logprobs, not the next token, so they stay outside as pending generation state; `capture` is telemetry. Each digest is SHA-256 over an explicit rendering: the parameters' bit patterns in declaration order (`SamplingParams` is `PartialEq` over `f64`, `family/sampler.rs:283`), the sorted `(token_id, bias)` pairs, and the `BTreeMap<u32, u32>` counts. The grammar phase is rendered by variant and fields (`GrammarPhase`, `tokenizer/lazy_grammar.rs:38`) through `phase()`, `kmp_state()` and `checkpoint_depth()` (`:361`, `:372`, `:377`). `tokens_drawn` is not tracked today; R2c adds the counter of successful draws. `token_counts` has two writers, `sample` (`:865`) and `observe_external_token` (`:805`), and `rollback_state` restores the map (`:749`); the digest shows at a boundary whether it is a pure function of the committed generated tokens.
+
+  R2 does not make the sampler serializable and does not carry it. It leaves `checkpoint_state` and `rollback_state` unwired, with their staged reason in the code, until the S2 slice (E10) calls them at suspend and resume; wiring them before their caller exists would create a production path with no qualification.
 - **S5. Equality is explicit.** Two identities are equal when shape, rows, epoch and both digests are equal. A different epoch means "may differ", never "equal".
 - **S6. Nothing in saved state changes.** The record is computed from existing bytes and written to receipts and logs only. Honeycomb's canonical state, the block keys and the namespaces are untouched.
+- **S7. Checkpoints are not bound to the restore path.** `Executor::restore_prefix` (`family/executor.rs:338`) is today's only restoration path and the one prefix identity names, but it is not the continuation path: main has no mid-generation restore. The identity is taken after a prefix restore and at a continuation boundary alike, over the same session-state structure.
 
 ## 7. What a reply and a receipt say
 
@@ -150,7 +163,7 @@ Switch `FIFI_ENGINE_IDENTITY`, default off, tri-state like every other switch. W
 | R2a ownership | `sched/worker.rs` (`Shared`, spawn), `family/execution_identity.rs`, `server/router.rs` | two engines report distinct ids in `/v1/engines` and `/v1/system`; every record R2 touches names an owner |
 | R2a receipt | `server/chat.rs`, `server/reply.rs`, `server/reqlog.rs`, `server/completions.rs` | the one new receipt field and the request-log key-set tests, added jointly with the elastic-adaptive-execution lane, which holds custody of the first three files for E2 |
 | R2b numerical identity and residency condition | `family/execution_identity.rs`, `family/mem/moe_context.rs`, `family/mem/phase_residency.rs` (accessors only) | equal terms give equal digests; one differing arithmetic switch gives a different digest; a residency change leaves the digest unchanged |
-| R2c session state | `family/step/keep.rs`, `family/step/layout.rs`, `family/sampler.rs` | equal logical state gives equal identity; an appended row changes `fed` and the digest; a rewind bumps `epoch`; identity equal across a tier move |
+| R2c session state | `family/step/keep.rs`, `family/step/layout.rs`, `family/sampler.rs` | equal logical state gives equal identity; an appended row changes `fed` and the digest; a rewind bumps `epoch`; identity equal across a tier move; two samplers that differ only in grammar position report different identities; the same committed tokens give the same `token_counts` digest |
 | R2d profile | `family/execution_identity.rs`, `sched/worker.rs` | requested and effective settings appear with their origin; an unclassified row is reported and absent from the numerical digest |
 
 No device gate. R3's verify-window state test is the first device consumer of R2c.
@@ -160,7 +173,7 @@ No device gate. R3's verify-window state test is the first device consumer of R2
 | Lane | What R2 asks | What R2 promises |
 |---|---|---|
 | Honeycomb (park store, paged pool, block tables) | confirm that `ParkIdentity.template` holding the tokenizer digest is intended or fix it; decide whether park identity should carry arithmetic terms, knowing that a namespace change makes parked entries unreadable | no field in the canonical state, the block keys or the namespaces; session-state identity computed from the existing per-block digests and `PoisonChecksum` |
-| Reasoning continuation | which sampler state a continuation must carry beyond `seed`, `rng_state` and `tokens_drawn`; whether grammar-controller state belongs; whether `Executor::restore_prefix` (`family/executor.rs:338`) is the path to identify | a production `Sampler::state_identity()` and a session-state identity at checkpoints; this lane carries no state |
+| Reasoning continuation | Answered 05:56Z from REGISTER-7 section 4: the sampler identity covers the seven terms of S4, grammar included; `restore_prefix` is the prefix path and not the continuation path (S7); `checkpoint_state` and `rollback_state` stay unwired with a staged reason until S2 (E10) calls them. | a production `Sampler::state_identity()` and a session-state identity at checkpoints; this lane carries no state and wires no rollback |
 | Virtualization (`task/virtualization-wave1`) | which owner key the paged pool, the block tables, `VirtualExpertPool` and `LoopArena` use, and whether two engines in one process can share a pool | `EngineInstanceId` as the owner key and the ownership invariant; this lane does not rebase, land or cherry-pick that branch |
 | Multi-model residency | whether co-residency means two engines in one process or two processes; if one process, join the host-ledger and disk-budget design | per-engine numerical identity and residency condition, so two engines are distinguishable in a receipt and a matched comparison pins residency |
 | Host admission | per-instance promises inside one process, and a load window per instance | nothing reserved by R2 |
@@ -178,4 +191,4 @@ No device gate. R3's verify-window state test is the first device consumer of R2
 - Three identity systems are independent: prefix and disk (`LoadIdentity.numeric_path`), park (`ParkIdentity.cache_config`, rope and layout only) and Flint's `cache_config_hash` (`family/flint/park_identity.rs:105`). A new arithmetic term must be added to each, and none of the park builders receives a numeric string or a switch state. Owners: Honeycomb, KVQ.
 - Bolt's pool namespace is a hex-decode of the weights digest with an XOR fallback and no tenant (`family/gemma/gemma4/resident/bolt.rs:296`). Owner: Gemma 4 with Honeycomb.
 - Two engines in one process share one host-ledger promise and one load window, and each opens its own disk budget and directory lock on one cache directory. Owners: host admission, multi-model residency.
-- The sampler's rollback API and `PoisonChecksum` have no production callers. Owners: reasoning continuation (sampler), this lane (checksum, as R2c).
+- The sampler's rollback API and `PoisonChecksum` have no production callers. Owners: reasoning continuation (sampler; stays unwired until S2 by that lane's decision), this lane (checksum, as R2c).
