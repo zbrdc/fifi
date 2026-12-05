@@ -223,10 +223,11 @@ pub(crate) struct EngineConfig {
     pub(crate) notice_toolwrap: Option<bool>,
     /// Opt-in spell checking of user prompts before tokenization: the path of a
     /// Hunspell `.dic` word list, with the `.aff` rules beside it (same stem)
-    /// applied when present. Misspelled prose words in USER-role content (and raw
-    /// `/v1/completions` prompts) take the dictionary's first correction before
-    /// the chat template renders; every other role is never touched. Absent: the
-    /// prompt is tokenized as sent.
+    /// applied when present. Every unknown prose word in USER-role content (and
+    /// raw `/v1/completions` and `/v1/token/encode` prompts) takes the
+    /// dictionary's nearest word within one edit before the chat template
+    /// renders; every other role is never touched. Absent: the prompt is
+    /// tokenized as sent.
     pub(crate) spell_check: Option<PathBuf>,
     /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry
     /// only: `true` marks the prompt boundary so the engine can save and restore a prefix

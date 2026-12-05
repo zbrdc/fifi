@@ -936,7 +936,7 @@ impl TokenizerBundle {
         thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
         let (ids, bounds, derived, _start) =
-            self.derive_boundary(msgs, tools, thinking.into(), None)?;
+            self.derive_boundary(&self.checked(msgs), tools, thinking.into(), None)?;
         Ok((ids, bounds, derived))
     }
 
@@ -946,7 +946,7 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
-        self.derive_boundary(msgs, tools, thinking.into(), None)
+        self.derive_boundary(&self.checked(msgs), tools, thinking.into(), None)
     }
 
     /// Incremental warm-turn encoding on a per-session cache: byte-exact
@@ -1268,8 +1268,7 @@ impl TokenizerBundle {
         key: WarmKey,
         digest: Option<[u8; 32]>,
     ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
-        let (ids, bounds, _exact, start) =
-            self.encode_prompt_with_derived_boundary_and_start(msgs, tools, thinking)?;
+        let (ids, bounds, _exact, start) = self.derive_boundary(msgs, tools, thinking, None)?;
         match bounds.tip {
             Some(tip) if tip > 0 && tip < ids.len() => {
                 if let Ok(head_render) = self.counted_head_render(msgs, tools, thinking) {
@@ -1364,11 +1363,18 @@ impl TokenizerBundle {
         thinking: impl Into<ThinkingControl>,
         suffix_override: &[u32],
     ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
-        let (ids, bounds, derived, _start) =
-            self.derive_boundary(msgs, tools, thinking.into(), Some(suffix_override))?;
+        let (ids, bounds, derived, _start) = self.derive_boundary(
+            &self.checked(msgs),
+            tools,
+            thinking.into(),
+            Some(suffix_override),
+        )?;
         Ok((ids, bounds, derived))
     }
 
+    /// Takes the request's messages after [`Self::checked`] has run: the
+    /// public wrappers apply it, and the warm fallback reaches this with
+    /// messages it checked at its own entry, so no path scans twice.
     fn derive_boundary(
         &self,
         msgs: &[PromptMessage],
@@ -1376,7 +1382,6 @@ impl TokenizerBundle {
         thinking: ThinkingControl,
         suffix_override: Option<&[u32]>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
-        let msgs = &self.checked(msgs);
         // The full prompt renders once; the ids, the suffix step and the
         // fallback all reuse it. The head renders once, reused by both the
         // suffix step and the fallback encode — the fallback's renders and

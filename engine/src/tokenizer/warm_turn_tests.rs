@@ -2422,3 +2422,75 @@ fn seed_resends_follows_the_repository_switch_rule() {
         "a non-UTF-8 value disables (fail-safe)"
     );
 }
+
+/// The spell check runs before the warm cache's key, digest and head
+/// render: a typo in the first turn is corrected on the way in, so the
+/// appended turn hits the cached head and a resend reuses the stored ids,
+/// both equal to a plain bundle's encode of the corrected messages.
+#[test]
+fn warm_hits_and_resends_on_spell_checked_turns() {
+    let (dir, mut checked) = fixture_bundle(TEMPLATE_FIELDS);
+    std::fs::write(dir.path().join("test.dic"), "2\nhello\nworld\n").expect("write dic");
+    checked
+        .enable_spell_check(&dir.path().join("test.dic"))
+        .expect("enable");
+    let (_plain_dir, plain) = fixture_bundle(TEMPLATE_FIELDS);
+    let tools = Vec::new();
+    let conversation = |first: &str| {
+        vec![
+            message(Role::System, "You are careful."),
+            message(Role::User, first),
+        ]
+    };
+    let appended = |first: &str| {
+        let mut msgs = conversation(first);
+        msgs.push(message(Role::Assistant, "hi"));
+        msgs.push(message(Role::User, "more"));
+        msgs
+    };
+    let mut cache = WarmTurnCache::new();
+    let (seed_ids, _) = checked
+        .encode_prompt_warm(
+            &mut cache,
+            &conversation("hello wrold"),
+            &tools,
+            Thinking::Default,
+        )
+        .expect("seed");
+    assert_eq!(
+        seed_ids,
+        plain
+            .encode_prompt(&conversation("hello world"), &tools, Thinking::Default)
+            .expect("seed oracle"),
+        "the seed turn corrects on the way in"
+    );
+    let fallbacks = cache.fallbacks();
+    let oracle = plain
+        .encode_prompt(&appended("hello world"), &tools, Thinking::Default)
+        .expect("append oracle");
+    let (hit_ids, _) = checked
+        .encode_prompt_warm(
+            &mut cache,
+            &appended("hello wrold"),
+            &tools,
+            Thinking::Default,
+        )
+        .expect("append hit");
+    assert_eq!(hit_ids, oracle, "the hit encodes the corrected text");
+    assert_eq!(cache.reuses(), 1, "the corrected head is the cached head");
+    assert_eq!(
+        cache.fallbacks(),
+        fallbacks,
+        "the appended turn is no fallback"
+    );
+    let (resend_ids, _) = checked
+        .encode_prompt_warm(
+            &mut cache,
+            &appended("hello wrold"),
+            &tools,
+            Thinking::Default,
+        )
+        .expect("resend");
+    assert_eq!(resend_ids, oracle, "the resend serves the same ids");
+    assert_eq!(cache.reuses(), 2, "the resend reuses the stored ids");
+}

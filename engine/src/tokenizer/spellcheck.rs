@@ -9,12 +9,15 @@
 //! the user wrote. A letter run is corrected only when it has at least
 //! `MIN_WORD_LEN` letters, is lowercase or has one leading capital
 //! (acronyms and CamelCase are never touched), sits between whitespace or
-//! prose quotes and punctuation (URLs, paths, identifiers and digit-adjacent
-//! runs are never touched), is unknown to the dictionary, and the
-//! suggester's first edit-distance candidate replaces it. Ngram similarity
-//! is off: it is slow and guesses far from the word. A domain term the
-//! dictionary lacks is left alone only when no near word exists; add it to
-//! the `.dic` file to be sure.
+//! prose quotes and punctuation (runs glued to `_`, `-`, `/` or digits are
+//! never touched), is unknown to the dictionary, and the suggester's first
+//! edit-distance candidate replaces it; a candidate that splits the run
+//! into two words is refused. Ngram similarity is off: it is slow and
+//! guesses far from the word. This still replaces ANY unknown such word
+//! that has a one-edit neighbour in the dictionary (`numpy` -> `lumpy`,
+//! `async` -> `sync` with en_US), including the stem before a `.` in
+//! `name.ext`: use a dictionary that matches the prompt's language and add
+//! domain terms to a custom `.dic`.
 //!
 //! shortcut: every message is re-scanned on every request and the first
 //! suggestion is taken with no edit-distance cap, upgrade to a per-word
@@ -141,7 +144,7 @@ impl SpellChecker {
             .with_ngram_suggestions(false)
             .suggest(word, suggestions);
         let first = suggestions.first()?;
-        (first != word).then(|| first.clone())
+        (first != word && !first.contains(' ')).then(|| first.clone())
     }
 }
 
@@ -169,7 +172,7 @@ fn letter_runs(text: &str) -> impl Iterator<Item = (usize, &str, Option<char>, O
 }
 
 /// A run may start at the text start, after whitespace, or after an
-/// opening quote or bracket.
+/// opening quote or bracket; the segment after a `.`, `/` or `_` never is.
 fn opens(before: Option<char>) -> bool {
     match before {
         None | Some('"') | Some('\'') | Some('(') | Some('[') | Some('“') | Some('‘') => true,
@@ -178,8 +181,9 @@ fn opens(before: Option<char>) -> bool {
 }
 
 /// A run may end at the text end, before whitespace, or before closing
-/// punctuation. `_`, `-`, `/`, `.`-adjacent and digit-adjacent runs are
-/// parts of identifiers, paths and URLs, not words.
+/// punctuation, `.` and `,` included: a sentence-final typo is a typo, and
+/// so is the stem before a `.` in `name.ext`. Runs glued to `_`, `-` or a
+/// digit are parts of identifiers and paths, not words.
 fn closes(after: Option<char>) -> bool {
     match after {
         None | Some('.') | Some(',') | Some(';') | Some(':') | Some('!') | Some('?')
@@ -223,6 +227,9 @@ mod tests {
         );
         assert_eq!(fixed(&checker, "wrold's"), "world's");
         assert_eq!(fixed(&checker, "recieve.info"), "receive.info");
+        // The stem before a `.` is a candidate; the segment after it is not.
+        assert_eq!(fixed(&checker, "wrold.rs"), "world.rs");
+        assert_eq!(fixed(&checker, "info.wrold"), "info.wrold");
         assert_eq!(
             fixed(&checker, "hello, world"),
             "hello, world",
@@ -258,6 +265,23 @@ mod tests {
             assert_eq!(corrected, untouched, "{untouched:?} must stay as written");
             assert_eq!(count, 0, "{untouched:?}");
         }
+    }
+
+    #[test]
+    fn a_suggestion_that_splits_the_word_in_two_is_refused() {
+        let checker = checker();
+        // spellbook offers the split on its own; the policy is what refuses it.
+        let mut offered = Vec::new();
+        checker
+            .dictionary
+            .suggester()
+            .with_ngram_suggestions(false)
+            .suggest("helloworld", &mut offered);
+        assert!(
+            offered.iter().any(|s| s.contains(' ')),
+            "spellbook offers a two-word split: {offered:?}"
+        );
+        assert_eq!(fixed(&checker, "helloworld"), "helloworld");
     }
 
     #[test]
