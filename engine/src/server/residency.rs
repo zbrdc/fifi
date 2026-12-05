@@ -120,6 +120,8 @@ pub(crate) struct ManagedEngineRow {
     pub(crate) residency_state: &'static str,
     pub(crate) resident: bool,
     pub(crate) load_count: u64,
+    /// The resident worker's own instance identity, once its engine row reported one.
+    pub(crate) instance_id: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) degradation: Option<String>,
 }
@@ -153,6 +155,8 @@ struct LiveWorker {
     addr: String,
     key: String,
     context_limit: Option<u32>,
+    /// The worker's own instance identity, once its engine row reported one.
+    instance_id: Option<String>,
     /// What the worker's engine said it serves without, once it reported ready.
     degradation: Option<String>,
     child: Mutex<Option<Child>>,
@@ -482,6 +486,10 @@ impl ResidencyManager {
                     ),
                 };
                 ManagedEngineRow {
+                    instance_id: match &slot.phase {
+                        SlotPhase::Resident(worker) => worker.instance_id.clone(),
+                        _ => None,
+                    },
                     degradation: match &slot.phase {
                         SlotPhase::Resident(worker) => worker.degradation.clone(),
                         _ => None,
@@ -1103,6 +1111,10 @@ fn spawn_and_wait_ready(
                         addr,
                         key,
                         context_limit,
+                        instance_id: engine
+                            .get("instance_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         degradation: engine
                             .get("degradation")
                             .and_then(Value::as_str)
@@ -1435,6 +1447,7 @@ mod tests {
             addr: "127.0.0.1:9".to_string(),
             key: String::new(),
             context_limit: None,
+            instance_id: None,
             degradation: None,
             child: Mutex::new(Some(child)),
             config_path: PathBuf::new(),
@@ -1571,7 +1584,7 @@ mod tests {
             &script,
             format!(
                 r#"#!/usr/bin/env python3
-import http.server, json, os, signal, socketserver, sys, threading
+import http.server, json, os, secrets, signal, socketserver, sys, threading
 
 cfg_path = sys.argv[3]
 cfg = json.load(open(cfg_path))
@@ -1579,6 +1592,7 @@ eng = cfg["engines"][0]
 eid = eng["id"]
 model = eng.get("model", eid)
 key = os.environ["ENGINESRV_API_KEY"]
+instance = secrets.token_hex(16)
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -1587,7 +1601,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("authorization") != f"Bearer {{key}}":
             self.send_response(401); self.end_headers(); return
         if self.path == "/v1/engines":
-            body = json.dumps({{"engines": [{{"id": eid, "model": model, "state": "ready", "context_limit": eng.get("context_limit", 1024)}}]}}).encode()
+            body = json.dumps({{"engines": [{{"id": eid, "model": model, "state": "ready", "context_limit": eng.get("context_limit", 1024), "instance_id": instance}}]}}).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
@@ -1690,6 +1704,7 @@ httpd.serve_forever()
         assert_eq!(models["data"].as_array().expect("data array").len(), 2);
 
         // 2. Drive 3 switches: dormant->qwen36, qwen36->inkling2, inkling2->qwen36, qwen36->inkling2.
+        let mut resident_ids: Vec<(String, String)> = Vec::new();
         for (model, expected) in [
             ("qwen36", "reply-from-qwen36"),
             ("inkling2", "reply-from-inkling2"),
@@ -1711,7 +1726,30 @@ httpd.serve_forever()
             let text = String::from_utf8_lossy(&bytes);
             assert!(text.contains(expected), "{text}");
             drain_counter.fetch_add(1, Ordering::Relaxed);
+            let (_, _, bytes) =
+                testkit::send(&app, testkit::get("/v1/engines", Some(testkit::API_KEY))).await;
+            let engines: Value = serde_json::from_slice(&bytes).expect("engines json");
+            let row = engines["engines"]
+                .as_array()
+                .expect("engine rows")
+                .iter()
+                .find(|row| row["id"] == json!(model))
+                .unwrap_or_else(|| panic!("no row for {model}: {engines}"));
+            resident_ids.push((
+                model.to_string(),
+                row["instance_id"].as_str().unwrap_or_default().to_string(),
+            ));
         }
+        // The front reports the resident worker's own instance identity, and a later start of one
+        // configured id gets another: the first and the third switch both load qwen36.
+        assert_eq!(resident_ids.len(), 4);
+        assert!(
+            resident_ids.iter().all(|(_, id)| !id.is_empty()),
+            "{resident_ids:?}"
+        );
+        assert_eq!(resident_ids[0].0, "qwen36");
+        assert_eq!(resident_ids[2].0, "qwen36");
+        assert_ne!(resident_ids[0].1, resident_ids[2].1, "{resident_ids:?}");
 
         // 3. Inspect /v1/engines residency receipts: 4 transitions, 3 drains all complete + baseline OK.
         let (st, _, bytes) =

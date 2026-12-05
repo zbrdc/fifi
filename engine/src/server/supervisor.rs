@@ -1506,7 +1506,7 @@ mod tests {
         if crate::family::engine_identity::EngineIdentity::Enabled.on() {
             assert_eq!(row["instance_id"].as_str(), Some(own.as_str()), "{row}");
         } else {
-            assert!(row["instance_id"].is_null(), "{row}");
+            assert!(row.get("instance_id").is_none(), "{row}");
         }
     }
 

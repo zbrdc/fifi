@@ -423,7 +423,6 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                 route_trace_enabled && entry.family == crate::family::qwen::qwen36::factory::FAMILY;
             let mut engine = serde_json::json!({
                 "id": entry.id,
-                "instance_id": entry.handle.instance().map(|instance| &instance.instance_id),
                 "model": entry.model,
                 "family": entry.family,
                 "state": state_name(status),
@@ -455,6 +454,11 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "preempted_swap": metrics.admission.preempted_swap,
                 },
             });
+            // Present only when the engine was named with an instance identity, like `execution`
+            // below: with the switch off the row is what it was before.
+            if let Some(instance) = entry.handle.instance() {
+                engine["instance_id"] = json!(instance.instance_id);
+            }
             if status != crate::sched::worker::EngineState::Loading
                 && let Some(plan) = entry.handle.mlx_execution()
             {
@@ -1458,7 +1462,7 @@ mod tests {
                 if on {
                     assert_eq!(row["instance_id"].as_str(), named.as_deref(), "{path}");
                 } else {
-                    assert!(row["instance_id"].is_null(), "{path}: {row}");
+                    assert!(row.get("instance_id").is_none(), "{path}: {row}");
                 }
             }
             if on {

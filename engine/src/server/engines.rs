@@ -33,7 +33,6 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             let engine_state = entry.handle.state();
             let mut row = serde_json::json!({
                 "id": entry.id,
-                "instance_id": entry.handle.instance().map(|instance| &instance.instance_id),
                 "model": entry.model,
                 "model_dir": entry.model_dir.display().to_string(),
                 "state": state_name(engine_state),
@@ -42,6 +41,11 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
                 "memory_held_until_restart": entry.memory_held_until_restart(),
             });
             let cells = row.as_object_mut().expect("row is an object");
+            // Present only when the engine was named with an instance identity, like the stage
+            // and the failure below: with the switch off the row is what it was before.
+            if let Some(instance) = entry.handle.instance() {
+                cells.insert("instance_id".into(), instance.instance_id.clone().into());
+            }
             // Present only when the engine serves without something, like the stage and the
             // failure below.
             if let Some(detail) = entry.handle.degradation() {
@@ -65,7 +69,6 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
     for worker in state.workers().snapshot() {
         let mut row = serde_json::json!({
             "id": worker.id,
-            "instance_id": worker.status.instance_id,
             "model": worker.model,
             "model_dir": worker.model_dir.display().to_string(),
             "state": worker.status.state,
@@ -74,6 +77,10 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             "supervised": true,
         });
         let cells = row.as_object_mut().expect("row is an object");
+        // The worker's own identity, once its health poll reported one.
+        if let Some(instance_id) = &worker.status.instance_id {
+            cells.insert("instance_id".into(), instance_id.clone().into());
+        }
         if let Some(stage) = worker.status.load_stage {
             cells.insert("load_stage".into(), stage.into());
         }
@@ -108,6 +115,9 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
                 "residency_state": item.residency_state,
                 "load_count": item.load_count,
             });
+            if let Some(instance_id) = &item.instance_id {
+                row["instance_id"] = serde_json::json!(instance_id);
+            }
             if let Some(error) = item.error {
                 row["error"] = serde_json::json!({ "message": error });
             }
