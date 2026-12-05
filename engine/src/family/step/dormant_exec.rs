@@ -4624,9 +4624,36 @@ mod tests {
             admitted.rows, rows,
             "the admitted rows are the requested rows"
         );
+        // The boundary, not a tautology: `generous - keep` is exactly `need`, and the admitted
+        // rows equal the requested rows, so asserting the admitted state fits that budget asserts
+        // `need <= need`. One position's rate less than the state costs is the smallest budget
+        // that must refuse a row (`CLOSURE-CHECK-CORRECTIVE.md`, O5).
+        let tight = plan_step_rows_for_free(
+            &plan,
+            q8,
+            rate,
+            0,
+            generous - rate,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+        )
+        .expect("a budget one position's rate short still admits what it funds");
         assert!(
-            count_state_bytes(&plan, admitted.rows, q8).expect("state bytes") <= generous - keep,
-            "the admitted state fits the budget it was admitted against"
+            tight.rows < rows,
+            "a budget one position's rate short of the state must not admit every requested \
+             row: admitted {} of {}",
+            tight.rows,
+            rows
+        );
+        assert!(
+            count_state_bytes(&plan, tight.rows, q8).expect("state bytes")
+                <= generous - rate - keep,
+            "the rows admitted against the tight budget fit it"
         );
 
         // Exhaustion: half the state's bytes cannot fund the floor, and the refusal names the
