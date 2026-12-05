@@ -82,6 +82,10 @@ pub(crate) enum CapabilityState {
     /// No owner says whether it exists here.
     Unknown,
     /// It exists in principle and cannot be had right now: no device, a switch off.
+    #[allow(
+        dead_code,
+        reason = "a probed device states it; HX-7's adapters write it"
+    )]
     Unavailable,
     /// It exists and nobody has measured what it costs.
     Unmeasured,
@@ -552,6 +556,26 @@ mod tests {
         assert_eq!(one.profile_digest, two.profile_digest);
         assert_eq!(one.digest, two.digest);
         assert_ne!(quiet.observations, busy.observations);
+        // The static part is the whole input of a profile: a sampled figure added to it breaks
+        // this key set.
+        let mut keys: Vec<String> = serde_json::to_value(&quiet.statics)
+            .expect("json")
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "capabilities",
+                "cpu_arch",
+                "cpu_isa",
+                "devices",
+                "memory_topology"
+            ]
+        );
 
         let mut other = quiet.statics.clone();
         other.memory_topology = MemoryTopologyClass::Unified;
