@@ -351,4 +351,265 @@ mod tests {
             "the reference pools one key head"
         );
     }
+
+    /// The reference's record (`engine/testdata/qwen4/indexer-parity.bin`, written by
+    /// `qualification/qwen4-indexer-fixture/make_fixture.py` from the reference's own
+    /// forward): `QWEN4IDX`, the header's length, the JSON header, then the arrays the
+    /// header lists as little-endian f32 or i32.
+    struct Record<'a> {
+        header: serde_json::Value,
+        bytes: &'a [u8],
+    }
+
+    impl<'a> Record<'a> {
+        fn parse(bytes: &'a [u8]) -> Self {
+            assert_eq!(&bytes[..8], b"QWEN4IDX", "the record's magic");
+            let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let header = serde_json::from_slice(&bytes[12..12 + header_len]).expect("the header");
+            let record = Self { header, bytes };
+            let width: usize = record.header["arrays"]
+                .as_array()
+                .expect("the arrays")
+                .iter()
+                .map(|array| record.width(array))
+                .sum();
+            assert_eq!(
+                12 + header_len + width,
+                bytes.len(),
+                "no bytes past the arrays"
+            );
+            record
+        }
+
+        /// The bytes of one array of the header.
+        fn width(&self, array: &serde_json::Value) -> usize {
+            4 * array["shape"]
+                .as_array()
+                .expect("the shape")
+                .iter()
+                .map(|n| n.as_u64().unwrap() as usize)
+                .product::<usize>()
+        }
+
+        /// The array `name` as raw little-endian words.
+        fn raw(&self, name: &str) -> &'a [u8] {
+            let header_len = u32::from_le_bytes(self.bytes[8..12].try_into().unwrap()) as usize;
+            let mut at = 12 + header_len;
+            for array in self.header["arrays"].as_array().expect("the arrays") {
+                let width = self.width(array);
+                if array["name"] == name {
+                    return &self.bytes[at..at + width];
+                }
+                at += width;
+            }
+            panic!("the record has no array {name}")
+        }
+
+        fn f32(&self, name: &str) -> Vec<f32> {
+            self.raw(name)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect()
+        }
+
+        fn i32(&self, name: &str) -> Vec<i32> {
+            self.raw(name)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| i32::from_le_bytes(*word))
+                .collect()
+        }
+
+        fn number(&self, path: &str) -> f64 {
+            self.header
+                .pointer(path)
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or_else(|| panic!("the record has no number at {path}"))
+        }
+
+        fn case(&self, case: &str, key: &str) -> usize {
+            self.header["cases"][case][key].as_u64().unwrap() as usize
+        }
+    }
+
+    const RECORD: &[u8] = include_bytes!("../../../testdata/qwen4/indexer-parity.bin");
+
+    /// The record's case under the shared dims: the model's geometry, the model's rotary
+    /// width and theta, the case's budget.
+    fn record_dims(record: &Record<'_>, case: &str) -> IndexerDims {
+        IndexerDims::new(
+            record.number("/config/indexer_n_heads") as u32,
+            record.number("/config/indexer_head_dim") as u32,
+            record.number("/config/indexer_compress_ratio") as u32,
+            record.case(case, "budget") as u32,
+            record.number("/rotary_width") as u32,
+            record.number("/rope/rope_theta") as f32,
+            record.number("/config/rms_norm_eps") as f32,
+        )
+        .expect("the reference's geometry")
+    }
+
+    /// Whether two roped rows agree: over the rotary width the two implementations form
+    /// the angle by different f32 operations (a division against a reciprocal and a
+    /// product), so the angle differs by a few ulps of a `pos`-sized value and the element
+    /// `a cos - b sin`, beside the norm's own 1e-5, by up to `(|a| + |b|) pos 4e-7`; the
+    /// rest of the row is the norm's 1e-5. `pre` is the row before the rope.
+    fn close_rope(
+        got: &[f32],
+        expected: &[f32],
+        pre: &[f32],
+        pos: usize,
+        dims: IndexerDims,
+    ) -> bool {
+        let half = dims.rotary_dim as usize / 2;
+        got.len() == expected.len()
+            && got.len() == pre.len()
+            && got
+                .iter()
+                .zip(expected)
+                .zip(pre)
+                .enumerate()
+                .all(|(i, ((x, y), a))| {
+                    let bound = if i < dims.rotary_dim as usize {
+                        let partner = if i < half { i + half } else { i - half };
+                        1e-5 + (a.abs() + pre[partner].abs()) * pos as f32 * 4e-7
+                    } else {
+                        1e-5
+                    };
+                    (x - y).abs() <= bound
+                })
+    }
+
+    /// The positions of a selection row of the record: its entries that are not padding.
+    fn positions(row: &[i32]) -> Vec<usize> {
+        row.iter()
+            .filter_map(|&p| usize::try_from(p).ok())
+            .collect()
+    }
+
+    #[test]
+    fn the_shared_math_matches_the_reference_indexer_at_every_token() {
+        let record = Record::parse(RECORD);
+        let dims = record_dims(&record, "a");
+        let (heads, head_dim, ratio) = (
+            dims.heads as usize,
+            dims.head_dim as usize,
+            dims.ratio as usize,
+        );
+        let (tokens, blocks) = (record.case("a", "tokens"), record.case("a", "blocks"));
+        let q_norm = record.f32("a.q_norm");
+        let k_norm = record.f32("a.k_norm");
+        let qk = record.f32("a.qk");
+        let row = qk.len() / tokens;
+        assert_eq!(
+            row,
+            (heads + 1) * head_dim,
+            "four query heads, one key head"
+        );
+        // The raw key stream is the key head's slice of every projected row.
+        let ik: Vec<f32> = (0..tokens)
+            .flat_map(|t| {
+                qk[t * row + heads * head_dim..(t + 1) * row]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let reference_q = record.f32("a.q");
+        let reference_k = record.f32("a.k");
+        let reference_scores = record.f32("a.scores");
+        assert_eq!(reference_scores.len(), tokens * blocks);
+        // The reference pools the incomplete last group too (zero-padded), and scores it;
+        // only complete groups are visible to a selection.
+        assert_eq!(blocks, tokens.div_ceil(ratio));
+        let complete = tokens / ratio;
+        let selected = record.i32("a.selected");
+        let selected_row = selected.len() / tokens;
+
+        for b in 0..complete {
+            let raw = &ik[b * ratio * head_dim..(b + 1) * ratio * head_dim];
+            let key = block_key(dims, raw, b, &k_norm).expect("block key");
+            let expected = &reference_k[b * head_dim..(b + 1) * head_dim];
+            let mut pool = vec![0.0f32; head_dim];
+            for r in 0..ratio {
+                for (i, p) in pool.iter_mut().enumerate() {
+                    *p += raw[r * head_dim + i] / ratio as f32;
+                }
+            }
+            let pre = rms0(&pool, &k_norm, dims.eps).expect("the pooled key before rope");
+            assert!(
+                close_rope(&key, expected, &pre, b * ratio, dims),
+                "block {b}: {key:?} against {expected:?}"
+            );
+        }
+        let mut worst = 0.0f32;
+        for pos in 0..tokens {
+            let ip = &qk[pos * row..(pos + 1) * row];
+            let token_queries = queries(dims, ip, &q_norm, pos as u32).expect("queries");
+            for h in 0..heads {
+                let expected =
+                    &reference_q[(pos * heads + h) * head_dim..(pos * heads + h + 1) * head_dim];
+                let pre = rms0(&ip[h * head_dim..(h + 1) * head_dim], &q_norm, dims.eps)
+                    .expect("the query before rope");
+                assert!(
+                    close_rope(&token_queries[h], expected, &pre, pos, dims),
+                    "token {pos} head {h}: {:?} against {expected:?}",
+                    token_queries[h]
+                );
+            }
+            let score =
+                block_scores(dims, &token_queries, &ik, &k_norm, pos as u32).expect("scores");
+            assert_eq!(score.len(), (pos + 1) / ratio);
+            for b in 0..score.len() {
+                let expected = f64::from(reference_scores[pos * blocks + b]);
+                let error = ((score[b] - expected) / expected.abs().max(1e-30)).abs();
+                worst = worst.max(error as f32);
+            }
+            let selection = select_positions(dims, &score, pos as u32).expect("selection");
+            let expected = positions(&selected[pos * selected_row..(pos + 1) * selected_row]);
+            assert_eq!(selection, expected, "token {pos}");
+        }
+        assert!(worst < 1e-4, "the worst relative score error is {worst}");
+        // A boundary that is not a tie of zero-scored blocks keeps a gap no rounding of the
+        // shared math closes; a tie is resolved by the shared rule, the lower block first,
+        // as the reference's deterministic mode resolves it.
+        for (_, gap) in margins::take() {
+            assert!(
+                gap == 0.0 || gap > 10.0 * f64::from(worst),
+                "boundary gap {gap} against the score error {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_selection_holds_the_models_budget_on_the_reference_scores() {
+        let record = Record::parse(RECORD);
+        let dims = record_dims(&record, "b");
+        let ratio = dims.ratio as usize;
+        let blocks = record.case("b", "blocks");
+        let checked = record.i32("b.checked");
+        let scores = record.f32("b.scores");
+        let selected = record.i32("b.selected");
+        let score_row = scores.len() / checked.len();
+        let selected_row = selected.len() / checked.len();
+        assert_eq!(score_row, blocks);
+        assert_eq!(selected_row, dims.budget as usize + ratio - 1);
+        for (i, &pos) in checked.iter().enumerate() {
+            let pos = pos as usize;
+            let visible = (pos + 1) / ratio;
+            let score: Vec<f64> = scores[i * blocks..i * blocks + visible]
+                .iter()
+                .map(|&s| f64::from(s))
+                .collect();
+            let selection = select_positions(dims, &score, pos as u32).expect("selection");
+            let expected = positions(&selected[i * selected_row..(i + 1) * selected_row]);
+            assert_eq!(selection, expected, "token {pos}");
+        }
+        assert!(
+            !margins::take().is_empty(),
+            "the checked tokens include ones that drop blocks"
+        );
+    }
 }
