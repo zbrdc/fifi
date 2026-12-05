@@ -649,7 +649,12 @@ impl PrefillArena {
         #[cfg(not(test))]
         let (scribble, hooks) = (false, ArenaHooks::default());
         let arena = allocate_zeroed(ctx, stream, &tensors, scribble, hooks)?;
+        crate::family::mem::alloc_sampler::sample("q36_prefill_part_before");
         let part = ctx.allocate(CPF_ATTN_PART_CAP)?;
+        crate::family::mem::alloc_sampler::sample_with(
+            "q36_prefill_part_after",
+            &[("part_bytes", CPF_ATTN_PART_CAP as i64)],
+        );
         #[cfg(test)]
         io::bump_alloc();
         Ok(Self {
@@ -687,6 +692,10 @@ impl PrefillArena {
             return Err(EngError::BadRequest("KV8 staging already attached".into()));
         }
         let buffer = ctx.allocate(plan.bytes)?;
+        crate::family::mem::alloc_sampler::sample_with(
+            "q36_kv8_staging",
+            &[("kv8_staging_bytes", plan.bytes as i64)],
+        );
         #[cfg(test)]
         io::bump_alloc();
         self.kv8_staging = Some((plan, buffer, segmented));

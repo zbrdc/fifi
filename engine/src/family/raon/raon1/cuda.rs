@@ -480,6 +480,7 @@ impl Raon1Device {
         mode: RaonLoadMode,
         announce: &mut dyn FnMut(usize),
     ) -> Result<Self, EngError> {
+        crate::family::mem::alloc_sampler::phase("load");
         let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
         let t_start = std::time::Instant::now();
         let t_open = std::time::Instant::now();
@@ -496,6 +497,8 @@ impl Raon1Device {
         let vocab = spec.vocab as usize;
         let t_ctx = std::time::Instant::now();
         let ctx = CudaContext::with_admission(&served_admission())?;
+        crate::family::mem::alloc_sampler::bind_context(&ctx);
+        crate::family::mem::alloc_sampler::sample("raon1_context");
         let stream = ctx.stream()?;
         let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
         let names: Vec<String> = spec
@@ -603,6 +606,7 @@ impl Raon1Device {
             &[],
             0,
         )?;
+        crate::family::mem::alloc_sampler::sample("raon1_weights");
         let mut expert_store = if evict_cfg.enabled {
             let situ_join = ffn::Join::Situ {
                 beta: hy.situ_beta,
@@ -619,6 +623,7 @@ impl Raon1Device {
                 kv_per_position,
                 evict_cfg,
             )?;
+            crate::family::mem::alloc_sampler::sample("raon1_expert_store");
             eprintln!(
                 "raon1 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
                 store.routed_layer_count(),
@@ -643,6 +648,7 @@ impl Raon1Device {
                 wv_b: upload("attn_v_b.weight")?,
             });
         }
+        crate::family::mem::alloc_sampler::sample("raon1_mla_factors");
         let mut conv = Vec::new();
         for layer in (0..spec.layers).filter(|layer| !spec.mla_layers.contains(layer)) {
             let mut taps = Vec::with_capacity(3 * WIDTH * SPEC.conv_kernel as usize);
@@ -689,7 +695,12 @@ impl Raon1Device {
         };
         let mla_conv_ms = t_mla.elapsed().as_secs_f64() * 1e3;
         let t_tail = std::time::Instant::now();
+        crate::family::mem::alloc_sampler::sample("raon1_scratch_before");
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
+        crate::family::mem::alloc_sampler::sample_with(
+            "raon1_scratch_after",
+            &[("scratch_plan_bytes", scratch_bytes as i64)],
+        );
         let ceiling = cells;
         let auto_park_qualified = crate::family::session_park::eval_cuda_scoped_auto_pool(
             &ctx,
@@ -715,8 +726,10 @@ impl Raon1Device {
             &Zeroed(OnDevice(&ctx)),
             &state_layout(&layers, initial_cells)?,
         )?;
+        crate::family::mem::alloc_sampler::sample("raon1_state");
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         params.write_at(&stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
+        crate::family::mem::alloc_sampler::sample("raon1_tail_before");
         let mut tail = Tail::open_chunks(
             &ctx,
             model.weights(),
@@ -724,6 +737,10 @@ impl Raon1Device {
             (vocab, HIDDEN),
             CHUNK,
         )?;
+        crate::family::mem::alloc_sampler::sample_with(
+            "raon1_tail_after",
+            &[("tail_resident", i64::from(tail.is_some()))],
+        );
         let mut cold_boot_reserved_bytes = 0u64;
         // Unranked cold-boot eviction solely to fit `token_embd.weight` (356.8 MiB) for CUDA Graph
         // replay is disabled by default: RTX 3090 qualification proved unranked cold decode misses
@@ -1537,11 +1554,13 @@ impl Raon1Device {
                 None => std::mem::take(&mut self.decode_replay),
             };
             let was_recorded = replay.recorded();
+            crate::family::mem::alloc_sampler::sample_once("raon1_graph_before");
             let prev = self.moe_heat_is_decode.replace(true);
             let left = replay.run(&self.ctx, &self.stream, || {
                 self.run_step_graph(self.tail.as_ref().expect("checked"), pick_vocab)
             });
             self.moe_heat_is_decode.set(prev);
+            crate::family::mem::alloc_sampler::sample_once("raon1_graph_after");
             let now_recorded = replay.recorded();
             match pick_vocab {
                 Some(_) => self.tail_replay = replay,
@@ -1570,6 +1589,7 @@ impl Raon1Device {
     /// Runs one decode step at `pos`, leaving the logits row on the device (replaying the captured
     /// graph when the embedding table is resident and neither exact nor trace is active).
     pub(crate) fn step_decode(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
+        crate::family::mem::alloc_sampler::phase_once("decode");
         self.check_single_step(token, pos)?;
         if self.tail.is_some() && !self.exact.get() && self.trace.borrow().is_none() {
             return self.run_replayed(token, pos, None);
@@ -1579,6 +1599,8 @@ impl Raon1Device {
         self.moe_heat_is_decode.set(prev);
         res?;
         self.queue_head(0)?;
+        crate::family::mem::alloc_sampler::sample_once("raon1_decode_steady");
+        crate::family::mem::alloc_sampler::phase_once("steady");
         self.finish_moe_heat_step(false)
     }
 
@@ -2005,6 +2027,7 @@ impl ChunkStep for Raon1Device {
     }
 
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        crate::family::mem::alloc_sampler::phase_once("prefill");
         self.chunk(tokens, pos0)
     }
 

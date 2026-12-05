@@ -235,6 +235,7 @@ impl CardStack {
                 options,
                 kv_heads,
             )?);
+            crate::family::mem::alloc_sampler::sample("q36_resident_state");
             plans.push(plan);
         }
         Ok((

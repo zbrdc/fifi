@@ -1416,6 +1416,7 @@ fn make_multi(
             Some(payload),
         )?,
     };
+    crate::family::mem::alloc_sampler::sample("q36_card_stack");
     stages.begin("loading weights");
     // CardStack already allocated the state pools and arenas on these contexts.
     // The borrowed loaders query free VRAM again, so only upload headroom is outstanding.
@@ -2119,7 +2120,10 @@ fn make(
     let verify = plan.verify;
     let allow_unpinned = plan.allow_unpinned;
     stages.begin("initializing CUDA");
+    crate::family::mem::alloc_sampler::phase("load");
     let projector = CudaProjector::new()?;
+    crate::family::mem::alloc_sampler::bind_context(projector.context());
+    crate::family::mem::alloc_sampler::sample("q36_projector");
     let before = projector.memory_info()?;
     stages.begin("loading weights");
     let gguf = open_gguf(
@@ -2182,6 +2186,7 @@ fn make(
             )?
         }
     };
+    crate::family::mem::alloc_sampler::sample("q36_weights");
     let after = projector.memory_info()?;
     stages.begin("admitting memory");
     let floor = min_free_after_load()?;
@@ -2227,6 +2232,7 @@ fn make(
         Some(plan) => StepResources::allocate_paged(projector.context(), plan)?,
         None => StepResources::new(projector.context(), dims, &inventory, &options)?,
     };
+    crate::family::mem::alloc_sampler::sample("q36_step_resources");
     // LEAK: the three owners are leaked for the process lifetime, giving
     // `QwenResidentStep<'static>`; an owning `Arc` variant would rewrite the qualified step
     // (>= 1,000 lines). `guard.commit()` right below pins the one-engine flag, so a retry after

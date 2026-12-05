@@ -347,6 +347,10 @@ pub(super) fn build_card_chunk_with_stage_rows(
             list,
             (m_chunk, facts, budget),
         )?;
+        crate::family::mem::alloc_sampler::sample_with(
+            "q36_prefill_arena",
+            &[("prefill_arena_bytes", arena.bytes() as i64)],
+        );
         chunk_budget(context.memory_info()?.free, 0, floor)?;
         // The card's own views, resolved exactly as the session resolves
         // them, then leaked for the chunk models' process lifetime.

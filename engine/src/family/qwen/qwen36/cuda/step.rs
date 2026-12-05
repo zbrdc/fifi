@@ -1327,6 +1327,7 @@ impl<'a> QwenResidentStep<'a> {
     /// status read gates publication. KV8 also uses blocking causal-length writes before each
     /// attention tile. Every error after the chunk opens poisons the state.
     pub(super) fn run_chunk(&mut self, p0: usize, rows: &[u32]) -> Result<(), EngError> {
+        crate::family::mem::alloc_sampler::phase_once("prefill");
         use super::prefill::{
             ChunkBufs, ChunkModel, ChunkRows, ChunkSparse, ChunkViews, ChunkWeights,
         };
@@ -1645,7 +1646,13 @@ impl<'a> QwenResidentStep<'a> {
     /// when `want_logits` was true. A `token` outside the sampler vocabulary (a padding row of
     /// the padded head) is refused before any device write, so the state stays idle.
     pub(crate) fn run_token(&mut self, token: u32, want_logits: bool) -> Result<u32, EngError> {
-        self.run_token_output(token, want_logits, false)
+        crate::family::mem::alloc_sampler::phase_once("decode");
+        let picked = self.run_token_output(token, want_logits, false);
+        if picked.is_ok() {
+            crate::family::mem::alloc_sampler::sample_once("q36_decode_steady");
+            crate::family::mem::alloc_sampler::phase_once("steady");
+        }
+        picked
     }
 
     fn run_token_output(
@@ -2032,6 +2039,7 @@ impl<'a> QwenResidentStep<'a> {
     /// refusal; every other error is the caller's to fail on.
     fn capture_once(&mut self, admit_pos: usize, entered: &mut usize) -> Result<HowRan, EngError> {
         let holds = vec![self.res.arena.hold(), self.context.workspace_hold()?];
+        crate::family::mem::alloc_sampler::sample_once("q36_graph_before");
         let attempt = self.context.capture(
             &self.stream,
             CapturePlan {
@@ -2040,6 +2048,7 @@ impl<'a> QwenResidentStep<'a> {
             },
             || self.run_body(admit_pos, entered, None),
         );
+        crate::family::mem::alloc_sampler::sample_once("q36_graph_after");
         match fold_capture(
             attempt,
             crate::kernels::cuda::is_capture_refusal,

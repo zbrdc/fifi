@@ -13,6 +13,8 @@
 // The facts are read by the CUDA-build starts; the host build compiles them without a reader.
 #![allow(dead_code, reason = "the CUDA-build starts read the facts")]
 
+#[cfg(feature = "native-cuda")]
+pub(crate) mod alloc_sampler;
 pub(crate) mod card_short;
 mod device;
 pub(crate) mod elastic_arena;
