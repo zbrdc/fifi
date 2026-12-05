@@ -4513,7 +4513,7 @@ mod tests {
         let q8 = plan.q8_kv();
         let block = u64::from(indexer.idx_dim) * 4;
         let ratio = u64::from(indexer.ratio);
-        let visits = u64::from(plan.attend_slots);
+        let visits = plan.attend_slots as u64;
 
         let mut checked = 0;
         for rows in [
