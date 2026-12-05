@@ -2,6 +2,9 @@
 //! (see [`crate::family::switch_table`] for how a value is read). The defaults are the set
 //! measured fastest on the RTX 3090 with both published GGUF layouts (UD-IQ1_M and an IQ4_NL
 //! fine-tune), with the same greedy text as the baseline paths. The diagnostic paths stay off.
+//! So does `DECODE_Q8_EXPERTS`, although it measured faster: its q8_1 input window adds numerical
+//! divergence for a 1.57 % served gain, which does not pay in the standard configuration (Dan,
+//! 2026-12-05); `1` selects it.
 //! The load policy alone defaults to `auto`: the host's figures choose its rules when the load
 //! runs.
 crate::family::switch_table::switch_table! {
@@ -25,7 +28,7 @@ crate::family::switch_table::switch_table! {
         ChainMlpExperts = "FIFI_INKLING_CUDA_CHAIN_MLP_EXPERTS", true;
         CudaDeviceOnlyKv = "FIFI_INKLING_CUDA_DEVICE_ONLY_KV", false;
         DecodeExactQ2Down = "FIFI_INKLING_CUDA_DECODE_EXACT_Q2_DOWN", false;
-        DecodeQ8Experts = "FIFI_INKLING_CUDA_DECODE_Q8_EXPERTS", true;
+        DecodeQ8Experts = "FIFI_INKLING_CUDA_DECODE_Q8_EXPERTS", false;
         DecodeSplit = "FIFI_INKLING_CUDA_DECODE_SPLIT", true;
         DenseStream = "FIFI_INKLING_CUDA_DENSE_STREAM", true;
         DeviceExpertPrefill = "FIFI_INKLING_CUDA_DEVICE_EXPERT_PREFILL", true;
@@ -113,6 +116,13 @@ mod tests {
         ] {
             assert_eq!(TABLE[switch as usize].2, Some(false), "{switch:?}");
         }
+    }
+
+    #[test]
+    fn the_q8_decode_window_is_off_by_default() {
+        // Off although qualified: a 1.57 % served gain does not pay for the window's added
+        // numerical divergence in the standard configuration (Dan, 2026-12-05); `1` selects it.
+        assert_eq!(TABLE[Switch::DecodeQ8Experts as usize].2, Some(false));
     }
 
     #[test]
