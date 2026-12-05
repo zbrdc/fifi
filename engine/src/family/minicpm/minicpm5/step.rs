@@ -9,12 +9,13 @@
 //! Every chunk runs on the attention that reads its position from the step's device words and
 //! scores in f32, so a chunk takes at most [`CHUNK`] rows.
 
-// The executor that feeds this step is the next slice; the tests are its reader until then.
+// The loader's `MiniCPM5Model::device_step` reaches this step through the shared device step; the
+// serving starter that calls it is the next slice.
 #![cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "wired by the MiniCPM5 device step, the next slice"
+        reason = "reached by the family's loader; the serving starter is the next slice"
     )
 )]
 
@@ -37,7 +38,7 @@ use crate::family::step::state::State;
 use crate::family::step::tail::{f32_bytes, f32_values};
 use crate::family::step::walk::{self, Half};
 use crate::kernels::cuda::resident::step_params::{
-    OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams,
+    OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, read_status,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use crate::weights::GgufWeights;
@@ -87,8 +88,6 @@ pub(crate) struct MiniCPM5Step {
     weights: CudaWeights,
     core: Core,
     state: State,
-    /// Positions every attention slot caches.
-    cells: usize,
     attn: attend::Dims,
     inv_freq: DeviceBuffer,
     /// The widths and the scratch of the routed layers, absent for a dense-only member.
@@ -187,7 +186,6 @@ impl MiniCPM5Step {
             weights,
             core,
             state,
-            cells,
             attn,
             inv_freq,
             moe,
@@ -308,12 +306,7 @@ impl MiniCPM5Step {
             )));
         }
         let n = rows.len() / h;
-        if pos0 + n > self.cells {
-            return Err(EngError::ContextLimit(format!(
-                "{FAMILY}: {n} rows at position {pos0} exceed the {} cached positions",
-                self.cells
-            )));
-        }
+        walk::check_span(FAMILY, pos0, n, self.state.rows())?;
         self.rows.set(n);
         // Enqueued behind the previous chunk's kernels: a blocking copy lands at once, and
         // that chunk's last residual write would run over it.
@@ -330,6 +323,7 @@ impl MiniCPM5Step {
 
     /// The logits of residual row `row` of the last chunk (its last row is the newest position).
     pub(crate) fn head_row(&self, row: usize) -> Result<(), EngError> {
+        walk::check_head_row(FAMILY, row, self.rows.get())?;
         let io = self.step_io(self.exact.get());
         let h = self.hidden();
         let resid = self.core.resid[self.core.cur.get()].range(0, (row + 1) * h * 4)?;
@@ -356,6 +350,67 @@ impl MiniCPM5Step {
             self.record("logits", logits.clone());
         }
         Ok(logits)
+    }
+}
+
+/// What the shared device step needs from this step: the walk bounds a feed by the rows the
+/// state holds and reads the status word after every chunk.
+impl crate::family::step::device_step::RowsStep for MiniCPM5Step {
+    const OPERATION: &'static str = "minicpm5 step";
+
+    fn family(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn chunk_rows(&self) -> usize {
+        CHUNK
+    }
+
+    fn hidden(&self) -> usize {
+        self.spec.hidden as usize
+    }
+
+    fn vocab(&self) -> usize {
+        self.spec.vocab as usize
+    }
+
+    fn run(&mut self, rows: &[f32], pos0: usize) -> Result<(), EngError> {
+        MiniCPM5Step::run(self, rows, pos0)
+    }
+
+    fn head_row(&self, row: usize) -> Result<(), EngError> {
+        MiniCPM5Step::head_row(self, row)
+    }
+
+    /// The kernels of a chunk OR their faults into the step's status word, and the router into
+    /// the MoE scratch's own word; a fault is the chunk's error, in the words of the status masks.
+    /// The router's word is read first: every read of it clears it, so an error of the other word
+    /// cannot leave a router fault latched for the next chunk. When both hold a fault, the
+    /// parameter block's is the chunk's error.
+    fn check_status(&self) -> Result<(), EngError> {
+        let router = self.moe.as_ref().map_or(Ok(()), |(_, scratch)| {
+            scratch.take_router_fault(&self.stream)
+        });
+        read_status(&self.stream, &self.params)?
+            .error()
+            .map_or(Ok(()), Err)?;
+        router
+    }
+
+    fn ctx(&self) -> &Rc<CudaContext> {
+        &self.ctx
+    }
+
+    fn stream(&self) -> &DeviceStream {
+        &self.stream
+    }
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn state(&self) -> &State {
+        &self.state
     }
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
@@ -96,4 +96,138 @@ fn full_walk_begins_once_and_stops_on_a_branch_error() {
             Call::Branch(0, Half::Mixer, 1, 8),
         ]
     );
+}
+
+/// A chunk step that records the walk's calls. From the `fault_after`-th run on, the status
+/// word answers the error a router fault maps to.
+#[derive(Debug)]
+struct Steps {
+    chunk: usize,
+    cells: usize,
+    runs: Cell<usize>,
+    calls: RefCell<Vec<String>>,
+    fault_after: usize,
+}
+
+impl Steps {
+    fn new(chunk: usize, cells: usize, fault_after: usize) -> Self {
+        Self {
+            chunk,
+            cells,
+            runs: Cell::new(0),
+            calls: RefCell::new(Vec::new()),
+            fault_after,
+        }
+    }
+
+    fn log(&self, call: &str) {
+        self.calls.borrow_mut().push(call.to_owned());
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+}
+
+impl ChunkStep for Steps {
+    fn family(&self) -> &'static str {
+        "fake"
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.chunk
+    }
+
+    fn cells(&self) -> usize {
+        self.cells
+    }
+
+    fn vocab(&self) -> usize {
+        16
+    }
+
+    fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.log(&format!("run {} @ {pos0}", tokens.len()));
+        self.runs.set(self.runs.get() + 1);
+        Ok(())
+    }
+
+    fn check_status(&self) -> Result<(), EngError> {
+        self.log("status");
+        if self.runs.get() <= self.fault_after {
+            return Ok(());
+        }
+        Err(EngError::Backend {
+            operation: "route_experts",
+            message: "the router reported a fault".to_owned(),
+        })
+    }
+
+    fn head_row(&self, row: usize) -> Result<Vec<f32>, EngError> {
+        self.log(&format!("head {row}"));
+        Ok(vec![row as f32])
+    }
+
+    fn drain(&self) -> Result<(), EngError> {
+        self.log("drain");
+        Ok(())
+    }
+}
+
+#[test]
+fn a_recorded_fault_ends_the_feed_before_the_next_chunk() {
+    let mut step = Steps::new(2, 16, 1);
+    let err = feed(&mut step, &[1, 2, 3, 4, 5], 0, HeadRows::Last).unwrap_err();
+    assert_eq!(
+        err,
+        EngError::Backend {
+            operation: "route_experts",
+            message: "the router reported a fault".to_owned(),
+        }
+    );
+    assert_eq!(step.calls(), ["run 2 @ 0", "status", "run 2 @ 2", "status"]);
+}
+
+#[test]
+fn every_chunk_is_checked_before_its_head_rows() {
+    let mut step = Steps::new(2, 16, usize::MAX);
+    let logits = feed(&mut step, &[1, 2, 3], 4, HeadRows::Last).unwrap();
+    assert_eq!(logits, vec![vec![0.0]]);
+    assert_eq!(
+        step.calls(),
+        ["run 2 @ 4", "status", "run 1 @ 6", "status", "head 0"]
+    );
+
+    let mut step = Steps::new(8, 16, usize::MAX);
+    feed(&mut step, &[1, 2], 0, HeadRows::None).unwrap();
+    assert_eq!(step.calls(), ["run 2 @ 0", "status", "drain"]);
+}
+
+#[test]
+fn a_span_past_the_cells_and_a_head_row_past_the_chunk_are_refused() {
+    assert_eq!(
+        check_span("fake", 6, 3, 8).unwrap_err(),
+        EngError::ContextLimit("fake: 3 rows at position 6 exceed the 8 cached positions".into())
+    );
+    // An overflowing position and a full state are both refusals.
+    assert!(matches!(
+        check_span("fake", usize::MAX, 1, 8),
+        Err(EngError::ContextLimit(_))
+    ));
+    assert!(matches!(
+        check_span("fake", 1, 1, 0),
+        Err(EngError::ContextLimit(_))
+    ));
+    assert_eq!(
+        check_head_row("fake", 3, 3).unwrap_err(),
+        EngError::BadRequest("fake: head row 3 is outside the 3 rows of the chunk".into())
+    );
+    assert_eq!(check_head_row("fake", 2, 3), Ok(()));
+
+    let mut step = Steps::new(2, 8, usize::MAX);
+    assert!(matches!(
+        feed(&mut step, &[1; 4], 6, HeadRows::None),
+        Err(EngError::ContextLimit(_))
+    ));
+    assert!(step.calls().is_empty(), "nothing runs for a refused span");
 }

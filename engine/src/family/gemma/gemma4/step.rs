@@ -29,17 +29,17 @@ use crate::EngError;
 use crate::family::kv_format::KvRowShape;
 use crate::family::kv_ring::{KvRing, ring_cells};
 use crate::family::project::cuda::CudaWeights;
-use crate::family::session::Kept;
 use crate::family::step::attend::Scoring;
+#[cfg(test)]
+pub(crate) use crate::family::step::device_step::Embedding;
+use crate::family::step::device_step::RowsDeviceStep;
 use crate::family::step::ffn;
 use crate::family::step::head::{Head, HeadWeight};
-use crate::family::step::keep;
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, SlidingWindow, StepStateLayout};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage, Walk};
 use crate::family::step::rows::{Cuda, Norm, Out, Rows, StepIo, q8};
 use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths};
 use crate::family::step::state::State;
-use crate::family::step::stepper::{DeviceStep, ShortlistIo};
 use crate::family::step::tail::{f32_bytes, f32_values};
 use crate::family::step::walk::{self, Half};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaCall, admit_gemma_heads};
@@ -701,120 +701,50 @@ impl Model for GemmaStep {
     }
 }
 
-/// The embedding rows a [`GemmaDeviceStep`] feeds.
-pub(crate) trait Embedding {
-    /// The token ids the table holds.
-    fn vocab(&self) -> usize;
-
-    /// Appends the rows of `tokens`, `hidden` values each, or refuses an id outside the table.
-    fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError>;
-}
-
 /// [`DeviceStep`] over a [`GemmaStep`]: the rows of the embedding table `E` at the token ids.
-pub(crate) struct GemmaDeviceStep<E> {
-    pub(crate) step: GemmaStep,
-    embedding: E,
-}
+pub(crate) type GemmaDeviceStep<E> = RowsDeviceStep<GemmaStep, E>;
 
-impl<E: Embedding> GemmaDeviceStep<E> {
-    pub(crate) fn new(step: GemmaStep, embedding: E) -> Result<Self, EngError> {
-        if embedding.vocab() != step.geometry.vocab {
-            return Err(EngError::BadRequest(format!(
-                "{}: the embedding holds {} tokens and the step a vocabulary of {}",
-                step.family,
-                embedding.vocab(),
-                step.geometry.vocab
-            )));
-        }
-        Ok(Self { step, embedding })
-    }
-
-    fn rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
-        let mut rows = Vec::new();
-        self.embedding.extend_rows(tokens, &mut rows)?;
-        let hidden = self.step.geometry.hidden;
-        if rows.len() != tokens.len() * hidden {
-            return Err(EngError::Backend {
-                operation: <Self as DeviceStep>::OPERATION,
-                message: format!(
-                    "{}: the embedding returned {} values for {} rows of {hidden}",
-                    self.step.family,
-                    rows.len(),
-                    tokens.len()
-                ),
-            });
-        }
-        Ok(rows)
-    }
-}
-
-impl<E: Embedding> DeviceStep for GemmaDeviceStep<E> {
+/// What the shared device step needs from this step.
+impl crate::family::step::device_step::RowsStep for GemmaStep {
     const OPERATION: &'static str = "gemma4 step";
 
-    fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
-        if tokens.is_empty() || tokens.len() > CHUNK {
-            return Err(EngError::BadRequest(format!(
-                "{}: one feed takes 1..={CHUNK} tokens",
-                self.step.family
-            )));
-        }
-        let rows = self.rows(tokens)?;
-        self.step.run(&rows, pos)
+    fn family(&self) -> &'static str {
+        self.family
     }
 
-    fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
-        let rows = self.rows(&[token])?;
-        self.step.run(&rows, pos)?;
-        self.step.head_row(0)
+    fn chunk_rows(&self) -> usize {
+        CHUNK
     }
 
-    fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
-        Some(self.step.core.shortlist_io(
-            &self.step.ctx,
-            &self.step.stream,
-            self.step.geometry.vocab,
-        ))
+    fn hidden(&self) -> usize {
+        self.geometry.hidden
     }
 
-    /// Greedy picks run through the logits row.
-    fn takes_tokens(&self) -> bool {
-        false
+    fn vocab(&self) -> usize {
+        self.geometry.vocab
     }
 
-    fn decode_token(&mut self, _token: u32, _pos: usize, _vocab: usize) -> Result<u32, EngError> {
-        Err(EngError::BadRequest(format!(
-            "{}: this step samples from its logits row",
-            self.step.family
-        )))
+    fn run(&mut self, rows: &[f32], pos0: usize) -> Result<(), EngError> {
+        GemmaStep::run(self, rows, pos0)
     }
 
-    fn reset(&mut self) -> Result<(), EngError> {
-        self.step.state.reset(&self.step.stream)?;
-        self.step.core.cur.set(0);
-        self.step.stream.synchronize()
+    fn head_row(&self, row: usize) -> Result<(), EngError> {
+        GemmaStep::head_row(self, row)
     }
 
-    fn reset_running(&mut self) -> Result<(), EngError> {
-        keep::reset_running(&self.step.state, &self.step.stream)?;
-        self.step.core.cur.set(0);
-        Ok(())
+    fn ctx(&self) -> &Rc<CudaContext> {
+        &self.ctx
     }
 
-    fn kept_bytes(&self) -> u64 {
-        keep::bytes(&self.step.state)
+    fn stream(&self) -> &DeviceStream {
+        &self.stream
     }
 
-    fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-        keep::keep(&self.step.state, &self.step.stream, rows)
+    fn core(&self) -> &Core {
+        &self.core
     }
 
-    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        keep::put_back(&self.step.state, &self.step.stream, kept)?;
-        self.step.core.cur.set(0);
-        Ok(())
-    }
-
-    fn step_state(&self) -> Option<(&State, &DeviceStream)> {
-        Some((&self.step.state, &self.step.stream))
+    fn state(&self) -> &State {
+        &self.state
     }
 }

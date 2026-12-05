@@ -1418,10 +1418,18 @@ fn decode_positions(
 mod device {
     use std::path::Path;
     use std::rc::Rc;
+    use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::family::executor::GenerationState;
     use crate::family::minicpm::minicpm5::step::{self, CHUNK, MiniCPM5Step};
+    use crate::family::session::{DecodeSession, Limits, TokenStepper};
+    use crate::family::step::device_step::{Embedding, FileEmbedding, RowsDeviceStep};
+    use crate::family::step::moe::scratch_word_error;
+    use crate::family::step::stepper::DeviceStepper;
+    use crate::kernels::cuda::resident::step_params::StepStatus;
     use crate::kernels::cuda::{CudaContext, device_present};
+    use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
     use crate::weights::GgufWeights;
 
     /// A stage of the f32 routes may differ from the reference by this fraction of its range.
@@ -1640,6 +1648,307 @@ mod device {
                 );
             }
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The ByteLevel test tokenizer of `family/session.rs`: eight byte ids, the ids the sampler
+    /// may choose from a model head that is wider.
+    const TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7},"merges":[]}}"#;
+
+    /// A decode over `cells` positions that draws from the tokenizer's eight ids.
+    fn limits(cells: usize) -> Limits<'static> {
+        Limits {
+            eos: &[],
+            sampler_vocab: 8,
+            context_limit: cells,
+        }
+    }
+
+    /// The production path: the loader opens the step in the shared stepper, the walk cuts a
+    /// prompt of 150 rows into chunks of 16, nine full and one of six, and reads every chunk's
+    /// status word (the walk's own test pins the read; the router-fault test pins one on a device),
+    /// and a row decoded alone over that chunked prefix lands on the reference's logits, within the
+    /// one-row bound. The exit leaks no stream, event, pinned buffer or graph to the context, and
+    /// the reset brings the step back to its pre-step counts.
+    #[test]
+    fn the_loader_s_step_feeds_through_the_shared_executor() {
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let path = temp_path("step-loader");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+        let tokens: Vec<u32> = (0..150u32)
+            .map(|i| i.wrapping_mul(60_001) % spec.vocab as u32)
+            .collect();
+        let reference = run_reference(&model, &tokens, None);
+        let theirs = reference_stage(&reference, "logits");
+        let (v, cells) = (spec.vocab as usize, tokens.len());
+        let mut stepper = model
+            .device_step(Rc::clone(&ctx), cells)
+            .expect("the device step");
+        let owners = ctx.live_owners();
+        let before = stepper.device().counts();
+        stepper.feed_rows(&tokens).expect("the prompt");
+        assert_eq!(stepper.fed(), 150, "ten chunks fed the whole prompt");
+        assert_eq!(ctx.live_owners(), owners, "after the success");
+        for p in [CHUNK - 1, CHUNK, 2 * CHUNK - 1, 2 * CHUNK, 149] {
+            stepper.reset().expect("a new sequence");
+            stepper.feed_rows(&tokens[..p]).expect("the prefix");
+            let mine = stepper.logits(tokens[p]).expect("the logits row");
+            let (fraction, at) = gap(&mine, &theirs[p * v..(p + 1) * v]);
+            assert!(
+                fraction <= QUANTIZED_TOL,
+                "row {p} differs by {fraction:.3e} of its range at {at}"
+            );
+        }
+        stepper.reset().expect("a new sequence");
+        assert_eq!(stepper.device().counts(), before, "after the reset");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// An embedding whose row of one token is not finite.
+    struct NotFiniteRow<E>(E, usize, u32);
+
+    impl<E: Embedding> Embedding for NotFiniteRow<E> {
+        fn vocab(&self) -> usize {
+            self.0.vocab()
+        }
+
+        fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError> {
+            self.0.extend_rows(tokens, rows)?;
+            for (i, &token) in tokens.iter().enumerate() {
+                if token == self.2 {
+                    rows[i * self.1..(i + 1) * self.1].fill(f32::NAN);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A chunk whose router sees a non-finite row ends the feed: the routed block's kernels OR
+    /// the router fault into their own status word, the step's parameter block stays clean, the
+    /// walk reads the words after the chunk and the feed returns the mapped error. A clean chunk
+    /// records no fault; the exit leaks no stream, event, pinned
+    /// buffer or graph to the context, and the reset after the fault brings the step back to its
+    /// pre-step counts.
+    #[test]
+    fn a_non_finite_row_ends_the_feed_with_the_router_fault() {
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let path = temp_path("step-fault");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
+        let weights = step::load(&ctx, &file, spec).expect("the device load");
+        let step = MiniCPM5Step::new(Rc::clone(&ctx), weights, spec, 8)
+            .expect("the step admits the member");
+        // The f32 routes: the quantized route turns a NaN row into zeros before the router.
+        step.set_exact(true);
+        let (h, v) = (spec.hidden as usize, spec.vocab as usize);
+        let table = FileEmbedding::load(&file, "token_embd.weight", v, h).expect("the embedding");
+        let bad = 5;
+        let step = RowsDeviceStep::new(step, NotFiniteRow(table, h, bad)).expect("the rows step");
+        let mut stepper = DeviceStepper::over(step);
+        let owners = ctx.live_owners();
+        let before = stepper.device().counts();
+        stepper
+            .feed_rows(&[1, 2, 3])
+            .expect("a clean chunk records no fault");
+        let error = stepper
+            .feed_rows(&[4, bad])
+            .expect_err("the fault is the feed's error");
+        assert_eq!(
+            error,
+            EngError::Backend {
+                operation: "route_experts",
+                message: "the router reported a fault".to_owned(),
+            }
+        );
+        assert_eq!(
+            ctx.live_owners(),
+            owners,
+            "after the error, before any reset"
+        );
+        stepper.reset().expect("the reset after the fault");
+        assert_eq!(stepper.device().counts(), before, "after the reset");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A NaN in the file's final norm: the logits of every row are then not finite while the
+    /// router, upstream of the norm, stays healthy.
+    fn poison_final_norm(path: &Path, spec: MiniCPM5Spec) {
+        let model = open_with_spec(path, None, spec).expect("the tiny member opens");
+        let at = model
+            .header()
+            .tensor("output_norm.weight")
+            .expect("the final norm")
+            .abs_offset() as usize;
+        drop(model);
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// By construction, with no device needed, `StepStatus::error` maps each recorded mask to its
+    /// error. On a device this step samples from its logits row and runs no `argmax`, so a chunk
+    /// whose logits are not finite is refused by the shared sampler with the error the second mask
+    /// maps to. Only `argmax` would OR that mask into the parameter block, so on this path the
+    /// block's word carries the invalid step state alone. That third mask has no source in this
+    /// family's chunk: `step_begin` records it only after a refused advance, and the token-id
+    /// `embed` is not in the path. A bit no mask names in the routed block's word is refused too,
+    /// by construction. The exit leaks no stream, event, pinned buffer or graph to the
+    /// context, and the reset after the refusal brings the step back to its pre-step counts.
+    #[test]
+    fn non_finite_logits_are_refused_at_the_sampler() {
+        for (mask, operation, message) in [
+            (1, "route_experts", "the router reported a fault"),
+            (2, "sample", "logits hold a non-finite value"),
+            (
+                4,
+                "step_params",
+                "invalid step params or an out-of-range token id",
+            ),
+        ] {
+            assert_eq!(
+                StepStatus(mask).error(),
+                Some(EngError::Backend {
+                    operation,
+                    message: message.to_owned(),
+                })
+            );
+        }
+        // The routed block's own word: a mapped fault first, a bit no mask names refused as well
+        // since every read of that word clears it, and a clean word read clean.
+        assert_eq!(
+            scratch_word_error(StepStatus(4)),
+            Err(EngError::Backend {
+                operation: "step_params",
+                message: "invalid step params or an out-of-range token id".to_owned(),
+            })
+        );
+        assert_eq!(
+            scratch_word_error(StepStatus(16)),
+            Err(EngError::Backend {
+                operation: "route_experts",
+                message: "the routed block's status word holds an unmapped mask 0x10".to_owned(),
+            })
+        );
+        assert_eq!(scratch_word_error(StepStatus(0)), Ok(()));
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let path = temp_path("step-logits");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        poison_final_norm(&path, spec);
+        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
+        let weights = step::load(&ctx, &file, spec).expect("the device load");
+        let step = MiniCPM5Step::new(Rc::clone(&ctx), weights, spec, 16)
+            .expect("the step admits the member");
+        // The f32 route: the quantized route turns a NaN activation into zeros.
+        step.set_exact(true);
+        let (h, v) = (spec.hidden as usize, spec.vocab as usize);
+        let table = FileEmbedding::load(&file, "token_embd.weight", v, h).expect("the embedding");
+        let step = RowsDeviceStep::new(step, table).expect("the rows step");
+        let mut stepper = DeviceStepper::over(step);
+        let owners = ctx.live_owners();
+        let before = stepper.device().counts();
+        let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("the tokenizer");
+        let mut job = GenerationState::new(IncrementalDecoder::new(&tokenizer)).with_max_tokens(8);
+        let mut session = DecodeSession::default();
+        session
+            .prefill(&mut stepper, &[1, 2, 3], 16)
+            .expect("the prompt");
+        let error = session
+            .decode(&mut stepper, &mut job, &limits(16))
+            .expect_err("the logits row is not finite");
+        assert_eq!(
+            error,
+            EngError::Backend {
+                operation: "sample",
+                message: "logits hold a non-finite value".to_owned(),
+            }
+        );
+        assert_eq!(
+            ctx.live_owners(),
+            owners,
+            "after the error, before any reset"
+        );
+        stepper.reset().expect("the reset after the fault");
+        assert_eq!(stepper.device().counts(), before, "after the reset");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// An embedding that counts the chunks it gave rows for.
+    struct CountingRows<E>(E, Rc<std::cell::Cell<usize>>);
+
+    impl<E: Embedding> Embedding for CountingRows<E> {
+        fn vocab(&self) -> usize {
+            self.0.vocab()
+        }
+
+        fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError> {
+            self.1.set(self.1.get() + 1);
+            self.0.extend_rows(tokens, rows)
+        }
+    }
+
+    /// A generation cancelled after one decoded chunk stops before the next: `decode` returns the
+    /// shared cancelled outcome and runs no chunk, its reset brings the step back to its pre-step
+    /// counts, and the exit leaks no stream, event, pinned buffer or graph to the context.
+    #[test]
+    fn a_cancelled_generation_stops_before_the_next_chunk() {
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let path = temp_path("step-cancel");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
+        let weights = step::load(&ctx, &file, spec).expect("the device load");
+        let step = MiniCPM5Step::new(Rc::clone(&ctx), weights, spec, 16)
+            .expect("the step admits the member");
+        let (h, v) = (spec.hidden as usize, spec.vocab as usize);
+        let table = FileEmbedding::load(&file, "token_embd.weight", v, h).expect("the embedding");
+        let chunks = Rc::new(std::cell::Cell::new(0));
+        let step = RowsDeviceStep::new(step, CountingRows(table, Rc::clone(&chunks)))
+            .expect("the rows step");
+        let mut stepper = DeviceStepper::over(step);
+        let before = stepper.device().counts();
+        let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("the tokenizer");
+        let mut job = GenerationState::new(IncrementalDecoder::new(&tokenizer)).with_max_tokens(8);
+        let mut session = DecodeSession::default();
+        session
+            .prefill(&mut stepper, &[1, 2, 3], 16)
+            .expect("the prompt");
+        let first = session
+            .decode(&mut stepper, &mut job, &limits(16))
+            .expect("one chunk decodes");
+        assert_eq!(first.tokens.len(), 1, "one decoded token");
+        assert_eq!(
+            stepper.fed(),
+            3,
+            "the prompt's three rows; the decoded token is pending"
+        );
+        let ran = chunks.get();
+        let owners = ctx.live_owners();
+        job.cancel.store(true, Ordering::SeqCst);
+        let result = session.decode(&mut stepper, &mut job, &limits(16));
+        assert_eq!(
+            result,
+            Ok(DecodeBatch {
+                tokens: Vec::new(),
+                text: String::new(),
+                finish: Some(DecodeFinish::Cancelled),
+            })
+        );
+        assert_eq!(chunks.get(), ran, "no chunk ran after the cancel");
+        assert_eq!(stepper.fed(), 0, "the cancelled job reset the step");
+        assert_eq!(ctx.live_owners(), owners, "after the cancellation");
+        assert_eq!(stepper.device().counts(), before, "after the cancellation");
         let _ = std::fs::remove_file(&path);
     }
 }

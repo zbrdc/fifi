@@ -24,6 +24,8 @@ use crate::kernels::cuda::resident::router::{
     RouterLogitsCall, RouterShape, RouterSigmoidBias, RouterSigmoidCall,
 };
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::step_params::StepStatus;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// Rows from which the experts run grouped on backends that support grouped execution.
@@ -263,6 +265,37 @@ impl<B> Scratch<B> {
             ane_shared: None,
         })
     }
+}
+
+/// The router faults of the chunks run since the last read, mapped through the status masks.
+/// Every read clears the word for the next chunk, so a fault is read once: a step that resumes
+/// after one is not refused for it again. The read waits for the chunk's kernels.
+#[cfg(feature = "native-cuda")]
+impl Scratch {
+    pub(crate) fn take_router_fault(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        let mut bytes = [0_u8; 4];
+        self.status.read_at(stream, 0, &mut bytes)?;
+        self.status.write_at_enqueue(stream, 0, &[0_u8; 4])?;
+        scratch_word_error(StepStatus(i32::from_le_bytes(bytes)))
+    }
+}
+
+/// The fault a routed block's own status word carries: a mapped one, or else a bit no mask
+/// names, which is a fault too because the read of that word clears it: an unread bit would
+/// read as clean on every later chunk.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn scratch_word_error(status: StepStatus) -> Result<(), EngError> {
+    if let Some(error) = status.error() {
+        return Err(error);
+    }
+    let unmapped = status.unknown_bits();
+    if unmapped == 0 {
+        return Ok(());
+    }
+    Err(EngError::Backend {
+        operation: "route_experts",
+        message: format!("the routed block's status word holds an unmapped mask {unmapped:#x}"),
+    })
 }
 
 /// The block over `n` normed rows `x` into `out`, rows back to back, on device `D`. `join` is the

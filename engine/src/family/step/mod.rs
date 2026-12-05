@@ -94,6 +94,8 @@ pub(crate) mod depth;
 )]
 pub(crate) mod derived_state;
 #[cfg(feature = "native-cuda")]
+pub(crate) mod device_step;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod dormant_exec;
 #[allow(
     dead_code,

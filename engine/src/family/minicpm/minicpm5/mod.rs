@@ -4,7 +4,8 @@
 //! allow, an extra or missing tensor, or a wrong shape fails and names the tensor or
 //! key. There is no skip mode. This is the CPU host path: it builds the full
 //! 418-tensor inventory of the published Q4_K_M file and reads tensors back as host
-//! F32. No step, executor or serving path is written yet, so no tile rules apply.
+//! F32. On a native CUDA build the loader also opens the file's step in the shared
+//! stepper ([`MiniCPM5Model::device_step`]); no serving path is written yet.
 //!
 //! The stack: 28 pre-norm layers with gated grouped-query attention (a fused
 //! `q_gate_proj` that the converter splits into `attn_q` and `attn_gate`; the
@@ -21,6 +22,12 @@ use std::path::{Path, PathBuf};
 use crate::{
     EngError,
     weights::{GgufHeader, GgufLimits, GgufType, GgufWeights, MetaValue, dequantize},
+};
+#[cfg(feature = "native-cuda")]
+use crate::{
+    family::step::device_step::{FileEmbedding, RowsDeviceStep},
+    family::step::stepper::DeviceStepper,
+    kernels::cuda::CudaContext,
 };
 
 /// The `general.architecture` of the GGUF file and the `model_type` of the checkpoint.
@@ -234,6 +241,33 @@ impl MiniCPM5Model {
     /// expert planes one at a time.
     pub(crate) fn read_raw(&self, name: &str) -> Result<(GgufType, Vec<u8>), EngError> {
         self.weights.read_tensor(name)
+    }
+
+    /// The CUDA step of this file over `cells` positions, in the shared stepper: the walk cuts
+    /// the chunks and reads every chunk's status word, the stepper keeps the prefix state, and
+    /// the embedding rows come from `token_embd.weight` as read.
+    #[cfg(feature = "native-cuda")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the serving starter that calls it is the next slice"
+        )
+    )]
+    pub(crate) fn device_step(
+        &self,
+        ctx: std::rc::Rc<CudaContext>,
+        cells: usize,
+    ) -> Result<DeviceStepper<RowsDeviceStep<step::MiniCPM5Step, FileEmbedding>>, EngError> {
+        let weights = step::load(&ctx, &self.weights, self.spec)?;
+        let step = step::MiniCPM5Step::new(std::rc::Rc::clone(&ctx), weights, self.spec, cells)?;
+        let embedding = FileEmbedding::load(
+            &self.weights,
+            "token_embd.weight",
+            self.spec.vocab as usize,
+            self.spec.hidden as usize,
+        )?;
+        Ok(DeviceStepper::over(RowsDeviceStep::new(step, embedding)?))
     }
 }
 

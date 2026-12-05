@@ -37,14 +37,47 @@ pub(crate) trait ChunkStep {
     fn vocab(&self) -> usize;
     /// Runs `tokens` (at most [`Self::chunk_rows`]) at positions `pos0..` through every layer.
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError>;
+    /// Reads the device status word of the chunk just run, once its kernels finished. A fault the
+    /// kernels recorded is the error of the feed; the walk asks after every chunk. A step without
+    /// a status word keeps the default.
+    fn check_status(&self) -> Result<(), EngError> {
+        Ok(())
+    }
     /// The logits of row `row` of the chunk just run.
     fn head_row(&self, row: usize) -> Result<Vec<f32>, EngError>;
     /// Waits for the queued work of the step.
     fn drain(&self) -> Result<(), EngError>;
 }
 
+/// Refuses `n` rows at `pos0` that leave the `cells` positions the state holds.
+pub(crate) fn check_span(
+    family: &str,
+    pos0: usize,
+    n: usize,
+    cells: usize,
+) -> Result<(), EngError> {
+    if pos0.checked_add(n).is_some_and(|end| end <= cells) {
+        return Ok(());
+    }
+    Err(EngError::ContextLimit(format!(
+        "{family}: {n} rows at position {pos0} exceed the {cells} cached positions"
+    )))
+}
+
+/// Refuses head row `row` of a chunk of `n` rows: the residual of a row the chunk did not run
+/// still holds the previous chunk's values.
+pub(crate) fn check_head_row(family: &str, row: usize, n: usize) -> Result<(), EngError> {
+    if row < n {
+        return Ok(());
+    }
+    Err(EngError::BadRequest(format!(
+        "{family}: head row {row} is outside the {n} rows of the chunk"
+    )))
+}
+
 /// Feeds `tokens` at positions `pos0..`, in chunks. Returns the logits of the rows `head` names
-/// (one row of `vocab` values each).
+/// (one row of `vocab` values each). The status word of every chunk is read before the next
+/// chunk runs.
 pub(crate) fn feed<S: ChunkStep>(
     step: &mut S,
     tokens: &[u32],
@@ -57,16 +90,7 @@ pub(crate) fn feed<S: ChunkStep>(
             "{family}: a feed needs a token"
         )));
     }
-    if pos0
-        .checked_add(tokens.len())
-        .is_none_or(|end| end > step.cells())
-    {
-        return Err(EngError::ContextLimit(format!(
-            "{family}: {} tokens at position {pos0} exceed the {} cached positions",
-            tokens.len(),
-            step.cells()
-        )));
-    }
+    check_span(family, pos0, tokens.len(), step.cells())?;
     if let Some(&token) = tokens.iter().find(|&&t| t as usize >= step.vocab()) {
         return Err(EngError::BadRequest(format!(
             "{family}: token {token} is outside the vocabulary of {}",
@@ -80,6 +104,7 @@ pub(crate) fn feed<S: ChunkStep>(
         let piece = &tokens[done..(done + chunk).min(tokens.len())];
         let last_piece = done + piece.len() == tokens.len();
         step.run_chunk(piece, pos0 + done)?;
+        step.check_status()?;
         match head {
             HeadRows::None => {}
             HeadRows::Last if !last_piece => {}
