@@ -1772,8 +1772,20 @@ mod tests {
             let error = StepPlanSpec::indexer_of_layers(&layers)
                 .unwrap_err()
                 .describe();
+            // The refusal names both counts, and the recipe has more than two attention visits:
+            // count the sparse ones that remain rather than assuming a two-visit fixture.
+            let sparse_left = layers
+                .iter()
+                .filter(|layer| {
+                    matches!(
+                        &layer.mixer,
+                        Mixer::Attend { scoring, .. }
+                            if matches!(**scoring, Scoring::Sparse { .. })
+                    )
+                })
+                .count();
             assert!(
-                error.contains("mix 1 indexer-scored and 1 dense"),
+                error.contains(&format!("mix {sparse_left} indexer-scored and 1 dense")),
                 "{error}"
             );
         }
