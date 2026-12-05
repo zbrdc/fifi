@@ -704,10 +704,267 @@ mod tests {
         // A boundary that is not a tie of zero-scored blocks keeps a gap no rounding of the
         // shared math closes; a tie is resolved by the shared rule, the lower block first,
         // as the reference's deterministic mode resolves it.
-        for (_, gap) in margins::take() {
+        let boundaries = margins::take();
+        for (_, gap) in &boundaries {
             assert!(
-                gap == 0.0 || gap > 10.0 * f64::from(worst),
+                *gap == 0.0 || *gap > 10.0 * f64::from(worst),
                 "boundary gap {gap} against the score error {worst}"
+            );
+        }
+        report(|| {
+            let min_gap = boundaries
+                .iter()
+                .map(|(_, gap)| *gap)
+                .filter(|gap| *gap > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let ties = boundaries.iter().filter(|(_, gap)| *gap == 0.0).count();
+            format!(
+                "indexer case a over {tokens} tokens: score error {worst:e} relative; {} boundaries, min non-tie gap {min_gap:e}, {ties} zero ties",
+                boundaries.len()
+            )
+        });
+    }
+
+    /// The record's attention pass under the shared attention dims: the model's heads and
+    /// width, the scale as the production code forms it, the norm epsilon and the indexer's
+    /// rotary rule.
+    fn record_attention_dims(record: &Record<'_>) -> AttentionDims {
+        let indexer = record_dims(record, "a");
+        AttentionDims {
+            heads: record.number("/attention/heads") as usize,
+            kv_heads: record.number("/attention/kv_heads") as usize,
+            head_dim: record.number("/attention/head_dim") as usize,
+            scale: 1.0 / (record.number("/attention/head_dim") as f32).sqrt(),
+            eps: indexer.eps,
+            rotary_dim: indexer.rotary_dim as usize,
+            theta: indexer.theta,
+        }
+    }
+
+    /// Flash-Next's read before S5.3a: the score is the dot over the square root of the width;
+    /// everything else is the shared read's.
+    fn previous_read(
+        dims: AttentionDims,
+        qp: &[f32],
+        q_norm: &[f32],
+        kv: (&[f32], &[f32]),
+        selected: &[usize],
+        pos: u32,
+    ) -> Result<Vec<f32>, EngError> {
+        let (keys, values) = kv;
+        let (heads, kv_heads, head_dim) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let rep = heads / kv_heads;
+        let scale = (head_dim as f32).sqrt();
+        let mut out = Vec::with_capacity(heads * head_dim);
+        for h in 0..heads {
+            let qraw = &qp[h * 2 * head_dim..(h + 1) * 2 * head_dim];
+            let mut qh = rms0(&qraw[..head_dim], q_norm, dims.eps)?;
+            rope_half(&mut qh, dims.rotary_dim, pos, dims.theta)?;
+            let g = h / rep;
+            let mut scores = Vec::with_capacity(selected.len());
+            for &j in selected {
+                scores.push(
+                    dot(&qh, kv_row(keys, (j * kv_heads + g) * head_dim, head_dim)?)? / scale,
+                );
+            }
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let mut oh = vec![0.0f32; head_dim];
+            for (&e, &j) in exps.iter().zip(selected) {
+                let w = e / sum;
+                let value = kv_row(values, (j * kv_heads + g) * head_dim, head_dim)?;
+                for (o, v) in oh.iter_mut().zip(value) {
+                    *o += w * v;
+                }
+            }
+            for (o, gate) in oh.iter_mut().zip(&qraw[head_dim..]) {
+                *o *= sigmoid(*gate);
+            }
+            out.extend_from_slice(&oh);
+        }
+        Ok(out)
+    }
+
+    /// A figure of the arithmetic qualification, printed when `QWEN4_ARITHMETIC_REPORT` is
+    /// set, for the plan's record.
+    fn report(line: impl FnOnce() -> String) {
+        if std::env::var_os("QWEN4_ARITHMETIC_REPORT").is_some() {
+            eprintln!("qwen4 arithmetic: {}", line());
+        }
+    }
+
+    /// The record's attention pass (version 2): the reference's own attention class over the
+    /// case's tokens with its indexer. The shared read is Flash-Next's previous read bitwise
+    /// and the device's scale bitwise, because the model's width makes the scale a power of two;
+    /// against the reference, the softmax weights, the gated output, the indexer scores and
+    /// every selection agree within the dot's order of accumulation.
+    #[test]
+    fn the_attention_pass_agrees_with_the_reference_and_is_bitwise_its_previous_arithmetic() {
+        let record = Record::parse(RECORD);
+        let dims = record_attention_dims(&record);
+        let indexer = record_dims(&record, "a");
+        let tokens = record.case("a", "tokens");
+        let (heads, kv_heads, head_dim) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let (idx_heads, idx_dim) = (indexer.heads as usize, indexer.head_dim as usize);
+        let qp = record.f32("a.attn.qp");
+        let q_norm = record.f32("a.attn.q_norm");
+        let iq_norm = record.f32("a.attn.iq_norm");
+        let ik_norm = record.f32("a.attn.ik_norm");
+        let keys = record.f32("a.attn.k");
+        let values = record.f32("a.attn.v");
+        let reference_q = record.f32("a.attn.iq");
+        let reference_attention_q = record.f32("a.attn.q");
+        let reference_scores = record.f32("a.attn.scores");
+        let selected = record.i32("a.attn.selected");
+        let selected_row = selected.len() / tokens;
+        let reference_weights = record.f32("a.attn.weights");
+        let reference_out = record.f32("a.attn.out");
+        let blocks = reference_scores.len() / tokens;
+        assert_eq!(qp.len(), tokens * heads * 2 * head_dim);
+        assert_eq!(keys.len(), tokens * kv_heads * head_dim);
+        assert_eq!(reference_out.len(), tokens * heads * head_dim);
+        let qk = record.f32("a.attn.ik");
+        let row = qk.len() / tokens;
+        assert_eq!(row, (idx_heads + 1) * idx_dim);
+        // The raw key stream is the key head's slice of every projected row.
+        let ik: Vec<f32> = (0..tokens)
+            .flat_map(|t| {
+                qk[t * row + idx_heads * idx_dim..(t + 1) * row]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        // The device's constant is the f16 nearest the scale. For the model's width the square
+        // root is 16 and the reciprocal 2^-4, exact in f16 and f32, so the previous read's
+        // division, the shared read's product and the device's constant are one arithmetic.
+        let device_scale = half::f16::from_f32(dims.scale).to_f32();
+        assert_eq!(dims.scale, device_scale);
+        assert_eq!(dims.scale * (head_dim as f32).sqrt(), 1.0);
+        let device = AttentionDims {
+            scale: device_scale,
+            ..dims
+        };
+        let rep = heads / kv_heads;
+        let (mut worst_out, mut worst_weights, mut worst_scores) = (0.0f32, 0.0f32, 0.0f32);
+        let mut differing = 0;
+        for pos in 0..tokens {
+            let attention_row = &qp[pos * heads * 2 * head_dim..(pos + 1) * heads * 2 * head_dim];
+            let positions = positions(&selected[pos * selected_row..(pos + 1) * selected_row]);
+            let kv = (&keys[..], &values[..]);
+            let shared = read_selected(dims, attention_row, &q_norm, kv, &positions, pos as u32)
+                .expect("the shared read");
+            assert_eq!(
+                shared,
+                previous_read(dims, attention_row, &q_norm, kv, &positions, pos as u32)
+                    .expect("the previous read"),
+                "token {pos}: under a scale that is a power of two the shared read is the previous one, bitwise"
+            );
+            assert_eq!(
+                shared,
+                read_selected(device, attention_row, &q_norm, kv, &positions, pos as u32)
+                    .expect("the read under the device's scale"),
+                "token {pos}: the device's constant"
+            );
+            // The indexer of the same pass, its own weights and its own 128-wide norms.
+            let ip = &qk[pos * row..(pos + 1) * row];
+            let token_queries = queries(indexer, ip, &iq_norm, pos as u32).expect("queries");
+            for h in 0..idx_heads {
+                let pre = rms0(&ip[h * idx_dim..(h + 1) * idx_dim], &iq_norm, indexer.eps)
+                    .expect("the query before rope");
+                let expected = &reference_q
+                    [(pos * idx_heads + h) * idx_dim..(pos * idx_heads + h + 1) * idx_dim];
+                assert!(
+                    close_rope(&token_queries[h], expected, &pre, pos, indexer),
+                    "token {pos} indexer head {h}"
+                );
+            }
+            let score =
+                block_scores(indexer, &token_queries, &ik, &ik_norm, pos as u32).expect("scores");
+            for b in 0..score.len() {
+                let expected = f64::from(reference_scores[pos * blocks + b]);
+                worst_scores = worst_scores
+                    .max(((score[b] - expected) / expected.abs().max(1e-30)).abs() as f32);
+            }
+            let selection = select_positions(indexer, &score, pos as u32).expect("selection");
+            differing += usize::from(selection != positions);
+            // The softmax weights of the shared arithmetic against the reference's eager attention.
+            for h in 0..heads {
+                let qraw = &attention_row[h * 2 * head_dim..(h + 1) * 2 * head_dim];
+                let mut qh = rms0(&qraw[..head_dim], &q_norm, dims.eps).expect("the query");
+                rope_half(&mut qh, dims.rotary_dim, pos as u32, dims.theta).expect("the rope");
+                assert!(
+                    close_rope(
+                        &qh,
+                        &reference_attention_q
+                            [(pos * heads + h) * head_dim..(pos * heads + h + 1) * head_dim],
+                        &qraw[..head_dim],
+                        pos,
+                        indexer
+                    ),
+                    "token {pos} attention head {h}"
+                );
+                let g = h / rep;
+                let scores: Vec<f32> = positions
+                    .iter()
+                    .map(|&j| {
+                        dot(
+                            &qh,
+                            &keys[(j * kv_heads + g) * head_dim..(j * kv_heads + g + 1) * head_dim],
+                        )
+                        .expect("the dot")
+                            * dims.scale
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                let expected =
+                    &reference_weights[(pos * heads + h) * tokens..(pos * heads + h + 1) * tokens];
+                for (e, &j) in exps.iter().zip(&positions) {
+                    worst_weights = worst_weights.max((e / sum - expected[j]).abs());
+                }
+                for (j, &e) in expected.iter().enumerate() {
+                    if !positions.contains(&j) {
+                        assert_eq!(e, 0.0, "token {pos} head {h}: position {j} is masked");
+                    }
+                }
+            }
+            let expected = &reference_out[pos * heads * head_dim..(pos + 1) * heads * head_dim];
+            for (x, y) in shared.iter().zip(expected) {
+                worst_out = worst_out.max((x - y).abs());
+            }
+        }
+        let boundaries = margins::take();
+        let min_gap = boundaries
+            .iter()
+            .map(|(_, gap)| *gap)
+            .filter(|gap| *gap > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let ties = boundaries.iter().filter(|(_, gap)| *gap == 0.0).count();
+        report(|| {
+            format!(
+                "attention pass over {tokens} tokens: indexer score error {worst_scores:e} relative, {differing} selections differing from the reference, {} boundaries, min non-tie gap {min_gap:e}, {ties} zero ties; softmax weight error {worst_weights:e}; gated output error {worst_out:e} absolute; the shared, the previous and the device-scaled reads bitwise equal",
+                boundaries.len()
+            )
+        });
+        assert!(
+            worst_scores < 1e-4,
+            "the indexer score error is {worst_scores}"
+        );
+        assert_eq!(differing, 0, "every selection is the reference's");
+        assert!(
+            worst_weights < 1e-5,
+            "the softmax weight error is {worst_weights}"
+        );
+        assert!(
+            worst_out < 1e-4,
+            "the attention output error is {worst_out}"
+        );
+        for (_, gap) in boundaries {
+            assert!(
+                gap == 0.0 || gap > 10.0 * f64::from(worst_scores),
+                "boundary gap {gap} against the score error {worst_scores}"
             );
         }
     }
