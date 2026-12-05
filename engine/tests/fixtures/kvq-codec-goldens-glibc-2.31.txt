@@ -1,0 +1,90 @@
+# kvq codec goldens: JetBrains-Hardware/llama.cpp inkling2-mini-500k 77ca8d53, CPU reference, n_threads 1
+case alloc_flat n 8 avg_bits 40400000 max_bits 8
+var fnv1a64 01254f26d3b0bba5 n 8 head 00000000 00000000 00000000 00000000
+bits fnv1a64 d84f593ec58217e5 n 8 head 3 3 3 3
+case alloc_flat_lo n 8 avg_bits 00000000 max_bits 8
+var fnv1a64 01254f26d3b0bba5 n 8 head 00000000 00000000 00000000 00000000
+bits fnv1a64 0c8210784d8af5a5 n 8 head 0 0 0 0
+case alloc_flat_hi n 8 avg_bits 41000000 max_bits 8
+var fnv1a64 01254f26d3b0bba5 n 8 head 00000000 00000000 00000000 00000000
+bits fnv1a64 6aec56ac0d4407a5 n 8 head 8 8 8 8
+case alloc_decay n 128 avg_bits 40000000 max_bits 8
+var fnv1a64 fdd5418ce0dc7b78 n 128 head 00000000 fbc702a4 24ed8222 12c0877c
+bits fnv1a64 a2378c2cc18d4801 n 128 head 5 5 5 5
+case alloc_decay_4 n 128 avg_bits 40800000 max_bits 4
+var fnv1a64 fdd5418ce0dc7b78 n 128 head 00000000 fbc702a4 24ed8222 12c0877c
+bits fnv1a64 5eb66d3f8520bb25 n 128 head 4 4 4 4
+case fit_k n 128 n_tok 300 is_v 0 avg_bits 40000000 seed 7
+metric fnv1a64 28e622b673d1bb25 n 16384 head 00000000 00000000 00000000 00000000
+x fnv1a64 8d0fa364d01e2e38 n 38400 head bc3d2b2a 3f51fd7d 3f2a5788 bf06eca8
+gain_den 00000000
+mu fnv1a64 87607620262a2af8 n 128 head bc613a7f 3f6d10ce 3f4dbba9 bef22144
+fwd fnv1a64 d0001f006925559c n 16384 head bae6341c 3b45c0e4 3a56a463 baeec41c
+inv fnv1a64 bafe33b67c2fc30c n 16384 head be66340d c0c920ca 3f5a851c c08f9bd0
+sigma fnv1a64 d2665602bf4dfc0c n 128 head 26901d7d 26901d7d 26901d7d 26901d7d
+bits fnv1a64 db75faf30b137793 n 128 head 0 0 0 0
+step fnv1a64 d9700f648ef53847 n 128 head 00000000 00000000 00000000 00000000
+codes fnv1a64 2f71108424ebff3a n 38400 head 0 0 0 0
+perm fnv1a64 1cb09464bab13be5 n 128 head 126 127 120 121
+n_words 8
+rows fnv1a64 5ba979bf3d5ca784 n 2400 head -1150621730 -1511729878 1575001662 -1932254706
+inv8 fnv1a64 6cb945179f8ed1fb n 16384 head 0 -2 0 -1
+aux fnv1a64 9b34ce9d3954d1a7 n 384 head 3907b08e 390eca90 385bc709 389bf946
+xhat fnv1a64 683b7d8bd6043d1a n 38400 head bc3f0fc6 3f537c32 3f2cb89b bf07d598
+sq_err 3ffc57653a2e2453 sq_dev 4060f0e4907a8cb7
+case fit_v n 128 n_tok 300 is_v 1 avg_bits 40000000 seed 11
+metric fnv1a64 195deabc5b7fc3b9 n 16384 head 751f2620 ec2776c0 ce392cc0 1f23d660
+x fnv1a64 0649c2a25f7053ca n 38400 head 3f1df35e 3e4dae8b bf4e9089 bef48656
+gain_den 372466fa
+mu fnv1a64 77126e1f360db32f n 128 head 3f410140 3e2818ca bf5a04e1 bf16a714
+fwd fnv1a64 e4b9b52817a8c7ab n 16384 head 3a9ac4bd 397ac4e9 b8657db8 b8935357
+inv fnv1a64 9bb2b40afafdb1aa n 16384 head 44095de9 c3858fd0 42c7e46f 43c05b41
+sigma fnv1a64 8bb7029041868fac n 128 head 3305a184 3295438b 31e3deec 31a81adb
+bits fnv1a64 adfccf2ff9f1bb15 n 128 head 0 0 0 0
+step fnv1a64 2c8b070c528c9854 n 128 head 00000000 00000000 00000000 00000000
+codes fnv1a64 1c902b4e03bb5b15 n 38400 head 0 0 0 0
+gain fnv1a64 9d329fbe3c230491 n 300 head 3f6e2433 3f9f9823 3f90c8c9 3f8fa66a
+perm fnv1a64 0e59dcbc713e20d5 n 128 head 124 125 126 127
+n_words 8
+rows fnv1a64 47668cebd92a0b0e n 2700 head -1266777304 2095125181 -477124337 227101809
+inv8 fnv1a64 dcbbc8f5cd9137dc n 16384 head 27 26 -104 28
+aux fnv1a64 1a134c723fc90ed9 n 384 head 386a2c95 38a613e6 391cbd56 3906ccb8
+xhat fnv1a64 1ca60df460ac52a5 n 38400 head 3f1cdd43 3e4cce87 bf513f6e beeb0d85
+sq_err 4005b5d135dcddca sq_dev 4061bdd1d40f8266
+case fit_k_small n 16 n_tok 64 is_v 0 avg_bits 3fc00000 seed 5
+metric fnv1a64 c888ebf99b399a25 n 256 head 00000000 00000000 00000000 00000000
+x fnv1a64 73c7bdd7ad1b5f94 n 1024 head 3f2d24c5 bf071f61 3f4c9c8e bdcfb9ed
+gain_den 00000000
+mu fnv1a64 1e368cfe98d491bc n 16 head 3f20ae60 bf3e471e 3f2a0792 bebcec89
+fwd fnv1a64 e3a6604fd7385c20 n 256 head bd8bf9dd bd3aaa5e bce4cd3c bd3f3b8a
+inv fnv1a64 15a768a3425d2cb4 n 256 head bf8bf9d3 c0026b2c bfd38469 3fa1a74b
+sigma fnv1a64 028cf515b9cb3be8 n 16 head 37f122c7 382cace6 3a69e360 3b7c2546
+bits fnv1a64 f9e191f533805255 n 16 head 0 0 0 0
+step fnv1a64 d7e91e324e366f22 n 16 head 00000000 00000000 00000000 00000000
+codes fnv1a64 3e040a3773c74258 n 1024 head 0 0 0 0
+perm fnv1a64 4bef4dcb5f6d6915 n 16 head 15 14 12 13
+n_words 1
+rows fnv1a64 ff27183b7cc7680f n 64 head 13364047 5952696 11875889 1525651
+inv8 fnv1a64 b2eb44a13ef69298 n 256 head 127 -23 38 39
+aux fnv1a64 0932002ab0e1f005 n 48 head 3a3f95e0 3a0a9862 39c306bb 3a2bbbe7
+xhat fnv1a64 2fb8ac176a1295bd n 1024 head 3f29efce bef7665d 3f3b5301 be13cd3f
+sq_err 3febaf752cff45d2 sq_dev 4042b8875d979572
+case fit_v_small n 16 n_tok 64 is_v 1 avg_bits 40400000 seed 13
+metric fnv1a64 323c587d40d025cf n 256 head 7bad70a0 03929840 dc300900 2b2d0b80
+x fnv1a64 bcdbb7b2cef4b825 n 1024 head be15bf8f 3ccc4f78 bea61906 bf2cc39d
+gain_den 398d1f7a
+mu fnv1a64 c9c68e7b8dc1821c n 16 head 3dacf1c9 be21ba57 bf29a35e bf274955
+fwd fnv1a64 d77865d31d40a51e n 256 head 3c07eabc 39e1593e 3be0930b 39537907
+inv fnv1a64 e279e81c17444170 n 256 head 4387ebe0 c32faa0b 425f86d8 4309d316
+sigma fnv1a64 ebd1700e178ed5d6 n 16 head 32e2b262 3891e7a5 38c4016d 39be212f
+bits fnv1a64 0a579976e7826bc3 n 16 head 0 0 0 1
+step fnv1a64 0e45bdf4ea01b689 n 16 head 00000000 00000000 00000000 3a17b933
+codes fnv1a64 6070983b562aa0b4 n 1024 head 0 0 0 0
+gain fnv1a64 71649c2525749c54 n 64 head 3fbf9b0a 3f9e9185 3f893e61 3f5aa0dd
+perm fnv1a64 4a9d714f8c9d43f5 n 16 head 14 15 11 12
+n_words 2
+rows fnv1a64 dcfdde4b6880836f n 192 head -1017314276 43683 15869 -878807724
+inv8 fnv1a64 b72478d51f8e2e99 n 256 head -102 89 -27 127
+aux fnv1a64 c7cf3d89dadf8278 n 48 head 38c910a1 3904c4da 38d2434d 38e75bbe
+xhat fnv1a64 ed3b62d1d24b4b13 n 1024 head be1b473a 3cfad978 bea624d6 bf2c76c6
+sq_err 3fce3e6091b0ece4 sq_dev 402e867c73847343

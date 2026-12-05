@@ -774,8 +774,12 @@ mod tests {
     // The goldens are the outputs of the external CPU reference (the fixture manifest
     // in tests/fixtures/README.md): every array as an FNV-1a digest of its raw bytes.
     // The digests hold where libm's log2 and hypot are glibc's; other libms differ in
-    // the last bit of the eigen basis, so only Linux asserts them.
+    // the last bit of the eigen basis, so only Linux asserts them. glibc's hypot itself
+    // moved between 2.31 and 2.42, which changes three arrays of `fit_v`, so the fixture
+    // holds the reference's output for both libms.
     const GOLDENS: &str = include_str!("../../tests/fixtures/kvq-codec-goldens.txt");
+    const GOLDENS_GLIBC_2_31: &str =
+        include_str!("../../tests/fixtures/kvq-codec-goldens-glibc-2.31.txt");
 
     trait Le {
         fn push_le(&self, out: &mut Vec<u8>);
@@ -883,9 +887,9 @@ mod tests {
         sq_dev: f64,
     }
 
-    fn parse_goldens() -> Vec<Case> {
+    fn parse_goldens(text: &str) -> Vec<Case> {
         let mut cases: Vec<Case> = Vec::new();
-        for line in GOLDENS.lines() {
+        for line in text.lines() {
             let w: Vec<&str> = line.split_whitespace().collect();
             match w.first().copied() {
                 Some("case") => {
@@ -953,7 +957,7 @@ mod tests {
 
     #[test]
     fn alloc_bits_matches_the_reference() {
-        let cases = parse_goldens();
+        let cases = parse_goldens(GOLDENS);
         for c in cases.iter().filter(|c| c.n_tok == 0) {
             let var: Vec<f64> = match c.name.as_str() {
                 "alloc_flat" | "alloc_flat_lo" | "alloc_flat_hi" => vec![1.0; c.n],
@@ -1009,16 +1013,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn fit_encode_pack_match_the_reference() {
-        for c in parse_goldens().iter().filter(|c| c.n_tok > 0) {
-            let x = make_rows(c.n_tok, c.n, c.seed);
-            let metric = if c.is_v {
-                metric_spd(c.n, 3)
+        let sets = [parse_goldens(GOLDENS), parse_goldens(GOLDENS_GLIBC_2_31)];
+        for (i, first) in sets[0].iter().enumerate().filter(|(_, c)| c.n_tok > 0) {
+            let x = make_rows(first.n_tok, first.n, first.seed);
+            let metric = if first.is_v {
+                metric_spd(first.n, 3)
             } else {
-                metric_identity(c.n)
+                metric_identity(first.n)
             };
-            check(c, "metric", digest(&metric));
-            check(c, "x", digest(&x));
-            let (x, t, codes, gain) = fitted(c);
+            check(first, "metric", digest(&metric));
+            check(first, "x", digest(&x));
+            let (x, t, codes, gain) = fitted(first);
+            // the reference's arrays on this libm: the set whose forward digest it fits
+            let c = sets
+                .iter()
+                .map(|s| &s[i])
+                .find(|c| c.expected["fwd"] == digest(&t.fwd))
+                .unwrap_or(first);
             check(c, "x", digest(&x));
             check(c, "gain_den", u64::from(t.gain_den.to_bits()));
             check(c, "mu", digest(&t.mu));
@@ -1084,7 +1095,7 @@ mod tests {
     // every platform: the pipeline is a function of its inputs
     #[test]
     fn fit_is_deterministic() {
-        let c = parse_goldens()
+        let c = parse_goldens(GOLDENS)
             .into_iter()
             .find(|c| c.name == "fit_v")
             .unwrap();
