@@ -850,6 +850,7 @@ fn prefill<E: ExecutorOps>(
     let end = slot.cursor + rows;
     let piece = span(&slot.job.prompt, slot.cursor, end)?;
     let before = executor.prefill_bank_report();
+    crate::family::mem::alloc_sampler::phase("prefill");
     let pf_t0 = Instant::now();
     let result = executor.prefill(&mut slot.session, piece);
     let pf_elapsed = pf_t0.elapsed();
@@ -2397,6 +2398,7 @@ fn work_loop<E: ExecutorOps>(
             .max_window
             .fetch_max(count as u64, Ordering::Relaxed);
         let called = Instant::now();
+        let entered = crate::family::mem::alloc_sampler::phase("decode");
         let batches = {
             let (mut sessions, mut generations): (Vec<_>, Vec<_>) = slots
                 .iter_mut()
@@ -2406,6 +2408,9 @@ fn work_loop<E: ExecutorOps>(
             executor.decode_window(&mut sessions, &mut generations)
         };
         let dec_elapsed = called.elapsed();
+        if entered && batches.is_ok() {
+            crate::family::mem::alloc_sampler::sample("decode_steady");
+        }
         tick.executor_call(called);
         let dormant_snapshot = if batches.is_ok() {
             if async_prefill_tokens > 0 {

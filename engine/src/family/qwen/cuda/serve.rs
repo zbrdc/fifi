@@ -301,6 +301,7 @@ pub(crate) fn start_with_sessions(
     disk: Option<DiskPlan>,
     geometry: PrefillGeometry,
 ) -> Result<(Engine, u32), EngError> {
+    crate::family::mem::alloc_sampler::phase("load");
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     crate::family::yarn_policy::validate_routed_yarn_override(
         &file,
@@ -330,16 +331,19 @@ pub(crate) fn start_with_sessions(
                 &mut guard,
                 geometry,
             )?;
+            crate::family::mem::alloc_sampler::sample("q36_card_step");
             let rows = step.cache_rows();
             let funded = step.funded_sessions().unwrap_or(seqs);
             let kv_fmt = step.kv_format_label();
             let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
             let head_dim = model.shape.head_dim;
             let t_card = Instant::now();
+            crate::family::mem::alloc_sampler::sample("q36_card_before");
             let (park, shared_disk) = step.open_session_park(disk.as_ref().map(|p| &p.resolved))?;
             let session_reserve = step.pooled_session_reserve(funded)?;
             let card = CardDevice::new_with_reserve(step, &gguf, &model, session_reserve)?;
             let card_step_ms = t_card.elapsed().as_secs_f64() * 1e3;
+            crate::family::mem::alloc_sampler::sample("q36_card");
             let batched = card.batched();
             let shape = card.snapshot_shape();
             let t_disk = Instant::now();
@@ -361,6 +365,7 @@ pub(crate) fn start_with_sessions(
                 park,
             )?;
             let pooled_init_ms = t_pool.elapsed().as_secs_f64() * 1e3;
+            crate::family::mem::alloc_sampler::sample("q36_pooled_sessions");
             if std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1") {
                 let r = |v: f64| (v * 10.0).round() / 10.0;
                 eprintln!(

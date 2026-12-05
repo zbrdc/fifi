@@ -1605,7 +1605,6 @@ impl Raon1Device {
     /// Runs one decode step at `pos`, leaving the logits row on the device (replaying the captured
     /// graph when the embedding table is resident and neither exact nor trace is active).
     pub(crate) fn step_decode(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
-        let entered = crate::family::mem::alloc_sampler::phase("decode");
         self.check_single_step(token, pos)?;
         if self.tail.is_some() && !self.exact.get() && self.trace.borrow().is_none() {
             return self.run_replayed(token, pos, None);
@@ -1615,9 +1614,6 @@ impl Raon1Device {
         self.moe_heat_is_decode.set(prev);
         res?;
         self.queue_head(0)?;
-        if entered {
-            crate::family::mem::alloc_sampler::sample("raon1_decode_steady");
-        }
         self.finish_moe_heat_step(false)
     }
 
@@ -2044,7 +2040,6 @@ impl ChunkStep for Raon1Device {
     }
 
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
-        crate::family::mem::alloc_sampler::phase("prefill");
         self.chunk(tokens, pos0)
     }
 

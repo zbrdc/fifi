@@ -7,7 +7,9 @@
 //! used and live bytes every 20 ms.
 //!
 //! A request runs the phases `prefill`, then `decode`, then `idle` again when its
-//! [`RequestScope`] drops, on a finished answer, an error or a cancellation alike. The serial
+//! [`RequestScope`] drops, on a finished answer, an error or a cancellation alike. The schedulers
+//! enter `prefill` and `decode` at their prefill and decode calls, whatever the family and the
+//! route, and a family's loader enters `load`. The serial
 //! worker holds one scope per job and each slot of the batch worker holds its own, so the phase
 //! ends when the last open request of the engine ends. The record of a phase that ends therefore
 //! carries the high-water marks of the requests that ran in it, in device-wide used bytes and in

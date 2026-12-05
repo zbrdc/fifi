@@ -1647,10 +1647,14 @@ fn run_job<E: ExecutorOps>(
     let mut completion_tokens: u32 = 0;
     loop {
         let decode_start = std::time::Instant::now();
+        let entered = crate::family::mem::alloc_sampler::phase("decode");
         let batch = match executor.decode(session, &mut generation) {
             Ok(batch) => batch,
             Err(error) => return fail(executor, session, events, error, shared),
         };
+        if entered {
+            crate::family::mem::alloc_sampler::sample("decode_steady");
+        }
         shared.slo.record_decode_window(1, decode_start.elapsed());
         let committed = u32::try_from(batch.tokens.len()).unwrap_or(u32::MAX);
         completion_tokens = completion_tokens.saturating_add(committed);
@@ -2012,6 +2016,7 @@ fn prefill_chunks<E: ExecutorOps>(
         // The executor's prefill error passes through unchanged: this is shared scheduler
         // code, and a piece-index prefix would reach HTTP 400 clients of every family on
         // default-off paths. The piece shape is recorded in the request log instead.
+        crate::family::mem::alloc_sampler::phase("prefill");
         if final_tail && rest.is_empty() && !cancel.load(Ordering::SeqCst) {
             executor.prefill_for_decode(session, piece)?;
         } else {

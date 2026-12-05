@@ -189,7 +189,6 @@ impl ExecutorOps for QwenResidentStep<'_> {
     }
 
     fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<()> {
-        crate::family::mem::alloc_sampler::phase("prefill");
         let context_limit = self.context_limit();
         let began = Instant::now();
         let out = st.prefill(self, toks, context_limit);
@@ -218,12 +217,8 @@ impl ExecutorOps for QwenResidentStep<'_> {
             context_limit: self.context_limit(),
         };
         self.log_prefill_job();
-        let entered = crate::family::mem::alloc_sampler::phase("decode");
         let batch = st.decode(self, generation, &limits);
         self.mark_free_vram("a decode batch");
-        if entered && batch.is_ok() {
-            crate::family::mem::alloc_sampler::sample("q36_decode_steady");
-        }
         batch
     }
 
