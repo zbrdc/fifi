@@ -1780,7 +1780,7 @@ mod tests {
                     matches!(
                         &layer.mixer,
                         Mixer::Attend { scoring, .. }
-                            if matches!(**scoring, Scoring::Sparse { .. })
+                            if matches!(scoring, Scoring::Sparse { .. })
                     )
                 })
                 .count();
