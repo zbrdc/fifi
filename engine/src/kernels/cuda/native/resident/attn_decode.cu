@@ -283,27 +283,34 @@ __global__ void __launch_bounds__(256, G == 8 ? 2 : 1) attn_part_k(Args a) {
         }
         __syncthreads();
         // Phase 2: online softmax statistics, warp w for head w (G 8) or for heads 2w and 2w + 1
-        // (G 16: the two halves of the warp, each over the 16 keys its half owns).
+        // (G 16: one head per half of the warp; a head's SEG lanes cover the tile's 2 * SEG keys,
+        // so every head sees every key).
         {
             constexpr int HPW = G / 8;       // heads per warp
             constexpr int SEG = 32 / HPW;    // lanes per head
             const int head2 = warp * HPW + lane / SEG;
-            const float sc = lane < nvalid ? s_sc[head2][lane] : -INFINITY;
-            float m_new = fmaxf(m_run, sc);
+            const int key = lane % SEG;
+            const float sc0 = key < nvalid ? s_sc[head2][key] : -INFINITY;
+            const float sc1 = key + SEG < nvalid ? s_sc[head2][key + SEG] : -INFINITY;
+            float m_new = fmaxf(m_run, fmaxf(sc0, sc1));
 #pragma unroll
             for (int o = SEG / 2; o > 0; o >>= 1) {
-                // The running maximum is shuffled, not the score: a lane's score alone would
-                // cover only its own value and its five partners.
+                // The running maximum is shuffled, not a score: a lane's scores alone would
+                // cover only its own values and its five partners.
                 m_new = fmaxf(m_new, __shfl_xor_sync(0xffffffffu, m_new, o));
             }
-            const float p = lane < nvalid ? expf(sc - m_new) : 0.f;
+            const float p0 = key < nvalid ? expf(sc0 - m_new) : 0.f;
+            const float p1 = key + SEG < nvalid ? expf(sc1 - m_new) : 0.f;
             const float corr = expf(m_run - m_new);
-            float psum = p;
+            float psum = p0 + p1;
 #pragma unroll
             for (int o = SEG / 2; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
             l_run = l_run * corr + psum;
             m_run = m_new;
-            s_p[lane][head2] = p;
+            s_p[key][head2] = p0;
+            if constexpr (G == 16) {
+                s_p[key + SEG][head2] = p1;
+            }
             if (lane % SEG == 0) {
                 s_corr[head2] = corr;
             }
