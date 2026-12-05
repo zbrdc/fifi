@@ -966,6 +966,7 @@ mod tests {
             let emitted = self.running.fed;
             self.running.fed += 1;
             // 258 is the fixture tokenizer's vocabulary; a wider row samples ids it cannot decode.
+            // `PartHost::sampler_vocab` below must agree: the pooled path takes its limit from there.
             let mut row = vec![0.0; 258];
             let pick = if emitted % 3 == 2 {
                 testkit::EOS as usize
@@ -1086,7 +1087,7 @@ mod tests {
         }
 
         fn sampler_vocab(&self) -> usize {
-            260
+            258
         }
 
         fn embedding_rows(&self) -> usize {
