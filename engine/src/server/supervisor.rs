@@ -761,9 +761,11 @@ pub(crate) async fn proxy_to_worker(
 }
 
 /// The headers of a worker's answer that the front passes to its caller
-/// unchanged: the receipt of the execution identity and of the budget plan.
-/// A client of a supervised front never speaks to the worker, so without
-/// this list the receipts would stop at the front.
+/// unchanged while the front's own switch (`FIFI_EXECUTION_FINGERPRINT`) is on:
+/// the receipt of the execution identity and of the budget plan. A client of a
+/// supervised front never speaks to the worker, so without this list the
+/// receipts would stop at the front. While the switch is off the front writes no
+/// receipt of its own, and a worker's receipt stops here as well.
 const PASSTHROUGH_HEADERS: [&str; 2] = ["x-fifi-execution-identity", "x-fifi-budget"];
 
 /// Forward one request to its worker and stream the answer back. The
@@ -840,8 +842,10 @@ async fn forward(
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let switch_on = crate::family::execution_identity::process_identity().is_some();
         let receipts: Vec<(&'static str, String)> = PASSTHROUGH_HEADERS
             .iter()
+            .filter(|_| switch_on)
             .filter_map(|name| {
                 response
                     .headers()
@@ -1581,7 +1585,8 @@ mod tests {
     }
 
     /// A client of a supervised front never speaks to the worker, so the
-    /// receipts the worker writes on its answer must cross the front.
+    /// receipts the worker writes on its answer must cross the front while the front's
+    /// switch is on, and must stop at the front while it is off.
     #[tokio::test]
     async fn the_front_passes_the_workers_receipt_headers_to_its_caller() {
         use axum::{Router, routing::post};
@@ -1622,11 +1627,11 @@ mod tests {
             ("x-fifi-execution-identity", "sha256:47d81c0382bf"),
             ("x-fifi-budget", "3 of 3"),
         ] {
-            assert_eq!(
-                headers.get(name).and_then(|value| value.to_str().ok()),
-                Some(expected),
-                "{name}"
-            );
+            let value = headers.get(name).and_then(|value| value.to_str().ok());
+            match crate::family::execution_identity::process_identity() {
+                Some(_) => assert_eq!(value, Some(expected), "{name}"),
+                None => assert_eq!(value, None, "{name}: the front's switch is off"),
+            }
         }
     }
 }
