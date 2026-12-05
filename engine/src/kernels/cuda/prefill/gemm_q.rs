@@ -297,6 +297,23 @@ fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("gemm_q: {tag}: {detail}"))
 }
 
+/// The Ampere gate of the in-house INT8 Tensor Core GEMMs, named so a refusal reaches the
+/// hardware capability record.
+fn require_ampere(
+    gate: &str,
+    attrs: &crate::kernels::cuda::native::device_info::DeviceAttributes,
+) -> Result<(), EngError> {
+    if attrs.compute_capability >= MIN_AMPERE_CC {
+        return Ok(());
+    }
+    let reason = format!(
+        "compute capability {}.{} is below Ampere ({}.{})",
+        attrs.compute_capability.0, attrs.compute_capability.1, MIN_AMPERE_CC.0, MIN_AMPERE_CC.1
+    );
+    crate::family::hardware_capability::record_refusal(gate, &reason);
+    Err(rule("arch", &reason))
+}
+
 fn to_int(tag: &str, value: usize) -> Result<c_int, EngError> {
     c_int::try_from(value).map_err(|_| rule(tag, &format!("{tag} is {value}, above i32::MAX")))
 }
@@ -633,18 +650,7 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let attrs = self.device_attributes_cached()?;
-        if attrs.compute_capability < MIN_AMPERE_CC {
-            return Err(rule(
-                "arch",
-                &format!(
-                    "compute capability {}.{} is below Ampere ({}.{})",
-                    attrs.compute_capability.0,
-                    attrs.compute_capability.1,
-                    MIN_AMPERE_CC.0,
-                    MIN_AMPERE_CC.1
-                ),
-            ));
-        }
+        require_ampere("prefill.gemm_q_dense", attrs)?;
         let ints = check_dense_rules(
             call.ty,
             call.k,
@@ -1419,18 +1425,7 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let attrs = self.device_attributes_cached()?;
-        if attrs.compute_capability < MIN_AMPERE_CC {
-            return Err(rule(
-                "arch",
-                &format!(
-                    "compute capability {}.{} is below Ampere ({}.{})",
-                    attrs.compute_capability.0,
-                    attrs.compute_capability.1,
-                    MIN_AMPERE_CC.0,
-                    MIN_AMPERE_CC.1
-                ),
-            ));
-        }
+        require_ampere("prefill.gemm_q_mmid", attrs)?;
         let total_cols = ids.shape.total_cols();
         let ints = check_mmid_rules(
             call.ty,

@@ -7,6 +7,7 @@
 //! decides nothing and reads no saved state. Everything is behind `FIFI_EXECUTION_FINGERPRINT`,
 //! default off: with the switch off `process_identity()` is `None` and no consumer changes.
 
+use super::hardware_capability::StaticCapability;
 use super::plan_decision::PlanDecision;
 use super::switch_table::switch_table;
 use crate::sched::job::{PrefixHit, PrefixReport, PrefixSource};
@@ -72,12 +73,17 @@ impl BuildIdentity {
 /// two devices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct DeviceRef {
+    pub(crate) name: Option<String>,
     pub(crate) uuid: Option<String>,
     pub(crate) compute_capability: Option<String>,
     pub(crate) sm_count: Option<u32>,
     pub(crate) vram_total_bytes: Option<u64>,
     pub(crate) driver: Option<String>,
     pub(crate) cuda_runtime: Option<String>,
+    pub(crate) unified_addressing: Option<bool>,
+    pub(crate) managed_memory: Option<bool>,
+    /// PCIe link (generation, width); `None` when no owner reports one.
+    pub(crate) pcie_link: Option<(u32, u32)>,
 }
 
 /// The physical execution profile: what this process runs on and what it planned. Immutable
@@ -90,6 +96,9 @@ pub(crate) struct ExecutionProfile {
     /// design, so the server never queries one here.
     pub(crate) device: Option<DeviceRef>,
     pub(crate) decisions: Vec<PlanDecision>,
+    /// The static half of the hardware capability contract; volatile observations never enter
+    /// this profile.
+    pub(crate) hardware: StaticCapability,
     /// SHA-256 over the domain tag and the canonical JSON of the fields above.
     pub(crate) digest: String,
 }
@@ -99,16 +108,18 @@ impl ExecutionProfile {
         build: BuildIdentity,
         device: Option<DeviceRef>,
         decisions: Vec<PlanDecision>,
+        hardware: StaticCapability,
     ) -> Self {
         let digest = digest_of(
             "fifi-execution-profile-v1",
-            &(PROFILE_SCHEMA, &build, &device, &decisions),
+            &(PROFILE_SCHEMA, &build, &device, &decisions, &hardware),
         );
         Self {
             schema: PROFILE_SCHEMA,
             build,
             device,
             decisions,
+            hardware,
             digest,
         }
     }
@@ -231,14 +242,17 @@ pub(crate) fn restoration(prefix: Option<&PrefixReport>) -> Option<Restoration> 
 static IDENTITY: OnceLock<Option<ExecutionIdentity>> = OnceLock::new();
 
 /// This process's identity, built on the first question, or `None` while the switch is off.
-/// It has no device, no decisions and no numerical terms until a loaded executor reports them.
+/// It has no device and no numerical terms until a loaded executor reports them; its decisions
+/// are the capability refusals the record holds when the identity is first asked for.
 pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
     IDENTITY
         .get_or_init(|| {
             if !ExecutionFingerprint::Enabled.on() {
                 return None;
             }
-            let profile = ExecutionProfile::new(BuildIdentity::of_this_build(), None, Vec::new());
+            let record = super::hardware_capability::record();
+            eprintln!("hardware capability: {}", record.line());
+            let profile = record.profile(BuildIdentity::of_this_build());
             Some(ExecutionIdentity::new(
                 &profile,
                 &[],
@@ -259,8 +273,19 @@ fn digest_of(tag: &str, value: &impl Serialize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::hardware_capability::{MemoryTopologyClass, StaticCapability};
     use crate::sched::job::PrefixTier;
     use serde_json::json;
+
+    fn hardware() -> StaticCapability {
+        StaticCapability {
+            cpu_arch: "x86_64",
+            cpu_isa: Some("avx2".into()),
+            cpu_threads: Some(16),
+            memory_topology: MemoryTopologyClass::Discrete,
+            devices: Vec::new(),
+        }
+    }
 
     fn build() -> BuildIdentity {
         BuildIdentity {
@@ -301,11 +326,11 @@ mod tests {
 
     #[test]
     fn the_profile_digest_is_stable_and_follows_every_field() {
-        let profile = ExecutionProfile::new(build(), None, Vec::new());
+        let profile = ExecutionProfile::new(build(), None, Vec::new(), hardware());
         assert_eq!(profile.digest.len(), 64);
         assert_eq!(
             profile.digest,
-            ExecutionProfile::new(build(), None, Vec::new()).digest
+            ExecutionProfile::new(build(), None, Vec::new(), hardware()).digest
         );
         let other_commit = BuildIdentity {
             commit: Some("def".into()),
@@ -313,19 +338,31 @@ mod tests {
         };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(other_commit, None, Vec::new()).digest
+            ExecutionProfile::new(other_commit, None, Vec::new(), hardware()).digest
         );
         let device = DeviceRef {
+            name: None,
             uuid: Some("fixture-device-uuid".into()),
             compute_capability: Some("8.6".into()),
             sm_count: Some(82),
             vram_total_bytes: Some(24_576_000_000),
             driver: None,
             cuda_runtime: None,
+            unified_addressing: None,
+            managed_memory: None,
+            pcie_link: None,
+        };
+        let other_hardware = StaticCapability {
+            cpu_threads: Some(8),
+            ..hardware()
         };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(build(), Some(device), Vec::new()).digest
+            ExecutionProfile::new(build(), None, Vec::new(), other_hardware).digest
+        );
+        assert_ne!(
+            profile.digest,
+            ExecutionProfile::new(build(), Some(device), Vec::new(), hardware()).digest
         );
         let decision = PlanDecision {
             name: "attn.split".into(),
@@ -334,13 +371,13 @@ mod tests {
         };
         assert_ne!(
             profile.digest,
-            ExecutionProfile::new(build(), None, vec![decision]).digest
+            ExecutionProfile::new(build(), None, vec![decision], hardware()).digest
         );
     }
 
     #[test]
     fn the_identity_names_its_profile_and_the_numerical_terms_in_any_order() {
-        let profile = ExecutionProfile::new(build(), None, Vec::new());
+        let profile = ExecutionProfile::new(build(), None, Vec::new(), hardware());
         let bare = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
         assert_eq!(bare.numerical_digest, None);
         let terms = ["q8_kv=1".to_owned(), "attn_split=2".to_owned()];
@@ -365,6 +402,7 @@ mod tests {
             },
             None,
             Vec::new(),
+            hardware(),
         );
         assert_ne!(
             ordered.digest,
@@ -374,7 +412,7 @@ mod tests {
 
     #[test]
     fn a_receipt_names_its_identity_and_keeps_its_telemetry_out_of_the_digest() {
-        let profile = ExecutionProfile::new(build(), None, Vec::new());
+        let profile = ExecutionProfile::new(build(), None, Vec::new(), hardware());
         let identity = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
         let one = identity.receipt(json!({"request_id": "a"}), PreparedTerms::default());
         let two = identity.receipt(

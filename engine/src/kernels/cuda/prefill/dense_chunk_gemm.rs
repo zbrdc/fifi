@@ -33,9 +33,9 @@ impl DenseChunkGemm {
 
     pub(crate) fn new(ctx: &CudaContext, k_max: usize, max_cols: usize) -> Result<Self, EngError> {
         if !ctx.is_ampere()? {
-            return Err(EngError::BadRequest(
-                "dense chunk GEMM requires Ampere (sm_80+)".to_owned(),
-            ));
+            let reason = "dense chunk GEMM requires Ampere (sm_80+)";
+            crate::family::hardware_capability::record_refusal("prefill.dense_chunk_gemm", reason);
+            return Err(EngError::BadRequest(reason.to_owned()));
         }
         Ok(Self {
             input: ctx.allocate(gemm_q_act_bytes(k_max, max_cols)?)?,
