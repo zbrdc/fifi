@@ -551,11 +551,16 @@ fn pages_are_refused_ahead_of_the_query_and_over_the_tail() {
         Partitions {
             pages: &pages,
             resident: &[],
-            tail: 20..24,
+            // The tail starts at the page's end, so the overlap check passes and only the
+            // page-ahead check can refuse.
+            tail: 32..32,
             exact: provider(&keys, &values),
         },
     );
-    assert!(ahead.is_err());
+    assert_eq!(
+        ahead.unwrap_err(),
+        bad("a fitted page reaches ahead of the query")
+    );
     let over = attend(
         &q(&query, scale, bias, 40),
         sink,
