@@ -2121,7 +2121,8 @@ fn make(
     let allow_unpinned = plan.allow_unpinned;
     stages.begin("initializing CUDA");
     crate::family::mem::alloc_sampler::phase("load");
-    let projector = CudaProjector::new()?;
+    // Boxed, so the context's address stays put through the moves below and through the leak.
+    let projector = Box::new(CudaProjector::new()?);
     crate::family::mem::alloc_sampler::bind_context(projector.context());
     crate::family::mem::alloc_sampler::sample("q36_projector");
     let before = projector.memory_info()?;
@@ -2239,7 +2240,7 @@ fn make(
     // ANY failure from here on — a `QwenResidentStep::new` or `set_capture_config` error leaves
     // the ~20 GB on the device — is refused with the documented text. A process whose engine
     // ended in Error or NativeFailed is restarted, not rebuilt.
-    let projector: &'static CudaProjector = Box::leak(Box::new(projector));
+    let projector: &'static CudaProjector = Box::leak(projector);
     let weights: &'static CudaWeights = Box::leak(Box::new(device));
     let res: &'static StepResources = Box::leak(Box::new(res));
     guard.commit();

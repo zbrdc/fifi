@@ -1477,6 +1477,8 @@ fn run_job<E: ExecutorOps>(
     reserve: &mut crate::sched::slo::PrefillReserve,
 ) -> EngineState {
     let prompt_tokens = prompt_tokens(plan.tokens);
+    // Ends the request's `decode` phase on every exit below.
+    let _scope = crate::family::mem::alloc_sampler::request_scope();
     if generation.cancel.load(Ordering::SeqCst) {
         // A queued cancellation: nothing ran, so the session is untouched.
         send_cancelled(events, prompt_tokens);

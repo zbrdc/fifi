@@ -1327,7 +1327,7 @@ impl<'a> QwenResidentStep<'a> {
     /// status read gates publication. KV8 also uses blocking causal-length writes before each
     /// attention tile. Every error after the chunk opens poisons the state.
     pub(super) fn run_chunk(&mut self, p0: usize, rows: &[u32]) -> Result<(), EngError> {
-        crate::family::mem::alloc_sampler::phase_once("prefill");
+        crate::family::mem::alloc_sampler::phase("prefill");
         use super::prefill::{
             ChunkBufs, ChunkModel, ChunkRows, ChunkSparse, ChunkViews, ChunkWeights,
         };
@@ -1646,11 +1646,10 @@ impl<'a> QwenResidentStep<'a> {
     /// when `want_logits` was true. A `token` outside the sampler vocabulary (a padding row of
     /// the padded head) is refused before any device write, so the state stays idle.
     pub(crate) fn run_token(&mut self, token: u32, want_logits: bool) -> Result<u32, EngError> {
-        crate::family::mem::alloc_sampler::phase_once("decode");
+        let entered = crate::family::mem::alloc_sampler::phase("decode");
         let picked = self.run_token_output(token, want_logits, false);
-        if picked.is_ok() {
-            crate::family::mem::alloc_sampler::sample_once("q36_decode_steady");
-            crate::family::mem::alloc_sampler::phase_once("steady");
+        if entered && picked.is_ok() {
+            crate::family::mem::alloc_sampler::sample("q36_decode_steady");
         }
         picked
     }

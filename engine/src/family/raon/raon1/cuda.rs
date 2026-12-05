@@ -437,6 +437,8 @@ pub(crate) struct Raon1Device {
 
 impl Drop for Raon1Device {
     fn drop(&mut self) {
+        // While the context is still bound, this record has the cache-adjusted pair.
+        crate::family::mem::alloc_sampler::sample("raon1_shutdown");
         // Runs before the fields drop, so the sampler never keeps this context's address.
         crate::family::mem::alloc_sampler::unbind_context(&self.ctx);
     }
@@ -1296,6 +1298,10 @@ impl Raon1Device {
         part.graph_generation = self.expert_generation;
         part.state = grown;
         part.cells = new_cells;
+        crate::family::mem::alloc_sampler::sample_with(
+            "raon1_grow_part",
+            &[("new_cells", new_cells as i64), ("fed", part.fed as i64)],
+        );
         Ok(())
     }
 
@@ -1597,7 +1603,7 @@ impl Raon1Device {
     /// Runs one decode step at `pos`, leaving the logits row on the device (replaying the captured
     /// graph when the embedding table is resident and neither exact nor trace is active).
     pub(crate) fn step_decode(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
-        crate::family::mem::alloc_sampler::phase_once("decode");
+        let entered = crate::family::mem::alloc_sampler::phase("decode");
         self.check_single_step(token, pos)?;
         if self.tail.is_some() && !self.exact.get() && self.trace.borrow().is_none() {
             return self.run_replayed(token, pos, None);
@@ -1607,8 +1613,9 @@ impl Raon1Device {
         self.moe_heat_is_decode.set(prev);
         res?;
         self.queue_head(0)?;
-        crate::family::mem::alloc_sampler::sample_once("raon1_decode_steady");
-        crate::family::mem::alloc_sampler::phase_once("steady");
+        if entered {
+            crate::family::mem::alloc_sampler::sample("raon1_decode_steady");
+        }
         self.finish_moe_heat_step(false)
     }
 
@@ -2035,7 +2042,7 @@ impl ChunkStep for Raon1Device {
     }
 
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
-        crate::family::mem::alloc_sampler::phase_once("prefill");
+        crate::family::mem::alloc_sampler::phase("prefill");
         self.chunk(tokens, pos0)
     }
 
