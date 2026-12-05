@@ -2544,7 +2544,18 @@ mod tests {
             }),
         };
 
-        let baseline_free = ctx.memory_info().unwrap().free as u64;
+        // An integrated GPU shares system RAM, so free memory there moves with the host heap,
+        // the page cache and other processes and cannot show a leak (kernels/cuda/context.rs:82).
+        let integrated =
+            crate::kernels::cuda::device_is_integrated().expect("query the integrated attribute");
+        let drift_metric = |ctx: &CudaContext| {
+            if integrated {
+                crate::kernels::cuda::live_device_bytes() as u64
+            } else {
+                ctx.memory_info().unwrap().free as u64
+            }
+        };
+        let baseline = drift_metric(&ctx);
         for cycle in 0..3 {
             // Reset live cursors to simulate active 1024-token prefix carried across rungs.
             attention.state.borrow_mut().next_position.fill(Some(1024));
@@ -2563,13 +2574,18 @@ mod tests {
                 .expect("contract 128K -> 16K");
             assert_eq!(c.old_context, 131_072);
             assert_eq!(c.new_context, 16_384);
-            let free_after = ctx.memory_info().unwrap().free as u64;
-            let drift = baseline_free.abs_diff(free_after);
-            assert!(
-                drift <= (4 << 20),
-                "cycle {cycle}: VRAM drift {} bytes (baseline={baseline_free}, after={free_after})",
-                drift
+            let after = drift_metric(&ctx);
+            let drift = baseline.abs_diff(after);
+            let metric = if integrated {
+                "live device bytes"
+            } else {
+                "free VRAM"
+            };
+            let line = format!(
+                "cycle {cycle}: {metric} drift {drift} bytes (baseline={baseline}, after={after})"
             );
+            eprintln!("{line}");
+            assert!(drift <= (4 << 20), "{line}");
         }
     }
 }
