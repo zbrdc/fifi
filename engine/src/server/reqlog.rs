@@ -17,6 +17,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::budget::{BudgetPlan, BudgetReceipt};
+
 pub(crate) type Sink = Arc<Mutex<dyn Write + Send>>;
 
 /// The sink of a new server state: standard error. The unit tests of this crate get a sink that
@@ -123,6 +125,8 @@ struct Entry<'a> {
     session_park: Option<SessionParkReport>,
     /// The receipt of this request, when the switch is on.
     execution: Option<ExecutionReceipt>,
+    /// The request's budget receipt, on every admitted request's line.
+    budget: Option<BudgetReceipt>,
 }
 
 /// Milliseconds with one decimal.
@@ -472,6 +476,11 @@ fn render(entry: &Entry<'_>) -> String {
     {
         object.insert("fifi_execution".to_string(), json!(receipt));
     }
+    if let Some(budget) = &entry.budget
+        && let Some(object) = line.as_object_mut()
+    {
+        object.insert("fifi_budget".to_string(), json!(budget));
+    }
     line.to_string()
 }
 
@@ -702,6 +711,8 @@ pub(crate) struct RequestLog {
     /// Which request field set the output cap (`max_completion_tokens`,
     /// `max_tokens`, or `default`), recorded on the request line.
     cap_source: Option<&'static str>,
+    /// The budget as admission planned it; the line's receipt is completed when it is written.
+    budget: Option<BudgetPlan>,
     request_id: Option<String>,
     prompt_tokens: u32,
     /// Set when the queue admits the job. A stream sends its headers at that moment.
@@ -760,6 +771,7 @@ impl RequestLog {
             model: model.to_string(),
             stream,
             cap_source: None,
+            budget: None,
             request_id: None,
             prompt_tokens,
             admitted: None,
@@ -835,6 +847,11 @@ impl RequestLog {
     /// line omits the key entirely.
     pub(crate) fn set_cap_source(&mut self, source: &'static str) {
         self.cap_source = Some(source);
+    }
+
+    /// The budget as admission planned it (E2): the line carries its receipt.
+    pub(crate) fn set_budget(&mut self, plan: BudgetPlan) {
+        self.budget = Some(plan);
     }
 
     /// The engine thread started this job. First call wins.
@@ -993,6 +1010,14 @@ impl RequestLog {
             _ => None,
         };
         let prefix = self.prefix.filter(|_| self.prefix_boundary);
+        let budget = self.budget.as_ref().map(|plan| {
+            plan.receipt(
+                self.completion_tokens,
+                outcome.as_str(),
+                error_code,
+                finish_reason,
+            )
+        });
         let entry = Entry {
             method: self.method,
             endpoint: self.endpoint,
@@ -1030,6 +1055,7 @@ impl RequestLog {
                     },
                 )
             }),
+            budget,
         };
         let mut line = render(&entry);
         line.push('\n');
@@ -1365,7 +1391,11 @@ mod tests {
                 .map(|write| {
                     assert!(write.ends_with('\n'), "{write:?}");
                     assert_eq!(write.matches('\n').count(), 1, "{write:?}");
-                    let line: Value = serde_json::from_str(write).expect("json line");
+                    let mut line: Value = serde_json::from_str(write).expect("json line");
+                    // Every admitted request also carries its budget receipt.
+                    if let Some(object) = line.as_object_mut() {
+                        object.remove("fifi_budget");
+                    }
                     let mut keys: Vec<&str> = line
                         .as_object()
                         .expect("object")
@@ -1771,13 +1801,14 @@ mod tests {
         );
     }
 
-    /// The keys of a written line without the execution receipt, which rides on its own terms.
+    /// The keys of a written line without the execution receipt and the budget receipt, which
+    /// ride on their own terms.
     fn keys_without_receipt(line: &Value) -> Vec<&str> {
         line.as_object()
             .expect("object")
             .keys()
             .map(String::as_str)
-            .filter(|key| *key != "fifi_execution")
+            .filter(|key| *key != "fifi_execution" && *key != "fifi_budget")
             .collect()
     }
 
@@ -1811,6 +1842,7 @@ mod tests {
             prefill_pieces: PrefillPieces::default(),
             session_park: None,
             execution: None,
+            budget: None,
         }
     }
 
@@ -2419,6 +2451,7 @@ mod tests {
         got.as_object_mut()
             .expect("object")
             .remove("fifi_execution");
+        got.as_object_mut().expect("object").remove("fifi_budget");
         assert_eq!(got, want);
     }
 
@@ -2567,6 +2600,7 @@ mod tests {
         got.as_object_mut()
             .expect("object")
             .remove("fifi_execution");
+        got.as_object_mut().expect("object").remove("fifi_budget");
         assert_eq!(got, want);
     }
 
@@ -2704,6 +2738,7 @@ mod tests {
         let object = got.as_object_mut().expect("object");
         object.remove("started_at_ms");
         object.remove("fifi_execution");
+        object.remove("fifi_budget");
         assert_eq!(
             got,
             json!({

@@ -6,7 +6,8 @@
 
 use super::auth::TenantId;
 use super::chat::{
-    Admission, ReplyMode, SubmittedBatch, admit_many_for_tenant, read_body, with_execution_identity,
+    Admission, ReplyMode, SubmittedBatch, admit_many_for_tenant, read_body, with_budget,
+    with_execution_identity,
 };
 use super::error::ServerError;
 use super::messages::{bad, optional_string};
@@ -73,16 +74,19 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     let mut submitted = submit(state, tenant, input).await?;
     if stream {
         let keep_alive = state.keep_alive();
-        return Ok(with_execution_identity(sse::respond_text_many(
-            submitted.head,
-            submitted.choices,
-            SseStreamOptions {
-                bundle: Some(submitted.bundle),
-                logprobs: submitted.logprobs_enabled,
-                include_usage: submitted.stream_include_usage,
-            },
-            keep_alive,
-        )));
+        return Ok(with_budget(
+            with_execution_identity(sse::respond_text_many(
+                submitted.head,
+                submitted.choices,
+                SseStreamOptions {
+                    bundle: Some(submitted.bundle),
+                    logprobs: submitted.logprobs_enabled,
+                    include_usage: submitted.stream_include_usage,
+                },
+                keep_alive,
+            )),
+            &submitted.budget,
+        ));
     }
     let collected = try_join_all(submitted.choices.iter_mut().map(collect_with_logprobs)).await;
     let results = match collected {
@@ -121,7 +125,10 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         })
         .collect();
     let completion = Completion::from_choices(&submitted.head, choices, usage);
-    Ok(with_execution_identity(Json(completion).into_response()))
+    Ok(with_budget(
+        with_execution_identity(Json(completion).into_response()),
+        &submitted.budget,
+    ))
 }
 
 fn parse_completion(body: &[u8]) -> Result<CompletionInput, ServerError> {

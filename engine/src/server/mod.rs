@@ -3,6 +3,7 @@
 
 pub(crate) mod anthropic;
 mod auth;
+mod budget;
 #[cfg(test)]
 mod cancel_tests;
 mod chat;

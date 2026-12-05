@@ -4,6 +4,7 @@
 //! The model runs on the engine thread. This module never touches model state.
 
 use super::auth::TenantId;
+use super::budget::BudgetPlan;
 use super::error::ServerError;
 use super::messages::bad;
 use super::pieces::ReplyParser;
@@ -46,6 +47,8 @@ pub(crate) struct SubmittedBatch {
     pub(crate) bundle: Arc<TokenizerBundle>,
     pub(crate) logprobs_enabled: bool,
     pub(crate) stream_include_usage: bool,
+    /// The budget every choice of the request runs with (E2).
+    pub(crate) budget: BudgetPlan,
 }
 
 pub(crate) async fn chat(
@@ -85,6 +88,24 @@ fn with_identity_digest(mut response: Response, digest: &str) -> Response {
     response
 }
 
+/// Adds the budget as admission planned it to a completion response while the same switch is
+/// on; the response is unchanged while it is off.
+pub(crate) fn with_budget(response: Response, budget: &BudgetPlan) -> Response {
+    if crate::family::execution_identity::process_identity().is_none() {
+        return response;
+    }
+    budget_header(response, budget)
+}
+
+fn budget_header(mut response: Response, budget: &BudgetPlan) -> Response {
+    if let Ok(json) = serde_json::to_string(budget)
+        && let Ok(value) = HeaderValue::from_str(&json)
+    {
+        response.headers_mut().insert("x-fifi-budget", value);
+    }
+    response
+}
+
 async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Response, ServerError> {
     let bytes = read_body(body).await?;
     let input = parse_chat(&bytes)?;
@@ -95,16 +116,19 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
     if stream {
         let keep_alive = state.keep_alive();
-        return Ok(with_execution_identity(sse::respond_many(
-            submitted.head,
-            submitted.choices,
-            SseStreamOptions {
-                bundle: Some(submitted.bundle),
-                logprobs: submitted.logprobs_enabled,
-                include_usage: submitted.stream_include_usage,
-            },
-            keep_alive,
-        )));
+        return Ok(with_budget(
+            with_execution_identity(sse::respond_many(
+                submitted.head,
+                submitted.choices,
+                SseStreamOptions {
+                    bundle: Some(submitted.bundle),
+                    logprobs: submitted.logprobs_enabled,
+                    include_usage: submitted.stream_include_usage,
+                },
+                keep_alive,
+            )),
+            &submitted.budget,
+        ));
     }
     let collected = try_join_all(submitted.choices.iter_mut().map(collect_with_logprobs)).await;
     let mut results = match collected {
@@ -145,7 +169,10 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         })
         .collect();
     let completion = ChatCompletion::from_choices(&submitted.head, choices, usage);
-    Ok(with_execution_identity(Json(completion).into_response()))
+    Ok(with_budget(
+        with_execution_identity(Json(completion).into_response()),
+        &submitted.budget,
+    ))
 }
 
 /// The Anthropic and Responses routes share this path: their request became a `ChatInput` before reaching here.
@@ -425,6 +452,15 @@ pub(super) fn admit_many_for_tenant(
         }
     }
     let max_tokens = requested_tokens.min(entry.context_limit - prompt_tokens);
+    let budget = BudgetPlan::new(
+        requested_tokens,
+        max_tokens,
+        cap_source,
+        entry.context_limit,
+        prompt_tokens,
+        thinking_enabled,
+    );
+    log.set_budget(budget.clone());
     let head = ReplyHead {
         id: state.next_completion_id(),
         created: unix_seconds(),
@@ -632,6 +668,7 @@ pub(super) fn admit_many_for_tenant(
         bundle: Arc::clone(&entry.bundle),
         logprobs_enabled: logprobs_top_k.is_some(),
         stream_include_usage,
+        budget,
     })
 }
 
@@ -739,6 +776,36 @@ mod tests {
                 Some(identity.digest.as_str())
             ),
             None => assert!(reply.headers().get("x-fifi-execution-identity").is_none()),
+        }
+    }
+
+    #[test]
+    fn the_budget_header_is_the_plan_as_json_or_nothing() {
+        use crate::server::budget::BudgetPlan;
+        use axum::body::Body;
+        use axum::response::Response;
+        let plan = BudgetPlan::new(100_000, 3, "max_completion_tokens", 24, 21, false);
+        let stamped = super::budget_header(Response::new(Body::empty()), &plan);
+        let value = stamped
+            .headers()
+            .get("x-fifi-budget")
+            .expect("budget header");
+        let json: serde_json::Value =
+            serde_json::from_str(value.to_str().expect("ascii")).expect("json header");
+        assert_eq!(json["requested_budget"], 100_000);
+        assert_eq!(json["effective_budget"], 3);
+        assert_eq!(
+            json["constraining_resources"],
+            serde_json::json!([
+                {"limit": "request_cap", "value": 100_000},
+                {"limit": "context", "value": 3}
+            ])
+        );
+        assert_eq!(json["expansion_eligibility"]["eligible"], false);
+        let reply = super::with_budget(Response::new(Body::empty()), &plan);
+        match crate::family::execution_identity::process_identity() {
+            Some(_) => assert!(reply.headers().get("x-fifi-budget").is_some()),
+            None => assert!(reply.headers().get("x-fifi-budget").is_none()),
         }
     }
 
@@ -889,6 +956,77 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["choices"][0]["message"]["content"], "abc");
         assert_eq!(body["choices"][0]["finish_reason"], "length");
+    }
+
+    /// A request log that keeps its lines.
+    struct KeptLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for KeptLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("kept log").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The budget receipt on the one line the request writes.
+    async fn budget_of(
+        log: &KeptLog,
+        context_limit: u32,
+        request_body: serde_json::Value,
+    ) -> serde_json::Value {
+        let engine = testkit::engine(testkit::script("abcdefgh"));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, context_limit);
+        let state = AppState::new(testkit::API_KEY, vec![entry])
+            .with_request_log(KeptLog(Arc::clone(&log.0)));
+        let (status, _) = post(&router(Arc::new(state)), &request(request_body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let written = String::from_utf8(log.0.lock().expect("kept log").clone()).expect("utf8");
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines[0]["fifi_budget"].clone()
+    }
+
+    #[tokio::test]
+    async fn the_request_line_tells_the_context_clamp_from_the_requested_cap() {
+        // Both end with `length`; the receipt names the limit that set the cap.
+        let clamped = budget_of(
+            &KeptLog(Arc::default()),
+            24,
+            json!({"max_completion_tokens": 100_000}),
+        )
+        .await;
+        assert_eq!(clamped["requested_budget"], 100_000);
+        assert_eq!(clamped["effective_budget"], 3);
+        assert_eq!(clamped["available_context"], 3);
+        assert_eq!(clamped["constraining_resources"][1]["limit"], "context");
+        assert_eq!(clamped["termination"], "context_exhausted");
+        assert_eq!(clamped["termination_detail"], "length");
+        assert_eq!(clamped["remaining_context"], 0);
+        assert_eq!(
+            clamped["expansion_eligibility"],
+            serde_json::json!({"eligible": false, "blocked_by": ["context"]})
+        );
+        assert_eq!(clamped["consumed_tokens"], 3);
+
+        let capped = budget_of(&KeptLog(Arc::default()), 4_096, json!({"max_tokens": 3})).await;
+        assert_eq!(capped["requested_budget"], 3);
+        assert_eq!(capped["effective_budget"], 3);
+        assert_eq!(capped["constraining_resources"][0]["limit"], "request_cap");
+        assert_eq!(capped["termination"], "budget_exhausted");
+        assert_eq!(capped["remaining_context"], 4_096 - 21 - 3);
+        assert_eq!(capped["capacity_policy"], "answer_only");
+        assert_eq!(
+            capped["expansion_eligibility"],
+            serde_json::json!({"eligible": true, "blocked_by": []})
+        );
     }
 
     #[tokio::test]
