@@ -760,6 +760,12 @@ pub(crate) async fn proxy_to_worker(
     forward(&worker, &parts, body, None).await
 }
 
+/// The headers of a worker's answer that the front passes to its caller
+/// unchanged: the receipt of the execution identity and of the budget plan.
+/// A client of a supervised front never speaks to the worker, so without
+/// this list the receipts would stop at the front.
+const PASSTHROUGH_HEADERS: [&str; 2] = ["x-fifi-execution-identity", "x-fifi-budget"];
+
 /// Forward one request to its worker and stream the answer back. The
 /// worker's own auth is the front's secret, so the caller's key never
 /// reaches the child and the child's key never reaches the caller.
@@ -834,15 +840,26 @@ async fn forward(
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let receipts: Vec<(&'static str, String)> = PASSTHROUGH_HEADERS
+            .iter()
+            .filter_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| (*name, value.to_string()))
+            })
+            .collect();
         Ok::<_, String>((
             status,
             content_type,
             retry_after,
+            receipts,
             Box::new(response.into_body().into_reader()) as Box<dyn Read + Send>,
         ))
     })
     .await;
-    let (status, content_type, retry_after, reader) = match answer {
+    let (status, content_type, retry_after, receipts, reader) = match answer {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) => {
             return worker_error(
@@ -892,6 +909,9 @@ async fn forward(
     }
     if let Some(value) = retry_after {
         response = response.header(header::RETRY_AFTER, value);
+    }
+    for (name, value) in receipts {
+        response = response.header(name, value);
     }
     response
         .body(Body::from_stream(stream))
@@ -1558,5 +1578,55 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
         let _ = Body::empty();
+    }
+
+    /// A client of a supervised front never speaks to the worker, so the
+    /// receipts the worker writes on its answer must cross the front.
+    #[tokio::test]
+    async fn the_front_passes_the_workers_receipt_headers_to_its_caller() {
+        use axum::{Router, routing::post};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-fifi-execution-identity", "sha256:47d81c0382bf")
+                    .header("x-fifi-budget", "3 of 3")
+                    .body(Body::from("{}"))
+                    .expect("stub response")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind receipt stub");
+        let addr = listener.local_addr().expect("stub addr").to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let state = front_with_worker(&addr);
+        let app = router(Arc::clone(&state));
+        let (status, headers, _bytes) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({
+                    "model": "fake-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (name, expected) in [
+            ("x-fifi-execution-identity", "sha256:47d81c0382bf"),
+            ("x-fifi-budget", "3 of 3"),
+        ] {
+            assert_eq!(
+                headers.get(name).and_then(|value| value.to_str().ok()),
+                Some(expected),
+                "{name}"
+            );
+        }
     }
 }
