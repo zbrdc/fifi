@@ -9,6 +9,8 @@ enginesrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
 The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. When `ENGINESRV_API_KEY` is unset or empty on `enginesrv serve`, the server creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error (`--config` starts still require the configured environment variable to be set).
 
+Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before sending requests; see [Connect a client](clients.md).
+
 Note that `enginesrv serve` sets `prefix_reuse: false` in its synthesized configuration. To run with conversation prefix reuse or multi-engine settings, print the generated configuration with `--print-config`, set `"prefix_reuse": true`, and launch with `--config`.
 
 ## What `--model` accepts

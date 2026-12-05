@@ -1,6 +1,6 @@
 # Share one GPU across multiple models
 
-Dynamic single-GPU model residency lets one `enginesrv` coordinator serve multiple large models on a single CUDA GPU while preserving each model's conversation state on local NVMe storage across model unloads.
+Dynamic single-GPU model residency lets one `enginesrv` coordinator serve multiple large models on a single CUDA GPU by loading them on demand. Eligible cached prefixes can be saved to local storage across unloads; clients must still send conversation history with each request.
 
 Dynamic residency is opt-in and off by default. Configurations without a top-level `residency` block keep the standard startup behavior.
 
@@ -9,15 +9,15 @@ Dynamic residency is opt-in and off by default. Configurations without a top-lev
 1. At startup, the coordinator lists every configured model on `/v1/models` and `/v1/engines`. Models start dormant unless `residency.initial_engine` names one to preload.
 2. When a request targets a model that is not currently loaded, the coordinator:
    - waits for any in-flight streaming responses on the current worker to finish,
-   - sends a graceful stop signal (`SIGTERM`) so the current worker flushes unsaved conversation prefixes to its disk cache and reports a structured drain receipt,
+   - sends a graceful stop signal (`SIGTERM`) so the current worker can flush eligible unsaved prefixes to its disk cache and report a structured drain receipt,
    - confirms via `nvidia-smi` that GPU memory has returned within `vram_tolerance_mib` of the startup baseline,
-   - starts a supervised worker process for the requested model, which restores its saved prefix from disk and serves the request.
+   - starts a supervised worker process for the requested model, which can reuse an eligible saved prefix and serves the request.
 3. Concurrent requests for the same unloaded model coalesce into one load. A client disconnect during a switch does not leave the coordinator wedged.
 
 ## Shared NVMe cache isolation
 
 Multiple families can point their `kv_cache.dir` at the same owner-only (`0700`) directory on a local filesystem that supports direct I/O.
-Each worker derives a cryptographic load-identity namespace from its model weights, architecture, numeric path, and tokenizer, so entries belonging to different models never collide and damaging or removing one model's checkpoint does not affect another model's saved state.
+Each worker derives a cryptographic load-identity namespace from its model weights, architecture, numeric path, and tokenizer, to isolate cached entries for different models.
 
 Create the parent directory and let `enginesrv` create the leaf cache directory (or set permissions to `0700` explicitly).
 
@@ -80,11 +80,11 @@ The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 e
 }
 ```
 
-Start the coordinator:
+From the repository root, after updating the paths in the configuration, start the coordinator:
 
 ```sh
 export ENGINESRV_API_KEY=my-secret-key
-enginesrv serve --config engine/config/residency-3090-qwen36-inkling2-raon1.json
+enginesrv --config engine/config/residency-3090-qwen36-inkling2-raon1.json
 ```
 
 Send requests to any configured `model` (`fifi-q36`, `inkling2`, or `raon1`) on `http://127.0.0.1:18791/v1/chat/completions`. The coordinator swaps workers automatically when the requested model differs from the currently loaded one.

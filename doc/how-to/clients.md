@@ -1,7 +1,7 @@
 # Connect a client
 
 `enginesrv` speaks the OpenAI Chat Completions API (`/v1/chat/completions`), the stateless OpenAI Responses API (`/v1/responses`), and the Anthropic Messages API (`/v1/messages`), so standard SDKs and coding agents connect once you point their base URL and API key at the server.
-The examples below use `http://127.0.0.1:18791` and `fifi-q36`.
+The examples below use `http://127.0.0.1:18791` and `fifi-q36`. Replace `my-secret-key` with the server's configured API key. If `enginesrv serve` generated a loopback key, read it from the file whose path was printed at startup.
 
 ## Find the model name
 

@@ -130,8 +130,7 @@ fifi plans memory before loading weights and supports multi-tier conversation
 reuse across GPU, host RAM, and local NVMe storage. See the
 [configuration reference](doc/reference/configuration.md),
 [example configurations](engine/config/README.md),
-[memory planning](doc/explanation/memory.md), and
-[conversation reuse](doc/explanation/prefix-reuse.md).
+and [memory planning](doc/explanation/memory.md).
 
 Use `enginesrv doctor`, `enginesrv check`, `enginesrv --check-config`, and
 `enginesrv config effective` to inspect hardware and configuration state without
@@ -142,12 +141,9 @@ loading weights. See [diagnostics](doc/how-to/diagnostics.md).
 - [HTTP API reference](doc/reference/http-api.md) and
   [OpenAPI specification](api/openapi.yaml)
 - [Web UI guide](doc/how-to/web-ui.md)
-- [Environment variables](doc/reference/environment.md) and
-  [internal flags](doc/reference/internal-environment.md)
+- [Environment variables](doc/reference/environment.md)
 - [Benchmarks](doc/explanation/benchmarks.md),
-  [next-token divergence vs llama.cpp](doc/explanation/kld-vs-llamacpp.md),
-  [M4 Max Metal vs MLX matrix](doc/explanation/metal-mlx-qualification-matrix.md),
-  and [current status](doc/explanation/status.md)
+  and [next-token divergence vs llama.cpp](doc/explanation/kld-vs-llamacpp.md)
 
 ## Development
 
