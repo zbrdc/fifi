@@ -127,7 +127,7 @@ fn numerical_trace() {
     let slots: Vec<usize> = model
         .visits
         .iter()
-        .map(|visit| visit.state_slot as usize)
+        .map(|visit| visit.state_slot)
         .collect();
     assert!(
         slots.iter().enumerate().all(|(index, slot)| index == *slot),
