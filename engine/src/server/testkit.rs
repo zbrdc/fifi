@@ -197,6 +197,7 @@ fn entry_with(
     defaults: crate::family::sampler::SamplingDefaults,
     effective: Vec<crate::capability::effective::EffectiveSetting>,
 ) -> EngineEntry {
+    engine.handle().name_instance(id);
     EngineEntry {
         id: id.to_string(),
         model: model.to_string(),

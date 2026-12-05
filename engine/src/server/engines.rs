@@ -33,6 +33,7 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             let engine_state = entry.handle.state();
             let mut row = serde_json::json!({
                 "id": entry.id,
+                "instance_id": entry.handle.instance().map(|instance| &instance.instance_id),
                 "model": entry.model,
                 "model_dir": entry.model_dir.display().to_string(),
                 "state": state_name(engine_state),
@@ -64,6 +65,7 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
     for worker in state.workers().snapshot() {
         let mut row = serde_json::json!({
             "id": worker.id,
+            "instance_id": worker.status.instance_id,
             "model": worker.model,
             "model_dir": worker.model_dir.display().to_string(),
             "state": worker.status.state,

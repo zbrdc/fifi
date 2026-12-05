@@ -651,6 +651,8 @@ pub(crate) fn start_one(
             crate::capability::effective::Origin::Default
         },
     });
+    // The instance identity is minted once, here, where the configured id is known.
+    engine.handle().name_instance(&config.id);
     let entry = EngineEntry {
         id: config.id.clone(),
         model: config.model_name(),

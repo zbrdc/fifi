@@ -80,6 +80,8 @@ pub(crate) struct WorkerStatus {
     pub(crate) context_limit: Option<u32>,
     /// The executor's account of what it serves without, when it does.
     pub(crate) degradation: Option<String>,
+    /// The worker's own instance identity, once its health poll reports one.
+    pub(crate) instance_id: Option<String>,
 }
 
 struct Worker {
@@ -341,6 +343,7 @@ impl WorkerSupervisor {
                 error: None,
                 context_limit: None,
                 degradation: None,
+                instance_id: None,
             }),
             config_path: Some(config_path),
         });
@@ -414,6 +417,7 @@ impl WorkerSupervisor {
                 error: None,
                 context_limit: None,
                 degradation: None,
+                instance_id: None,
             }),
             config_path: None,
         });
@@ -578,6 +582,7 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
         .and_then(Value::as_u64)
         .map(|value| value as u32);
     status.degradation = text("degradation").map(str::to_string);
+    status.instance_id = text("instance_id").map(str::to_string);
     if status.state == "ready" {
         let mut model = worker.model.lock().unwrap_or_else(poison);
         if model.is_none() {
@@ -1223,6 +1228,7 @@ mod tests {
                 error: None,
                 context_limit: None,
                 degradation: None,
+                instance_id: None,
             }),
             config_path: Some(config_path.clone()),
         });

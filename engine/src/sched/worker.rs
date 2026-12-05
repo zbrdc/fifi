@@ -28,6 +28,7 @@ use super::job::{
     send_terminal,
 };
 use crate::EngError;
+use crate::family::engine_identity::EngineInstance;
 use crate::family::executor::{ExecutorOps, GenerationState, PrefillPairOutcome};
 use crate::family::expert_placement::ExpertPlacement;
 use crate::family::mlx_report::LoadedMlxExecution;
@@ -155,6 +156,9 @@ struct Shared {
     degradation: Mutex<Option<String>>,
     mlx_execution: OnceLock<LoadedMlxExecution>,
     expert_placement: OnceLock<ExpertPlacement>,
+    /// The identity of this started engine, named once by the server when it builds the entry
+    /// (`EngineHandle::name_instance`). `None` for an engine no server named.
+    instance: OnceLock<EngineInstance>,
     effective: OnceLock<Vec<crate::capability::effective::EffectiveSetting>>,
     /// Set by `shutdown`. The worker cancels every job that it has not finished.
     stop: AtomicBool,
@@ -207,6 +211,7 @@ impl Shared {
             degradation: Mutex::new(None),
             mlx_execution: OnceLock::new(),
             expert_placement: OnceLock::new(),
+            instance: OnceLock::new(),
             effective: OnceLock::new(),
             stop: AtomicBool::new(false),
             running: Mutex::new(None),
@@ -440,6 +445,23 @@ impl EngineHandle {
 
     pub(crate) fn expert_placement(&self) -> Option<&ExpertPlacement> {
         self.shared.expert_placement.get()
+    }
+
+    /// Name this engine's instance: the configured id and a runtime identity unique to this
+    /// start. The first call mints it; a later call returns the same record.
+    pub(crate) fn name_instance(&self, configured_id: &str) -> EngineInstance {
+        self.shared
+            .instance
+            .get_or_init(|| crate::family::engine_identity::mint(configured_id))
+            .clone()
+    }
+
+    /// This engine's instance identity, when it was named and `FIFI_ENGINE_IDENTITY` is on.
+    pub(crate) fn instance(&self) -> Option<&EngineInstance> {
+        crate::family::engine_identity::EngineIdentity::Enabled
+            .on()
+            .then(|| self.shared.instance.get())
+            .flatten()
     }
 
     /// The structured failure, for authenticated operator surfaces.

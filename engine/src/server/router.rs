@@ -423,6 +423,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                 route_trace_enabled && entry.family == crate::family::qwen::qwen36::factory::FAMILY;
             let mut engine = serde_json::json!({
                 "id": entry.id,
+                "instance_id": entry.handle.instance().map(|instance| &instance.instance_id),
                 "model": entry.model,
                 "family": entry.family,
                 "state": state_name(status),
@@ -1423,6 +1424,47 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("engine e1 failed: "), "{lines:?}");
         assert!(lines[0].contains("fixture load failure"), "{lines:?}");
+    }
+
+    /// Two engines carry different instance identities; the field is present exactly when
+    /// `FIFI_ENGINE_IDENTITY` is on, on both engine lists.
+    #[tokio::test]
+    async fn engine_rows_name_distinct_instances_exactly_when_the_switch_is_on() {
+        let first = testkit::engine(Vec::new());
+        let second = testkit::engine(Vec::new());
+        testkit::wait_for_state(&first.handle(), EngineState::Ready);
+        testkit::wait_for_state(&second.handle(), EngineState::Ready);
+        let entries = vec![
+            testkit::entry("e1", "model-a", &first, 4_096),
+            testkit::entry("e2", "model-b", &second, 4_096),
+        ];
+        let named: Vec<Option<String>> = entries
+            .iter()
+            .map(|entry| entry.handle.name_instance(&entry.id).instance_id.into())
+            .collect();
+        let state = Arc::new(AppState::new(testkit::API_KEY, entries));
+        let on = crate::family::engine_identity::EngineIdentity::Enabled.on();
+        for path in ["/v1/system", "/v1/engines"] {
+            let (status, _h, body) = testkit::send(
+                &router(state.clone()),
+                testkit::get(path, Some(testkit::API_KEY)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let body = testkit::json_of(&body);
+            let rows = body["engines"].as_array().expect("engine rows").clone();
+            assert_eq!(rows.len(), 2, "{path}");
+            for (row, named) in rows.iter().zip(&named) {
+                if on {
+                    assert_eq!(row["instance_id"].as_str(), named.as_deref(), "{path}");
+                } else {
+                    assert!(row["instance_id"].is_null(), "{path}: {row}");
+                }
+            }
+            if on {
+                assert_ne!(named[0], named[1], "{path}");
+            }
+        }
     }
 
     #[tokio::test]

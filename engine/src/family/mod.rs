@@ -12,6 +12,7 @@ pub(crate) mod pooled_sessions;
 )]
 pub(crate) mod decode_step;
 pub(crate) mod engine_announce;
+pub(crate) mod engine_identity;
 pub(crate) mod execution_identity;
 #[allow(
     dead_code,
