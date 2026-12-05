@@ -89,6 +89,13 @@ impl Stream {
         add(&mut self.current, row, 1.0);
     }
 
+    /// Replaces the current row; the sealed blocks stay (the trace's second host pass).
+    #[cfg(test)]
+    pub(super) fn replace_current(&mut self, next: Vec<f32>) {
+        self.normalized.take();
+        self.current = next;
+    }
+
     pub(super) fn seal(&mut self, next: Vec<f32>) {
         let mut previous = std::mem::replace(&mut self.current, next);
         let normalized = self.normalized.take().unwrap_or_else(|| {

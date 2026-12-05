@@ -91,6 +91,36 @@ fn route_bytes(routed: &[super::Routed]) -> Vec<u8> {
     out
 }
 
+/// The positions of a recorded tap file: `taps` rows of `hidden` f32 each.
+fn rows_of(bytes: &[u8], taps: usize, hidden: usize) -> Vec<Vec<f32>> {
+    bytes
+        .chunks_exact(4 * taps * hidden)
+        .map(|row| {
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn rows_of_splits_a_tap_file_into_positions() {
+    let values: Vec<f32> = (1..=12).map(|value| value as f32).collect();
+    let words: Vec<u8> = values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    assert_eq!(
+        rows_of(&words, 3, 2),
+        vec![
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+        ]
+    );
+}
+
 fn write_rows(path: &Path, rows: &[impl AsRef<[f32]>]) {
     let bytes: Vec<u8> = rows
         .iter()
@@ -148,6 +178,36 @@ fn numerical_trace() {
     );
     model.taps = (0..=visits).collect();
     let hidden = model.hidden();
+    // The second host pass: from `RESIDUAL_FROM` on, the residual entering the visits named by
+    // `RESIDUAL_VISITS` is the recorded row of a device arm's `.residual` file, whose rows are
+    // its emitted positions, oldest first.
+    let inject_from = env::var("FIFI_NUMERICAL_TRACE_RESIDUAL_FROM")
+        .ok()
+        .map(|value| value.parse::<usize>().expect("residual from position"));
+    let inject_visits: Vec<usize> = env::var("FIFI_NUMERICAL_TRACE_RESIDUAL_VISITS")
+        .map(|value| {
+            value
+                .split(',')
+                .map(|slot| slot.parse().expect("visit slot"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let injected = env::var_os("FIFI_NUMERICAL_TRACE_RESIDUAL_IN").map(|path| {
+        let bytes = fs::read(path).expect("residual file");
+        assert!(
+            bytes.len() % (4 * (visits + 1) * hidden) == 0,
+            "the residual file holds whole taps"
+        );
+        rows_of(&bytes, visits + 1, hidden)
+    });
+    assert!(
+        injected.is_none() || inject_from.is_some() && !inject_visits.is_empty(),
+        "an injection names its file, its first position and its visits"
+    );
+    assert!(
+        inject_visits.iter().all(|slot| *slot < visits),
+        "an injected slot is a visit's"
+    );
     let (head, _) = tokens.split_at(prefix - 1);
     feed_head(&mut model, head, &mode, device && head_mode != "serial");
     model.features.clear();
@@ -163,7 +223,29 @@ fn numerical_trace() {
     let mut fingerprints = Vec::new();
     let mut next = prefix - 1;
     while next < ids.len() {
+        // The phase profile frames every fed token as a decode step when the run turned it on
+        // (FIFI_INKLING_GGUF_PHASE_PROFILE=1); the head above runs unframed.
+        let step = model
+            .phase_profile
+            .as_ref()
+            .map(|profile| profile.begin_decode(next));
+        // The second host pass arms this position's recorded residuals before the row runs.
+        if let (Some(rows), Some(from)) = (&injected, inject_from)
+            && next >= from
+        {
+            let row = &rows[next - (prefix - 1)];
+            let armed = inject_visits
+                .iter()
+                .map(|&slot| (slot, row[slot * hidden..(slot + 1) * hidden].to_vec()))
+                .collect();
+            super::inject_arm(armed);
+        }
         let logits = model.token(ids[next], true).unwrap().unwrap();
+        let left = super::inject_clear();
+        assert!(left.is_empty(), "visits {left:?} were armed and never ran");
+        if let Some((profile, step)) = model.phase_profile.as_ref().zip(step) {
+            profile.finish(step, model.position(), 1);
+        }
         next += 1;
         assert_eq!(model.position(), next);
         fingerprints.push(
@@ -211,6 +293,23 @@ fn numerical_trace() {
     let vocab = model.vocab_size() as usize;
     assert!(rows.iter().all(|row| row.len() == vocab));
     let output = Path::new(&output);
+    // The profile's receipt: one step per fed token after the first.
+    let profile = model
+        .phase_profile
+        .as_mut()
+        .and_then(|profile| profile.take_receipt(true));
+    if let Some(receipt) = &profile {
+        assert_eq!(
+            receipt["decode"]["wall"]["calls"].as_u64(),
+            Some(rows.len() as u64 - 1),
+            "the profile framed every fed token but the first"
+        );
+        fs::write(
+            output.with_extension("profile.json"),
+            serde_json::to_vec_pretty(receipt).unwrap(),
+        )
+        .unwrap();
+    }
     write_rows(&output.with_extension("logits"), &rows);
     write_rows(&output.with_extension("residual"), &residual);
     // The f64 decisions of the run sit beside the f32 ones when it records them.
@@ -240,6 +339,8 @@ fn numerical_trace() {
         .collect();
     let meta = serde_json::json!({
         "model_dir": directory.to_string_lossy(),
+        // The phase profile's receipt is on when FIFI_INKLING_GGUF_PHASE_PROFILE=1.
+        "profile": profile.is_some(),
         "mode": mode,
         "head": if head_mode == "serial" { "serial" } else { mode.as_str() },
         "device": device,

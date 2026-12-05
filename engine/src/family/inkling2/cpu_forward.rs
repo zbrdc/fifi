@@ -116,6 +116,33 @@ fn router_f64_on() -> bool {
     *ON.get_or_init(|| std::env::var("FIFI_NUMERICAL_TRACE_ROUTER_F64").is_ok_and(|v| v == "1"))
 }
 
+// Test tooling of the numerical trace, the second host pass: the residual that enters a visit
+// of the next row in place of the computed one, by state slot. `inject_arm` loads the slots of
+// one row and a visit consumes its slot; `inject_clear` reports the slots no visit consumed.
+#[cfg(test)]
+thread_local! {
+    static INJECTED_RESIDUAL: std::cell::RefCell<std::collections::BTreeMap<usize, Vec<f32>>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn inject_arm(residuals: std::collections::BTreeMap<usize, Vec<f32>>) {
+    INJECTED_RESIDUAL.with_borrow_mut(|armed| *armed = residuals);
+}
+
+#[cfg(test)]
+fn injected_residual(slot: usize) -> Option<Vec<f32>> {
+    INJECTED_RESIDUAL.with_borrow_mut(|armed| armed.remove(&slot))
+}
+
+#[cfg(test)]
+pub(super) fn inject_clear() -> Vec<usize> {
+    INJECTED_RESIDUAL
+        .with_borrow_mut(std::mem::take)
+        .into_keys()
+        .collect()
+}
+
 /// Stores the f64 routing decision of the keys `sigmoid(logit) + bias` of f64 logits.
 #[cfg(test)]
 fn record_route_f64(
@@ -2045,6 +2072,12 @@ impl CpuForward {
         decode: bool,
     ) -> Result<(), EngError> {
         for &visit in visits {
+            // The residual a test armed for this visit replaces the computed one before anything
+            // reads it, the taps included.
+            #[cfg(test)]
+            if let Some(row) = injected_residual(visit.state_slot) {
+                stream.replace_current(row);
+            }
             taps.capture(visit.state_slot, stream.current());
             self.layer(visit, &mut state[visit.state_slot], stream, bank, decode)?;
         }
