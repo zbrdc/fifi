@@ -1562,6 +1562,9 @@ mod tests {
     /// Real child-process swap test: two mock workers stand in for Qwen3.6 and Inkling-2.
     /// Verifies exclusive residency, SIGTERM graceful drain + DrainOutcome inspection,
     /// VRAM baseline verification across 3 swaps (A -> B -> A -> B), and /v1/engines telemetry.
+    /// The managed rows name the resident worker's own instance identity exactly when the
+    /// front's switch is on; `swaps_supervised_workers_name_their_instances_with_the_switch_on`
+    /// runs it again with the switch on.
     #[tokio::test]
     async fn swaps_supervised_workers_with_drain_outcome_and_vram_verification() {
         if !python3_available() {
@@ -1577,7 +1580,9 @@ mod tests {
         // Spawn two real loopback fake Axum servers whose keys are passed via worker env.
         // Our mock worker script validates the worker key file and emits a structured
         // `fifi: drain_outcome` line when it receives SIGTERM!
+        let on = crate::family::engine_identity::EngineIdentity::Enabled.on();
         let script = dir.path().join("mock-worker.sh");
+        let instances = dir.path().join("mock-worker.sh.instances");
         let log_dir = dir.path().join("worker-events");
         std::fs::create_dir_all(&log_dir).expect("log dir");
         std::fs::write(
@@ -1593,6 +1598,7 @@ eid = eng["id"]
 model = eng.get("model", eid)
 key = os.environ["ENGINESRV_API_KEY"]
 instance = secrets.token_hex(16)
+open(os.path.abspath(sys.argv[0]) + ".instances", "a").write(f"{{eid}} {{instance}}\n")
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -1735,18 +1741,29 @@ httpd.serve_forever()
                 .iter()
                 .find(|row| row["id"] == json!(model))
                 .unwrap_or_else(|| panic!("no row for {model}: {engines}"));
-            resident_ids.push((
-                model.to_string(),
-                row["instance_id"].as_str().unwrap_or_default().to_string(),
-            ));
+            // The newest line is the worker this switch started: the manager starts it after
+            // the previous one drained.
+            let started = std::fs::read_to_string(&instances).expect("the workers' instance lines");
+            let (eid, instance) = started
+                .lines()
+                .next_back()
+                .and_then(|line| line.split_once(' '))
+                .unwrap_or_else(|| panic!("{started}"));
+            assert_eq!(eid, model, "{started}");
+            if on {
+                assert_eq!(
+                    row.get("instance_id").and_then(Value::as_str),
+                    Some(instance),
+                    "{row}"
+                );
+            } else {
+                assert!(row.get("instance_id").is_none(), "{row}");
+            }
+            resident_ids.push((model.to_string(), instance.to_string()));
         }
-        // The front reports the resident worker's own instance identity, and a later start of one
-        // configured id gets another: the first and the third switch both load qwen36.
+        // A later start of one configured id gets another: the first and the third switch both
+        // load qwen36.
         assert_eq!(resident_ids.len(), 4);
-        assert!(
-            resident_ids.iter().all(|(_, id)| !id.is_empty()),
-            "{resident_ids:?}"
-        );
         assert_eq!(resident_ids[0].0, "qwen36");
         assert_eq!(resident_ids[2].0, "qwen36");
         assert_ne!(resident_ids[0].1, resident_ids[2].1, "{resident_ids:?}");
@@ -1772,6 +1789,15 @@ httpd.serve_forever()
         manager.stop_all();
         let (_, after_stop) = manager.snapshot();
         assert_eq!(after_stop.resident_engine, None);
+    }
+
+    /// The same swaps with the front's switch on: every managed row names the resident worker's
+    /// own instance identity.
+    #[test]
+    fn swaps_supervised_workers_name_their_instances_with_the_switch_on() {
+        crate::family::engine_identity::run_test_with_the_switch_on(
+            "swaps_supervised_workers_with_drain_outcome_and_vram_verification",
+        );
     }
 
     /// Verifies that an unresponsive victim hits bounded drain timeout (`forced_kill=true`,

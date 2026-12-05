@@ -77,8 +77,12 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             "supervised": true,
         });
         let cells = row.as_object_mut().expect("row is an object");
-        // The worker's own identity, once its health poll reported one.
-        if let Some(instance_id) = &worker.status.instance_id {
+        // The worker's own identity, once its health poll reported one, and only with the
+        // front's switch on: a worker started with the switch on does not change a front
+        // that has it off.
+        if crate::family::engine_identity::EngineIdentity::Enabled.on()
+            && let Some(instance_id) = &worker.status.instance_id
+        {
             cells.insert("instance_id".into(), instance_id.clone().into());
         }
         if let Some(stage) = worker.status.load_stage {
@@ -115,7 +119,10 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
                 "residency_state": item.residency_state,
                 "load_count": item.load_count,
             });
-            if let Some(instance_id) = &item.instance_id {
+            // Same rule as the other rows: only with the front's switch on.
+            if crate::family::engine_identity::EngineIdentity::Enabled.on()
+                && let Some(instance_id) = &item.instance_id
+            {
                 row["instance_id"] = serde_json::json!(instance_id);
             }
             if let Some(error) = item.error {
