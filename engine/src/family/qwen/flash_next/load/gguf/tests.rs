@@ -4114,6 +4114,44 @@ fn the_qwen4_kit_writes_the_published_tensor_table() {
     assert_eq!(apart.len(), tensors.len() + 140, "the Flash-Next layout");
 }
 
+/// Qwen4's recipe asks only for tensors its file holds: a spec of the small model's layer list
+/// through the production path (`Recipe::from_spec`, then n-gram rows after layer 1) against
+/// the map of a Qwen4-shaped file, written fused and apart. A recipe that reads a DeltaNet
+/// layer as a sparse attention layer is refused by layer and role.
+#[test]
+fn qwen4_recipe_reads_only_tensors_its_file_holds_in_both_layouts() {
+    use super::smallmodel::{small_qwen4, write_shaped_layout};
+    use crate::family::recipe::Recipe;
+    use crate::family::spec::{AttentionKind, FamilySpec, QWEN4_35B_A3B};
+    use crate::weights::GgufType;
+    const KINDS: [AttentionKind; 4] = [
+        AttentionKind::DeltaNet,
+        AttentionKind::DeltaNet,
+        AttentionKind::DeltaNet,
+        AttentionKind::Qsa,
+    ];
+    let spec = FamilySpec {
+        layers: 4,
+        layers_attention: &KINDS,
+        ..QWEN4_35B_A3B
+    };
+    let recipe = Recipe::from_spec(&spec)
+        .unwrap()
+        .with_ngram_rows(1)
+        .unwrap();
+    for fused in [false, true] {
+        let written = write_shaped_layout(11, &small_qwen4(), GgufType::Q80, fused);
+        let model = GgufModel::open(&written.first)
+            .expect("open")
+            .expect("a qwen4exp model");
+        recipe.check_map(model.map()).expect("every role is named");
+        let mut wrong = recipe.clone();
+        wrong.visits[0].mixer = AttentionKind::Qsa;
+        let error = format!("{:?}", wrong.check_map(model.map()).unwrap_err());
+        assert!(error.contains("stored layer 0 has no QProj"), "{error}");
+    }
+}
+
 /// The small model of a geometry carries the same bytes for every role in both layouts: read
 /// role by role, the fused file and the apart file agree, and the map places each fused role on
 /// its rows of the pair's tensor (the gate after the qkv rows, the alpha after the beta rows,

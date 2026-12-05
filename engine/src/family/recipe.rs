@@ -402,6 +402,153 @@ pub(crate) trait WeightMap {
     fn storage(&self, layer: u32, role: Role) -> Option<GgufType>;
 }
 
+/// The site of each half in a plain model: the norm of the layer.
+const NORMS: [Role; 2] = [Role::AttnNorm, Role::FfnNorm];
+const SITES: [Site; 2] = [Site::Mixer, Site::Ffn];
+const SITE_TENSORS: [SiteTensor; 4] = [
+    SiteTensor::Norm,
+    SiteTensor::Down,
+    SiteTensor::Up,
+    SiteTensor::Inject,
+];
+/// The tensors of an attention layer over its queries, keys and values.
+const ATTENTION: [Role; 6] = [
+    Role::QProj,
+    Role::KProj,
+    Role::VProj,
+    Role::OProj,
+    Role::QNorm,
+    Role::KNorm,
+];
+const INDEXER: [Role; 4] = [
+    Role::IndexProj,
+    Role::IndexKey,
+    Role::IndexQNorm,
+    Role::IndexKNorm,
+];
+const DELTA: [Role; 9] = [
+    Role::DeltaQkv,
+    Role::DeltaGate,
+    Role::DeltaOut,
+    Role::DeltaConv,
+    Role::DeltaDecay,
+    Role::DeltaAlpha,
+    Role::DeltaBeta,
+    Role::DeltaDtBias,
+    Role::DeltaNorm,
+];
+const ROUTED: [Role; 4] = [
+    Role::Router,
+    Role::ExpertGate,
+    Role::ExpertUp,
+    Role::ExpertDown,
+];
+const SHARED: [Role; 4] = [
+    Role::SharedRouterGate,
+    Role::SharedGate,
+    Role::SharedUp,
+    Role::SharedDown,
+];
+const DENSE: [Role; 3] = [Role::DenseGate, Role::DenseUp, Role::DenseDown];
+const PLE: [Role; 6] = [
+    Role::PleKey,
+    Role::PleValue,
+    Role::PleNormKey,
+    Role::PleNormQuery,
+    Role::PleNormConv,
+    Role::PleConv,
+];
+
+impl Visit {
+    /// The tensors of its stored layer that it reads under `residual`: the site of each half,
+    /// its mixer and its feed-forward. A hyper-connected model holds the norm of a half in its
+    /// site; a plain one holds it as a tensor of the layer.
+    pub(crate) fn roles(&self, residual: Residual) -> Vec<Role> {
+        let mut roles = match residual {
+            Residual::Hyper(_) => SITES
+                .iter()
+                .flat_map(|site| SITE_TENSORS.map(|part| Role::Hyper(*site, part)))
+                .collect(),
+            Residual::Plain => NORMS.to_vec(),
+        };
+        roles.extend(
+            match self.mixer {
+                AttentionKind::Full | AttentionKind::Sliding | AttentionKind::Qsa => &ATTENTION[..],
+                AttentionKind::DeltaNet => &DELTA[..],
+            }
+            .iter()
+            .copied(),
+        );
+        if self.mixer == AttentionKind::Qsa {
+            roles.extend(INDEXER);
+        }
+        match self.ffn {
+            Ffn::None => {}
+            Ffn::Dense { .. } => roles.extend(DENSE),
+            Ffn::Moe { shared_inter, .. } => {
+                roles.extend(ROUTED);
+                if shared_inter != 0 {
+                    roles.extend(SHARED);
+                }
+            }
+        }
+        roles
+    }
+}
+
+impl Recipe {
+    /// The tensors outside the layers that the model reads: the embedding, the head unless it
+    /// is the embedding, the final norm or the site that feeds the head, and the n-gram table.
+    pub(crate) fn globals(&self) -> Vec<Global> {
+        let mut globals = vec![Global::Embedding];
+        if !self.head.tied {
+            globals.push(Global::Head);
+        }
+        match self.residual {
+            Residual::Hyper(_) => globals.extend([
+                Global::HeadSite(SiteTensor::Norm),
+                Global::HeadSite(SiteTensor::Down),
+                Global::HeadSite(SiteTensor::Up),
+            ]),
+            Residual::Plain => globals.push(Global::FinalNorm),
+        }
+        if let InputRows::Ngram { .. } = self.input {
+            globals.push(Global::NgramTable);
+        }
+        globals
+    }
+
+    /// `Ok` when `map` names every tensor the model reads, so that no step meets a missing
+    /// tensor partway through a layer. The error names the first role the map lacks. The visits
+    /// of an MTP head are not checked: no map names their tensors yet.
+    pub(crate) fn check_map(&self, map: &dyn WeightMap) -> Result<(), EngError> {
+        let mut wanted: Vec<(u32, Role)> = self
+            .visits
+            .iter()
+            .flat_map(|visit| {
+                visit
+                    .roles(self.residual)
+                    .into_iter()
+                    .map(move |role| (visit.stored, role))
+            })
+            .collect();
+        if let InputRows::Ngram { layer } = self.input {
+            wanted.extend(PLE.map(|role| (layer, role)));
+        }
+        for (layer, role) in wanted {
+            if map.layer(layer, role).is_none() {
+                return Err(refuse(format!("stored layer {layer} has no {role:?}")));
+            }
+        }
+        for global in self.globals() {
+            if map.global(global).is_none() {
+                return Err(refuse(format!("the checkpoint has no {global:?}")));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn refuse(detail: String) -> EngError {
     EngError::Checkpoint(format!("recipe: {detail}"))
 }
@@ -409,7 +556,7 @@ fn refuse(detail: String) -> EngError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::spec::{QWEN3_6_35B_A3B, QWEN3_8_FLASH_NEXT};
+    use crate::family::spec::{QWEN3_6_35B_A3B, QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B};
 
     #[test]
     fn a_family_spec_gives_one_visit_per_layer_with_its_mixer_and_experts() {
@@ -567,5 +714,118 @@ mod tests {
         assert_eq!(recipe.window_rows, 1);
         assert_eq!(recipe.clone().with_window(4).unwrap().window_rows, 4);
         assert!(recipe.with_window(0).is_err());
+    }
+
+    #[test]
+    fn a_visit_names_its_sites_its_mixer_and_its_feed_forward() {
+        let recipe = Recipe::from_spec(&QWEN4_35B_A3B)
+            .unwrap()
+            .with_ngram_rows(1)
+            .unwrap();
+        let of = |kind: AttentionKind| {
+            recipe
+                .visits
+                .iter()
+                .find(|visit| visit.mixer == kind)
+                .unwrap()
+                .roles(recipe.residual)
+        };
+        // Two hyper-connection sites of four tensors, the mixer, then the router, the experts
+        // and the shared expert: four tensors each.
+        let delta = of(AttentionKind::DeltaNet);
+        let sparse = of(AttentionKind::Qsa);
+        assert_eq!(delta.len(), 2 * 4 + 9 + 2 * 4);
+        assert_eq!(sparse.len(), 2 * 4 + 6 + 4 + 2 * 4);
+        assert!(
+            delta[..8]
+                .iter()
+                .all(|role| matches!(role, Role::Hyper(_, _)))
+        );
+        assert!(delta[8..].contains(&Role::DeltaDecay));
+        assert!(!delta.contains(&Role::QProj));
+        assert!(sparse[8..].contains(&Role::IndexKey));
+        assert!(!sparse.contains(&Role::DeltaQkv));
+        assert_eq!(
+            recipe.globals(),
+            [
+                Global::Embedding,
+                Global::Head,
+                Global::HeadSite(SiteTensor::Norm),
+                Global::HeadSite(SiteTensor::Down),
+                Global::HeadSite(SiteTensor::Up),
+                Global::NgramTable,
+            ]
+        );
+        // A plain model holds the norm of each half on its layer and its final norm after them.
+        let plain = Recipe::from_spec(&QWEN3_6_35B_A3B).unwrap();
+        let full = plain
+            .visits
+            .iter()
+            .find(|visit| visit.mixer == AttentionKind::Full)
+            .unwrap();
+        assert_eq!(
+            full.roles(Residual::Plain),
+            [
+                Role::AttnNorm,
+                Role::FfnNorm,
+                Role::QProj,
+                Role::KProj,
+                Role::VProj,
+                Role::OProj,
+                Role::QNorm,
+                Role::KNorm,
+                Role::Router,
+                Role::ExpertGate,
+                Role::ExpertUp,
+                Role::ExpertDown,
+                Role::SharedRouterGate,
+                Role::SharedGate,
+                Role::SharedUp,
+                Role::SharedDown,
+            ]
+        );
+        assert_eq!(
+            plain.globals(),
+            [Global::Embedding, Global::Head, Global::FinalNorm]
+        );
+    }
+
+    #[test]
+    fn a_map_that_lacks_a_tensor_is_refused_by_layer_and_role() {
+        struct Empty;
+        impl WeightMap for Empty {
+            fn layer(&self, _: u32, _: Role) -> Option<String> {
+                None
+            }
+            fn global(&self, _: Global) -> Option<String> {
+                None
+            }
+            fn storage(&self, _: u32, _: Role) -> Option<GgufType> {
+                None
+            }
+        }
+        struct Layers;
+        impl WeightMap for Layers {
+            fn layer(&self, _: u32, _: Role) -> Option<String> {
+                Some(String::from("blk"))
+            }
+            fn global(&self, _: Global) -> Option<String> {
+                None
+            }
+            fn storage(&self, _: u32, _: Role) -> Option<GgufType> {
+                Some(GgufType::Q80)
+            }
+        }
+        let recipe = Recipe::from_spec(&QWEN4_35B_A3B)
+            .unwrap()
+            .with_ngram_rows(1)
+            .unwrap();
+        let error = format!("{:?}", recipe.check_map(&Empty).unwrap_err());
+        assert!(
+            error.contains("stored layer 0 has no Hyper(Mixer, Norm)"),
+            "{error}"
+        );
+        let error = format!("{:?}", recipe.check_map(&Layers).unwrap_err());
+        assert!(error.contains("the checkpoint has no Embedding"), "{error}");
     }
 }
