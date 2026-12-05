@@ -4624,17 +4624,23 @@ mod tests {
             admitted.rows, rows,
             "the admitted rows are the requested rows"
         );
-        // The boundary, not a tautology (`CLOSURE-CHECK-CORRECTIVE.md`, O5). The first draft used
-        // `generous - rate` and the device arm refused it: `need` exceeds `rows * rate` by the
-        // plan's fixed bytes, so subtracting one rate still funds every requested row and the
-        // assertion tested the `requested` cap instead of the budget. The budget that must refuse a
-        // row is one byte short of funding `rows` rows at the declared rate.
-        let tight = plan_step_rows_for_free(
+        // The boundary, not a tautology (`CLOSURE-CHECK-CORRECTIVE.md`, O5), and priced from the
+        // charge the planner actually makes. `plan_step_rows_for_free` funds a row against
+        // `free - (keep_free + dormant_fixed + session_reserve + indexer_room)`, so the budget that
+        // exactly funds `rows` rows is `keep + step_indexer_fixed_bytes + rate * rows`: one byte
+        // under it leaves room for `rows - 1` positions and `plan_context` refuses the requested
+        // context by name. Two earlier drafts priced this from `need` instead. `need` counts the
+        // whole state, including the recurrent slab the planner never charges -- it sits inside
+        // the caller's `keep_free` surplus (corrective record, 3.2) -- so `need - 1 + keep` still
+        // funds every row and the device arm admitted all 4 096.
+        let indexer_room = step_indexer_fixed_bytes(&plan, q8).expect("indexer fixed bytes");
+        let planner_need = keep + indexer_room + rate * rows as u64;
+        let at_threshold = plan_step_rows_for_free(
             &plan,
             q8,
             rate,
             0,
-            rate * rows as u64 - 1 + keep,
+            planner_need,
             keep,
             65_536,
             Some(rows),
@@ -4643,17 +4649,45 @@ mod tests {
             true,
             false,
         )
-        .expect("a budget one byte short of funding every row still admits what it funds");
-        assert!(
-            tight.rows < rows,
-            "one byte short of funding {} rows at the declared rate must refuse a row: admitted {}",
-            rows,
-            tight.rows
+        .expect("the budget that exactly funds every row admits the request");
+        assert_eq!(
+            at_threshold.rows, rows,
+            "the exact threshold funds exactly the requested rows"
         );
+        let tight = plan_step_rows_for_free(
+            &plan,
+            q8,
+            rate,
+            0,
+            planner_need - 1,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+        );
+        let tight_rows = match tight {
+            Ok(plan) => plan.rows,
+            Err(EngError::MemoryPlan(_)) => 0,
+            Err(other) => panic!("one byte short must refuse by name, not by {other:?}"),
+        };
         assert!(
-            count_state_bytes(&plan, tight.rows, q8).expect("state bytes")
-                <= rate * tight.rows as u64,
-            "the rows admitted against the tight budget cost no more than their own rate"
+            tight_rows < rows,
+            "one byte short of funding {} rows must refuse a row: admitted {}",
+            rows,
+            tight_rows
+        );
+        // The boundary has teeth only because the indexer's rings and open block are charged into
+        // `fixed`: drop `step_indexer_fixed_bytes` and the tight budget funds a row again. The
+        // measured state is larger than that charge by the recurrent slab the planner leaves in
+        // the surplus -- a documented property of `plan_step_rows_for_free`, pinned here so a
+        // change to the charge is a deliberate edit rather than a silent drift.
+        assert!(
+            need > planner_need,
+            "the measured state ({need}) exceeds the planner's charge ({planner_need}) by the \
+             recurrent slab it leaves inside keep_free"
         );
 
         // Item 2: the boundary is only non-vacuous if the plan's fixed costs are real. The state
