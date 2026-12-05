@@ -88,6 +88,15 @@ pub const MINICPM5_15B_A2B5: MiniCPM5Spec = MiniCPM5Spec {
     down_q6k_layers: &[1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27],
 };
 
+/// The floor the modeling code adds to the sum of the kept router scores. The reference reads
+/// it in every test build; the recipe reads it where the shared step is compiled.
+#[cfg(any(
+    test,
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub const ROUTED_SUM_FLOOR: f32 = 1e-20;
+
 impl MiniCPM5Spec {
     /// The query, gate and output width of the attention: `heads * head_dim` (4,096).
     pub fn q_width(self) -> u64 {
@@ -406,6 +415,16 @@ fn check_tensors(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError
     Ok(())
 }
 
+/// The shared step is compiled for the CUDA and Metal backends only.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[allow(
+    dead_code,
+    reason = "the device step that runs this list is the next slice; the tests are its reader until then"
+)]
+mod recipe;
 #[cfg(test)]
 pub mod reference;
 #[cfg(test)]

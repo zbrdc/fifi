@@ -421,7 +421,7 @@ pub(super) fn route(
     let sum = ids.iter().map(|&e| scores[e] as f64).sum::<f64>() as f32;
     let weights: Vec<f32> = ids
         .iter()
-        .map(|&e| scores[e] / (sum + 1e-20) * spec.routed_scale)
+        .map(|&e| scores[e] / (sum + super::ROUTED_SUM_FLOOR) * spec.routed_scale)
         .collect();
     (logits, ids, weights, forced)
 }

@@ -55,9 +55,12 @@ pub(crate) enum SigmoidRule {
     Device,
     /// Scores rounded as the Rust host rounds them, ties like `total_cmp`; a weight is `scale`
     /// times its score over the greater of the kept sum and `floor`.
-    #[expect(
-        dead_code,
-        reason = "constructed by the Metal tests; no CUDA profile serves it yet"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed by the Metal device and by MiniCPM5's recipe tests; no served CUDA profile uses it yet"
+        )
     )]
     Host { floor: f32, scale: f32 },
 }
