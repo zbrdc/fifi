@@ -1480,23 +1480,18 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, worker_app).await;
         });
-        let state = front_with_worker(&addr);
-        let worker = state
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![]));
+        // The poll reads a worker with no child as gone, so this one has a real child.
+        let (worker, _config_path, _pid) = sleeping_worker("identity");
+        state
             .workers()
             .workers
             .lock()
             .unwrap_or_else(poison)
-            .get("w1")
-            .cloned()
-            .expect("the inserted worker");
+            .insert("w1".to_string(), Arc::clone(&worker));
         let url = format!("http://{addr}/v1/engines");
         let observed = tokio::task::spawn_blocking(move || {
-            observe(
-                &url,
-                WORKER_KEY,
-                worker.as_ref(),
-                &Mutex::new(Vec::new()),
-            )
+            observe(&url, WORKER_KEY, worker.as_ref(), &Mutex::new(Vec::new()))
         })
         .await
         .expect("the health poll");

@@ -143,9 +143,11 @@ mod tests {
                 .expect("run the test binary");
             let text = String::from_utf8_lossy(&output.stdout).to_string();
             assert!(output.status.success(), "{text}");
+            // The harness writes "test <name> ... " without a newline before the test's own
+            // output, so the marker is not at the start of its line.
             let line = text
-                .lines()
-                .find_map(|line| line.strip_prefix("fifi-test-instance "))
+                .split_once("fifi-test-instance ")
+                .and_then(|(_, line)| line.lines().next())
                 .expect("the child's line");
             let (configured, id) = line.split_once(' ').expect("configured id and instance id");
             assert_eq!(configured, "chat");
