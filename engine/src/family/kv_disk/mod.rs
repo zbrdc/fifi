@@ -917,8 +917,27 @@ fn io_err(what: &str, error: impl std::fmt::Display) -> String {
     format!("{what}: {error}")
 }
 
+/// How long a refused cache-directory lock is retried before the open fails closed: 50 pauses of
+/// [`LOCK_RETRY_SLEEP`] (`wa`: 250 ms / 5 ms = 50).
+const LOCK_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+/// The pause between two attempts within [`LOCK_RETRY_BUDGET`].
+const LOCK_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// Creates `dir` (0700) when missing and takes the exclusive advisory lock on `dir/LOCK`.
+///
+/// A refusal is retried for [`LOCK_RETRY_BUDGET`]. `Command::spawn` in another thread copies the
+/// process's descriptor table into the child at `clone`, and the copy lives until the child's
+/// `execve`: a handle's drop does not release the lock while that copy exists, and a reopen
+/// within microseconds is refused by a child that never uses the directory. That window is one
+/// scheduler latency. A holder that outlasts the budget fails closed with the errno kept.
 fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
+    lock_dir_within(dir, LOCK_RETRY_BUDGET)
+}
+
+/// [`lock_dir`] with the retry budget named. A test whose holder releases within the budget
+/// gives it seconds: under the full parallel suite a sleep of milliseconds can outlast 250 ms, and
+/// that case must not depend on scheduling latency.
+fn lock_dir_within(dir: &Path, budget: std::time::Duration) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -932,9 +951,74 @@ fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
         .mode(0o600)
         .open(dir.join(LOCK_FILE))
         .map_err(|e| io_err("opening the cache lock", e))?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| "another process holds the cache directory".to_owned())?;
-    Ok(file)
+    let first_refusal = std::time::Instant::now();
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK && first_refusal.elapsed() < budget => {
+                std::thread::sleep(LOCK_RETRY_SLEEP);
+            }
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                return Err(io_err("another process holds the cache directory", e));
+            }
+            Err(e) => return Err(io_err("locking the cache directory", e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod lock_retry_tests {
+    use super::*;
+
+    /// Opens `dir/LOCK` in another thread, takes the exclusive lock, signals `locked`, and holds
+    /// the lock for `held`.
+    fn hold_lock_elsewhere(
+        dir: &Path,
+        held: std::time::Duration,
+        locked: std::sync::mpsc::Sender<()>,
+    ) -> std::thread::JoinHandle<()> {
+        let path = dir.join(LOCK_FILE);
+        std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .unwrap();
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(held);
+        })
+    }
+
+    #[test]
+    fn a_lock_released_within_the_budget_is_taken_on_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (locked, taken) = std::sync::mpsc::channel();
+        let holder = hold_lock_elsewhere(dir.path(), 2 * LOCK_RETRY_SLEEP, locked);
+        taken.recv().unwrap();
+        let lock = lock_dir_within(dir.path(), std::time::Duration::from_secs(5));
+        holder.join().unwrap();
+        assert!(lock.is_ok(), "the retry did not take the lock: {lock:?}");
+    }
+
+    #[test]
+    fn a_lock_held_past_the_budget_fails_closed_with_the_errno() {
+        let dir = tempfile::tempdir().unwrap();
+        let (locked, taken) = std::sync::mpsc::channel();
+        let holder = hold_lock_elsewhere(dir.path(), 4 * LOCK_RETRY_BUDGET, locked);
+        taken.recv().unwrap();
+        let started = std::time::Instant::now();
+        let err = lock_dir(dir.path()).unwrap_err();
+        let waited = started.elapsed();
+        holder.join().unwrap();
+        assert!(waited >= LOCK_RETRY_BUDGET, "gave up after {waited:?}");
+        assert!(
+            err.starts_with("another process holds the cache directory: "),
+            "{err}"
+        );
+        assert!(err.ends_with("(os error 11)"), "{err}");
+    }
 }
 
 /// Writes `PROBE_BYTES` to a scratch file in `dir` with uncached I/O (`O_DIRECT` on Linux and
