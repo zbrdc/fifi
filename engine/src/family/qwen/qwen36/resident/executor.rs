@@ -6196,11 +6196,7 @@ mod tests {
         );
 
         // Canonical and legacy disk identities must never collide.
-        let pid = crate::family::session::PrefixIdentity {
-            weights: "w".into(),
-            tokenizer: "t".into(),
-            template: "p".into(),
-        };
+        let pid = crate::family::session::PrefixIdentity::pinned("w", "t", "p");
         let id_v1 = load_identity(
             &pid,
             &executor.decoder.weights,
@@ -6658,11 +6654,8 @@ mod tests {
         let (a, b) = (prompt(1, 0), prompt(3, 2));
         let want = run_job(&mut executor, &mut session, &a, 6);
         let dir = tempfile::tempdir().unwrap();
-        let identity = crate::family::session::PrefixIdentity {
-            weights: "w-async".into(),
-            tokenizer: "t-async".into(),
-            template: "p-async".into(),
-        };
+        let identity =
+            crate::family::session::PrefixIdentity::pinned("w-async", "t-async", "p-async");
         let shape =
             super::super::state::canonical_snapshot_shape(&executor.decoder.weights).unwrap();
         let frame_rows =

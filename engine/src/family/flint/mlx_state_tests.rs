@@ -661,6 +661,7 @@ fn flint_mlx_framed_disk_roundtrip_reuses_page_chunks_and_restores_async() {
         weights: "flint-test-weights".into(),
         tokenizer: "flint-test-tok".into(),
         template: "flint-test-tpl".into(),
+        tenant_scope: String::new(),
         numeric_path: "mlx flint-test".into(),
         family: state_disk::family_contract(
             "flint.mlx",
