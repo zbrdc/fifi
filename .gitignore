@@ -59,6 +59,9 @@ __pycache__/
 # The MiniCPM5 Hugging Face parity harness is tracked in place: its two arms
 # are the numerical qualification's reproducible evidence.
 !/qualification/minicpm5-parity/
+# The published Qwen4 weight verification is tracked in place: the versioned
+# evidence package of the S4c step (script, identity records, reports, manifest).
+!/qualification/qwen4-published-weights/
 .pi-dsh/
 .pi-glla/
 engine/.pi-dsh/
