@@ -779,6 +779,8 @@ mod tests {
     // holds two recorded profiles: set 1 for glibc 2.35 and 2.42, set 2 for glibc 2.31
     // (x86-64 and aarch64). The forward digest of the fitted table selects the profile.
     const GOLDENS: &str = include_str!("../../tests/fixtures/kvq-codec-goldens.txt");
+    // Read only by the recorded-profile tests, which are Linux-only.
+    #[cfg(target_os = "linux")]
     const GOLDENS_GLIBC_2_31: &str =
         include_str!("../../tests/fixtures/kvq-codec-goldens-glibc-2.31.txt");
 
@@ -1012,6 +1014,7 @@ mod tests {
     }
 
     /// The arrays the reference records for one case, as this libm computes them.
+    #[cfg(target_os = "linux")]
     struct Computed {
         is_v: bool,
         metric: Vec<f64>,
@@ -1028,6 +1031,7 @@ mod tests {
         sq_dev: f64,
     }
 
+    #[cfg(target_os = "linux")]
     fn compute(c: &Case) -> Computed {
         let metric = if c.is_v {
             metric_spd(c.n, 3)
@@ -1071,6 +1075,7 @@ mod tests {
     }
 
     /// Every digest the fixture records, under the fixture's names.
+    #[cfg(target_os = "linux")]
     fn digests(k: &Computed) -> Vec<(&'static str, u64)> {
         let t = &k.table;
         let mut d = vec![
@@ -1108,6 +1113,7 @@ mod tests {
 
     /// The recorded profiles: the libms each set holds on, and the set. Both list the same
     /// cases in the same order.
+    #[cfg(target_os = "linux")]
     fn recorded() -> Vec<(&'static str, Vec<Case>)> {
         vec![
             ("glibc 2.35 and 2.42", parse_goldens(GOLDENS)),
@@ -1115,6 +1121,7 @@ mod tests {
         ]
     }
 
+    #[cfg(target_os = "linux")]
     fn check_recorded(c: &Case, k: &Computed) {
         assert_eq!(pack_words(&k.table), c.n_words, "{}", c.name);
         assert_eq!(
