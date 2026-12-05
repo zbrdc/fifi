@@ -1116,6 +1116,33 @@ mod tests {
     /// projection carries every indexer head (`heads * head_dim` rows), the key projection one
     /// pooled key head (`head_dim`). A checkpoint that stores either at another width stops the
     /// load, not the first token — Qwen4's 4 x 128 and 128 are the admitted shape.
+    /// d4: the Metal device does not run the sparse read, and the capability check refuses an
+    /// indexer-scored visit by name before any allocation. The static half holds today — `impl
+    /// Device for Metal` (`step/rows.rs`) states no `SPARSE_ATTEND`, so it keeps the trait default
+    /// `false`, and the const has exactly two impls (the default and CUDA's `true`). The
+    /// executable half is attached to the Metal build: it compiles only for `native-metal` on
+    /// macOS aarch64, which no machine on this fleet can produce, so it runs the day such a target
+    /// exists rather than never.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_metal_device_refuses_an_indexer_scored_visit_by_name() {
+        assert!(
+            !<super::super::rows::Metal as Device>::SPARSE_ATTEND,
+            "the Metal device keeps the capability default"
+        );
+        let text = Scoring::check_sparse_device::<super::super::rows::Metal>("qwen")
+            .expect_err("a Metal device refuses the sparse read")
+            .describe();
+        assert!(
+            text.starts_with("qwen:"),
+            "the refusal names the family: {text}"
+        );
+        assert!(
+            text.contains("an indexer-scored attention does not run on this device"),
+            "the refusal names the capability: {text}"
+        );
+    }
+
     #[test]
     fn the_indexer_projections_must_match_the_declared_geometry() {
         let dims = IndexerDims::new(4, 128, 4, 2048, 64, 10_000.0, 1e-6).unwrap();
