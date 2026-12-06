@@ -24,7 +24,7 @@ use crate::EngError;
 use crate::family::mem::resource_cost::{
     ContentionState, HardwareClass, MemoryAdmissionOutcome, MemoryHeadroomInput,
     OperationCostEstimate, PcieLinkState, PhaseTransitionRequest, ResourceCostEstimator,
-    TransferChannel,
+    TransferChannel, warm_upload_prior_gib_s,
 };
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -275,9 +275,9 @@ impl PhaseThroughput {
 /// [`ResidencyMode::PrefillWholeLayer`] under a zero-net-VRAM expert budget.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TransitionCostModel {
-    /// Effective host-to-device transfer rate (`GB/s`) when source weights are warm in host RAM.
+    /// Effective host-to-device transfer rate (`GiB/s`) when source weights are warm in host RAM.
     pub(crate) warm_pcie_gb_s: f64,
-    /// Effective storage-to-device rate (`GB/s`) when source weights must fault from NVMe.
+    /// Effective storage-to-device rate (`GiB/s`) when source weights must fault from NVMe.
     pub(crate) cold_nvme_gb_s: f64,
     /// Fraction of promoted layer experts already hot in the adaptive cache (reusable via D2D
     /// copy instead of re-reading over PCIe/NVMe), in `[0.0, 1.0]`.
@@ -661,8 +661,7 @@ impl PhaseResidencyController {
     pub(crate) fn with_hardware(mut self, hardware: HardwareClass) -> Self {
         self.cost_estimator = self.cost_estimator.with_hardware(hardware);
         if !self.warm_bw_calibrated && hardware == HardwareClass::IntegratedCuda {
-            self.cost_model.warm_pcie_gb_s =
-                crate::family::mem::resource_cost::warm_upload_prior_gib_s(None, hardware);
+            self.cost_model.warm_pcie_gb_s = warm_upload_prior_gib_s(None, hardware);
         }
         self
     }
@@ -672,7 +671,8 @@ impl PhaseResidencyController {
     /// and invalidates stale PCIe transfer calibration across both estimators when link gen/width
     /// changes.
     pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
-        if self.cost_estimator.hardware() != HardwareClass::DiscreteCuda {
+        let hardware = self.cost_estimator.hardware();
+        if hardware != HardwareClass::DiscreteCuda {
             return false;
         }
         let changed = self.cost_estimator.observe_pcie_link(link);
@@ -680,7 +680,7 @@ impl PhaseResidencyController {
             self.warm_bw_calibrated = false;
         }
         if changed || !self.warm_bw_calibrated {
-            self.cost_model.warm_pcie_gb_s = link.estimated_effective_gb_s();
+            self.cost_model.warm_pcie_gb_s = warm_upload_prior_gib_s(Some(link), hardware);
         }
         changed
     }
@@ -2142,7 +2142,7 @@ mod tests {
             generation: 1,
             width: 8,
         }));
-        assert!((ctrl.cost_model.warm_pcie_gb_s - 1.44).abs() < 1e-6);
+        assert!((ctrl.cost_model.warm_pcie_gb_s - 1.44e9 / GIB_F64).abs() < 1e-6);
 
         // First live warm & cold samples initialize directly without blending prior bias.
         let one_gib = 1u64 << 30;
@@ -2170,7 +2170,7 @@ mod tests {
             generation: 4,
             width: 8,
         }));
-        assert!((ctrl.cost_model.warm_pcie_gb_s - 11.20).abs() < 1e-6);
+        assert!((ctrl.cost_model.warm_pcie_gb_s - 11.20e9 / GIB_F64).abs() < 1e-6);
         ctrl.observe_migration_bandwidth_at(one_gib, 100.0, false, 3.0); // 10.0 GiB/s
         assert!((ctrl.cost_model.warm_pcie_gb_s - 10.0).abs() < 1e-9);
 

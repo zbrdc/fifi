@@ -118,9 +118,10 @@ impl HardwareClass {
 /// The warm weight-upload prior (`GiB/s`) before any measurement: the negotiated link's rate
 /// when the sysfs read found one, else 6.0 for a discrete device, else the class nominal.
 pub(crate) fn warm_upload_prior_gib_s(link: Option<PcieLinkState>, hardware: HardwareClass) -> f64 {
-    link.map(|l| l.estimated_effective_gb_s())
+    let gib = (1u64 << 30) as f64;
+    link.map(|link| link.estimated_effective_gb_s() * 1e9 / gib)
         .unwrap_or(match hardware {
-            HardwareClass::IntegratedCuda => INTEGRATED_CUDA_WARM_BPS / (1024.0 * 1024.0 * 1024.0),
+            HardwareClass::IntegratedCuda => INTEGRATED_CUDA_WARM_BPS / gib,
             _ => 6.0,
         })
 }
@@ -823,8 +824,8 @@ impl PcieLinkState {
 }
 
 /// Resolves the live negotiated PCIe link `(generation, width)` via the authoritative
-/// capability sysfs reader. Returns `None` for non-PCIe hardware domains (`IntegratedCuda`,
-/// `UnifiedMlx`, `CpuHost`) or when sysfs PCI attributes are absent.
+/// capability sysfs reader. Returns `None` for non-PCIe domains, unbound multi-GPU contexts,
+/// or unavailable link attributes.
 pub(crate) fn active_pcie_link_for(
     hardware: HardwareClass,
     bus_id: Option<&str>,
@@ -2181,9 +2182,9 @@ mod tests {
                     generation: 4,
                     width: 16
                 }),
-                HardwareClass::IntegratedCuda
+                HardwareClass::DiscreteCuda
             ),
-            22.4
+            22.4e9 / gib
         );
     }
 
