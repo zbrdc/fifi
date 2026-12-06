@@ -41,6 +41,7 @@ const ENV_MAX_SWAPS: &str = "FIFI_MOE_EVICT_MAX_SWAPS";
 const ENV_SWAP_INTERVAL: &str = "FIFI_MOE_EVICT_SWAP_INTERVAL";
 const ENV_ASYNC_STAGE: &str = "FIFI_MOE_EVICT_ASYNC_STAGE";
 const ENV_UNIFIED_COST: &str = "FIFI_MOE_EVICT_UNIFIED_COST";
+const ENV_LOW_VRAM_SHRINK: &str = "FIFI_MOE_EVICT_LOW_VRAM_SHRINK";
 
 /// Default minimum dwell epochs before an expert participates in a zero-net-VRAM swap.
 pub(crate) const DEFAULT_MIN_SWAP_DWELL_EPOCHS: u64 = 2;
@@ -278,6 +279,9 @@ pub(crate) struct MoeEvictConfig {
     /// Opt-in shadow-mode audit comparing legacy rebalance decisions against `ResourceCostEstimator`
     /// (`FIFI_COST_MODEL_SHADOW=1`, default OFF). Never alters runtime decisions.
     pub(crate) shadow_cost_model: bool,
+    /// Opt-in explicit gate for low-VRAM layer shrink transitions (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`,
+    /// default OFF) when free VRAM cannot simultaneously hold the existing and replacement banks.
+    pub(crate) low_vram_shrink: bool,
 }
 
 impl Default for MoeEvictConfig {
@@ -306,6 +310,7 @@ impl Default for MoeEvictConfig {
             async_cold_staging: true,
             unified_cost_gate: false,
             shadow_cost_model: false,
+            low_vram_shrink: false,
         }
     }
 }
@@ -345,8 +350,20 @@ impl MoeEvictConfig {
             read(ENV_ASYNC_STAGE)?.as_deref(),
             read(ENV_UNIFIED_COST)?.as_deref(),
         )?;
+        cfg.apply_low_vram_shrink(read(ENV_LOW_VRAM_SHRINK)?.as_deref())?;
         cfg.shadow_cost_model = cost_model_shadow_enabled_from_env()?;
         Ok(cfg)
+    }
+
+    pub(crate) fn apply_low_vram_shrink(
+        &mut self,
+        low_vram_shrink: Option<&str>,
+    ) -> Result<(), EngError> {
+        if let Some(raw) = low_vram_shrink {
+            self.low_vram_shrink =
+                crate::family::mem::resource_cost::parse_bool_flag(ENV_LOW_VRAM_SHRINK, raw)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_e12_env(
@@ -4618,5 +4635,18 @@ mod tests {
             probe_calls, 1,
             "cooldown epoch must skip device memory probe"
         );
+    }
+
+    #[test]
+    fn low_vram_shrink_is_default_off_and_respects_tristate_override() {
+        let mut cfg = MoeEvictConfig::default();
+        assert!(!cfg.low_vram_shrink);
+        cfg.apply_low_vram_shrink(None).unwrap();
+        assert!(!cfg.low_vram_shrink);
+        cfg.apply_low_vram_shrink(Some("1")).unwrap();
+        assert!(cfg.low_vram_shrink);
+        cfg.apply_low_vram_shrink(Some("0")).unwrap();
+        assert!(!cfg.low_vram_shrink);
+        assert!(cfg.apply_low_vram_shrink(Some("bogus")).is_err());
     }
 }
