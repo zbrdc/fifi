@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" width="920" height="448" role="img" aria-label="Eight requests at once, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)">
+<title>Eight requests at once, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)</title>
+<desc>Eight 2,000-token prompts sent at the same time.</desc>
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+  .title { font-size: 16.5px; font-weight: 700; fill: #0F172A; }
+  .subtitle { font-size: 11.5px; fill: #475569; }
+  .panel-title { font-size: 13px; font-weight: 700; fill: #0F172A; }
+  .panel-sub { font-size: 10.5px; fill: #64748B; }
+  .axis-title { font-size: 10.5px; font-weight: 600; fill: #475569; }
+  .tick { font-size: 10.5px; fill: #64748B; }
+  .cat { font-size: 11.5px; font-weight: 600; fill: #0F172A; }
+  .value { font-size: 10.5px; font-weight: 700; fill: #0F172A; }
+  .missing { font-size: 10px; font-weight: 600; fill: #BE123C; }
+  .legend { font-size: 10.8px; fill: #0F172A; }
+  .footnote { font-size: 10.3px; fill: #64748B; }
+</style>
+<rect x="0.5" y="0.5" width="919" height="447" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+<text x="26" y="31" class="title">Eight requests at once, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)</text>
+<text x="26" y="49" class="subtitle">Eight 2,000-token prompts sent at the same time.</text>
+<rect x="26.0" y="59.0" width="10" height="10" rx="2" fill="#0F766E"/><text x="41.0" y="68.0" class="legend">fifi</text><rect x="86.9" y="59.0" width="10" height="10" rx="2" fill="#64748B"/><text x="101.9" y="68.0" class="legend">llama.cpp</text>
+<rect x="20.0" y="84.0" width="430.0" height="330.0" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+<text x="36.0" y="106.0" class="panel-title">Token speed</text>
+<text x="36.0" y="122.0" class="panel-sub">x: requests counted - y: tokens per second - series: engine</text>
+<line x1="86.0" y1="364.0" x2="430.0" y2="364.0" stroke="#E2E8F0"/>
+<text x="78.0" y="367.5" text-anchor="end" class="tick">0</text>
+<line x1="86.0" y1="318.8" x2="430.0" y2="318.8" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="78.0" y="322.3" text-anchor="end" class="tick">50</text>
+<line x1="86.0" y1="273.6" x2="430.0" y2="273.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="78.0" y="277.1" text-anchor="end" class="tick">100</text>
+<line x1="86.0" y1="228.4" x2="430.0" y2="228.4" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="78.0" y="231.9" text-anchor="end" class="tick">150</text>
+<line x1="86.0" y1="183.2" x2="430.0" y2="183.2" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="78.0" y="186.7" text-anchor="end" class="tick">200</text>
+<line x1="86.0" y1="138.0" x2="430.0" y2="138.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="78.0" y="141.5" text-anchor="end" class="tick">250</text>
+<text x="35.0" y="251.0" transform="rotate(-90 35.0 251.0)" text-anchor="middle" class="axis-title">tokens per second</text>
+<text x="172.0" y="381.0" text-anchor="middle" class="cat">All 8 requests</text>
+<text x="344.0" y="381.0" text-anchor="middle" class="cat">One request</text>
+<text x="258.0" y="404.0" text-anchor="middle" class="axis-title">requests counted</text>
+<rect x="112.0" y="245.6" width="58.0" height="118.4" rx="3" fill="#0F766E"/>
+<text x="141.0" y="239.6" text-anchor="middle" class="value">131</text>
+<rect x="174.0" y="155.2" width="58.0" height="208.8" rx="3" fill="#64748B"/>
+<text x="203.0" y="149.2" text-anchor="middle" class="value">231</text>
+<rect x="284.0" y="347.4" width="58.0" height="16.6" rx="3" fill="#0F766E"/>
+<text x="313.0" y="341.4" text-anchor="middle" class="value">18.4</text>
+<rect x="346.0" y="321.0" width="58.0" height="43.0" rx="3" fill="#64748B"/>
+<text x="375.0" y="315.0" text-anchor="middle" class="value">47.6</text>
+<rect x="470.0" y="84.0" width="430.0" height="330.0" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+<text x="486.0" y="106.0" class="panel-title">Median time to the first token</text>
+<text x="486.0" y="122.0" class="panel-sub">x: load - y: seconds - series: engine</text>
+<line x1="536.0" y1="364.0" x2="880.0" y2="364.0" stroke="#E2E8F0"/>
+<text x="528.0" y="367.5" text-anchor="end" class="tick">0</text>
+<line x1="536.0" y1="307.5" x2="880.0" y2="307.5" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="528.0" y="311.0" text-anchor="end" class="tick">1</text>
+<line x1="536.0" y1="251.0" x2="880.0" y2="251.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="528.0" y="254.5" text-anchor="end" class="tick">2</text>
+<line x1="536.0" y1="194.5" x2="880.0" y2="194.5" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="528.0" y="198.0" text-anchor="end" class="tick">3</text>
+<line x1="536.0" y1="138.0" x2="880.0" y2="138.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="528.0" y="141.5" text-anchor="end" class="tick">4</text>
+<text x="485.0" y="251.0" transform="rotate(-90 485.0 251.0)" text-anchor="middle" class="axis-title">seconds</text>
+<text x="708.0" y="381.0" text-anchor="middle" class="cat">8 requests</text>
+<text x="708.0" y="404.0" text-anchor="middle" class="axis-title">load</text>
+<rect x="648.0" y="271.3" width="58.0" height="92.7" rx="3" fill="#0F766E"/>
+<text x="677.0" y="265.3" text-anchor="middle" class="value">1.64</text>
+<rect x="710.0" y="169.1" width="58.0" height="194.9" rx="3" fill="#64748B"/>
+<text x="739.0" y="163.1" text-anchor="middle" class="value">3.45</text>
+<text x="26" y="434" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · measured 2 December 2026 · figures: scripts/charts/measurements.json</text>
+</svg>

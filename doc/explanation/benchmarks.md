@@ -1,150 +1,172 @@
 # Benchmarks
 
-These measurements characterize what `enginesrv` delivers on tested hardware as of 2 December 2026, including where `fifi` leads reference engines and where it trails.
-Run-to-run variance on these hosts is roughly 4%; smaller deltas are within noise.
+This page reports what `enginesrv` delivers on tested hardware. The figures come from measurements taken on 2 December 2026. Run-to-run variance on these hosts is about 4%, so treat smaller differences as noise.
 
-Unless a column states otherwise, "Prefill" is cold server prompt throughput (`prompt_tokens / prefill_s` over HTTP) and "Decode" is steady-state token generation throughput (`tok/s`). Where a reference engine measures differently (`llama.cpp` cold TTFT rate or `MLX-LM` in-process Python execution without HTTP framing), the table notes the difference.
+## What the terms mean
 
-## Summary: where fifi leads and where it trails
+- **Prompt speed** is the rate at which the engine reads a new prompt, in tokens per second. A higher number means a shorter wait for the first reply token.
+- **Token speed** is the rate at which the engine generates reply tokens, in tokens per second.
+- **Time to first token** is the wait between sending a request and receiving the first reply token.
+- **Context length** is the number of tokens the engine holds at once. It is the prompt plus the reply.
 
-| Workload | fifi | Reference engine | Why |
-| --- | --- | --- | --- |
-| **256K single-card context (RTX 3090, 24 GB)** | **Qwen3.6 256K @ 108.2 tok/s**; **Raon-1 256K @ 73 tok/s** | `llama.cpp` F16 KV capped at 64K on same 21 GiB lease; F16 KV OOMs >128K | Default `Int8G32` Q8 KV (`<= +0.011` PPL delta) + unabsorbed MLA / DeltaNet constant-size state |
-| **Cold hybrid-MoE prefill (RTX 3090)** | **6,146 tok/s @ 4K**, **5,054 tok/s @ 32K**, **2,960 tok/s @ 128K** | `llama.cpp`: 4,226 tok/s @ 4K, 4,184 tok/s @ 32K (`-34%` 32K GPU energy on `fifi`) | In-house Ampere INT8 Tensor Core `gemm_q` + quantized Q8 FlashAttention-2 + chunk-parallel DeltaNet scan |
-| **Multi-turn & restart TTFT (32K–144K)** | **0.08 s** warm RAM / **0.82 s** cold-NVMe @ 32K; **1.31 s** NVMe @ 128K; **0.57 s** Raon-1 @ 144K | `llama.cpp` warm Turn 2: **3.95 s** @ 32K (`49x` slower than `fifi` warm RAM) | Snapshots recurrent DeltaNet / conv / SWA / MLA state alongside KV, with async NVMe DMA promotion |
-| **Looped MoE on Apple Silicon (M4 Max)** | Inkling 2 Mini Metal: **~255 tok/s** prefill, **31.1 tok/s** decode, **1.03 GiB** RAM (`<= 256K` default) | `fifi` MLX fallback: **3.5 tok/s** prefill, **3.0 tok/s** decode, **16.84 GiB** RAM | Single-frame 48-visit Metal decode (1 sync/tok vs 241) + GPU-resident multi-row prefill + `mmap` weights |
-| **8-stream concurrent decode (`c=8`, RTX 3090)** | `131 tok/s` total (`18.4 tok/s`/stream), **1.64 s** median TTFT, **16/16** solo-exact outputs | **`llama.cpp`: 231 tok/s total** (`47.6 tok/s`/stream, **1.76x higher**), 3.45 s TTFT, 0/16 solo-exact | `fifi` steps 1–8 sequences without grouped-expert decode GEMM, trading batch throughput for determinism |
-| **1-stream short-context decode (2K–4K, RTX 3090)** | `155–168 tok/s` HTTP (`171–172 tok/s` steady) | **`llama.cpp`: ~167 tok/s HTTP** (`~179 tok/s` internal on 2K harness) | ~7% single-stream short-prompt advantage for `llama.cpp`; `fifi` pulls ahead past 32K with Q8 KV |
-| **Single-turn 4-bit Qwen3.6 on Mac (M4 Max)** | Metal GGUF: `1,308 tok/s` prefill, `76.7 tok/s` decode; MLX HTTP: `1,172` / `79.5 tok/s` | **`MLX-LM` (in-process): 1,661 tok/s** prefill, **115.3 tok/s** decode (**+27% to +45%**) | `MLX-LM` runs in-process without HTTP/SSE framing and reads native affine 4-bit packs rather than GGUF |
-| **80B MoE streamed from RAM (Flash-Next, 24 GB)** | EXL3 3.05 bpw: `~66 tok/s` prefill, `23–29 tok/s` decode (`5.1 s` warm 3.2K Turn 2) | Exceeds single-card 24 GB resident VRAM | Host-to-device expert bank refills bound cold prefill when total weights exceed VRAM |
+Every figure comes from a request sent to `enginesrv` over HTTP, unless a table says otherwise. The MLX-LM figures come from a Python process with no HTTP server.
 
----
+The renderer generates each chart on this page from `scripts/charts/measurements.json`. Every number in a chart has a record there that names its source. The [chart process](../../scripts/charts/README.md) describes how to add a measurement and how to render.
 
-## Single RTX 3090 (24 GB): Qwen3.6-35B-A3B and Raon-1
+## One RTX 3090 (24 GB): Qwen3.6-35B-A3B
+
+`Qwen3.6-35B-A3B` with `Q4_K_M` weights is the main model for a 24 GB card. The reference engine is `llama.cpp` build 12768 on the same card with the same weights.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-qwen36-speed-dark.svg">
-    <img alt="Single RTX 3090 cold prefill vs llama.cpp and long-context decode scaling to 256K" src="../../assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
+    <img alt="Prompt speed of fifi and llama.cpp at 4K, 32K, and 128K, and token speed of fifi from 32K to 256K of context" src="../../assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
   </picture>
 </p>
 
-### Head-to-head vs llama.cpp (`Qwen3.6-35B-A3B Q4_K_M`)
+### Prompt speed
 
-On single-GPU CUDA, Qwen3.6 defaults to the shared `LoopStep` executor with `Int8G32` Q8 KV cache, Ampere INT8 Tensor Core `gemm_q` prefill, and quantized Q8 FlashAttention-2.
-The table compares `fifi` (`LoopStep` F16 and default Q8 KV) against `llama-server` (`b12768`, commit `55b2238be`, CUDA, cold TTFT rate across two passes) on the same RTX 3090 and GGUF file:
+| Prompt length | fifi (tokens/s) | llama.cpp (tokens/s) |
+| --- | ---: | ---: |
+| 4K | 6,146 | 4,226 |
+| 32K | 5,054 | 4,184 |
+| 128K | 2,960 | out of memory |
 
-| Metric | llama.cpp (F16 KV default) | fifi LoopStep (F16 KV) | fifi LoopStep (Q8 KV, default) | Notes |
-| --- | ---: | ---: | ---: | --- |
-| Startup admitted context (21 GiB lease) | 64,512 | 126,524 | **131,072** (up to **237,778** full card) | Exact startup budget admission |
-| 4K cold prefill (tok/s) | 4,226 | 6,213 | **6,146** (+45% vs `llama.cpp`) | `43.9 mJ/tok` GPU energy |
-| 32K cold prefill (tok/s) | 4,184 | 5,164 | **5,054** (+21% vs `llama.cpp`) | `2,092 J` vs `3,157 J` (`-34%` GPU J) |
-| 128K cold prefill (tok/s) | OOM / 400 | N/A (126.5K max) | **2,960** | Fits single 24 GB card |
-| 2K–4K 1-stream decode (tok/s) | **146–167** | 169.5 | **155–168** (172.1 steady) | Within ~7% depending on harness |
-| 32K 1-stream decode (tok/s) | 125.4 | 138.7 | **154.9–171.0** | Q8 KV cuts memory-bandwidth load |
-| 8-stream (`c=8`, 2K) median TTFT / total decode | 3.45 s / **231 tok/s** | — | **1.64 s** / 131 tok/s | `fifi`: 16/16 solo-exact; `llama.cpp`: 0/16 |
+fifi reads a 4K prompt 45% faster than llama.cpp and a 32K prompt 21% faster. At 128K, llama.cpp cannot hold the context with its default 16-bit KV cache, so it has no figure. For a 32K prompt, fifi used 34% less GPU energy than llama.cpp: 2,092 J against 3,157 J.
 
-See [next-token divergence vs llama.cpp](kld-vs-llamacpp.md) for the 9,216-position logit comparison (`0.034 nats` cross-engine KL, matching `llama.cpp`'s own `0.033 nats` batch-vs-single-token self-divergence, and `0.01595` vs `0.01604 nats` against a `Q8_0` oracle).
+### Token speed by context length
 
-### Long-context decode scaling: F16 KV vs default Int8G32 Q8 KV
+| Context length | 8-bit KV cache (tokens/s) | 16-bit KV cache (tokens/s) |
+| ---: | ---: | ---: |
+| 32K | 171.0 | 149.2 |
+| 64K | 158.7 | 128.2 |
+| 128K | 137.3 | 96.4 |
+| 256K | 108.2 | out of memory |
 
-Same-harness evaluation on an RTX 3090 (24 GB) across 32K to 256K context shows `Int8G32` Q8 KV outperforming F16 KV at every depth while fitting 256K on one card with `<= +0.011` perplexity change:
+The default 8-bit KV cache stores each token in half the memory of a 16-bit cache. That is why 256K tokens fit on one card. It also reads less memory for each generated token, so it is faster at every length. See [what the numbers cost in accuracy](#what-the-numbers-cost-in-accuracy) for the quality change.
 
-| Context | F16 KV decode (tok/s) | Q8 KV decode (tok/s) | Q8 vs F16 | Q8 ITL P50 / P99 (ms) | Q8 VRAM (MiB) | PPL (F16 / Q8) | 8-needle pass |
-| ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
-| 32,768 | 149.2 | **171.0** | +14.5% | 5.81 / 6.50 | 21,363 | 4.516 / 4.526 | 8/8 |
-| 65,536 | 128.2 | **158.7** | +23.8% | 6.27 / 6.94 | 21,723 | 2.551 / 2.553 | 8/8 |
-| 131,072 | 96.4 | **137.3** | +42.5% | 7.26 / 7.77 | 22,403 | 1.662 / 1.669 | 8/8 |
-| 262,144 | OOM (>24 GB) | **108.2** | fits 256K | 9.24 / 9.51 | 23,763 | — / 1.001 | 8/8 |
+With a short prompt of 2K to 4K tokens, fifi generates 155 to 168 tokens per second over HTTP. llama.cpp generates about 167 tokens per second in the same test. The two engines are within about 7% at short lengths.
 
-### Choosing a Qwen3.6 quantization on 24 GB
+## How much context fits on one 24 GB card
+
+fifi computes the memory a model needs before it loads weights. It admits the largest context that fits and refuses to start when the requested context does not fit.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-quant-context-matrix-dark.svg">
-    <img alt="Choosing a Qwen3.6-35B-A3B quantization on a 24 GB RTX 3090" src="../../assets/charts/rtx3090-quant-context-matrix-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-context-per-card-dark.svg">
+    <img alt="Largest context that three weight quantizations admit on a 24 GB RTX 3090, with an 8-bit and a 16-bit KV cache" src="../../assets/charts/rtx3090-context-per-card-light.svg" width="880">
   </picture>
 </p>
 
-Codebook MoE Tensor Core prefill (`gemm_q_codebook_mmid`, promoted default-on 1 December 2026) lifted `UD-IQ4_XS` and `UD-IQ3_XXS` 8K prefill to `~4.9K–5.0K tok/s`. By contrast, `Q3_K_M` falls off the fast Tensor Core path (`1,739 tok/s` prefill) while using 3.3 GiB more VRAM than `UD-IQ3_XXS` — pick `Q4_K_M` for best quality, `UD-IQ4_XS` when a desktop GUI shares the 24 GB card at 256K, or `UD-IQ3_XXS` when reserving 6.9 GiB for multi-session concurrency:
+| Weights | Size on disk (GiB) | Largest context, 16-bit KV | Largest context, 8-bit KV | Free VRAM at the largest 8-bit context (MiB) | 32K perplexity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Q4_K_M` | 19.02 | 126,524 | 237,778 | 362 | 4.493 |
+| `UD-IQ4_XS` | 16.51 | 258,390 | 262,144 | 2,698 | 4.665 |
+| `UD-IQ3_XXS` | 12.30 | 262,144 | 262,144 | 7,095 | 4.782 |
 
-| Quantization | Weights (GiB) | Max ctx (F16 / Q8 KV) | Free VRAM @ max Q8 (MiB) | Cold prefill 4K–8K / 128K (tok/s) | Decode 4K / 32K (tok/s) | 32K PPL (delta) | Practical guidance |
-| --- | ---: | --- | ---: | --- | --- | --- | --- |
-| `Q4_K_M` | 19.02 | 126,524 / 237,778 | 362 | **6,146** (4K) / **2,960** | **168.2 / 154.9** | **4.493** (ref) | Default qualified pick; use 180K profile alongside a desktop GUI |
-| `UD-IQ4_XS` | 16.51 | 258,390 / **262,144** | 2,698 | **4,926** (8K) / 2,060+ | 152.6 / 140.5 | 4.665 (+0.172) | Best full-256K pick on a machine running a desktop display |
-| `UD-IQ3_XXS` | 12.30 | 262,144 / **262,144** | 7,095 | **4,997** (8K) / **3,178** | 156.6 / 143.3 | 4.782 (+0.289) | Fastest 128K prefill and largest multi-session VRAM margin |
-| `Q3_K_M` | 15.61 | 262,144 / 262,144 | 3,097 | 1,739 (4K) / 1,383 | 131.2 / 111.0 | 4.752 (+0.259) | Avoid: slower than `UD-IQ3_XXS` and lower quality than `UD-IQ4_XS` |
+- Pick `Q4_K_M` for the best quality.
+- Pick `UD-IQ4_XS` when a desktop display shares the card.
+- Pick `UD-IQ3_XXS` when you want the most free memory for several sessions.
+- Avoid `Q3_K_M`. It reads a 4K prompt at 1,739 tokens per second, slower than `UD-IQ3_XXS`, and its 32K perplexity is 4.752.
 
-### Raon-1-mini (28B MLA + DeltaNet, `Q4_K_M`) on RTX 3090
+The ceiling for this model is 262,144 tokens. The two smaller weight files reach it with either cache.
 
-Unabsorbed Tensor Core MLA prefill (`128x128` expand + 2-stage pipelined FlashAttention-2) and scoped default-on pooled session parking (`>= 20 GiB` discrete Ampere+ GPUs, 2 December 2026) eliminated the earlier quadratic absorbed-MLA bottleneck (`114–125 s` at 32K on 28 Nov) and raised the single-card ceiling from 82K to **262,144 tokens**:
+## A follow-up turn in a long conversation
 
-| Prompt depth | Cold TTFT (s) | Cold prefill (tok/s) | Warm Turn-2 TTFT | Warm speedup | Decode (tok/s) | Notes |
-| ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 2,240 | 0.55 | 4,084 | **0.105 s** | 5.2x | ~105 | Faster than 28 Nov `llama.cpp` (`0.66–0.69 s`) |
-| 7,867 (8K) | 1.62 | **4,857** | — | — | **104.9** | Full-resident `Q4_K_M` |
-| 35,934 (~35K) | 9.59 | **3,745** | **0.214 s** | **45.1x** | ~96 | >12x faster than 28 Nov; beats `llama.cpp` 32K (`13.8–14.1 s`) |
-| 143,748 (~144K) | 67.31 | 2,193 | **0.569 s** | **118.3x** | ~82 | `11.95–12.48 ms` median ITL |
-| 249,045 (~250K) | 166.79 | 1,535 | **3.225 s** | **51.7x** | **73.0** | `23,754 MiB` peak VRAM; `2.79 GiB` parked RSS (vs `5.94 GiB` unparked) |
-
-Under 8-client concurrent load (`c=8`) with memory pressure, default-on pooled session parking delivered `+93%` SLO goodput (`26.3` vs `13.6 tok/s`, P99 ITL `273 ms` vs `870 ms`, zero HTTP 503 errors) and restored 2 GiB evicted sessions from NVMe in `0.83–0.84 s` with zero VRAM drift.
-
----
-
-## Multi-turn prefix reuse, NVMe persistence, and concurrency tradeoffs
+A chat client sends the whole conversation again on every turn. fifi saves the state of the conversation after each turn. On the next turn it restores that state and reads only the new tokens. The table lists the wait for the first token of that next turn.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/prefix-reuse-and-energy-dark.svg">
-    <img alt="Stateful prefix reuse, NVMe restart, and 8-stream concurrency tradeoffs on RTX 3090" src="../../assets/charts/prefix-reuse-and-energy-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-qwen36-followup-latency-dark.svg">
+    <img alt="Seconds to the first token of a follow-up turn at 32K, 67K, and 128K, from a cold prompt, from NVMe, and from RAM" src="../../assets/charts/rtx3090-qwen36-followup-latency-light.svg" width="880">
   </picture>
 </p>
 
-### Stateful prefix restore across RAM and NVMe (RTX 3090)
+| Conversation length | Cold prompt (s) | From NVMe (s) | From RAM (s) | llama.cpp prompt cache (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 32K | 8.31 | 0.82 | 0.05–0.13 | 3.95 |
+| 67K | 20.31 | 1.36 | not measured | not measured |
+| 128K | 47.20 | 1.31 | not measured | not measured |
 
-Every restore row below verified exact greedy token parity against a cold full prefill:
+The 32K and 67K rows read from NVMe after the operating system dropped the file from its cache. The 128K row reads from NVMe after a full server restart. Every restored turn produced the same tokens as a cold prompt.
 
-| Model & context | Scenario | Cold TTFT | Reference / warm NVMe | Warm RAM TTFT | Gain vs cold |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.6 `Q4_K_M`, 32K–33K | Live Turn 2 & OS-cache-evicted NVMe (`427 MB` read in `181 ms`) | 8.31 s | `3.95 s` (`llama.cpp` warm) / **`0.82 s`** (`fifi` cold NVMe) | **0.05–0.13 s** | **10.1x** (NVMe) / **64–160x** (RAM) |
-| Qwen3.6 `Q4_K_M`, 67K | OS page cache evicted (`792 MB` read in `336 ms`) | 20.31 s | **1.36 s** (`fifi` cold NVMe) | — | **14.9x** |
-| Qwen3.6 `Q4_K_M`, 128K | Full server restart (`2.1 GB` peak RSS) | 47.20 s | **1.31 s** (`fifi` NVMe slab) | — | **36.0x** |
-| Raon-1 `Q4_K_M`, 144K / 258K | Live Turn 2 & above-watermark NVMe park/restore (`2,052 MiB`) | 67.31 s (144K) | **0.83–0.84 s** (258K NVMe restore) | **0.57 s** (144K) | **118x** (144K RAM) |
-| Flint MLX `int4`, 31.2K | Apple Silicon `step-state-v2` incremental `PageChunk` (`108 MB`) | 46.99 s | **0.081 s** (NVMe restore) | — | exact greedy parity |
+A 32K follow-up turn used 118.8 J of GPU energy. A cold prompt of the same length used 2,621.8 J.
 
-In a 100-turn + 16-subagent coding session on RTX 3090 (`Qwen3.6 Q4_K_M`), `fifi` served 113 turns (plus 3 cancellations) with 0 HTTP errors, **95.9% prompt token reuse** (`950,584 / 991,118` tokens), **22x lower 32K Turn-2 GPU energy** (`118.8 J` vs `2,621.8 J` cold), and **18.6 GiB cumulative VRAM reclaimed** via idle-session parking (`38,912` peak live KV cells vs `65,536` fixed).
+Raon-1-mini restores a 144K conversation from RAM in 0.57 s. A cold prompt of that length takes 67.31 s.
 
-**Short-prompt NVMe restore caveat**: On looped sliding-window models such as Inkling 2 Mini (`411–742 MB` state across 48 visits), reading a disk snapshot for a short ~1.3K prompt (`2.76 s`) costs more than recomputing cold prefill (`0.68 s`). `fifi` enables a runtime breakeven cost gate (`FIFI_KV_DISK_COST_GATE=1`) by default: when estimated NVMe restore plus suffix prefill exceeds cold prefill time, the engine runs cold prefill while keeping the disk snapshot intact for longer turns.
+Restoring from NVMe is not always faster. On Inkling 2 Mini, a prompt of about 1.3K tokens takes 2.76 s to restore and 0.68 s to compute cold. The engine compares the two costs and computes the prompt when that is faster.
 
----
+In a 113-turn coding session with 16 subagents, fifi reused 95.9% of the prompt tokens and returned no HTTP errors.
 
-## Apple Silicon (M4 Max, 36 GB): Native Metal vs MLX and MLX-LM
+## Eight requests at once
+
+The test sends eight 2,000-token prompts at the same time.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/apple-silicon-metal-gains-dark.svg">
-    <img alt="Apple Silicon M4 Max native Metal vs fifi MLX and MLX-LM" src="../../assets/charts/apple-silicon-metal-gains-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-concurrent-requests-dark.svg">
+    <img alt="Total and per-request token speed and median time to first token for fifi and llama.cpp with eight requests at once" src="../../assets/charts/rtx3090-concurrent-requests-light.svg" width="880">
   </picture>
 </p>
 
-On Apple M4 Max (`>= 28 GiB` recommended Metal working set), native Metal serving is **enabled by default** as of 2 December 2026 for **Qwen3.6-35B-A3B GGUF** (`<= 262,144` context), **Inkling 2 Mini safetensors** (`<= 262,144` F16 context, including warm prefix reuse and GPU-resident multi-row prefill), and **Mellum 2.1 GGUF** (`<= 32,768` context), with `=0` env flags rolling back to MLX.
+| Measure | fifi | llama.cpp |
+| --- | ---: | ---: |
+| Total token speed (tokens/s) | 131 | 231 |
+| Token speed per request (tokens/s) | 18.4 | 47.6 |
+| Median time to first token (s) | 1.64 | 3.45 |
 
-| Model & backend (M4 Max, 36 GB) | 4K prefill (tok/s) | 4K decode (tok/s) | Long-context prefill / decode | Warm 32K Turn-2 TTFT | Process RAM (`phys_footprint`) | Notes & tradeoffs |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| **Qwen3.6** — `MLX-LM` 0.32.2 (in-process 4-bit) | **1,661** | **115.3** | 32K: `1,221` / `95.4 tok/s` | N/A | ~20 GiB | Fastest single-turn Mac path; no HTTP server or SSE framing |
-| **Qwen3.6** — `fifi` MLX 4-bit (HTTP server) | 1,172–1,246 | 78.8–79.5 | 32K: `928` / `66.8`; 250K: `—` / `16.7 tok/s` | — | 16.8 GiB | Default on 16–24 GB or non-M4-Max Apple Silicon |
-| **Qwen3.6** — `fifi` Metal `Q4_K_M` (default) | **1,308** | 76.7 | 32K: `953` / `65.2`; **250K: `274` / `23.6`**; opt-in 512K: `149` / `13.4` | **1.10 s** (`48x`; 250K: `18.0 s`, `50x`) | **1.88–6.43 GiB** (`mmap` weights) | `+12%` 4K prefill & `+41%` 250K decode vs `fifi` MLX; `13.05/13.17 ms` P50/P99 ITL |
-| **Inkling 2 Mini** — `fifi` MLX fallback | 3.5 (2K) | 3.0 (2K) | 206 ms P99 ITL @ 4K | — | 16.84 GiB | 48-visit Python/MLX dispatch overhead |
-| **Inkling 2 Mini** — `fifi` Metal (default, `<= 256K`) | **~255** (`4.39x` over `58.4` grouped) | **31.1** (2K) / **27.7** (32K) | `32.5 / 32.7 ms` P50/P99 ITL; opt-in 512K Int8 global KV | **1.75 s** (`335x` pre-resident, +`4.08x` resident boost) | **1.03–1.90 GiB** | **~72x** prefill, **10.4x** decode, **16.4x** lower RAM vs MLX |
-| **Mellum 2.1** — `fifi` Metal `Q8_0` (default, `<= 32K`) | **1,693** (raw) | **106.2–114.8** | 32K: `1,291` / `80.4 tok/s` | **0.93 s** (`26x`) | **2.70 GiB** | `9.63 / 9.87 ms` raw P50/P99 ITL |
-| **Flint** — `fifi` MLX `int4` (`<= 32K`) | 1,366 | 48.5 | 32K: `682` / `26.1 tok/s` | `0.081 s` NVMe (`108 MB`, opt-in reuse) | 14.1 GiB | Apple Silicon MLX only |
+fifi serves the eight requests in one batch but does not merge their matrix multiplications. This keeps the wait for the first token short and the replies identical to a single request. It also lowers total throughput. llama.cpp generates 1.76 times more tokens per second in total and waits 2.1 times longer for the first token.
 
----
+All 16 fifi replies matched the reply of the same request sent alone. None of the 16 llama.cpp replies matched.
 
-## Other CUDA and edge configurations
+## Apple M4 Max (36 GB): fifi and MLX-LM
 
-- **Nemotron Bolt E4B (`gemma4`, RTX 3090)**: Admits 65,536 context on `Q4_K_M` (`4.91 GiB` weights), reaching **2,767 tok/s** 4K prefill, **2,469 tok/s** 32K prefill, and **85.1 tok/s** 4K decode (`89.4 tok/s` on `Q4_K_pure`). Single-stream CUDA graph decode drops ~9% when `max_seqs > 1` is configured; opt-in shared-prefix coalescing and GPU copy-on-write KV8 block sharing (`FIFI_HONEYCOMB_COALESCE=1`, `FIFI_HONEYCOMB_GPU_COW=1`) cut 8-client 12.8K shared-prefix TTFT from `38.9 s` to `5.8 s` (`8.0x` goodput) and 4-client warm fork TTFT from `23.7 s` to `0.68 s` (`20.1x` goodput).
-- **Inkling 2 Mini on CUDA (`inkling2_loop`)**: On RTX 3090 (24 GB, full-resident GGUF), 32K cold prefill reaches **2,683 tok/s** (`13.24 s` TTFT) and decode runs at **65.7–87.5 tok/s**, with 99.2% fewer stream syncs (`1,261 -> 10` at 8K). On a constrained **6 GB laptop GPU (RTX 4050)**, default-on progressive physical KV allocation starts at 16K physical tokens under a 128K logical ceiling (saving `> 1.8 GiB` VRAM at short context and growing on demand in `45 ms`).
-- **SenseNova-Loop-9B (RTX 3090, opt-in `FIFI_SENSENOVA_CUDA=1`)**: Group-4 `Int8G32` Tensor Core prefill runs cold 8K prefill in `4.68 s` (`~2,115 tok/s`, vs `45.6 s` scalar fallback) and decodes at `56–64 tok/s` (`llama.cpp` `61.6 tok/s` at 1 stream, `132 tok/s` vs `fifi` `52.5 tok/s` at `c=8`).
-- **Qwen3.8 Flash-Next (80B-A3B EXL3 3.05 bpw, RTX 3090)**: Because 80B weights stream expert banks across PCIe (`14.18 GiB` minimum VRAM), cold 4K prefill takes `56.5–61.1 s` (`~66–72 tok/s`) and decode runs at `23–29 tok/s`; prefix reuse cuts a 3,216-token second turn from `44.0 s` to `5.1 s`. Context ceiling is lifted to `262,144` when memory permits.
-- **Jetson AGX Xavier (32 GB unified memory, `sm_72`)**: Runs Qwen3.6 `Q4_K_M` at `20.0–20.7 tok/s` decode up to 15K–16K context (`kv_dtype: q8`), but sustained 32K prefills reach the `88 °C` hardware thermal safety cutoff on stock cooling. See [memory planning on Jetson/Tegra](memory.md#on-nvidia-jetson--tegra-unified-memory-nvmap_page_pool).
+On this Mac, fifi uses its native Metal backend. It selects Metal by default when the working set is at least 28 GiB. Set `FIFI_Q36_METAL=0` to use the MLX backend instead.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/m4max-qwen36-speed-and-memory-dark.svg">
+    <img alt="Prompt speed, token speed, and process memory of fifi Metal and MLX-LM on an Apple M4 Max" src="../../assets/charts/m4max-qwen36-speed-and-memory-light.svg" width="880">
+  </picture>
+</p>
+
+| Measure | fifi, Metal | MLX-LM 0.32.2, in-process |
+| --- | ---: | ---: |
+| Prompt speed, 4K (tokens/s) | 1,308 | 1,661 |
+| Prompt speed, 32K (tokens/s) | 953 | 1,221 |
+| Token speed, 4K (tokens/s) | 76.7 | 115.3 |
+| Token speed, 32K (tokens/s) | 65.2 | 95.4 |
+| Process memory (GiB) | 1.88–6.43 | about 20 |
+
+MLX-LM is faster on a single turn. It runs inside a Python process with no HTTP server, and it reads a native 4-bit format. fifi serves over HTTP and maps the weights from disk, so it uses far less memory. That leaves room for other applications and for longer contexts.
+
+fifi reads a 250K prompt at 274 tokens per second and generates at 23.6 tokens per second. The fifi MLX backend generates at 16.7 tokens per second at that length. A 32K follow-up turn starts in 1.10 s.
+
+## Other models
+
+| Model | System | Weights | Prompt speed (tokens/s) | Token speed (tokens/s) | Largest context |
+| --- | --- | --- | ---: | ---: | ---: |
+| Raon-1-mini (28B) | RTX 3090 | `Q4_K_M` | 4,857 at 8K | 104.9 at 8K | 262,144 |
+| Nemotron Bolt E4B | RTX 3090 | `Q4_K_M` | 2,767 at 4K | 85.1 at 4K | 65,536 |
+| Inkling 2 Mini | RTX 3090 | GGUF | 2,683 at 32K | 65.7–87.5 | 128K–256K |
+| Qwen3.8 Flash-Next (80B) | RTX 3090 | EXL3 3.05 bpw | about 66 at 4K | 23–29 | 262,144 |
+| Inkling 2 Mini | M4 Max | safetensors | about 255 at 2K | 31.1 at 2K | 262,144 |
+| Mellum 2.1 | M4 Max | `Q8_0` | 1,693 at 4K | 106.2–114.8 at 4K | 32,768 |
+| Flint | M4 Max | MLX `int4` | 1,366 at 4K | 48.5 at 4K | 32,768 |
+
+Qwen3.8 Flash-Next has 80B parameters, so its weights do not fit in 24 GB of VRAM. The engine streams the expert weights from host RAM, which limits both speeds. It needs at least 14.18 GiB of VRAM.
+
+## What the numbers cost in accuracy
+
+The 8-bit KV cache changes the output of the model slightly. With `Q4_K_M` weights, perplexity is 4.526 with the 8-bit cache and 4.516 with the 16-bit cache at 32K. It rises by 0.002 at 64K and by 0.007 at 128K. At 256K the 16-bit cache does not fit, so there is no 16-bit figure.
+
+A retrieval test places 8 facts in the prompt and asks for all 8. It passed 8 of 8 at every length from 32K to 256K with the 8-bit cache.
+
+For next-token agreement with llama.cpp on the same weights, see [fifi and llama.cpp next-token divergence](kld-vs-llamacpp.md).
+
+## How to reproduce
+
+- [`scripts/head_to_head`](../../scripts/head_to_head/README.md) runs fifi, llama.cpp, and mistral.rs side by side on one card. It writes a record for every measurement.
+- [`scripts/bench_long_context.py`](../../scripts/bench_long_context.py) measures one cold request at a chosen prompt length.
+- [`scripts/bench_prefix_returns.py`](../../scripts/bench_prefix_returns.py) measures a cold conversation, a repeat, a competing conversation, and a return to the first.
+- [`scripts/bench_mixed_load.py`](../../scripts/bench_mixed_load.py) measures two overlapping chat clients.

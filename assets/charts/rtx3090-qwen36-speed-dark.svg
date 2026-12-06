@@ -1,101 +1,87 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Single RTX 3090 (24 GB): Cold Prefill vs llama.cpp and 256K Decode Scaling">
-  <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
-    .title { font-size: 16.5px; font-weight: 700; fill: #F8FAFC; }
-    .subtitle { font-size: 11.5px; fill: #94A3B8; }
-    .panel-title { font-size: 13px; font-weight: 700; fill: #F8FAFC; }
-    .panel-sub { font-size: 10.8px; fill: #94A3B8; }
-    .axis { font-size: 10.5px; fill: #94A3B8; }
-    .cat { font-size: 11.5px; font-weight: 600; fill: #E2E8F0; }
-    .val { font-size: 11px; font-weight: 700; fill: #F8FAFC; }
-    .val-muted { font-size: 10.5px; font-weight: 600; fill: #CBD5E1; }
-    .legend { font-size: 10.8px; fill: #E2E8F0; }
-    .foot { font-size: 10.3px; fill: #94A3B8; }
-  </style>
-  <rect x="0.5" y="0.5" width="919" height="429" rx="12" fill="#0B1120" stroke="#1E293B"/>
-  <text x="26" y="31" class="title">Single RTX 3090 (24 GB): Qwen3.6-35B-A3B Speed &amp; 256K Context Scaling</text>
-  <text x="26" y="49" class="subtitle">Q4_K_M GGUF with default Int8G32 Q8 KV cache · cold prefill vs llama.cpp (left) and decode scaling to 256K (right)</text>
-  <rect x="20" y="64" width="430" height="326" rx="8" fill="#111827" stroke="#1F2937"/>
-  <rect x="470" y="64" width="430" height="326" rx="8" fill="#111827" stroke="#1F2937"/>
-  <text x="36" y="86" class="panel-title">Cold Prefill Throughput vs llama.cpp (tok/s)</text>
-  <text x="36" y="101" class="panel-sub">Higher is better · 0-based scale · 21 GiB VRAM lease for head-to-head</text>
-  <rect x="36" y="112" width="10" height="10" rx="2" fill="#64748B"/>
-  <text x="50" y="121" class="legend">llama.cpp (CUDA, F16 KV default)</text>
-  <rect x="236" y="112" width="10" height="10" rx="2" fill="#14B8A6"/>
-  <text x="250" y="121" class="legend">fifi LoopStep (Q8 KV default)</text>
-  <line x1="68" y1="314.0" x2="432" y2="314.0" stroke="#1F2937"/>
-  <text x="60" y="317.5" text-anchor="end" class="axis">0</text>
-  <line x1="68" y1="264.2" x2="432" y2="264.2" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="60" y="267.7" text-anchor="end" class="axis">2k</text>
-  <line x1="68" y1="214.3" x2="432" y2="214.3" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="60" y="217.8" text-anchor="end" class="axis">4k</text>
-  <line x1="68" y1="164.5" x2="432" y2="164.5" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="60" y="168.0" text-anchor="end" class="axis">6k</text>
-  <text x="128.0" y="332.0" text-anchor="middle" class="cat">4K prompt</text>
-  <rect x="94.0" y="208.7" width="30" height="105.3" rx="3" fill="#64748B"/>
-  <text x="109.0" y="203.7" text-anchor="middle" class="val-muted">4,226</text>
-  <rect x="132.0" y="160.8" width="30" height="153.2" rx="3" fill="#14B8A6"/>
-  <text x="147.0" y="155.8" text-anchor="middle" class="val">6,146</text>
-  <rect x="125.0" y="129.3" width="44.0" height="16" rx="8" fill="#064E3B"/><text x="147.0" y="140.8" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#A7F3D0">+45%</text>
-  <text x="250.0" y="332.0" text-anchor="middle" class="cat">32K prompt</text>
-  <rect x="216.0" y="209.7" width="30" height="104.3" rx="3" fill="#64748B"/>
-  <text x="231.0" y="204.7" text-anchor="middle" class="val-muted">4,184</text>
-  <rect x="254.0" y="188.0" width="30" height="126.0" rx="3" fill="#14B8A6"/>
-  <text x="269.0" y="183.0" text-anchor="middle" class="val">5,054</text>
-  <rect x="247.0" y="156.5" width="44.0" height="16" rx="8" fill="#064E3B"/><text x="269.0" y="168.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#A7F3D0">+21%</text>
-  <text x="372.0" y="332.0" text-anchor="middle" class="cat">128K prompt</text>
-  <text x="353.0" y="306.0" text-anchor="middle" style="font-size:9.8px;font-weight:600;fill:#FB7185">OOM</text>
-  <text x="353.0" y="294.0" text-anchor="middle" class="axis">&gt;64K</text>
-  <rect x="376.0" y="240.2" width="30" height="73.8" rx="3" fill="#14B8A6"/>
-  <text x="391.0" y="235.2" text-anchor="middle" class="val">2,960</text>
-  <rect x="356.1" y="208.7" width="69.8" height="16" rx="8" fill="#064E3B"/><text x="391.0" y="220.2" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#A7F3D0">Fits 238K</text>
-  <rect x="34" y="344" width="402" height="36" rx="6" fill="#0F172A" stroke="#1F2937"/>
-  <text x="44" y="359" class="val">1-stream short-context decode is close; 8-stream batching favors llama.cpp:</text>
-  <text x="44" y="372" class="foot">2K–4K 1-stream: llama.cpp 167 vs fifi 155–168 tok/s · c=8 total: llama.cpp 231 vs fifi 131 tok/s</text>
-  <text x="486" y="86" class="panel-title">Long-Context Decode Scaling on 24 GB (tok/s)</text>
-  <text x="486" y="101" class="panel-sub">0-based scale · 8/8 multi-needle pass · PPL delta &lt;= +0.011 nats</text>
-  <line x1="486" y1="117" x2="502" y2="117" stroke="#14B8A6" stroke-width="2.8"/>
-  <circle cx="494" cy="117" r="3.5" fill="#14B8A6"/>
-  <text x="508" y="121" class="legend">Qwen3.6 Q8 KV (default, fits 256K)</text>
-  <line x1="712" y1="117" x2="728" y2="117" stroke="#60A5FA" stroke-width="2.2" stroke-dasharray="5,3"/>
-  <circle cx="720" cy="117" r="3.5" fill="#60A5FA"/>
-  <text x="734" y="121" class="legend">Qwen3.6 F16 KV</text>
-  <line x1="516" y1="314.0" x2="882" y2="314.0" stroke="#1F2937"/>
-  <text x="508" y="317.5" text-anchor="end" class="axis">0</text>
-  <line x1="516" y1="274.6" x2="882" y2="274.6" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="508" y="278.1" text-anchor="end" class="axis">45</text>
-  <line x1="516" y1="235.2" x2="882" y2="235.2" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="508" y="238.7" text-anchor="end" class="axis">90</text>
-  <line x1="516" y1="195.8" x2="882" y2="195.8" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="508" y="199.3" text-anchor="end" class="axis">135</text>
-  <line x1="516" y1="156.4" x2="882" y2="156.4" stroke="#1F2937" stroke-dasharray="3,3"/>
-  <text x="508" y="159.9" text-anchor="end" class="axis">180</text>
-  <polygon points="548.0,164.3 648.0,175.0 748.0,193.8 748.0,229.6 648.0,201.7 548.0,183.3" fill="#14B8A6" fill-opacity="0.13"/>
-  <path d="M548.0,183.3 L648.0,201.7 L748.0,229.6" fill="none" stroke="#60A5FA" stroke-width="2.2" stroke-dasharray="6,4"/>
-  <path d="M548.0,164.3 L648.0,175.0 L748.0,193.8 L848.0,219.3" fill="none" stroke="#14B8A6" stroke-width="2.8"/>
-  <text x="548.0" y="332.0" text-anchor="middle" class="cat">32K</text>
-  <circle cx="548.0" cy="164.3" r="4.5" fill="#14B8A6" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="548.0" y="155.3" text-anchor="middle" class="val">171.0</text>
-  <circle cx="548.0" cy="183.3" r="4" fill="#60A5FA" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="548.0" y="198.3" text-anchor="middle" class="val-muted">149.2</text>
-  <text x="648.0" y="332.0" text-anchor="middle" class="cat">64K</text>
-  <circle cx="648.0" cy="175.0" r="4.5" fill="#14B8A6" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="648.0" y="166.0" text-anchor="middle" class="val">158.7</text>
-  <circle cx="648.0" cy="201.7" r="4" fill="#60A5FA" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="648.0" y="216.7" text-anchor="middle" class="val-muted">128.2</text>
-  <text x="748.0" y="332.0" text-anchor="middle" class="cat">128K</text>
-  <circle cx="748.0" cy="193.8" r="4.5" fill="#14B8A6" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="748.0" y="184.8" text-anchor="middle" class="val">137.3</text>
-  <circle cx="748.0" cy="229.6" r="4" fill="#60A5FA" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="748.0" y="244.6" text-anchor="middle" class="val-muted">96.4</text>
-  <text x="848.0" y="332.0" text-anchor="middle" class="cat">256K</text>
-  <circle cx="848.0" cy="219.3" r="4.5" fill="#14B8A6" stroke="#0B1120" stroke-width="1.5"/>
-  <text x="848.0" y="210.3" text-anchor="middle" class="val">108.2</text>
-  <text x="848.0" y="302.0" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#FB7185">F16 OOM</text>
-  <rect x="722.4" y="158.3" width="51.2" height="16" rx="8" fill="#064E3B"/><text x="748.0" y="169.8" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#A7F3D0">+42.5%</text>
-  <rect x="814.0" y="229.8" width="68.0" height="16" rx="8" fill="#064E3B"/><text x="848.0" y="241.3" text-anchor="middle" style="font-size:10px;font-weight:700;fill:#A7F3D0">256K PASS</text>
-  <rect x="484" y="344" width="402" height="36" rx="6" fill="#0F172A" stroke="#1F2937"/>
-  <text x="494" y="359" class="val">Raon-1-mini (28B MLA, Q4_K_M) also reaches 256K on one RTX 3090:</text>
-  <text x="494" y="372" class="foot">4,857 tok/s prefill @ 8K · 3,745 tok/s @ 35K · 73 tok/s decode @ 250K (23.2 GiB VRAM)</text>
-  <text x="26" y="412" class="foot">Sources: RTX 3090 (24 GB), greedy. Left: llama.cpp b12768 (28 Nov) vs fifi LoopStep (29 Nov–2 Dec). Right: same-harness Q8 vs F16 KV sweep + Raon-1 256K qualification.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" width="920" height="448" role="img" aria-label="Qwen3.6-35B-A3B on one RTX 3090 (24 GB): prompt speed and token speed">
+<title>Qwen3.6-35B-A3B on one RTX 3090 (24 GB): prompt speed and token speed</title>
+<desc>Q4_K_M weights. Higher is better in both panels.</desc>
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+  .title { font-size: 16.5px; font-weight: 700; fill: #F8FAFC; }
+  .subtitle { font-size: 11.5px; fill: #94A3B8; }
+  .panel-title { font-size: 13px; font-weight: 700; fill: #F8FAFC; }
+  .panel-sub { font-size: 10.5px; fill: #94A3B8; }
+  .axis-title { font-size: 10.5px; font-weight: 600; fill: #94A3B8; }
+  .tick { font-size: 10.5px; fill: #94A3B8; }
+  .cat { font-size: 11.5px; font-weight: 600; fill: #F8FAFC; }
+  .value { font-size: 10.5px; font-weight: 700; fill: #F8FAFC; }
+  .missing { font-size: 10px; font-weight: 600; fill: #FB7185; }
+  .legend { font-size: 10.8px; fill: #F8FAFC; }
+  .footnote { font-size: 10.3px; fill: #94A3B8; }
+</style>
+<rect x="0.5" y="0.5" width="919" height="447" rx="12" fill="#0B1120" stroke="#1F2937"/>
+<text x="26" y="31" class="title">Qwen3.6-35B-A3B on one RTX 3090 (24 GB): prompt speed and token speed</text>
+<text x="26" y="49" class="subtitle">Q4_K_M weights. Higher is better in both panels.</text>
+<rect x="20.0" y="70.0" width="430.0" height="344.0" rx="8" fill="#111827" stroke="#1F2937"/>
+<text x="36.0" y="92.0" class="panel-title">Prompt speed</text>
+<text x="36.0" y="108.0" class="panel-sub">x: prompt length - y: tokens per second - series: engine</text>
+<line x1="86.0" y1="364.0" x2="430.0" y2="364.0" stroke="#1F2937"/>
+<text x="78.0" y="367.5" text-anchor="end" class="tick">0</text>
+<line x1="86.0" y1="300.0" x2="430.0" y2="300.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="78.0" y="303.5" text-anchor="end" class="tick">2,000</text>
+<line x1="86.0" y1="236.0" x2="430.0" y2="236.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="78.0" y="239.5" text-anchor="end" class="tick">4,000</text>
+<line x1="86.0" y1="172.0" x2="430.0" y2="172.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="78.0" y="175.5" text-anchor="end" class="tick">6,000</text>
+<text x="35.0" y="252.0" transform="rotate(-90 35.0 252.0)" text-anchor="middle" class="axis-title">tokens per second</text>
+<text x="143.3" y="381.0" text-anchor="middle" class="cat">4K</text>
+<text x="258.0" y="381.0" text-anchor="middle" class="cat">32K</text>
+<text x="372.7" y="381.0" text-anchor="middle" class="cat">128K</text>
+<text x="258.0" y="404.0" text-anchor="middle" class="axis-title">prompt length (tokens)</text>
+<rect x="36.0" y="117.0" width="10" height="10" rx="2" fill="#14B8A6"/><text x="51.0" y="126.0" class="legend">fifi</text><rect x="96.9" y="117.0" width="10" height="10" rx="2" fill="#94A3B8"/><text x="111.9" y="126.0" class="legend">llama.cpp</text>
+<rect x="99.8" y="167.3" width="41.6" height="196.7" rx="3" fill="#14B8A6"/>
+<text x="120.5" y="161.3" text-anchor="middle" class="value">6,146</text>
+<rect x="145.3" y="228.8" width="41.6" height="135.2" rx="3" fill="#94A3B8"/>
+<text x="166.1" y="222.8" text-anchor="middle" class="value">4,226</text>
+<rect x="214.4" y="202.3" width="41.6" height="161.7" rx="3" fill="#14B8A6"/>
+<text x="235.2" y="196.3" text-anchor="middle" class="value">5,054</text>
+<rect x="260.0" y="230.1" width="41.6" height="133.9" rx="3" fill="#94A3B8"/>
+<text x="280.8" y="224.1" text-anchor="middle" class="value">4,184</text>
+<rect x="329.1" y="269.3" width="41.6" height="94.7" rx="3" fill="#14B8A6"/>
+<text x="349.9" y="263.3" text-anchor="middle" class="value">2,960</text>
+<text x="374.7" y="356.0" text-anchor="start" class="missing" style="fill:#FB7185">out of memory</text>
+<rect x="470.0" y="70.0" width="430.0" height="344.0" rx="8" fill="#111827" stroke="#1F2937"/>
+<text x="486.0" y="92.0" class="panel-title">Token speed by context length</text>
+<text x="486.0" y="108.0" class="panel-sub">x: context length - y: tokens per second - series: KV cache</text>
+<line x1="536.0" y1="364.0" x2="880.0" y2="364.0" stroke="#1F2937"/>
+<text x="528.0" y="367.5" text-anchor="end" class="tick">0</text>
+<line x1="536.0" y1="308.0" x2="880.0" y2="308.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="528.0" y="311.5" text-anchor="end" class="tick">50</text>
+<line x1="536.0" y1="252.0" x2="880.0" y2="252.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="528.0" y="255.5" text-anchor="end" class="tick">100</text>
+<line x1="536.0" y1="196.0" x2="880.0" y2="196.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="528.0" y="199.5" text-anchor="end" class="tick">150</text>
+<line x1="536.0" y1="140.0" x2="880.0" y2="140.0" stroke="#1F2937" stroke-dasharray="3,3"/>
+<text x="528.0" y="143.5" text-anchor="end" class="tick">200</text>
+<text x="485.0" y="252.0" transform="rotate(-90 485.0 252.0)" text-anchor="middle" class="axis-title">tokens per second</text>
+<text x="579.0" y="381.0" text-anchor="middle" class="cat">32K</text>
+<text x="665.0" y="381.0" text-anchor="middle" class="cat">64K</text>
+<text x="751.0" y="381.0" text-anchor="middle" class="cat">128K</text>
+<text x="837.0" y="381.0" text-anchor="middle" class="cat">256K</text>
+<text x="708.0" y="404.0" text-anchor="middle" class="axis-title">context length (tokens)</text>
+<rect x="486.0" y="117.0" width="10" height="10" rx="2" fill="#14B8A6"/><text x="501.0" y="126.0" class="legend">8-bit KV cache (default)</text><rect x="676.5" y="117.0" width="10" height="10" rx="2" fill="#60A5FA"/><text x="691.5" y="126.0" class="legend">16-bit KV cache</text>
+<polyline points="579.0,172.5 665.0,186.3 751.0,210.2 837.0,242.8" fill="none" stroke="#14B8A6" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="579.0" cy="172.5" r="4" fill="#14B8A6" stroke="#111827" stroke-width="1.5"/>
+<text x="579.0" y="163.5" text-anchor="middle" class="value">171.0</text>
+<circle cx="665.0" cy="186.3" r="4" fill="#14B8A6" stroke="#111827" stroke-width="1.5"/>
+<text x="665.0" y="177.3" text-anchor="middle" class="value">158.7</text>
+<circle cx="751.0" cy="210.2" r="4" fill="#14B8A6" stroke="#111827" stroke-width="1.5"/>
+<text x="751.0" y="201.2" text-anchor="middle" class="value">137.3</text>
+<circle cx="837.0" cy="242.8" r="4" fill="#14B8A6" stroke="#111827" stroke-width="1.5"/>
+<text x="837.0" y="233.8" text-anchor="middle" class="value">108.2</text>
+<polyline points="579.0,196.9 665.0,220.4 751.0,256.0" fill="none" stroke="#60A5FA" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="579.0" cy="196.9" r="4" fill="#60A5FA" stroke="#111827" stroke-width="1.5"/>
+<text x="579.0" y="187.9" text-anchor="middle" class="value">149.2</text>
+<circle cx="665.0" cy="220.4" r="4" fill="#60A5FA" stroke="#111827" stroke-width="1.5"/>
+<text x="665.0" y="211.4" text-anchor="middle" class="value">128.2</text>
+<circle cx="751.0" cy="256.0" r="4" fill="#60A5FA" stroke="#111827" stroke-width="1.5"/>
+<text x="751.0" y="247.0" text-anchor="middle" class="value">96.4</text>
+<text x="837.0" y="356.0" text-anchor="middle" class="missing" style="fill:#FB7185">out of memory</text>
+<text x="26" y="434" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · measured 2 December 2026 · figures: scripts/charts/measurements.json</text>
 </svg>

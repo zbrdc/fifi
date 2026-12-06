@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 404" width="920" height="404" role="img" aria-label="Largest context that fits on one 24 GB RTX 3090, Qwen3.6-35B-A3B">
+<title>Largest context that fits on one 24 GB RTX 3090, Qwen3.6-35B-A3B</title>
+<desc>The engine admits a context at startup and refuses to start when it does not fit. Longer is better.</desc>
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+  .title { font-size: 16.5px; font-weight: 700; fill: #0F172A; }
+  .subtitle { font-size: 11.5px; fill: #475569; }
+  .panel-title { font-size: 13px; font-weight: 700; fill: #0F172A; }
+  .panel-sub { font-size: 10.5px; fill: #64748B; }
+  .axis-title { font-size: 10.5px; font-weight: 600; fill: #475569; }
+  .tick { font-size: 10.5px; fill: #64748B; }
+  .cat { font-size: 11.5px; font-weight: 600; fill: #0F172A; }
+  .value { font-size: 10.5px; font-weight: 700; fill: #0F172A; }
+  .missing { font-size: 10px; font-weight: 600; fill: #BE123C; }
+  .legend { font-size: 10.8px; fill: #0F172A; }
+  .footnote { font-size: 10.3px; fill: #64748B; }
+</style>
+<rect x="0.5" y="0.5" width="919" height="403" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+<text x="26" y="31" class="title">Largest context that fits on one 24 GB RTX 3090, Qwen3.6-35B-A3B</text>
+<text x="26" y="49" class="subtitle">The engine admits a context at startup and refuses to start when it does not fit. Longer is better.</text>
+<rect x="20.0" y="70.0" width="880.0" height="300.0" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+<text x="36.0" y="92.0" class="panel-title">Tokens of context admitted at startup</text>
+<text x="36.0" y="108.0" class="panel-sub">x: tokens of context - y: weight quantization (weights on disk) - series: KV cache</text>
+<line x1="196.0" y1="140.0" x2="196.0" y2="320.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="196.0" y="336.0" text-anchor="middle" class="tick">0</text>
+<line x1="424.0" y1="140.0" x2="424.0" y2="320.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="424.0" y="336.0" text-anchor="middle" class="tick">100,000</text>
+<line x1="652.0" y1="140.0" x2="652.0" y2="320.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="652.0" y="336.0" text-anchor="middle" class="tick">200,000</text>
+<line x1="880.0" y1="140.0" x2="880.0" y2="320.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+<text x="880.0" y="336.0" text-anchor="middle" class="tick">300,000</text>
+<text x="538.0" y="360.0" text-anchor="middle" class="axis-title">tokens of context</text>
+<text x="188.0" y="174.0" text-anchor="end" class="cat">Q4_K_M (19.02 GiB)</text>
+<text x="188.0" y="234.0" text-anchor="end" class="cat">UD-IQ4_XS (16.51 GiB)</text>
+<text x="188.0" y="294.0" text-anchor="end" class="cat">UD-IQ3_XXS (12.30 GiB)</text>
+<text x="35.0" y="230.0" transform="rotate(-90 35.0 230.0)" text-anchor="middle" class="axis-title">weight quantization (weights on disk)</text>
+<rect x="36.0" y="117.0" width="10" height="10" rx="2" fill="#0F766E"/><text x="51.0" y="126.0" class="legend">8-bit KV cache (default)</text><rect x="226.5" y="117.0" width="10" height="10" rx="2" fill="#2563EB"/><text x="241.5" y="126.0" class="legend">16-bit KV cache</text>
+<rect x="196.0" y="149.0" width="542.1" height="19.0" rx="3" fill="#0F766E"/>
+<text x="744.1" y="162.5" class="value">237,778</text>
+<rect x="196.0" y="172.0" width="288.5" height="19.0" rx="3" fill="#2563EB"/>
+<text x="490.5" y="185.5" class="value">126,524</text>
+<rect x="196.0" y="209.0" width="597.7" height="19.0" rx="3" fill="#0F766E"/>
+<text x="799.7" y="222.5" class="value">262,144</text>
+<rect x="196.0" y="232.0" width="589.1" height="19.0" rx="3" fill="#2563EB"/>
+<text x="791.1" y="245.5" class="value">258,390</text>
+<rect x="196.0" y="269.0" width="597.7" height="19.0" rx="3" fill="#0F766E"/>
+<text x="799.7" y="282.5" class="value">262,144</text>
+<rect x="196.0" y="292.0" width="597.7" height="19.0" rx="3" fill="#2563EB"/>
+<text x="799.7" y="305.5" class="value">262,144</text>
+<text x="26" y="390" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · measured 2 December 2026 · figures: scripts/charts/measurements.json</text>
+</svg>
