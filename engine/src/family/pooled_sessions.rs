@@ -1126,18 +1126,67 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(())
     }
 
+    fn reclaimable_progressive_credits(&self, exclude_credit_id: u64) -> usize {
+        if self.single {
+            return 0;
+        }
+        let Some(coord) = self.step.progressive_kv() else {
+            return 0;
+        };
+        let mut seen = Vec::new();
+        let mut add_id = |cid: u64| -> usize {
+            if cid == exclude_credit_id || seen.contains(&cid) {
+                return 0;
+            }
+            seen.push(cid);
+            let (pop, cred) = coord.session_state(cid);
+            pop.saturating_add(cred)
+        };
+        let mut total = 0usize;
+        if self.effective_park_mode() == SessionParkMode::Auto {
+            for entry in &self.warm_idle {
+                total = total.saturating_add(add_id(entry.credit_id));
+            }
+        }
+        for weak in &self.idle_slots {
+            if let Some(slot) = weak.upgrade() {
+                let inner = slot.inner.borrow();
+                if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+                    total = total.saturating_add(add_id(inner.credit_id));
+                }
+            }
+        }
+        total
+    }
+
+    fn run_progressive_with_reclaim(
+        &mut self,
+        mut op: impl FnMut(&mut StepProgressiveKvCoordinator) -> Result<Option<KvGrowthStep>>,
+    ) -> Result<()> {
+        self.sweep_dropped_progressive_credits();
+        let growth = loop {
+            let res = match self.step.progressive_kv_mut() {
+                Some(coord) => op(coord),
+                None => return Ok(()),
+            };
+            match res {
+                Ok(g) => break g,
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(err) => return Err(err),
+            }
+        };
+        self.apply_progressive_growth_step(growth)
+    }
+
     fn reserve_progressive_turn(
         &mut self,
         credit_id: u64,
         base_populated: usize,
         turn_credit_tokens: usize,
     ) -> Result<()> {
-        self.sweep_dropped_progressive_credits();
-        let growth = match self.step.progressive_kv_mut() {
-            Some(coord) => coord.reserve_turn(credit_id, base_populated, turn_credit_tokens)?,
-            None => return Ok(()),
-        };
-        self.apply_progressive_growth_step(growth)
+        self.run_progressive_with_reclaim(|coord| {
+            coord.reserve_turn(credit_id, base_populated, turn_credit_tokens)
+        })
     }
 
     fn ensure_progressive_lease_target(
@@ -1147,17 +1196,19 @@ impl<E: PartHost> PooledSessions<E> {
         min_cells: usize,
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
-        let growth = match self.step.progressive_kv_mut() {
-            Some(coord) => match coord.ensure_lease_target(credit_id, target_cells) {
-                Ok(g) => g,
-                Err(EngError::MemoryPlan(_)) if min_cells < target_cells => {
-                    coord.ensure_lease_target(credit_id, min_cells)?
-                }
-                Err(e) => return Err(e),
-            },
-            None => return Ok(()),
-        };
-        self.apply_progressive_growth_step(growth)
+        if min_cells < target_cells {
+            if let Some(coord) = self.step.progressive_kv_mut()
+                && let Ok(growth) = coord.ensure_lease_target(credit_id, target_cells)
+            {
+                return self.apply_progressive_growth_step(growth);
+            }
+            return self.run_progressive_with_reclaim(|coord| {
+                coord.ensure_lease_target(credit_id, min_cells)
+            });
+        }
+        self.run_progressive_with_reclaim(|coord| {
+            coord.ensure_lease_target(credit_id, target_cells)
+        })
     }
 
     fn advance_progressive_populated(&mut self, credit_id: u64, populated: usize) -> Result<()> {
@@ -3405,9 +3456,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if let Some(coord) = self.step.progressive_kv() {
             let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
             let (cur_pop, cur_cred) = coord.session_state(credit_id);
+            let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
             let other_outstanding = coord
                 .outstanding_credits()
-                .saturating_sub(cur_pop.saturating_add(cur_cred));
+                .saturating_sub(cur_pop.saturating_add(cur_cred))
+                .saturating_sub(reclaimable_other);
             let prog_avail = logical.saturating_sub(other_outstanding);
             let pool_expandable = logical.saturating_sub(self.pool.total());
             room.reachable = room
@@ -7980,6 +8033,83 @@ mod tests {
         // Dropping s1 + s2 releases all populated tokens and turn credits cleanly.
         drop(s1);
         drop(s2);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
+        );
+    }
+
+    #[test]
+    fn warm_idle_entries_reclaim_before_progressive_kv_refusal() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 90,
+            high_watermark_pct: 95,
+            idle_timeout_ms: 60_000,
+        });
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.parking_armed = true;
+        fake.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+
+        let p18a: Vec<u32> = (0..18_000u32).map(|i| (i % 17) + 1).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut s1, p18a.len(), Some(32), true)
+            .expect("reset p18a");
+        ExecutorOps::prefill(&mut engine, &mut s1, &p18a).expect("prefill p18a");
+        ExecutorOps::boundary(&mut engine, &mut s1);
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &AtomicBool::new(false))
+            .expect("stash warm_idle 1");
+
+        let mut s2 = engine.new_session().expect("s2");
+        let p18b: Vec<u32> = (0..18_000u32).map(|i| (i % 19) + 3).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut s2, p18b.len(), Some(32), true)
+            .expect("reset p18b");
+        ExecutorOps::prefill(&mut engine, &mut s2, &p18b).expect("prefill p18b");
+        ExecutorOps::boundary(&mut engine, &mut s2);
+        engine
+            .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &AtomicBool::new(false))
+            .expect("stash warm_idle 2");
+        assert_eq!(engine.warm_idle_len(), 2);
+
+        // Cumulative warm_idle credits = 36_000; a 34_000-token request needs 70_000 > 65_536.
+        // Progressive KV must reclaim warm_idle entries instead of returning MemoryPlan.
+        let mut s3 = engine.new_session().expect("s3");
+        let p34: Vec<u32> = (0..34_000u32).map(|i| (i % 23) + 5).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut s3, p34.len(), Some(32), true)
+            .expect("34K request must reclaim warm_idle and succeed");
+        ExecutorOps::prefill(&mut engine, &mut s3, &p34).expect("prefill p34");
+        ExecutorOps::boundary(&mut engine, &mut s3);
+        // Evicting one warm_idle entry leaves 18_000 + 34_000 = 52_000 <= 65_536.
+        assert_eq!(engine.warm_idle_len(), 1);
+        drop(s1);
+        drop(s3);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            18_000,
+            "surviving warm_idle entry still owns its 18K KV cells until evicted"
+        );
+
+        // A 50K request exceeds 65_536 - 18_000 and must reclaim the final warm_idle entry.
+        let mut s4 = engine.new_session().expect("s4");
+        let p50: Vec<u32> = (0..50_000u32).map(|i| (i % 29) + 7).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut s4, p50.len(), Some(32), true)
+            .expect("50K request must reclaim final warm_idle entry");
+        ExecutorOps::prefill(&mut engine, &mut s4, &p50).expect("prefill p50");
+        ExecutorOps::boundary(&mut engine, &mut s4);
+        assert_eq!(engine.warm_idle_len(), 0);
+        drop(s2);
+        drop(s4);
         engine.reclaim();
         assert_eq!(
             engine
