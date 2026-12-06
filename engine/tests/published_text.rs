@@ -11,9 +11,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Files and directories that ship, relative to the repository root.
-/// Development tooling directories are not part of the shipped source;
-/// their prose is not what this gate checks.
+/// Files and directories that may ship, relative to the repository root. A path the
+/// publisher withholds is filtered out of this list by [`shipped`], so the gate reads the
+/// same authority the publisher strips with.
 const ROOTS: &[&str] = &[
     "README.md",
     "THIRD_PARTY_NOTICES.md",
@@ -26,6 +26,67 @@ const ROOTS: &[&str] = &[
     "qualification",
     ".github",
 ];
+
+/// What the publisher withholds, as the publisher's own module states it.
+struct Shipped {
+    internal_only: Vec<String>,
+    public_doc_files: Vec<String>,
+}
+
+/// The publisher's withheld-path list, read from the one module that defines it so this
+/// gate and the publisher cannot drift on what ships. `None` when the module or `python3`
+/// is unavailable: the gate then scans every root, which is the stricter direction.
+fn shipped() -> Option<&'static Shipped> {
+    static SHIPPED: std::sync::OnceLock<Option<Shipped>> = std::sync::OnceLock::new();
+    SHIPPED.get_or_init(read_shipped).as_ref()
+}
+
+fn read_shipped() -> Option<Shipped> {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../qualification/publisher");
+    if !package.join("internal_only.py").is_file() {
+        return None;
+    }
+    let program = concat!(
+        "import json, sys; sys.path.insert(0, sys.argv[1]); import internal_only; ",
+        "print(json.dumps({\"internal_only\": list(internal_only.INTERNAL_ONLY), ",
+        "\"public_doc_files\": list(internal_only.PUBLIC_DOC_FILES)}))"
+    );
+    let output = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(program)
+        .arg(&package)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let list = |key: &str| -> Option<Vec<String>> {
+        value
+            .get(key)?
+            .as_array()?
+            .iter()
+            .map(|entry| entry.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+    };
+    Some(Shipped {
+        internal_only: list("internal_only")?,
+        public_doc_files: list("public_doc_files")?,
+    })
+}
+
+/// Whether a tracked path ships, by the publisher's rule: a path under `doc/` ships only
+/// when the reviewed document allowlist names it, and every other withheld entry matches by
+/// equality or as a directory prefix.
+fn is_shipped(relative: &str, shipped: &Shipped) -> bool {
+    if relative.starts_with("doc/") {
+        return shipped.public_doc_files.iter().any(|file| file == relative);
+    }
+    !shipped.internal_only.iter().any(|entry| {
+        relative == entry || (entry.ends_with('/') && relative.starts_with(entry.as_str()))
+    })
+}
 
 /// Directory names that hold build output, installed packages or pinned third-party bytes.
 const SKIPPED_DIRS: &[&str] = &["target", "vendor", "node_modules", "dist", ".test-dist"];
@@ -211,7 +272,8 @@ fn published_files_carry_no_internal_plan_labels() {
 }
 
 /// The shipped text files under the roots: the files Git tracks, plus new files it does not
-/// ignore. Ignored local files, such as the unpublished planning directories, are not shipped.
+/// ignore, minus every path the publisher withholds. Ignored local files, such as the
+/// unpublished planning directories, are not shipped either.
 /// Reading the list needs `git` on `PATH`, and the test fails clearly without it.
 fn published_files(root: &Path) -> Vec<PathBuf> {
     let output = std::process::Command::new("git")
@@ -241,6 +303,11 @@ fn published_files(root: &Path) -> Vec<PathBuf> {
         let Ok(relative) = std::str::from_utf8(entry) else {
             continue;
         };
+        if let Some(shipped) = shipped()
+            && !is_shipped(relative, shipped)
+        {
+            continue;
+        }
         let path = Path::new(relative);
         let skipped = path.components().any(|part| {
             part.as_os_str()
@@ -570,6 +637,53 @@ fn a_missing_or_malformed_policy_fails_closed() {
     fs::write(&malformed, "{ not json").unwrap();
     let result = std::panic::catch_unwind(|| read_policy_tags(&malformed));
     assert!(result.is_err(), "a malformed policy must panic, not skip");
+}
+
+#[test]
+fn withheld_paths_are_not_published_files() {
+    // The publisher's withheld-path list lives in the development tooling
+    // directory, which the public tree does not carry: skip there, fail
+    // closed under FIFI_TEST_REQUIRE_DATA=1.
+    if shipped().is_none() {
+        assert!(
+            std::env::var("FIFI_TEST_REQUIRE_DATA").as_deref() != Ok("1"),
+            "FIFI_TEST_REQUIRE_DATA=1 but the publisher's withheld-path list is unreadable"
+        );
+        eprintln!("skipping: the publisher's withheld-path list is unreadable");
+        return;
+    }
+    let repo = tempfile::tempdir().expect("temporary repository");
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    for (path, text) in [
+        ("README.md", "shipped"),
+        ("docs/plan.md", "internal"),
+        ("qualification/q.md", "internal"),
+        ("doc/getting-started.md", "public"),
+        ("doc/ledger-contracts-audit.md", "private"),
+        (
+            "engine/src/family/flash_next/cuda/testdata/quality-corpus/c.json",
+            "{}",
+        ),
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    git(&["add", "-A"]);
+    let names: Vec<String> = published_files(root)
+        .iter()
+        .map(|file| file.strip_prefix(root).unwrap().display().to_string())
+        .collect();
+    assert_eq!(names, ["README.md", "doc/getting-started.md"]);
 }
 
 #[test]
