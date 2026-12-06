@@ -54,11 +54,11 @@ use crate::family::step::peer_tier::PeerTierConfig;
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 #[cfg(feature = "native-cuda")]
 use crate::family::session::PrefixIdentity;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(feature = "native-cuda", test))]
 use crate::family::step::chunk_identity::{gguf_model_and_tokenizer_digests, step_text_digests};
 #[cfg(feature = "native-cuda")]
 use crate::family::step::dormant_exec::StepPlanSpec;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(feature = "native-cuda", test))]
 use crate::family::step::layout::PositionEncoding;
 #[cfg(feature = "native-cuda")]
 use crate::family::step::state::State;
@@ -66,9 +66,9 @@ use crate::family::step::state::State;
 use crate::family::step_dims::KvMode;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf};
-#[cfg(feature = "native-cuda")]
+#[cfg(any(feature = "native-cuda", test))]
 use crate::tokenizer::TokenizerIdentity;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(feature = "native-cuda", test))]
 use crate::weights::GgufHeader;
 
 pub(crate) const BLOCK_TOKENS: usize = 128;
@@ -12279,8 +12279,9 @@ mod tests {
     #[test]
     fn step_state_namespace_separates_kv_transforms() {
         use crate::family::kv_format::{
-            KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr, KvTransformMeta, PositionEncoding,
+            KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr, KvTransformMeta,
         };
+        use crate::family::step::layout::PositionEncoding;
         use crate::tokenizer::TokenizerIdentity;
         use crate::weights::GgufHeader;
 
