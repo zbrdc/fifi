@@ -560,7 +560,8 @@ mod tests {
         Capability::new("storage.io", CapabilityState::Unknown, "")
     }
 
-    /// A deterministic generator for sampled observations.
+    /// A deterministic generator for sampled observations: a 64-bit linear generator whose
+    /// `next` returns the high 31 bits of its state reduced modulo `bound`.
     struct Draw(u64);
 
     impl Draw {
@@ -572,8 +573,10 @@ mod tests {
             (self.0 >> 33) % bound
         }
 
-        /// One figure: unknown one time in three, otherwise a known value; its owner, its
-        /// instant and its reason are drawn too.
+        /// One figure, with an owner from `SAMPLED_OWNERS`: unknown when `next(3) == 0`, with a
+        /// reason from `SAMPLED_REASONS` and no instant; otherwise a known value below 2^31 (the
+        /// bound passed is 2^40 and `next` takes the top 31 bits of its state) and an instant
+        /// below 1,000.
         fn figure(&mut self) -> Observation<u64> {
             let owner = SAMPLED_OWNERS[self.next(SAMPLED_OWNERS.len() as u64) as usize];
             if self.next(3) == 0 {
@@ -588,8 +591,13 @@ mod tests {
     const SAMPLED_OWNERS: [&str; 3] = [HOST, THREADS, "another owner"];
     const SAMPLED_REASONS: [&str; 2] = ["no owner", "another reason"];
 
-    /// One sampled set of observations: every figure, owner, instant and reason is drawn, and
-    /// the storage holds zero, one or two mounts.
+    /// One sampled set of observations. Every scalar figure is drawn with an owner from
+    /// `SAMPLED_OWNERS`: unknown when `next(3) == 0`, with one of `SAMPLED_REASONS` and no
+    /// instant; otherwise a known value below 2^31 (the bound passed is 2^40 and `next` takes
+    /// the top 31 bits of its state) and an instant below 1,000. The CPU thread count is drawn
+    /// the same way with the `THREADS` owner alone and a known value below 64. The storage holds
+    /// zero, one or two mounts whose two figures are drawn and whose I/O record is the fixed
+    /// baseline one.
     fn sampled_observations(seed: u64) -> Observations {
         let mut draw = Draw(seed);
         let cpu_threads = if draw.next(3) == 0 {
@@ -703,19 +711,26 @@ mod tests {
 
     #[test]
     fn volatile_observations_leave_the_fingerprints_unchanged() {
-        // What this test establishes: two records whose static parts, build and refusals are the
-        // same assemble the same profile, whatever their observations are, and the identities
-        // built from those profiles carry the same digests. It checks that three ways.
+        // What this test asserts, and nothing wider: each listed variant and the combined
+        // fixture are compared with the baseline, and each sampled pair is compared within
+        // itself; in those comparisons the assembled profiles are equal and the identities
+        // carry the same digests.
         //
-        // 1. The assembled profile's fields are its inputs and it has no other field, so a
-        //    figure sampled from the observations has nowhere to enter.
-        // 2. Each listed variant changes every property of one observation of the baseline, and
-        //    the assembled profile and both digests stay equal.
-        // 3. Sampled pairs of observation sets, drawn independently, give equal profiles and
-        //    equal digests.
+        // - the baseline profile's fields equal its inputs, and its serialized form has exactly
+        //   the five keys of `ExecutionProfile`;
+        // - each listed variant changes one observation of the baseline as its name says, and
+        //   the assembled profile and both digests stay equal;
+        // - an explicit set in which every observation differs from the baseline's;
+        // - 64 pairs of observation sets drawn by a fixed generator, each pair compared within
+        //   itself.
         //
-        // The listed variants are not an enumeration of all observation sets; check 1 is what
-        // makes the claim general.
+        // Why the profile cannot depend on an observation in cases this test does not build:
+        // `profile_of_record` hands the profile constructor only the build, the refusals and a
+        // clone of the record's static part, and the constructor's digest is a function of those
+        // three values alone (`the_profile_format_is_version_two` recomputes it independently).
+        // That is a statement about the source; these assertions check that the assembly gives
+        // the same outputs for the cases constructed here, and do not rule out a read whose
+        // result does not reach those outputs.
         let build = BuildIdentity::of_this_build();
         // The baseline knows every figure, so each field can be varied on its own and no variant
         // is equal to it by accident.
@@ -734,8 +749,11 @@ mod tests {
         let one_profile = profile_of_record(build.clone(), &quiet, &[]);
         let one = ExecutionIdentity::new(&one_profile, &[], PreparedTerms::default());
 
-        // Check 1: the profile's fields are its inputs, and its serialized shape holds no field
-        // beyond them.
+        // Check 1: the baseline profile's fields are its inputs and its serialized form has no
+        // key beyond the five fields of `ExecutionProfile` (build, decisions, digest, hardware,
+        // schema). This shows that the baseline profile holds nothing sampled; it does not by
+        // itself show that no observation can enter a profile. The static part is inspected
+        // just below.
         assert_eq!(one_profile.schema, 2);
         assert_eq!(one_profile.build, build);
         assert!(one_profile.decisions.is_empty());
@@ -745,8 +763,9 @@ mod tests {
             ["build", "decisions", "digest", "hardware", "schema"]
         );
 
-        // A sampled figure added anywhere in the static part breaks this: every descriptor keeps
-        // its own keys, and an observation's keys appear at no depth.
+        // What the checks below establish: the static part has the listed keys, and no
+        // observation-shaped key appears at any depth, with and without a device descriptor. An
+        // observation-derived value placed inside a key that already exists is not detected.
         let statics_json = serde_json::to_value(&quiet.statics).expect("json");
         assert_eq!(
             object_keys(&statics_json),
@@ -790,8 +809,11 @@ mod tests {
             "an observation is inside a device descriptor: {observation_shaped:?}"
         );
 
-        // Check 2: production's assembly, varied through its own inputs. Each variant changes
-        // every property of one observation of the baseline, or one part of a storage mount.
+        // Check 2: production's assembly, varied through its own inputs. For each scalar figure
+        // the two variants together change its value, its owner, its sampling instant and, in
+        // the unknown variant, its reason. The storage variants change one mount component or
+        // the mount count: the root, the filesystem id (a different value, and unknown), the
+        // free bytes (a different value, and unknown), the I/O record, and the number of mounts.
         let changes: [(&str, ObservationChange); 25] = [
             ("cpu_threads", |o| {
                 o.cpu_threads = Observation::known(2, "another owner", 2)
@@ -918,8 +940,9 @@ mod tests {
             assert_eq!(one.digest, two.digest, "{name} reached the identity digest");
         }
 
-        // Every observation at once: an explicit set in which each observation differs from the
-        // baseline's, named one by one.
+        // An explicit set in which every observation differs from the baseline's: one assertion
+        // per scalar observation, and for the storage the mount count and the first mount's
+        // root, filesystem id, free bytes and I/O record.
         let busy = Observations {
             cpu_threads: Observation::known(2, "another owner", 2),
             host_memory_total: Observation::known(1 << 41, "another owner", 2),
@@ -964,7 +987,14 @@ mod tests {
             baseline.device_memory_available
         );
         assert_ne!(busy.residency, baseline.residency);
-        assert_ne!(busy.storage, baseline.storage);
+        assert_eq!(busy.storage.len(), 2);
+        assert_ne!(busy.storage[0].root, baseline.storage[0].root);
+        assert_ne!(
+            busy.storage[0].filesystem_id,
+            baseline.storage[0].filesystem_id
+        );
+        assert_ne!(busy.storage[0].free_bytes, baseline.storage[0].free_bytes);
+        assert_ne!(busy.storage[0].io, baseline.storage[0].io);
         let every_profile =
             profile_of_record(build.clone(), &CapabilityRecord::new(statics(), busy), &[]);
         assert_eq!(one_profile, every_profile);
@@ -972,7 +1002,8 @@ mod tests {
         assert_eq!(one.profile_digest, every.profile_digest);
         assert_eq!(one.digest, every.digest);
 
-        // Check 3: sampled pairs of observation sets.
+        // Check 3: 64 pairs of observation sets. The right member of each pair is drawn from
+        // the seed of the left plus 1,000, within the bounds `sampled_observations` states.
         for round in 0..64_u64 {
             let left = CapabilityRecord::new(statics(), sampled_observations(round));
             let right = CapabilityRecord::new(statics(), sampled_observations(round + 1_000));
