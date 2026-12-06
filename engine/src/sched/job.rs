@@ -636,6 +636,15 @@ impl Job {
         ))
     }
 
+    /// Takes the one-shot state sender out of the job for the one report a worker sends, leaving a
+    /// disconnected sender in its place: `send` consumes the sender, and the job stays whole for
+    /// the callers that borrow it afterwards. A second take yields that idle sender, whose send
+    /// reaches nobody: the report of a job is sent exactly once.
+    pub(super) fn take_state_sender(&mut self) -> oneshot::Sender<JobState> {
+        let (idle, _never_read) = oneshot::channel();
+        std::mem::replace(&mut self.state, idle)
+    }
+
     /// Marks the first `boundary` prompt tokens as the reusable prefix. The engine restores a
     /// saved prefix that matches them and saves the state after them.
     pub(crate) fn with_prefix_boundary(mut self, boundary: usize) -> Result<Job, EngError> {

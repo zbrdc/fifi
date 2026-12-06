@@ -9,7 +9,8 @@ use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::sampler::{Sampler, SamplingParams};
 use crate::family::session::{SaveKind, StoreLimits};
 use crate::sched::job::{
-    BudgetState, Job, JobEvent, JobHandle, KindState, PrefillBankReport, PrefixHit, PrefixReport,
+    BudgetState, Job, JobEvent, JobHandle, JobState, KindState, PrefillBankReport, PrefixHit,
+    PrefixReport,
 };
 use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
 use std::sync::atomic::Ordering;
@@ -87,8 +88,8 @@ struct WindowFake {
     ceiling: Option<u64>,
     fail_after_emit: bool,
     draws: bool,
-    /// The answer of the state contract's positions hook, for a test whose window executor has a
-    /// session that exposes its positions.
+    /// The offset and pending token of the state contract's positions hook, for a test whose
+    /// window executor has a session that exposes its positions.
     positions: Option<(usize, Option<u32>)>,
     report: PrefixReport,
     bank_report: Option<PrefillBankReport>,
@@ -445,8 +446,12 @@ impl ExecutorOps for WindowFake {
         row.fake.history(&row.state)
     }
 
-    fn state_positions(&self, _row: &Row) -> Option<(usize, Option<u32>)> {
+    fn state_positions(&self, row: &Row) -> Option<(usize, Option<u32>)> {
+        // The fake answers per row: its fed position is the row's own committed length plus the
+        // configured offset. A report that read another row, or a row left by an earlier job,
+        // would carry a different digest.
         self.positions
+            .map(|(offset, pending)| (offset + row.fake.history(&row.state).len(), pending))
     }
 
     fn reset(&mut self, row: &mut Row) -> Result<(), EngError> {
@@ -4967,16 +4972,23 @@ fn inflight_coalescing_handles_leader_cancel_failover_and_follower_cancel_cleanl
     engine.shutdown();
 }
 
-/// The events of a job, read to its close without consuming the handle: the state report rides
-/// beside the terminal event on the same handle.
-fn drain(handle: &mut JobHandle) -> Vec<JobEvent> {
+/// The events of a job up to and including its terminal one, without consuming the handle. The
+/// state report is read the moment the terminal event is seen, so the tests also pin that the
+/// worker sent the report before it sent the terminal event.
+fn drain_to_terminal(handle: &mut JobHandle) -> Vec<JobEvent> {
     let deadline = Instant::now() + WAIT;
     let mut events = Vec::new();
     loop {
         match handle.events.try_recv() {
             Ok(JobEvent::Started) => {}
+            Ok(event @ (JobEvent::Finished(_) | JobEvent::Error(_))) => {
+                events.push(event);
+                return events;
+            }
             Ok(event) => events.push(event),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return events,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("the worker closed the job without a terminal event: {events:?}")
+            }
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                 assert!(Instant::now() < deadline, "worker did not close the job");
                 std::thread::yield_now();
@@ -4995,14 +5007,14 @@ fn a_finished_row_reports_the_job_state_kinds_on_its_handle() {
     let (job, mut handle) = job(&[0], 4);
     engine.handle().try_submit(job).unwrap();
     release.send(()).unwrap();
-    let events = drain(&mut handle);
+    let events = drain_to_terminal(&mut handle);
     assert!(
         matches!(events.last(), Some(JobEvent::Finished(_))),
         "the row finished: {events:?}"
     );
     let state = handle
         .take_state()
-        .expect("the batch worker reported the job's state");
+        .expect("the batch worker reported the job's state before the terminal event");
     assert!(matches!(state.sampler, KindState::Carried { .. }));
     assert!(matches!(state.pending, KindState::Carried { .. }));
     assert!(matches!(state.positions, KindState::Dropped { .. }));
@@ -5010,6 +5022,10 @@ fn a_finished_row_reports_the_job_state_kinds_on_its_handle() {
     assert!(matches!(state.kv, KindState::Dropped { .. }));
     assert!(matches!(state.recurrent, KindState::Dropped { .. }));
     assert!(matches!(state.budget, BudgetState::Dropped { .. }));
+    assert!(
+        handle.take_state().is_none(),
+        "the report of a job is sent once and taken once"
+    );
     engine.shutdown();
 }
 
@@ -5026,14 +5042,14 @@ fn a_finished_row_carries_the_positions_its_executor_exposes() {
         let (job, mut handle) = job(&[0], 4);
         engine.handle().try_submit(job).unwrap();
         release.send(()).unwrap();
-        let events = drain(&mut handle);
+        let events = drain_to_terminal(&mut handle);
         assert!(
             matches!(events.last(), Some(JobEvent::Finished(_))),
             "the row finished: {events:?}"
         );
         let state = handle
             .take_state()
-            .expect("the batch worker reported the job's state");
+            .expect("the batch worker reported the job's state before the terminal event");
         engine.shutdown();
         match state.positions {
             KindState::Carried { digest } => digest,
@@ -5044,4 +5060,52 @@ fn a_finished_row_carries_the_positions_its_executor_exposes() {
     let other = digest_for(Some((8, None)));
     assert_ne!(one, other, "a different fed position is a different digest");
     assert_eq!(one, digest_for(Some((7, None))));
+}
+
+/// Session isolation on the batch path: two rows report their own sessions, and a job that takes a
+/// slot an earlier job left reports its own positions, never the ones that session held before it.
+#[test]
+fn a_row_reports_its_own_session_and_a_reused_slot_reports_the_new_job() {
+    let positions_of = |events: &[JobEvent], state: Option<JobState>| {
+        assert!(
+            matches!(events.last(), Some(JobEvent::Finished(_))),
+            "the row finished: {events:?}"
+        );
+        match state
+            .expect("the batch worker reported the job's state before the terminal event")
+            .positions
+        {
+            KindState::Carried { digest } => digest,
+            KindState::Dropped { reason } => panic!("the positions were dropped: {reason}"),
+        }
+    };
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.positions = Some((0, None));
+    let (engine, release) = start_with_budget(fake, 2);
+    let (first, mut first_handle) = job(&[0], 4);
+    let (second, mut second_handle) = job(&[1, 1, 1], 2);
+    engine.handle().try_submit(first).unwrap();
+    engine.handle().try_submit(second).unwrap();
+    release.send(()).unwrap();
+    let first_events = drain_to_terminal(&mut first_handle);
+    let second_events = drain_to_terminal(&mut second_handle);
+    let first_positions = positions_of(&first_events, first_handle.take_state());
+    let second_positions = positions_of(&second_events, second_handle.take_state());
+    assert_ne!(
+        first_positions, second_positions,
+        "each row reports its own session"
+    );
+    // A third job takes a slot the first two left. The same prompt and limit as the first job on a
+    // session of their own give the first job's positions again.
+    let (third, mut third_handle) = job(&[0], 4);
+    engine.handle().try_submit(third).unwrap();
+    let third_events = drain_to_terminal(&mut third_handle);
+    let third_positions = positions_of(&third_events, third_handle.take_state());
+    assert_eq!(
+        third_positions, first_positions,
+        "a reused slot reports the new job, not the session's earlier one"
+    );
+    assert_ne!(third_positions, second_positions);
+    engine.shutdown();
 }

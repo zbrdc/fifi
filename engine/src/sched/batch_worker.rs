@@ -2575,7 +2575,8 @@ fn work_loop<E: ExecutorOps>(
                 // The one report of this job's state kinds, sent while the sampler that owns two
                 // of them is still alive. Every other exit drops the sender, which reads as no
                 // report.
-                let _ = slot.job.state.send(JobState::at_job_end(
+                let state = slot.job.take_state_sender();
+                let _ = state.send(JobState::at_job_end(
                     &slot.job.generation.sampler,
                     positions,
                     slot.finish,
