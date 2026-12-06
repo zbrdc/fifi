@@ -29,6 +29,7 @@ pub(crate) fn layers(spec: MiniCPM5Spec) -> Vec<Layer> {
                         stem: stem.clone(),
                         gate: Some(name("attn_gate.weight")),
                         norms: false,
+                        sinks: None,
                     },
                     slot: layer,
                 },
@@ -38,7 +39,7 @@ pub(crate) fn layers(spec: MiniCPM5Spec) -> Vec<Layer> {
                         // `Host`, not `Device`: the reference rounds its sigmoid and its scores as
                         // Rust does, so parity is judged against this rule before the kernel's own.
                         rule: moe::Router::Sigmoid {
-                            bias: name("exp_probs_b.bias"),
+                            bias: Some(name("exp_probs_b.bias")),
                             rule: moe::SigmoidRule::Host {
                                 floor: ROUTED_SUM_FLOOR,
                                 scale: spec.routed_scale,
@@ -86,12 +87,19 @@ mod tests {
             );
             assert!(matches!(block.site, Site::Plain));
             let Mixer::Attend {
-                scoring: Scoring::Rotary { stem, gate, norms },
+                scoring:
+                    Scoring::Rotary {
+                        stem,
+                        gate,
+                        norms,
+                        sinks,
+                    },
                 slot,
             } = &block.mixer
             else {
                 panic!("block {layer} does not attend");
             };
+            assert!(sinks.is_none());
             assert_eq!(
                 (stem.as_str(), gate.as_deref(), *norms, *slot),
                 (
@@ -149,7 +157,10 @@ mod tests {
             else {
                 panic!("block {layer} does not score by sigmoid with the host's rule");
             };
-            assert_eq!(bias, &format!("blk.{layer}.exp_probs_b.bias"));
+            assert_eq!(
+                bias.as_deref(),
+                Some(format!("blk.{layer}.exp_probs_b.bias").as_str())
+            );
             // Literals, not the recipe's own constants: this pins the checkpoint's rule.
             assert_eq!((*floor, *scale), (1e-20, 3.66));
         }

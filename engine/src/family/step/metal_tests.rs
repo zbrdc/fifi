@@ -1240,7 +1240,7 @@ fn metal_walk_routed_moe_softmax_and_sigmoid_match_cpu_reference() {
                         }
                     } else {
                         moe::Router::Sigmoid {
-                            bias: side_name.into(),
+                            bias: Some(side_name.into()),
                             rule: moe::SigmoidRule::Device,
                         }
                     },
@@ -2172,6 +2172,7 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
                     stem: "blk.1".into(),
                     gate: None,
                     norms: true,
+                    sinks: None,
                 },
                 slot: 0,
             },

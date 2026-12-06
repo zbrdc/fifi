@@ -31,7 +31,7 @@ use crate::family::session::TokenStepper;
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
     AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
 };
-use crate::kernels::cuda::resident::attn_prep::RopeParams;
+use crate::kernels::cuda::resident::attn_prep::{RopeParams, SlotMode};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::resident::quantize_q8_1::cpu_q8_1;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, device_present};
@@ -2098,6 +2098,8 @@ fn attn_prep_chunk_applies_the_frequency_table() {
                     n_kv_head: HKV,
                     head_dim: HD,
                     n_rot: N_ROT,
+                    has_gate: true,
+                    slot: SlotMode::Position,
                     rows: ROWS,
                     ld,
                     p0,

@@ -3459,6 +3459,9 @@ pub(crate) struct StepPlanSpec {
     /// Sparse-attention indexer geometry, when the model's visits are indexer-scored: without it
     /// the layout gives the attention visits no pooled key plane and the walk refuses the read.
     pub(crate) indexer: Option<QsaIndexerSpec>,
+    /// Optional per-attention-visit sliding window spec (e.g., Flint mixed Full + SWA rings).
+    /// When `None`, every attention visit uses uniform linear storage (`None`).
+    pub(crate) sliding_per_slot: Option<Vec<Option<crate::family::step::layout::SlidingWindow>>>,
     /// `(rot_dims, sections, freq_base, factor, original_context)`.
     pub(crate) rope_params: (usize, [usize; 4], f32, f32, usize),
     pub(crate) model_digest: [u8; 32],
@@ -3544,6 +3547,7 @@ impl StepPlanSpec {
             q8_default_on,
             kv_transform: KvTransformMeta::NONE,
             indexer: None,
+            sliding_per_slot: None,
             rope_params,
             model_digest,
             tokenizer_digest: Sha256::digest(b"fifi-default-tokenizer-v1").into(),
@@ -3557,6 +3561,23 @@ impl StepPlanSpec {
     pub(crate) const fn with_kv_transform(mut self, kv_transform: KvTransformMeta) -> Self {
         self.kv_transform = kv_transform;
         self
+    }
+
+    /// Declares per-attention-visit sliding window ring bounds (mixed Full + SWA topologies).
+    pub(crate) fn with_sliding_per_slot(
+        mut self,
+        sliding: Vec<Option<crate::family::step::layout::SlidingWindow>>,
+    ) -> Result<Self, EngError> {
+        if sliding.len() != self.attend_slots {
+            return Err(EngError::BadRequest(format!(
+                "{}: sliding_per_slot length {} does not match {} attention slots",
+                self.family,
+                sliding.len(),
+                self.attend_slots
+            )));
+        }
+        self.sliding_per_slot = Some(sliding);
+        Ok(self)
     }
 
     /// Declares the sparse-attention indexer of this plan's attention visits.
@@ -3739,14 +3760,35 @@ impl StepPlanSpec {
                 heads_kv: self.heads_kv as u64,
                 head_dim: self.head_dim as u64,
             };
-            builder = match self.indexer {
-                Some(indexer) => {
+            builder = match (self.indexer, &self.sliding_per_slot) {
+                (Some(indexer), None) => {
                     let spec = AttentionSpec::uniform(fmt, shape, None)
                         .with_indexer(indexer)
                         .with_transform(self.kv_transform);
                     (0..self.attend_slots).fold(builder, |b, _| b.push_attention(spec))
                 }
-                None => (0..self.attend_slots).fold(builder, |b, _| {
+                (Some(_), Some(_)) => {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: sparse indexer attention with mixed sliding windows is not supported",
+                        self.family
+                    )));
+                }
+                (None, Some(windows)) => {
+                    if windows.len() != self.attend_slots {
+                        return Err(EngError::BadRequest(format!(
+                            "{}: sliding_per_slot length {} does not match {} attention slots",
+                            self.family,
+                            windows.len(),
+                            self.attend_slots
+                        )));
+                    }
+                    windows.iter().fold(builder, |b, &sw| {
+                        b.push_attention(
+                            AttentionSpec::uniform(fmt, shape, sw).with_transform(self.kv_transform),
+                        )
+                    })
+                }
+                (None, None) => (0..self.attend_slots).fold(builder, |b, _| {
                     b.push_attention(
                         AttentionSpec::uniform(fmt, shape, None).with_transform(self.kv_transform),
                     )
@@ -3773,9 +3815,14 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
             StepDormantExecutor::per_position_bytes(spec.attend_slots, spec.heads_kv, c.rank)
         }
     });
-    // The layout's own rate, not a one-row difference: the pooled indexer keys are allocated in
-    // blocks of `ratio` positions, so a one-row difference charges none of them.
-    let per_position = spec.state_layout(1, q8)?.kv_bytes_per_position()?;
+    // Marginal per-position growth (ignoring fixed sliding rings when `sliding_per_slot` is set).
+    let per_position = if spec.sliding_per_slot.is_some() {
+        let at_one = count_state_bytes(spec, 1, q8)?;
+        let at_two = count_state_bytes(spec, 2, q8)?;
+        at_two.saturating_sub(at_one)
+    } else {
+        spec.state_layout(1, q8)?.kv_bytes_per_position()?
+    };
     per_position.checked_add(sparse_per_pos).ok_or_else(|| {
         EngError::MemoryPlan(format!(
             "{}: step per-position total byte overflow",
@@ -4074,10 +4121,17 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy(
         } else {
             0
         };
+        let sliding_room =
+            if candidate == 1 && spec.delta_slots == 0 && spec.sliding_per_slot.is_some() {
+                count_state_bytes(spec, 1, q8_kv)?.saturating_sub(per_position)
+            } else {
+                0
+            };
         let fixed = keep_free
             .checked_add(dormant_fixed)
             .and_then(|v| v.checked_add(session_reserve))
             .and_then(|v| v.checked_add(indexer_room))
+            .and_then(|v| v.checked_add(sliding_room))
             .ok_or_else(|| {
                 EngError::MemoryPlan(format!(
                     "{}: reserved memory budget overflow ({keep_free} + {dormant_fixed} + {session_reserve} + {indexer_room})",
@@ -4242,17 +4296,19 @@ pub(crate) fn open_step_state_and_dormant(
         feed_forward,
         row_splits,
     ] = state_dims;
-    attend::check_loop_geometry(
-        spec.heads_q,
-        spec.heads_kv,
-        spec.head_dim,
-        delta_key_dim,
-        delta_value_dim,
-        conv_kernel,
-        hidden,
-        feed_forward,
-        row_splits,
-    )?;
+    if spec.delta_slots > 0 {
+        attend::check_loop_geometry(
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+            delta_key_dim,
+            delta_value_dim,
+            conv_kernel,
+            hidden,
+            feed_forward,
+            row_splits,
+        )?;
+    }
     let layout = spec.state_layout(cache_rows, q8_kv)?;
     let state = State::from_layout(&Zeroed(OnDevice(ctx)), &layout)?;
     let Some(cfg) = dormant_cfg else {
@@ -4300,11 +4356,12 @@ pub(crate) fn step_native_head_row(
     head.logits(io, last)
 }
 
-pub(crate) fn open_step_moe(
+pub(crate) fn open_step_moe_gated(
     ctx: &CudaContext,
     experts: Option<(usize, usize)>,
     hidden: usize,
     inner: usize,
+    gated_shared: bool,
     rows: usize,
 ) -> Result<Option<(super::moe::Dims, super::moe::Scratch)>, EngError> {
     let Some((experts, used)) = experts else {
@@ -4315,7 +4372,7 @@ pub(crate) fn open_step_moe(
         inner,
         experts,
         used,
-        gated_shared: true,
+        gated_shared,
     };
     let scratch = super::moe::Scratch::new(&Zeroed(OnDevice(ctx)), dims, rows)?;
     Ok(Some((dims, scratch)))

@@ -62,9 +62,12 @@ pub(crate) enum SigmoidRule {
 
 /// How a router turns its logits into the kept experts and their weights.
 pub(crate) enum Router {
-    /// A sigmoid per expert; `bias` names what is added to every expert's probability before
-    /// the choice. The shared expert's output enters whole.
-    Sigmoid { bias: String, rule: SigmoidRule },
+    /// A sigmoid per expert; `bias` optionally names what is added to every expert's probability
+    /// before the choice. The shared expert's output enters whole.
+    Sigmoid {
+        bias: Option<String>,
+        rule: SigmoidRule,
+    },
     /// A softmax over the experts, renormalized over the kept ones. The shared expert's output
     /// enters scaled by the sigmoid of the row's product with the vector `shared_gate`.
     Softmax { shared_gate: String },
@@ -87,11 +90,11 @@ impl Router {
     }
 
     /// The f32 tensor the rule reads beside the router matrix.
-    pub(crate) fn side(&self) -> &str {
+    pub(crate) fn side(&self) -> Option<&str> {
         match self {
-            Self::Sigmoid { bias, .. } => bias,
-            Self::Softmax { shared_gate } => shared_gate,
-            Self::SoftmaxOnly => "",
+            Self::Sigmoid { bias, .. } => bias.as_deref(),
+            Self::Softmax { shared_gate } => Some(shared_gate),
+            Self::SoftmaxOnly => None,
         }
     }
 }
@@ -345,7 +348,7 @@ pub(crate) fn forward_on<D: Device>(
                 shape,
                 D::buffer_range(x_f32, 0, n * hidden * 4)?,
                 io.raw(&names.router)?,
-                io.raw(bias)?,
+                bias.as_deref().map(|b| io.raw(b)).transpose()?,
                 *rule,
                 D::buffer_range(&sc.logits, 0, n * d.experts * 4)?,
                 D::buffer_range(&sc.ids, 0, n * used * 4)?,
@@ -632,7 +635,7 @@ pub(super) fn run_router_cuda<'a>(
                 shape,
                 x_range,
                 io.raw(&names.router)?,
-                io.raw(bias)?,
+                bias.as_deref().map(|b| io.raw(b)).transpose()?,
                 *rule,
                 sc.logits.range(0, n * d.experts * 4)?,
                 ids_range,

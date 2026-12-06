@@ -245,6 +245,7 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
                             stem: stem.clone(),
                             gate: None,
                             norms: true,
+                            sinks: None,
                         },
                         slot,
                     }
@@ -299,7 +300,7 @@ mod tests {
         };
         assert_eq!(names.stacks[2], "blk.0.ffn_down_exps.weight");
         assert_eq!(names.shared[0], "blk.0.ffn_gate_shexp.weight");
-        assert_eq!(names.rule.side(), "blk.0.ffn_gate_inp_shexp.weight");
+        assert_eq!(names.rule.side(), Some("blk.0.ffn_gate_inp_shexp.weight"));
         assert_eq!(
             slots,
             SlotCount {

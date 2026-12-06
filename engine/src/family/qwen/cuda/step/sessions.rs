@@ -231,12 +231,19 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         stem: &str,
         gated: bool,
         norms: bool,
+        sinks: Option<&str>,
         slot: usize,
         n: usize,
     ) -> Result<(), EngError> {
         let step = self.0;
+        if !gated || sinks.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: batched multi-sequence decode requires rotary gated attention without sinks",
+                step.family
+            )));
+        }
         let io = step.io(false);
-        let resolved = attend::resolve(&io.map(), stem, step.attn_dims, gated, norms)?;
+        let resolved = attend::resolve(&io.map(), stem, step.attn_dims, gated, norms, sinks)?;
         let core = &step.rows.core;
         let (hq, hkv, hd) = (resolved.heads, resolved.kv_heads, resolved.head_dim);
         let (q_rows, kv_rows) = (
@@ -333,9 +340,17 @@ impl Visits for WindowWalk<'_, '_, '_> {
             Half::Mixer => match &self.layer(visit)?.mixer {
                 Mixer::Delta { names, slot } => self.mix_delta_multi(names, *slot, n),
                 Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { stem, gate, norms },
+                    scoring:
+                        attend::Scoring::Rotary {
+                            stem,
+                            gate,
+                            norms,
+                            sinks,
+                        },
                     slot,
-                } => self.mix_attend_multi(stem, gate.is_some(), *norms, *slot, n),
+                } => {
+                    self.mix_attend_multi(stem, gate.is_some(), *norms, sinks.as_deref(), *slot, n)
+                }
                 Mixer::Attend {
                     scoring: attend::Scoring::Sparse { .. },
                     ..
@@ -400,7 +415,13 @@ impl LoopStep<'_> {
                 Mixer::Delta { names, .. }
                     if matches!(names.rule, DeltaRuleNames::Heads { .. }) => {}
                 Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { .. },
+                    scoring:
+                        attend::Scoring::Rotary {
+                            gate: Some(_),
+                            norms: true,
+                            sinks: None,
+                            ..
+                        },
                     ..
                 } => {}
                 _ => {

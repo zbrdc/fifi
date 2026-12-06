@@ -215,15 +215,16 @@ pub(crate) fn attention_slots(visits: &[Visit], attention_layers: &[usize]) -> V
 
 /// How an attention layer scores its queries against cached keys and values.
 pub(crate) enum Scoring {
-    /// Gated full attention with rotary positions, reading the tensors of block `stem`. `gate`
-    /// is the output gate's tensor when the checkpoint keeps it apart from the query: a loader
-    /// then merges it into the query per head and it never becomes resident. `norms` says the
-    /// layer normalizes its query and key heads with learned weights; a layer without them
-    /// (MiniCPM5) turns the heads as they are.
+    /// Rotary (or NoPE when `rot_dims == 0`) attention over KV caches, reading block `stem`.
+    /// `gate` names a separate output gate tensor when present (merged into Q per head by the
+    /// loader); `None` when the checkpoint has no gate or already fuses it. `norms` says query and
+    /// key heads carry learned per-head RMSNorm weights. `sinks` names optional per-head raw
+    /// attention sink logits.
     Rotary {
         stem: String,
         gate: Option<String>,
         norms: bool,
+        sinks: Option<String>,
     },
     /// Low-rank latent attention: one cached latent row per position.
     #[cfg(feature = "native-cuda")]
@@ -253,8 +254,14 @@ impl Scoring {
     /// none here.
     pub(crate) fn tensors(&self) -> Vec<String> {
         match self {
-            Self::Rotary { stem, gate, norms } => attend::tensors(stem, *norms)
+            Self::Rotary {
+                stem,
+                gate,
+                norms,
+                sinks,
+            } => attend::tensors(stem, *norms)
                 .chain(gate.iter().cloned())
+                .chain(sinks.iter().cloned())
                 .collect(),
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
@@ -409,7 +416,9 @@ impl Layer {
             Forward::Routed(routed) => {
                 names.push(routed.router.clone());
                 if routed.rule.has_shared() {
-                    names.push(routed.rule.side().to_owned());
+                    if let Some(side) = routed.rule.side() {
+                        names.push(side.to_owned());
+                    }
                     names.extend(routed.stacks.iter().chain(&routed.shared).cloned());
                 } else {
                     names.extend(routed.stacks.iter().cloned());
@@ -512,7 +521,9 @@ impl Layer {
             Forward::Routed(names) => {
                 map.raw(&names.router)?;
                 if names.rule.has_shared() {
-                    map.raw(names.rule.side())?;
+                    if let Some(side) = names.rule.side() {
+                        map.raw(side)?;
+                    }
                     names
                         .shared
                         .iter()
@@ -597,7 +608,9 @@ impl Layer {
             Forward::Routed(names) => {
                 map.raw(&names.router)?;
                 if names.rule.has_shared() {
-                    map.raw(names.rule.side())?;
+                    if let Some(side) = names.rule.side() {
+                        map.raw(side)?;
+                    }
                     names
                         .stacks
                         .iter()
@@ -1071,12 +1084,25 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary { stem, gate, norms } => {
+                    attend::Scoring::Rotary {
+                        stem,
+                        gate,
+                        norms,
+                        sinks,
+                    } => {
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved =
-                            attend::resolve(&io.map(), stem, dims, gate.is_some(), *norms)?;
+                        let resolved = attend::resolve(
+                            &io.map(),
+                            stem,
+                            dims,
+                            gate.is_some(),
+                            *norms,
+                            sinks.as_deref(),
+                        )?;
                         let mut cache = m.state().cache(*slot)?;
-                        cache.window = m.attend_window(*slot);
+                        if let Some(window) = m.attend_window(*slot) {
+                            cache.window = Some(window);
+                        }
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
                     }
                     attend::Scoring::Latent(names) => {
@@ -1086,21 +1112,35 @@ impl<M: Model> Visits for Walk<'_, M> {
                     attend::Scoring::QkNorm { .. } => m.qknorm(visit, *slot, n, p0)?,
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
                     attend::Scoring::Sparse { attend, indexer } => {
-                        let attend::Scoring::Rotary { stem, gate, norms } = attend.as_ref() else {
+                        let attend::Scoring::Rotary {
+                            stem,
+                            gate,
+                            norms,
+                            sinks,
+                        } = attend.as_ref()
+                        else {
                             return Err(EngError::BadRequest(format!(
                                 "{}: visit {visit} scores by an indexer over a read the step does not run",
                                 m.family()
                             )));
                         };
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved =
-                            attend::resolve(&io.map(), stem, dims, gate.is_some(), *norms)?;
+                        let resolved = attend::resolve(
+                            &io.map(),
+                            stem,
+                            dims,
+                            gate.is_some(),
+                            *norms,
+                            sinks.as_deref(),
+                        )?;
                         let indexer_dims =
                             super::indexer::IndexerDims::of(&indexer.geometry, dims)?;
                         let resolved_indexer =
                             attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
                         let mut cache = m.state().cache(*slot)?;
-                        cache.window = m.attend_window(*slot);
+                        if let Some(window) = m.attend_window(*slot) {
+                            cache.window = Some(window);
+                        }
                         let keys = m.state().indexer_cache(*slot)?;
                         attend::sparse_geometry_ok(dims, indexer_dims, Some(cache.rows))?;
                         attend::mix_sparse(
@@ -1322,12 +1362,25 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     delta::mix(&io, &resolved, &rows, state, n, p0)?;
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary { stem, gate, norms } => {
+                    attend::Scoring::Rotary {
+                        stem,
+                        gate,
+                        norms,
+                        sinks,
+                    } => {
                         let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved =
-                            attend::resolve_on(&io.map(), stem, dims, gate.is_some(), *norms)?;
+                        let resolved = attend::resolve_on(
+                            &io.map(),
+                            stem,
+                            dims,
+                            gate.is_some(),
+                            *norms,
+                            sinks.as_deref(),
+                        )?;
                         let mut cache = m.state().cache_for::<D>(*slot)?;
-                        cache.window = m.attend_window(*slot);
+                        if let Some(window) = m.attend_window(*slot) {
+                            cache.window = Some(window);
+                        }
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
                     }
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
@@ -1614,6 +1667,7 @@ mod dense_tensor_tests {
                 stem: "blk.3".to_owned(),
                 gate: None,
                 norms: true,
+                sinks: None,
             },
             slot: 0,
         };
@@ -1732,6 +1786,7 @@ mod gate_fuse_tests {
             stem: "blk.3".into(),
             gate: Some(gate.clone()),
             norms: true,
+            sinks: None,
         };
         assert_eq!(gated.tensors().last(), Some(&gate));
         assert_eq!(
@@ -1746,6 +1801,7 @@ mod gate_fuse_tests {
             stem: "blk.3".into(),
             gate: None,
             norms: true,
+            sinks: None,
         };
         assert!(ungated.fuses(128).is_empty());
         assert_eq!(

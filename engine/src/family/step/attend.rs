@@ -38,9 +38,15 @@ impl Scoring {
                 "{}: an attention layer needs the attention widths",
                 map.family
             ))),
-            (Self::Rotary { stem, gate, norms }, Some(dims)) => {
-                resolve(map, stem, dims, gate.is_some(), *norms).map(|_| ())
-            }
+            (
+                Self::Rotary {
+                    stem,
+                    gate,
+                    norms,
+                    sinks,
+                },
+                Some(dims),
+            ) => resolve(map, stem, dims, gate.is_some(), *norms, sinks.as_deref()).map(|_| ()),
             // The widths differ per layer kind, so the layer resolves its tensors by name and
             // its step checks them when it runs.
             (
@@ -80,9 +86,21 @@ impl Scoring {
                     // The kernels read each head's gate out of a query row of
                     // `2 * heads * head_dim` values; refusing a checkpoint that lacks it here
                     // stops the load rather than the first token.
-                    if let Self::Rotary { stem, gate, norms } = attend.as_ref() {
-                        let resolved =
-                            resolve_on::<DefaultDevice>(map, stem, dims, gate.is_some(), *norms)?;
+                    if let Self::Rotary {
+                        stem,
+                        gate,
+                        norms,
+                        sinks,
+                    } = attend.as_ref()
+                    {
+                        let resolved = resolve_on::<DefaultDevice>(
+                            map,
+                            stem,
+                            dims,
+                            gate.is_some(),
+                            *norms,
+                            sinks.as_deref(),
+                        )?;
                         sparse_query_rows_ok(
                             DefaultDevice::weight_rows(resolved.q),
                             dims.heads,
@@ -105,9 +123,15 @@ impl Scoring {
         dims: Option<Dims>,
     ) -> Result<(), EngError> {
         match (self, dims) {
-            (Self::Rotary { stem, gate, norms }, Some(dims)) => {
-                resolve_on(map, stem, dims, gate.is_some(), *norms).map(|_| ())
-            }
+            (
+                Self::Rotary {
+                    stem,
+                    gate,
+                    norms,
+                    sinks,
+                },
+                Some(dims),
+            ) => resolve_on(map, stem, dims, gate.is_some(), *norms, sinks.as_deref()).map(|_| ()),
             (Self::Rotary { .. }, None) => Err(EngError::BadRequest(format!(
                 "{}: an attention layer needs the attention widths",
                 map.family
@@ -401,6 +425,8 @@ pub(crate) struct Attend<'a, D: Device = DefaultDevice> {
     /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
     /// heads are not normalized.
     pub(crate) norms: Option<(D::Range<'a>, D::Range<'a>)>,
+    /// Optional raw per-query-head softmax sink logits (`f32 [heads]`), unscaled.
+    pub(crate) sinks: Option<D::Range<'a>>,
     pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_dim: usize,
@@ -528,20 +554,23 @@ pub(crate) fn resolve<'a>(
     dims: Dims,
     gated: bool,
     norms: bool,
+    sinks: Option<&str>,
 ) -> Result<Attend<'a, DefaultDevice>, EngError> {
-    resolve_on::<DefaultDevice>(map, stem, dims, gated, norms)
+    resolve_on::<DefaultDevice>(map, stem, dims, gated, norms, sinks)
 }
 
 /// The layer of block `stem` over the tensors of `map` on device `D`, under the names a GGUF
 /// gives them. `gated` says the query arrives fused with its gate, as the loader makes it for a
 /// checkpoint that keeps the gate apart. `norms` says the layer normalizes its query and key
-/// heads with learned weights; without them the prep turns the heads as they are.
+/// heads with learned weights; without them the prep turns the heads as they are. `sinks` names
+/// optional raw per-query-head attention sink logits.
 pub(crate) fn resolve_on<'a, D: Device>(
     map: &Map<'a, D>,
     stem: &str,
     dims: Dims,
     gated: bool,
     norms: bool,
+    sinks: Option<&str>,
 ) -> Result<Attend<'a, D>, EngError> {
     let native = |name: &str| map.native(&format!("{stem}.{name}.weight"));
     let raw = |name: &str| map.raw(&format!("{stem}.{name}.weight"));
@@ -555,6 +584,7 @@ pub(crate) fn resolve_on<'a, D: Device>(
             dims.heads
         )));
     }
+    let sinks = sinks.map(|name| map.raw(name)).transpose()?;
     Ok(Attend {
         q: native("attn_q")?,
         k: native("attn_k")?,
@@ -565,6 +595,7 @@ pub(crate) fn resolve_on<'a, D: Device>(
         } else {
             None
         },
+        sinks,
         heads: dims.heads,
         kv_heads: dims.kv_heads,
         head_dim: dims.head_dim,
@@ -1031,13 +1062,15 @@ impl<D: Device> Clone for AttendRows<'_, D> {
 
 impl<D: Device> Copy for AttendRows<'_, D> {}
 
-/// The key and value planes of one visit, `rows` rows deep, with optional sliding window.
+/// The key and value planes of one visit, `rows` rows deep, with optional sliding window and
+/// ring capacity (`ring > 0` stores position `p` at `p % ring`; `ring == 0` is linear).
 pub(crate) struct Cache<'a, D: Device = DefaultDevice> {
     pub(crate) slot: usize,
     pub(crate) k: &'a D::Buffer,
     pub(crate) v: &'a D::Buffer,
     pub(crate) rows: usize,
     pub(crate) window: Option<usize>,
+    pub(crate) ring: usize,
 }
 
 impl<D: Device> Clone for Cache<'_, D> {
@@ -1109,7 +1142,14 @@ pub(crate) fn mix<D: Device>(
         )),
         None => None,
     };
-    let inv_freq = floats::<D>(rows.inv_freq, layer.rot_dims / 2)?;
+    let inv_freq = (layer.rot_dims > 0)
+        .then(|| floats::<D>(rows.inv_freq, layer.rot_dims / 2))
+        .transpose()?;
+    let sinks = layer
+        .sinks
+        .map(|s| D::range_slice(s, 0, hq * F32))
+        .transpose()?;
+    let has_gate = q_rows == 2 * hq * hd;
     let (query, attended) = (
         floats::<D>(rows.query, n * width)?,
         floats::<D>(attended_f32, n * width)?,
@@ -1122,9 +1162,11 @@ pub(crate) fn mix<D: Device>(
         ld,
         n,
         at,
+        has_gate,
         proj,
         norms,
         inv_freq,
+        sinks,
         query,
         rows.part,
         attended,
@@ -1264,6 +1306,7 @@ mod tests {
             stem: "blk.3".into(),
             gate: None,
             norms: true,
+            sinks: None,
         };
         assert_eq!(
             rotary.tensors(),
@@ -1280,6 +1323,7 @@ mod tests {
             stem: "blk.3".into(),
             gate: None,
             norms: false,
+            sinks: None,
         };
         assert_eq!(
             plain.tensors(),
@@ -1312,6 +1356,7 @@ mod tests {
             stem: "blk.3".into(),
             gate: None,
             norms: true,
+            sinks: None,
         };
         assert!(Scoring::check_sparse_inner(&rotary).is_ok());
         let error = Scoring::check_sparse_inner(&Scoring::Relative).unwrap_err();
@@ -1666,6 +1711,7 @@ mod tests {
                     k: &self.wk,
                     v: &self.wv,
                     o: &self.wo,
+                    sinks: None,
                     norms: Some((
                         self.q_norm.range(0, HD * F32)?,
                         self.k_norm.range(0, HD * F32)?,
@@ -1757,6 +1803,7 @@ mod tests {
                         v,
                         rows: CACHE_ROWS,
                         window: None,
+                        ring: 0,
                     },
                     n,
                     At::Chunk { p0, sm_count },
@@ -1803,6 +1850,7 @@ mod tests {
                             v,
                             rows: CACHE_ROWS,
                             window: None,
+                            ring: 0,
                         },
                         1,
                         At::Row {
@@ -2064,6 +2112,7 @@ mod tests {
                     k: &self.wk,
                     v: &self.wv,
                     o: &self.wo,
+                    sinks: None,
                     norms: Some((
                         self.q_norm.range(0, HD * F32).unwrap(),
                         self.k_norm.range(0, HD * F32).unwrap(),
@@ -2273,6 +2322,7 @@ mod tests {
                         v: &v,
                         rows,
                         window: None,
+                        ring: 0,
                     },
                     rows,
                     None,
@@ -2290,6 +2340,7 @@ mod tests {
                         v: &v2,
                         rows,
                         window: None,
+                        ring: 0,
                     },
                     rows,
                     Some(Sparse::dims()),
@@ -2323,6 +2374,7 @@ mod tests {
                     v: &v,
                     rows,
                     window: None,
+                    ring: 0,
                 },
                 rows,
                 Some(dims),
@@ -2364,6 +2416,7 @@ mod tests {
                         v: &v,
                         rows,
                         window: None,
+                        ring: 0,
                     },
                     rows,
                     None,
@@ -2385,6 +2438,7 @@ mod tests {
                         v: &v2,
                         rows,
                         window: None,
+                        ring: 0,
                     },
                     rows,
                     Some(one_block),

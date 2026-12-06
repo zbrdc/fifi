@@ -7332,6 +7332,7 @@ mod tests {
                         norms: true,
                         stem: format!("blk.{l}."),
                         gate: None,
+                        sinks: None,
                     },
                     slot: 0,
                 },

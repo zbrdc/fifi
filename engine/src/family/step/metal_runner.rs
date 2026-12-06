@@ -12,7 +12,7 @@ use super::attend::{self, At, AttendRows};
 use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
-use super::layout::{PositionEncoding, RecurrentKind, StepStateLayout};
+use super::layout::{AttentionSpec, PositionEncoding, RecurrentKind, StepStateLayout};
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
@@ -22,6 +22,7 @@ use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk;
 use crate::EngError;
+use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::qwen::recipe as qwen_recipe;
 use crate::family::session::{Kept, TokenStepper};
@@ -70,7 +71,9 @@ pub(crate) struct MetalStepRunner {
     attn_slot_window: Vec<Option<usize>>,
     attn_slot_swa: Vec<bool>,
     moe: Option<(moe::Dims, moe::Scratch<MetalBuffer>)>,
-    shared_ffn: Option<(usize, MetalBuffer, MetalBuffer, MetalBuffer)>,
+    dense_ff: Option<usize>,
+    shared_ff: Option<usize>,
+    ffn_scratch: Option<(MetalBuffer, MetalBuffer, MetalBuffer)>,
     core: Core<MetalBuffer>,
     state: State<MetalBuffer>,
     attn_query: MetalBuffer,
@@ -168,7 +171,7 @@ impl MetalStepRunner {
                 fixup: 4,
             },
         )?;
-        let (moe, shared_ffn) = match model.experts {
+        let (moe, shared_ff, ffn_scratch) = match model.experts {
             Some((experts, used)) => {
                 let dims = moe::Dims {
                     hidden: s.hidden,
@@ -205,10 +208,11 @@ impl MetalStepRunner {
                 let shared_act_q8 = ctx.allocate(q8(shared_inner, max_chunk))?;
                 (
                     Some((dims, scratch)),
-                    Some((shared_inner, shared_gate_up, shared_act, shared_act_q8)),
+                    Some(shared_inner),
+                    Some((shared_gate_up, shared_act, shared_act_q8)),
                 )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let attn_query = ctx.allocate(max_chunk * attn_dims.heads * attn_dims.head_dim * 4)?;
         let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
@@ -295,7 +299,9 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
-            shared_ffn,
+            dense_ff: None,
+            shared_ff,
+            ffn_scratch,
             core,
             state,
             attn_query,
@@ -328,6 +334,188 @@ impl MetalStepRunner {
             .dequantize_row(runner.family, "token_embd.weight", 0)?;
 
         Ok(runner)
+    }
+
+    /// Opens a Flint hybrid NoPE/SWA routed-MoE GGUF (`flint`) zero-copy on Metal through the
+    /// shared `Layer` recipe, mixed full/ring KV layout, optional sinks, and unbiased sigmoid MoE.
+    pub(crate) fn open_gguf_flint(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        if cache_rows == 0 || max_chunk == 0 {
+            return Err(EngError::BadRequest(format!(
+                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
+            )));
+        }
+        let ctx = MetalContext::new()?;
+        let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
+        let weights_bytes = ctx.live_bytes();
+        let spec = FlintGgufSpec::from_mapped_bytes(map.header(), map.file_bytes())?;
+        if cache_rows > spec.context.saturating_add(1) {
+            return Err(EngError::BadRequest(format!(
+                "{}: requested cache_rows {cache_rows} exceeds model context {} + 1",
+                FLINT_ARCH, spec.context
+            )));
+        }
+
+        let row_splits = if cache_rows > 65_536 { 64 } else { 32 };
+        let attn_slot_dims = spec.slot_dims(row_splits);
+        let attn_slot_window = spec.slot_windows();
+        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
+            EngError::Checkpoint(format!("{FLINT_ARCH}: block_count must be positive"))
+        })?;
+        let layers = spec.layers();
+
+        let mut weights = MetalWeights::from_map(map);
+        weights.fuse_gates(&ctx, &gate_fuses(&layers, spec.head_dim))?;
+        let alloc = Zeroed(OnMetal(&ctx));
+        let proj_w = spec.heads_q * spec.head_dim + 2 * spec.heads_kv * spec.head_dim;
+        let read_w = spec.heads_q * spec.head_dim;
+        let core = Core::new(
+            &alloc,
+            Widths {
+                rows: max_chunk,
+                hidden: spec.hidden,
+                streams: 1,
+                proj: proj_w,
+                conv: 1,
+                read: read_w,
+                product: 0,
+                vocab: spec.vocab,
+                fixup: 4,
+            },
+        )?;
+
+        let moe_dims = moe::Dims {
+            hidden: spec.hidden,
+            inner: spec.expert_ff,
+            experts: spec.experts,
+            used: spec.experts_used,
+            gated_shared: false,
+        };
+        let moe_scratch = moe::Scratch::new(&alloc, moe_dims, max_chunk)?;
+        let max_ff = spec.dense_ff.max(spec.shared_ff);
+        let ffn_scratch = if max_ff > 0 {
+            Some((
+                ctx.allocate(max_chunk * 2 * max_ff * 4)?,
+                ctx.allocate(max_chunk * max_ff * 4)?,
+                ctx.allocate(q8(max_ff, max_chunk))?,
+            ))
+        } else {
+            None
+        };
+
+        let attn_query = ctx.allocate(max_chunk * spec.heads_q * spec.head_dim * 4)?;
+        let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
+        let rope_policy = YarnPolicy::unscaled(
+            FLINT_ARCH,
+            spec.rot_dims,
+            f64::from(spec.freq_base),
+            spec.context,
+        )?;
+        let inv_freq = ctx.upload(&f32_bytes(&rope_policy.inv_freqs_f32()))?;
+        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
+        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
+        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let slack = max_chunk.max(16);
+        let sliding_slots = spec.sliding_per_slot(slack)?;
+        let kv_shape = KvRowShape {
+            heads_kv: spec.heads_kv as u64,
+            head_dim: spec.head_dim as u64,
+        };
+        let mut layout_builder =
+            StepStateLayout::builder(cache_rows).position_encoding(spec.position_encoding());
+        for sw in sliding_slots {
+            layout_builder =
+                layout_builder.push_attention(AttentionSpec::uniform(KvFormat::F16, kv_shape, sw));
+        }
+        let state_layout = layout_builder.finalize()?;
+        let kv_bytes = state_layout.kv_slab_bytes();
+        super::metal_serve::check_metal_working_set_admission(
+            FLINT_ARCH,
+            weights_bytes,
+            kv_bytes,
+            scratch_bytes,
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
+        let state = State::from_layout(&alloc, &state_layout)?;
+
+        let frame = MetalFrame::new(ctx.frame());
+        let runner = Self {
+            ctx,
+            frame,
+            weights,
+            layers,
+            delta_dims: None,
+            attn_dims: Some(attn_dims),
+            attn_slot_dims,
+            attn_slot_window,
+            attn_slot_swa: spec.is_swa,
+            moe: Some((moe_dims, moe_scratch)),
+            dense_ff: (spec.leading_dense > 0).then_some(spec.dense_ff),
+            shared_ff: (spec.shared_ff > 0).then_some(spec.shared_ff),
+            ffn_scratch,
+            core,
+            state,
+            attn_query,
+            attn_part,
+            inv_freq,
+            inv_freq_swa: None,
+            pos_buf,
+            kv_len_buf,
+            attn_status,
+            hidden: spec.hidden,
+            vocab: spec.vocab,
+            eps: spec.eps,
+            max_chunk,
+            cache_rows,
+            family: FLINT_ARCH,
+        };
+
+        let map_view = runner.io(false).map();
+        for (slot, layer) in runner.layers.iter().enumerate() {
+            layer.check_with(&map_view, None, runner.attn_slot_dims.get(slot).copied())?;
+        }
+        let _ = map_view.native("output.weight")?;
+        let _ = map_view.raw("output_norm.weight")?;
+        let _ = runner
+            .weights
+            .dequantize_row(runner.family, "token_embd.weight", 0)?;
+
+        Ok(runner)
+    }
+
+    fn make_ffn_scratch(
+        &self,
+        inner: usize,
+        n: usize,
+        role: &str,
+    ) -> Result<ffn::Scratch<'_, Metal>, EngError> {
+        let Some((gate_up, act, act_q8)) = &self.ffn_scratch else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no {role} scratch configured",
+                self.family
+            )));
+        };
+        let ld = 2 * inner;
+        let dst = gate_up.range(0, n * ld * 4)?;
+        Ok(ffn::Scratch {
+            gate: Out {
+                dst,
+                ld,
+                col_off: 0,
+            },
+            up: Out {
+                dst,
+                ld,
+                col_off: inner,
+            },
+            act: Rows::both(act_q8, act),
+        })
     }
 
     /// Opens a Mellum 2.1 routed-expert GGUF (`mellum`, e.g. Mellum2.1-12B-A2.5B-Thinking-Q8_0)
@@ -497,6 +685,7 @@ impl MetalStepRunner {
                         stem: stem.clone(),
                         gate: None,
                         norms: true,
+                        sinks: None,
                     },
                     slot: i,
                 },
@@ -608,7 +797,9 @@ impl MetalStepRunner {
             attn_slot_window,
             attn_slot_swa: is_swa,
             moe: Some((moe_dims, moe_scratch)),
-            shared_ffn: None,
+            dense_ff: None,
+            shared_ff: None,
+            ffn_scratch: None,
             core,
             state,
             attn_query,
@@ -1308,6 +1499,16 @@ impl Model<Metal> for MetalStepRunner {
         self.attn_slot_window.get(slot).copied().flatten()
     }
 
+    fn dense(&self, n: usize) -> Result<(Join, ffn::Scratch<'_, Metal>), EngError> {
+        let Some(inner) = self.dense_ff else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no dense FFN scratch configured",
+                self.family
+            )));
+        };
+        Ok((Join::Swiglu, self.make_ffn_scratch(inner, n, "dense FFN")?))
+    }
+
     fn routed_opt(
         &self,
         n: usize,
@@ -1325,26 +1526,10 @@ impl Model<Metal> for MetalStepRunner {
                 self.family
             )));
         };
-        let shared = match &self.shared_ffn {
-            Some((shared_inner, gate_up, act, act_q8)) => {
-                let ld = 2 * *shared_inner;
-                let dst = gate_up.range(0, n * ld * 4)?;
-                Some(ffn::Scratch {
-                    gate: Out {
-                        dst,
-                        ld,
-                        col_off: 0,
-                    },
-                    up: Out {
-                        dst,
-                        ld,
-                        col_off: *shared_inner,
-                    },
-                    act: Rows::both(act_q8, act),
-                })
-            }
-            None => None,
-        };
+        let shared = self
+            .shared_ff
+            .map(|inner| self.make_ffn_scratch(inner, n, "shared MoE FFN"))
+            .transpose()?;
         Ok(((*dims, Join::Swiglu), scratch, shared))
     }
 }

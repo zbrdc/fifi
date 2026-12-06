@@ -147,22 +147,27 @@ fn q8_rows(k: usize, rows: usize) -> Result<usize, EngError> {
 
 /// Allocates the scratch for a step of `shape` with prefill pieces of `piece_rows` rows; `nsm`
 /// is the device's SM count, `indexer` the sparse visits' scratch when the model has one.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_rows(
     ctx: &CudaContext,
     shape: &LoopShape,
+    dense_ff: usize,
+    shared_ff: usize,
+    has_gate: bool,
     nsm: usize,
     q8_kv: bool,
     piece_rows: usize,
     indexer: Option<IndexerScratch>,
 ) -> Result<Rows, EngError> {
-    let (h, ff) = (shape.hidden, shape.feed_forward);
+    let h = shape.hidden;
+    let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
     let value_width = shape.delta_value_heads * shape.delta_value_dim;
     let q_width = shape.heads_q * shape.head_dim;
     // A sparse visit projects the indexer's query and key rows beside q|gate, k and v, in the
     // same strided row: the row holds the read's columns when the model scores by an indexer.
     let idx_cols = indexer.map_or(0, |i| i.heads * i.dim + i.dim);
-    let proj_width =
-        (qkvz_row(shape) + 2 * shape.delta_value_heads).max(attn_row(shape) + idx_cols);
+    let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads)
+        .max(attn_row_for(shape, has_gate) + idx_cols);
     if piece_rows.checked_mul(h).is_none_or(|n| n > ROW_ADD_MAX) {
         return Err(EngError::BadRequest(
             "the Loop shape's hidden breaks row_add's one-launch limit over a prefill chunk"
@@ -171,7 +176,7 @@ pub(super) fn open_rows(
     }
     let a = OnDevice(ctx);
     let floats = |width: usize| a.zeroed(piece_rows * width * F32);
-    let (cd, vw, qw) = (shape.conv_dim(), value_width, q_width);
+    let (cd, vw, qw) = (shape.conv_dim().max(1), value_width.max(1), q_width);
     let w = [piece_rows, h, ff, proj_width, cd, vw, qw, shape.vocab];
     let (core, q8a, q8f) = crate::family::step::dormant_exec::open_step_core_and_acts(ctx, w, nsm)?;
     Ok(Rows {
@@ -342,6 +347,22 @@ impl LoopStep<'_> {
     pub(super) fn io(&self, exact: bool) -> StepIo<'_> {
         Model::io(self, exact)
     }
+
+    fn ffn_scratch(&self, n: usize, ff: usize) -> Result<(ffn::Join, ffn::Scratch<'_>), EngError> {
+        let gu = floats(&self.rows.gu, 0, n * 2 * ff)?;
+        let half = |col_off| StepOut {
+            dst: gu,
+            ld: 2 * ff,
+            col_off,
+        };
+        let scratch = ffn::Scratch {
+            gate: half(0),
+            up: half(ff),
+            // The matvec route reads these q8_1 rows; the batched route reads the f32 rows.
+            act: StepRows::both(&self.rows.q8f, &self.rows.act),
+        };
+        Ok((ffn::Join::Swiglu, scratch))
+    }
 }
 
 impl Model for LoopStep<'_> {
@@ -467,6 +488,15 @@ impl Model for LoopStep<'_> {
         n: usize,
         p0: usize,
     ) -> Result<(attend::Dims, attend::AttendRows<'_>, attend::At<'_>), EngError> {
+        self.attend_slot(0, n, p0)
+    }
+
+    fn attend_slot(
+        &self,
+        slot: usize,
+        n: usize,
+        p0: usize,
+    ) -> Result<(attend::Dims, attend::AttendRows<'_>, attend::At<'_>), EngError> {
         let rows = &self.rows;
         let at = if self.at_step_position(n) {
             attend::At::Row {
@@ -480,16 +510,17 @@ impl Model for LoopStep<'_> {
                 sm_count: rows.nsm,
             }
         };
+        let dims = self
+            .attn_slot_dims
+            .get(slot)
+            .copied()
+            .unwrap_or(self.attn_dims);
         let scales_offset = if self.q8_kv {
             self.state
-                .visit_spec(0)
+                .visit_spec(slot)
                 .map(|spec| spec.k_scales_offset)
                 .unwrap_or_else(|_| {
-                    attend::plane_scales_offset(
-                        self.cache_rows,
-                        self.shape.heads_kv,
-                        self.shape.head_dim,
-                    )
+                    attend::plane_scales_offset(self.cache_rows, dims.kv_heads, dims.head_dim)
                 })
         } else {
             0
@@ -519,28 +550,19 @@ impl Model for LoopStep<'_> {
                     dormant: self.dormant.as_deref().map(|exec| (exec, p0)),
                 }),
         };
-        Ok((self.attn_dims, attend_rows, at))
+        Ok((dims, attend_rows, at))
+    }
+
+    fn attend_window(&self, slot: usize) -> Option<usize> {
+        self.attn_slot_window.get(slot).copied().flatten()
     }
 
     /// The gate and up rows share one strided row for the swiglu.
     fn dense(&self, n: usize) -> Result<(ffn::Join, ffn::Scratch<'_>), EngError> {
-        let ff = self.shape.feed_forward;
-        let gu = floats(&self.rows.gu, 0, n * 2 * ff)?;
-        let half = |col_off| StepOut {
-            dst: gu,
-            ld: 2 * ff,
-            col_off,
-        };
-        let scratch = ffn::Scratch {
-            gate: half(0),
-            up: half(ff),
-            // The matvec route reads these q8_1 rows; the batched route reads the f32 rows.
-            act: StepRows::both(&self.rows.q8f, &self.rows.act),
-        };
-        Ok((ffn::Join::Swiglu, scratch))
+        self.ffn_scratch(n, self.dense_ff)
     }
 
-    /// The shared expert works in the rows of the dense feed-forward.
+    /// The shared expert works in its own `shared_ff` width inside the shared FFN scratch.
     fn routed(
         &self,
         n: usize,
@@ -551,7 +573,7 @@ impl Model for LoopStep<'_> {
                 self.family
             )));
         };
-        let (join, shared) = self.dense(n)?;
+        let (join, shared) = self.ffn_scratch(n, self.shared_ff)?;
         Ok(((*dims, join), scratch, shared))
     }
 

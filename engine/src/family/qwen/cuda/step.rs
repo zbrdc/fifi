@@ -34,9 +34,9 @@ use crate::family::session::Kept;
 use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
-use crate::family::step::recipe::Layer;
 #[cfg(test)]
-use crate::family::step::recipe::{Forward, Mixer};
+use crate::family::step::recipe::Forward;
+use crate::family::step::recipe::{Layer, Mixer};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
 use crate::family::step::spec_host::VerifySpecState;
@@ -50,17 +50,19 @@ use crate::kernels::cuda::resident::step_params::{
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
 
+use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::qwen::recipe::{Blocks, Model};
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
 use crate::family::step::dormant_exec::{
     DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
-    open_step_moe, open_step_state_and_dormant, plan_step_rows, step_pooled_session_reserve,
+    open_step_moe_gated, open_step_state_and_dormant, plan_step_rows, step_pooled_session_reserve,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
 use crate::family::step::moe;
+use crate::family::yarn_policy::YarnPolicy;
 
 mod prefill;
 mod sessions;
@@ -113,6 +115,10 @@ pub(crate) struct LoopStep<'a> {
     layers: Vec<Layer>,
     delta_dims: delta::Dims,
     attn_dims: attend::Dims,
+    attn_slot_dims: Vec<attend::Dims>,
+    attn_slot_window: Vec<Option<usize>>,
+    dense_ff: usize,
+    shared_ff: usize,
     head: &'a NativeWeight,
     output_norm: &'a DeviceBuffer,
     shape: LoopShape,
@@ -233,8 +239,18 @@ fn qkvz_row(shape: &LoopShape) -> usize {
         + 2 * shape.delta_value_heads * shape.delta_value_dim
 }
 
+fn attn_row_for(shape: &LoopShape, has_gate: bool) -> usize {
+    shape.heads_q * (1 + usize::from(has_gate)) * shape.head_dim
+        + 2 * shape.heads_kv * shape.head_dim
+}
+
+#[cfg(test)]
+#[expect(
+    dead_code,
+    reason = "used by Loop/prefill scratch sizing when attention carries output gates"
+)]
 fn attn_row(shape: &LoopShape) -> usize {
-    shape.heads_q * 2 * shape.head_dim + 2 * shape.heads_kv * shape.head_dim
+    attn_row_for(shape, true)
 }
 
 /// The looped model of the lineage: the visits of `plan` over dense blocks with fused delta
@@ -250,6 +266,143 @@ pub(crate) fn looped(shape: &LoopShape, plan: &LoopPlan, rope: &RopePlan) -> Mod
         },
         experts: None,
         rope: rope.clone(),
+    }
+}
+
+/// Shared model description consumed by [`LoopStep`] for both Qwen/SenseNova and Flint.
+pub(crate) struct StepSpec {
+    family: &'static str,
+    shape: LoopShape,
+    routing: Routing,
+    layers: Vec<Layer>,
+    experts: Option<(usize, usize)>,
+    gated_shared: bool,
+    dense_ff: usize,
+    shared_ff: usize,
+    has_gate: bool,
+    delta_dims: delta::Dims,
+    attn_dims: attend::Dims,
+    attn_slot_dims: Vec<attend::Dims>,
+    attn_slot_window: Vec<Option<usize>>,
+    inv_freq: Vec<f32>,
+    plan_spec: StepPlanSpec,
+}
+
+impl StepSpec {
+    fn from_qwen(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
+        let (shape, rope, family) = (&model.shape, &model.rope, model.family);
+        let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let row_splits = if q8_kv {
+            crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
+        } else {
+            MAX_SPLITS
+        };
+        let attn_dims = attend::Dims {
+            heads: shape.heads_q,
+            kv_heads: shape.heads_kv,
+            head_dim: shape.head_dim,
+            scale: ATTN_SCALE,
+            eps: shape.eps,
+            rot_dims: rope.dims,
+            freq_base: rope.freq_base,
+            row_splits,
+        };
+        let delta_dims = delta::Dims {
+            key_heads: shape.delta_key_heads,
+            key_dim: shape.delta_key_dim,
+            value_heads: shape.delta_value_heads,
+            value_dim: shape.delta_value_dim,
+            conv_kernel: shape.conv_kernel,
+            conv_dim: shape.conv_dim(),
+        };
+        let plan_spec = LoopStep::plan_spec(model)?;
+        Ok(Self {
+            family,
+            shape: *shape,
+            routing,
+            layers,
+            experts: model.experts,
+            gated_shared: true,
+            dense_ff: shape.feed_forward,
+            shared_ff: shape.feed_forward,
+            has_gate: true,
+            delta_dims,
+            attn_dims,
+            attn_slot_dims: Vec::new(),
+            attn_slot_window: Vec::new(),
+            inv_freq: yarn_inv_freq(rope),
+            plan_spec,
+        })
+    }
+
+    fn from_flint(
+        flint: &FlintGgufSpec,
+        sliding_slack: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        let shape = flint.to_loop_shape();
+        let layers = flint.layers();
+        let row_splits = if q8_kv {
+            crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
+        } else {
+            MAX_SPLITS
+        };
+        let attn_slot_dims = flint.slot_dims(row_splits);
+        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
+            EngError::Checkpoint(format!("{FLINT_ARCH}: block_count must be positive"))
+        })?;
+        let attn_slot_window = flint.slot_windows();
+        let delta_dims = delta::Dims {
+            key_heads: 0,
+            key_dim: 0,
+            value_heads: 0,
+            value_dim: 0,
+            conv_kernel: 1,
+            conv_dim: 0,
+        };
+        let rope_policy = YarnPolicy::unscaled(
+            FLINT_ARCH,
+            flint.rot_dims,
+            f64::from(flint.freq_base),
+            flint.context,
+        )?;
+        let sliding = flint.sliding_per_slot(sliding_slack)?;
+        let plan_spec = StepPlanSpec::from_parts(
+            FLINT_ARCH,
+            [0, 0, 0, flint.block_count],
+            [flint.heads_q, flint.heads_kv, flint.head_dim],
+            false,
+            (
+                flint.rot_dims,
+                [0, 0, 0, 0],
+                flint.freq_base,
+                1.0,
+                flint.context,
+            ),
+        )
+        .with_layers_of(&layers)?
+        .with_sliding_per_slot(sliding)?;
+        Ok(Self {
+            family: FLINT_ARCH,
+            shape,
+            routing: Routing {
+                pre_scale: 1.0,
+                iterations: 1,
+                fixed_identity: true,
+            },
+            layers,
+            experts: Some((flint.experts, flint.experts_used)),
+            gated_shared: false,
+            dense_ff: flint.dense_ff,
+            shared_ff: flint.shared_ff,
+            has_gate: false,
+            delta_dims,
+            attn_dims,
+            attn_slot_dims,
+            attn_slot_window,
+            inv_freq: rope_policy.inv_freqs_f32(),
+            plan_spec,
+        })
     }
 }
 
@@ -289,6 +442,26 @@ impl<'a> LoopStep<'a> {
             s.head_dim,
             Self::q8_kv_qualified(model),
         )
+    }
+
+    pub(crate) fn flint_kv_bytes_per_cell_for(
+        flint: &FlintGgufSpec,
+        sliding_slack: usize,
+    ) -> Result<u64, EngError> {
+        let q8 = attend::step_q8_kv_enabled_with_default(
+            flint.heads_q,
+            flint.heads_kv,
+            flint.head_dim,
+            false,
+        );
+        let full_slots = flint.is_swa.iter().filter(|&&swa| !swa).count();
+        let _ = sliding_slack;
+        let plane_cell_bytes = attend::plane_bytes(2, flint.heads_kv, flint.head_dim, q8)
+            .saturating_sub(attend::plane_bytes(1, flint.heads_kv, flint.head_dim, q8));
+        Ok((full_slots as u64)
+            .saturating_mul(2)
+            .saturating_mul(plane_cell_bytes as u64)
+            .max(1))
     }
 
     pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> Result<u64, EngError> {
@@ -378,15 +551,76 @@ impl<'a> LoopStep<'a> {
         expert_store: &mut Option<CompactedExpertStore>,
         prefill_rows: usize,
     ) -> Result<Self, EngError> {
+        let spec = Self::plan_spec(model)?;
+        Self::open_spec_planned(
+            ctx,
+            weights,
+            spec,
+            trained,
+            requested,
+            keep_free,
+            sessions,
+            exact_sessions,
+            expert_store,
+            prefill_rows,
+            |q8| StepSpec::from_qwen(model, routing, q8),
+        )
+    }
+
+    /// Opens a planned resident CUDA `LoopStep` for a Flint GGUF specification using the shared
+    /// mixed full/ring state planner and optional `CompactedExpertStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_flint_planned_with_experts(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        flint: &FlintGgufSpec,
+        trained: usize,
+        requested: Option<usize>,
+        keep_free: u64,
+        sessions: usize,
+        exact_sessions: bool,
+        expert_store: &mut Option<CompactedExpertStore>,
+        prefill_rows: usize,
+    ) -> Result<Self, EngError> {
+        let slack = prefill_rows.max(16);
+        let init = StepSpec::from_flint(flint, slack, false)?;
+        Self::open_spec_planned(
+            ctx,
+            weights,
+            init.plan_spec,
+            trained,
+            requested,
+            keep_free,
+            sessions,
+            exact_sessions,
+            expert_store,
+            prefill_rows,
+            |q8| StepSpec::from_flint(flint, slack, q8),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_spec_planned(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        plan_spec: StepPlanSpec,
+        trained: usize,
+        requested: Option<usize>,
+        keep_free: u64,
+        sessions: usize,
+        exact_sessions: bool,
+        expert_store: &mut Option<CompactedExpertStore>,
+        prefill_rows: usize,
+        build_spec: impl Fn(bool) -> Result<StepSpec, EngError>,
+    ) -> Result<Self, EngError> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
         let (_prog_active, plan_requested) =
             prog_kv::initial_request_for_progressive_kv(requested, max_ceiling)?;
         let floor = plan_requested.unwrap_or(trained).min(prefill_rows);
-        let spec = Self::plan_spec(model)?;
         let (rows, funded_sessions, q8, dormant) = plan_step_rows(
             &ctx,
-            &spec,
+            &plan_spec,
             trained,
             plan_requested,
             keep_free,
@@ -395,11 +629,11 @@ impl<'a> LoopStep<'a> {
             exact_sessions,
             |q8| {
                 let mut probe_none = None;
-                let probe = Self::open_model_with_config(
+                let desc = build_spec(q8)?;
+                let probe = Self::open_spec_with(
                     Rc::clone(&ctx),
                     weights,
-                    model,
-                    routing,
+                    desc,
                     1,
                     q8,
                     None,
@@ -413,11 +647,11 @@ impl<'a> LoopStep<'a> {
                 Ok((probe, supports_sessions))
             },
         )?;
-        let mut step = Self::open_model_with_config(
+        let desc = build_spec(q8)?;
+        let mut step = Self::open_spec_with(
             ctx,
             weights,
-            model,
-            routing,
+            desc,
             rows,
             q8,
             dormant,
@@ -586,6 +820,7 @@ impl<'a> LoopStep<'a> {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open_model_with_config(
         ctx: Rc<CudaContext>,
@@ -601,44 +836,67 @@ impl<'a> LoopStep<'a> {
         prefill_rows: usize,
         explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
     ) -> Result<Self, EngError> {
-        let (shape, rope, family) = (&model.shape, &model.rope, model.family);
+        let desc = StepSpec::from_qwen(model, routing, q8_kv)?;
+        Self::open_spec_with(
+            ctx,
+            weights,
+            desc,
+            cache_rows,
+            q8_kv,
+            dormant_cfg,
+            expert_store,
+            external_routed,
+            trained_ceiling_cells,
+            prefill_rows,
+            explicit_kv_transform,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_spec_with(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        desc: StepSpec,
+        cache_rows: usize,
+        q8_kv: bool,
+        dormant_cfg: Option<DormantExecConfig>,
+        expert_store: &mut Option<CompactedExpertStore>,
+        external_routed: bool,
+        trained_ceiling_cells: usize,
+        prefill_rows: usize,
+        explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
+    ) -> Result<Self, EngError> {
+        let StepSpec {
+            family,
+            shape,
+            routing,
+            layers,
+            experts,
+            gated_shared,
+            dense_ff,
+            shared_ff,
+            has_gate,
+            delta_dims,
+            attn_dims,
+            attn_slot_dims,
+            attn_slot_window,
+            inv_freq: inv_freq_host,
+            plan_spec: mut spec,
+        } = desc;
         let h = shape.hidden;
         let map = Map {
             family,
             weights,
             derived: None,
         };
-        let attn_dims = attend::Dims {
-            heads: shape.heads_q,
-            kv_heads: shape.heads_kv,
-            head_dim: shape.head_dim,
-            scale: ATTN_SCALE,
-            eps: shape.eps,
-            rot_dims: rope.dims,
-            freq_base: rope.freq_base,
-            row_splits: if q8_kv {
-                crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
-            } else {
-                MAX_SPLITS
-            },
-        };
-        let dims = delta::Dims {
-            key_heads: shape.delta_key_heads,
-            key_dim: shape.delta_key_dim,
-            value_heads: shape.delta_value_heads,
-            value_dim: shape.delta_value_dim,
-            conv_kernel: shape.conv_kernel,
-            conv_dim: shape.conv_dim(),
-        };
-        let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
         let nr = prefill_rows;
-        let moe = open_step_moe(&ctx, model.experts, h, shape.feed_forward, nr)?;
-        layers.iter().try_for_each(|layer| {
-            layer.check_with_external_routed(&map, dims, Some(attn_dims), external_routed)
-        })?;
-        let mut spec = Self::plan_spec(model)?;
+        let moe = open_step_moe_gated(&ctx, experts, h, shape.feed_forward, gated_shared, nr)?;
+        for (slot, layer) in layers.iter().enumerate() {
+            let slot_attn = attn_slot_dims.get(slot).copied().unwrap_or(attn_dims);
+            layer.check_with_external_routed(&map, delta_dims, Some(slot_attn), external_routed)?;
+        }
         let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
-            && !crate::kernels::cuda::device_is_integrated().unwrap_or(true);
+            && !crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
         let kv_transform = attend::resolve_step_kv_transform_for_open(
             explicit_kv_transform,
             discrete_ampere_or_newer,
@@ -652,7 +910,7 @@ impl<'a> LoopStep<'a> {
         if !kv_transform.is_none() {
             spec = spec.with_kv_transform(kv_transform);
         }
-        let (d, a, ff) = (dims, attn_dims, shape.feed_forward);
+        let (d, a, ff) = (delta_dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
         let (state, dormant) =
             open_step_state_and_dormant(&ctx, &spec, dg, cache_rows, q8_kv, dormant_cfg)?;
@@ -676,9 +934,23 @@ impl<'a> LoopStep<'a> {
         // and logs once for the served step.
         let moe_heat = match &moe {
             Some((moe_dims, _)) if routed_count > 0 && cache_rows > 1 => {
+                let full_attend_slots = if attn_slot_window.is_empty() {
+                    spec.attend_slots
+                } else {
+                    layers
+                        .iter()
+                        .filter(|layer| {
+                            matches!(
+                                layer.mixer,
+                                Mixer::Attend { slot, .. }
+                                    if attn_slot_window.get(slot).copied().flatten().is_none()
+                            )
+                        })
+                        .count()
+                };
                 let plane_cell_bytes = attend::plane_bytes(2, spec.heads_kv, spec.head_dim, q8_kv)
                     .saturating_sub(attend::plane_bytes(1, spec.heads_kv, spec.head_dim, q8_kv));
-                let kv_bytes_per_cell = (spec.attend_slots as u64)
+                let kv_bytes_per_cell = (full_attend_slots as u64)
                     .saturating_mul(2)
                     .saturating_mul(plane_cell_bytes as u64)
                     .max(1);
@@ -700,10 +972,13 @@ impl<'a> LoopStep<'a> {
         let output_norm = side(weights, family, "output_norm.weight")?;
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
-        let inv_freq = ctx.upload(&le_f32(&yarn_inv_freq(rope)))?;
+        let inv_freq = ctx.upload(&le_f32(&inv_freq_host))?;
         let rows = prefill::open_rows(
             &ctx,
-            shape,
+            &shape,
+            dense_ff,
+            shared_ff,
+            has_gate,
             ctx.sm_count() as usize,
             q8_kv,
             prefill_rows,
@@ -713,8 +988,12 @@ impl<'a> LoopStep<'a> {
         Ok(Self {
             stream,
             layers,
-            delta_dims: dims,
+            delta_dims,
             attn_dims,
+            attn_slot_dims,
+            attn_slot_window,
+            dense_ff,
+            shared_ff,
             head,
             output_norm,
             state,
@@ -728,7 +1007,7 @@ impl<'a> LoopStep<'a> {
             verify_spec: None,
             verify_window_active: Cell::new(false),
             rows,
-            shape: *shape,
+            shape,
             family,
             routing,
             moe,
@@ -1348,12 +1627,24 @@ impl<'a> LoopStep<'a> {
                     weights.extend(resolved.projections());
                 }
                 Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { stem, gate, norms },
+                    scoring:
+                        attend::Scoring::Rotary {
+                            stem,
+                            gate,
+                            norms,
+                            sinks,
+                        },
                     ..
                 } => {
-                    let resolved =
-                        attend::resolve(&map, stem, self.attn_dims, gate.is_some(), *norms)
-                            .expect("a layer");
+                    let resolved = attend::resolve(
+                        &map,
+                        stem,
+                        self.attn_dims,
+                        gate.is_some(),
+                        *norms,
+                        sinks.as_deref(),
+                    )
+                    .expect("a layer");
                     weights.extend(resolved.projections());
                 }
                 Mixer::Attend { .. } => {}

@@ -23,7 +23,7 @@ use crate::family::project::cuda::{CudaWeight, CudaWeights};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::attn_prefill::{
     AttnKvStorage, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CpfAttnGeometry,
-    CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, kv8_plane_view,
+    CpfAttnSplit, cpf_attn_launch_plan, kv8_plane_view,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
@@ -424,7 +424,7 @@ pub(crate) trait Device: Copy + 'static {
         shape: RouteShape,
         x: Self::Range<'_>,
         w: Self::Range<'_>,
-        bias: Self::Range<'_>,
+        bias: Option<Self::Range<'_>>,
         rule: moe::SigmoidRule,
         logits: Self::Range<'_>,
         ids: Self::Range<'_>,
@@ -660,9 +660,11 @@ pub(crate) trait Device: Copy + 'static {
         ld: usize,
         n: usize,
         at: attend::At<'_, Self>,
+        has_gate: bool,
         proj: Self::Range<'_>,
         norms: Option<(Self::Range<'_>, Self::Range<'_>)>,
-        inv_freq: Self::Range<'_>,
+        inv_freq: Option<Self::Range<'_>>,
+        sinks: Option<Self::Range<'_>>,
         query: Self::Range<'_>,
         part: &Self::Buffer,
         attended: Self::Range<'_>,
@@ -1781,13 +1783,32 @@ impl Device for Cuda {
         shape: RouteShape,
         x: DeviceRange<'_>,
         w: DeviceRange<'_>,
-        bias: DeviceRange<'_>,
+        bias: Option<DeviceRange<'_>>,
         rule: moe::SigmoidRule,
         logits: DeviceRange<'_>,
         ids: DeviceRange<'_>,
         weights: DeviceRange<'_>,
         status: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        let bias = match (bias, rule) {
+            (Some(bias), moe::SigmoidRule::Device) => {
+                Some(CudaRouterSigmoidBias::KernelRounded(bias))
+            }
+            (Some(bias), moe::SigmoidRule::Host { floor, scale }) => {
+                Some(CudaRouterSigmoidBias::HostRounded {
+                    values: bias,
+                    floor,
+                    scale,
+                })
+            }
+            (None, moe::SigmoidRule::Device) => None,
+            (None, moe::SigmoidRule::Host { .. }) => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: host-rounded sigmoid routing requires a router bias tensor",
+                    io.family
+                )));
+            }
+        };
         let shape = CudaRouterShape {
             m: shape.m,
             hidden: shape.hidden,
@@ -1811,14 +1832,7 @@ impl Device for Cuda {
                 ids,
                 weights,
                 status,
-                bias: Some(match rule {
-                    moe::SigmoidRule::Device => CudaRouterSigmoidBias::KernelRounded(bias),
-                    moe::SigmoidRule::Host { floor, scale } => CudaRouterSigmoidBias::HostRounded {
-                        values: bias,
-                        floor,
-                        scale,
-                    },
-                }),
+                bias,
             },
         )
     }
@@ -2318,9 +2332,11 @@ impl Device for Cuda {
         ld: usize,
         n: usize,
         at: attend::At<'_, Cuda>,
+        has_gate: bool,
         proj: DeviceRange<'_>,
         norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
-        inv_freq: DeviceRange<'_>,
+        inv_freq: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
         query: DeviceRange<'_>,
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
@@ -2331,7 +2347,30 @@ impl Device for Cuda {
             eps: dims.eps,
             rope_base: dims.freq_base,
         };
-        let inv_freq = Some(inv_freq);
+        let slot = if cache.ring > 0 {
+            CudaSlotMode::Ring(u32::try_from(cache.ring).map_err(|_| {
+                EngError::BadRequest(format!(
+                    "{}: ring {} exceeds u32::MAX",
+                    io.family, cache.ring
+                ))
+            })?)
+        } else {
+            CudaSlotMode::Position
+        };
+        let span = match cache.window {
+            Some(w) if w > 0 => CudaAttnSpan {
+                window: i64::try_from(w).map_err(|_| {
+                    EngError::BadRequest(format!("{}: window {w} overflows i64", io.family))
+                })?,
+                ring: i64::try_from(cache.ring).map_err(|_| {
+                    EngError::BadRequest(format!(
+                        "{}: ring {} overflows i64",
+                        io.family, cache.ring
+                    ))
+                })?,
+            },
+            _ => CudaAttnSpan::FULL,
+        };
         match at {
             attend::At::Row {
                 pos,
@@ -2346,9 +2385,36 @@ impl Device for Cuda {
                         )));
                     }
                     if let Some((exec, p0)) = q8_cfg.dormant {
+                        if !has_gate || sinks.is_some() || cache.ring > 0 || cache.window.is_some()
+                        {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: dormant Q8 attention requires rotary gated linear caches without sinks",
+                                io.family
+                            )));
+                        }
+                        let Some(inv_freq) = inv_freq else {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: dormant Q8 attention requires RoPE frequencies",
+                                io.family
+                            )));
+                        };
                         return exec.rotary_row(
-                            io, dims, cache, q8_cfg, ld, n, p0, proj, norms, inv_freq, query, part,
-                            attended, pos, kv_len, status,
+                            io,
+                            dims,
+                            cache,
+                            q8_cfg,
+                            ld,
+                            n,
+                            p0,
+                            proj,
+                            norms,
+                            Some(inv_freq),
+                            query,
+                            part,
+                            attended,
+                            pos,
+                            kv_len,
+                            status,
                         );
                     }
                     let code_bytes = cache_rows * hkv * hd;
@@ -2368,8 +2434,8 @@ impl Device for Cuda {
                                 n_kv_head: hkv,
                                 head_dim: hd,
                                 n_rot: dims.rot_dims,
-                                has_gate: true,
-                                slot: CudaSlotMode::Position,
+                                has_gate,
+                                slot,
                                 rows: cache_rows,
                                 ld,
                             },
@@ -2436,11 +2502,11 @@ impl Device for Cuda {
                             cells: cache_rows,
                             ld,
                         },
-                        span: CudaAttnSpan::FULL,
+                        span,
                         split,
                         scale: dims.scale,
                         q: query,
-                        proj: Some(proj),
+                        proj: has_gate.then_some(proj),
                         k_codes,
                         k_scales,
                         v_codes,
@@ -2449,14 +2515,23 @@ impl Device for Cuda {
                         part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, dims.row_splits)?)?,
                         out: attended,
                     };
-                    if tx.is_none() {
-                        return io.ctx.attn_decode_q8(io.stream, call);
+                    if !tx.is_none() {
+                        if sinks.is_some() {
+                            return Err(EngError::Unsupported(
+                                "Hadamard Int8 KV decode with attention sinks is not supported"
+                                    .to_owned(),
+                            ));
+                        }
+                        return io.ctx.attn_decode_q8_hadamard(
+                            io.stream,
+                            call,
+                            tx.layer_seed(cache.slot),
+                        );
                     }
-                    return io.ctx.attn_decode_q8_hadamard(
-                        io.stream,
-                        call,
-                        tx.layer_seed(cache.slot),
-                    );
+                    return match sinks {
+                        Some(sinks) => io.ctx.attn_decode_q8_sinks(io.stream, call, sinks),
+                        None => io.ctx.attn_decode_q8(io.stream, call),
+                    };
                 }
                 let (k_cache, v_cache) = (
                     cache.k.range(0, cache.k.bytes())?,
@@ -2471,8 +2546,8 @@ impl Device for Cuda {
                             n_kv_head: hkv,
                             head_dim: hd,
                             n_rot: dims.rot_dims,
-                            has_gate: true,
-                            slot: CudaSlotMode::Position,
+                            has_gate,
+                            slot,
                             rows: cache_rows,
                             ld,
                         },
@@ -2494,30 +2569,39 @@ impl Device for Cuda {
                     min_keys: AttnSplit::STAGE1.min_keys,
                 };
                 match hq / hkv {
-                    4 if hd == 256 => io.ctx.attn_decode_loop(
-                        io.stream,
-                        AttnDecodeLoopCall {
-                            shape: AttnLoopShape {
-                                m: n,
-                                n_head: hq,
-                                n_kv_head: hkv,
-                                cache_rows,
-                                ld,
+                    4 if hd == 256 => {
+                        if !has_gate || sinks.is_some() || cache.ring > 0 || cache.window.is_some()
+                        {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: attn_decode_loop requires gated linear caches without sinks or sliding window",
+                                io.family
+                            )));
+                        }
+                        io.ctx.attn_decode_loop(
+                            io.stream,
+                            AttnDecodeLoopCall {
+                                shape: AttnLoopShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    cache_rows,
+                                    ld,
+                                },
+                                split,
+                                scale: dims.scale,
+                                q: query,
+                                proj: Some(proj),
+                                k_cache,
+                                v_cache,
+                                kv_len,
+                                part: part
+                                    .range(0, attn_loop_part_bytes(n, hkv, dims.row_splits)?)?,
+                                out: attended,
                             },
-                            split,
-                            scale: dims.scale,
-                            q: query,
-                            proj: Some(proj),
-                            k_cache,
-                            v_cache,
-                            kv_len,
-                            part: part.range(0, attn_loop_part_bytes(n, hkv, dims.row_splits)?)?,
-                            out: attended,
-                        },
-                    ),
-                    group @ (8 | 16) => io.ctx.attn_decode(
-                        io.stream,
-                        CudaAttnDecodeCall {
+                        )
+                    }
+                    group @ (8 | 16) => {
+                        let call = CudaAttnDecodeCall {
                             shape: CudaAttnShape {
                                 m: n,
                                 n_head: hq,
@@ -2526,19 +2610,23 @@ impl Device for Cuda {
                                 cache_rows,
                                 ld,
                             },
-                            span: CudaAttnSpan::FULL,
+                            span,
                             split,
                             scale: dims.scale,
                             q: query,
-                            proj: Some(proj),
+                            proj: has_gate.then_some(proj),
                             k_cache,
                             v_cache,
                             kv_len,
                             part: part
                                 .range(0, attn_part_bytes(n, hkv, hd, dims.row_splits, group)?)?,
                             out: attended,
-                        },
-                    ),
+                        };
+                        match sinks {
+                            Some(sinks) => io.ctx.attn_decode_sinks(io.stream, call, sinks),
+                            None => io.ctx.attn_decode(io.stream, call),
+                        }
+                    }
                     group => Err(EngError::BadRequest(format!(
                         "{}: no one-row attention for {group} query heads per kv head of {hd} dims",
                         io.family
@@ -2570,6 +2658,8 @@ impl Device for Cuda {
                                     n_kv_head: hkv,
                                     head_dim: hd,
                                     n_rot: dims.rot_dims,
+                                    has_gate,
+                                    slot,
                                     rows: cache_rows,
                                     ld,
                                     p0: p0 as i64,
@@ -2652,6 +2742,8 @@ impl Device for Cuda {
                                     n_kv_head: hkv,
                                     head_dim: hd,
                                     n_rot: dims.rot_dims,
+                                    has_gate,
+                                    slot,
                                     rows: cache_rows,
                                     ld,
                                     p0: p0 as i64,
@@ -2685,7 +2777,7 @@ impl Device for Cuda {
                         head_dim: hd,
                     },
                     p0 + n,
-                    0,
+                    usize::try_from(span.window).unwrap_or(0),
                     sm_count,
                 )?;
                 io.ctx.attn_prefill(
@@ -2702,7 +2794,7 @@ impl Device for Cuda {
                             ld,
                             p0: p0 as i64,
                         },
-                        span: CpfAttnSpan::FULL,
+                        span,
                         split: CpfAttnSplit {
                             max_splits: plan.max_splits,
                             min_keys: plan.min_keys,
@@ -2710,8 +2802,8 @@ impl Device for Cuda {
                         q_tile: CPF_ATTN_Q_TILE,
                         scale: dims.scale,
                         q: query,
-                        proj: (!chunk_tx.uses_hadamard()).then_some(proj),
-                        sinks: None,
+                        proj: (has_gate && !chunk_tx.uses_hadamard()).then_some(proj),
+                        sinks,
                         k_cache,
                         v_cache,
                         part: part.range(0, part.bytes())?,
@@ -2807,6 +2899,8 @@ impl Device for Cuda {
                             n_kv_head: hkv,
                             head_dim: hd,
                             n_rot: dims.rot_dims,
+                            has_gate: true,
+                            slot: CudaSlotMode::Position,
                             rows: cache_rows,
                             ld,
                             p0: p0 as i64,
@@ -3524,13 +3618,32 @@ impl Device for Metal {
         shape: RouteShape,
         x: MetalRange<'_>,
         w: MetalRange<'_>,
-        bias: MetalRange<'_>,
+        bias: Option<MetalRange<'_>>,
         rule: moe::SigmoidRule,
         logits: MetalRange<'_>,
         ids: MetalRange<'_>,
         weights: MetalRange<'_>,
         status: MetalRange<'_>,
     ) -> Result<(), EngError> {
+        let bias = match (bias, rule) {
+            (Some(bias), moe::SigmoidRule::Device) => {
+                Some(MetalRouterSigmoidBias::KernelRounded(bias))
+            }
+            (Some(bias), moe::SigmoidRule::Host { floor, scale }) => {
+                Some(MetalRouterSigmoidBias::HostRounded {
+                    values: bias,
+                    floor,
+                    scale,
+                })
+            }
+            (None, moe::SigmoidRule::Device) => None,
+            (None, moe::SigmoidRule::Host { .. }) => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: host-rounded sigmoid routing requires a router bias tensor",
+                    io.family
+                )));
+            }
+        };
         let shape = MetalRouterShape {
             m: shape.m,
             hidden: shape.hidden,
@@ -3550,14 +3663,7 @@ impl Device for Metal {
             ids,
             weights,
             status,
-            bias: Some(match rule {
-                moe::SigmoidRule::Device => MetalRouterSigmoidBias::KernelRounded(bias),
-                moe::SigmoidRule::Host { floor, scale } => MetalRouterSigmoidBias::HostRounded {
-                    values: bias,
-                    floor,
-                    scale,
-                },
-            }),
+            bias,
         })
     }
 
@@ -4060,9 +4166,11 @@ impl Device for Metal {
         ld: usize,
         n: usize,
         at: attend::At<'_, Metal>,
+        has_gate: bool,
         proj: MetalRange<'_>,
         norms: Option<(MetalRange<'_>, MetalRange<'_>)>,
-        inv_freq: MetalRange<'_>,
+        inv_freq: Option<MetalRange<'_>>,
+        sinks: Option<MetalRange<'_>>,
         query: MetalRange<'_>,
         part: &MetalBuffer,
         attended: MetalRange<'_>,
@@ -4082,10 +4190,22 @@ impl Device for Metal {
             cache.k.range(0, cache.k.bytes())?,
             cache.v.range(0, cache.v.bytes())?,
         );
-        let has_gate = ld == dims.heads * 2 * dims.head_dim + 2 * dims.kv_heads * dims.head_dim;
         let span = match cache.window {
-            Some(w) if w > 0 => MetalAttnSpan { window: w, ring: 0 },
+            Some(w) if w > 0 => MetalAttnSpan {
+                window: w,
+                ring: cache.ring,
+            },
             _ => MetalAttnSpan::FULL,
+        };
+        let slot = if cache.ring > 0 {
+            MetalSlotMode::Ring(u32::try_from(cache.ring).map_err(|_| {
+                EngError::BadRequest(format!(
+                    "{}: ring {} exceeds u32::MAX",
+                    io.family, cache.ring
+                ))
+            })?)
+        } else {
+            MetalSlotMode::Position
         };
         let prep_shape = MetalAttnPrepShape {
             m: n,
@@ -4094,7 +4214,7 @@ impl Device for Metal {
             head_dim: dims.head_dim,
             n_rot: dims.rot_dims,
             has_gate,
-            slot: MetalSlotMode::Position,
+            slot,
             rows: cache_rows,
             ld,
         };
@@ -4123,7 +4243,7 @@ impl Device for Metal {
                     proj,
                     q_norm,
                     k_norm,
-                    inv_freq: Some(inv_freq),
+                    inv_freq,
                     k_cache,
                     v_cache,
                     q: query,
@@ -4139,7 +4259,7 @@ impl Device for Metal {
                     k_cache,
                     v_cache,
                     kv_len,
-                    sinks: None,
+                    sinks,
                     out: attended,
                 };
                 let n_splits = (dims.row_splits / n).max(1);
@@ -4163,7 +4283,7 @@ impl Device for Metal {
                     proj,
                     q_norm,
                     k_norm,
-                    inv_freq: Some(inv_freq),
+                    inv_freq,
                     k_cache,
                     v_cache,
                     q: query,
@@ -4177,7 +4297,7 @@ impl Device for Metal {
                     proj: has_gate.then_some(proj),
                     k_cache,
                     v_cache,
-                    sinks: None,
+                    sinks,
                     out: attended,
                 };
                 let n_splits = if p0 + n >= 256 {

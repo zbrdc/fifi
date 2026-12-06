@@ -654,6 +654,7 @@ impl Recipe {
                 stem,
                 gate: None,
                 norms: true,
+                sinks: None,
             };
             let named = ATTENTION
                 .iter()
@@ -1296,7 +1297,7 @@ mod tests {
                 let Forward::Routed(names) = &layer.forward else {
                     panic!("a routed feed-forward");
                 };
-                assert_eq!(names.rule.side(), "blk.0.ffn_gate_inp_shexp.weight");
+                assert_eq!(names.rule.side(), Some("blk.0.ffn_gate_inp_shexp.weight"));
                 assert_eq!(
                     names.stacks,
                     [
@@ -1417,7 +1418,8 @@ mod tests {
                 Scoring::Rotary {
                     ref stem,
                     gate: None,
-                    norms: true
+                    norms: true,
+                    sinks: None,
                 } if stem == "blk.3"
             ));
             assert_eq!(indexer.geometry, QWEN4_35B_A3B.indexer.unwrap());
@@ -1568,7 +1570,8 @@ mod tests {
                                 Scoring::Rotary {
                                     stem,
                                     gate: None,
-                                    norms: true
+                                    norms: true,
+                                    sinks: None,
                                 } if *stem == format!("blk.{}", visit.stored)
                             ),
                             "stored layer {}",
@@ -1781,6 +1784,7 @@ mod tests {
                 stem: stem.clone(),
                 gate: None,
                 norms: true,
+                sinks: None,
             };
 
             // One geometry is fine.

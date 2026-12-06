@@ -393,6 +393,11 @@ impl<B> State<B> {
                 v,
                 rows: meta.physical_rows,
                 window: meta.sliding.map(|s| s.window),
+                ring: if meta.sliding.is_some() {
+                    meta.physical_rows
+                } else {
+                    0
+                },
             }),
             (Some(_), None) => Err(Self::missing("attention value plane")),
             _ => Err(Self::missing("attention cache")),
