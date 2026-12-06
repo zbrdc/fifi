@@ -467,9 +467,7 @@ impl DenseStep {
             Some(buffer) => buffer.range(float_bytes(offset)?, float_bytes(len)?),
             None => self.range(Slot::Output, offset, len),
         };
-        let output = (ld_host > 0)
-            .then(|| range(0, m * ld_host))
-            .transpose()?;
+        let output = (ld_host > 0).then(|| range(0, m * ld_host)).transpose()?;
         let side = (ld_side > 0)
             .then(|| range(side_at, m * ld_side))
             .transpose()?;

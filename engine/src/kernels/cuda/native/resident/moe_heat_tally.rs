@@ -47,8 +47,8 @@ pub(in crate::kernels::cuda) struct MoeHeatTallyRaw<'a> {
 }
 
 fn check_tally(call: &MoeHeatTallyRaw<'_>) -> Result<(), DeviceFailure> {
-    let dims = (1..=MAX_TOTAL_IDS).contains(&call.total_ids)
-        && (1..=MAX_EXPERTS).contains(&call.n_expert);
+    let dims =
+        (1..=MAX_TOTAL_IDS).contains(&call.total_ids) && (1..=MAX_EXPERTS).contains(&call.n_expert);
     let ids_bytes = call.total_ids.checked_mul(4).ok_or_else(invalid_argument)?;
     let counts_bytes = call.n_expert.checked_mul(4).ok_or_else(invalid_argument)?;
     let sized = call.ids.bytes >= ids_bytes && call.counts.bytes >= counts_bytes;

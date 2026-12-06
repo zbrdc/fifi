@@ -115,18 +115,16 @@ impl GgufCuda {
         }
         let resident = self.resident.borrow();
         self.routed(&resident, layer).is_ok_and(|routed| {
-                routed.shape.hidden == hidden
-                    && self
-                        .resolve_controller_weights(names, 2 * hidden, [rank, hidden], true)
-                        .is_some_and(|weights| {
-                            weights.is_ok_and(|weights| {
-                                self.step.controlled_routed_fits(
-                                    (routed.shape.n_expert, hidden),
-                                    weights,
-                                )
-                            })
+            routed.shape.hidden == hidden
+                && self
+                    .resolve_controller_weights(names, 2 * hidden, [rank, hidden], true)
+                    .is_some_and(|weights| {
+                        weights.is_ok_and(|weights| {
+                            self.step
+                                .controlled_routed_fits((routed.shape.n_expert, hidden), weights)
                         })
-            })
+                    })
+        })
     }
 
     /// Enqueue the whole MLP half of one visit on `stream`, from the caller's device rows:

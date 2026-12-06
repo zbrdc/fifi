@@ -561,7 +561,16 @@ mod tests {
     fn hash_rows_follow_history_and_eos() {
         let shape = PleShape::new(dims()).unwrap();
         let rows = |history: &[u32], token: u32| {
-            hash_rows(&shape.dims, &VOCAB, &OFFSETS, &MULTIPLIERS, 12, history, token).unwrap()
+            hash_rows(
+                &shape.dims,
+                &VOCAB,
+                &OFFSETS,
+                &MULTIPLIERS,
+                12,
+                history,
+                token,
+            )
+            .unwrap()
         };
         assert_eq!(rows(&[], 1), [4, 11]);
         assert_eq!(rows(&[1], 2), [2, 9]);

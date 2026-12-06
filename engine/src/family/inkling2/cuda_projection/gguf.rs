@@ -312,7 +312,10 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         ))
     }
 
-    fn evict_whole_layers_for_headroom(&mut self, required_free: u64) -> Result<Vec<u32>, EngError> {
+    fn evict_whole_layers_for_headroom(
+        &mut self,
+        required_free: u64,
+    ) -> Result<Vec<u32>, EngError> {
         let mut evicted = Vec::new();
         let mut resident = self.cuda.resident.borrow_mut();
         let mut candidates = resident.placement().full_layers();
@@ -346,11 +349,10 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         populated_tokens: usize,
         swap_floor_bytes: u64,
     ) -> Result<crate::family::mem::residency_transition::KvResizeOutcome, EngError> {
-        let attn = self
-            .cuda
-            .resident_attention
-            .as_ref()
-            .ok_or_else(|| super::super::bad("progressive KV resize without resident attention"))?;
+        let attn =
+            self.cuda.resident_attention.as_ref().ok_or_else(|| {
+                super::super::bad("progressive KV resize without resident attention")
+            })?;
         let r = attn.resize_global_kv(
             &self.cuda.context,
             target_context,
@@ -378,21 +380,25 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         }
         Ok(attn
             .contract_global_kv_to_initial(&self.cuda.context)?
-            .map(|r| crate::family::mem::residency_transition::KvResizeOutcome {
-                old_context: r.old_context,
-                new_context: r.new_context,
-                old_bytes: r.old_bytes,
-                new_bytes: r.new_bytes,
-                global_visits: r.global_visits,
-                min_free_bytes: r.min_free_bytes,
-            }))
+            .map(
+                |r| crate::family::mem::residency_transition::KvResizeOutcome {
+                    old_context: r.old_context,
+                    new_context: r.new_context,
+                    old_bytes: r.old_bytes,
+                    new_bytes: r.new_bytes,
+                    global_visits: r.global_visits,
+                    min_free_bytes: r.min_free_bytes,
+                },
+            ))
     }
 
     fn promote_whole_layers(
         &mut self,
         headroom_bytes: u64,
-    ) -> Result<crate::family::mem::residency_transition::WholeLayerPromotionOutcome, (Vec<u32>, EngError)>
-    {
+    ) -> Result<
+        crate::family::mem::residency_transition::WholeLayerPromotionOutcome,
+        (Vec<u32>, EngError),
+    > {
         let Some(file) = self.file else {
             return Ok(Default::default());
         };
@@ -1683,7 +1689,14 @@ impl GgufCuda {
         let arm_j_promoted: BTreeSet<u32> = self
             .phase_residency
             .as_ref()
-            .map(|rt| rt.borrow().transition.promoted_layers.iter().copied().collect())
+            .map(|rt| {
+                rt.borrow()
+                    .transition
+                    .promoted_layers
+                    .iter()
+                    .copied()
+                    .collect()
+            })
             .unwrap_or_default();
         let mut resident = self.resident.borrow_mut();
         let mut total_freed = 0u64;
@@ -2134,7 +2147,13 @@ impl GgufCuda {
                 layers: &[],
                 file: None,
             };
-            execute_kv_growth(Some(transition), &mut target, populated_tokens, needed_tokens, refill_after)?
+            execute_kv_growth(
+                Some(transition),
+                &mut target,
+                populated_tokens,
+                needed_tokens,
+                refill_after,
+            )?
         } else {
             let mut target = InklingTransitionTarget {
                 cuda: self,
@@ -2142,7 +2161,13 @@ impl GgufCuda {
                 layers: &[],
                 file: None,
             };
-            execute_kv_growth(None, &mut target, populated_tokens, needed_tokens, refill_after)?
+            execute_kv_growth(
+                None,
+                &mut target,
+                populated_tokens,
+                needed_tokens,
+                refill_after,
+            )?
         };
         if let Some(r) = receipt {
             eprintln!("Inkling progressive KV grow {}", r.to_json());
@@ -2242,7 +2267,8 @@ impl GgufCuda {
             layers,
             file: None,
         };
-        let Some(receipt) = execute_decode_transition(transition, &mut target, expected_decode_tokens)?
+        let Some(receipt) =
+            execute_decode_transition(transition, &mut target, expected_decode_tokens)?
         else {
             return Ok(false);
         };
@@ -3066,9 +3092,8 @@ impl GgufCuda {
                     })
                 );
                 Some(RefCell::new(PhaseResidencyRuntime {
-                    transition: crate::family::mem::residency_transition::PhaseTransitionRuntime::new(
-                        ctrl,
-                    ),
+                    transition:
+                        crate::family::mem::residency_transition::PhaseTransitionRuntime::new(ctrl),
                     aux: InklingPhaseAux {
                         uploader: None,
                         warm_history: BTreeMap::new(),

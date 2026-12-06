@@ -673,7 +673,13 @@ impl Frame {
             RANGE_ALIGN,
         )?;
         require_range(shared, "x", &call.x, call.hidden * 4, RANGE_ALIGN)?;
-        require_range(shared, "mid", &call.mid, n_used * call.n_pairs * 4, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "mid",
+            &call.mid,
+            n_used * call.n_pairs * 4,
+            RANGE_ALIGN,
+        )?;
         require_range(
             shared,
             "y_slots",
@@ -1782,7 +1788,10 @@ mod tests {
                     i % hidden,
                 );
             }
-            println!("grouped fp_quant_moe {mode:?} n_tokens={n_tokens} groups={} max_abs_diff={max_abs:.3e}", groups.len());
+            println!(
+                "grouped fp_quant_moe {mode:?} n_tokens={n_tokens} groups={} max_abs_diff={max_abs:.3e}",
+                groups.len()
+            );
         }
     }
 }

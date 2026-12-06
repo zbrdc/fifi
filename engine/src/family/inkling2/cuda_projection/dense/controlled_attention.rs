@@ -7,8 +7,7 @@ use super::{
 use crate::{
     EngError,
     kernels::cuda::{
-        CudaContext, DeviceRange, DeviceStream,
-        resident::inkling_controller::Arithmetic,
+        CudaContext, DeviceRange, DeviceStream, resident::inkling_controller::Arithmetic,
     },
 };
 

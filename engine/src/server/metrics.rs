@@ -588,37 +588,43 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
     if armed.is_empty() {
         return;
     }
-    let write_u64 = |out: &mut String,
-                     name: &str,
-                     help: &str,
-                     kind: &str,
-                     value: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} {kind}");
-        for r in &armed {
-            let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-            let id = escape_label(&r.id);
-            let model = escape_label(&r.model);
-            let _ = writeln!(out, "{name}{{engine=\"{id}\",model=\"{model}\"}} {}", value(h));
-        }
-    };
-    let write_pct = |out: &mut String,
-                     name: &str,
-                     help: &str,
-                     bps: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} gauge");
-        for r in &armed {
-            let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-            let id = escape_label(&r.id);
-            let model = escape_label(&r.model);
-            let _ = writeln!(
-                out,
-                "{name}{{engine=\"{id}\",model=\"{model}\"}} {:.2}",
-                bps(h) as f64 / 100.0
-            );
-        }
-    };
+    let write_u64 =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         kind: &str,
+         value: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            for r in &armed {
+                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+                let id = escape_label(&r.id);
+                let model = escape_label(&r.model);
+                let _ = writeln!(
+                    out,
+                    "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
+                    value(h)
+                );
+            }
+        };
+    let write_pct =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         bps: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for r in &armed {
+                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+                let id = escape_label(&r.id);
+                let model = escape_label(&r.model);
+                let _ = writeln!(
+                    out,
+                    "{name}{{engine=\"{id}\",model=\"{model}\"}} {:.2}",
+                    bps(h) as f64 / 100.0
+                );
+            }
+        };
     let write_frac_u64 =
         |out: &mut String,
          name: &str,
@@ -848,7 +854,11 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
                         .expect("filtered");
                     let id = escape_label(&r.id);
                     let model = escape_label(&r.model);
-                    let _ = writeln!(out, "{name}{{engine=\"{id}\",model=\"{model}\"}} {}", value(g));
+                    let _ = writeln!(
+                        out,
+                        "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
+                        value(g)
+                    );
                 }
             };
         write_gpu_u64(
@@ -1075,41 +1085,43 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
         return;
     }
 
-    let write_u64 = |out: &mut String,
-                     name: &str,
-                     help: &str,
-                     kind: &str,
-                     value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> u64| {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} {kind}");
-        for r in &active {
-            let e = r.snapshot.moe_evict.as_ref().expect("filtered");
-            let _ = writeln!(
-                out,
-                "{name}{{engine=\"{}\",model=\"{}\"}} {}",
-                escape_label(&r.id),
-                escape_label(&r.model),
-                value(e)
-            );
-        }
-    };
-    let write_f64 = |out: &mut String,
-                     name: &str,
-                     help: &str,
-                     value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> f64| {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} gauge");
-        for r in &active {
-            let e = r.snapshot.moe_evict.as_ref().expect("filtered");
-            let _ = writeln!(
-                out,
-                "{name}{{engine=\"{}\",model=\"{}\"}} {:.4}",
-                escape_label(&r.id),
-                escape_label(&r.model),
-                value(e)
-            );
-        }
-    };
+    let write_u64 =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         kind: &str,
+         value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            for r in &active {
+                let e = r.snapshot.moe_evict.as_ref().expect("filtered");
+                let _ = writeln!(
+                    out,
+                    "{name}{{engine=\"{}\",model=\"{}\"}} {}",
+                    escape_label(&r.id),
+                    escape_label(&r.model),
+                    value(e)
+                );
+            }
+        };
+    let write_f64 =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> f64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for r in &active {
+                let e = r.snapshot.moe_evict.as_ref().expect("filtered");
+                let _ = writeln!(
+                    out,
+                    "{name}{{engine=\"{}\",model=\"{}\"}} {:.4}",
+                    escape_label(&r.id),
+                    escape_label(&r.model),
+                    value(e)
+                );
+            }
+        };
 
     write_u64(
         out,
@@ -2482,8 +2494,14 @@ mod tests {
         };
         let mut out_gpu = String::new();
         render_moe_heat_metrics(&mut out_gpu, &[gpu_row]);
-        assert!(out_gpu.contains("fifi_moe_heat_gpu_device_bytes{engine=\"e1\",model=\"qwen36\"} 160"));
-        assert!(out_gpu.contains("fifi_moe_heat_gpu_graph_replays_total{engine=\"e1\",model=\"qwen36\"} 42"));
+        assert!(
+            out_gpu.contains("fifi_moe_heat_gpu_device_bytes{engine=\"e1\",model=\"qwen36\"} 160")
+        );
+        assert!(
+            out_gpu.contains(
+                "fifi_moe_heat_gpu_graph_replays_total{engine=\"e1\",model=\"qwen36\"} 42"
+            )
+        );
         assert!(
             !out_gpu.contains("fifi_moe_heat_decode_misses_total"),
             "gpu mode must not emit synthetic shadow miss metrics"
@@ -2522,7 +2540,10 @@ mod tests {
             "fifi_moe_heat_epoch_false_cold_rate_pct{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
             "fifi_moe_heat_epoch_extra_decode_pcie_bytes{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
         ] {
-            assert!(out_cmp.contains(expected), "missing `{expected}` in:\n{out_cmp}");
+            assert!(
+                out_cmp.contains(expected),
+                "missing `{expected}` in:\n{out_cmp}"
+            );
         }
     }
 

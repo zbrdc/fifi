@@ -289,7 +289,11 @@ impl GgufCuda {
         has_cold_layer
             && ids.iter().all(|&id| {
                 resident.placement().placement(id) == Placement::Nvme
-                    || resident.original_expert_matrices(id).ok().flatten().is_some()
+                    || resident
+                        .original_expert_matrices(id)
+                        .ok()
+                        .flatten()
+                        .is_some()
             })
     }
 
@@ -412,7 +416,13 @@ impl GgufCuda {
             let resident = self.resident.borrow();
             for &id in ids {
                 if let Some(parts) = resident.original_expert_matrices(id)? {
-                    execute(id, ExpertMatrices { stream: None, parts })?;
+                    execute(
+                        id,
+                        ExpertMatrices {
+                            stream: None,
+                            parts,
+                        },
+                    )?;
                 } else {
                     cold_ids.push(id);
                 }
@@ -436,9 +446,9 @@ impl GgufCuda {
             } else {
                 let started = std::time::Instant::now();
                 let staged = first.stage_demand(&self.context, source, &pair[..1])?;
-                transfers.dma_us = transfers.dma_us.saturating_add(
-                    started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
-                );
+                transfers.dma_us = transfers
+                    .dma_us
+                    .saturating_add(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
                 staged
             };
             let b = if slots[1].is_some() || pair.len() == 1 {
@@ -446,9 +456,9 @@ impl GgufCuda {
             } else {
                 let started = std::time::Instant::now();
                 let staged = next.stage_demand(&self.context, source, &pair[1..])?;
-                transfers.dma_us = transfers.dma_us.saturating_add(
-                    started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
-                );
+                transfers.dma_us = transfers
+                    .dma_us
+                    .saturating_add(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
                 staged
             };
             for ((&id, lease), slot) in pair.iter().zip([a, b]).zip(slots) {

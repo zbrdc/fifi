@@ -45,7 +45,10 @@ pub(crate) mod async_pipe;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod attend;
 #[allow(
@@ -64,7 +67,10 @@ pub(crate) mod chunk_identity;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod conv;
 #[cfg(any(
@@ -73,7 +79,10 @@ pub(crate) mod conv;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod delta;
 #[cfg(any(
@@ -82,7 +91,10 @@ pub(crate) mod delta;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod depth;
 #[cfg_attr(
@@ -120,7 +132,10 @@ pub(crate) mod experts;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod ffn;
 #[cfg(any(
@@ -129,7 +144,10 @@ pub(crate) mod ffn;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod head;
 #[allow(
@@ -138,7 +156,6 @@ pub(crate) mod head;
 )]
 pub(crate) mod host_state;
 pub(crate) mod indexer;
-pub(crate) mod input_rows;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(
     dead_code,
@@ -157,6 +174,7 @@ pub(crate) mod inkling_metal_bounds;
 pub(crate) mod inkling_metal_decode;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod inkling_metal_prefill;
+pub(crate) mod input_rows;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
 #[allow(
@@ -179,7 +197,10 @@ pub(crate) mod metal_ane;
 ))]
 mod metal_qual;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-#[allow(dead_code, reason = "the Metal step runner serves Qwen3.6, Mellum and Inkling-2 Mini through metal_serve; the allow covers runner items no family reads yet")]
+#[allow(
+    dead_code,
+    reason = "the Metal step runner serves Qwen3.6, Mellum and Inkling-2 Mini through metal_serve; the allow covers runner items no family reads yet"
+)]
 pub(crate) mod metal_runner;
 #[cfg_attr(
     not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
@@ -202,7 +223,10 @@ mod metal_tests;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod moe;
 #[cfg(feature = "native-cuda")]
@@ -230,7 +254,10 @@ pub(crate) mod prefill_geometry;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod recipe;
 #[allow(
@@ -246,7 +273,10 @@ pub(crate) mod route;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod rows;
 #[cfg(any(
@@ -255,7 +285,10 @@ pub(crate) mod rows;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod scratch;
 #[cfg(any(
@@ -264,7 +297,10 @@ pub(crate) mod scratch;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod site;
 #[cfg_attr(
@@ -288,7 +324,10 @@ pub(crate) mod spec_host;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod state;
 #[cfg_attr(
@@ -314,6 +353,9 @@ pub(crate) mod verify;
 ))]
 #[cfg_attr(
     not(feature = "native-cuda"),
-    allow(dead_code, reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them")
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+    )
 )]
 pub(crate) mod walk;

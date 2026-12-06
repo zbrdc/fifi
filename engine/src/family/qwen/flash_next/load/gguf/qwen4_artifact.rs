@@ -65,11 +65,7 @@ pub(crate) fn assert_published(paths: &[PathBuf], named: &Path) {
         else {
             panic!("{name} is not a published Qwen4 shard");
         };
-        assert_eq!(
-            digest_file(path),
-            *expected,
-            "unexpected digest for {name}"
-        );
+        assert_eq!(digest_file(path), *expected, "unexpected digest for {name}");
         seen[index] = true;
     }
     assert!(

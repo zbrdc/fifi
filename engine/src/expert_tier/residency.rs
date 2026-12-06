@@ -205,7 +205,13 @@ mod tests {
         residency.evict_layer(4);
         assert!(residency.has_cold(4));
         assert!(residency.full_layers().is_empty());
-        assert_eq!(residency.placement(ExpertId { layer: 4, expert: 0 }), Placement::Nvme);
+        assert_eq!(
+            residency.placement(ExpertId {
+                layer: 4,
+                expert: 0
+            }),
+            Placement::Nvme
+        );
         assert_eq!(residency.resident_experts(), 2);
     }
 }

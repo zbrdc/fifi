@@ -9,8 +9,7 @@ use crate::{
     EngError,
     family::inkling2::cuda_projection::DEVICE_HEADROOM,
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
-        resident::router::MAX_ROWS,
+        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf, resident::router::MAX_ROWS,
     },
 };
 
@@ -256,7 +255,9 @@ impl ResidentController {
         let h = self.plan.width;
         let health = words(&self.output, rows * h, 3 * rows)?;
         if health_dst.bytes() != health.bytes() {
-            return Err(bad("incorrect resident Inkling prefill controller health extent"));
+            return Err(bad(
+                "incorrect resident Inkling prefill controller health extent",
+            ));
         }
         if let Err(err) = self
             .enqueue_on(ctx, stream, weights, rows, eps)

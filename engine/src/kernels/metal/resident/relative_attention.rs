@@ -390,7 +390,9 @@ impl Frame {
         let n_splits = if max_kv <= 256 {
             1usize
         } else {
-            (max_kv / 256).clamp(1, MAX_BATCH_SPLITS).min(max_splits_mem)
+            (max_kv / 256)
+                .clamp(1, MAX_BATCH_SPLITS)
+                .min(max_splits_mem)
         };
 
         let wraps = call.first_pos >= 0 && (call.first_pos as usize + m) > shape.capacity;

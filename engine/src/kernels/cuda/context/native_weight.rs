@@ -326,9 +326,7 @@ impl CudaContext {
             slot.buffer.wait(&slot.copied)?;
             if let Some(t_wait) = t_wait {
                 let mut p = self.native_upload_profile.get();
-                p.wait_ns = p
-                    .wait_ns
-                    .saturating_add(t_wait.elapsed().as_nanos() as u64);
+                p.wait_ns = p.wait_ns.saturating_add(t_wait.elapsed().as_nanos() as u64);
                 self.native_upload_profile.set(p);
             }
         }
@@ -336,9 +334,7 @@ impl CudaContext {
         slot.buffer.fill(bytes, fill)?;
         if let Some(t_read) = t_read {
             let mut p = self.native_upload_profile.get();
-            p.read_ns = p
-                .read_ns
-                .saturating_add(t_read.elapsed().as_nanos() as u64);
+            p.read_ns = p.read_ns.saturating_add(t_read.elapsed().as_nanos() as u64);
             p.chunks += 1;
             self.native_upload_profile.set(p);
         }
@@ -355,9 +351,7 @@ impl CudaContext {
         ring.stream.record(&slot.copied)?;
         if let Some(t_h2d) = t_h2d {
             let mut p = self.native_upload_profile.get();
-            p.h2d_ns = p
-                .h2d_ns
-                .saturating_add(t_h2d.elapsed().as_nanos() as u64);
+            p.h2d_ns = p.h2d_ns.saturating_add(t_h2d.elapsed().as_nanos() as u64);
             self.native_upload_profile.set(p);
         }
         slot.in_flight = true;

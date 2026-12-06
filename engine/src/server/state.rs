@@ -364,7 +364,12 @@ impl AppState {
         &self.web_sessions
     }
 
-    pub(crate) fn note_prompt_for_tenant(&self, tenant: &TenantId, model: &str, ids: &[u32]) -> u32 {
+    pub(crate) fn note_prompt_for_tenant(
+        &self,
+        tenant: &TenantId,
+        model: &str,
+        ids: &[u32],
+    ) -> u32 {
         let scope = self.keys.resolve_namespace(tenant);
         let key = (scope, model.to_string());
         let mut memory = self.prompt_memory.lock().unwrap_or_else(|e| e.into_inner());

@@ -159,7 +159,8 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     let stream = input.stream;
     let entry = state.resolve(None, input.engine.as_deref(), input.model.as_deref())?;
     gate_resent_reasoning(&entry.bundle, &mut input.messages);
-    let mut submitted = chat::submit_for_tenant(state, input, "POST", "/v1/messages", tenant).await?;
+    let mut submitted =
+        chat::submit_for_tenant(state, input, "POST", "/v1/messages", tenant).await?;
     if stream {
         return Ok(sse_respond(
             submitted.head,
@@ -4082,7 +4083,8 @@ mod tests {
         assert_eq!(cold["usage"]["cache_read_input_tokens"], 0);
 
         // Tenant Beta sends identical long system prompt -> MUST NOT reuse Alpha's root prefix.
-        let (s2, isolated) = send_msg(&app, "/v1/messages", ("x-api-key", "sk-beta"), &second).await;
+        let (s2, isolated) =
+            send_msg(&app, "/v1/messages", ("x-api-key", "sk-beta"), &second).await;
         assert_eq!(s2, StatusCode::OK, "{isolated}");
         assert_eq!(isolated["usage"]["cache_read_input_tokens"], 0);
 
@@ -4098,14 +4100,23 @@ mod tests {
         assert_eq!(shared["usage"]["cache_read_input_tokens"], 2_110);
 
         // /v1/messages/count_tokens accepts valid tenant key and refuses unknown key.
-        let count_body = json!({"model": "model-a", "messages": [{"role": "user", "content": "hi"}]});
-        let (sc_ok, _) =
-            send_msg(&app, "/v1/messages/count_tokens", ("x-api-key", "sk-beta"), &count_body)
-                .await;
+        let count_body =
+            json!({"model": "model-a", "messages": [{"role": "user", "content": "hi"}]});
+        let (sc_ok, _) = send_msg(
+            &app,
+            "/v1/messages/count_tokens",
+            ("x-api-key", "sk-beta"),
+            &count_body,
+        )
+        .await;
         assert_eq!(sc_ok, StatusCode::OK);
-        let (sc_err, _) =
-            send_msg(&app, "/v1/messages/count_tokens", ("x-api-key", "sk-unknown"), &count_body)
-                .await;
+        let (sc_err, _) = send_msg(
+            &app,
+            "/v1/messages/count_tokens",
+            ("x-api-key", "sk-unknown"),
+            &count_body,
+        )
+        .await;
         assert_eq!(sc_err, StatusCode::UNAUTHORIZED);
     }
 }

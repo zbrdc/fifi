@@ -213,10 +213,7 @@ fn inkling2_per_expert_compaction_and_whole_layer_fallback_qual() {
             {
                 tok
             } else {
-                let logits = model
-                    .token(cur, true)
-                    .expect("decode tok")
-                    .expect("logits");
+                let logits = model.token(cur, true).expect("decode tok").expect("logits");
                 logits
                     .iter()
                     .enumerate()
@@ -242,13 +239,19 @@ fn inkling2_per_expert_compaction_and_whole_layer_fallback_qual() {
 
     // Phase 1: Full-resident ResidentToken baseline (zero taps, zero test flags; builds routing
     // heat epochs + oracle for Phase 3 post-restore ResidentToken CUDA Graph re-entry).
-    assert!(f.taps.is_empty(), "candidate execution must run without diagnostic taps");
+    assert!(
+        f.taps.is_empty(),
+        "candidate execution must run without diagnostic taps"
+    );
     let (base_rt_a, base_rt_a_ms) = run_greedy(&mut f, &prompt_a, decode_steps);
     let (base_rt_b, base_rt_b_ms) = run_greedy(&mut f, &prompt_b, decode_steps);
     let replays_before = graph_replays(&f);
 
     // Phase 2: Runtime per-expert physical compaction under demand (256 MiB target, zero taps).
-    assert!(f.taps.is_empty(), "Phase 2 candidate must run without diagnostic taps");
+    assert!(
+        f.taps.is_empty(),
+        "Phase 2 candidate must run without diagnostic taps"
+    );
     let (evicted, freed_bytes) = f
         .reclaim_experts_for_demand(256 << 20, false)
         .expect("reclaim_experts_for_demand");
@@ -279,7 +282,10 @@ fn inkling2_per_expert_compaction_and_whole_layer_fallback_qual() {
 
     // Phase 3: Idle slack restoration back to full residency + ResidentToken CUDA Graph re-entry
     // (zero taps, zero test flags).
-    assert!(f.taps.is_empty(), "Phase 3 candidate must run without diagnostic taps");
+    assert!(
+        f.taps.is_empty(),
+        "Phase 3 candidate must run without diagnostic taps"
+    );
     let (restored, restored_bytes) = f
         .restore_experts_on_slack(4 << 30, false)
         .expect("restore_experts_on_slack");
@@ -335,7 +341,10 @@ fn inkling2_per_expert_compaction_and_whole_layer_fallback_qual() {
     );
 
     // Phase 4: Verify 4c6a45e6b whole-layer eviction fallback remains intact & exact (zero taps).
-    assert!(f.taps.is_empty(), "Phase 4 candidate must run without diagnostic taps");
+    assert!(
+        f.taps.is_empty(),
+        "Phase 4 candidate must run without diagnostic taps"
+    );
     let whole_freed = match &f.weights {
         Weights::Gguf(w) => w.evict_whole_layer_for_test(0),
         _ => unreachable!(),

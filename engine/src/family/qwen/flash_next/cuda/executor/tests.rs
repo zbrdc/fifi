@@ -178,7 +178,11 @@ fn the_resume_switch_saves_and_restores_the_boundary() {
     for _ in 0..2 {
         executor.decode(&mut session, &mut generation(2)).unwrap();
     }
-    assert_eq!(executor.stepper_ref().fed(), 4, "decode moved past the boundary");
+    assert_eq!(
+        executor.stepper_ref().fed(),
+        4,
+        "decode moved past the boundary"
+    );
     executor.stepper().device_mut().fixed = vec![1]; // the arena's fixed image moved on
     // Turn 2: a new job whose prompt has the boundary as a prefix.
     executor.reset(&mut session).unwrap();
@@ -191,7 +195,11 @@ fn the_resume_switch_saves_and_restores_the_boundary() {
         vec![7, 7, 9],
         "the saved fixed-state bytes round-trip"
     );
-    assert_eq!(executor.stepper_ref().fed(), 2, "the driver sits at the boundary");
+    assert_eq!(
+        executor.stepper_ref().fed(),
+        2,
+        "the driver sits at the boundary"
+    );
     let log = executor.stepper_ref().device().log.clone();
     assert_eq!(log.last().unwrap(), "state_write");
     // The session holds the boundary's pending token, so the tail prefill continues it.

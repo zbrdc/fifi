@@ -204,13 +204,8 @@ pub fn place_gpu_layers<G: GpuExpertStore, S: ExpertPayloadSource>(
     let mut layer_bytes = nominal_layer_bytes;
     for &layer in moe_layers.iter().rev().take(wanted) {
         let before = gpu.free_bytes()?;
-        if auto_fit_gpu_layers_with_headroom(
-            before,
-            gpu.reserved_bytes(),
-            headroom,
-            layer_bytes,
-            1,
-        ) == 0
+        if auto_fit_gpu_layers_with_headroom(before, gpu.reserved_bytes(), headroom, layer_bytes, 1)
+            == 0
         {
             match plan {
                 GpuLayerPlan::Auto => break,

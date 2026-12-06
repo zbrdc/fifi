@@ -109,8 +109,6 @@ pub mod reference;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mlx_executor;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
-mod mlx_kv_tier;
-#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mlx_expert_cache;
 #[cfg(all(
     feature = "native-fault-qualification",
@@ -120,6 +118,8 @@ mod mlx_expert_cache;
 mod mlx_expert_timing;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mlx_forward;
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+mod mlx_kv_tier;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod mlx_math;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]

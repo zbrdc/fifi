@@ -7,8 +7,8 @@ use std::{cell::RefCell, mem::size_of};
 use crate::{
     EngError,
     kernels::cuda::{
-        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceRange,
-        DeviceStream, PinnedBuf, plan_arena,
+        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
+        plan_arena,
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes},
             matvec_q::{MatvecCall, QuantType, ROWS_MULTIPLE},

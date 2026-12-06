@@ -4154,12 +4154,16 @@ fn session_parking_with_disk_tier_preserves_both_parking_and_durable_prefix_save
     {
         let tr = lock(&log);
         assert!(
-            tr.saves.iter().any(|&(len, kind)| len == 2_048 && kind == SaveKind::Root),
+            tr.saves
+                .iter()
+                .any(|&(len, kind)| len == 2_048 && kind == SaveKind::Root),
             "durable save_prefix must save Root when disk tier is active: {:?}",
             tr.saves
         );
         assert!(
-            tr.saves.iter().any(|&(len, kind)| len == 2_064 && kind == SaveKind::Tip),
+            tr.saves
+                .iter()
+                .any(|&(len, kind)| len == 2_064 && kind == SaveKind::Tip),
             "durable save_prefix must save Tip when disk tier is active: {:?}",
             tr.saves
         );
@@ -4874,7 +4878,10 @@ fn inflight_coalescing_injects_block_checkpoint_for_partial_prefix_match() {
     let u2 = usage(&collect(h2));
     let snap = snapshot(&engine);
     assert_eq!(u1.reused_tokens, 0);
-    assert_eq!(u2.reused_tokens, 48, "restored partial shared block at LCP=48");
+    assert_eq!(
+        u2.reused_tokens, 48,
+        "restored partial shared block at LCP=48"
+    );
     assert_eq!(snap.coalesced_followers, 1, "{snap:?}");
     assert_eq!(snap.coalesced_tokens_saved, 48, "{snap:?}");
     assert_eq!(snap.prefill_rows, 80 + 32, "{snap:?}");
@@ -4933,13 +4940,19 @@ fn inflight_coalescing_handles_leader_cancel_failover_and_follower_cancel_cleanl
     let u3 = usage(&collect(handles.remove(0)));
     let snap = snapshot(&engine);
     assert_eq!(u1.completion_tokens, 3, "promoted follower #1 completed");
-    assert_eq!(u3.completion_tokens, 3, "re-coalesced follower #3 completed");
+    assert_eq!(
+        u3.completion_tokens, 3,
+        "re-coalesced follower #3 completed"
+    );
     assert_eq!(u3.reused_tokens, 64, "follower #3 re-coalesced behind #1");
     assert!(
         snap.coalesced_leader_fallbacks >= 2,
         "fallback counter recorded leader cancel: {snap:?}"
     );
-    assert_eq!(snap.coalesced_followers, 1, "follower #3 coalesced: {snap:?}");
+    assert_eq!(
+        snap.coalesced_followers, 1,
+        "follower #3 coalesced: {snap:?}"
+    );
     assert_eq!(snap.coalesced_tokens_saved, 64, "{snap:?}");
     engine.shutdown();
 }

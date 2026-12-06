@@ -351,11 +351,7 @@ fn single_stream_and_deferred_health_match_host_and_detect_nonfinite() {
 
     // 3. Non-finite gate input is caught on both U3a (`verify_health_on`) and U3b (`health_buf`).
     let bad_pairs = upload(&ctx, &stream, [rows, 2 * h], |r, c| {
-        if r == rows - 1 && c == h {
-            2.0e19
-        } else {
-            1.0
-        }
+        if r == rows - 1 && c == h { 2.0e19 } else { 1.0 }
     });
     let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
     ctx.copy_device(

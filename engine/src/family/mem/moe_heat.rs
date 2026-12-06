@@ -385,7 +385,11 @@ fn compute_fraction_capacity(
     let net_reclaimable_bytes = gross_evicted_bytes.saturating_sub(cfg.staging_reserve_bytes);
     let raw_cells = net_reclaimable_bytes / geom.kv_bytes_per_cell;
     let net_extra_kv_cells = (raw_cells / geom.cell_granule) * geom.cell_granule;
-    (gross_evicted_bytes, net_reclaimable_bytes, net_extra_kv_cells)
+    (
+        gross_evicted_bytes,
+        net_reclaimable_bytes,
+        net_extra_kv_cells,
+    )
 }
 
 fn compute_unique_bps(
@@ -443,7 +447,11 @@ impl MonotonicCounterDiffer {
 
     /// Computes wrapping deltas from a consistent snapshot `[decode_words | prefill_words]` and
     /// advances `prev_*`. Returns `(&delta_decode, &delta_prefill)`.
-    pub(crate) fn diff_snapshot(&mut self, cur_decode: &[u32], cur_prefill: &[u32]) -> (&[u32], &[u32]) {
+    pub(crate) fn diff_snapshot(
+        &mut self,
+        cur_decode: &[u32],
+        cur_prefill: &[u32],
+    ) -> (&[u32], &[u32]) {
         debug_assert_eq!(cur_decode.len(), self.prev_decode.len());
         debug_assert_eq!(cur_prefill.len(), self.prev_prefill.len());
         for ((dst, prev), &cur) in self
@@ -1222,17 +1230,60 @@ mod tests {
         assert_eq!(parse_mode_str("X", None).unwrap(), None);
         assert_eq!(parse_mode_str("X", Some("0")).unwrap(), None);
         assert_eq!(parse_mode_str("X", Some("off")).unwrap(), None);
-        assert_eq!(parse_mode_str("X", Some("1")).unwrap(), Some(MoeHeatMode::Exact));
-        assert_eq!(parse_mode_str("X", Some("exact")).unwrap(), Some(MoeHeatMode::Exact));
-        assert_eq!(parse_mode_str("X", Some("gpu")).unwrap(), Some(MoeHeatMode::Gpu));
-        assert_eq!(parse_mode_str("X", Some("epoch")).unwrap(), Some(MoeHeatMode::Gpu));
-        assert_eq!(parse_mode_str("X", Some("compare")).unwrap(), Some(MoeHeatMode::Compare));
+        assert_eq!(
+            parse_mode_str("X", Some("1")).unwrap(),
+            Some(MoeHeatMode::Exact)
+        );
+        assert_eq!(
+            parse_mode_str("X", Some("exact")).unwrap(),
+            Some(MoeHeatMode::Exact)
+        );
+        assert_eq!(
+            parse_mode_str("X", Some("gpu")).unwrap(),
+            Some(MoeHeatMode::Gpu)
+        );
+        assert_eq!(
+            parse_mode_str("X", Some("epoch")).unwrap(),
+            Some(MoeHeatMode::Gpu)
+        );
+        assert_eq!(
+            parse_mode_str("X", Some("compare")).unwrap(),
+            Some(MoeHeatMode::Compare)
+        );
         assert!(parse_mode_str("X", Some("maybe")).is_err());
 
-        assert!(MoeHeatConfig { pcie_gb_s: 0.0, ..cfg }.validate().is_err());
-        assert!(MoeHeatConfig { ema_decay: 1.0, ..cfg }.validate().is_err());
-        assert!(MoeHeatConfig { epoch_ema_decay: 1.0, ..cfg }.validate().is_err());
-        assert!(MoeHeatConfig { epoch_steps: 0, ..cfg }.validate().is_err());
+        assert!(
+            MoeHeatConfig {
+                pcie_gb_s: 0.0,
+                ..cfg
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            MoeHeatConfig {
+                ema_decay: 1.0,
+                ..cfg
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            MoeHeatConfig {
+                epoch_ema_decay: 1.0,
+                ..cfg
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            MoeHeatConfig {
+                epoch_steps: 0,
+                ..cfg
+            }
+            .validate()
+            .is_err()
+        );
         assert!(
             MoeHeatGeometry::with_default_granule(40, 8, 16, 1_769_472, 10_880)
                 .validate()

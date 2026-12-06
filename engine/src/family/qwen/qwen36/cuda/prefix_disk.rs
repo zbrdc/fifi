@@ -232,7 +232,8 @@ impl QwenResidentStep<'_> {
             resolved,
             origin,
             &self.load_identity(),
-            retained, self.park.as_mut(),
+            retained,
+            self.park.as_mut(),
         );
         self.log_host_budget();
     }

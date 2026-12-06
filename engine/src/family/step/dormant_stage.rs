@@ -3669,18 +3669,33 @@ mod tests {
             .create_new(true)
             .open(&locked_other)
             .unwrap();
-        rustix::fs::flock(&held_file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .expect("lock simulated live sibling dormant slab");
+        rustix::fs::flock(
+            &held_file,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .expect("lock simulated live sibling dormant slab");
 
         let spill_1 = NvmeSpillFile::open(dir.path(), 1, 4_096).unwrap();
-        assert!(!orphan.exists(), "unlocked dormant orphan .slab must be swept");
-        assert!(locked_other.exists(), "flock-held dormant sibling .slab must survive");
+        assert!(
+            !orphan.exists(),
+            "unlocked dormant orphan .slab must be swept"
+        );
+        assert!(
+            locked_other.exists(),
+            "flock-held dormant sibling .slab must survive"
+        );
         assert!(kv_meta.exists(), "persistent CACHE.json must survive");
         assert!(spill_1.path().exists());
 
         let spill_2 = NvmeSpillFile::open(dir.path(), 2, 4_096).unwrap();
-        assert!(spill_1.path().exists(), "first live dormant slab must remain");
-        assert!(spill_2.path().exists(), "second live dormant slab must remain");
+        assert!(
+            spill_1.path().exists(),
+            "first live dormant slab must remain"
+        );
+        assert!(
+            spill_2.path().exists(),
+            "second live dormant slab must remain"
+        );
         let path_1 = spill_1.path().to_path_buf();
         let path_2 = spill_2.path().to_path_buf();
         drop(spill_2);

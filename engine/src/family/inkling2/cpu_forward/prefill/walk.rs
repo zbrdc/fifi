@@ -169,8 +169,13 @@ impl UnifiedConstants {
         for physical in 0..layers {
             let layer = format!("model.llm.layers.{physical}");
             let prefix = format!("{layer}.mlp");
-            let local = forward.spec.local_layer_ids.binary_search(&physical).is_ok();
-            let banked = core.num_passes > 1 && (core.core_start..core.core_end).contains(&physical);
+            let local = forward
+                .spec
+                .local_layer_ids
+                .binary_search(&physical)
+                .is_ok();
+            let banked =
+                core.num_passes > 1 && (core.core_start..core.core_end).contains(&physical);
             forward.fill_visit_constants(
                 &mut words[physical * CONSTANTS * width..][..CONSTANTS * width],
                 physical,
@@ -188,9 +193,7 @@ impl UnifiedConstants {
             dst[2 * experts..].copy_from_slice(&down_scales);
             host_bias.push(bias.into_owned());
         }
-        let embed_norm = forward
-            .weights
-            .vec("model.llm.embed_norm.weight", width)?;
+        let embed_norm = forward.weights.vec("model.llm.embed_norm.weight", width)?;
         words[embed_norm_off..][..width].copy_from_slice(&embed_norm);
         let attn = if include_attn {
             let taps = PrepShape::TAPS;
@@ -198,7 +201,11 @@ impl UnifiedConstants {
             for physical in 0..layers {
                 let layer = format!("model.llm.layers.{physical}");
                 let attn_prefix = format!("{layer}.attn");
-                let local = forward.spec.local_layer_ids.binary_search(&physical).is_ok();
+                let local = forward
+                    .spec
+                    .local_layer_ids
+                    .binary_search(&physical)
+                    .is_ok();
                 let kind = if local {
                     Attention::Local
                 } else {
@@ -303,12 +310,14 @@ impl UnifiedConstants {
 
     fn attn_sconv(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
         let e = self.attn_entry(physical)?;
-        self.buf.range(e.attn_sconv_off, PrepShape::TAPS * self.width * WORD)
+        self.buf
+            .range(e.attn_sconv_off, PrepShape::TAPS * self.width * WORD)
     }
 
     fn mlp_sconv(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
         let e = self.attn_entry(physical)?;
-        self.buf.range(e.mlp_sconv_off, PrepShape::TAPS * self.width * WORD)
+        self.buf
+            .range(e.mlp_sconv_off, PrepShape::TAPS * self.width * WORD)
     }
 }
 
@@ -458,7 +467,8 @@ impl DeviceConvWorkspace {
                 layout.kv_bytes,
             )?;
             write_plane(
-                &mut dst[layout.kv_off + CONV_PAST * layout.kv_bytes..][..CONV_PAST * layout.kv_bytes],
+                &mut dst[layout.kv_off + CONV_PAST * layout.kv_bytes..]
+                    [..CONV_PAST * layout.kv_bytes],
                 v,
                 layout.kv_bytes,
             )?;
@@ -619,9 +629,15 @@ impl UnifiedPrefill {
                 return Err(bad("the Inkling recipe and visits differ in length"));
             }
             let layout = recipe::token_layout(&layers);
-            let has_repeat = layers
-                .iter()
-                .any(|l| matches!(l.site, Site::DepthAttention { repeat: Repeat::Mark, .. }));
+            let has_repeat = layers.iter().any(|l| {
+                matches!(
+                    l.site,
+                    Site::DepthAttention {
+                        repeat: Repeat::Mark,
+                        ..
+                    }
+                )
+            });
             let has_banked = layout.iter().any(|v| v.3.is_some());
             let plane_count = 1 + usize::from(has_banked);
             let blocks = step_depth::blocks(&layers);
@@ -833,10 +849,14 @@ impl PrefillStep<'_> {
 
     fn verify_banked_attn_health(&self, rows: usize) -> Result<(), EngError> {
         let Some(controls) = &self.ws.controls else {
-            return Err(bad("unified walk missing attention controller health buffer"));
+            return Err(bad(
+                "unified walk missing attention controller health buffer",
+            ));
         };
         let Some((_, pinned)) = &controls.per_visit_health else {
-            return Err(bad("unified walk missing per-visit attention controller health"));
+            return Err(bad(
+                "unified walk missing per-visit attention controller health",
+            ));
         };
         let mut pinned = pinned.borrow_mut();
         pinned.complete(self.stream())?;
@@ -867,8 +887,12 @@ impl PrefillStep<'_> {
         let slab_bytes = dc.slab.bytes();
         let mut transfer = dc.transfer.borrow_mut();
         let queued = (|| -> Result<(), EngError> {
-            self.ctx
-                .copy_to_pinned(stream, self.ws.health.range(0, WORD)?, &mut transfer, depth_off)?;
+            self.ctx.copy_to_pinned(
+                stream,
+                self.ws.health.range(0, WORD)?,
+                &mut transfer,
+                depth_off,
+            )?;
             self.ctx.copy_to_pinned(
                 stream,
                 self.ws.expert_status.range(0, visits * WORD)?,
@@ -922,7 +946,9 @@ impl PrefillStep<'_> {
             .iter()
             .any(|chunk| u32::from_ne_bytes(*chunk) != 0)
         {
-            return Err(bad("invalid CUDA relative attention or convolution batch state"));
+            return Err(bad(
+                "invalid CUDA relative attention or convolution batch state",
+            ));
         }
         if ctrl_bytes > 0 {
             let mut ctrl_words = vec![0.0f32; ctrl_bytes / WORD];
@@ -1207,7 +1233,9 @@ impl Model for PrefillStep<'_> {
                 })?;
                 drop(control_span);
                 if !ran {
-                    return Err(bad("unified walk banked attention controller declined mid-chunk"));
+                    return Err(bad(
+                        "unified walk banked attention controller declined mid-chunk",
+                    ));
                 }
             } else {
                 let row_words = 3 * width;
@@ -1222,10 +1250,10 @@ impl Model for PrefillStep<'_> {
                                 .transpose()?,
                             norm: Some((self.ws.constants.visit_row(physical, 3 + source)?, eps)),
                             first_block: 0,
-                            out: self.ws.inputs.range(
-                                role * width * WORD,
-                                ((n - 1) * row_words + width) * WORD,
-                            )?,
+                            out: self
+                                .ws
+                                .inputs
+                                .range(role * width * WORD, ((n - 1) * row_words + width) * WORD)?,
                             stride: row_words,
                         },
                         (plane, blocks),
@@ -1292,7 +1320,9 @@ impl Model for PrefillStep<'_> {
         let mut states = self.states.borrow_mut();
         let mut attn_conv = bridge
             .admit_conv_external(self.f, &states[slot], n)?
-            .ok_or_else(|| EngError::MemoryPlan("unified walk attention conv out of memory".into()))?;
+            .ok_or_else(|| {
+                EngError::MemoryPlan("unified walk attention conv out of memory".into())
+            })?;
         let mut conv_guard = StreamDrain::new(stream);
         let keep = bridge.keep();
         if let Some((bank_blocks, first_block)) = bank {
@@ -1388,7 +1418,9 @@ impl Model for PrefillStep<'_> {
             })?;
             drop(control_span);
             if !ran {
-                return Err(bad("unified walk banked attention controller declined mid-chunk"));
+                return Err(bad(
+                    "unified walk banked attention controller declined mid-chunk",
+                ));
             }
             let health_range = per_visit_health.range(0, 3 * n * 2 * WORD)?;
             let mut pinned = per_visit_pinned.borrow_mut();
@@ -1513,10 +1545,7 @@ impl Model for PrefillStep<'_> {
             let pair_words = 2 * width;
             let fill = |[pairs, gamma]: [DeviceRange<'_>; 2]| {
                 let half = |side: usize| {
-                    pairs.slice(
-                        side * width * WORD,
-                        ((n - 1) * pair_words + width) * WORD,
-                    )
+                    pairs.slice(side * width * WORD, ((n - 1) * pair_words + width) * WORD)
                 };
                 depth.mix(
                     self.ctx,
@@ -1555,14 +1584,7 @@ impl Model for PrefillStep<'_> {
                     .as_ref()
                     .ok_or_else(|| bad("unified walk missing chunk controller health slab"))?;
                 let mlp_health = chunk_health.range((b * 12 * n + 9 * n) * WORD, 3 * n * WORD)?;
-                mlp.execute_device_deferred_on(
-                    self.f,
-                    n,
-                    deferred,
-                    fill,
-                    destination,
-                    mlp_health,
-                )?;
+                mlp.execute_device_deferred_on(self.f, n, deferred, fill, destination, mlp_health)?;
                 self.pending.borrow_mut().banked_mlp_health = false;
             } else {
                 mlp.execute_device_on(self.f, n, deferred, fill, destination)?;
@@ -1652,11 +1674,7 @@ impl Model for PrefillStep<'_> {
         };
         if let Some((attn_dst, mlp_dst)) = deferred_dsts {
             self.attention.finish_prefill_conv_tails_deferred(
-                self.ctx,
-                attn_conv,
-                mlp_conv,
-                attn_dst,
-                mlp_dst,
+                self.ctx, attn_conv, mlp_conv, attn_dst, mlp_dst,
             )?;
             let mut lens = self.hist_lens.borrow_mut();
             lens[1][slot] = (lens[1][slot] + rows).min(CONV_PAST);
@@ -1843,8 +1861,7 @@ fn run_unified_chunk_inner(
     let visits = forward.visits.len();
     let gate_rank = forward.spec.core.gate_rank as usize;
     #[cfg(test)]
-    let device_conv_switch =
-        device_conv_override.unwrap_or_else(|| Switch::PrefillDeviceConv.on());
+    let device_conv_switch = device_conv_override.unwrap_or_else(|| Switch::PrefillDeviceConv.on());
     #[cfg(not(test))]
     let device_conv_switch = Switch::PrefillDeviceConv.on();
     let device_conv = device_conv_switch
@@ -1883,14 +1900,8 @@ fn run_unified_chunk_inner(
     let ws = match pooled.take() {
         Some(existing) => existing,
         None => {
-            let Some(fresh) = UnifiedPrefill::allocate(
-                forward,
-                weights,
-                context,
-                rows,
-                capacity,
-                device_conv,
-            )?
+            let Some(fresh) =
+                UnifiedPrefill::allocate(forward, weights, context, rows, capacity, device_conv)?
             else {
                 return Ok(false);
             };
@@ -2107,8 +2118,7 @@ mod tests {
 
     #[test]
     fn device_stream_synced_and_pinned_complete_avoid_redundant_sync() {
-        const TEST: &str =
-            "inkling2::cpu_forward::prefill::walk::device_stream_synced_and_pinned_complete_avoid_redundant_sync";
+        const TEST: &str = "inkling2::cpu_forward::prefill::walk::device_stream_synced_and_pinned_complete_avoid_redundant_sync";
         if !crate::kernels::cuda::device_present(TEST) {
             return;
         }
@@ -2250,8 +2260,7 @@ mod tests {
 
     #[test]
     fn device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection() {
-        const TEST: &str =
-            "inkling2::cpu_forward::prefill::walk::device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection";
+        const TEST: &str = "inkling2::cpu_forward::prefill::walk::device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection";
         if !crate::kernels::cuda::device_present(TEST) {
             return;
         }
@@ -2653,9 +2662,7 @@ mod tests {
                         .all(|(a, b)| a.to_bits() == b.to_bits()),
                     "device_conv={device_conv} {label}: recovered decode logits differed from clean reference"
                 );
-                eprintln!(
-                    "Unified Walk rollback gate PASS: device_conv={device_conv} {label}"
-                );
+                eprintln!("Unified Walk rollback gate PASS: device_conv={device_conv} {label}");
             }
         }
     }

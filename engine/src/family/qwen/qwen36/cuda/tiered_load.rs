@@ -38,7 +38,10 @@ use crate::weights::{GgufExpertIndex, GgufHeader, GgufType, LocatorError};
 /// The choice is pinned by the pure test below and, on the device, by the rule-C bounds; [`tier_pool`]
 /// is where the load and those tests share it.
 fn tier_kernel() -> ExpertKernel {
-    ExpertKernel::Q8g(DotBackend::detect(), crate::kernels::cuda::q8_quant_policy())
+    ExpertKernel::Q8g(
+        DotBackend::detect(),
+        crate::kernels::cuda::q8_quant_policy(),
+    )
 }
 
 /// The CPU pool of the tier: `threads` workers running [`tier_kernel`] over experts of `shape`. The load and

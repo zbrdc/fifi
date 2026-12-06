@@ -61,7 +61,10 @@ fn open_pinned_model(artifact: Artifact, path: &std::ffi::OsStr) -> GgufModel {
     }
     let model = GgufModel::open(Path::new(path)).unwrap().unwrap();
     if artifact == Artifact::Qwen4 {
-        crate::family::qwen::flash_next::load::gguf::qwen4_artifact::assert_published(model.weights.paths(), Path::new(path));
+        crate::family::qwen::flash_next::load::gguf::qwen4_artifact::assert_published(
+            model.weights.paths(),
+            Path::new(path),
+        );
     }
     model
 }

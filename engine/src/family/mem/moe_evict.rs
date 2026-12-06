@@ -294,9 +294,10 @@ impl MoeEvictConfig {
         unified_cost: Option<&str>,
     ) -> Result<(), EngError> {
         if let Some(raw) = swap_interval {
-            let v: u64 = raw.trim().parse().map_err(|_| {
-                bad_request(format!("{ENV_SWAP_INTERVAL}={raw:?} is not a u64"))
-            })?;
+            let v: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| bad_request(format!("{ENV_SWAP_INTERVAL}={raw:?} is not a u64")))?;
             self.swap_min_epoch_interval = v;
         }
         if let Some(raw) = async_stage {
@@ -398,11 +399,12 @@ impl MoeEvictConfig {
                     "{ENV_PREFILL_BUDGET_MIB_PER_K}={raw:?} is not an integer"
                 ))
             })?;
-            cfg.prefill_pcie_budget_bytes_per_k_tokens = mib.checked_mul(1 << 20).ok_or_else(|| {
-                bad_request(format!(
-                    "{ENV_PREFILL_BUDGET_MIB_PER_K}={raw:?} overflows bytes"
-                ))
-            })?;
+            cfg.prefill_pcie_budget_bytes_per_k_tokens =
+                mib.checked_mul(1 << 20).ok_or_else(|| {
+                    bad_request(format!(
+                        "{ENV_PREFILL_BUDGET_MIB_PER_K}={raw:?} overflows bytes"
+                    ))
+                })?;
         }
         if let Some(raw) = max_pct {
             let pct: u8 = raw
@@ -434,21 +436,24 @@ impl MoeEvictConfig {
             cfg.policy = MoeEvictPolicy::parse(raw)?;
         }
         if let Some(raw) = swap_min_dwell {
-            let v: u64 = raw.trim().parse().map_err(|_| {
-                bad_request(format!("{ENV_SWAP_MIN_DWELL}={raw:?} is not a u64"))
-            })?;
+            let v: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| bad_request(format!("{ENV_SWAP_MIN_DWELL}={raw:?} is not a u64")))?;
             cfg.min_swap_dwell_epochs = v;
         }
         if let Some(raw) = swap_ratio {
-            let v: f64 = raw.trim().parse().map_err(|_| {
-                bad_request(format!("{ENV_SWAP_RATIO}={raw:?} is not a float"))
-            })?;
+            let v: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| bad_request(format!("{ENV_SWAP_RATIO}={raw:?} is not a float")))?;
             cfg.swap_hysteresis_ratio = v;
         }
         if let Some(raw) = max_swaps {
-            let v: usize = raw.trim().parse().map_err(|_| {
-                bad_request(format!("{ENV_MAX_SWAPS}={raw:?} is not a usize"))
-            })?;
+            let v: usize = raw
+                .trim()
+                .parse()
+                .map_err(|_| bad_request(format!("{ENV_MAX_SWAPS}={raw:?} is not a usize")))?;
             cfg.max_swaps_per_layer_per_epoch = v;
         }
         cfg.validate()?;
@@ -497,7 +502,9 @@ impl MoeEvictConfig {
                 self.nominal_pcie_gb_s
             )));
         }
-        if !self.pcie_ewma_alpha.is_finite() || !(0.0 < self.pcie_ewma_alpha && self.pcie_ewma_alpha <= 1.0) {
+        if !self.pcie_ewma_alpha.is_finite()
+            || !(0.0 < self.pcie_ewma_alpha && self.pcie_ewma_alpha <= 1.0)
+        {
             return Err(bad_request(format!(
                 "pcie_ewma_alpha ({}) must be in (0.0, 1.0]",
                 self.pcie_ewma_alpha
@@ -785,7 +792,9 @@ impl MoeEvictController {
             )));
         }
         if layer_expert_bytes.contains(&0) {
-            return Err(bad_request("layer_expert_bytes entries must all be nonzero"));
+            return Err(bad_request(
+                "layer_expert_bytes entries must all be nonzero",
+            ));
         }
         let total = geom.total_experts()?;
         let class_prior_gb_s = (TransferChannel::HostToDevicePcie.nominal_bps(hardware) / 1e9)
@@ -1042,7 +1051,8 @@ impl MoeEvictController {
                 additional_gross = additional_gross.saturating_add(cap_bytes);
             }
         }
-        let max_net = self.net_reclaimed_for(self.gross_evicted_bytes.saturating_add(additional_gross));
+        let max_net =
+            self.net_reclaimed_for(self.gross_evicted_bytes.saturating_add(additional_gross));
         let cur_net = self.net_reclaimed_for(self.gross_evicted_bytes);
         max_net.saturating_sub(cur_net)
     }
@@ -1097,8 +1107,7 @@ impl MoeEvictController {
     /// Maximum experts permitted to be evicted from any single layer (hard safety cap + never
     /// leaving fewer than `top_k` resident experts).
     fn max_evict_per_layer(&self) -> usize {
-        let pct_cap =
-            (self.geom.experts_per_layer * usize::from(self.cfg.max_evict_pct)) / 100;
+        let pct_cap = (self.geom.experts_per_layer * usize::from(self.cfg.max_evict_pct)) / 100;
         let floor_cap = self.geom.experts_per_layer.saturating_sub(self.geom.top_k);
         pct_cap.min(floor_cap)
     }
@@ -1106,8 +1115,7 @@ impl MoeEvictController {
     /// Maximum distinct routed layers permitted to hold evicted experts simultaneously.
     /// Floored at 2 (clamped to `geom.layers`) so small multi-layer models/tests remain packable.
     fn max_evicted_layers(&self) -> usize {
-        let pct_cap =
-            (self.geom.layers * usize::from(self.cfg.max_evicted_layers_pct)) / 100;
+        let pct_cap = (self.geom.layers * usize::from(self.cfg.max_evicted_layers_pct)) / 100;
         pct_cap.max(2).min(self.geom.layers)
     }
 
@@ -1161,7 +1169,8 @@ impl MoeEvictController {
                 },
                 now_secs,
             );
-            self.shadow_audit.record_latency_outcome(&pre_est, elapsed_ms);
+            self.shadow_audit
+                .record_latency_outcome(&pre_est, elapsed_ms);
         }
         self.cost_estimator.record_transfer(
             TransferChannel::HostToDevicePcie,
@@ -1373,9 +1382,8 @@ impl MoeEvictController {
                     if !self.evicted[flat] {
                         continue;
                     }
-                    let dwell_ok = self.last_transition_epoch[flat].is_none_or(|t| {
-                        epoch.saturating_sub(t) >= self.cfg.min_evict_dwell_epochs
-                    });
+                    let dwell_ok = self.last_transition_epoch[flat]
+                        .is_none_or(|t| epoch.saturating_sub(t) >= self.cfg.min_evict_dwell_epochs);
                     let (d, p) = self.expert_costs(heat, layer, expert, chunk);
                     candidates.push((layer, expert, bytes, d, p, dwell_ok));
                 }
@@ -1607,7 +1615,11 @@ impl MoeEvictController {
                     bucket[..cap].iter().map(|x| x.0).sum::<f64>() / cap as f64
                 };
                 let avg_pre = bucket[..cap].iter().map(|x| x.1).sum::<f64>() / cap as f64;
-                let already_compacted = if self.layer_evicted_count[l] > 0 { 0u8 } else { 1u8 };
+                let already_compacted = if self.layer_evicted_count[l] > 0 {
+                    0u8
+                } else {
+                    1u8
+                };
                 let dense_packable = if cap >= dense_threshold { 0u8 } else { 1u8 };
                 per_layer_score.push((l, already_compacted, dense_packable, avg_dec, avg_pre, cap));
             }
@@ -1926,8 +1938,9 @@ impl MoeEvictController {
             let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
             for expert in 0..e {
                 let flat = layer * e + expert;
-                let dwell_ok = self.last_transition_epoch[flat]
-                    .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+                let dwell_ok = self.last_transition_epoch[flat].is_none_or(|prev| {
+                    epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs
+                });
                 if !dwell_ok {
                     continue;
                 }
@@ -1975,8 +1988,7 @@ impl MoeEvictController {
                         } else {
                             hot_s > 0.0
                         };
-                        let payback_ok =
-                            (hot_s - cold_s) * self.cfg.swap_payback_epochs > 1.0;
+                        let payback_ok = (hot_s - cold_s) * self.cfg.swap_payback_epochs > 1.0;
                         ratio_ok && payback_ok
                     }
                     MoeEvictPolicy::DecayedLfu | MoeEvictPolicy::PhaseAware => {
@@ -2070,8 +2082,9 @@ impl MoeEvictController {
             let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
             for expert in 0..e {
                 let flat = layer * e + expert;
-                let dwell_ok = self.last_transition_epoch[flat]
-                    .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+                let dwell_ok = self.last_transition_epoch[flat].is_none_or(|prev| {
+                    epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs
+                });
                 if !dwell_ok {
                     continue;
                 }
@@ -2236,8 +2249,9 @@ impl MoeEvictController {
             let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
             for expert in 0..e {
                 let flat = layer * e + expert;
-                let dwell_ok = self.last_transition_epoch[flat]
-                    .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+                let dwell_ok = self.last_transition_epoch[flat].is_none_or(|prev| {
+                    epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs
+                });
                 if !dwell_ok {
                     continue;
                 }
@@ -2508,18 +2522,16 @@ mod tests {
         //  - Qwen-like:   4 layers x 64 experts, 1.77 MB/expert, 1x visits
         //  - Raon-like:   4 layers x 64 experts, 5.57 MB/expert, 1x visits
         //  - Inkling-like:4 layers x 64 experts, 5.14 MB/expert, core layers 1..3 visited 3x/tok (8 visits/tok)
-        let run_case = |expert_bytes: u64, visits_per_tok: usize, looped: bool| -> (usize, f64, usize, usize) {
+        let run_case = |expert_bytes: u64,
+                        visits_per_tok: usize,
+                        looped: bool|
+         -> (usize, f64, usize, usize) {
             let layers = 4usize;
             let experts = 64usize;
             let top_k = 4usize;
-            let geom = MoeHeatGeometry::with_default_granule(
-                layers,
-                experts,
-                top_k,
-                expert_bytes,
-                10_000,
-            )
-            .with_routed_visits_per_token(visits_per_tok);
+            let geom =
+                MoeHeatGeometry::with_default_granule(layers, experts, top_k, expert_bytes, 10_000)
+                    .with_routed_visits_per_token(visits_per_tok);
             let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
             let mut dec = vec![0u32; layers * experts];
             for l in 0..layers {
@@ -2843,21 +2855,19 @@ mod tests {
         for off_val in ["0", "false", "OFF", "no"] {
             let off = MoeEvictConfig::parse_env(Some(off_val), None, None, None, None).unwrap();
             assert!(!off.enabled, "{off_val} must keep enabled=false");
-            assert!(off.explicitly_disabled, "{off_val} must mark explicitly_disabled=true");
+            assert!(
+                off.explicitly_disabled,
+                "{off_val} must mark explicitly_disabled=true"
+            );
             assert!(
                 !off.allows_conditional_default(),
                 "{off_val} must block conditional defaults unconditionally"
             );
         }
 
-        let custom = MoeEvictConfig::parse_env(
-            Some("1"),
-            Some("120"),
-            Some("256"),
-            Some("20"),
-            Some("30"),
-        )
-        .unwrap();
+        let custom =
+            MoeEvictConfig::parse_env(Some("1"), Some("120"), Some("256"), Some("20"), Some("30"))
+                .unwrap();
         assert!(custom.enabled);
         assert!(!custom.explicitly_disabled);
         assert!(custom.allows_conditional_default());
@@ -2872,7 +2882,10 @@ mod tests {
         assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("0")).is_err());
         assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("101")).is_err());
         assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("abc")).is_err());
-        assert!(!def.use_mailbox, "CPU mailbox must stay default-off for 0-ULP GPU exact parity");
+        assert!(
+            !def.use_mailbox,
+            "CPU mailbox must stay default-off for 0-ULP GPU exact parity"
+        );
         let mb_on =
             MoeEvictConfig::parse_env_all(Some("1"), None, None, None, None, Some("1")).unwrap();
         assert!(mb_on.use_mailbox);
@@ -2987,7 +3000,11 @@ mod tests {
         let mut touched: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for m in &plan.to_evict {
             touched.insert(m.layer);
-            assert!(m.expert >= 20, "must never evict hot decode expert {}", m.expert);
+            assert!(
+                m.expert >= 20,
+                "must never evict hot decode expert {}",
+                m.expert
+            );
         }
         assert_eq!(
             touched.len(),
@@ -3270,7 +3287,8 @@ mod tests {
         //   CostAware payback gating must reject promoting it (avoiding transient thrashing).
         let (layers, n_experts, top_k) = (2usize, 32usize, 8usize);
         let expert_bytes = 2u64 << 20;
-        let geom = MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
+        let geom =
+            MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
 
         let replay = |policy: MoeEvictPolicy| -> (u64, u64, u64, u64) {
             let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
@@ -3357,7 +3375,12 @@ mod tests {
             }
             let noise_swaps = ctrl.report().swaps_committed_total - swaps_before_noise;
             let rep = ctrl.report();
-            (reload_bytes, rep.swap_bytes_total, rep.swaps_committed_total, noise_swaps)
+            (
+                reload_bytes,
+                rep.swap_bytes_total,
+                rep.swaps_committed_total,
+                noise_swaps,
+            )
         };
 
         let (static_rel, static_swp, static_cnt, _) = replay(MoeEvictPolicy::Static);
@@ -3368,7 +3391,10 @@ mod tests {
 
         assert_eq!(static_cnt, 0);
         assert_eq!(static_swp, 0);
-        assert!(cost_cnt > 0, "CostAware must adapt to sustained working-set shift");
+        assert!(
+            cost_cnt > 0,
+            "CostAware must adapt to sustained working-set shift"
+        );
         assert_eq!(
             cost_noise_swaps, 0,
             "CostAware payback gating must reject 1-chunk transient noise spike"
@@ -3405,7 +3431,8 @@ mod tests {
         // tokens (~1.12 reloads/epoch) rather than saturating both at 1.0!
         let (layers, n_experts, top_k) = (1usize, 16usize, 4usize);
         let expert_bytes = 2u64 << 20;
-        let geom = MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
+        let geom =
+            MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
         let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
         let cfg = MoeEvictConfig {
             enabled: true,
@@ -3462,7 +3489,10 @@ mod tests {
                 ctrl.commit_rebalance(&reb, &heat, 512);
             }
         }
-        assert!(total_swapped >= 2, "unclamped CostAware decode must promote [12..14) over 7%-hit [10..12)");
+        assert!(
+            total_swapped >= 2,
+            "unclamped CostAware decode must promote [12..14) over 7%-hit [10..12)"
+        );
         assert!(!ctrl.is_evicted(0, 12) && !ctrl.is_evicted(0, 13));
         assert!(ctrl.is_evicted(0, 10) && ctrl.is_evicted(0, 11));
         assert_eq!(ctrl.report().evicted_experts, 4);
@@ -3472,14 +3502,32 @@ mod tests {
         let bad_plan = RebalancePlan {
             epoch: heat.epochs_ingested(),
             swaps: vec![
-                ExpertSwap { layer: 99, evict_expert: 0, promote_expert: 10, bytes: expert_bytes },
-                ExpertSwap { layer: 0, evict_expert: 0, promote_expert: 0, bytes: expert_bytes },
-                ExpertSwap { layer: 0, evict_expert: 10, promote_expert: 0, bytes: expert_bytes }, // reversed residency
+                ExpertSwap {
+                    layer: 99,
+                    evict_expert: 0,
+                    promote_expert: 10,
+                    bytes: expert_bytes,
+                },
+                ExpertSwap {
+                    layer: 0,
+                    evict_expert: 0,
+                    promote_expert: 0,
+                    bytes: expert_bytes,
+                },
+                ExpertSwap {
+                    layer: 0,
+                    evict_expert: 10,
+                    promote_expert: 0,
+                    bytes: expert_bytes,
+                }, // reversed residency
             ],
             total_swap_bytes: 3 * expert_bytes,
         };
         ctrl.commit_rebalance(&bad_plan, &heat, 512);
-        assert_eq!(ctrl.report().swaps_committed_total, before.swaps_committed_total);
+        assert_eq!(
+            ctrl.report().swaps_committed_total,
+            before.swaps_committed_total
+        );
         assert_eq!(ctrl.report().evicted_experts, 4);
 
         // Mismatched geometry heat tracker returns noop cleanly without panicking.

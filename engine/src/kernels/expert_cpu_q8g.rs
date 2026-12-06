@@ -694,14 +694,7 @@ pub fn expert_down_half_q8g(
     act: &[f32],
     rows: std::ops::Range<usize>,
 ) -> Result<Vec<f32>, ExpertCpuError> {
-    expert_down_half_q8g_with_policy(
-        backend,
-        shape,
-        s,
-        act,
-        Q8QuantPolicy::LegacyFp32Scale,
-        rows,
-    )
+    expert_down_half_q8g_with_policy(backend, shape, s, act, Q8QuantPolicy::LegacyFp32Scale, rows)
 }
 
 /// Like [`expert_down_half_q8g`], with an explicit [`Q8QuantPolicy`].

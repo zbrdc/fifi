@@ -176,12 +176,7 @@ impl GpuMoeHeatObserver {
 
     /// Accumulates host-routed expert hits for one routed layer pass (used when a layer runs on
     /// a host-routed streamed/compacted path instead of GPU-routed `tally_layer`).
-    pub(crate) fn observe_host_ids(
-        &mut self,
-        routed_layer: usize,
-        is_prefill: bool,
-        ids: &[i32],
-    ) {
+    pub(crate) fn observe_host_ids(&mut self, routed_layer: usize, is_prefill: bool, ids: &[i32]) {
         if routed_layer >= self.geom.layers || ids.is_empty() {
             return;
         }
@@ -449,15 +444,15 @@ impl StepMoeHeat {
             cfg.epoch_steps
         );
         let observer = match cfg.mode {
-            MoeHeatMode::Gpu => {
-                Self::Gpu(Box::new(RefCell::new(GpuMoeHeatObserver::new(ctx, geom, cfg)?)))
-            }
-            MoeHeatMode::Exact | MoeHeatMode::Compare => Self::Host(Box::new(RefCell::new(
-                HostStepMoeHeat {
+            MoeHeatMode::Gpu => Self::Gpu(Box::new(RefCell::new(GpuMoeHeatObserver::new(
+                ctx, geom, cfg,
+            )?))),
+            MoeHeatMode::Exact | MoeHeatMode::Compare => {
+                Self::Host(Box::new(RefCell::new(HostStepMoeHeat {
                     tracker: MoeHeatTracker::new(geom, cfg)?,
                     pinned: None,
-                },
-            ))),
+                })))
+            }
         };
         Ok(Some(observer))
     }
@@ -532,10 +527,9 @@ impl StepMoeHeat {
         }
         let ids = ids.slice(0, byte_len)?;
         match self {
-            Self::Gpu(obs) => {
-                obs.borrow()
-                    .tally_layer(ctx, stream, routed_idx, is_prefill, ids, count)
-            }
+            Self::Gpu(obs) => obs
+                .borrow()
+                .tally_layer(ctx, stream, routed_idx, is_prefill, ids, count),
             Self::Host(host_cell) => {
                 let mut host = host_cell.borrow_mut();
                 if host.pinned.as_ref().is_none_or(|buf| buf.len() < byte_len) {
@@ -738,8 +732,14 @@ mod tests {
 
         let rep = obs.flush_and_sync_for_test(&ctx, &stream).expect("flush");
         let stats = rep.gpu_stats.expect("gpu stats");
-        assert_eq!(captures, 1, "graph must capture exactly once across 5 epochs");
-        assert_eq!(replays, 8, "all 8 post-capture steps must replay without recapture");
+        assert_eq!(
+            captures, 1,
+            "graph must capture exactly once across 5 epochs"
+        );
+        assert_eq!(
+            replays, 8,
+            "all 8 post-capture steps must replay without recapture"
+        );
         assert_eq!(stats.graph_captures, 1);
         assert_eq!(stats.graph_replays, 8);
         assert_eq!(stats.device_bytes, 2 * 2 * 16 * 4);

@@ -45,6 +45,7 @@ pub(in crate::family::qwen::flash_next) mod placement;
 pub(super) mod plan;
 mod ple_weights;
 pub(super) mod projector;
+mod qwen4_recipe;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod route_classifier_probe;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -69,7 +70,6 @@ mod testkit;
 pub(in super::super) mod token_feed;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod trunk;
-mod qwen4_recipe;
 mod weight_map;
 
 use std::path::Path;
@@ -892,6 +892,6 @@ fn names_this_architecture(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-pub(in super::super) mod tests;
-#[cfg(test)]
 pub(in super::super) mod qwen4_artifact;
+#[cfg(test)]
+pub(in super::super) mod tests;

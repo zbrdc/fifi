@@ -6184,10 +6184,7 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
     let nvme_dir: PathBuf = std::env::var_os("FIFI_PERSIST_NVME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!(
-                "fifi-persist-{ctx_tokens}-{}",
-                std::process::id()
-            ))
+            std::env::temp_dir().join(format!("fifi-persist-{ctx_tokens}-{}", std::process::id()))
         });
 
     if nvme_dir.exists() {
@@ -6303,18 +6300,18 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         }
         (kv_bytes + recurrent_bytes, kv_bytes, recurrent_bytes)
     };
-    let pump_until_idle = |disk: &mut HostStoreDisk,
-                           family: &StateFamily<'_, super::step::LoopPrefixPath>| {
-        let began = Instant::now();
-        while disk.pending() {
-            disk.pump_with(family, PUMP_IDLE_BYTES);
-            assert!(
-                began.elapsed().as_secs() < 600,
-                "kv disk writer stalled during spill pump"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
+    let pump_until_idle =
+        |disk: &mut HostStoreDisk, family: &StateFamily<'_, super::step::LoopPrefixPath>| {
+            let began = Instant::now();
+            while disk.pending() {
+                disk.pump_with(family, PUMP_IDLE_BYTES);
+                assert!(
+                    began.elapsed().as_secs() < 600,
+                    "kv disk writer stalled during spill pump"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
     let read_rss_mib = || -> f64 {
         std::fs::read_to_string("/proc/self/status")
             .ok()
@@ -6334,27 +6331,24 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
             info.free as f64 / (1024.0 * 1024.0),
         )
     };
-    let decode_greedy_n = |card: &mut CardStep,
-                           first_tok: u32,
-                           n: usize,
-                           vocab: usize|
-     -> (f64, Vec<u32>) {
-        let mut sampler = Sampler::new(SamplingParams::greedy(), 0);
-        let mut out = Vec::with_capacity(n);
-        let t0 = Instant::now();
-        let mut next = card
-            .next_token(first_tok, &mut sampler, vocab)
-            .expect("first decode token");
-        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        out.push(next);
-        for _ in 1..n {
-            next = card
-                .next_token(next, &mut sampler, vocab)
-                .expect("greedy decode token");
+    let decode_greedy_n =
+        |card: &mut CardStep, first_tok: u32, n: usize, vocab: usize| -> (f64, Vec<u32>) {
+            let mut sampler = Sampler::new(SamplingParams::greedy(), 0);
+            let mut out = Vec::with_capacity(n);
+            let t0 = Instant::now();
+            let mut next = card
+                .next_token(first_tok, &mut sampler, vocab)
+                .expect("first decode token");
+            let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
             out.push(next);
-        }
-        (first_ms, out)
-    };
+            for _ in 1..n {
+                next = card
+                    .next_token(next, &mut sampler, vocab)
+                    .expect("greedy decode token");
+                out.push(next);
+            }
+            (first_ms, out)
+        };
 
     let ctx = Rc::new(CudaContext::new().expect("cuda context"));
     let gguf = Arc::new(
@@ -6597,12 +6591,8 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         // Capture golden Tip@ctx follow-up greedy output directly on the live GPU state.
         card.feed_rows(&tip_followup[ctx_tokens..tip_followup.len() - 1])
             .expect("golden tip delta");
-        let (_, golden_tip_tokens) = decode_greedy_n(
-            &mut card,
-            *tip_followup.last().unwrap(),
-            GEN_TOKENS,
-            vocab,
-        );
+        let (_, golden_tip_tokens) =
+            decode_greedy_n(&mut card, *tip_followup.last().unwrap(), GEN_TOKENS, vocab);
 
         let saved_tip = store
             .save_loaded(
@@ -6652,12 +6642,8 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         card.set_restored_pos(ROOT_POS);
         card.feed_rows(&branch_prompt[ROOT_POS..branch_prompt.len() - 1])
             .expect("feed golden branch delta");
-        let (_, golden_branch_tokens) = decode_greedy_n(
-            &mut card,
-            *branch_prompt.last().unwrap(),
-            GEN_TOKENS,
-            vocab,
-        );
+        let (_, golden_branch_tokens) =
+            decode_greedy_n(&mut card, *branch_prompt.last().unwrap(), GEN_TOKENS, vocab);
 
         card.loop_step_mut()
             .import_snapshot(root_snap, Some(&base_prompt[..ROOT_POS]))
@@ -6861,11 +6847,15 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
             "expected Root@4096, Tip@ctx, and size-intact Corrupt@4160 in catalog after reopen"
         );
         assert!(
-            catalog.iter().any(|(k, _)| k.as_ref() == root_key.as_slice()),
+            catalog
+                .iter()
+                .any(|(k, _)| k.as_ref() == root_key.as_slice()),
             "Root@4096 missing from catalog after reopen"
         );
         assert!(
-            catalog.iter().any(|(k, _)| k.as_ref() == tip_key.as_slice()),
+            catalog
+                .iter()
+                .any(|(k, _)| k.as_ref() == tip_key.as_slice()),
             "Tip@ctx missing from catalog after reopen"
         );
 
@@ -6898,9 +6888,9 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         );
 
         let step_sess_a = |card: &mut CardStep,
-                               tok_a: &mut u32,
-                               sampler_a: &mut Sampler,
-                               samples: &mut Vec<f64>| {
+                           tok_a: &mut u32,
+                           sampler_a: &mut Sampler,
+                           samples: &mut Vec<f64>| {
             if card.fed() + 8 >= SESS_A_ROWS {
                 card.reset().expect("reset Session A on wrap");
                 card.feed_rows(&sess_a_prompt[..sess_a_prompt.len() - 1])
@@ -6925,13 +6915,9 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         // 3B. Off-thread O_DIRECT NVMe promotion of Tip@ctx concurrent with Session A decode.
         let cancel = Arc::new(AtomicBool::new(false));
         let nvme_t0 = Instant::now();
-        let AsyncPromoteStart::Started(promote_id) = disk.begin_async_promote(
-            &family,
-            &store,
-            &path,
-            &tip_followup,
-            Arc::clone(&cancel),
-        ) else {
+        let AsyncPromoteStart::Started(promote_id) =
+            disk.begin_async_promote(&family, &store, &path, &tip_followup, Arc::clone(&cancel))
+        else {
             panic!("expected async NVMe promote of Tip@ctx to start");
         };
         let mut nvme_read_itls = Vec::new();
@@ -6954,8 +6940,8 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
             .expect("disk tier hit recorded for Tip@ctx");
         let tip_nvme_verified_bytes = hit.bytes;
         assert_eq!(tip_nvme_verified_bytes, tip_total_bytes);
-        let tip_nvme_read_mib_s = (tip_nvme_verified_bytes as f64 / (1024.0 * 1024.0))
-            / (hit.ms / 1000.0).max(1e-6);
+        let tip_nvme_read_mib_s =
+            (tip_nvme_verified_bytes as f64 / (1024.0 * 1024.0)) / (hit.ms / 1000.0).max(1e-6);
 
         // 3C. Incremental copy-stream H2D restore (2 x 8 MiB/tick) concurrent with Session A.
         assert!(
@@ -7016,12 +7002,8 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         card.feed_rows(&tip_followup[ctx_tokens..tip_followup.len() - 1])
             .expect("restored tip delta prefill");
         let tip_delta_prefill_ms = d_t0.elapsed().as_secs_f64() * 1000.0;
-        let (tip_first_tok_ms, restored_tip_tokens) = decode_greedy_n(
-            &mut card,
-            *tip_followup.last().unwrap(),
-            GEN_TOKENS,
-            vocab,
-        );
+        let (tip_first_tok_ms, restored_tip_tokens) =
+            decode_greedy_n(&mut card, *tip_followup.last().unwrap(), GEN_TOKENS, vocab);
         assert_eq!(
             restored_tip_tokens, golden_tip_tokens,
             "cross-restart Tip@{ctx_tokens} greedy tokens diverged from golden"
@@ -7070,19 +7052,14 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         card.feed_rows(&branch_prompt[ROOT_POS..branch_prompt.len() - 1])
             .expect("branch delta prefill after Root@4096 fallback");
         let branch_delta_prefill_ms = br_d0.elapsed().as_secs_f64() * 1000.0;
-        let (branch_first_tok_ms, restored_branch_tokens) = decode_greedy_n(
-            &mut card,
-            *branch_prompt.last().unwrap(),
-            GEN_TOKENS,
-            vocab,
-        );
+        let (branch_first_tok_ms, restored_branch_tokens) =
+            decode_greedy_n(&mut card, *branch_prompt.last().unwrap(), GEN_TOKENS, vocab);
         assert_eq!(
             restored_branch_tokens, golden_branch_tokens,
             "cross-restart Root@4096 branch greedy tokens diverged from golden"
         );
         let branch_delta_ttft_ms = branch_delta_prefill_ms + branch_first_tok_ms;
-        let branch_restored_ttft_ms =
-            branch_nvme_promote_ms + branch_h2d_ms + branch_delta_ttft_ms;
+        let branch_restored_ttft_ms = branch_nvme_promote_ms + branch_h2d_ms + branch_delta_ttft_ms;
 
         (
             reopen_catalog_count,

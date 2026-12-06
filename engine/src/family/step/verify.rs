@@ -33,9 +33,9 @@ use crate::family::speculate::planner::{DepthChoice, LaneOffer};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec};
 use crate::family::speculate::window::Commit;
+use crate::family::step::async_pipe::InFlightPipeline;
 #[cfg(test)]
 use crate::family::step::async_pipe::{RoundCommit, RoundKey, RoundOutcome};
-use crate::family::step::async_pipe::InFlightPipeline;
 #[cfg(test)]
 use crate::family::step::cert_head::{CertArgmaxResult, CertifiedHeadScreen};
 

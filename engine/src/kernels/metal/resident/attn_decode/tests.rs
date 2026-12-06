@@ -722,7 +722,9 @@ fn attn_prefill_tiled_q16_and_q32_match_cpu_across_dims_tails_windows_and_sinks(
     // across d=128 and d=256 including linear, odd tails, sliding window, ring wrap, sinks, and gates.
     let dsplit_cases = [
         // (m, n_head, n_kv_head, head_dim, kv_len, window, ring, use_gate, use_sinks)
-        (17usize, 8usize, 2usize, 128usize, 19usize, 0usize, 0usize, false, true),
+        (
+            17usize, 8usize, 2usize, 128usize, 19usize, 0usize, 0usize, false, true,
+        ),
         (25, 8, 2, 128, 41, 16, 48, false, true),
         (33, 8, 2, 128, 65, 0, 0, true, false),
         (16, 16, 2, 256, 1, 0, 0, true, false),

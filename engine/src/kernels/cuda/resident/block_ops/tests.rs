@@ -1476,7 +1476,14 @@ fn the_unabsorbed_latent_fast_kernels_match_legacy() {
     cache_bytes.extend(0x7E00u16.to_le_bytes().repeat(64 * row));
     let cache = r.up_bytes(&cache_bytes);
 
-    for (k_base, k_len) in [(0usize, 1usize), (3, 17), (0, 64), (7, 128), (11, 129), (19, 257)] {
+    for (k_base, k_len) in [
+        (0usize, 1usize),
+        (3, 17),
+        (0, 64),
+        (7, 128),
+        (11, 129),
+        (19, 257),
+    ] {
         for (transpose_w, w) in [(true, &wk), (false, &wv)] {
             let bytes = heads * k_len * nope * 2;
             let out_legacy = r.up_bytes(&0x7E00u16.to_le_bytes().repeat(heads * k_len * nope));
@@ -1612,6 +1619,11 @@ fn the_unabsorbed_latent_fast_kernels_match_legacy() {
             got_fast.iter().all(|v| v.is_finite()),
             "fast unabsorbed output finite (n={n} pos0={pos0})"
         );
-        assert_close("mla_unabsorbed fast vs legacy", &got_fast, &got_legacy, 2e-3);
+        assert_close(
+            "mla_unabsorbed fast vs legacy",
+            &got_fast,
+            &got_legacy,
+            2e-3,
+        );
     }
 }

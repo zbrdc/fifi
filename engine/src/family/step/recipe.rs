@@ -1260,7 +1260,9 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 };
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
             }
-            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site on this device"),
+            Site::Gated { .. } => {
+                return unsupported(m.family(), "a gated residual site on this device");
+            }
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
                     return m.tap(visit, half, Stage::Read);
@@ -1367,7 +1369,9 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
                 core.cur.set(next);
             }
-            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site on this device"),
+            Site::Gated { .. } => {
+                return unsupported(m.family(), "a gated residual site on this device");
+            }
             Site::DepthAttention { seal, .. } => {
                 let site = m.depth_site()?;
                 let at = site_at(&site, visit)?;
