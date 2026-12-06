@@ -3452,6 +3452,7 @@ pub(crate) struct SessionParkStore {
     heads_kv: usize,
     head_dim: usize,
     q8_kv: bool,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
     single_plane: bool,
     full_block_bytes: usize,
     ram: ParkStore,
@@ -3622,6 +3623,7 @@ impl SessionParkStore {
             heads_kv,
             head_dim,
             q8_kv,
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             single_plane,
             full_block_bytes,
             ram: ParkStore::new(ram_budget),
@@ -5402,7 +5404,7 @@ impl SessionParkStore {
         cfg: SessionParkConfig,
     ) -> Result<Self, EngError> {
         let (ns_spec, ns, ident) = namespace_for_loop_step(spec, q8_kv, cfg.block_tokens);
-        let store = Self::new_cuda(
+        let mut store = Self::new_cuda(
             ctx,
             cfg,
             ns,
@@ -5412,8 +5414,10 @@ impl SessionParkStore {
             spec.heads_kv,
             spec.head_dim,
             q8_kv,
-        )?;
-        Ok(store.with_namespace_spec(ns_spec))
+        )?
+        .with_namespace_spec(ns_spec);
+        store.kv_transform = spec.kv_transform;
+        Ok(store)
     }
 
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] when explicitly opted into via
@@ -5491,8 +5495,14 @@ impl SessionParkStore {
     ) -> Result<Self, EngError> {
         let attend_slots = state.attention_slots();
         let delta_slots = state.recurrent_slots();
-        let (single_plane, heads_kv, head_dim, q8_kv) = if attend_slots == 0 {
-            (false, 0, 0, false)
+        let (single_plane, heads_kv, head_dim, q8_kv, kv_transform) = if attend_slots == 0 {
+            (
+                false,
+                0,
+                0,
+                false,
+                crate::family::kv_format::KvTransformMeta::NONE,
+            )
         } else {
             let first = state.visit_spec(0)?;
             if first.sliding.is_some() {
@@ -5506,6 +5516,7 @@ impl SessionParkStore {
                     || cur.row_shape != first.row_shape
                     || cur.k_format != first.k_format
                     || cur.v_format != first.v_format
+                    || cur.transform != first.transform
                 {
                     return Err(bad_request(format!(
                         "SessionParkStore requires uniform non-sliding attention visits across 0..{attend_slots}"
@@ -5534,7 +5545,7 @@ impl SessionParkStore {
                 .map_err(|_| bad_request("heads_kv overflows usize"))?;
             let hd = usize::try_from(first.row_shape.head_dim)
                 .map_err(|_| bad_request("head_dim overflows usize"))?;
-            (single, hkv, hd, q8)
+            (single, hkv, hd, q8, first.transform)
         };
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let (ns_spec, ns, ident) = namespace_for_step_state(
@@ -5543,6 +5554,7 @@ impl SessionParkStore {
             position_encoding,
             (attend_slots, delta_slots, heads_kv, head_dim),
             (q8_kv, single_plane),
+            kv_transform,
             cfg.block_tokens,
             instance_id,
         );
@@ -5559,6 +5571,7 @@ impl SessionParkStore {
             single_plane,
         )?
         .with_namespace_spec(ns_spec);
+        store.kv_transform = kv_transform;
         store.instance_id = instance_id;
         Ok(store)
     }
@@ -5630,8 +5643,23 @@ impl SessionParkStore {
             self.instance_id,
             kv_transform,
         );
+        self.kv_transform = kv_transform;
         self.base_spec = Some(ns_spec);
         self.set_identity(ns, ident);
+    }
+
+    fn ensure_loop_step_transform(&self, state: &State) -> Result<(), EngError> {
+        for slot in 0..self.attend_slots {
+            let actual = state.visit_spec(slot)?.transform;
+            if actual != self.kv_transform {
+                return Err(bad_request(format!(
+                    "loop step anchor KV transform mismatch at slot {slot}: state has {}, store expects {}",
+                    actual.tag(),
+                    self.kv_transform.tag()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Saves a semantic GDN anchor from a [`LoopStep`] [`State`].
@@ -5665,6 +5693,10 @@ impl SessionParkStore {
                 state.attention_slots(),
                 self.attend_slots
             )));
+        }
+        if let Err(err) = self.ensure_loop_step_transform(state) {
+            let _ = self.telemetry.take_save_hint();
+            return Err(err);
         }
         let capacity = state.rows();
         let full_blocks = fed / self.config.block_tokens;
@@ -5932,6 +5964,10 @@ impl SessionParkStore {
                 state.attention_slots(),
                 self.attend_slots
             )));
+        }
+        if let Err(err) = self.ensure_loop_step_transform(state) {
+            let _ = self.telemetry.take_restore_skip_blocks();
+            return Err(err);
         }
         let capacity = state.rows();
         let max_len = limit.min(capacity).min(prompt.len() - 1);
@@ -6559,6 +6595,7 @@ impl SessionParkStore {
         let total_t0 = Instant::now();
         let capacity = state.rows();
         let max_len = limit.min(capacity).min(prompt.len().saturating_sub(1));
+        self.ensure_loop_step_transform(state)?;
         let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, max_len)? else {
             return Ok(0);
         };
@@ -7180,13 +7217,15 @@ fn zero_loop_step_kv_from_row(
     Ok(())
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(test, feature = "native-cuda"))]
+#[allow(clippy::too_many_arguments)]
 fn namespace_for_step_state(
     header: &GgufHeader,
     text_identity: &TokenizerIdentity,
     position_encoding: &PositionEncoding,
     geometry: (usize, usize, usize, usize),
     flags: (bool, bool),
+    kv_transform: crate::family::kv_format::KvTransformMeta,
     block_tokens: usize,
     instance_id: u64,
 ) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
@@ -7238,7 +7277,7 @@ fn namespace_for_step_state(
         rope_factor,
         original_context,
     };
-    let layout_digest = rope_spec.digest_optional_v(!single_plane);
+    let layout_digest = rope_spec.digest_with_transform(!single_plane, kv_transform);
     let (model_digest, gguf_tok_digest) = gguf_model_and_tokenizer_digests(header);
     let (tokenizer_digest, adapter_digest) = step_text_digests(gguf_tok_digest, text_identity);
 
@@ -12235,5 +12274,63 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_state_namespace_separates_kv_transforms() {
+        use crate::family::kv_format::{
+            KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr, KvTransformMeta, PositionEncoding,
+        };
+        use crate::tokenizer::TokenizerIdentity;
+        use crate::weights::GgufHeader;
+
+        let mut hdr_bytes = [0u8; 24];
+        hdr_bytes[..4].copy_from_slice(b"GGUF");
+        hdr_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let header = GgufHeader::parse(&mut &hdr_bytes[..], hdr_bytes.len() as u64, 1024)
+            .expect("parse minimal GGUF header");
+        let text_ident = TokenizerIdentity {
+            tokenizer_json: [0x11; 32],
+            tokenizer_config_json: [0x22; 32],
+            chat_template_jinja: [0x33; 32],
+            generation_config_json: [0x44; 32],
+        };
+        let pos_enc = PositionEncoding::rotary(64, 10_000.0, 1.0, 4096, [0, 0, 0], None);
+
+        let custom_salt = KvTransformMeta {
+            basis: KvBasis::SylvesterFwht256,
+            sign: KvSignPolicy::SplitMix64LayerV1 { salt: 0xdead_beef },
+            sink: KvSinkPolicy::None,
+            repr: KvStoredRepr::Native,
+        };
+        let make = |tx: KvTransformMeta| {
+            namespace_for_step_state(
+                &header,
+                &text_ident,
+                &pos_enc,
+                (10, 30, 2, 256),
+                (true, false),
+                tx,
+                128,
+                7,
+            )
+        };
+        let (spec_none, ns_none, id_none) = make(KvTransformMeta::NONE);
+        let (spec_rot, ns_rot, id_rot) = make(KvTransformMeta::FWHT_Q8_D256);
+        let (_, ns_rot_repeat, id_rot_repeat) = make(KvTransformMeta::FWHT_Q8_D256);
+        let (_, ns_salt, id_salt) = make(custom_salt);
+        let (_, ns_carrier, _) = make(KvTransformMeta::RESEARCH_Q4_SYM_DH256);
+
+        assert_eq!(ns_rot, ns_rot_repeat);
+        assert_eq!(id_rot.cache_config, id_rot_repeat.cache_config);
+        assert_ne!(ns_none, ns_rot);
+        assert_ne!(
+            spec_none.rope_and_layout_digest,
+            spec_rot.rope_and_layout_digest
+        );
+        assert_ne!(id_none.cache_config, id_rot.cache_config);
+        assert_ne!(ns_rot, ns_salt);
+        assert_ne!(id_rot.cache_config, id_salt.cache_config);
+        assert_ne!(ns_rot, ns_carrier);
     }
 }

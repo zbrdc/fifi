@@ -4976,7 +4976,7 @@ mod tests {
                 .unwrap()
         };
 
-        let tx_q8_rot = KvTransformMeta::QWEN36_Q8_DH256;
+        let tx_q8_rot = KvTransformMeta::FWHT_Q8_D256;
         let layout_rot = make_layout(tx_q8_rot);
         let plan = CheckpointPlan::for_layout(&layout_rot, 256, 2, None).unwrap();
         let shape_rot = SnapshotShape::from_layout(&layout_rot, 0).unwrap();

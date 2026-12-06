@@ -1354,7 +1354,7 @@ mod tests {
         plain.cache_config = spec.digest_with_transform(true, KvTransformMeta::NONE);
 
         let mut rotated = ident(ParkProfile::Q8);
-        rotated.cache_config = spec.digest_with_transform(true, KvTransformMeta::QWEN36_Q8_DH256);
+        rotated.cache_config = spec.digest_with_transform(true, KvTransformMeta::FWHT_Q8_D256);
 
         let mut alt_salt = ident(ParkProfile::Q8);
         alt_salt.cache_config = spec.digest_with_transform(

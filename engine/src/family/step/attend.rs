@@ -2368,11 +2368,11 @@ mod tests {
         // Positive admission for fused Int8G32 D*H_256.
         assert_eq!(
             resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, false, false).unwrap(),
-            KvTransformMeta::QWEN36_Q8_DH256
+            KvTransformMeta::FWHT_Q8_D256
         );
         assert_eq!(
             resolve_step_kv_transform(Some("q8_dh256"), true, 8, 2, 256, false, false).unwrap(),
-            KvTransformMeta::QWEN36_Q8_DH256
+            KvTransformMeta::FWHT_Q8_D256
         );
 
         // Reject F16, unsupported sub-byte research carriers, dormant recall, sparse indexers,

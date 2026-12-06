@@ -644,7 +644,7 @@ mod tests {
         use crate::family::kv_format::KvTransformMeta;
 
         assert_eq!(kv_transform_term(KvTransformMeta::NONE), None);
-        let q8_tx = kv_transform_term(KvTransformMeta::QWEN36_Q8_DH256).expect("active term");
+        let q8_tx = kv_transform_term(KvTransformMeta::FWHT_Q8_D256).expect("active term");
         let q4_tx = kv_transform_term(KvTransformMeta::RESEARCH_Q4_SYM_DH256).expect("q4 term");
         assert_ne!(q8_tx, q4_tx);
 

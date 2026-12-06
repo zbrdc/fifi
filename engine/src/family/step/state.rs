@@ -4014,7 +4014,7 @@ mod tests {
                 .unwrap()
         };
 
-        let tx_rot = KvTransformMeta::QWEN36_Q8_DH256;
+        let tx_rot = KvTransformMeta::FWHT_Q8_D256;
         let layout_rot = make_layout(16, tx_rot);
         let state_rot =
             State::from_layout(&Zeroed(OnDevice(&ctx)), &layout_rot).expect("alloc rot");

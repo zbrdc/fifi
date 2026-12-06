@@ -817,7 +817,7 @@ mod tests {
         assert!(check_import(&layout, &rotated_id, &empty_export).is_ok());
         for other in [
             KvTransformMeta::NONE,
-            KvTransformMeta::QWEN36_Q8_DH256,
+            KvTransformMeta::FWHT_Q8_D256,
             KvTransformMeta::RESEARCH_Q4_SYM_PLAIN,
             KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4,
         ] {

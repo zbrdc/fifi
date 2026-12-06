@@ -251,8 +251,8 @@ impl KvTransformMeta {
         repr: KvStoredRepr::Native,
     };
 
-    /// Qwen3.6 / `head_dim = 256` randomized `D*H_256` stored directly in native planes (`Int8G32`).
-    pub(crate) const QWEN36_Q8_DH256: Self = Self {
+    /// Randomized `D*H_256` (`head_dim = 256`) stored directly in native `Int8G32` planes.
+    pub(crate) const FWHT_Q8_D256: Self = Self {
         basis: KvBasis::SylvesterFwht256,
         sign: KvSignPolicy::SplitMix64LayerV1 {
             salt: KvSignPolicy::DEFAULT_SALT,
@@ -261,8 +261,8 @@ impl KvTransformMeta {
         repr: KvStoredRepr::Native,
     };
 
-    /// Inkling 2 (`head_dim = 128`) randomized `D*H_128` without sink preservation.
-    pub(crate) const INKLING_DH128: Self = Self {
+    /// Randomized `D*H_128` (`head_dim = 128`) stored directly in native `Int8` planes.
+    pub(crate) const FWHT_Q8_D128: Self = Self {
         basis: KvBasis::SylvesterFwht128,
         sign: KvSignPolicy::SplitMix64LayerV1 {
             salt: KvSignPolicy::DEFAULT_SALT,
@@ -271,8 +271,8 @@ impl KvTransformMeta {
         repr: KvStoredRepr::Native,
     };
 
-    /// Inkling 2 (`head_dim = 128`) randomized `D*H_128` with 4-token F16 sink sidecar.
-    pub(crate) const INKLING_DH128_SINK4_F16: Self = Self {
+    /// Randomized `D*H_128` (`head_dim = 128`) with 4-token F16 sink sidecar.
+    pub(crate) const FWHT_Q8_D128_SINK4_F16: Self = Self {
         basis: KvBasis::SylvesterFwht128,
         sign: KvSignPolicy::SplitMix64LayerV1 {
             salt: KvSignPolicy::DEFAULT_SALT,
@@ -317,12 +317,21 @@ impl KvTransformMeta {
         repr: KvStoredRepr::Int4AsymCarrier,
     };
 
+    /// Structural Hadamard native Int8 preset for a given `head_dim`, when implemented.
+    pub(crate) const fn for_head_dim(head_dim: u64) -> Option<Self> {
+        match head_dim {
+            128 => Some(Self::FWHT_Q8_D128),
+            256 => Some(Self::FWHT_Q8_D256),
+            _ => None,
+        }
+    }
+
     /// Strict parser for explicit opt-in switches; unknown names fail closed.
     pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "off" | "0" => Ok(Self::NONE),
-            "1" | "dh256" | "q8_dh256" | "int8_dh256" => Ok(Self::QWEN36_Q8_DH256),
-            "dh128" | "q8_dh128" | "int8_dh128" => Ok(Self::INKLING_DH128),
+            "1" | "dh256" | "q8_dh256" | "int8_dh256" => Ok(Self::FWHT_Q8_D256),
+            "dh128" | "q8_dh128" | "int8_dh128" => Ok(Self::FWHT_Q8_D128),
             "q4_sym_plain" | "int4_sym_plain" => Ok(Self::RESEARCH_Q4_SYM_PLAIN),
             "q4_sym_dh256" | "int4_sym_dh256" => Ok(Self::RESEARCH_Q4_SYM_DH256),
             "q4_sym_dh256_sink4" | "int4_sym_dh256_sink4" => Ok(Self::RESEARCH_Q4_SYM_DH256_SINK4),
@@ -331,6 +340,66 @@ impl KvTransformMeta {
                 "kv transform: unknown mode {other:?}; expected none, q8_dh256, q8_dh128, \
                  q4_sym_plain, q4_sym_dh256, q4_sym_dh256_sink4, or q4_asym_h256"
             ))),
+        }
+    }
+
+    /// Resolves an opt-in KV transform value against an explicit `(head_dim, allow_carriers)`
+    /// structural capability pair, mapping generic truthy toggles (`1`/`on`/`true`) to
+    /// [`Self::for_head_dim`].
+    pub(crate) fn parse_for_geometry(
+        env_name: &str,
+        raw: Option<&str>,
+        head_dim: u64,
+        allow_carriers: bool,
+    ) -> Result<Self, EngError> {
+        let Some(raw) = raw else {
+            return Ok(Self::NONE);
+        };
+        let norm = raw.trim().to_ascii_lowercase();
+        let tx = match norm.as_str() {
+            "" | "0" | "off" | "false" | "none" => Self::NONE,
+            "1" | "on" | "true" => Self::for_head_dim(head_dim).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{env_name}={raw:?} requires supported Hadamard head_dim (128 or 256), got {head_dim}"
+                ))
+            })?,
+            _ => Self::parse(raw)?,
+        };
+        if tx.is_none() {
+            return Ok(Self::NONE);
+        }
+        if !allow_carriers && tx.is_research_carrier() {
+            return Err(EngError::BadRequest(format!(
+                "{env_name}={raw:?} requires research carrier support"
+            )));
+        }
+        if let Some(expected_hd) = tx.expected_head_dim()
+            && expected_hd != head_dim
+        {
+            return Err(EngError::BadRequest(format!(
+                "{env_name}={raw:?} expects head_dim={expected_hd}, model has head_dim={head_dim}"
+            )));
+        }
+        Ok(tx)
+    }
+
+    /// Reads and validates an opt-in KV transform environment variable for `head_dim`.
+    pub(crate) fn parse_env_for_head_dim(
+        env_name: &str,
+        head_dim: u64,
+        allow_carriers: bool,
+    ) -> Result<Self, EngError> {
+        let Ok(raw) = std::env::var(env_name) else {
+            return Ok(Self::NONE);
+        };
+        Self::parse_for_geometry(env_name, Some(&raw), head_dim, allow_carriers)
+    }
+
+    /// Appends a persisted disk-namespace transform suffix whenever `tx` is active.
+    pub(crate) fn append_disk_tag(tx: Self, path: &mut String) {
+        if !tx.is_none() {
+            use std::fmt::Write as _;
+            let _ = write!(path, "; tx={}", tx.tag());
         }
     }
 
@@ -768,11 +837,11 @@ mod tests {
         );
         assert_eq!(
             KvTransformMeta::parse("q8_dh256").unwrap(),
-            KvTransformMeta::QWEN36_Q8_DH256
+            KvTransformMeta::FWHT_Q8_D256
         );
         assert_eq!(
             KvTransformMeta::parse("q8_dh128").unwrap(),
-            KvTransformMeta::INKLING_DH128
+            KvTransformMeta::FWHT_Q8_D128
         );
         assert_eq!(
             KvTransformMeta::parse("q4_sym_plain").unwrap(),
@@ -817,9 +886,9 @@ mod tests {
             KvTransformMeta::RESEARCH_Q4_SYM_DH256.layer_seed(0),
             KvTransformMeta::RESEARCH_Q4_SYM_DH256.layer_seed(1)
         );
-        assert!(KvTransformMeta::QWEN36_Q8_DH256.uses_fused_kv8());
-        assert!(KvTransformMeta::INKLING_DH128.uses_fused_kv8());
-        assert!(!KvTransformMeta::INKLING_DH128_SINK4_F16.uses_fused_kv8());
+        assert!(KvTransformMeta::FWHT_Q8_D256.uses_fused_kv8());
+        assert!(KvTransformMeta::FWHT_Q8_D128.uses_fused_kv8());
+        assert!(!KvTransformMeta::FWHT_Q8_D128_SINK4_F16.uses_fused_kv8());
         assert!(!KvTransformMeta::RESEARCH_Q4_SYM_DH256.uses_fused_kv8());
 
         // Format + head_dim validation rejects mismatched configurations.
@@ -828,12 +897,12 @@ mod tests {
             scale_bytes: 2,
         };
         assert!(
-            KvTransformMeta::QWEN36_Q8_DH256
+            KvTransformMeta::FWHT_Q8_D256
                 .validate_for_formats(int8_g32, Some(int8_g32), 256)
                 .is_ok()
         );
         assert!(
-            KvTransformMeta::QWEN36_Q8_DH256
+            KvTransformMeta::FWHT_Q8_D256
                 .validate_for_formats(int8_g32, Some(int8_g32), 128)
                 .is_err()
         );
@@ -856,9 +925,9 @@ mod tests {
         // Round-trip encode/decode and corruption rejection.
         for (tx, hd) in [
             (KvTransformMeta::NONE, 256u64),
-            (KvTransformMeta::QWEN36_Q8_DH256, 256),
-            (KvTransformMeta::INKLING_DH128, 128),
-            (KvTransformMeta::INKLING_DH128_SINK4_F16, 128),
+            (KvTransformMeta::FWHT_Q8_D256, 256),
+            (KvTransformMeta::FWHT_Q8_D128, 128),
+            (KvTransformMeta::FWHT_Q8_D128_SINK4_F16, 128),
             (KvTransformMeta::RESEARCH_Q4_SYM_PLAIN, 256),
             (KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4, 256),
             (KvTransformMeta::RESEARCH_Q4_ASYM_H256, 256),
@@ -866,15 +935,15 @@ mod tests {
             let bytes = tx.encode_bytes();
             assert_eq!(KvTransformMeta::decode_bytes(&bytes, hd).unwrap(), tx);
         }
-        let mut corrupt = KvTransformMeta::QWEN36_Q8_DH256.encode_bytes();
+        let mut corrupt = KvTransformMeta::FWHT_Q8_D256.encode_bytes();
         corrupt[0] = 99;
         assert!(KvTransformMeta::decode_bytes(&corrupt, 256).is_err());
 
-        let mut corrupt_repr = KvTransformMeta::QWEN36_Q8_DH256.encode_bytes();
+        let mut corrupt_repr = KvTransformMeta::FWHT_Q8_D256.encode_bytes();
         corrupt_repr[3] = 77;
         assert!(KvTransformMeta::decode_bytes(&corrupt_repr, 256).is_err());
 
-        let mut corrupt_pad = KvTransformMeta::QWEN36_Q8_DH256.encode_bytes();
+        let mut corrupt_pad = KvTransformMeta::FWHT_Q8_D256.encode_bytes();
         corrupt_pad[6] = 1;
         assert!(KvTransformMeta::decode_bytes(&corrupt_pad, 256).is_err());
 
@@ -885,5 +954,37 @@ mod tests {
         let mut corrupt_sink = KvTransformMeta::NONE.encode_bytes();
         corrupt_sink[2] = 1;
         assert!(KvTransformMeta::decode_bytes(&corrupt_sink, 256).is_err());
+
+        // Geometry-aware structural resolution stays family-agnostic and fail-closed.
+        assert_eq!(
+            KvTransformMeta::for_head_dim(128),
+            Some(KvTransformMeta::FWHT_Q8_D128)
+        );
+        assert_eq!(
+            KvTransformMeta::for_head_dim(256),
+            Some(KvTransformMeta::FWHT_Q8_D256)
+        );
+        assert_eq!(KvTransformMeta::for_head_dim(64), None);
+        assert_eq!(
+            KvTransformMeta::parse_for_geometry("FIFI_KV_HADAMARD", Some("1"), 128, false).unwrap(),
+            KvTransformMeta::FWHT_Q8_D128
+        );
+        assert_eq!(
+            KvTransformMeta::parse_for_geometry("FIFI_KV_HADAMARD", Some("1"), 256, false).unwrap(),
+            KvTransformMeta::FWHT_Q8_D256
+        );
+        assert!(
+            KvTransformMeta::parse_for_geometry("FIFI_KV_HADAMARD", Some("q8_dh256"), 128, false)
+                .is_err()
+        );
+        assert!(
+            KvTransformMeta::parse_for_geometry(
+                "FIFI_KV_HADAMARD",
+                Some("q4_sym_dh256"),
+                256,
+                false
+            )
+            .is_err()
+        );
     }
 }

@@ -1225,14 +1225,14 @@ mod tests {
         let s_plain_q8 = build(KV_INT8_G32, ink_row, KvTransformMeta::NONE);
         let s_dh128_q8 = s_plain_q8
             .clone()
-            .with_visit_transforms(vec![KvTransformMeta::INKLING_DH128])
+            .with_visit_transforms(vec![KvTransformMeta::FWHT_Q8_D128])
             .expect("attach dh128 to plain q8 snapshot");
         assert!(
             s_plain_q8
                 .clone()
                 .with_visit_transforms(vec![
-                    KvTransformMeta::INKLING_DH128,
-                    KvTransformMeta::INKLING_DH128,
+                    KvTransformMeta::FWHT_Q8_D128,
+                    KvTransformMeta::FWHT_Q8_D128,
                 ])
                 .is_err(),
             "mismatched visit_transforms count must fail closed"
@@ -1240,7 +1240,7 @@ mod tests {
         assert!(
             s_plain_q8
                 .clone()
-                .with_visit_transforms(vec![KvTransformMeta::QWEN36_Q8_DH256])
+                .with_visit_transforms(vec![KvTransformMeta::FWHT_Q8_D256])
                 .is_err(),
             "head_dim=128 snapshot must reject d=256 transform"
         );
@@ -1255,7 +1255,7 @@ mod tests {
                 repr: KvStoredRepr::Native,
             },
         );
-        let s_dh128_q4 = build(int4_sym, ink_row, KvTransformMeta::INKLING_DH128);
+        let s_dh128_q4 = build(int4_sym, ink_row, KvTransformMeta::FWHT_Q8_D128);
         let s_dh128_alt_salt = build(
             int4_sym,
             ink_row,
@@ -1266,7 +1266,7 @@ mod tests {
                 repr: KvStoredRepr::Native,
             },
         );
-        let s_dh128_sink4_f16 = build(int4_sym, ink_row, KvTransformMeta::INKLING_DH128_SINK4_F16);
+        let s_dh128_sink4_f16 = build(int4_sym, ink_row, KvTransformMeta::FWHT_Q8_D128_SINK4_F16);
         let s_dh128_sink4_q8 = build(
             int4_sym,
             ink_row,
@@ -1373,13 +1373,13 @@ mod tests {
             spec_q4.digest_with_transform(true, KvTransformMeta::NONE)
         );
         let d_none = spec_q4.digest_with_transform(true, KvTransformMeta::NONE);
-        let d_dh = spec_q4.digest_with_transform(true, KvTransformMeta::INKLING_DH128);
-        let d_sink = spec_q4.digest_with_transform(true, KvTransformMeta::INKLING_DH128_SINK4_F16);
+        let d_dh = spec_q4.digest_with_transform(true, KvTransformMeta::FWHT_Q8_D128);
+        let d_sink = spec_q4.digest_with_transform(true, KvTransformMeta::FWHT_Q8_D128_SINK4_F16);
         let d_carrier = spec_q4.digest_with_transform(true, KvTransformMeta::RESEARCH_Q4_SYM_PLAIN);
         let mut spec_asym = spec_q4;
         spec_asym.k_format = int4_asym;
         spec_asym.v_format = int4_asym;
-        let d_asym = spec_asym.digest_with_transform(true, KvTransformMeta::INKLING_DH128);
+        let d_asym = spec_asym.digest_with_transform(true, KvTransformMeta::FWHT_Q8_D128);
         assert_ne!(d_none, d_dh);
         assert_ne!(d_dh, d_sink);
         assert_ne!(d_dh, d_asym);

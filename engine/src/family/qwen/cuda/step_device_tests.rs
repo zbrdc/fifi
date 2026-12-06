@@ -6204,7 +6204,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             f.routing,
             SYNTH_CEILING_ROWS,
             false,
-            KvTransformMeta::QWEN36_Q8_DH256,
+            KvTransformMeta::FWHT_Q8_D256,
         )
         .is_err(),
         "explicit F16 LoopStep must reject q8_dh256"
@@ -6230,7 +6230,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             f.routing,
             SYNTH_CEILING_ROWS,
             true,
-            KvTransformMeta::INKLING_DH128,
+            KvTransformMeta::FWHT_Q8_D128,
         )
         .is_err(),
         "d=256 LoopStep must reject dh128"
@@ -6244,7 +6244,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         f.routing,
         SYNTH_CEILING_ROWS,
         true,
-        KvTransformMeta::QWEN36_Q8_DH256,
+        KvTransformMeta::FWHT_Q8_D256,
     )
     .expect("open rotated LoopStep");
     let step_plain = LoopStep::open_model_with_kv(
@@ -6258,7 +6258,7 @@ fn loop_step_q8_hadamard_end_to_end() {
     .expect("open plain LoopStep");
 
     assert_ne!(step_rot.prefix_path(), step_plain.prefix_path());
-    let expected_tx_tag = format!("kv_transform {}", KvTransformMeta::QWEN36_Q8_DH256.tag());
+    let expected_tx_tag = format!("kv_transform {}", KvTransformMeta::FWHT_Q8_D256.tag());
     assert!(
         step_rot.numeric_path().contains(&expected_tx_tag),
         "expected {expected_tx_tag:?} in numeric_path: {}",
@@ -6297,7 +6297,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         f.routing,
         SYNTH_CEILING_ROWS,
         true,
-        KvTransformMeta::QWEN36_Q8_DH256,
+        KvTransformMeta::FWHT_Q8_D256,
     )
     .expect("open sequential rotated LoopStep");
     let mut seq_logits = Vec::with_capacity(4);
@@ -6310,7 +6310,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         }
     }
     // 3a. Verify At::Row m=4 matches 4 sequential decodes after identical prefill(36) under
-    //     QWEN36_Q8_DH256 at > 0.9999 cosine and bit-identical 4/4 argmax.
+    //     FWHT_Q8_D256 at > 0.9999 cosine and bit-identical 4/4 argmax.
     let mut step_prefill_then_dec = LoopStep::open_model_with_kv_transform(
         f.ctx.clone(),
         &f.loaded,
@@ -6318,7 +6318,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         f.routing,
         SYNTH_CEILING_ROWS,
         true,
-        KvTransformMeta::QWEN36_Q8_DH256,
+        KvTransformMeta::FWHT_Q8_D256,
     )
     .expect("open post-prefill decode rotated LoopStep");
     step_prefill_then_dec
@@ -6404,7 +6404,7 @@ fn loop_step_q8_hadamard_end_to_end() {
     drop(step_rot);
 
     // 4. Batched multi-sequence window (`step_parts_drawn` + `grow_part`) vs sequential `decode`
-    //    under QWEN36_Q8_DH256 (pins unfused batched WindowWalk == fused single-token decode).
+    //    under FWHT_Q8_D256 (pins unfused batched WindowWalk == fused single-token decode).
     let mut batched = LoopStep::open_model_with_kv_transform(
         f.ctx.clone(),
         &f.loaded,
@@ -6412,7 +6412,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         f.routing,
         SYNTH_CEILING_ROWS,
         true,
-        KvTransformMeta::QWEN36_Q8_DH256,
+        KvTransformMeta::FWHT_Q8_D256,
     )
     .expect("open batched rotated LoopStep");
     let prompts: [Vec<u32>; 3] = [
@@ -6519,7 +6519,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         f.routing,
         PERSIST_CELLS,
         true,
-        KvTransformMeta::QWEN36_Q8_DH256,
+        KvTransformMeta::FWHT_Q8_D256,
     )
     .expect("open persist rotated LoopStep");
     step_persist
@@ -6530,7 +6530,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         .expect("export rotated snapshot");
     assert_eq!(
         snap_rot.shape().visit_transforms,
-        vec![KvTransformMeta::QWEN36_Q8_DH256]
+        vec![KvTransformMeta::FWHT_Q8_D256]
     );
     assert!(
         step_plain_persist
@@ -6643,7 +6643,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         );
     }
 
-    // Reopen under matching QWEN36_Q8_DH256 -> promote from disk, import, continue greedy tokens bit-identically.
+    // Reopen under matching FWHT_Q8_D256 -> promote from disk, import, continue greedy tokens bit-identically.
     let mut step_reopen = LoopStep::open_model_with_kv_transform(
         f.ctx.clone(),
         &f.loaded,
@@ -6651,7 +6651,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         f.routing,
         PERSIST_CELLS,
         true,
-        KvTransformMeta::QWEN36_Q8_DH256,
+        KvTransformMeta::FWHT_Q8_D256,
     )
     .expect("reopen rotated LoopStep");
     let mut store_reopen = PrefixStore::with_limits(limits);
@@ -6684,6 +6684,198 @@ fn loop_step_q8_hadamard_end_to_end() {
     step_reopen
         .import_snapshot(restored_snap, Some(&persist_prompt[..PERSIST_POS]))
         .expect("import restored rotated snapshot");
+    // 6. Honeycomb SessionParkStore namespace isolation, transform enforcement, and semantic anchor
+    //    save/restore parity across both `from_step_state_config` and `from_loop_step_config`.
+    {
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::session_park::{AnchorKind, SessionParkConfig, SessionParkStore};
+        use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::state::State;
+        use crate::tokenizer::TokenizerIdentity;
+        use crate::weights::GgufHeader;
+
+        let mut hdr_bytes = [0u8; 24];
+        hdr_bytes[..4].copy_from_slice(b"GGUF");
+        hdr_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let park_hdr = GgufHeader::parse(&mut &hdr_bytes[..], hdr_bytes.len() as u64, 1024)
+            .expect("minimal GGUF header");
+        let park_tok = TokenizerIdentity {
+            tokenizer_json: [0x11; 32],
+            tokenizer_config_json: [0x22; 32],
+            chat_template_jinja: [0x33; 32],
+            generation_config_json: [0x44; 32],
+        };
+        let park_dir = tempfile::tempdir().unwrap();
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            block_tokens: 128,
+            max_entries: 4,
+            park_budget_bytes: 128 * 1024 * 1024,
+            nvme_dir: Some(park_dir.path().to_path_buf()),
+            nvme_max_bytes: Some(256 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+
+        let mixed_layout = StepStateLayout::builder(32)
+            .push_attention(
+                AttentionSpec::uniform(
+                    KV_INT8_G32,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 256,
+                    },
+                    None,
+                )
+                .with_transform(KvTransformMeta::FWHT_Q8_D256),
+            )
+            .push_attention(AttentionSpec::uniform(
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            ))
+            .finalize()
+            .expect("mixed transform layout");
+        let mixed_state = State::from_layout(&Zeroed(OnDevice(&f.ctx)), &mixed_layout)
+            .expect("allocate mixed transform state");
+        assert!(
+            SessionParkStore::from_step_state_config(
+                &f.ctx,
+                &mixed_state,
+                &park_hdr,
+                &park_tok,
+                &pos_enc,
+                park_cfg.clone(),
+            )
+            .is_err(),
+            "SessionParkStore::from_step_state_config must reject heterogeneous visit transforms"
+        );
+
+        let mut park_state = SessionParkStore::from_step_state_config(
+            &f.ctx,
+            step_reopen.state_for_test(),
+            &park_hdr,
+            &park_tok,
+            &pos_enc,
+            park_cfg.clone(),
+        )
+        .expect("rotated step_state park store");
+        let park_plain_state = SessionParkStore::from_step_state_config(
+            &f.ctx,
+            step_plain_persist.state_for_test(),
+            &park_hdr,
+            &park_tok,
+            &pos_enc,
+            park_cfg.clone(),
+        )
+        .expect("plain step_state park store");
+        assert_ne!(
+            park_state.namespace(),
+            park_plain_state.namespace(),
+            "step_state Honeycomb namespaces must isolate transformed and untransformed states"
+        );
+
+        let park_cancel = std::sync::atomic::AtomicBool::new(false);
+        let anchor_key = &persist_prompt[..PERSIST_POS + 1];
+        assert!(
+            step_reopen
+                .park_save_anchor(
+                    &mut park_state,
+                    anchor_key,
+                    AnchorKind::PostDecode,
+                    &park_cancel,
+                )
+                .expect("save rotated semantic anchor")
+        );
+        assert!(
+            step_plain_persist
+                .park_save_anchor(
+                    &mut park_state,
+                    anchor_key,
+                    AnchorKind::PostDecode,
+                    &park_cancel,
+                )
+                .is_err(),
+            "plain state must fail closed on rotated SessionParkStore::save_loop_step_anchor"
+        );
+        assert!(
+            step_plain_persist
+                .park_restore_anchor(
+                    &mut park_state,
+                    &persist_prompt[..PERSIST_POS + 2],
+                    PERSIST_POS + 1,
+                )
+                .is_err(),
+            "plain state must fail closed on rotated SessionParkStore::restore_loop_step_anchor"
+        );
+
+        let mut park_loop = SessionParkStore::from_loop_step_config(
+            &f.ctx,
+            step_reopen.spec_for_test(),
+            true,
+            park_cfg,
+        )
+        .expect("rotated loop_step park store");
+        assert!(
+            step_reopen
+                .park_save_anchor(
+                    &mut park_loop,
+                    anchor_key,
+                    AnchorKind::PostDecode,
+                    &park_cancel,
+                )
+                .expect("save rotated loop_step anchor")
+        );
+        assert!(
+            step_plain_persist
+                .park_save_anchor(
+                    &mut park_loop,
+                    anchor_key,
+                    AnchorKind::PostDecode,
+                    &park_cancel,
+                )
+                .is_err(),
+            "plain state must fail closed on rotated from_loop_step_config park store"
+        );
+
+        let mut step_park_reopen = LoopStep::open_model_with_kv_transform(
+            f.ctx.clone(),
+            &f.loaded,
+            &f.model,
+            f.routing,
+            PERSIST_CELLS,
+            true,
+            KvTransformMeta::FWHT_Q8_D256,
+        )
+        .expect("open rotated LoopStep for Honeycomb restore");
+        assert_eq!(
+            step_park_reopen
+                .park_restore_anchor(
+                    &mut park_state,
+                    &persist_prompt[..PERSIST_POS + 2],
+                    PERSIST_POS + 1,
+                )
+                .expect("restore rotated semantic anchor"),
+            PERSIST_POS + 1
+        );
+        let mut park_tokens = Vec::with_capacity(4);
+        let mut tok_p = persist_prompt[PERSIST_POS];
+        for pos in PERSIST_POS..(PERSIST_POS + 4) {
+            step_park_reopen
+                .decode(&f.gather(&[tok_p]), pos)
+                .expect("Honeycomb restored continued decode");
+            tok_p = SynthG4Fixture::argmax(&drain_row(&f.ctx, &step_park_reopen));
+            park_tokens.push(tok_p);
+        }
+        assert_eq!(
+            park_tokens, golden_tokens,
+            "continued generation after Honeycomb anchor restore must match bit-identically"
+        );
+    }
     let mut reopen_tokens = Vec::with_capacity(4);
     let mut tok_r = persist_prompt[PERSIST_POS];
     for pos in PERSIST_POS..(PERSIST_POS + 4) {

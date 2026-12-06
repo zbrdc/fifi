@@ -1492,6 +1492,16 @@ impl<'a> LoopStep<'a> {
         &self.stream
     }
 
+    #[cfg(test)]
+    pub(crate) fn spec_for_test(&self) -> &StepPlanSpec {
+        &self.spec
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_for_test(&self) -> &crate::family::step::state::State {
+        &self.state
+    }
+
     fn params_word(&self, offset: usize) -> Result<DeviceRange<'_>, EngError> {
         self.params.range(offset, 4)
     }
