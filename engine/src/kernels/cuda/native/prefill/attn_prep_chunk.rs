@@ -52,12 +52,14 @@ struct AttnPrepChunkArgsRaw {
     mode: c_int,
     eps: f32,
     rope_base: f32,
+    has_gate: c_int,
+    slot_ring: c_int,
     inv_freq: *const c_void,
 }
 
 const _: () = assert!(
-    size_of::<AttnPrepChunkArgsRaw>() == 128
-        && offset_of!(AttnPrepChunkArgsRaw, inv_freq) == 120
+    size_of::<AttnPrepChunkArgsRaw>() == 136
+        && offset_of!(AttnPrepChunkArgsRaw, inv_freq) == 128
         && offset_of!(AttnPrepChunkArgsRaw, proj) == 0
         && offset_of!(AttnPrepChunkArgsRaw, k_cache) == 24
         && offset_of!(AttnPrepChunkArgsRaw, q) == 40
@@ -70,6 +72,8 @@ const _: () = assert!(
         && offset_of!(AttnPrepChunkArgsRaw, rows) == 100
         && offset_of!(AttnPrepChunkArgsRaw, mode) == 104
         && offset_of!(AttnPrepChunkArgsRaw, eps) == 108
+        && offset_of!(AttnPrepChunkArgsRaw, has_gate) == 116
+        && offset_of!(AttnPrepChunkArgsRaw, slot_ring) == 120
 );
 
 unsafe extern "C" {
@@ -104,6 +108,8 @@ pub(in crate::kernels::cuda) struct AttnPrepChunkInts {
     pub(in crate::kernels::cuda) n_rot: c_int,
     pub(in crate::kernels::cuda) rows: c_int,
     pub(in crate::kernels::cuda) mode: c_int,
+    pub(in crate::kernels::cuda) has_gate: c_int,
+    pub(in crate::kernels::cuda) slot_ring: c_int,
 }
 
 /// The KV outputs one launch writes, by mode. The enum is the mode/NULL consistency rule: the
@@ -159,7 +165,8 @@ fn needs(io: &AttnPrepChunkRaw<'_>) -> Result<Needs, DeviceFailure> {
     let ints = &io.ints;
     let (m, heads, kv_heads) = (size(ints.m)?, size(ints.n_head)?, size(ints.n_kv_head)?);
     let (dim, ld, rows) = (size(ints.head_dim)?, size(ints.ld)?, size(ints.rows)?);
-    let row_width = product(&[heads * 2 + kv_heads * 2, dim])?;
+    let q_mul = if ints.has_gate == 1 { 2 } else { 1 };
+    let row_width = product(&[heads * q_mul + kv_heads * 2, dim])?;
     let proj = product(&[m.saturating_sub(1), ld, 4])?
         .checked_add(product(&[row_width, 4])?)
         .ok_or_else(invalid_argument)?;
@@ -287,6 +294,8 @@ fn c_args(io: &AttnPrepChunkRaw<'_>) -> AttnPrepChunkArgsRaw {
         mode: io.ints.mode,
         eps: io.eps,
         rope_base: io.rope_base,
+        has_gate: io.ints.has_gate,
+        slot_ring: io.ints.slot_ring,
         inv_freq: io
             .inv_freq
             .as_ref()

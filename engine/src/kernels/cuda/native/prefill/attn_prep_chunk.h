@@ -34,10 +34,10 @@
  * atomic) when status != NULL. The answer is block-uniform, so the early return happens before the
  * first barrier. A valid launch writes neither NaN nor status.
  *
- * Configurations: head_dim 256 only (the compiled head dim; every geometry value stays a run-time
- * argument, and a value the kernel refuses is INFERENCE_CUDA_INVALID_ARGUMENT before any launch,
- * never an assertion inside the kernel). The launch is asynchronous on stream (NULL: the default
- * stream; the Rust wrapper always passes one).
+ * Configurations: head_dim 128 or 256, has_gate 0 or 1, slot_ring 0 (linear p0 + m <= rows) or
+ * 1..=rows (ring pos % slot_ring), and n_rot 0 (NoPE) or a power of two in 2..=head_dim.
+ * Every other shape or value is refused with INFERENCE_CUDA_INVALID_ARGUMENT before any launch,
+ * never an assertion inside the kernel. The launch is asynchronous on stream (NULL: default).
  */
 #ifndef INFERENCE_CUDA_PREFILL_ATTN_PREP_CHUNK_H
 #define INFERENCE_CUDA_PREFILL_ATTN_PREP_CHUNK_H
@@ -68,12 +68,14 @@ typedef struct inference_cuda_attn_prep_chunk_args {
     int m;           /* tokens, 1..65535 (grid y) */
     int n_head;      /* 1..256 */
     int n_kv_head;   /* 1..64 */
-    int head_dim;    /* 256 */
-    int n_rot;       /* a power of two, 2..256 (the domain of the rope tolerance) */
-    int rows;        /* cache rows, 1..2^30 - 1, with p0 + m <= rows */
+    int head_dim;    /* 128 or 256 */
+    int n_rot;       /* 0 (NoPE) or a power of two, 2..head_dim */
+    int rows;        /* cache rows, 1..2^30 - 1 (with p0 + m <= rows when linear) */
     int mode;        /* INFERENCE_CUDA_PREP_APPEND_FP16 or INFERENCE_CUDA_PREP_ROWS_OUT */
     float eps;       /* finite, > 0 */
     float rope_base; /* finite, > 1; ignored when inv_freq is set */
+    int has_gate;    /* 0 or 1 */
+    int slot_ring;   /* 0 when linear; 1..=rows when ring */
     const void *inv_freq; /* NULL = derive from rope_base; else n_rot/2 f32 YaRN entries, 4-aligned */
 } inference_cuda_attn_prep_chunk_args;
 
@@ -94,8 +96,8 @@ int inference_cuda_attn_prep_chunk_fault_bad_bounds_launch(
 #endif
 
 #ifdef __cplusplus
-static_assert(sizeof(inference_cuda_attn_prep_chunk_args) == 128 &&
-              offsetof(inference_cuda_attn_prep_chunk_args, inv_freq) == 120 &&
+static_assert(sizeof(inference_cuda_attn_prep_chunk_args) == 136 &&
+              offsetof(inference_cuda_attn_prep_chunk_args, inv_freq) == 128 &&
               offsetof(inference_cuda_attn_prep_chunk_args, proj) == 0 &&
               offsetof(inference_cuda_attn_prep_chunk_args, k_cache) == 24 &&
               offsetof(inference_cuda_attn_prep_chunk_args, q) == 40 &&
@@ -107,11 +109,13 @@ static_assert(sizeof(inference_cuda_attn_prep_chunk_args) == 128 &&
               offsetof(inference_cuda_attn_prep_chunk_args, head_dim) == 92 &&
               offsetof(inference_cuda_attn_prep_chunk_args, rows) == 100 &&
               offsetof(inference_cuda_attn_prep_chunk_args, mode) == 104 &&
-              offsetof(inference_cuda_attn_prep_chunk_args, eps) == 108,
+              offsetof(inference_cuda_attn_prep_chunk_args, eps) == 108 &&
+              offsetof(inference_cuda_attn_prep_chunk_args, has_gate) == 116 &&
+              offsetof(inference_cuda_attn_prep_chunk_args, slot_ring) == 120,
               "inference_cuda_attn_prep_chunk_args layout");
 #else
-_Static_assert(sizeof(inference_cuda_attn_prep_chunk_args) == 128 &&
-               offsetof(inference_cuda_attn_prep_chunk_args, inv_freq) == 120 &&
+_Static_assert(sizeof(inference_cuda_attn_prep_chunk_args) == 136 &&
+               offsetof(inference_cuda_attn_prep_chunk_args, inv_freq) == 128 &&
                offsetof(inference_cuda_attn_prep_chunk_args, proj) == 0 &&
                offsetof(inference_cuda_attn_prep_chunk_args, k_cache) == 24 &&
                offsetof(inference_cuda_attn_prep_chunk_args, q) == 40 &&
@@ -123,7 +127,9 @@ _Static_assert(sizeof(inference_cuda_attn_prep_chunk_args) == 128 &&
                offsetof(inference_cuda_attn_prep_chunk_args, head_dim) == 92 &&
                offsetof(inference_cuda_attn_prep_chunk_args, rows) == 100 &&
                offsetof(inference_cuda_attn_prep_chunk_args, mode) == 104 &&
-               offsetof(inference_cuda_attn_prep_chunk_args, eps) == 108,
+               offsetof(inference_cuda_attn_prep_chunk_args, eps) == 108 &&
+               offsetof(inference_cuda_attn_prep_chunk_args, has_gate) == 116 &&
+               offsetof(inference_cuda_attn_prep_chunk_args, slot_ring) == 120,
                "inference_cuda_attn_prep_chunk_args layout");
 #endif
 

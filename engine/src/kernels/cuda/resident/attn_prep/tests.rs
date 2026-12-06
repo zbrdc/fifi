@@ -18,7 +18,7 @@
 use super::{
     AttnPrepCall, AttnPrepRowsCall, AttnPrepShape, HEAD_DIM, MAX_DECODE_ROWS, MAX_N_HEAD,
     MAX_N_KV_HEAD, MAX_ROWS, MAX_TOKENS, RopeParams, SlotMode, cache_bytes, check_rope,
-    check_shape, proj_bytes, q_bytes, row_width, rows_bytes,
+    check_shape, proj_bytes, q_bytes, row_width, row_width_for, rows_bytes,
 };
 use crate::EngError;
 use crate::kernels::cuda::resident::step_params::{
@@ -739,7 +739,7 @@ fn shape_rows() -> Vec<Row> {
     for v in [0, 257, usize::MAX] { add("n_head", "n_head", |fx, v| fx.shape.n_head = v, v); }
     for v in [0, 65] { add("n_kv_head", "n_kv_head", |fx, v| fx.shape.n_kv_head = v, v); }
     for v in [0, 65_536, usize::MAX] { add("m", "m", |fx, v| fx.shape.m = v, v); }
-    for v in [0, 1, 63, 96, 126, 258, 512, 1 << 20, usize::MAX] { add("n_rot", "n_rot", |fx, v| fx.shape.n_rot = v, v); }
+    for v in [1, 63, 96, 126, 258, 512, 1 << 20, usize::MAX] { add("n_rot", "n_rot", |fx, v| fx.shape.n_rot = v, v); }
     for v in [1, 1 << 30, 0, usize::MAX] { add("rows", "rows", |fx, v| fx.shape.rows = v, v); }
     for v in [4607, 0, usize::MAX] { add("ld", "ld", |fx, v| fx.shape.ld = v, v); }
     for v in [0.0, f32::NAN, f32::INFINITY, -1.0] {
@@ -748,8 +748,7 @@ fn shape_rows() -> Vec<Row> {
     for v in [1.0, 0.0, f32::NAN, f32::INFINITY] {
         rows.push(row(&format!("rope_base {v}"), "attn_prep: rope_base:", move |fx| fx.rope.rope_base = v));
     }
-    rows.push(row("has_gate false", "attn_prep: gate:", |fx| fx.shape.has_gate = false));
-    for r in [0, 1, 64, u32::MAX] {
+    for r in [0, 9, u32::MAX] {
         rows.push(row(&format!("Ring({r})"), "attn_prep: slot_ring:", move |fx| fx.shape.slot = SlotMode::Ring(r)));
     }
     rows.push(row("admit_pos + m > rows", "the step needs positions", |fx| fx.admit = fx.shape.rows - fx.shape.m + 1));
@@ -879,8 +878,10 @@ fn controls(fx: &mut Fx) {
 }
 
 #[test]
-fn attn_prep_refuses_the_configurations_it_cannot_run() {
-    if !testkit::device_present("attn_prep_refuses_the_configurations_it_cannot_run") {
+fn attn_prep_refuses_invalid_configurations_and_runs_ungated_nope_ring_128() {
+    if !testkit::device_present(
+        "attn_prep_refuses_invalid_configurations_and_runs_ungated_nope_ring_128",
+    ) {
         return;
     }
     let fx_for = |edit: ShapeEdit| {
@@ -888,20 +889,89 @@ fn attn_prep_refuses_the_configurations_it_cannot_run() {
         edit(&mut fx.shape);
         fx
     };
-    let edits: [(ShapeEdit, &str); 2] = [
-        (|s| s.has_gate = false, "attn_prep: gate:"),
-        (|s| s.slot = SlotMode::Ring(1024), "attn_prep: slot_ring:"),
+    let edits: [(ShapeEdit, &str); 3] = [
+        (|s| s.head_dim = 64, "attn_prep: head_dim:"),
+        (|s| s.slot = SlotMode::Ring(0), "attn_prep: slot_ring:"),
+        (|s| s.slot = SlotMode::Ring(9), "attn_prep: slot_ring:"),
     ];
     for (edit, tag) in edits {
         let fx = fx_for(edit);
         let result = fx.run();
         assert!(
-            matches!(&result, Err(EngError::BadRequest(m)) if m.contains(tag) && m.contains("Mellum")),
+            matches!(&result, Err(EngError::BadRequest(m)) if m.contains(tag)),
             "{tag}: {result:?}"
         );
         assert!(fx.caches_untouched(None));
     }
     fx_for(|_| {}).run().expect("a Qwen call succeeds");
+
+    // Verify ungated head_dim=128 + Ring(4) + n_rot=0 (NoPE) against CPU reference.
+    let mut ring_shape = AttnPrepShape {
+        m: 2,
+        n_head: 4,
+        n_kv_head: 2,
+        head_dim: 128,
+        n_rot: 0,
+        has_gate: false,
+        slot: SlotMode::Ring(4),
+        rows: 4,
+        ld: row_width_for(4, 2, 128, false),
+    };
+    let fx = Fx::new(&Cfg::new(ring_shape, 5));
+    fx.run().expect("ungated nope ring 128 runs");
+    let got_q: Vec<f32> = fx
+        .bytes(Q)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    let k_cache = fx.bytes(KC);
+    for t in 0..ring_shape.m {
+        let pos = 5 + t;
+        let row = &fx.data.proj[t * ring_shape.ld..];
+        let kv_base = ring_shape.n_head * ring_shape.head_dim;
+        for h in 0..ring_shape.n_head {
+            let reference = ref_head(
+                &row[h * ring_shape.head_dim..][..128],
+                &fx.data.q_norm,
+                pos,
+                0,
+                128,
+            );
+            for d in 0..128 {
+                let g = got_q[(t * ring_shape.n_head + h) * 128 + d];
+                assert!(
+                    (f64::from(g) - reference[d]).abs() <= 1e-4,
+                    "ring q t={t} h={h} d={d}"
+                );
+            }
+        }
+        let cell = pos % 4;
+        for j in 0..ring_shape.n_kv_head {
+            let reference = ref_head(
+                &row[kv_base + j * 128..][..128],
+                &fx.data.k_norm,
+                pos,
+                0,
+                128,
+            );
+            let off = (CANARY_ROWS * 4 + cell) * ring_shape.n_kv_head * 128 * 2 + j * 128 * 2;
+            for d in 0..128 {
+                let bits = u16::from_le_bytes([k_cache[off + d * 2], k_cache[off + d * 2 + 1]]);
+                let got = f16_value(bits);
+                assert!(
+                    (got - reference[d]).abs() <= 1e-2,
+                    "ring k t={t} j={j} d={d}"
+                );
+            }
+        }
+    }
+    ring_shape.n_rot = 128;
+    Fx::new(&Cfg::new(ring_shape, 6))
+        .run()
+        .expect("ungated rotary ring 128 runs");
 }
 
 // ---- T9: pure ----------------------------------------------------------------------------

@@ -474,3 +474,84 @@ fn attn_prep_512k_ring_rope_matches_f64_reference() {
         }
     }
 }
+
+#[test]
+fn attn_prep_nope_ungated_128_ring_matches_reference() {
+    let Ok(ctx) = MetalContext::new() else {
+        return;
+    };
+    let (m, n_head, n_kv_head, head_dim, n_rot, rows, pos0) = (2, 4, 2, 128, 0, 4, 5);
+    let ld = n_head * head_dim + n_kv_head * 2 * head_dim;
+    let proj: Vec<f32> = (0..m * ld)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let q_norm: Vec<f32> = (0..head_dim).map(|i| 0.8 + (i % 7) as f32 * 0.03).collect();
+    let k_norm: Vec<f32> = (0..head_dim).map(|i| 1.1 - (i % 5) as f32 * 0.04).collect();
+    let proj_buf = upload_f32s(&ctx, &proj);
+    let q_norm_buf = upload_f32s(&ctx, &q_norm);
+    let k_norm_buf = upload_f32s(&ctx, &k_norm);
+    let k_cache = ctx
+        .upload(&vec![0u8; rows * n_kv_head * head_dim * 2])
+        .unwrap();
+    let v_cache = ctx
+        .upload(&vec![0u8; rows * n_kv_head * head_dim * 2])
+        .unwrap();
+    let q_out = ctx.allocate(m * n_head * head_dim * 4).unwrap();
+    let eps = 1e-6f32;
+    let rope_base = 10_000.0f32;
+    ctx.attn_prep_chunk(AttnPrepChunkCall {
+        shape: AttnPrepShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            has_gate: false,
+            slot: SlotMode::Ring(rows as u32),
+            rows,
+            ld,
+        },
+        rope: RopeParams { eps, rope_base },
+        p0: pos0,
+        proj: proj_buf.range(0, proj.len() * 4).unwrap(),
+        q_norm: Some(q_norm_buf.range(0, head_dim * 4).unwrap()),
+        k_norm: Some(k_norm_buf.range(0, head_dim * 4).unwrap()),
+        inv_freq: None,
+        k_cache: k_cache.range(0, rows * n_kv_head * head_dim * 2).unwrap(),
+        v_cache: v_cache.range(0, rows * n_kv_head * head_dim * 2).unwrap(),
+        q: q_out.range(0, m * n_head * head_dim * 4).unwrap(),
+    })
+    .expect("attn_prep nope ring 128");
+    let got_q = read_f32s(&q_out, m * n_head * head_dim);
+    let got_k = read_f16s(&k_cache, rows * n_kv_head * head_dim);
+    for t in 0..m {
+        let cell = (pos0 + t) % rows;
+        for h in 0..n_head {
+            let src = &proj[t * ld + h * head_dim..][..head_dim];
+            let want = cpu_norm_and_rope(src, Some(&q_norm), eps, 0, pos0 + t, rope_base, None);
+            for d in 0..head_dim {
+                let gq = got_q[(t * n_head + h) * head_dim + d];
+                assert!((gq - want[d]).abs() <= 1e-4, "nope q t={t} h={h} d={d}");
+            }
+        }
+        for kh in 0..n_kv_head {
+            let k_base = t * ld + n_head * head_dim + kh * head_dim;
+            let want = cpu_norm_and_rope(
+                &proj[k_base..k_base + head_dim],
+                Some(&k_norm),
+                eps,
+                0,
+                pos0 + t,
+                rope_base,
+                None,
+            );
+            for d in 0..head_dim {
+                let gk = got_k[(cell * n_kv_head + kh) * head_dim + d];
+                assert!(
+                    (gk - f16_round(want[d])).abs() <= 1e-3,
+                    "nope k t={t} kh={kh} d={d}"
+                );
+            }
+        }
+    }
+}

@@ -229,7 +229,6 @@ fn plan_attn_prep(
         || !(1..=ATTN_PREP_MAX_HEADS).contains(&s.n_head)
         || !(1..=ATTN_PREP_MAX_KV_HEADS).contains(&s.n_kv_head)
         || !s.n_head.is_multiple_of(s.n_kv_head)
-        || s.n_rot == 0
         || s.n_rot > s.head_dim
         || !s.n_rot.is_multiple_of(2)
         || !(1..=ATTN_PREP_MAX_ROWS).contains(&s.rows)
@@ -315,12 +314,12 @@ fn plan_attn_prep(
         None => proj,
     };
     let inv_freq_range = match inv_freq {
-        Some(r) => {
+        Some(r) if s.n_rot > 0 => {
             require_range(shared, "inv_freq", &r, (s.n_rot / 2) * 4, RANGE_ALIGN)?;
             flags |= FLAG_INV_FREQ;
             r
         }
-        None => proj,
+        _ => proj,
     };
 
     let (pos_binding, status_binding, imm_pos) = match pos_source {

@@ -19,8 +19,8 @@ use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
-/// `slot_mode` of `inference_cuda_attn_prep_args`: the row is the position.
-const SLOT_POSITION: c_int = 0;
+/// `slot_mode` of `inference_cuda_attn_prep_args`: the row is position modulo ring.
+pub(in crate::kernels::cuda) const SLOT_RING: c_int = 1;
 
 /// Mirror of `inference_cuda_attn_prep_args` in `attn_prep.h`, field for field.
 #[repr(C)]
@@ -79,6 +79,9 @@ pub(in crate::kernels::cuda) struct AttnInts {
     pub(in crate::kernels::cuda) n_rot: c_int,
     pub(in crate::kernels::cuda) rows: c_int,
     pub(in crate::kernels::cuda) ld: c_int,
+    pub(in crate::kernels::cuda) has_gate: c_int,
+    pub(in crate::kernels::cuda) slot_mode: c_int,
+    pub(in crate::kernels::cuda) slot_ring: c_int,
 }
 
 pub(in crate::kernels::cuda) struct AttnPrepRaw<'a> {
@@ -122,7 +125,8 @@ fn needs(ints: &AttnInts) -> Result<Needs, DeviceFailure> {
     let (m, ld, rows) = (size(ints.m)?, size(ints.ld)?, size(ints.rows)?);
     let (heads, kv_heads) = (size(ints.n_head)?, size(ints.n_kv_head)?);
     let head_dim = size(ints.head_dim)?;
-    let row_w = product(&[heads * 2 + kv_heads * 2, head_dim])?;
+    let q_mul = if ints.has_gate == 1 { 2 } else { 1 };
+    let row_w = product(&[heads * q_mul + kv_heads * 2, head_dim])?;
     let proj_floats = product(&[m.saturating_sub(1), ld])?
         .checked_add(row_w)
         .ok_or_else(invalid_argument)?;
@@ -215,9 +219,9 @@ pub(in crate::kernels::cuda) fn attn_prep_launch(
         head_dim: ints.head_dim,
         n_rot: ints.n_rot,
         rows: ints.rows,
-        has_gate: 1,
-        slot_mode: SLOT_POSITION,
-        slot_ring: 0,
+        has_gate: ints.has_gate,
+        slot_mode: ints.slot_mode,
+        slot_ring: ints.slot_ring,
         eps: call.eps,
         rope_base: call.rope_base,
         inv_freq: call

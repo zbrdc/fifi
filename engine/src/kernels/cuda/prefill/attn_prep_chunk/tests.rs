@@ -52,7 +52,7 @@ const SLACK: usize = 1 << 20;
 /// The Qwen3.6 chunk shape at `m` tokens and `rows` cache rows, `p0` positions in.
 #[rustfmt::skip]
 fn qwen(m: usize, rows: usize, p0: i64) -> AttnPrepChunkShape {
-    AttnPrepChunkShape { m, n_head: 16, n_kv_head: 2, head_dim: D, n_rot: 64, rows, ld: row_width(16, 2, D), p0 }
+    AttnPrepChunkShape { m, n_head: 16, n_kv_head: 2, head_dim: D, n_rot: 64, has_gate: true, slot: SlotMode::Position, rows, ld: row_width(16, 2, D), p0 }
 }
 
 /// The same geometry in the vendored `attn_prep` shape.
@@ -413,13 +413,11 @@ fn refusal_phase(shape: AttnPrepChunkShape, out: Out, rows: Vec<Row>) -> Result<
 // ---- refusal tables: the shape and scalar rules (test 17 part 1, test 20's head_dim row) --
 
 #[test]
-fn attn_prep_chunk_refuses_a_head_dim_other_than_256() {
-    if !testkit::device_present("attn_prep_chunk_refuses_a_head_dim_other_than_256") {
+fn attn_prep_chunk_refuses_unsupported_head_dim() {
+    if !testkit::device_present("attn_prep_chunk_refuses_unsupported_head_dim") {
         return;
     }
-    // head_dim is a run-time argument; 256 is the compiled case and every other value is a
-    // typed refusal before any launch (never an assertion inside the kernel).
-    let rows: Vec<Row> = [128, 0, 512]
+    let rows: Vec<Row> = [64, 0, 512]
         .iter()
         .map(|&v| {
             row(
@@ -476,7 +474,7 @@ fn attn_prep_chunk_refuses_a_non_power_of_two_n_rot() {
     if !testkit::device_present("attn_prep_chunk_refuses_a_non_power_of_two_n_rot") {
         return;
     }
-    let rows: Vec<Row> = [0, 1, 63, 96, 126, 258, 512, 1 << 20, usize::MAX]
+    let rows: Vec<Row> = [1, 63, 96, 126, 258, 512, 1 << 20, usize::MAX]
         .iter()
         .map(|&v| {
             row(
@@ -1191,6 +1189,8 @@ fn attn_prep_chunk_512k_rope_matches_f64_reference() {
         n_kv_head: 1,
         head_dim: D,
         n_rot: 64,
+        has_gate: true,
+        slot: SlotMode::Position,
         rows: 524_288,
         p0: 524_284,
         ld: row_width(2, 1, D),

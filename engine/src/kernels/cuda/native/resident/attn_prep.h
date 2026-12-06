@@ -22,9 +22,10 @@
  * thread (integer atomic). No partial append happens while no other stream writes the pos word.
  * A valid launch writes neither NaN nor status.
  *
- * Configurations: head_dim 128 or 256 with an output gate and slot_mode 0 (row = position) run.
- * has_gate = 0 and slot_mode 1 (ring) are Mellum configurations and are refused
- * with INFERENCE_CUDA_INVALID_ARGUMENT before any launch, as is every bad shape below.
+ * Configurations: head_dim 128 or 256, has_gate 0 or 1, slot_mode 0 (position) or 1 (ring),
+ * and n_rot 0 (NoPE) or a power of two in 2..=head_dim. The gated/position/rotary case routes
+ * through the vendored kernel bit-for-bit; other valid configurations route through the native
+ * flexible kernel. Invalid shapes are refused with INFERENCE_CUDA_INVALID_ARGUMENT before launch.
  * The launch is asynchronous on stream (NULL: the default stream; the Rust wrapper always passes one).
  */
 #ifndef INFERENCE_CUDA_RESIDENT_ATTN_PREP_H
@@ -53,11 +54,11 @@ typedef struct inference_cuda_attn_prep_args {
     int n_head;     /* 1..256 */
     int n_kv_head;  /* 1..64 */
     int head_dim;   /* 128 or 256; every 256 below is this width */
-    int n_rot;      /* a power of two, 2..head_dim */
+    int n_rot;      /* 0 (NoPE) or a power of two, 2..head_dim */
     int rows;       /* cache rows, m..2^30 - 1 */
-    int has_gate;   /* 1 */
-    int slot_mode;  /* INFERENCE_CUDA_SLOT_POSITION */
-    int slot_ring;  /* 0 */
+    int has_gate;   /* 0 or 1 */
+    int slot_mode;  /* INFERENCE_CUDA_SLOT_POSITION or INFERENCE_CUDA_SLOT_RING */
+    int slot_ring;  /* 0 when POSITION; 1..=rows when RING */
     float eps;      /* finite, > 0 */
     float rope_base;/* finite, > 1; ignored when inv_freq is set */
     const void *inv_freq; /* NULL = derive from rope_base; else n_rot/2 f32 YaRN entries, 4-aligned */

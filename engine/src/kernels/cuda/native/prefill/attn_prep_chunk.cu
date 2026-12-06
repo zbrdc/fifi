@@ -37,7 +37,7 @@ struct ChunkArgs {
     float *k_rows;  // ROWS_OUT mode: [m][n_kv_head][D]
     float *v_rows;
     int *status;  // optional prefill status word
-    int ld, p0, m, n_head, n_kv_head, n_rot, rows, mode;
+    int ld, p0, m, n_head, n_kv_head, n_rot, rows, mode, has_gate, ring;
     float eps, rope_base;
     const float *inv_freq;  // NULL, or the n_rot/2 rope frequencies in place of rope_base's
 };
@@ -72,21 +72,26 @@ bool valid_pointers(const inference_cuda_attn_prep_chunk_args *a) {
 /* Every shape rule except the p0 bound, so the fault entry can reuse the check while it
  * deliberately violates that bound. */
 bool valid_shape_sans_bounds(const inference_cuda_attn_prep_chunk_args *a) {
+    const bool dim_ok = a->head_dim == 128 || a->head_dim == kHeadDim;
     const bool heads = a->n_head >= 1 && a->n_head <= kMaxHeads && a->n_kv_head >= 1 &&
                        a->n_kv_head <= kMaxKvHeads;
     const bool tokens = a->m >= 1 && a->m <= kMaxGridY;
-    const bool rope = a->n_rot >= 2 && a->n_rot <= kHeadDim &&
-                      (a->n_rot & (a->n_rot - 1)) == 0;  // a power of two (rope tolerance domain)
+    const bool rope = a->n_rot == 0 ||
+                      (a->n_rot >= 2 && a->n_rot <= a->head_dim &&
+                       (a->n_rot & (a->n_rot - 1)) == 0);  // 0 or a power of two
     const bool cache = a->rows >= 1 && a->rows <= kMaxRows;
+    const bool gate_ok = a->has_gate == 0 || a->has_gate == 1;
+    const bool ring_ok = a->slot_ring == 0 || (a->slot_ring >= 1 && a->slot_ring <= a->rows);
+    const long long q_mul = a->has_gate ? 2 : 1;
     const long long row_width =
-        ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * kHeadDim;
-    return a->head_dim == kHeadDim && heads && tokens && rope && cache && a->ld >= row_width;
+        ((long long)a->n_head * q_mul + (long long)a->n_kv_head * 2) * a->head_dim;
+    return dim_ok && heads && tokens && rope && cache && gate_ok && ring_ok && a->ld >= row_width;
 }
 
-/* The p0 bound the wrapper, this entry and the kernel all check: p0 >= 0 and p0 + m <= rows, the
- * sum in 64 bits. */
+/* The p0 bound: linear requires p0 + m <= rows, ring requires p0 + m <= kMaxRows (in 64 bits). */
 bool valid_bounds(const inference_cuda_attn_prep_chunk_args *a) {
-    return a->p0 >= 0 && (long long)a->p0 + a->m <= a->rows;
+    const long long limit = a->slot_ring > 0 ? (long long)kMaxRows : (long long)a->rows;
+    return a->p0 >= 0 && (long long)a->p0 + a->m <= limit;
 }
 
 bool valid_scalars(const inference_cuda_attn_prep_chunk_args *a) {
@@ -122,36 +127,33 @@ __device__ float block_sum(float v) {
 // vendored attn_prep_k with p0 a launch argument and the outputs chosen by the mode. kNorm =
 // false is the same kernel for a layer whose query and key heads are not normalized: the rope
 // turns the projection as it is. The kNorm = true instance is the kernel above unchanged.
-template <bool kNorm>
+template <int D, bool kNorm>
 __global__ void attn_prep_chunk_k(ChunkArgs a) {
-    constexpr int D = kHeadDim;
     __shared__ float x[D];
     int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
-    // The device re-check of the launch arguments, the vendored form (ops.cu:166-172): the answer
-    // is the same for every block, so the early return is block uniform and happens before the
-    // first barrier. A refused launch writes no cache row and no k/v row, sets q to NaN so the
-    // attention that reads it cannot yield a plausible value, and ORs mask 8 into the optional
-    // prefill status word.
-    if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > a.rows) {
+    const long long limit = a.ring > 0 ? (long long)kMaxRows : (long long)a.rows;
+    if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > limit) {
         if (a.status && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
             atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
         if (head < a.n_head) a.q[((size_t)t * a.n_head + head) * D + d] = __int_as_float(0x7fc00000);
         return;
     }
     int pos = a.p0 + t;
+    int cache_row = a.ring > 0 ? (pos % a.ring) : pos;
     const float *p = a.proj + (size_t)t * a.ld;
-    int kv_base = a.n_head * 2 * D;
+    int q_stride = a.has_gate ? 2 * D : D;
+    int kv_base = a.n_head * q_stride;
     if (head >= a.n_head + a.n_kv_head) {
         int vh = head - a.n_head - a.n_kv_head;
         float v = p[kv_base + (a.n_kv_head + vh) * D + d];
         if (a.mode == INFERENCE_CUDA_PREP_ROWS_OUT)
             a.v_rows[((size_t)t * a.n_kv_head + vh) * D + d] = v;
         else
-            a.v_cache[((size_t)pos * a.n_kv_head + vh) * D + d] = __float2half(v);
+            a.v_cache[((size_t)cache_row * a.n_kv_head + vh) * D + d] = __float2half(v);
         return;
     }
     bool is_q = head < a.n_head;
-    float v = is_q ? p[head * 2 * D + d] : p[kv_base + (head - a.n_head) * D + d];
+    float v = is_q ? p[head * q_stride + d] : p[kv_base + (head - a.n_head) * D + d];
     if (kNorm) {
         float rstd = rsqrtf(block_sum(v * v) / D + a.eps);
         x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
@@ -160,8 +162,8 @@ __global__ void attn_prep_chunk_k(ChunkArgs a) {
     }
     __syncthreads();
     float out = x[d];
-    int half = a.n_rot / 2;
-    if (d < a.n_rot) {
+    if (a.n_rot > 0 && d < a.n_rot) {
+        int half = a.n_rot / 2;
         int i = d % half;
         double freq = a.inv_freq ? (double)a.inv_freq[i] : pow((double)a.rope_base, -2.0 * i / a.n_rot);
         double theta = (double)pos * freq, sn_d, cs_d;
@@ -174,7 +176,7 @@ __global__ void attn_prep_chunk_k(ChunkArgs a) {
     } else if (a.mode == INFERENCE_CUDA_PREP_ROWS_OUT) {
         a.k_rows[((size_t)t * a.n_kv_head + head - a.n_head) * D + d] = out;
     } else {
-        a.k_cache[((size_t)pos * a.n_kv_head + head - a.n_head) * D + d] = __float2half(out);
+        a.k_cache[((size_t)cache_row * a.n_kv_head + head - a.n_head) * D + d] = __float2half(out);
     }
 }
 
@@ -197,6 +199,8 @@ ChunkArgs to_chunk_args(const inference_cuda_attn_prep_chunk_args *a) {
     k.n_rot = a->n_rot;
     k.rows = a->rows;
     k.mode = a->mode;
+    k.has_gate = a->has_gate;
+    k.ring = a->slot_ring;
     k.eps = a->eps;
     k.rope_base = a->rope_base;
     k.inv_freq = (const float *)a->inv_freq;
@@ -205,14 +209,21 @@ ChunkArgs to_chunk_args(const inference_cuda_attn_prep_chunk_args *a) {
 
 /* A null norm pair selects the instance without the per-head RMS norm. The branch is on the
  * host, so each instance is compiled as the kernel it is. */
-Failure launch_chunk(const ChunkArgs &k, void *stream) {
+Failure launch_chunk(const ChunkArgs &k, int head_dim, void *stream) {
     Failure failure;
-    if (k.q_norm)
-        attn_prep_chunk_k<true>
-            <<<dim3(k.n_head + 2 * k.n_kv_head, k.m), kHeadDim, 0, (cudaStream_t)stream>>>(k);
-    else
-        attn_prep_chunk_k<false>
-            <<<dim3(k.n_head + 2 * k.n_kv_head, k.m), kHeadDim, 0, (cudaStream_t)stream>>>(k);
+    dim3 grid(k.n_head + 2 * k.n_kv_head, k.m);
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    if (head_dim == 128) {
+        if (k.q_norm)
+            attn_prep_chunk_k<128, true><<<grid, 128, 0, cu_stream>>>(k);
+        else
+            attn_prep_chunk_k<128, false><<<grid, 128, 0, cu_stream>>>(k);
+    } else {
+        if (k.q_norm)
+            attn_prep_chunk_k<kHeadDim, true><<<grid, kHeadDim, 0, cu_stream>>>(k);
+        else
+            attn_prep_chunk_k<kHeadDim, false><<<grid, kHeadDim, 0, cu_stream>>>(k);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }
@@ -228,7 +239,7 @@ extern "C" int inference_cuda_attn_prep_chunk_launch(
         }
         const ChunkArgs k = to_chunk_args(a);
         /* The launch status is the only status: the kernel returns cudaGetLastError(). */
-        const Failure failure = launch_chunk(k, stream);
+        const Failure failure = launch_chunk(k, a->head_dim, stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
@@ -249,8 +260,8 @@ extern "C" int inference_cuda_attn_prep_chunk_fault_bad_bounds_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         ChunkArgs k = to_chunk_args(a);
-        k.p0 = a->rows;  // rows + m > rows: the bound violation, with p0 still in range of int
-        const Failure failure = launch_chunk(k, stream);
+        k.p0 = kMaxRows;  // guaranteed >= rows and > kMaxRows - m
+        const Failure failure = launch_chunk(k, a->head_dim, stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

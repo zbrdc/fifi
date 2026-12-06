@@ -49,7 +49,9 @@ use std::ffi::c_int;
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
-use crate::kernels::cuda::native::resident::attn_prep::{AttnInts, AttnPrepRaw, attn_prep_launch};
+use crate::kernels::cuda::native::resident::attn_prep::{
+    AttnInts, AttnPrepRaw, SLOT_RING, attn_prep_launch,
+};
 use crate::kernels::cuda::native::resident::{AttnPrepRowsRaw, attn_prep_rows_launch};
 use crate::kernels::cuda::resident::step_params::ensure_rows;
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
@@ -70,14 +72,9 @@ const fn norm_bytes(head_dim: usize) -> usize {
 /// Where row `*pos + t` of the cache lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotMode {
-    /// The row is the position (Qwen3.6, a linear cache).
+    /// The row is the position (a linear cache).
     Position,
-    /// The row is the position modulo the ring length (Mellum). Refused today; built by the refusal
-    /// tests only until that kernel exists.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "built by the refusal tests until a Mellum kernel")
-    )]
+    /// The row is the position modulo the ring length (sliding window).
     Ring(u32),
 }
 
@@ -142,13 +139,6 @@ fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("attn_prep: {tag}: {detail}"))
 }
 
-fn needs_mel_k1(tag: &str, detail: &str) -> EngError {
-    rule(
-        tag,
-        &format!("{detail}; this configuration needs the Mellum kernel"),
-    )
-}
-
 fn to_int(tag: &str, value: usize) -> Result<c_int, EngError> {
     c_int::try_from(value).map_err(|_| rule(tag, &format!("{tag} is {value}, above i32::MAX")))
 }
@@ -160,13 +150,29 @@ fn ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int, Eng
     to_int(tag, value)
 }
 
-/// Floats in one projection row: per q head `[q | gate]` of `head_dim` each, then the k heads,
-/// then the v heads. Saturates instead of overflowing, so it is total.
-pub(crate) fn row_width(n_head: usize, n_kv_head: usize, head_dim: usize) -> usize {
-    let pair = head_dim.saturating_mul(2);
+/// Floats in one projection row with explicit gate presence: when `has_gate` is true, each q
+/// head has `[q | gate]` (`2 * head_dim`); when false, `[q]` (`head_dim`).
+pub(crate) fn row_width_for(
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    has_gate: bool,
+) -> usize {
+    let q_stride = if has_gate {
+        head_dim.saturating_mul(2)
+    } else {
+        head_dim
+    };
+    let kv_pair = head_dim.saturating_mul(2);
     n_head
-        .saturating_mul(pair)
-        .saturating_add(n_kv_head.saturating_mul(pair))
+        .saturating_mul(q_stride)
+        .saturating_add(n_kv_head.saturating_mul(kv_pair))
+}
+
+/// Floats in one gated projection row: per q head `[q | gate]` of `head_dim` each, then the k
+/// heads, then the v heads. Saturates instead of overflowing, so it is total.
+pub(crate) fn row_width(n_head: usize, n_kv_head: usize, head_dim: usize) -> usize {
+    row_width_for(n_head, n_kv_head, head_dim, true)
 }
 
 /// Bytes `proj` must hold: `m` rows of stride `ld`, the last one `row_w` long.
@@ -198,44 +204,55 @@ pub(crate) fn rows_bytes(m: usize, n_kv_head: usize, head_dim: usize) -> usize {
         .saturating_mul(4)
 }
 
-fn check_configuration(shape: &AttnPrepShape) -> Result<(), EngError> {
+fn check_configuration(shape: &AttnPrepShape) -> Result<(c_int, c_int), EngError> {
     if !HEAD_DIMS.contains(&shape.head_dim) {
         return Err(rule(
             "head_dim",
             &format!("head_dim is {}, not one of {HEAD_DIMS:?}", shape.head_dim),
         ));
     }
-    if !shape.has_gate {
-        return Err(needs_mel_k1(
-            "gate",
-            "only a projection with an output gate runs",
-        ));
+    match shape.slot {
+        SlotMode::Position => Ok((0, 0)),
+        SlotMode::Ring(ring) => {
+            if ring == 0 || usize::try_from(ring).is_ok_and(|r| r > shape.rows) {
+                return Err(rule(
+                    "slot_ring",
+                    &format!("ring {ring} must be in 1..={}", shape.rows),
+                ));
+            }
+            Ok((
+                SLOT_RING,
+                to_int("slot_ring", usize::try_from(ring).unwrap_or(usize::MAX))?,
+            ))
+        }
     }
-    if let SlotMode::Ring(ring) = shape.slot {
-        return Err(needs_mel_k1(
-            "slot_ring",
-            &format!("a ring of {ring} rows is not supported, only SlotMode::Position runs"),
-        ));
-    }
-    Ok(())
 }
 
 /// Checks every shape rule and converts the integers once, so that no conversion can fail inside
 /// the launch closure.
 pub(in crate::kernels::cuda) fn check_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
-    check_configuration(shape)?;
     let n_head = ranged("n_head", shape.n_head, 1, MAX_N_HEAD)?;
     let n_kv_head = ranged("n_kv_head", shape.n_kv_head, 1, MAX_N_KV_HEAD)?;
     let m = ranged("m", shape.m, 1, MAX_TOKENS)?;
-    let n_rot = ranged("n_rot", shape.n_rot, 2, shape.head_dim)?;
-    if !shape.n_rot.is_power_of_two() {
-        return Err(rule(
-            "n_rot",
-            &format!("n_rot is {}, not a power of two", shape.n_rot),
-        ));
-    }
     let rows = ranged("rows", shape.rows, shape.m, MAX_ROWS)?;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let (slot_mode, slot_ring) = check_configuration(shape)?;
+    let n_rot = if shape.n_rot == 0 {
+        0
+    } else {
+        if !shape.n_rot.is_power_of_two() {
+            return Err(rule(
+                "n_rot",
+                &format!("n_rot is {}, not 0 or a power of two", shape.n_rot),
+            ));
+        }
+        ranged("n_rot", shape.n_rot, 2, shape.head_dim)?
+    };
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     if shape.ld < row_w {
         return Err(rule(
             "ld",
@@ -252,6 +269,9 @@ pub(in crate::kernels::cuda) fn check_shape(shape: &AttnPrepShape) -> Result<Att
         n_rot,
         rows,
         ld,
+        has_gate: c_int::from(shape.has_gate),
+        slot_mode,
+        slot_ring,
     })
 }
 
@@ -268,7 +288,12 @@ pub(crate) fn check_rope(rope: &RopeParams) -> Result<(), EngError> {
 /// Only valid after [`check_shape`], so the sizes cannot overflow.
 fn check_fit(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     let cache = cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim);
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
     if let Some((q_norm, k_norm)) = &call.norms {
@@ -298,7 +323,12 @@ fn check_fit(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
 /// their 4 bytes, not the whole `StepParams` block.
 fn check_apart(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     let cache = cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim);
     let written = [
         Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, shape.head_dim)),
@@ -374,11 +404,22 @@ fn rows_ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int
 /// rules are [`check_shape`]'s, `m` is bounded by the decode bound [`MAX_DECODE_ROWS`] and `rows`
 /// is the plane cell count.
 fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
-    check_configuration(shape)?;
     if shape.head_dim != HEAD_DIM {
         return Err(rows_rule(
             "head_dim",
             &format!("head_dim is {}, only 256 runs", shape.head_dim),
+        ));
+    }
+    if !shape.has_gate {
+        return Err(rows_rule(
+            "gate",
+            "only a projection with an output gate runs",
+        ));
+    }
+    if shape.slot != SlotMode::Position {
+        return Err(rows_rule(
+            "slot_ring",
+            "only SlotMode::Position runs in the rows handoff",
         ));
     }
     let n_head = rows_ranged("n_head", shape.n_head, 1, MAX_N_HEAD)?;
@@ -409,6 +450,9 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
         n_rot,
         rows,
         ld,
+        has_gate: 1,
+        slot_mode: 0,
+        slot_ring: 0,
     })
 }
 
@@ -504,7 +548,11 @@ impl CudaContext {
         let status = self.raw_range(&call.status)?;
         let ints = check_shape(&call.shape)?;
         check_rope(&call.rope)?;
-        ensure_rows(call.admit_pos, call.shape.m, call.shape.rows)?;
+        let row_bound = match call.shape.slot {
+            SlotMode::Position => call.shape.rows,
+            SlotMode::Ring(_) => MAX_ROWS,
+        };
+        ensure_rows(call.admit_pos, call.shape.m, row_bound)?;
         check_fit(&call)?;
         check_apart(&call)?;
         let inv_freq = call

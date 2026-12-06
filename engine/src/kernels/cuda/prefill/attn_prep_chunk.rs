@@ -41,11 +41,11 @@ use crate::kernels::cuda::native::prefill::attn_prep_chunk::{
 };
 use crate::kernels::cuda::native::prefill::attn_prep_chunk::{MODE_APPEND_FP16, MODE_ROWS_OUT};
 use crate::kernels::cuda::resident::attn_prep::{
-    RopeParams, cache_bytes, proj_bytes, q_bytes, row_width,
+    HEAD_DIMS, RopeParams, SlotMode, cache_bytes, proj_bytes, q_bytes, row_width_for,
 };
 
-/// The only head size of the kernel (the compiled case; every other value is the typed
-/// `head_dim` refusal, never an assumption inside the kernel).
+/// The legacy wide head size. Supported head sizes are `128` and `256` (`HEAD_DIMS`).
+#[cfg(test)]
 pub(crate) const HEAD_DIM: usize = 256;
 /// The most tokens one call takes (the grid's y extent).
 pub(crate) const MAX_TOKENS: usize = 65_535;
@@ -54,9 +54,9 @@ pub(crate) const MAX_N_KV_HEAD: usize = 64;
 pub(crate) const MAX_ROWS: usize = (1 << 30) - 1;
 
 /// Geometry of one chunk preparation: `m` tokens at the positions `p0 .. p0 + m`, `n_head`
-/// query heads over `n_kv_head` kv heads, the head size, the rotated dimensions `n_rot` (a
-/// power of two in `2..=256`), the cache length `rows` and the row length `ld` of the
-/// projection.
+/// query heads over `n_kv_head` kv heads, the head size (`128` or `256`), the rotated dimensions
+/// `n_rot` (`0` for NoPE or a power of two in `2..=head_dim`), whether `proj` carries a gate,
+/// the cache slot mode (`Position` or `Ring`), the cache length `rows`, and row stride `ld`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnPrepChunkShape {
     pub(crate) m: usize,
@@ -64,6 +64,8 @@ pub(crate) struct AttnPrepChunkShape {
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
     pub(crate) n_rot: usize,
+    pub(crate) has_gate: bool,
+    pub(crate) slot: SlotMode,
     pub(crate) rows: usize,
     pub(crate) ld: usize,
     /// The position of token 0: a launch argument, never a device word, so it is
@@ -137,18 +139,40 @@ pub(in crate::kernels::cuda) fn check_shape(
     shape: &AttnPrepChunkShape,
     mode: c_int,
 ) -> Result<AttnPrepChunkInts, EngError> {
-    let head_dim = ranged("head_dim", shape.head_dim, HEAD_DIM, HEAD_DIM)?;
+    if !HEAD_DIMS.contains(&shape.head_dim) {
+        return Err(rule(
+            "head_dim",
+            &format!("head_dim is {}, not one of {HEAD_DIMS:?}", shape.head_dim),
+        ));
+    }
+    let head_dim = to_int("head_dim", shape.head_dim)?;
     let n_head = ranged("n_head", shape.n_head, 1, MAX_N_HEAD)?;
     let n_kv_head = ranged("n_kv_head", shape.n_kv_head, 1, MAX_N_KV_HEAD)?;
     let m = ranged("m", shape.m, 1, MAX_TOKENS)?;
-    if !shape.n_rot.is_power_of_two() {
-        return Err(rule(
-            "n_rot",
-            &format!("n_rot is {}, not a power of two", shape.n_rot),
-        ));
-    }
-    let n_rot = ranged("n_rot", shape.n_rot, 2, HEAD_DIM)?;
+    let n_rot = if shape.n_rot == 0 {
+        0
+    } else {
+        if !shape.n_rot.is_power_of_two() {
+            return Err(rule(
+                "n_rot",
+                &format!("n_rot is {}, not 0 or a power of two", shape.n_rot),
+            ));
+        }
+        ranged("n_rot", shape.n_rot, 2, shape.head_dim)?
+    };
     let rows = ranged("rows", shape.rows, 1, MAX_ROWS)?;
+    let slot_ring = match shape.slot {
+        SlotMode::Position => 0,
+        SlotMode::Ring(ring) => {
+            if ring == 0 || usize::try_from(ring).is_ok_and(|r| r > shape.rows) {
+                return Err(rule(
+                    "slot_ring",
+                    &format!("ring {ring} must be in 1..={}", shape.rows),
+                ));
+            }
+            to_int("slot_ring", usize::try_from(ring).unwrap_or(usize::MAX))?
+        }
+    };
     if shape.p0 < 0 {
         return Err(rule("p0", &format!("p0 is {}, below 0", shape.p0)));
     }
@@ -156,16 +180,22 @@ pub(in crate::kernels::cuda) fn check_shape(
         .p0
         .checked_add(i64::try_from(shape.m).map_err(|_| rule("m", "m is too large"))?)
         .ok_or_else(|| rule("p0", "p0 + m overflows"))?;
-    if span > i64::try_from(shape.rows).map_err(|_| rule("rows", "rows is too large"))? {
+    let limit = match shape.slot {
+        SlotMode::Position => shape.rows,
+        SlotMode::Ring(_) => MAX_ROWS,
+    };
+    if span > i64::try_from(limit).map_err(|_| rule("rows", "rows is too large"))? {
         return Err(rule(
             "p0",
-            &format!(
-                "p0 + m is {span}, above the {rows} cache rows",
-                rows = shape.rows
-            ),
+            &format!("p0 + m is {span}, above the {limit} limit"),
         ));
     }
-    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     if shape.ld < row_w {
         return Err(rule(
             "ld",
@@ -182,6 +212,8 @@ pub(in crate::kernels::cuda) fn check_shape(
         n_rot,
         rows,
         mode,
+        has_gate: c_int::from(shape.has_gate),
+        slot_ring,
     })
 }
 
@@ -199,8 +231,13 @@ pub(crate) fn check_rope(rope: &RopeParams) -> Result<(), EngError> {
 /// cannot overflow (`attn_prep`'s saturating helpers).
 fn check_fit(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
-    let norm = HEAD_DIM * 4;
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
+    let norm = shape.head_dim * 4;
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
     if let Some((q_norm, k_norm)) = &call.norms {
         require_fit("q_norm", q_norm, norm, 4)?;
@@ -238,7 +275,12 @@ fn check_fit(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
 /// other.
 fn check_apart(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, shape.head_dim);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     let kv = match &call.mode {
         PrepChunkMode::AppendFp16 { .. } => {
             cache_bytes(shape.rows, shape.n_kv_head, shape.head_dim)
@@ -263,8 +305,8 @@ fn check_apart(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
         proj_bytes(shape.m, shape.ld, row_w),
     )];
     if let Some((q_norm, k_norm)) = &call.norms {
-        read.push(Claim::of("q_norm", q_norm, HEAD_DIM * 4));
-        read.push(Claim::of("k_norm", k_norm, HEAD_DIM * 4));
+        read.push(Claim::of("q_norm", q_norm, shape.head_dim * 4));
+        read.push(Claim::of("k_norm", k_norm, shape.head_dim * 4));
     }
     if let Some(inv_freq) = &call.inv_freq {
         read.push(Claim::of("inv_freq", inv_freq, shape.n_rot / 2 * 4));

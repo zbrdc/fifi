@@ -36,21 +36,28 @@ bool valid_pointers(const inference_cuda_attn_prep_args *a) {
            (a->inv_freq == NULL || aligned_to(a->inv_freq, 4));
 }
 
-/* The configurations the vendored kernel does not support (the Mellum ones) are refused here. */
+/* Supports head_dim 128/256, has_gate 0/1, linear or ring slot mode, and n_rot 0 (NoPE)
+ * or a power of two up to head_dim. */
 bool supported_configuration(const inference_cuda_attn_prep_args *a) {
-    return (a->head_dim == 128 || a->head_dim == kHead) && a->has_gate == 1 &&
-           a->slot_mode == INFERENCE_CUDA_SLOT_POSITION && a->slot_ring == 0;
+    const bool dim_ok = a->head_dim == 128 || a->head_dim == kHead;
+    const bool gate_ok = a->has_gate == 0 || a->has_gate == 1;
+    const bool slot_ok =
+        (a->slot_mode == INFERENCE_CUDA_SLOT_POSITION && a->slot_ring == 0) ||
+        (a->slot_mode == INFERENCE_CUDA_SLOT_RING && a->slot_ring >= 1 && a->slot_ring <= a->rows);
+    return dim_ok && gate_ok && slot_ok;
 }
 
 bool valid_shape(const inference_cuda_attn_prep_args *a) {
     const bool heads = a->n_head >= 1 && a->n_head <= kMaxHeads && a->n_kv_head >= 1 &&
                        a->n_kv_head <= kMaxKvHeads;
     const bool tokens = a->m >= 1 && a->m <= kMaxGridY;
-    const bool rope = a->n_rot >= 2 && a->n_rot <= a->head_dim &&
-                      (a->n_rot & (a->n_rot - 1)) == 0;  // a power of two
+    const bool rope = a->n_rot == 0 ||
+                      (a->n_rot >= 2 && a->n_rot <= a->head_dim &&
+                       (a->n_rot & (a->n_rot - 1)) == 0);  // 0 or power of two
     const bool cache = a->rows >= a->m && a->rows <= kMaxRows;
+    const long long q_mul = a->has_gate ? 2 : 1;
     const long long row_width =
-        ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * a->head_dim;
+        ((long long)a->n_head * q_mul + (long long)a->n_kv_head * 2) * a->head_dim;
     return heads && tokens && rope && cache && a->ld >= row_width;
 }
 
@@ -63,6 +70,126 @@ bool valid_attn_prep(const inference_cuda_attn_prep_args *a) {
            valid_scalars(a);
 }
 
+__device__ float prep_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ float prep_block_sum(float v) {
+    __shared__ float red[32];
+    v = prep_warp_sum(v);
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    v = lane < (int)blockDim.x / 32 ? red[lane] : 0.f;
+    return prep_warp_sum(v);
+}
+
+struct FlexPrepArgs {
+    const float *proj;
+    const float *q_norm;
+    const float *k_norm;
+    __half *k_cache;
+    __half *v_cache;
+    float *q;
+    const int *pos_dev;
+    int *status_dev;
+    const float *inv_freq;
+    int ld, m, n_head, n_kv_head, n_rot, rows, has_gate, ring;
+    float eps, rope_base;
+};
+
+template <int D, bool kNorm>
+__global__ void attn_prep_flex_k(FlexPrepArgs a) {
+    __shared__ float x[D];
+    int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    long long first = *a.pos_dev;
+    bool valid = a.ring > 0 ? (first >= 0 && first + a.m <= kMaxRows)
+                            : (first >= 0 && first + a.m <= a.rows);
+    if (!valid) {
+        if (a.status_dev && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+            atomicOr(a.status_dev, kStatusInvalidStepState);
+        if (head < a.n_head) a.q[((size_t)t * a.n_head + head) * D + d] = __int_as_float(0x7fc00000);
+        return;
+    }
+    int pos = (int)first + t;
+    int cache_row = a.ring > 0 ? (pos % a.ring) : pos;
+    const float *p = a.proj + (size_t)t * a.ld;
+    int q_stride = a.has_gate ? 2 * D : D;
+    int kv_base = a.n_head * q_stride;
+    if (head >= a.n_head + a.n_kv_head) {
+        int vh = head - a.n_head - a.n_kv_head;
+        float v = p[kv_base + (a.n_kv_head + vh) * D + d];
+        a.v_cache[((size_t)cache_row * a.n_kv_head + vh) * D + d] = __float2half(v);
+        return;
+    }
+    bool is_q = head < a.n_head;
+    float v = is_q ? p[head * q_stride + d] : p[kv_base + (head - a.n_head) * D + d];
+    if (kNorm) {
+        float rstd = rsqrtf(prep_block_sum(v * v) / D + a.eps);
+        x[d] = v * rstd * (is_q ? a.q_norm : a.k_norm)[d];
+    } else {
+        x[d] = v;
+    }
+    __syncthreads();
+    float out = x[d];
+    if (a.n_rot > 0 && d < a.n_rot) {
+        int half = a.n_rot / 2;
+        int i = d % half;
+        double freq = a.inv_freq ? (double)a.inv_freq[i] : pow((double)a.rope_base, -2.0 * i / a.n_rot);
+        double theta = (double)pos * freq, sn_d, cs_d;
+        sincos(theta, &sn_d, &cs_d);
+        float sn = (float)sn_d, cs = (float)cs_d;
+        out = d < half ? x[d] * cs - x[d + half] * sn : x[d - half] * sn + x[d] * cs;
+    }
+    if (is_q)
+        a.q[((size_t)t * a.n_head + head) * D + d] = out;
+    else
+        a.k_cache[((size_t)cache_row * a.n_kv_head + head - a.n_head) * D + d] = __float2half(out);
+}
+
+Failure launch_flex(const inference_cuda_attn_prep_args *a, void *stream) {
+    FlexPrepArgs k = {};
+    k.proj = (const float *)a->proj;
+    k.q_norm = (const float *)a->q_norm;
+    k.k_norm = (const float *)a->k_norm;
+    k.k_cache = (__half *)a->k_cache;
+    k.v_cache = (__half *)a->v_cache;
+    k.q = (float *)a->q;
+    k.pos_dev = (const int *)a->pos;
+    k.status_dev = (int *)a->status;
+    k.inv_freq = (const float *)a->inv_freq;
+    k.ld = a->ld;
+    k.m = a->m;
+    k.n_head = a->n_head;
+    k.n_kv_head = a->n_kv_head;
+    k.n_rot = a->n_rot;
+    k.rows = a->rows;
+    k.has_gate = a->has_gate;
+    k.ring = a->slot_mode == INFERENCE_CUDA_SLOT_RING ? a->slot_ring : 0;
+    k.eps = a->eps;
+    k.rope_base = a->rope_base;
+    dim3 grid(a->n_head + 2 * a->n_kv_head, a->m);
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    bool has_norm = a->q_norm != NULL && a->k_norm != NULL;
+    if (a->head_dim == 128) {
+        if (has_norm)
+            attn_prep_flex_k<128, true><<<grid, 128, 0, cu_stream>>>(k);
+        else
+            attn_prep_flex_k<128, false><<<grid, 128, 0, cu_stream>>>(k);
+    } else {
+        if (has_norm)
+            attn_prep_flex_k<kHead, true><<<grid, kHead, 0, cu_stream>>>(k);
+        else
+            attn_prep_flex_k<kHead, false><<<grid, kHead, 0, cu_stream>>>(k);
+    }
+    Failure failure;
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    return failure;
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_attn_prep_launch(const inference_cuda_attn_prep_args *a, void *stream,
@@ -71,6 +198,11 @@ extern "C" int inference_cuda_attn_prep_launch(const inference_cuda_attn_prep_ar
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (!valid_attn_prep(a)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (!(a->has_gate == 1 && a->slot_mode == INFERENCE_CUDA_SLOT_POSITION && a->n_rot >= 2)) {
+            const Failure failure = launch_flex(a, stream);
+            report_stage(out_stage, failure.stage);
+            return (int)failure.err;
         }
         kern::AttnArgs k = {};
         k.proj = (const float *)a->proj;
