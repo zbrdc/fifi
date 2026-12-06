@@ -107,7 +107,7 @@ pub mod qwen;
 pub mod raon;
 #[allow(
     dead_code,
-    reason = "the interface of the shared resident step: a family reaches it through its recipe as each family moves onto the step"
+    reason = "the pure-data recipe is the staged reference for the Qwen4 and MiniCPM5 lanes; on main only tests reach it until S5.4 opens a model from it"
 )]
 pub(crate) mod recipe;
 pub(crate) mod session_park;

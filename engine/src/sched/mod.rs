@@ -19,12 +19,12 @@ pub(crate) mod dormant_recall;
 
 #[allow(
     dead_code,
-    reason = "H4 wires the server to the engine handle; until then only tests call the job types"
+    reason = "the job types are live in the server: server/run.rs imports the worker and worker.rs reads the job queue; the allow covers the dormant/H4 fields no production caller reads yet"
 )]
 pub(crate) mod job;
 #[allow(
     dead_code,
-    reason = "H4 wires the server to the engine handle; until then only tests call the engine worker"
+    reason = "the engine worker is live in the server (server/run.rs imports Engine and EngineNote); the allow covers the dormant/H4 fields no production caller reads yet"
 )]
 pub(crate) mod worker;
 
