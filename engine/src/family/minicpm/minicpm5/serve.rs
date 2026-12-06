@@ -65,7 +65,7 @@ mod device {
     const RESERVE_BYTES: u64 = 2 << 30;
 
     /// The bytes one admitted position holds in every layer: K and V, f16, two KV heads of 128.
-    fn bytes_per_cell(spec: MiniCPM5Spec) -> u64 {
+    pub(super) fn bytes_per_cell(spec: MiniCPM5Spec) -> u64 {
         spec.layers as u64 * spec.kv_heads * spec.head_dim * 2 * 2
     }
 
