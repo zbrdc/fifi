@@ -3905,23 +3905,40 @@ pub(crate) fn open_step_progressive_kv_from_env(
     )
 }
 
-/// Decomposed multi-session device reserve: `(total_reserve, per_session_fixed, idle_kv_bytes)`.
+/// Decomposed multi-session device reserve under an explicit [`DynamicRecurrentReserveConfig`].
 ///
 /// Multi-session serving (`sessions > 1`) can hold up to `sessions + 1` resident [`State`]
 /// buffers simultaneously (`1` executing in the step, `sessions - 1` parked in other slots, plus
 /// `1` separate idle part whose `INITIAL_CELLS` KV planes are never leased from `CellPool`).
-/// Because `probe_open` already accounts for one [`State`], this delegates the fixed-state count
-/// to [`crate::family::card_fit::session_reserve_bytes`] with `idle_parts = 1` (adding
-/// `(sessions - 1) + 1 = sessions` fixed-state footprints plus shared
-/// [`crate::family::card_fit::SESSION_PLAN_SLACK_BYTES`]) and adds the idle part's canonical
-/// `INITIAL_CELLS` KV plane footprint so deep full-attention families do not eat growth slack.
-fn step_pooled_session_reserve_parts(
+/// Under static reserve, this withholds all `sessions` fixed-state footprints plus shared
+/// [`crate::family::card_fit::SESSION_PLAN_SLACK_BYTES`] and the idle part's `INITIAL_CELLS` KV
+/// footprint. Under `FIFI_DYNAMIC_RECURRENT_RESERVE=1`, startup withholds only
+/// `min_active_sessions` active slots (`(min_active_sessions - 1) + 1 = min_active_sessions`
+/// fixed-state footprints beyond `probe_open`), unlocking `(sessions - min_active_sessions) *
+/// per_session_fixed` bytes for single-session KV and experts while [`PooledSessions`] tracks
+/// additional concurrent sessions via dynamic `CellPool` slack credits.
+pub(crate) fn step_pooled_session_reserve_parts_with_policy(
     spec: &StepPlanSpec,
     q8_kv: bool,
     sessions: usize,
-) -> Result<(u64, u64, u64), EngError> {
+    policy: crate::family::pooled_sessions::DynamicRecurrentReserveConfig,
+) -> Result<
+    (
+        crate::family::pooled_sessions::DynamicRecurrentReservePlan,
+        u64,
+        u64,
+    ),
+    EngError,
+> {
     if sessions <= 1 {
-        return Ok((0, 0, 0));
+        let zero = crate::family::pooled_sessions::DynamicRecurrentReservePlan {
+            reserve_bytes: 0,
+            static_reserve_bytes: 0,
+            unlocked_bytes: 0,
+            backed_active_sessions: sessions.max(1),
+            dynamic_credit_sessions: 0,
+        };
+        return Ok((zero, 0, 0));
     }
     let per_session_fixed = step_session_fixed_bytes(spec, q8_kv)?;
     let idle_total = count_state_bytes(spec, crate::family::cell_pool::INITIAL_CELLS, q8_kv)?;
@@ -3931,22 +3948,39 @@ fn step_pooled_session_reserve_parts(
             spec.family
         ))
     })?;
-    let fixed_reserve =
-        crate::family::card_fit::session_reserve_bytes(per_session_fixed, sessions, 1).ok_or_else(
-            || {
-                EngError::MemoryPlan(format!(
-                    "{}: pooled session fixed-state reserve overflow for {sessions} sessions ({per_session_fixed} B/session)",
-                    spec.family
-                ))
-            },
-        )?;
-    let total = fixed_reserve.checked_add(idle_kv_bytes).ok_or_else(|| {
-        EngError::MemoryPlan(format!(
-            "{}: pooled session reserve overflow ({fixed_reserve} + {idle_kv_bytes})",
-            spec.family
-        ))
-    })?;
-    Ok((total, per_session_fixed, idle_kv_bytes))
+    let plan = policy
+        .plan_reserve_bytes(
+            per_session_fixed,
+            idle_kv_bytes,
+            sessions,
+            crate::family::pooled_sessions::QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE,
+        )
+        .ok_or_else(|| {
+            EngError::MemoryPlan(format!(
+                "{}: pooled session reserve overflow for {sessions} sessions ({per_session_fixed} B/session + {idle_kv_bytes} B idle KV)",
+                spec.family
+            ))
+        })?;
+    Ok((plan, per_session_fixed, idle_kv_bytes))
+}
+
+/// Pure policy-parameterized additional device bytes reserved for `sessions` concurrent pooled
+/// sessions (`0` for single-session serving).
+#[allow(
+    dead_code,
+    reason = "shared dynamic recurrent reserve helper exercised by CUDA admission and unit tests"
+)]
+pub(crate) fn step_pooled_session_reserve_with_policy(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    sessions: usize,
+    policy: crate::family::pooled_sessions::DynamicRecurrentReserveConfig,
+) -> Result<u64, EngError> {
+    Ok(
+        step_pooled_session_reserve_parts_with_policy(spec, q8_kv, sessions, policy)?
+            .0
+            .reserve_bytes,
+    )
 }
 
 /// The indexer's own fixed bytes: each indexed visit's open-block raw-key ring plus its first
@@ -3978,7 +4012,8 @@ pub(crate) fn step_pooled_session_reserve(
     q8_kv: bool,
     sessions: usize,
 ) -> Result<u64, EngError> {
-    Ok(step_pooled_session_reserve_parts(spec, q8_kv, sessions)?.0)
+    let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::from_env()?;
+    step_pooled_session_reserve_with_policy(spec, q8_kv, sessions, policy)
 }
 
 /// Outcome of pure shared-planner admission for a `StepPlanSpec` step.
@@ -3986,12 +4021,18 @@ pub(crate) fn step_pooled_session_reserve(
 pub(crate) struct StepSessionPlan {
     pub(crate) rows: usize,
     pub(crate) funded_sessions: usize,
+    pub(crate) backed_recurrent_sessions: usize,
     pub(crate) session_reserve: u64,
+    pub(crate) unlocked_recurrent_bytes: u64,
     pub(crate) per_session_fixed: u64,
     pub(crate) idle_kv_bytes: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "pure default-policy planner entrypoint retained for deterministic unit tests"
+)]
 pub(crate) fn plan_step_rows_for_free(
     spec: &StepPlanSpec,
     q8_kv: bool,
@@ -4005,6 +4046,39 @@ pub(crate) fn plan_step_rows_for_free(
     sessions: usize,
     exact_sessions: bool,
     multi_session_supported: bool,
+) -> Result<StepSessionPlan, EngError> {
+    plan_step_rows_for_free_with_recurrent_policy(
+        spec,
+        q8_kv,
+        per_position,
+        dormant_fixed,
+        free,
+        keep_free,
+        trained,
+        requested,
+        floor,
+        sessions,
+        exact_sessions,
+        multi_session_supported,
+        crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_step_rows_for_free_with_recurrent_policy(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    per_position: u64,
+    dormant_fixed: u64,
+    free: u64,
+    keep_free: u64,
+    trained: usize,
+    requested: Option<usize>,
+    floor: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    multi_session_supported: bool,
+    recurrent_policy: crate::family::pooled_sessions::DynamicRecurrentReserveConfig,
 ) -> Result<StepSessionPlan, EngError> {
     // Validate static bounds (`BadRequest`) once up front so invalid context arguments are never
     // masked by a `MemoryPlan` session step-down.
@@ -4026,8 +4100,14 @@ pub(crate) fn plan_step_rows_for_free(
         sessions.max(1)
     };
     let try_plan = |candidate: usize| -> Result<StepSessionPlan, EngError> {
-        let (session_reserve, per_session_fixed, idle_kv_bytes) =
-            step_pooled_session_reserve_parts(spec, q8_kv, candidate)?;
+        let (rec_plan, per_session_fixed, idle_kv_bytes) =
+            step_pooled_session_reserve_parts_with_policy(
+                spec,
+                q8_kv,
+                candidate,
+                recurrent_policy,
+            )?;
+        let session_reserve = rec_plan.reserve_bytes;
         // With one session nothing else reserves the visit's own fixed bytes: the pooled part is
         // not built (`session_reserve` is zero) and the probe state opens and drops before the
         // free-byte measurement. Charge the indexer's raw ring and its open key block here, so a
@@ -4088,7 +4168,9 @@ pub(crate) fn plan_step_rows_for_free(
         Ok(StepSessionPlan {
             rows,
             funded_sessions: candidate,
+            backed_recurrent_sessions: rec_plan.backed_active_sessions,
             session_reserve,
+            unlocked_recurrent_bytes: rec_plan.unlocked_bytes,
             per_session_fixed,
             idle_kv_bytes,
         })
@@ -4123,6 +4205,8 @@ pub(crate) fn plan_step_rows<P>(
     let per_position = step_bytes_per_position(spec)?;
     let q8 = spec.q8_kv();
     let dormant = DormantExecConfig::from_env()?;
+    let recurrent_policy =
+        crate::family::pooled_sessions::DynamicRecurrentReserveConfig::from_env()?;
     let dormant_fixed = dormant.as_ref().map_or(0, |c| {
         if c.mode == DormantMode::Exact {
             0
@@ -4134,7 +4218,7 @@ pub(crate) fn plan_step_rows<P>(
         .as_ref()
         .is_none_or(|c| c.mode == DormantMode::Exact);
     // Validate static bounds, arithmetic, and cell-floor constraints before touching the device.
-    let _ = plan_step_rows_for_free(
+    let _ = plan_step_rows_for_free_with_recurrent_policy(
         spec,
         q8,
         0,
@@ -4147,12 +4231,13 @@ pub(crate) fn plan_step_rows<P>(
         sessions,
         exact_sessions,
         dormant_allows_sessions,
+        recurrent_policy,
     )?;
     let (probe, probe_supports_sessions) = probe_open(q8)?;
     let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
     drop(probe);
     let multi_session_supported = probe_supports_sessions && dormant_allows_sessions;
-    let plan = plan_step_rows_for_free(
+    let plan = plan_step_rows_for_free_with_recurrent_policy(
         spec,
         q8,
         per_position,
@@ -4165,16 +4250,18 @@ pub(crate) fn plan_step_rows<P>(
         sessions,
         exact_sessions,
         multi_session_supported,
+        recurrent_policy,
     )?;
     if plan.funded_sessions > 1 {
         eprintln!(
-            "{}: pooled session admission reserved {:.1} MiB ({} extra/idle states x {:.1} MiB + {:.1} MiB idle KV + {:.1} MiB growth headroom) from {:.1} MiB free -> {} KV positions (funded {}/{} sessions)",
+            "{}: pooled session admission reserved {:.1} MiB ({} backed states x {:.1} MiB + {:.1} MiB idle KV + {:.1} MiB growth headroom, unlocked {:.1} MiB dynamic) from {:.1} MiB free -> {} KV positions (funded {}/{} sessions)",
             spec.family,
             plan.session_reserve as f64 / (1024.0 * 1024.0),
-            plan.funded_sessions,
+            plan.backed_recurrent_sessions,
             plan.per_session_fixed as f64 / (1024.0 * 1024.0),
             plan.idle_kv_bytes as f64 / (1024.0 * 1024.0),
             crate::family::card_fit::SESSION_PLAN_SLACK_BYTES as f64 / (1024.0 * 1024.0),
+            plan.unlocked_recurrent_bytes as f64 / (1024.0 * 1024.0),
             free as f64 / (1024.0 * 1024.0),
             plan.rows,
             plan.funded_sessions,
@@ -5309,5 +5396,55 @@ mod tests {
         );
         assert_eq!(c64.current_allocation(), c262.current_allocation());
         assert!(c262.saved_vs_fixed_bytes() > c64.saved_vs_fixed_bytes());
+    }
+
+    #[test]
+    fn step_plan_spec_dynamic_recurrent_reserve_unlocks_qwen36_single_session_rows() {
+        use crate::family::pooled_sessions::DynamicRecurrentReserveConfig;
+
+        let spec = qwen36_plan_spec();
+        let q8_kv = true;
+        let per_pos = step_layout_kv_bytes_per_token(&spec, q8_kv).unwrap();
+        let per_fixed = step_session_fixed_bytes(&spec, q8_kv).unwrap();
+        assert_eq!(per_fixed, 65_863_680);
+        let free = 2_000u64 << 20;
+        let keep_free = 256u64 << 20;
+        let trained = 262_144;
+        let floor = 512;
+
+        let static_plan = plan_step_rows_for_free(
+            &spec, q8_kv, per_pos, 0, free, keep_free, trained, None, floor, 8, true, true,
+        )
+        .unwrap();
+        assert_eq!(static_plan.funded_sessions, 8);
+        assert_eq!(static_plan.backed_recurrent_sessions, 8);
+        assert_eq!(static_plan.unlocked_recurrent_bytes, 0);
+
+        let dyn_policy = DynamicRecurrentReserveConfig {
+            override_enabled: Some(true),
+            min_active_sessions: 1,
+        };
+        let dyn_plan = plan_step_rows_for_free_with_recurrent_policy(
+            &spec, q8_kv, per_pos, 0, free, keep_free, trained, None, floor, 8, true, true,
+            dyn_policy,
+        )
+        .unwrap();
+        assert_eq!(dyn_plan.funded_sessions, 8);
+        assert_eq!(dyn_plan.backed_recurrent_sessions, 1);
+        assert_eq!(dyn_plan.unlocked_recurrent_bytes, 7 * 65_863_680);
+        assert_eq!(
+            static_plan.session_reserve - dyn_plan.session_reserve,
+            7 * 65_863_680
+        );
+        assert_eq!(
+            step_pooled_session_reserve_with_policy(&spec, q8_kv, 8, dyn_policy).unwrap(),
+            dyn_plan.session_reserve
+        );
+        assert!(
+            dyn_plan.rows >= static_plan.rows + 42_000,
+            "expected >=42K extra KV rows unlocked on Qwen3.6 max_seqs=8, got {} vs {}",
+            dyn_plan.rows,
+            static_plan.rows
+        );
     }
 }

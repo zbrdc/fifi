@@ -724,12 +724,106 @@ pub fn expand_block_indices(
     Ok(out)
 }
 
+/// Generation-tagged logical handle referencing a physical recurrent/convolutional state slot
+/// inside [`StateSlotPool`].
+///
+/// Releasing a handle increments its slot table generation so any copied stale [`StateHandle`]
+/// is rejected deterministically even after `handle_id` is recycled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StateHandle {
+    pub handle_id: u32,
+    pub generation: u64,
+}
+
+/// Action required before executing a mutating recurrent-state step on a [`StateHandle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateWriteAction {
+    /// Handle is the sole owner (`ref_count == 1`) of `slot_id`; mutate in place with zero copy.
+    InPlace { slot_id: u32 },
+    /// Handle shared `src_slot` (`ref_count > 1`); a private `dst_slot` has been allocated for the
+    /// caller to copy `src_slot -> dst_slot` before mutating this token step.
+    CopyOnWrite { src_slot: u32, dst_slot: u32 },
+}
+
+/// Byte-normalized recomputation utility (`FLOPs_saved / recurrent_bytes`) for ordering unpinned
+/// recurrent checkpoints under slot pressure (Marconi utility-density principle).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecurrentCheckpointCost {
+    /// Total recomputation FLOPs saved when restoring from this checkpoint instead of re-prefilling.
+    pub flops_saved: f64,
+    /// Estimated net latency savings (`ms`) relative to cold recomputation, when calibrated.
+    pub net_ms_saved: f64,
+    /// Physical recurrent-state bytes occupied by one contiguous state slot.
+    pub recurrent_bytes: u64,
+}
+
+impl RecurrentCheckpointCost {
+    /// Constructs checkpoint utility directly from saved recomputation FLOPs and slot byte size.
+    pub fn from_flops(flops_saved: f64, recurrent_bytes: u64) -> Self {
+        Self {
+            flops_saved: if flops_saved.is_finite() {
+                flops_saved.max(0.0)
+            } else {
+                0.0
+            },
+            net_ms_saved: 0.0,
+            recurrent_bytes: recurrent_bytes.max(1),
+        }
+    }
+
+    /// Bridges [`crate::family::kv_disk::cost::RestoreCostEstimate`] into byte-normalized
+    /// checkpoint utility given calibrated `flops_per_ms` and recurrent slot byte footprint.
+    #[allow(
+        dead_code,
+        reason = "shared RestoreCostEstimate bridge for recurrent checkpoint eviction priority"
+    )]
+    pub(crate) fn from_restore_estimate(
+        est: crate::family::kv_disk::cost::RestoreCostEstimate,
+        flops_per_ms: f64,
+        recurrent_bytes: u64,
+    ) -> Self {
+        let net_ms = (est.cold_prefill_ms - est.total_restored_ms()).max(0.0);
+        let rate = if flops_per_ms.is_finite() {
+            flops_per_ms.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            flops_saved: net_ms * rate,
+            net_ms_saved: net_ms,
+            recurrent_bytes: recurrent_bytes.max(1),
+        }
+    }
+
+    /// Utility density (`FLOPs_saved / recurrent_bytes`); lower values are evicted first.
+    pub fn utility_per_byte(self) -> f64 {
+        self.flops_saved.max(0.0) / (self.recurrent_bytes.max(1) as f64)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StateHandleEntry {
+    slot_id: u32,
+    generation: u64,
+    alive: bool,
+    immutable_checkpoint: bool,
+    pinned: bool,
+    cost: Option<RecurrentCheckpointCost>,
+    created_tick: u64,
+}
+
 /// Non-pageable per-sequence state slot allocator (for recurrent or convolutional
-/// layer states that must remain contiguous per live sequence).
+/// layer states that must remain contiguous per live sequence) with reference-counted
+/// copy-on-write [`StateHandle`] aliasing, immutable checkpoints, and $O(1)$ rollback.
 pub struct StateSlotPool {
     capacity: usize,
-    in_use: Vec<bool>,
+    ref_counts: Vec<u32>,
+    direct_owned: Vec<bool>,
     free: Vec<u32>,
+    handles: Vec<StateHandleEntry>,
+    free_handles: Vec<u32>,
+    live_handle_count: usize,
+    next_tick: u64,
 }
 
 impl StateSlotPool {
@@ -757,8 +851,13 @@ impl StateSlotPool {
         }
         Ok(Self {
             capacity,
-            in_use: vec![false; capacity],
+            ref_counts: vec![0; capacity],
+            direct_owned: vec![false; capacity],
             free,
+            handles: Vec::new(),
+            free_handles: Vec::new(),
+            live_handle_count: 0,
+            next_tick: 1,
         })
     }
 
@@ -774,46 +873,389 @@ impl StateSlotPool {
         self.capacity.saturating_sub(self.free.len())
     }
 
-    /// Acquires one free state slot or returns `MemoryPlan` if exhausted.
+    /// Current reference count of physical `slot`, or `None` if out of range.
+    pub fn slot_refcount(&self, slot: u32) -> Option<u32> {
+        self.ref_counts.get(slot as usize).copied()
+    }
+
+    /// Number of currently live logical [`StateHandle`]s.
+    pub fn live_handles(&self) -> usize {
+        self.live_handle_count
+    }
+
+    /// Resolves `handle` to its current physical `slot_id`, rejecting stale or released handles.
+    pub fn physical_slot(&self, handle: StateHandle) -> Result<u32, EngError> {
+        Ok(self.validate_handle(handle)?.slot_id)
+    }
+
+    /// Acquires one raw unshared state slot (`ref_count = 1`) or returns `MemoryPlan` if exhausted.
     pub fn acquire(&mut self) -> Result<u32, EngError> {
+        let slot = self.alloc_physical_slot()?;
+        self.direct_owned[slot as usize] = true;
+        Ok(slot)
+    }
+
+    /// Releases a state slot previously acquired via [`Self::acquire`].
+    pub fn release(&mut self, slot: u32) -> Result<(), EngError> {
+        let idx = slot as usize;
+        if idx >= self.capacity {
+            return Err(EngError::BadRequest(format!(
+                "state slot {slot} out of range (capacity: {})",
+                self.capacity
+            )));
+        }
+        if self.ref_counts[idx] == 0 {
+            return Err(EngError::BadRequest(format!(
+                "state slot {slot} is not currently acquired"
+            )));
+        }
+        if !self.direct_owned[idx] {
+            return Err(EngError::BadRequest(format!(
+                "state slot {slot} is managed by logical StateHandles; use release_handle"
+            )));
+        }
+        self.direct_owned[idx] = false;
+        self.dec_slot_ref(slot);
+        Ok(())
+    }
+
+    /// Allocates a private physical state slot (`ref_count = 1`) wrapped in a generation-safe
+    /// [`StateHandle`], evicting an unpinned checkpoint if needed.
+    pub fn acquire_handle(&mut self) -> Result<StateHandle, EngError> {
+        let slot = self.alloc_physical_slot()?;
+        self.alloc_handle_entry(slot, false, false, None)
+    }
+
+    /// Zero-copy $O(1)$ fork of `parent`: returns a new mutable [`StateHandle`] sharing `parent`'s
+    /// physical slot (`ref_count += 1`) without allocating a new physical slot until mutation.
+    pub fn fork_handle(&mut self, parent: StateHandle) -> Result<StateHandle, EngError> {
+        let slot_id = self.validate_handle(parent)?.slot_id;
+        self.inc_slot_ref(slot_id)?;
+        match self.alloc_handle_entry(slot_id, false, false, None) {
+            Ok(h) => Ok(h),
+            Err(err) => {
+                self.dec_slot_ref(slot_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Zero-copy $O(1)$ immutable checkpoint over `source` with Marconi recomputation-cost metadata.
+    ///
+    /// Immutable checkpoints reject [`Self::prepare_write`]; while `pinned == true` they are also
+    /// protected from automatic slot-pressure eviction.
+    pub fn pin_checkpoint(
+        &mut self,
+        source: StateHandle,
+        cost: RecurrentCheckpointCost,
+        pinned: bool,
+    ) -> Result<StateHandle, EngError> {
+        let slot_id = self.validate_handle(source)?.slot_id;
+        self.inc_slot_ref(slot_id)?;
+        match self.alloc_handle_entry(slot_id, true, pinned, Some(cost)) {
+            Ok(h) => Ok(h),
+            Err(err) => {
+                self.dec_slot_ref(slot_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Updates whether an immutable `checkpoint` handle is protected from slot-pressure eviction.
+    pub fn set_checkpoint_pinned(
+        &mut self,
+        checkpoint: StateHandle,
+        pinned: bool,
+    ) -> Result<(), EngError> {
+        let entry = self.validate_handle_mut(checkpoint)?;
+        if !entry.immutable_checkpoint {
+            return Err(EngError::BadRequest(format!(
+                "state handle {} is not an immutable checkpoint",
+                checkpoint.handle_id
+            )));
+        }
+        entry.pinned = pinned;
+        Ok(())
+    }
+
+    /// Evicts unpinned immutable checkpoints in ascending Marconi `utility_per_byte()` order
+    /// (`FLOPs_saved / recurrent_bytes`, breaking ties by oldest creation tick) until at least
+    /// `needed_slots` physical slots are available or no eligible unpinned checkpoint remains.
+    pub fn evict_checkpoints_for_slots(
+        &mut self,
+        needed_slots: usize,
+    ) -> Result<Vec<StateHandle>, EngError> {
+        let mut evicted = Vec::new();
+        while self.free.len() < needed_slots {
+            let Some(victim) = self.select_checkpoint_eviction_victim() else {
+                break;
+            };
+            let _ = self.release_handle(victim)?;
+            evicted.push(victim);
+        }
+        Ok(evicted)
+    }
+
+    /// Ensures `handle` owns a private writable physical slot before a mutating recurrent step:
+    /// - Returns [`StateWriteAction::InPlace`] when `ref_count == 1` (zero copy).
+    /// - Returns [`StateWriteAction::CopyOnWrite`] when `ref_count > 1`, allocating `dst_slot`
+    ///   only on the first mutating step and leaving all shared checkpoints/forks untouched.
+    pub fn prepare_write(&mut self, handle: StateHandle) -> Result<StateWriteAction, EngError> {
+        let (src_slot, immutable) = {
+            let entry = self.validate_handle(handle)?;
+            (entry.slot_id, entry.immutable_checkpoint)
+        };
+        if immutable {
+            return Err(EngError::BadRequest(format!(
+                "cannot mutate immutable recurrent checkpoint handle {}",
+                handle.handle_id
+            )));
+        }
+        let rc = self.ref_counts[src_slot as usize];
+        debug_assert!(rc >= 1);
+        if rc == 1 {
+            return Ok(StateWriteAction::InPlace { slot_id: src_slot });
+        }
+        let dst_slot = self.alloc_physical_slot()?;
+        self.dec_slot_ref(src_slot);
+        self.handles[handle.handle_id as usize].slot_id = dst_slot;
+        Ok(StateWriteAction::CopyOnWrite { src_slot, dst_slot })
+    }
+
+    /// Transactional $O(1)$ rollback: releases `branch`'s diverged physical slot (if different
+    /// from `checkpoint`) and re-aliases `branch` back onto `checkpoint`'s physical slot.
+    pub fn rollback_to(
+        &mut self,
+        branch: StateHandle,
+        checkpoint: StateHandle,
+    ) -> Result<u32, EngError> {
+        let (branch_slot, branch_immutable) = {
+            let b = self.validate_handle(branch)?;
+            (b.slot_id, b.immutable_checkpoint)
+        };
+        if branch_immutable {
+            return Err(EngError::BadRequest(format!(
+                "cannot roll back immutable checkpoint handle {}",
+                branch.handle_id
+            )));
+        }
+        let checkpoint_slot = self.validate_handle(checkpoint)?.slot_id;
+        if branch_slot == checkpoint_slot {
+            return Ok(checkpoint_slot);
+        }
+        self.inc_slot_ref(checkpoint_slot)?;
+        self.dec_slot_ref(branch_slot);
+        self.handles[branch.handle_id as usize].slot_id = checkpoint_slot;
+        Ok(checkpoint_slot)
+    }
+
+    /// Commits a speculative `branch` past `checkpoint`, releasing `checkpoint`'s handle reference
+    /// (freeing the pre-speculation slot when unshared) and returning `branch`'s active `slot_id`.
+    pub fn commit_branch(
+        &mut self,
+        branch: StateHandle,
+        checkpoint: StateHandle,
+    ) -> Result<u32, EngError> {
+        if branch == checkpoint {
+            return Err(EngError::BadRequest(
+                "commit_branch requires distinct branch and checkpoint handles".to_string(),
+            ));
+        }
+        let (branch_slot, branch_immutable) = {
+            let b = self.validate_handle(branch)?;
+            (b.slot_id, b.immutable_checkpoint)
+        };
+        if branch_immutable {
+            return Err(EngError::BadRequest(format!(
+                "cannot commit an immutable checkpoint handle {}",
+                branch.handle_id
+            )));
+        }
+        let _ = self.validate_handle(checkpoint)?;
+        let _ = self.release_handle(checkpoint)?;
+        Ok(branch_slot)
+    }
+
+    /// Releases a live [`StateHandle`], bumping its generation to invalidate stale copies and
+    /// returning the physical slot to the free list when its reference count reaches `0`.
+    pub fn release_handle(&mut self, handle: StateHandle) -> Result<u32, EngError> {
+        let slot_id = {
+            let entry = self.validate_handle_mut(handle)?;
+            let slot_id = entry.slot_id;
+            entry.alive = false;
+            entry.immutable_checkpoint = false;
+            entry.pinned = false;
+            entry.cost = None;
+            entry.generation = entry.generation.wrapping_add(1).max(1);
+            slot_id
+        };
+        self.live_handle_count = self.live_handle_count.saturating_sub(1);
+        self.free_handles.push(handle.handle_id);
+        Ok(self.dec_slot_ref(slot_id))
+    }
+
+    /// Verifies that every acquired state slot and logical handle has been released.
+    pub fn assert_no_leaks(&self) -> Result<(), EngError> {
+        let leaked = self.in_use();
+        if leaked > 0 || self.live_handle_count > 0 {
+            return Err(EngError::MemoryPlan(format!(
+                "state slot pool leak detected: {leaked} of {} slots and {} handles still in use",
+                self.capacity, self.live_handle_count
+            )));
+        }
+        Ok(())
+    }
+
+    fn alloc_physical_slot(&mut self) -> Result<u32, EngError> {
+        if self.free.is_empty() {
+            let _ = self.evict_checkpoints_for_slots(1)?;
+        }
         let Some(slot) = self.free.pop() else {
             return Err(EngError::MemoryPlan(format!(
                 "state slot pool exhausted (capacity: {})",
                 self.capacity
             )));
         };
-        self.in_use[slot as usize] = true;
+        debug_assert_eq!(self.ref_counts[slot as usize], 0);
+        self.ref_counts[slot as usize] = 1;
+        self.direct_owned[slot as usize] = false;
         Ok(slot)
     }
 
-    /// Releases a previously acquired state slot back to the pool.
-    pub fn release(&mut self, slot: u32) -> Result<(), EngError> {
-        let Some(occupied) = self.in_use.get_mut(slot as usize) else {
-            return Err(EngError::BadRequest(format!(
-                "state slot {slot} out of range (capacity: {})",
-                self.capacity
-            )));
-        };
-        if !*occupied {
-            return Err(EngError::BadRequest(format!(
-                "state slot {slot} is not currently acquired"
-            )));
-        }
-        *occupied = false;
-        self.free.push(slot);
-        Ok(())
+    fn inc_slot_ref(&mut self, slot: u32) -> Result<u32, EngError> {
+        let rc = &mut self.ref_counts[slot as usize];
+        let next = rc.checked_add(1).ok_or_else(|| {
+            EngError::MemoryPlan(format!("state slot {slot} reference count overflow"))
+        })?;
+        *rc = next;
+        Ok(next)
     }
 
-    /// Verifies that every acquired state slot has been released.
-    pub fn assert_no_leaks(&self) -> Result<(), EngError> {
-        let leaked = self.in_use();
-        if leaked > 0 {
-            return Err(EngError::MemoryPlan(format!(
-                "state slot pool leak detected: {leaked} of {} slots still in use",
-                self.capacity
+    fn dec_slot_ref(&mut self, slot: u32) -> u32 {
+        let rc = &mut self.ref_counts[slot as usize];
+        debug_assert!(*rc >= 1);
+        *rc -= 1;
+        let rem = *rc;
+        if rem == 0 {
+            self.free.push(slot);
+        }
+        rem
+    }
+
+    fn alloc_handle_entry(
+        &mut self,
+        slot_id: u32,
+        immutable_checkpoint: bool,
+        pinned: bool,
+        cost: Option<RecurrentCheckpointCost>,
+    ) -> Result<StateHandle, EngError> {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.saturating_add(1);
+        if let Some(handle_id) = self.free_handles.pop() {
+            let entry = &mut self.handles[handle_id as usize];
+            entry.slot_id = slot_id;
+            entry.alive = true;
+            entry.immutable_checkpoint = immutable_checkpoint;
+            entry.pinned = pinned;
+            entry.cost = cost;
+            entry.created_tick = tick;
+            self.live_handle_count += 1;
+            return Ok(StateHandle {
+                handle_id,
+                generation: entry.generation,
+            });
+        }
+        let handle_id = u32::try_from(self.handles.len()).map_err(|_| {
+            EngError::MemoryPlan("state handle table exceeds u32::MAX entries".to_string())
+        })?;
+        let generation = 1;
+        self.handles.push(StateHandleEntry {
+            slot_id,
+            generation,
+            alive: true,
+            immutable_checkpoint,
+            pinned,
+            cost,
+            created_tick: tick,
+        });
+        self.live_handle_count += 1;
+        Ok(StateHandle {
+            handle_id,
+            generation,
+        })
+    }
+
+    fn validate_handle(&self, handle: StateHandle) -> Result<&StateHandleEntry, EngError> {
+        let Some(entry) = self.handles.get(handle.handle_id as usize) else {
+            return Err(EngError::BadRequest(format!(
+                "state handle {} out of range",
+                handle.handle_id
+            )));
+        };
+        if !entry.alive || entry.generation != handle.generation {
+            return Err(EngError::BadRequest(format!(
+                "stale or released state handle {} (gen {}, current gen {})",
+                handle.handle_id, handle.generation, entry.generation
             )));
         }
-        Ok(())
+        Ok(entry)
+    }
+
+    fn validate_handle_mut(
+        &mut self,
+        handle: StateHandle,
+    ) -> Result<&mut StateHandleEntry, EngError> {
+        let Some(entry) = self.handles.get_mut(handle.handle_id as usize) else {
+            return Err(EngError::BadRequest(format!(
+                "state handle {} out of range",
+                handle.handle_id
+            )));
+        };
+        if !entry.alive || entry.generation != handle.generation {
+            return Err(EngError::BadRequest(format!(
+                "stale or released state handle {} (gen {}, current gen {})",
+                handle.handle_id, handle.generation, entry.generation
+            )));
+        }
+        Ok(entry)
+    }
+
+    fn select_checkpoint_eviction_victim(&self) -> Option<StateHandle> {
+        // Prefer unpinned immutable checkpoints whose physical slot has ref_count == 1 (so
+        // evicting the checkpoint immediately frees a physical slot), ordered by lowest
+        // FLOPs_saved / recurrent_bytes, breaking ties by oldest created_tick.
+        let mut best: Option<(bool, f64, u64, StateHandle)> = None;
+        for (idx, entry) in self.handles.iter().enumerate() {
+            if !entry.alive || !entry.immutable_checkpoint || entry.pinned {
+                continue;
+            }
+            let sole_owner = self.ref_counts[entry.slot_id as usize] == 1;
+            let utility = entry
+                .cost
+                .map_or(0.0, RecurrentCheckpointCost::utility_per_byte);
+            let candidate = StateHandle {
+                handle_id: idx as u32,
+                generation: entry.generation,
+            };
+            let replace = match best {
+                None => true,
+                Some((best_sole, best_util, best_tick, _)) => {
+                    if sole_owner != best_sole {
+                        sole_owner
+                    } else {
+                        match utility.partial_cmp(&best_util) {
+                            Some(std::cmp::Ordering::Less) => true,
+                            Some(std::cmp::Ordering::Equal) => entry.created_tick < best_tick,
+                            _ => false,
+                        }
+                    }
+                }
+            };
+            if replace {
+                best = Some((sole_owner, utility, entry.created_tick, candidate));
+            }
+        }
+        best.and_then(|(sole_owner, _, _, h)| sole_owner.then_some(h))
     }
 }
 
@@ -1163,5 +1605,205 @@ mod tests {
 
         pool.release_all(&blocks_b).expect("rel b");
         pool.release_all(&allocated).expect("release allocated");
+    }
+
+    #[test]
+    fn state_slot_pool_cow_fork_isolation_multi_branch_cancel_and_stale_generation_rejection() {
+        let mut pool = StateSlotPool::new(4).expect("pool");
+        let root = pool.acquire_handle().expect("root");
+        let root_slot = pool.physical_slot(root).unwrap();
+        assert_eq!(root_slot, 0);
+        assert_eq!(pool.slot_refcount(root_slot), Some(1));
+        assert_eq!(pool.available(), 3);
+
+        // Sole owner mutates in place with zero copy.
+        assert_eq!(
+            pool.prepare_write(root).unwrap(),
+            StateWriteAction::InPlace { slot_id: 0 }
+        );
+
+        // Multi-branch agent fork (3 branches + root = 4 handles sharing physical slot 0 in O(1)!).
+        let b1 = pool.fork_handle(root).expect("fork b1");
+        let b2 = pool.fork_handle(root).expect("fork b2");
+        let b3 = pool.fork_handle(root).expect("fork b3");
+        assert_eq!(pool.available(), 3, "O(1) zero-copy fork allocates 0 slots");
+        assert_eq!(pool.slot_refcount(0), Some(4));
+        for h in [b1, b2, b3] {
+            assert_eq!(pool.physical_slot(h).unwrap(), 0);
+        }
+
+        // Branch b1 mutates first -> allocates private slot 1 via CopyOnWrite; subsequent step is InPlace!
+        assert_eq!(
+            pool.prepare_write(b1).unwrap(),
+            StateWriteAction::CopyOnWrite {
+                src_slot: 0,
+                dst_slot: 1,
+            }
+        );
+        assert_eq!(pool.slot_refcount(0), Some(3));
+        assert_eq!(pool.slot_refcount(1), Some(1));
+        assert_eq!(
+            pool.prepare_write(b1).unwrap(),
+            StateWriteAction::InPlace { slot_id: 1 }
+        );
+
+        // Branch b2 cancels BEFORE mutating -> drops its alias to slot 0 without touching slot 0 or b1!
+        let rem0 = pool.release_handle(b2).expect("cancel unmutated b2");
+        assert_eq!(rem0, 2);
+        assert_eq!(pool.available(), 2);
+
+        // Stale copy of released b2 is rejected even after another handle recycles its handle_id!
+        assert!(matches!(
+            pool.physical_slot(b2),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            pool.prepare_write(b2),
+            Err(EngError::BadRequest(_))
+        ));
+        let b4 = pool
+            .fork_handle(root)
+            .expect("reuses b2 handle_id with bumped generation");
+        assert_eq!(b4.handle_id, b2.handle_id);
+        assert_ne!(b4.generation, b2.generation);
+        assert!(matches!(pool.fork_handle(b2), Err(EngError::BadRequest(_))));
+        assert!(matches!(
+            pool.release_handle(b2),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // Branch b1 cancels AFTER mutating -> frees private slot 1 immediately!
+        assert_eq!(pool.release_handle(b1).expect("cancel diverged b1"), 0);
+        assert_eq!(pool.slot_refcount(1), Some(0));
+        assert_eq!(pool.available(), 3);
+
+        // Release b3 and b4 -> root becomes sole owner of slot 0 again (`InPlace`)!
+        assert_eq!(pool.release_handle(b3).unwrap(), 2);
+        assert_eq!(pool.release_handle(b4).unwrap(), 1);
+        assert_eq!(
+            pool.prepare_write(root).unwrap(),
+            StateWriteAction::InPlace { slot_id: 0 }
+        );
+        assert_eq!(pool.release_handle(root).unwrap(), 0);
+        pool.assert_no_leaks().expect("zero leaks");
+    }
+
+    #[test]
+    fn state_slot_pool_speculative_commit_vs_rollback_and_marconi_checkpoint_eviction() {
+        use crate::family::kv_disk::cost::RestoreCostEstimate;
+
+        let mut pool = StateSlotPool::new(3).expect("pool");
+        let main_h = pool.acquire_handle().expect("main");
+        assert_eq!(pool.physical_slot(main_h).unwrap(), 0);
+
+        // 1. Pin immutable checkpoint before speculative draft round.
+        let ckpt = pool
+            .pin_checkpoint(
+                main_h,
+                RecurrentCheckpointCost::from_flops(1.0e12, 65_863_680),
+                true,
+            )
+            .expect("pin checkpoint");
+        // Direct mutation of an immutable checkpoint is refused.
+        assert!(matches!(
+            pool.prepare_write(ckpt),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // 2. Speculative draft mutates `main_h` -> CoW allocates slot 1 while `ckpt` holds slot 0.
+        assert_eq!(
+            pool.prepare_write(main_h).unwrap(),
+            StateWriteAction::CopyOnWrite {
+                src_slot: 0,
+                dst_slot: 1,
+            }
+        );
+        assert_eq!(pool.available(), 1);
+
+        // Speculation rejected -> transactional O(1) rollback frees dirty slot 1 and re-aliases slot 0!
+        let rolled_slot = pool.rollback_to(main_h, ckpt).expect("rollback");
+        assert_eq!(rolled_slot, 0);
+        assert_eq!(pool.physical_slot(main_h).unwrap(), 0);
+        assert_eq!(pool.slot_refcount(1), Some(0));
+        assert_eq!(pool.slot_refcount(0), Some(2));
+        assert_eq!(pool.available(), 2);
+
+        // 3. Second speculative round accepted -> CoW to private slot, then `commit_branch` releases ckpt!
+        let diverged = match pool.prepare_write(main_h).unwrap() {
+            StateWriteAction::CopyOnWrite {
+                src_slot: 0,
+                dst_slot,
+            } => dst_slot,
+            other => panic!("expected CoW, got {other:?}"),
+        };
+        let committed_slot = pool.commit_branch(main_h, ckpt).expect("commit branch");
+        assert_eq!(committed_slot, diverged);
+        assert_eq!(pool.slot_refcount(0), Some(0), "pre-speculation slot freed");
+        assert_eq!(pool.slot_refcount(diverged), Some(1));
+        assert!(matches!(
+            pool.physical_slot(ckpt),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // 4. Marconi utility-density (`FLOPs_saved / recurrent_bytes`) + RestoreCostEstimate eviction:
+        //    Create two unpinned sole-owner checkpoints occupying the remaining 2 slots:
+        //    - `low_util` (short prefix: 20 ms net saved)
+        //    - `high_util` (deep prefix: 400 ms net saved)
+        let s_low = pool.acquire_handle().expect("s_low");
+        let low_cost = RecurrentCheckpointCost::from_restore_estimate(
+            RestoreCostEstimate {
+                restore_ms: 15.0,
+                delta_prefill_ms: 10.0,
+                cold_prefill_ms: 45.0,
+            },
+            1.0e9,
+            65_863_680,
+        );
+        let ckpt_low = pool
+            .pin_checkpoint(s_low, low_cost, false)
+            .expect("ckpt_low");
+        pool.release_handle(s_low).expect("drop s_low writer");
+
+        let s_high = pool.acquire_handle().expect("s_high");
+        let high_cost = RecurrentCheckpointCost::from_restore_estimate(
+            RestoreCostEstimate {
+                restore_ms: 20.0,
+                delta_prefill_ms: 10.0,
+                cold_prefill_ms: 430.0,
+            },
+            1.0e9,
+            65_863_680,
+        );
+        let ckpt_high = pool
+            .pin_checkpoint(s_high, high_cost, false)
+            .expect("ckpt_high");
+        pool.release_handle(s_high).expect("drop s_high writer");
+
+        assert_eq!(pool.available(), 0, "all 3 physical slots occupied");
+        assert!(low_cost.utility_per_byte() < high_cost.utility_per_byte());
+
+        // Acquiring a new handle under slot exhaustion automatically evicts `ckpt_low` first,
+        // preserving higher-utility `ckpt_high`!
+        let fresh = pool.acquire_handle().expect("evicts ckpt_low");
+        assert!(
+            matches!(pool.physical_slot(ckpt_low), Err(EngError::BadRequest(_))),
+            "lowest utility-per-byte checkpoint must be evicted first"
+        );
+        assert!(
+            pool.physical_slot(ckpt_high).is_ok(),
+            "higher utility-per-byte checkpoint must survive"
+        );
+
+        // Pin `ckpt_high` -> now slot exhaustion refuses cleanly instead of evicting pinned checkpoint!
+        pool.set_checkpoint_pinned(ckpt_high, true).unwrap();
+        assert!(matches!(
+            pool.acquire_handle(),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        pool.release_handle(fresh).unwrap();
+        pool.release_handle(ckpt_high).unwrap();
+        pool.release_handle(main_h).unwrap();
+        pool.assert_no_leaks().expect("zero leaks");
     }
 }

@@ -24,7 +24,8 @@ use crate::sched::admission::{
     PreemptCandidate, PreemptDecision, StepMixPolicy, select_preemption_victim,
 };
 use crate::sched::paged_pool::{
-    DeferredUnpin, PagedBlockPool, StateSlotPool, TailCopy, expand_block_indices,
+    DeferredUnpin, PagedBlockPool, RecurrentCheckpointCost, StateHandle, StateSlotPool,
+    StateWriteAction, TailCopy, expand_block_indices,
 };
 
 /// Physical KV block identifier inside [`PagedBlockPool`] (nonzero; block `0` is reserved).
@@ -37,6 +38,7 @@ pub(crate) type StateSlotId = u32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionHandle {
     pub(crate) seq_id: u64,
+    pub(crate) state_handle: StateHandle,
     pub(crate) state_slot: StateSlotId,
     pub(crate) blocks: Vec<BlockId>,
     pub(crate) prompt_len: usize,
@@ -86,6 +88,8 @@ pub(crate) struct ForkHandle {
 pub(crate) struct AppendStep {
     pub(crate) seq_id: u64,
     pub(crate) state_slot: StateSlotId,
+    /// Recurrent state write action (`InPlace` or first-mutation `CopyOnWrite`).
+    pub(crate) state_write: StateWriteAction,
     /// Logical token position just written (`token_len - 1`).
     pub(crate) new_pos: usize,
     /// Total sequence length after appending this token.
@@ -153,6 +157,7 @@ pub(crate) struct SessionSnapshot {
 #[derive(Clone, Debug)]
 struct LiveSession {
     seq_id: u64,
+    state_handle: StateHandle,
     state_slot: StateSlotId,
     blocks: Vec<BlockId>,
     prompt_len: usize,
@@ -167,6 +172,7 @@ impl LiveSession {
     fn handle(&self, graph_cache_key: GraphCacheKey) -> SessionHandle {
         SessionHandle {
             seq_id: self.seq_id,
+            state_handle: self.state_handle,
             state_slot: self.state_slot,
             blocks: self.blocks.clone(),
             prompt_len: self.prompt_len,
@@ -487,19 +493,21 @@ impl StepSessionPool {
             });
         }
 
-        // Step 5: atomically acquire state slot + initial prompt blocks.
+        // Step 5: atomically acquire state handle + initial prompt blocks.
         let prompt_blocks = self.admission.blocks_for_tokens(prompt_len);
-        let state_slot = self.state_slots.acquire()?;
+        let state_handle = self.state_slots.acquire_handle()?;
+        let state_slot = self.state_slots.physical_slot(state_handle)?;
         let blocks = match self.pool.allocate(prompt_blocks) {
             Ok(blocks) => blocks,
             Err(err) => {
-                let _ = self.state_slots.release(state_slot);
+                let _ = self.state_slots.release_handle(state_handle);
                 return Err(err);
             }
         };
 
         let session = LiveSession {
             seq_id,
+            state_handle,
             state_slot,
             blocks,
             prompt_len,
@@ -532,6 +540,42 @@ impl StepSessionPool {
         max_output: usize,
         constrained_output: bool,
     ) -> Result<ForkHandle, EngError> {
+        self.fork_prefix_impl(
+            parent_seq_id,
+            child_seq_id,
+            max_output,
+            constrained_output,
+            false,
+        )
+    }
+
+    /// Zero-copy $O(1)$ Copy-on-Write fork of both `parent_seq_id`'s KV prefix and its recurrent
+    /// [`StateHandle`]. The child aliases the parent's physical recurrent slot (`ref_count += 1`)
+    /// until the first mutating token step allocates a private physical slot via `CopyOnWrite`.
+    pub(crate) fn fork_prefix_cow(
+        &mut self,
+        parent_seq_id: u64,
+        child_seq_id: u64,
+        max_output: usize,
+        constrained_output: bool,
+    ) -> Result<ForkHandle, EngError> {
+        self.fork_prefix_impl(
+            parent_seq_id,
+            child_seq_id,
+            max_output,
+            constrained_output,
+            true,
+        )
+    }
+
+    fn fork_prefix_impl(
+        &mut self,
+        parent_seq_id: u64,
+        child_seq_id: u64,
+        max_output: usize,
+        constrained_output: bool,
+        cow_recurrent: bool,
+    ) -> Result<ForkHandle, EngError> {
         if self.sessions.contains_key(&child_seq_id) {
             return Err(EngError::BadRequest(format!(
                 "step session pool: child sequence {child_seq_id} is already active"
@@ -544,6 +588,7 @@ impl StepSessionPool {
         };
         let parent_len = parent.token_len;
         let parent_blocks = parent.blocks.clone();
+        let parent_state_handle = parent.state_handle;
 
         // Check static context limits against AdmissionPolicy (allowing shared blocks).
         match self
@@ -572,20 +617,26 @@ impl StepSessionPool {
             ));
         }
 
-        let state_slot = self.state_slots.acquire()?;
+        let state_handle = if cow_recurrent {
+            self.state_slots.fork_handle(parent_state_handle)?
+        } else {
+            self.state_slots.acquire_handle()?
+        };
+        let state_slot = self.state_slots.physical_slot(state_handle)?;
         let fork = match self
             .pool
             .fork_sequence(&parent_blocks, parent_len, self.block_size)
         {
             Ok(fork) => fork,
             Err(err) => {
-                let _ = self.state_slots.release(state_slot);
+                let _ = self.state_slots.release_handle(state_handle);
                 return Err(err);
             }
         };
 
         let session = LiveSession {
             seq_id: child_seq_id,
+            state_handle,
             state_slot,
             blocks: fork.child_blocks,
             prompt_len: parent_len,
@@ -605,6 +656,67 @@ impl StepSessionPool {
             tail_copy: fork.tail_copy,
             deferred_unpin: fork.deferred_unpin,
         })
+    }
+
+    /// Pins an immutable recurrent checkpoint over `seq_id`'s current state slot in $O(1)$.
+    pub(crate) fn pin_session_checkpoint(
+        &mut self,
+        seq_id: u64,
+        cost: RecurrentCheckpointCost,
+        pinned: bool,
+    ) -> Result<StateHandle, EngError> {
+        let Some(session) = self.sessions.get(&seq_id) else {
+            return Err(EngError::BadRequest(format!(
+                "step session pool: sequence {seq_id} is not active"
+            )));
+        };
+        self.state_slots
+            .pin_checkpoint(session.state_handle, cost, pinned)
+    }
+
+    /// Rolls `seq_id`'s recurrent state slot back to `checkpoint` in $O(1)$, releasing any dirty
+    /// diverged state slot.
+    pub(crate) fn rollback_session_to_checkpoint(
+        &mut self,
+        seq_id: u64,
+        checkpoint: StateHandle,
+    ) -> Result<StateSlotId, EngError> {
+        let state_handle = self
+            .sessions
+            .get(&seq_id)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step session pool: sequence {seq_id} is not active"
+                ))
+            })?
+            .state_handle;
+        let slot = self.state_slots.rollback_to(state_handle, checkpoint)?;
+        if let Some(session) = self.sessions.get_mut(&seq_id) {
+            session.state_slot = slot;
+        }
+        Ok(slot)
+    }
+
+    /// Commits `seq_id`'s speculative recurrent branch past `checkpoint`, releasing `checkpoint`.
+    pub(crate) fn commit_session_checkpoint(
+        &mut self,
+        seq_id: u64,
+        checkpoint: StateHandle,
+    ) -> Result<StateSlotId, EngError> {
+        let state_handle = self
+            .sessions
+            .get(&seq_id)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step session pool: sequence {seq_id} is not active"
+                ))
+            })?
+            .state_handle;
+        let slot = self.state_slots.commit_branch(state_handle, checkpoint)?;
+        if let Some(session) = self.sessions.get_mut(&seq_id) {
+            session.state_slot = slot;
+        }
+        Ok(slot)
     }
 
     /// Completes a [`DeferredUnpin`] fence after the async partial-tail copy finishes, releasing
@@ -632,14 +744,19 @@ impl StepSessionPool {
         seq_id: u64,
         now: Instant,
     ) -> Result<AppendStep, EngError> {
-        let (new_pos, current_blocks, max_allowed) = {
+        let (new_pos, current_blocks, max_allowed, state_handle) = {
             let Some(session) = self.sessions.get(&seq_id) else {
                 return Err(EngError::BadRequest(format!(
                     "step session pool: sequence {seq_id} is not active"
                 )));
             };
             let max_allowed = session.prompt_len.saturating_add(session.max_output);
-            (session.token_len, session.blocks.len(), max_allowed)
+            (
+                session.token_len,
+                session.blocks.len(),
+                max_allowed,
+                session.state_handle,
+            )
         };
 
         if new_pos >= max_allowed {
@@ -652,6 +769,24 @@ impl StepSessionPool {
         let mut allocated_block: Option<BlockId> = None;
         let mut lent: Option<LendReport> = None;
         let mut preempted: Vec<PreemptDecision> = Vec::new();
+
+        // Ensure a private recurrent state slot via Copy-on-Write BEFORE mutating KV blocks.
+        let state_write = match self.state_slots.prepare_write(state_handle) {
+            Ok(action) => action,
+            Err(EngError::MemoryPlan(_)) if self.allow_preempt => {
+                if let Some(victim) = self.preempt_one_victim(Some(seq_id))? {
+                    preempted.push(victim);
+                }
+                self.state_slots.prepare_write(state_handle)?
+            }
+            Err(err) => return Err(err),
+        };
+        let next_state_slot = match state_write {
+            StateWriteAction::InPlace { slot_id }
+            | StateWriteAction::CopyOnWrite {
+                dst_slot: slot_id, ..
+            } => slot_id,
+        };
 
         if needed_logical_block >= current_blocks {
             // Need one additional KV block for this boundary crossing.
@@ -677,6 +812,7 @@ impl StepSessionPool {
             .sessions
             .get_mut(&seq_id)
             .expect("session verified active above and excluded from preemption");
+        session.state_slot = next_state_slot;
         if let Some(block) = allocated_block {
             session.blocks.push(block);
         }
@@ -690,6 +826,7 @@ impl StepSessionPool {
         Ok(AppendStep {
             seq_id,
             state_slot,
+            state_write,
             new_pos,
             token_len,
             allocated_block,
@@ -828,7 +965,7 @@ impl StepSessionPool {
         };
         let released_block_refs = session.blocks.len();
         self.pool.release_all(&session.blocks)?;
-        self.state_slots.release(session.state_slot)?;
+        let _ = self.state_slots.release_handle(session.state_handle)?;
         let reclaimed = self.try_reclaim_elastic(now);
         Ok(ReleaseReport {
             seq_id,
@@ -950,7 +1087,7 @@ impl StepSessionPool {
             .remove(&decision.seq_id)
             .expect("selected victim must be active");
         self.pool.release_all(&victim.blocks)?;
-        self.state_slots.release(victim.state_slot)?;
+        let _ = self.state_slots.release_handle(victim.state_handle)?;
         self.counters.record_preempted(decision.action);
         Ok(Some(decision))
     }
@@ -1630,5 +1767,92 @@ mod tests {
         let canc = coord.cancel_sequence_at(3, t0).expect("cancel seq 3");
         assert!(canc.cancelled);
         coord.assert_clean_idle().expect("clean idle");
+    }
+
+    #[test]
+    fn step_session_pool_cow_recurrent_fork_and_checkpoint_rollback_preserve_zero_copy_until_write()
+    {
+        let layout = sample_layout(128, true);
+        let cfg = AdmissionConfig::with_default_fraction(16, 16 * MIB, 2 * MIB, MIB, 128);
+        let mut mgr = StepSessionPool::new(layout, cfg, 16, 15, 4, None).expect("pool");
+        let t0 = Instant::now();
+        let cap_slots = mgr.state_slot_pool().capacity();
+
+        // Admit parent sequence on exact 2-block boundary (32 tokens).
+        let parent = match mgr.admit_sequence(1, 32, 32, false, t0).unwrap() {
+            AdmitOutcome::Admitted { handle, .. } => handle,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(mgr.state_slot_pool().available(), cap_slots - 1);
+
+        // CoW fork two agent branches (seq 2 and seq 3): zero physical recurrent slots consumed!
+        let f2 = mgr.fork_prefix_cow(1, 2, 32, false).expect("cow fork 2");
+        let f3 = mgr.fork_prefix_cow(1, 3, 32, false).expect("cow fork 3");
+        assert_eq!(f2.handle.state_slot, parent.state_slot);
+        assert_eq!(f3.handle.state_slot, parent.state_slot);
+        assert_eq!(
+            mgr.state_slot_pool().available(),
+            cap_slots - 1,
+            "CoW recurrent fork must share parent physical slot in O(1)"
+        );
+        assert_eq!(
+            mgr.state_slot_pool().slot_refcount(parent.state_slot),
+            Some(3)
+        );
+
+        // Cancel seq 3 before mutating -> releases only its handle reference!
+        mgr.cancel_sequence(3).expect("cancel unmutated branch 3");
+        assert_eq!(
+            mgr.state_slot_pool().slot_refcount(parent.state_slot),
+            Some(2)
+        );
+
+        // First mutating decode step on seq 2 triggers CopyOnWrite; second step runs InPlace!
+        let s2_step1 = mgr.append_decoded_token_at(2, t0).expect("seq 2 step 1");
+        let diverged_slot = match s2_step1.state_write {
+            StateWriteAction::CopyOnWrite { src_slot, dst_slot } => {
+                assert_eq!(src_slot, parent.state_slot);
+                assert_ne!(dst_slot, parent.state_slot);
+                dst_slot
+            }
+            other => panic!("expected CopyOnWrite on first step, got {other:?}"),
+        };
+        assert_eq!(s2_step1.state_slot, diverged_slot);
+        let s2_step2 = mgr.append_decoded_token_at(2, t0).expect("seq 2 step 2");
+        assert_eq!(
+            s2_step2.state_write,
+            StateWriteAction::InPlace {
+                slot_id: diverged_slot
+            }
+        );
+
+        // Speculative checkpoint + rollback on parent (seq 1):
+        let ckpt = mgr
+            .pin_session_checkpoint(
+                1,
+                RecurrentCheckpointCost::from_flops(5.0e11, 65_863_680),
+                true,
+            )
+            .expect("pin checkpoint");
+        let p_spec = mgr
+            .append_decoded_token_at(1, t0)
+            .expect("speculative step");
+        assert!(matches!(
+            p_spec.state_write,
+            StateWriteAction::CopyOnWrite { .. }
+        ));
+        let rolled = mgr
+            .rollback_session_to_checkpoint(1, ckpt)
+            .expect("rollback speculative branch");
+        assert_eq!(rolled, parent.state_slot);
+        // Commit checkpoint after accepting branch.
+        let committed = mgr
+            .commit_session_checkpoint(1, ckpt)
+            .expect("commit checkpoint");
+        assert_eq!(committed, parent.state_slot);
+
+        mgr.release_sequence(2).unwrap();
+        mgr.release_sequence(1).unwrap();
+        mgr.assert_clean_idle().expect("clean idle");
     }
 }

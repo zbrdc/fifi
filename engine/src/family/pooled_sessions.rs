@@ -46,11 +46,229 @@ use crate::{
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, EngError>;
+
+/// Qualified default for dynamic recurrent-state admission reserve (`false` until hardware-qualified).
+pub(crate) const QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE: bool = false;
+
+/// Default minimum concurrently backed active recurrent sessions when dynamic reserve is enabled.
+/// Startup reserves physical floor for `min_active_sessions` active slots plus `1` warm/staging
+/// idle slot (`1 + 1 = 2` total slots by default instead of `max_seqs + 1`).
+pub(crate) const DEFAULT_MIN_RECURRENT_SLOTS: usize = 1;
+
+/// Tri-state policy configuration for dynamic recurrent-state admission reservation
+/// (`FIFI_DYNAMIC_RECURRENT_RESERVE`, `FIFI_MIN_RECURRENT_SLOTS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DynamicRecurrentReserveConfig {
+    /// Tri-state operator override (`Some(true)` force on, `Some(false)` force off rollback,
+    /// `None` -> `qualified_default`).
+    pub(crate) override_enabled: Option<bool>,
+    /// Minimum active session recurrent states physically backed at startup (`>= 1`).
+    pub(crate) min_active_sessions: usize,
+}
+
+impl Default for DynamicRecurrentReserveConfig {
+    fn default() -> Self {
+        Self {
+            override_enabled: None,
+            min_active_sessions: DEFAULT_MIN_RECURRENT_SLOTS,
+        }
+    }
+}
+
+/// Decomposed startup reserve plan comparing static vs dynamic recurrent-state admission.
+#[allow(
+    dead_code,
+    reason = "diagnostic reserve comparison fields read by admission planners and unit tests"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DynamicRecurrentReservePlan {
+    /// Total bytes withheld from `CellPool` / experts at startup beside the single probe state.
+    pub(crate) reserve_bytes: u64,
+    /// Static baseline reserve bytes when all `sessions` recurrent states are withheld up front.
+    pub(crate) static_reserve_bytes: u64,
+    /// Admission bytes unlocked for single-session KV / experts relative to static reserve.
+    pub(crate) unlocked_bytes: u64,
+    /// Active recurrent session slots physically backed at startup (`sessions` when static,
+    /// `min_active_sessions.min(sessions)` when dynamic).
+    pub(crate) backed_active_sessions: usize,
+    /// Additional concurrent sessions (`2..=sessions`) that claim `CellPool` slack on demand.
+    pub(crate) dynamic_credit_sessions: usize,
+}
+
+/// Live telemetry snapshot of dynamic recurrent-state credit accounting in [`PooledSessions`].
+#[allow(
+    dead_code,
+    reason = "shared dynamic recurrent credit telemetry fields read by executors and unit tests"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecurrentReserveSnapshot {
+    /// Physical recurrent session states backed at startup (`min_active_sessions`).
+    pub(crate) backed_sessions: usize,
+    /// Startup-backed recurrent slots currently unused and claimable at zero `CellPool` cost.
+    pub(crate) free_backed_sessions: usize,
+    /// `CellPool` cells required per unbacked concurrent session (`per_session_fixed` bytes).
+    pub(crate) cells_per_unbacked_session: usize,
+    /// Currently materialized unbacked sessions funded out of `CellPool` slack.
+    pub(crate) active_cell_slack_sessions: usize,
+    /// Total `CellPool` cells currently held by unbacked recurrent session credits.
+    pub(crate) held_cell_slack_cells: usize,
+}
+
+impl DynamicRecurrentReserveConfig {
+    /// Resolves the effective enable flag from the tri-state operator override and qualified default.
+    #[must_use]
+    pub(crate) fn is_enabled(&self, qualified_default: bool) -> bool {
+        self.override_enabled.unwrap_or(qualified_default)
+    }
+
+    /// Parses raw environment strings without reading process globals (deterministic in unit tests).
+    pub(crate) fn from_pairs(
+        dynamic_raw: Option<&str>,
+        min_slots_raw: Option<&str>,
+    ) -> Result<Self> {
+        let override_enabled = match dynamic_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => {
+                    return Err(EngError::BadRequest(format!(
+                        "invalid boolean value '{v}' for FIFI_DYNAMIC_RECURRENT_RESERVE (expected 1/0/true/false)"
+                    )));
+                }
+            },
+        };
+        let min_active_sessions = match min_slots_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => DEFAULT_MIN_RECURRENT_SLOTS,
+            Some(v) => {
+                let parsed = v.parse::<usize>().map_err(|_| {
+                    EngError::BadRequest(format!(
+                        "invalid integer value '{v}' for FIFI_MIN_RECURRENT_SLOTS"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(EngError::BadRequest(
+                        "FIFI_MIN_RECURRENT_SLOTS must be >= 1, got 0".to_owned(),
+                    ));
+                }
+                parsed
+            }
+        };
+        Ok(Self {
+            override_enabled,
+            min_active_sessions,
+        })
+    }
+
+    /// Reads [`DynamicRecurrentReserveConfig`] from `FIFI_DYNAMIC_RECURRENT_RESERVE` and
+    /// `FIFI_MIN_RECURRENT_SLOTS`.
+    pub(crate) fn from_env() -> Result<Self> {
+        let dyn_val = std::env::var("FIFI_DYNAMIC_RECURRENT_RESERVE").ok();
+        let min_val = std::env::var("FIFI_MIN_RECURRENT_SLOTS").ok();
+        Self::from_pairs(dyn_val.as_deref(), min_val.as_deref())
+    }
+
+    /// Returns the number of startup-backed active recurrent session slots when dynamic reserve is
+    /// enabled for `sessions > 1` (`None` when static reserve backs all `sessions`).
+    #[must_use]
+    pub(crate) fn backed_active_sessions(
+        &self,
+        sessions: usize,
+        qualified_default: bool,
+    ) -> Option<usize> {
+        if sessions <= 1 || !self.is_enabled(qualified_default) {
+            return None;
+        }
+        Some(self.min_active_sessions.max(1).min(sessions))
+    }
+
+    /// Computes startup withheld reserve vs unlocked dynamic admission bytes for `sessions`
+    /// pooled sessions (`idle_parts = 1`). Returns `None` on checked-arithmetic overflow.
+    #[must_use]
+    pub(crate) fn plan_reserve_bytes(
+        &self,
+        per_session_fixed: u64,
+        idle_kv_bytes: u64,
+        sessions: usize,
+        qualified_default: bool,
+    ) -> Option<DynamicRecurrentReservePlan> {
+        if sessions <= 1 {
+            return Some(DynamicRecurrentReservePlan {
+                reserve_bytes: 0,
+                static_reserve_bytes: 0,
+                unlocked_bytes: 0,
+                backed_active_sessions: sessions.max(1),
+                dynamic_credit_sessions: 0,
+            });
+        }
+        let static_fixed =
+            crate::family::card_fit::session_reserve_bytes(per_session_fixed, sessions, 1)?;
+        let static_reserve_bytes = static_fixed.checked_add(idle_kv_bytes)?;
+        let Some(backed_active) = self.backed_active_sessions(sessions, qualified_default) else {
+            return Some(DynamicRecurrentReservePlan {
+                reserve_bytes: static_reserve_bytes,
+                static_reserve_bytes,
+                unlocked_bytes: 0,
+                backed_active_sessions: sessions,
+                dynamic_credit_sessions: 0,
+            });
+        };
+        // `probe_open` already accounts for 1 active recurrent state; startup reserve adds
+        // `(backed_active - 1)` extra active states + `1` warm/staging idle state = `backed_active`
+        // fixed-state footprints, plus shared multi-session slack and the idle part's KV planes.
+        let backed_u64 = u64::try_from(backed_active).ok()?;
+        let dynamic_fixed = per_session_fixed
+            .checked_mul(backed_u64)?
+            .checked_add(crate::family::card_fit::SESSION_PLAN_SLACK_BYTES)?;
+        let reserve_bytes = dynamic_fixed.checked_add(idle_kv_bytes)?;
+        let unlocked_bytes = static_reserve_bytes.saturating_sub(reserve_bytes);
+        Some(DynamicRecurrentReservePlan {
+            reserve_bytes,
+            static_reserve_bytes,
+            unlocked_bytes,
+            backed_active_sessions: backed_active,
+            dynamic_credit_sessions: sessions.saturating_sub(backed_active),
+        })
+    }
+}
+
+enum RecurrentSlotCredit {
+    Backed(Arc<AtomicUsize>),
+    CellSlack(CellLease),
+}
+
+impl RecurrentSlotCredit {
+    fn cell_slack_cells(&self) -> usize {
+        match self {
+            Self::Backed(_) => 0,
+            Self::CellSlack(lease) => lease.cells(),
+        }
+    }
+
+    fn is_backed(&self) -> bool {
+        matches!(self, Self::Backed(_))
+    }
+
+    fn is_cell_slack(&self) -> bool {
+        matches!(self, Self::CellSlack(_))
+    }
+}
+
+impl Drop for RecurrentSlotCredit {
+    fn drop(&mut self) {
+        if let Self::Backed(free_backed) = self {
+            free_backed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 /// What a session keeps on the engine thread: its cell lease, and its sequence part while the step
 /// does not run it.
@@ -63,6 +281,7 @@ struct SlotInner<P> {
     part_id: u64,
     part: Option<P>,
     lease: CellLease,
+    recurrent_credit: Option<RecurrentSlotCredit>,
     idle: bool,
     pending_target_cells: Option<usize>,
     valid_prefix: Arc<[u32]>,
@@ -73,10 +292,27 @@ struct WarmIdleEntry<P> {
     part_id: u64,
     part: P,
     lease: CellLease,
+    recurrent_credit: Option<RecurrentSlotCredit>,
     exact_history: Option<Arc<[u32]>>,
     valid_prefix: Arc<[u32]>,
     tenant_scope: [u8; 32],
     idle_since: Instant,
+}
+
+impl<P> SlotInner<P> {
+    fn recurrent_credit_cells(&self) -> usize {
+        self.recurrent_credit
+            .as_ref()
+            .map_or(0, RecurrentSlotCredit::cell_slack_cells)
+    }
+}
+
+impl<P> WarmIdleEntry<P> {
+    fn recurrent_credit_cells(&self) -> usize {
+        self.recurrent_credit
+            .as_ref()
+            .map_or(0, RecurrentSlotCredit::cell_slack_cells)
+    }
 }
 
 /// What a resident step gives the sessions executor: the part of it that one sequence owns, and
@@ -165,6 +401,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     /// Applies a breakeven-gated `DecodeAdaptiveCache` <-> `PrefillWholeLayer` transition.
     fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<()> {
         Ok(())
+    }
+    /// Number of active session recurrent states physically backed at startup when dynamic
+    /// recurrent admission reserve is active (`None` when all `max_seqs` are statically backed).
+    fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
+        None
     }
     /// A zeroed part holding `cells` positions.
     fn new_part(&mut self, cells: usize) -> Result<Self::Part>;
@@ -340,6 +581,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     idle_slots: Vec<Weak<SeqSlot<E::Part>>>,
     live_slots: Vec<Weak<SeqSlot<E::Part>>>,
     credit_slots: Vec<(u64, Weak<SeqSlot<E::Part>>)>,
+    recurrent_backed_sessions: Option<usize>,
+    recurrent_free_backed: Arc<AtomicUsize>,
+    recurrent_credit_cells: usize,
     pressure_gate: PressureGate,
     idle_timeout: Duration,
     park_telemetry: Arc<SessionParkTelemetry>,
@@ -407,6 +651,7 @@ impl<E: PartHost> PooledSessions<E> {
                     part_id: next_serial(),
                     part: None,
                     lease,
+                    recurrent_credit: None,
                     idle: false,
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
@@ -435,6 +680,9 @@ impl<E: PartHost> PooledSessions<E> {
                 idle_slots: Vec::new(),
                 live_slots: vec![Rc::downgrade(&slot)],
                 credit_slots: vec![(credit_id, Rc::downgrade(&slot))],
+                recurrent_backed_sessions: None,
+                recurrent_free_backed: Arc::new(AtomicUsize::new(0)),
+                recurrent_credit_cells: 0,
                 pressure_gate,
                 idle_timeout,
                 park_telemetry,
@@ -454,6 +702,40 @@ impl<E: PartHost> PooledSessions<E> {
                 },
             ));
         }
+        let recurrent_backed_sessions = if max_seqs <= 1 {
+            None
+        } else if let Some(backed) = step.dynamic_recurrent_backed_sessions() {
+            let clamped = backed.max(1).min(max_seqs);
+            (clamped < max_seqs).then_some(clamped)
+        } else {
+            let env_cfg = DynamicRecurrentReserveConfig::from_env()?;
+            env_cfg
+                .backed_active_sessions(max_seqs, QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE)
+                .filter(|&b| b < max_seqs)
+        };
+        let recurrent_credit_cells = if recurrent_backed_sessions.is_some() {
+            let at_one = step.part_bytes_at(1);
+            let at_two = step.part_bytes_at(2);
+            let per_cell = at_two.saturating_sub(at_one);
+            let per_session_fixed = at_one.saturating_sub(per_cell);
+            if per_session_fixed == 0 || per_cell == 0 {
+                0
+            } else {
+                usize::try_from(per_session_fixed.div_ceil(per_cell)).unwrap_or(usize::MAX)
+            }
+        } else {
+            0
+        };
+        let recurrent_free_backed =
+            Arc::new(AtomicUsize::new(recurrent_backed_sessions.unwrap_or(0)));
+        let seed_recurrent = if recurrent_backed_sessions.is_some() {
+            recurrent_free_backed.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            Some(RecurrentSlotCredit::Backed(Arc::clone(
+                &recurrent_free_backed,
+            )))
+        } else {
+            None
+        };
         let small = step.part_bytes_at(initial);
         let lease = pool.lease_for(initial, ceiling)?;
         let mut first = step.new_part(initial)?;
@@ -469,6 +751,7 @@ impl<E: PartHost> PooledSessions<E> {
                 part_id: next_serial(),
                 part: Some(part),
                 lease,
+                recurrent_credit: seed_recurrent,
                 idle: false,
                 pending_target_cells: None,
                 valid_prefix: Arc::from([]),
@@ -499,6 +782,9 @@ impl<E: PartHost> PooledSessions<E> {
             idle_slots: Vec::new(),
             live_slots: vec![Rc::downgrade(&slot)],
             credit_slots: vec![(credit_id, Rc::downgrade(&slot))],
+            recurrent_backed_sessions,
+            recurrent_free_backed,
+            recurrent_credit_cells,
             pressure_gate,
             idle_timeout,
             park_telemetry,
@@ -585,10 +871,215 @@ impl<E: PartHost> PooledSessions<E> {
             }
         }
         self.sweep_dropped_progressive_credits();
+        self.rebalance_recurrent_credits();
         // Only update the continuous calm dwell clock here; physical expert restoration runs
         // asynchronously from `background_step()` so incoming request admission never stalls
         // synchronously or restores experts right before another pressure wave allocates KV.
         self.update_moe_calm_clock(Instant::now());
+    }
+
+    fn try_take_atomic_backed(free_backed: &AtomicUsize) -> bool {
+        let mut cur = free_backed.load(std::sync::atomic::Ordering::Relaxed);
+        while cur > 0 {
+            match free_backed.compare_exchange_weak(
+                cur,
+                cur - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+        false
+    }
+
+    fn try_take_backed_slot(&self) -> bool {
+        Self::try_take_atomic_backed(&self.recurrent_free_backed)
+    }
+
+    fn try_acquire_recurrent_credit(&self) -> Result<Option<RecurrentSlotCredit>> {
+        if self.single || self.recurrent_backed_sessions.is_none() {
+            return Ok(None);
+        }
+        if self.try_take_backed_slot() {
+            return Ok(Some(RecurrentSlotCredit::Backed(Arc::clone(
+                &self.recurrent_free_backed,
+            ))));
+        }
+        if self.recurrent_credit_cells == 0 {
+            return Ok(None);
+        }
+        let lease = self.pool.lease(self.recurrent_credit_cells).ok_or_else(|| {
+            EngError::MemoryPlan(format!(
+                "{}: dynamic recurrent reserve requires {} free cells for an additional concurrent session ({} of {} cells free); request waits for slack",
+                E::LABEL,
+                self.recurrent_credit_cells,
+                self.pool.free(),
+                self.pool.total(),
+            ))
+        })?;
+        Ok(Some(RecurrentSlotCredit::CellSlack(lease)))
+    }
+
+    fn rebalance_recurrent_credits(&mut self) {
+        if self.single || self.recurrent_backed_sessions.is_none() {
+            return;
+        }
+        while self
+            .recurrent_free_backed
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            let mut promoted = false;
+            if let Some(res) = &self.resident {
+                let mut inner = res.inner.borrow_mut();
+                if inner
+                    .recurrent_credit
+                    .as_ref()
+                    .is_some_and(RecurrentSlotCredit::is_cell_slack)
+                    && self.try_take_backed_slot()
+                {
+                    inner.recurrent_credit = Some(RecurrentSlotCredit::Backed(Arc::clone(
+                        &self.recurrent_free_backed,
+                    )));
+                    promoted = true;
+                }
+            }
+            if !promoted {
+                for weak in &self.live_slots {
+                    let Some(slot) = weak.upgrade() else {
+                        continue;
+                    };
+                    let mut inner = slot.inner.borrow_mut();
+                    if inner
+                        .recurrent_credit
+                        .as_ref()
+                        .is_some_and(RecurrentSlotCredit::is_cell_slack)
+                        && self.try_take_backed_slot()
+                    {
+                        inner.recurrent_credit = Some(RecurrentSlotCredit::Backed(Arc::clone(
+                            &self.recurrent_free_backed,
+                        )));
+                        promoted = true;
+                        break;
+                    }
+                }
+            }
+            if !promoted {
+                let free_backed = &self.recurrent_free_backed;
+                for entry in &mut self.warm_idle {
+                    if entry
+                        .recurrent_credit
+                        .as_ref()
+                        .is_some_and(RecurrentSlotCredit::is_cell_slack)
+                        && Self::try_take_atomic_backed(free_backed)
+                    {
+                        entry.recurrent_credit =
+                            Some(RecurrentSlotCredit::Backed(Arc::clone(free_backed)));
+                        promoted = true;
+                        break;
+                    }
+                }
+            }
+            if !promoted {
+                break;
+            }
+        }
+        self.sync_allocated_cells();
+    }
+
+    fn has_free_or_reclaimable_backed_recurrent(&self) -> bool {
+        if self.single
+            || self.recurrent_backed_sessions.is_none()
+            || self.recurrent_credit_cells == 0
+        {
+            return true;
+        }
+        if self
+            .recurrent_free_backed
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            return true;
+        }
+        if self.warm_idle.iter().any(|e| {
+            e.recurrent_credit
+                .as_ref()
+                .is_some_and(RecurrentSlotCredit::is_backed)
+        }) {
+            return true;
+        }
+        self.idle_slots.iter().any(|weak| {
+            weak.upgrade().is_some_and(|slot| {
+                let inner = slot.inner.borrow();
+                inner.idle
+                    && inner
+                        .recurrent_credit
+                        .as_ref()
+                        .is_some_and(RecurrentSlotCredit::is_backed)
+            })
+        })
+    }
+
+    fn next_recurrent_credit_cells_for_new_slot(&self) -> usize {
+        if self.has_free_or_reclaimable_backed_recurrent() {
+            0
+        } else {
+            self.recurrent_credit_cells
+        }
+    }
+
+    /// Snapshot of dynamic recurrent-state credit accounting when enabled on this executor.
+    #[allow(
+        dead_code,
+        reason = "shared dynamic recurrent credit telemetry reader for pooled step executors"
+    )]
+    pub(crate) fn recurrent_reserve_snapshot(&self) -> Option<RecurrentReserveSnapshot> {
+        let backed_sessions = self.recurrent_backed_sessions?;
+        let mut slack_sessions = 0usize;
+        let mut slack_cells = 0usize;
+        let mut seen_ptrs = Vec::new();
+        if let Some(res) = &self.resident
+            && !self.orphaned()
+        {
+            seen_ptrs.push(Rc::as_ptr(res));
+            let c = res.inner.borrow().recurrent_credit_cells();
+            if c > 0 {
+                slack_sessions += 1;
+                slack_cells = slack_cells.saturating_add(c);
+            }
+        }
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            if let Some(slot) = weak.upgrade() {
+                let ptr = Rc::as_ptr(&slot);
+                if seen_ptrs.contains(&ptr) {
+                    continue;
+                }
+                seen_ptrs.push(ptr);
+                let c = slot.inner.borrow().recurrent_credit_cells();
+                if c > 0 {
+                    slack_sessions += 1;
+                    slack_cells = slack_cells.saturating_add(c);
+                }
+            }
+        }
+        for entry in &self.warm_idle {
+            let c = entry.recurrent_credit_cells();
+            if c > 0 {
+                slack_sessions += 1;
+                slack_cells = slack_cells.saturating_add(c);
+            }
+        }
+        Some(RecurrentReserveSnapshot {
+            backed_sessions,
+            free_backed_sessions: self
+                .recurrent_free_backed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            cells_per_unbacked_session: self.recurrent_credit_cells,
+            active_cell_slack_sessions: slack_sessions,
+            held_cell_slack_cells: slack_cells,
+        })
     }
 
     fn track_credit_slot(&mut self, credit_id: u64, slot: &Rc<SeqSlot<E::Part>>) {
@@ -979,18 +1470,42 @@ impl<E: PartHost> PooledSessions<E> {
         };
         let held_bytes = held.map_or(0, |h| self.step.part_bytes_at(h));
         let held_lease = session.slot.inner.borrow().lease.cells();
-        let needed_more = cells.saturating_sub(held_lease);
+        let needs_recurrent_credit = !resident
+            && self.recurrent_backed_sessions.is_some()
+            && session.slot.inner.borrow().part.is_none()
+            && session.slot.inner.borrow().recurrent_credit.is_none();
+        let extra_rec_cells = if needs_recurrent_credit {
+            self.next_recurrent_credit_cells_for_new_slot()
+        } else {
+            0
+        };
+        let needed_more = cells
+            .saturating_sub(held_lease)
+            .saturating_add(extra_rec_cells);
         let needed_bytes = if cells > held_lease || held != Some(cells) {
             self.step.part_bytes_at(cells).saturating_sub(held_bytes)
         } else {
             0
         };
         self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
+        self.rebalance_recurrent_credits();
         if session.slot.inner.borrow().lease.cells() == cells && held == Some(cells) {
             return Ok(());
         }
         self.materialize_slot_if_needed(&session.slot, 0)?;
         self.deactivate()?;
+        if needs_recurrent_credit {
+            let acquired_rec = loop {
+                self.rebalance_recurrent_credits();
+                match self.try_acquire_recurrent_credit() {
+                    Ok(cred) => break cred,
+                    Err(EngError::MemoryPlan(_))
+                        if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                    Err(error) => return Err(error),
+                }
+            };
+            session.slot.inner.borrow_mut().recurrent_credit = acquired_rec;
+        }
         while self.pool.free().saturating_add(held_lease) < cells
             && self.reclaim_one_idle_or_warm_for_pressure()?
         {}
@@ -1001,12 +1516,19 @@ impl<E: PartHost> PooledSessions<E> {
                 target = avail;
             }
         }
-        session
+        if let Err(err) = session
             .slot
             .inner
             .borrow_mut()
             .lease
-            .resize_for(target, self.ceiling)?;
+            .resize_for(target, self.ceiling)
+        {
+            if needs_recurrent_credit {
+                session.slot.inner.borrow_mut().recurrent_credit = None;
+                self.rebalance_recurrent_credits();
+            }
+            return Err(err);
+        }
         if let Some(mut old_part) = session.slot.inner.borrow_mut().part.take() {
             self.step.sync_for_reclaim()?;
             E::invalidate_part_graphs(&mut old_part);
@@ -1055,11 +1577,13 @@ impl<E: PartHost> PooledSessions<E> {
                     let credit_id = {
                         let mut inner = session.slot.inner.borrow_mut();
                         inner.lease.resize(0);
+                        inner.recurrent_credit = None;
                         inner.part_id = next_serial();
                         inner.valid_prefix = Arc::from([]);
                         inner.idle = true;
                         inner.credit_id
                     };
+                    self.rebalance_recurrent_credits();
                     self.release_progressive_credit(credit_id);
                     self.track_idle_slot(&session.slot);
                     return Err(error);
@@ -1248,7 +1772,9 @@ impl<E: PartHost> PooledSessions<E> {
         let mut bytes = 0u64;
         for entry in &self.warm_idle {
             let slot_cells = entry.lease.cells();
-            cells = cells.saturating_add(slot_cells);
+            cells = cells
+                .saturating_add(slot_cells)
+                .saturating_add(entry.recurrent_credit_cells());
             bytes = bytes.saturating_add(self.step.part_bytes_at(slot_cells));
         }
         for weak in &self.idle_slots {
@@ -1256,7 +1782,9 @@ impl<E: PartHost> PooledSessions<E> {
                 let inner = slot.inner.borrow();
                 if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
                     let slot_cells = inner.lease.cells();
-                    cells = cells.saturating_add(slot_cells);
+                    cells = cells
+                        .saturating_add(slot_cells)
+                        .saturating_add(inner.recurrent_credit_cells());
                     if inner.part.is_some() {
                         bytes = bytes.saturating_add(self.step.part_bytes_at(slot_cells));
                     }
@@ -1277,7 +1805,9 @@ impl<E: PartHost> PooledSessions<E> {
             {
                 let inner = slot.inner.borrow();
                 if inner.idle {
-                    cells = cells.saturating_add(inner.lease.cells());
+                    cells = cells
+                        .saturating_add(inner.lease.cells())
+                        .saturating_add(inner.recurrent_credit_cells());
                 }
             }
         }
@@ -1584,6 +2114,8 @@ impl<E: PartHost> PooledSessions<E> {
         E::invalidate_part_graphs(&mut entry.part);
         drop(entry.part);
         drop(entry.lease);
+        drop(entry.recurrent_credit);
+        self.rebalance_recurrent_credits();
         self.release_progressive_credit(entry.credit_id);
         let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.park_telemetry.record_park(reason, vram_freed, cells);
@@ -1625,13 +2157,17 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.step.sync_for_reclaim()?;
-        let (credit_id, mut dropped_part) = {
+        let (credit_id, mut dropped_part, dropped_rec) = {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
             inner.pending_target_cells = None;
             inner.valid_prefix = Arc::from([]);
-            (inner.credit_id, inner.part.take())
+            (
+                inner.credit_id,
+                inner.part.take(),
+                inner.recurrent_credit.take(),
+            )
         };
         let vram_freed = if let Some(part) = dropped_part.as_mut() {
             E::invalidate_part_graphs(part);
@@ -1640,6 +2176,8 @@ impl<E: PartHost> PooledSessions<E> {
             0
         };
         drop(dropped_part);
+        drop(dropped_rec);
+        self.rebalance_recurrent_credits();
         self.release_progressive_credit(credit_id);
         let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.park_telemetry.record_park(reason, vram_freed, cells);
@@ -1676,18 +2214,24 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.step.sync_for_reclaim()?;
-        let (credit_id, mut dropped_part) = {
+        let (credit_id, mut dropped_part, dropped_rec) = {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
             inner.pending_target_cells = None;
             inner.valid_prefix = Arc::from([]);
-            (inner.credit_id, inner.part.take())
+            (
+                inner.credit_id,
+                inner.part.take(),
+                inner.recurrent_credit.take(),
+            )
         };
         if let Some(part) = dropped_part.as_mut() {
             E::invalidate_part_graphs(part);
         }
         drop(dropped_part);
+        drop(dropped_rec);
+        self.rebalance_recurrent_credits();
         self.release_progressive_credit(credit_id);
         self.sync_allocated_cells();
         self.track_idle_slot(slot);
@@ -2029,13 +2573,21 @@ impl<E: PartHost> PooledSessions<E> {
                 return Ok(false);
             };
             let lease = std::mem::replace(&mut inner.lease, zero_lease);
+            let recurrent_credit = inner.recurrent_credit.take();
             inner.idle = true;
             let credit_id = std::mem::replace(&mut inner.credit_id, new_credit_id);
             let part_id = inner.part_id;
             let prev_valid = std::mem::replace(&mut inner.valid_prefix, Arc::from([]));
-            (credit_id, part_id, part, lease, prev_valid)
+            (
+                credit_id,
+                part_id,
+                part,
+                lease,
+                recurrent_credit,
+                prev_valid,
+            )
         };
-        let (credit_id, part_id, part, lease, prev_valid) = extracted;
+        let (credit_id, part_id, part, lease, recurrent_credit, prev_valid) = extracted;
         self.track_credit_slot(new_credit_id, &st.slot);
         let hist = st.core.history();
         let part_fed = E::part_fed(&part);
@@ -2051,6 +2603,7 @@ impl<E: PartHost> PooledSessions<E> {
             part_id,
             part,
             lease,
+            recurrent_credit,
             exact_history,
             valid_prefix,
             tenant_scope: self.current_tenant_scope,
@@ -2082,11 +2635,13 @@ impl<E: PartHost> PooledSessions<E> {
             inner.part_id = entry.part_id;
             inner.part = Some(entry.part);
             inner.lease = entry.lease;
+            inner.recurrent_credit = entry.recurrent_credit;
             inner.idle = false;
             inner.pending_target_cells = None;
             inner.valid_prefix = entry.valid_prefix;
             old_cid
         };
+        self.rebalance_recurrent_credits();
         if replaced_credit_id != entry.credit_id {
             self.release_progressive_credit(replaced_credit_id);
         }
@@ -2328,7 +2883,9 @@ impl<E: PartHost> PooledSessions<E> {
         self.reclaim();
         let cells = INITIAL_CELLS.min(self.ceiling);
         let min_vram = self.step.part_bytes_at(cells).saturating_mul(2);
-        self.reclaim_idle_for_demand(cells, min_vram)?;
+        let extra_rec = self.next_recurrent_credit_cells_for_new_slot();
+        self.reclaim_idle_for_demand(cells.saturating_add(extra_rec), min_vram)?;
+        self.rebalance_recurrent_credits();
         if self.single {
             // The step runs one session: a dropped one hands its planes to the next.
             if self.resident.is_some() {
@@ -2347,6 +2904,7 @@ impl<E: PartHost> PooledSessions<E> {
                     part_id: next_serial(),
                     part: None,
                     lease,
+                    recurrent_credit: None,
                     idle: false,
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
@@ -2362,14 +2920,38 @@ impl<E: PartHost> PooledSessions<E> {
             });
         }
         let credit_id = next_serial();
-        if self.pool.free() < cells && self.step.progressive_kv().is_some() {
-            self.reserve_progressive_turn(credit_id, 0, cells)?;
+        let extra_rec_now = self.next_recurrent_credit_cells_for_new_slot();
+        let needed_cells = cells.saturating_add(extra_rec_now);
+        if self.pool.free() < needed_cells && self.step.progressive_kv().is_some() {
+            self.reserve_progressive_turn(credit_id, 0, needed_cells)?;
         }
+        let recurrent_credit = loop {
+            self.rebalance_recurrent_credits();
+            match self.try_acquire_recurrent_credit() {
+                Ok(cred) => break cred,
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(error) => {
+                    self.release_progressive_credit(credit_id);
+                    if !self.waiting.replace(true) {
+                        eprintln!(
+                            "{}: a request waits for a session: the pool holds {} of {} cells \
+                             free and the live sessions hold the rest; it runs when one finishes",
+                            E::LABEL,
+                            self.pool.free(),
+                            self.pool.total()
+                        );
+                    }
+                    return Err(error);
+                }
+            }
+        };
         let lease = loop {
             match self.pool.lease_for(cells, self.ceiling) {
                 Ok(lease) => break lease,
                 Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
                 Err(error) => {
+                    drop(recurrent_credit);
+                    self.rebalance_recurrent_credits();
                     self.release_progressive_credit(credit_id);
                     if !self.waiting.replace(true) {
                         eprintln!(
@@ -2390,6 +2972,9 @@ impl<E: PartHost> PooledSessions<E> {
                 Ok(part) => break part,
                 Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
                 Err(error) => {
+                    drop(lease);
+                    drop(recurrent_credit);
+                    self.rebalance_recurrent_credits();
                     self.release_progressive_credit(credit_id);
                     return Err(error);
                 }
@@ -2404,6 +2989,7 @@ impl<E: PartHost> PooledSessions<E> {
                     part_id: next_serial(),
                     part: Some(part),
                     lease,
+                    recurrent_credit,
                     idle: false,
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
@@ -2517,9 +3103,15 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         }
         // A dropped session's cells come back at the next admission.
         let initial = INITIAL_CELLS.min(self.ceiling);
+        let extra_rec = if self.orphaned() {
+            0
+        } else {
+            self.next_recurrent_credit_cells_for_new_slot()
+        };
+        let required_cells = initial.saturating_add(extra_rec);
         let (reclaim_cells, reclaim_vram) = self.reclaimable_idle_slots();
         let base_cells_ok =
-            self.pool.free().saturating_add(reclaim_cells) >= initial || self.orphaned();
+            self.pool.free().saturating_add(reclaim_cells) >= required_cells || self.orphaned();
         let per_session = self.step.part_bytes_at(initial);
         let need_vram = per_session.saturating_mul(2);
         let base_vram_ok = self
@@ -2535,8 +3127,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .free()
                 .saturating_add(reclaim_cells)
                 .saturating_add(prog_expand)
-                >= initial
-                && coord.outstanding_credits().saturating_add(initial)
+                >= required_cells
+                && coord.outstanding_credits().saturating_add(required_cells)
                     <= coord.logical_max_tokens();
             if prog_cells_ok && base_vram_ok {
                 return true;
@@ -2551,7 +3143,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             .free()
             .saturating_add(reclaim_cells)
             .saturating_add(evict_cells)
-            >= initial
+            >= required_cells
             || self.orphaned();
         let vram_ok = self.free_device_bytes().is_none_or(|free| {
             free.saturating_add(reclaim_vram).saturating_add(evict_vram) >= need_vram
@@ -2559,7 +3151,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if !cells_ok || !vram_ok {
             return false;
         }
-        let cell_deficit = initial.saturating_sub(self.pool.free().saturating_add(reclaim_cells));
+        let cell_deficit =
+            required_cells.saturating_sub(self.pool.free().saturating_add(reclaim_cells));
         let cell_deficit_bytes = self
             .step
             .part_bytes_at(cell_deficit)
@@ -2640,8 +3233,25 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if self.effective_park_mode() == SessionParkMode::Eager {
             self.reclaim_idle_for_demand(0, 0)?;
         }
-        let warm_cells: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
+        let warm_cells: usize = self
+            .warm_idle
+            .iter()
+            .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
+            .sum();
         let idle_cells = self.idle_slot_cells_excluding(&st.slot);
+        let slot_needs_rec = !self.single
+            && self.recurrent_backed_sessions.is_some()
+            && st.slot.inner.borrow().recurrent_credit.is_none()
+            && st.slot.inner.borrow().part.is_none()
+            && !self
+                .resident
+                .as_ref()
+                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot));
+        let rec_overhead = if slot_needs_rec {
+            self.next_recurrent_credit_cells_for_new_slot()
+        } else {
+            0
+        };
         let mut room = CellRoom {
             reachable: st
                 .slot
@@ -2650,7 +3260,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .lease
                 .reachable()
                 .saturating_add(warm_cells)
-                .saturating_add(idle_cells),
+                .saturating_add(idle_cells)
+                .saturating_sub(rec_overhead),
             ceiling: self.ceiling,
             share: INITIAL_CELLS,
         };
@@ -2671,10 +3282,20 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .prompt
                 .saturating_add(request.completion.map_or(1, |c| c as usize))
                 .min(self.max_pool_ceiling);
-            let need_more = target.saturating_sub(held);
+            let need_more = target.saturating_sub(held).saturating_add(rec_overhead);
             let need_bytes = self.step.part_bytes_at(target);
             self.reclaim_idle_for_demand(need_more, need_bytes)?;
-            let warm_cells_now: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
+            self.rebalance_recurrent_credits();
+            let rec_overhead_now = if slot_needs_rec {
+                self.next_recurrent_credit_cells_for_new_slot()
+            } else {
+                0
+            };
+            let warm_cells_now: usize = self
+                .warm_idle
+                .iter()
+                .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
+                .sum();
             let idle_cells_now = self.idle_slot_cells_excluding(&st.slot);
             room.reachable = st
                 .slot
@@ -2683,7 +3304,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .lease
                 .reachable()
                 .saturating_add(warm_cells_now)
-                .saturating_add(idle_cells_now);
+                .saturating_add(idle_cells_now)
+                .saturating_sub(rec_overhead_now);
             room.ceiling = self.ceiling;
         }
         let credit_id = st.slot.inner.borrow().credit_id;
@@ -3437,6 +4059,9 @@ mod tests {
         progressive_kv: Option<StepProgressiveKvCoordinator>,
         growth_log: Vec<(usize, u64, usize)>,
         phase_log: Vec<crate::family::mem::phase_residency::ResidencyMode>,
+        per_session_fixed_bytes: u64,
+        per_cell_bytes: u64,
+        dynamic_recurrent_backed: Option<usize>,
     }
 
     impl Fake {
@@ -3473,6 +4098,9 @@ mod tests {
                 progressive_kv: None,
                 growth_log: Vec::new(),
                 phase_log: Vec::new(),
+                per_session_fixed_bytes: 0,
+                per_cell_bytes: 1,
+                dynamic_recurrent_backed: None,
             }
         }
 
@@ -3686,6 +4314,10 @@ mod tests {
             Ok(())
         }
 
+        fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
+            self.dynamic_recurrent_backed
+        }
+
         fn new_part(&mut self, cells: usize) -> Result<FakePart> {
             self.new_parts += 1;
             Ok(FakePart {
@@ -3716,7 +4348,8 @@ mod tests {
         }
 
         fn part_bytes_at(&self, cells: usize) -> u64 {
-            cells as u64
+            self.per_session_fixed_bytes
+                .saturating_add((cells as u64).saturating_mul(self.per_cell_bytes))
         }
 
         fn free_device_bytes(&self) -> Option<u64> {
@@ -7031,5 +7664,163 @@ mod tests {
                 .outstanding_credits,
             0
         );
+    }
+
+    #[test]
+    fn dynamic_recurrent_reserve_config_tri_state_override_and_qwen36_unlock_math() {
+        // 1. Default tri-state override (`None`) honors `qualified_default`.
+        let def = DynamicRecurrentReserveConfig::from_pairs(None, None).unwrap();
+        assert_eq!(def.override_enabled, None);
+        assert_eq!(def.min_active_sessions, 1);
+        assert!(!def.is_enabled(QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE));
+        assert!(def.is_enabled(true));
+
+        // 2. Explicit force-on (`=1`) and explicit rollback (`=0`) override `qualified_default`.
+        let forced_on = DynamicRecurrentReserveConfig::from_pairs(Some("1"), Some("2")).unwrap();
+        assert_eq!(forced_on.override_enabled, Some(true));
+        assert_eq!(forced_on.min_active_sessions, 2);
+        assert!(forced_on.is_enabled(false));
+
+        let rollback_off = DynamicRecurrentReserveConfig::from_pairs(Some("0"), None).unwrap();
+        assert_eq!(rollback_off.override_enabled, Some(false));
+        assert!(!rollback_off.is_enabled(true));
+
+        // 3. Invalid inputs fail with BadRequest.
+        assert!(matches!(
+            DynamicRecurrentReserveConfig::from_pairs(Some("maybe"), None),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            DynamicRecurrentReserveConfig::from_pairs(Some("1"), Some("0")),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // 4. Qwen3.6 geometry (`per_session_fixed = 65,863,680 B`, `max_seqs = 8`, `idle_kv = 1024 * 10_880`):
+        //    static reserve charges 8 fixed states (`502.50 MiB`) + slack + idle KV;
+        //    dynamic (`min_active_sessions = 1`) charges 1 warm/staging fixed state (`62.81 MiB`),
+        //    unlocking `7 * 65,863,680 = 461,045,760 B` (`439.69 MiB`) for single-session KV/experts!
+        let per_session_fixed = 65_863_680u64;
+        let idle_kv = (INITIAL_CELLS as u64) * 10_880;
+        let static_plan = def
+            .plan_reserve_bytes(per_session_fixed, idle_kv, 8, false)
+            .expect("static plan");
+        assert_eq!(static_plan.backed_active_sessions, 8);
+        assert_eq!(static_plan.dynamic_credit_sessions, 0);
+        assert_eq!(static_plan.unlocked_bytes, 0);
+        assert_eq!(
+            static_plan.reserve_bytes,
+            8 * per_session_fixed + crate::family::card_fit::SESSION_PLAN_SLACK_BYTES + idle_kv
+        );
+
+        let dyn_cfg = DynamicRecurrentReserveConfig::from_pairs(Some("1"), Some("1")).unwrap();
+        let dyn_plan = dyn_cfg
+            .plan_reserve_bytes(per_session_fixed, idle_kv, 8, false)
+            .expect("dynamic plan");
+        assert_eq!(dyn_plan.backed_active_sessions, 1);
+        assert_eq!(dyn_plan.dynamic_credit_sessions, 7);
+        assert_eq!(dyn_plan.unlocked_bytes, 7 * per_session_fixed);
+        assert_eq!(
+            dyn_plan.reserve_bytes + dyn_plan.unlocked_bytes,
+            static_plan.reserve_bytes
+        );
+        // Single-session serving always reserves 0 additional bytes.
+        let single_plan = dyn_cfg
+            .plan_reserve_bytes(per_session_fixed, idle_kv, 1, false)
+            .expect("single plan");
+        assert_eq!(single_plan.reserve_bytes, 0);
+        assert_eq!(single_plan.unlocked_bytes, 0);
+    }
+
+    #[test]
+    fn pooled_sessions_dynamic_recurrent_credits_unlock_single_session_and_defer_on_exhaustion() {
+        // Qwen3.6 byte rates: 65,863,680 B fixed recurrent state, 10,880 B/token KV ->
+        // ceil(65,863,680 / 10,880) = 6,054 cells per unbacked concurrent session!
+        let mut fake = Fake::new(false);
+        fake.running.cells = 32_768;
+        fake.per_session_fixed_bytes = 65_863_680;
+        fake.per_cell_bytes = 10_880;
+        fake.dynamic_recurrent_backed = Some(1);
+        fake.parking_armed = true;
+        let telem = Arc::new(SessionParkTelemetry::default());
+        fake.telemetry = Some(Arc::clone(&telem));
+
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 8, false).expect("engine");
+        // Seed session parked at startup (`parking_armed = true`), leaving 1 free backed slot and
+        // all 32,768 cells free!
+        let snap0 = engine.recurrent_reserve_snapshot().expect("dynamic active");
+        assert_eq!(snap0.backed_sessions, 1);
+        assert_eq!(snap0.free_backed_sessions, 1);
+        assert_eq!(snap0.cells_per_unbacked_session, 6_054);
+        assert_eq!(snap0.active_cell_slack_sessions, 0);
+        assert_eq!(engine.pool.free(), 32_768);
+
+        // 1. Single active session (`s1`) claims the 1 startup-backed recurrent slot at ZERO cell
+        //    cost and can use nearly the entire 32,768-cell pool (e.g., 28,000 prompt + room = 29,696 cells)!
+        engine
+            .reset_for_request(&mut s1, 28_000, Some(512), false)
+            .expect("s1 uses full unlocked pool");
+        let snap1 = engine.recurrent_reserve_snapshot().unwrap();
+        assert_eq!(snap1.free_backed_sessions, 0);
+        assert_eq!(snap1.active_cell_slack_sessions, 0);
+        assert_eq!(snap1.held_cell_slack_cells, 0);
+        assert!(engine.pool.free() < 6_054 + INITIAL_CELLS);
+
+        // 2. While `s1` holds long-context KV (`free < 6,054 + 1,024 = 7,078`), a 2nd concurrent
+        //    session CANNOT over-commit VRAM: `can_admit_session()` returns `false` and
+        //    `new_session()` cleanly defers with `EngError::MemoryPlan`!
+        assert!(!engine.can_admit_session());
+        let defer_before = telem.snapshot().alloc_deferrals_total;
+        let err = match engine.new_session() {
+            Ok(_) => panic!("s2 must defer when s1 occupies dynamic recurrent slack"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+        assert!(telem.snapshot().alloc_deferrals_total > defer_before);
+
+        // 3. Resize `s1` down to a short turn (2,000 tokens -> 3,072 cells): now `CellPool` has
+        //    plenty of slack (`29,696` free cells), so `s2` and `s3` dynamically claim `6,054`
+        //    cells each from `CellPool` slack!
+        engine
+            .reset_for_request(&mut s1, 2_000, Some(256), false)
+            .expect("s1 short turn");
+        let free_after_s1_short = engine.pool.free();
+        assert!(engine.can_admit_session());
+        let s2 = engine.new_session().expect("s2 claims cell slack");
+        let s3 = engine.new_session().expect("s3 claims cell slack");
+        let snap_multi = engine.recurrent_reserve_snapshot().unwrap();
+        assert_eq!(snap_multi.free_backed_sessions, 0);
+        assert_eq!(snap_multi.active_cell_slack_sessions, 2);
+        assert_eq!(snap_multi.held_cell_slack_cells, 2 * 6_054);
+        assert_eq!(
+            engine.pool.free(),
+            free_after_s1_short - 2 * (6_054 + INITIAL_CELLS)
+        );
+
+        // 4. Parking `s1` (which held the `Backed` slot) promotes `s2` from `CellSlack` -> `Backed`,
+        //    immediately returning `6,054` recurrent-credit cells + `s1`'s KV cells to `CellPool`!
+        let cancel = AtomicBool::new(false);
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1");
+        // Force pressure park (`Cancelled`) so `s1` drops its device part rather than staying warm-idle.
+        let cancel_true = AtomicBool::new(true);
+        engine
+            .park_idle_session(&mut s1, ParkReason::Cancelled, &cancel_true)
+            .expect("drop s1 part");
+        let snap_promoted = engine.recurrent_reserve_snapshot().unwrap();
+        assert_eq!(snap_promoted.free_backed_sessions, 0);
+        assert_eq!(snap_promoted.active_cell_slack_sessions, 1);
+        assert_eq!(snap_promoted.held_cell_slack_cells, 6_054);
+
+        // 5. Dropping `s2` and `s3` returns all KV cells and recurrent credits cleanly!
+        drop(s2);
+        drop(s3);
+        engine.reclaim();
+        let snap_end = engine.recurrent_reserve_snapshot().unwrap();
+        assert_eq!(snap_end.free_backed_sessions, 1);
+        assert_eq!(snap_end.active_cell_slack_sessions, 0);
+        assert_eq!(snap_end.held_cell_slack_cells, 0);
+        assert_eq!(engine.pool.free(), 32_768);
     }
 }

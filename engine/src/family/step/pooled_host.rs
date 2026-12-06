@@ -174,6 +174,11 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<(), EngError> {
         Ok(())
     }
+    /// Number of active session recurrent states physically backed at startup when dynamic
+    /// recurrent admission reserve is active (`None` when all `max_seqs` are statically backed).
+    fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
+        None
+    }
     /// Embedding vocabulary size for prompt token bounds checks.
     fn vocab_rows(&self) -> usize;
     /// Allocates a freshly zeroed sequence part holding `cells` positions.
@@ -820,6 +825,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper
             .device_mut()
             .apply_phase_residency_mode(decision)
+    }
+
+    fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
+        self.stepper.device().dynamic_recurrent_backed_sessions()
     }
 
     fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
