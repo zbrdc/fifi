@@ -44,6 +44,8 @@ fn host_weight_cache_preserves_vector_order_and_row_contract() {
         cuda: None,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         ram: None,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        cold_nvme_backing: true,
     };
     let before = weights.vec(names[1], 6).unwrap().into_owned();
     assert_eq!(before, [2.0, 5.0, 1.0, 4.0, -0.0, 3.0]);

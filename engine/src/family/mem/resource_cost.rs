@@ -847,6 +847,53 @@ pub(crate) fn resolve_cuda_context_link(
     (hardware, bus_id, link)
 }
 
+/// Builds a fresh [`ResourceCostEstimator`] seeded with the live CUDA hardware class and PCIe
+/// link state reported by [`resolve_cuda_context_link`].
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn resolve_cuda_cost_estimator(
+    ctx: &crate::kernels::cuda::CudaContext,
+) -> ResourceCostEstimator {
+    let (hardware, _, link) = resolve_cuda_context_link(ctx);
+    let mut estimator = ResourceCostEstimator::new(hardware);
+    if let Some(link) = link {
+        let _ = estimator.observe_pcie_link(link);
+    }
+    estimator
+}
+
+/// Returns the fraction `[0.0, 1.0]` of CUDA device memory currently occupied on `ctx`, failing
+/// safely to `0.0` when memory queries fail.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn cuda_memory_used_ratio(ctx: &crate::kernels::cuda::CudaContext) -> f64 {
+    ctx.memory_info()
+        .ok()
+        .filter(|info| info.total > 0)
+        .map_or(0.0, |info| {
+            info.total.saturating_sub(info.free) as f64 / info.total as f64
+        })
+}
+
+/// Builds an observation-only [`MemoryHeadroomInput`] snapshot from live CUDA device memory facts
+/// (`ResourceLedger` remains authoritative for physical capacity and outstanding reservations).
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn cuda_memory_headroom_input(
+    ctx: &crate::kernels::cuda::CudaContext,
+    reclaimable_bytes: u64,
+    transient_peak_bytes: u64,
+    active_sessions: usize,
+) -> Result<MemoryHeadroomInput, EngError> {
+    let info = ctx.memory_info()?;
+    let total = info.total as u64;
+    let free = info.free as u64;
+    Ok(MemoryHeadroomInput {
+        capacity_bytes: total,
+        committed_physical_bytes: total.saturating_sub(free),
+        reclaimable_bytes,
+        transient_peak_bytes,
+        active_sessions: active_sessions.max(1),
+    })
+}
+
 /// Shared calibrated estimator unifying latency, conservative bounds, energy, confidence,
 /// contention, and learned transfer overlap across fifi's memory subsystems.
 #[derive(Clone, Debug)]
@@ -930,6 +977,14 @@ impl ResourceCostEstimator {
 
     pub(crate) fn hardware(&self) -> HardwareClass {
         self.hardware
+    }
+
+    pub(crate) fn energy_profile(&self) -> EnergyProfile {
+        self.energy
+    }
+
+    pub(crate) fn is_storage_degraded(&self) -> bool {
+        self.storage_runtime_degraded
     }
 
     pub(crate) fn compute_calibration(&self) -> ComputeThroughputCalibration {
@@ -1762,6 +1817,251 @@ impl CostShadowAuditor {
     }
 }
 
+/// Admitted host RAM warming and predictive-prefetch tier plan derived from physical host spare
+/// bytes and calibrated NVMe/PCIe transfer costs.
+#[derive(Debug, Clone)]
+pub(crate) struct RamTierPlan {
+    pub(crate) warm_indices: Vec<usize>,
+    pub(crate) predictive_counts: Vec<(usize, usize)>,
+    pub(crate) warmed_bytes: u64,
+    pub(crate) metadata_bytes: u64,
+    pub(crate) admitted_bytes: u64,
+    pub(crate) max_advice_bytes_per_visit: u64,
+    pub(crate) break_even_precision: f64,
+    pub(crate) steady_state_fits: bool,
+    pub(crate) temporary_peak_fits: bool,
+    pub(crate) nvme_degraded: bool,
+    pub(crate) provenance: &'static str,
+}
+
+/// Caller geometry and budget constraints for [`plan_host_ram_tier`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RamTierBudget {
+    pub(crate) limit: u64,
+    pub(crate) host_reserve: u64,
+    pub(crate) experts: usize,
+    pub(crate) hidden: usize,
+    pub(crate) top_k: usize,
+}
+
+/// Plans host-side layer warming versus bounded predictive prefetch under `payload_spare` and
+/// calibrated `estimator` costs.
+pub(crate) fn plan_host_ram_tier(
+    payload_spare: u64,
+    estimator: &ResourceCostEstimator,
+    stack_bytes: &[u64],
+    budget: RamTierBudget,
+) -> RamTierPlan {
+    let RamTierBudget {
+        limit,
+        host_reserve,
+        experts,
+        hidden,
+        top_k,
+    } = budget;
+    let reserve = host_reserve.min(payload_spare);
+    let spendable = payload_spare.saturating_sub(reserve);
+    let cap = limit.min(spendable);
+    let total: u64 = stack_bytes.iter().copied().fold(0u64, u64::saturating_add);
+    let hidden_u64 = hidden as u64;
+    let experts_u64 = experts as u64;
+    let per_layer_meta = 4u64.saturating_mul(
+        hidden_u64
+            .saturating_mul(experts_u64)
+            .saturating_add(hidden_u64)
+            .saturating_add(experts_u64),
+    );
+    let total_meta = per_layer_meta.saturating_mul(stack_bytes.len() as u64);
+    let wave = stack_bytes
+        .iter()
+        .map(|&b| (b / experts_u64.max(1)).saturating_mul(top_k as u64))
+        .max()
+        .unwrap_or(0);
+
+    let need_predictive_headroom = total > cap;
+    let transient_peak = if need_predictive_headroom {
+        total_meta.saturating_add(wave)
+    } else {
+        0
+    };
+    let headroom = MemoryHeadroomInput {
+        capacity_bytes: cap,
+        committed_physical_bytes: 0,
+        reclaimable_bytes: 0,
+        transient_peak_bytes: transient_peak,
+        active_sessions: 1,
+    };
+
+    let expert_sample_bytes = stack_bytes
+        .iter()
+        .map(|&b| b / experts.max(1) as u64)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let cold_nvme = estimator.estimate_expert_cold_reload(
+        ColdReloadRequest {
+            transfer_bytes: expert_sample_bytes,
+            backing_is_nvme: true,
+            async_overlapped: false,
+            contention: ContentionState::Idle,
+        },
+        0.0,
+    );
+    let warm_pcie = estimator.estimate_expert_cold_reload(
+        ColdReloadRequest {
+            transfer_bytes: expert_sample_bytes,
+            backing_is_nvme: false,
+            async_overlapped: true,
+            contention: ContentionState::Idle,
+        },
+        0.0,
+    );
+    let (nvme_read_ms, _, nvme_conf, _, nvme_prov) = estimator.estimate_transfer_with_provenance(
+        TransferChannel::NvmeRead,
+        expert_sample_bytes,
+        ContentionState::Idle,
+        0.0,
+    );
+    let stall_saved_ms = (cold_nvme.expected_latency_ms - warm_pcie.expected_latency_ms).max(0.0);
+    let raw_breakeven = nvme_read_ms.max(1e-6) / (nvme_read_ms.max(1e-6) + stall_saved_ms);
+    let break_even_precision = if nvme_conf.degraded {
+        raw_breakeven.clamp(0.50, 0.90)
+    } else {
+        raw_breakeven.clamp(0.10, 0.90)
+    };
+
+    let mut running_headroom = headroom;
+    let mut warm_indices = Vec::new();
+    let mut warmed_bytes = 0u64;
+    let mut cold_indices = Vec::new();
+    let mut all_steady_ok = true;
+    let mut all_peak_ok = true;
+
+    for (idx, &bytes) in stack_bytes.iter().enumerate() {
+        if bytes == 0 {
+            continue;
+        }
+        let est = OperationCostEstimate {
+            expected_latency_ms: nvme_read_ms,
+            conservative_latency_ms: nvme_read_ms,
+            expected_energy_j: 0.0,
+            physical_memory_bytes: bytes,
+            temporary_peak_memory_bytes: bytes,
+            transfer_bytes: bytes,
+            expected_future_savings_ms: stall_saved_ms,
+            confidence: nvme_conf,
+            measurement_age_secs: 0.0,
+            provenance: CostProvenance {
+                source: TransferSource::HardwareClassPrior,
+                hardware: estimator.hardware(),
+                pcie_link: estimator.observed_pcie_link(),
+            },
+        };
+        let adm = ResourceCostEstimator::check_memory_admission(&est, running_headroom);
+        all_steady_ok &= adm.steady_state_fits;
+        all_peak_ok &= adm.temporary_peak_fits;
+        if adm.admitted() && bytes > 0 {
+            running_headroom.committed_physical_bytes = running_headroom
+                .committed_physical_bytes
+                .saturating_add(bytes);
+            warmed_bytes = warmed_bytes.saturating_add(bytes);
+            warm_indices.push(idx);
+        } else {
+            cold_indices.push(idx);
+        }
+    }
+
+    let window = cap
+        .saturating_sub(warmed_bytes)
+        .saturating_sub(if cold_indices.is_empty() {
+            0
+        } else {
+            total_meta
+        });
+    let count_cap = if nvme_conf.degraded {
+        top_k.min(1.max(top_k / 2))
+    } else {
+        top_k
+    };
+    let mut predictive_counts = Vec::new();
+    for idx in cold_indices {
+        let per_expert = (stack_bytes[idx] / experts_u64.max(1)).max(1);
+        let max_by_window = usize::try_from(window / per_expert).unwrap_or(usize::MAX);
+        let count = count_cap.min(max_by_window);
+        if count > 0 {
+            predictive_counts.push((idx, count));
+        }
+    }
+    let metadata_bytes = per_layer_meta.saturating_mul(predictive_counts.len() as u64);
+    let admitted_bytes = warmed_bytes.saturating_add(metadata_bytes);
+
+    RamTierPlan {
+        warm_indices,
+        predictive_counts,
+        warmed_bytes,
+        metadata_bytes,
+        admitted_bytes,
+        max_advice_bytes_per_visit: window,
+        break_even_precision,
+        steady_state_fits: all_steady_ok,
+        temporary_peak_fits: all_peak_ok,
+        nvme_degraded: nvme_conf.degraded,
+        provenance: nvme_prov.source.as_str(),
+    }
+}
+
+impl RamTierPlan {
+    /// True when any cold expert stack remains backed by NVMe rather than warmed host RAM
+    /// (including when no stacks were cold at startup so future compacted layers read un-warmed pages).
+    pub(crate) fn has_cold_nvme_backing(&self, cold_stack_count: usize) -> bool {
+        cold_stack_count == 0
+            || self.warm_indices.len() < cold_stack_count
+            || !self.predictive_counts.is_empty()
+    }
+
+    /// Renders a structured JSON diagnostic summary of host RAM tier admission and provenance.
+    pub(crate) fn summary_json(
+        &self,
+        non_gpu_expert_bytes: u64,
+        predictive_layers: usize,
+        hardware_class: HardwareClass,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "admitted_bytes": self.admitted_bytes,
+            "non_gpu_expert_bytes": non_gpu_expert_bytes,
+            "warmed_bytes": self.warmed_bytes,
+            "predictive_metadata_bytes": self.metadata_bytes,
+            "predictive_layers": predictive_layers,
+            "max_advice_bytes_per_visit": self.max_advice_bytes_per_visit,
+            "break_even_precision": (self.break_even_precision * 1000.0).round() / 1000.0,
+            "nvme_degraded": self.nvme_degraded,
+            "steady_state_fits": self.steady_state_fits,
+            "temporary_peak_fits": self.temporary_peak_fits,
+            "hardware_class": format!("{hardware_class:?}"),
+            "provenance": self.provenance,
+        })
+    }
+}
+
+/// Gates host predictive prefetch once `warmup_samples` have elapsed unless NVMe is not degraded
+/// with zero observed predictions, requiring recall to meet `break_even_precision`.
+pub(crate) fn should_issue_predictive_prefetch(
+    samples: u64,
+    hits: u64,
+    total: u64,
+    warmup_samples: u64,
+    break_even_precision: f64,
+    nvme_degraded: bool,
+) -> bool {
+    if samples < warmup_samples {
+        return true;
+    }
+    if total == 0 {
+        return !nvme_degraded;
+    }
+    (hits as f64 / total as f64) >= break_even_precision
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2297,5 +2597,86 @@ mod tests {
         );
         assert_eq!(zero_prov.source, TransferSource::DirectOrZeroCost);
         assert_eq!(zero_prov.pcie_link, None);
+    }
+
+    #[test]
+    fn ram_tier_plan_enforces_host_headroom_and_degraded_nvme_breakeven() {
+        let payload_spare = 96 << 20;
+        let stack_bytes = vec![40 << 20; 4]; // 160 MiB > 96 MiB payload spare
+        let mut estimator = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
+        let budget = RamTierBudget {
+            limit: u64::MAX,
+            host_reserve: 0,
+            experts: 64,
+            hidden: 256,
+            top_k: 4,
+        };
+        let plan_idle = plan_host_ram_tier(payload_spare, &estimator, &stack_bytes, budget);
+        assert!(
+            plan_idle.warm_indices.len() < 4,
+            "partial fit must warm only admitted stacks ({:?})",
+            plan_idle.warm_indices
+        );
+        assert!(
+            !plan_idle.predictive_counts.is_empty(),
+            "overflow stacks must fall back to predictive prefetch within headroom"
+        );
+        assert!(plan_idle.admitted_bytes <= payload_spare);
+        assert!(plan_idle.break_even_precision >= 0.10 && plan_idle.break_even_precision <= 0.90);
+
+        estimator.ingest_storage_profile(
+            StorageCalibrationInput {
+                seq_read_bps: 350.0e6,
+                seq_read_p95_bps: Some(150.0e6),
+                seq_read_samples: 8,
+                write_bps: None,
+                h2d_bps: Some(16.0e9),
+                d2h_bps: None,
+                learned_overlap: None,
+                read_age_secs: 0.0,
+                runtime_degraded: true,
+                payload_bytes_hint: 1 << 20,
+            },
+            1.0,
+        );
+        let plan_degraded = plan_host_ram_tier(payload_spare, &estimator, &stack_bytes, budget);
+        assert!(plan_degraded.nvme_degraded);
+        assert!(
+            plan_degraded.break_even_precision >= 0.50,
+            "degraded NVMe must raise precision gate (got {})",
+            plan_degraded.break_even_precision
+        );
+        for &(_, cnt) in &plan_degraded.predictive_counts {
+            assert!(cnt <= 2, "degraded NVMe must cap fanout (got {cnt})");
+        }
+
+        // Zero-byte stack entries must neither be warmed nor scheduled for predictive prefetch.
+        let plan_with_zero = plan_host_ram_tier(
+            payload_spare,
+            &estimator,
+            &[40 << 20, 0, 40 << 20, 40 << 20],
+            budget,
+        );
+        assert!(!plan_with_zero.warm_indices.contains(&1));
+        assert!(
+            plan_with_zero
+                .predictive_counts
+                .iter()
+                .all(|&(idx, _)| idx != 1)
+        );
+    }
+
+    #[test]
+    fn predictive_prefetch_throttles_below_breakeven_and_recovers() {
+        assert!(should_issue_predictive_prefetch(0, 0, 0, 32, 0.50, false));
+        assert!(should_issue_predictive_prefetch(31, 0, 62, 32, 0.50, false));
+        assert!(!should_issue_predictive_prefetch(
+            32, 0, 64, 32, 0.50, false
+        ));
+        assert!(should_issue_predictive_prefetch(
+            96, 128, 192, 32, 0.50, false
+        ));
+        assert!(!should_issue_predictive_prefetch(32, 0, 0, 32, 0.50, true));
+        assert!(should_issue_predictive_prefetch(32, 0, 0, 32, 0.50, false));
     }
 }

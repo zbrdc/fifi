@@ -106,6 +106,9 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn moe_evict_reclaimable(&self) -> (usize, u64) {
         (0, 0)
     }
+    /// Updates routed-MoE runtime context (`active_sessions`, normalized `kv_pressure_ratio`)
+    /// for adaptive policy resolution and contention tracking.
+    fn set_moe_runtime_context(&self, _active_sessions: usize, _kv_pressure_ratio: f64) {}
     /// True when at least one routed MoE expert is currently physically evicted from VRAM.
     fn has_evicted_experts(&self) -> bool {
         false
@@ -1140,8 +1143,23 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn sync_allocated_cells(&self) {
-        self.park_telemetry
-            .set_allocated_cells(self.pool.total().saturating_sub(self.pool.free()));
+        let total = self.pool.total();
+        let allocated = total.saturating_sub(self.pool.free());
+        self.park_telemetry.set_allocated_cells(allocated);
+        let live_sessions = self
+            .live_slots
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+            .max(usize::from(self.resident.is_some()))
+            .max(1);
+        let kv_pressure_ratio = if total > 0 {
+            (allocated as f64 / total as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.step
+            .set_moe_runtime_context(live_sessions, kv_pressure_ratio);
         self.update_moe_calm_clock(Instant::now());
     }
 

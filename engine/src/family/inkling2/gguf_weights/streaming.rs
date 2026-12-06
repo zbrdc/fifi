@@ -286,7 +286,7 @@ impl GgufTextWeights {
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok(());
         };
-        let Some(plan) = cuda.plan_compacted_rebalance(is_prefill) else {
+        let Some(plan) = cuda.plan_compacted_rebalance(is_prefill, self.cold_nvme_backing) else {
             return Ok(());
         };
         let _ = cuda.apply_compacted_rebalance(plan, |layer, expert| {

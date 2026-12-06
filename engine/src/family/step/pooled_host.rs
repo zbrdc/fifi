@@ -88,16 +88,45 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     }
     /// Drops any recorded single-token CUDA graphs owned by an inactive `part`.
     fn invalidate_part_graphs(_part: &mut Self::Part) {}
+    /// Optional shared [`CompactedExpertStore`] backing MoE residency, runtime context, and
+    /// physical eviction telemetry for this device step.
+    #[cfg(feature = "native-cuda")]
+    fn compacted_expert_store(
+        &self,
+    ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
+        None
+    }
     /// Potential additional `(kv_cells, vram_bytes)` reclaimable by physical MoE eviction.
     fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            return store.potential_reclaimable();
+        }
         (0, 0)
+    }
+    /// Updates routed-MoE runtime context (`active_sessions`, `kv_pressure_ratio`).
+    fn set_moe_runtime_context(&self, active_sessions: usize, kv_pressure_ratio: f64) {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            store.set_runtime_context(active_sessions, kv_pressure_ratio);
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        let _ = (active_sessions, kv_pressure_ratio);
     }
     /// True when at least one routed MoE expert is currently physically evicted from VRAM.
     fn has_evicted_experts(&self) -> bool {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            return store.has_evicted();
+        }
         false
     }
     /// Physical VRAM currently occupied by cold-staging banks (`0` when all layers are full).
     fn moe_evict_staging_bytes(&self) -> u64 {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            return store.staging_vram_bytes();
+        }
         0
     }
     /// Pure pre-check returning `true` when demand-driven expert eviction has a non-empty plan.
@@ -632,6 +661,12 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn moe_evict_reclaimable(&self) -> (usize, u64) {
         self.stepper.device().moe_evict_reclaimable()
+    }
+
+    fn set_moe_runtime_context(&self, active_sessions: usize, kv_pressure_ratio: f64) {
+        self.stepper
+            .device()
+            .set_moe_runtime_context(active_sessions, kv_pressure_ratio);
     }
 
     fn has_evicted_experts(&self) -> bool {

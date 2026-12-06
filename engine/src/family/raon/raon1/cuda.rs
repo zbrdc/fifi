@@ -943,22 +943,8 @@ impl Raon1Device {
         self.expert_store.as_ref().map(CompactedExpertStore::report)
     }
 
-    pub(crate) fn moe_evict_reclaimable(&self) -> (usize, u64) {
-        self.expert_store
-            .as_ref()
-            .map_or((0, 0), CompactedExpertStore::potential_reclaimable)
-    }
-
-    pub(crate) fn has_evicted_experts(&self) -> bool {
-        self.expert_store
-            .as_ref()
-            .is_some_and(CompactedExpertStore::has_evicted)
-    }
-
-    pub(crate) fn moe_evict_staging_bytes(&self) -> u64 {
-        self.expert_store
-            .as_ref()
-            .map_or(0, CompactedExpertStore::staging_vram_bytes)
+    pub(crate) fn compacted_expert_store(&self) -> Option<&CompactedExpertStore> {
+        self.expert_store.as_ref()
     }
 
     pub(crate) fn would_reclaim_for_demand(
@@ -988,7 +974,12 @@ impl Raon1Device {
 
     pub(crate) fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
         let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
-        if !self.has_evicted_experts() || usable == 0 {
+        if !self
+            .expert_store
+            .as_ref()
+            .is_some_and(CompactedExpertStore::has_evicted)
+            || usable == 0
+        {
             return false;
         }
         let demand = MemoryPressureDemand {
@@ -1063,7 +1054,12 @@ impl Raon1Device {
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
-        if !self.has_evicted_experts() || usable == 0 {
+        if !self
+            .expert_store
+            .as_ref()
+            .is_some_and(CompactedExpertStore::has_evicted)
+            || usable == 0
+        {
             return Ok(((0, 0), None));
         }
         let demand = MemoryPressureDemand {

@@ -20,7 +20,7 @@ use crate::{
         mapped_file::MappedFile,
         mem::moe_evict::{
             EvictPlan, EvictPlanReason, ExpertMigration, MoeEvictConfig, MoeEvictController,
-            MoeEvictPolicy, MoeEvictReport, RebalancePlan,
+            MoeEvictReport, RebalancePlan,
         },
         mem::moe_heat::{MoeHeatConfig, MoeHeatGeometry, MoeHeatReport},
         mem::resource_cost::resolve_cuda_context_link,
@@ -1825,10 +1825,20 @@ impl GgufCuda {
                 .or_default()
                 .push(mig.expert);
         }
+        let arm_j_guard = self.phase_residency.as_ref().map(|rt| rt.borrow());
         let mut resident = self.resident.borrow_mut();
         let mut total_restored = 0u64;
         let mut restored_layers = BTreeSet::new();
         for (&lid, add_exps) in &by_layer {
+            let phase_promoted = arm_j_guard
+                .as_ref()
+                .is_some_and(|rt| rt.transition.promoted_layers.contains(&lid));
+            if !MoeEvictController::is_layer_restorable_by_evict(
+                phase_promoted,
+                resident.is_compacted(lid),
+            ) {
+                continue;
+            }
             let Some(layer) = layers.iter().find(|l| l.layer == lid) else {
                 continue;
             };
@@ -1898,45 +1908,39 @@ impl GgufCuda {
     pub(in crate::family::inkling2) fn plan_compacted_rebalance(
         &self,
         is_prefill: bool,
+        backing_is_nvme_default: bool,
     ) -> Option<RebalancePlan> {
-        if !self.runtime_per_expert_evict || !self.packed_gguf {
+        if !self.runtime_per_expert_evict
+            || !self.packed_gguf
+            || !self.resident.borrow().has_compacted_layers()
+        {
             return None;
         }
         let (Some(heat), Some(ctrl_cell)) = (self.moe_heat.as_ref(), self.moe_evict.as_ref())
         else {
             return None;
         };
-        let cfg = ctrl_cell.borrow().config();
-        if !cfg.enabled || cfg.policy == MoeEvictPolicy::Static {
-            return None;
-        }
-        if !self.resident.borrow().has_compacted_layers() {
-            return None;
-        }
         let mut plan = heat.with_epoch_tracker(|tracker| {
-            ctrl_cell
-                .borrow_mut()
-                .plan_rebalance_if_due_with_host_link(tracker, is_prefill, 1, false)
+            ctrl_cell.borrow_mut().plan_rebalance_if_due_for_device(
+                tracker,
+                is_prefill,
+                backing_is_nvme_default,
+                || crate::family::mem::resource_cost::cuda_memory_used_ratio(&self.context),
+            )
         })??;
         let resident = self.resident.borrow();
         let experts = self.experts_per_layer;
-        plan.swaps.retain(|swap| {
-            let Ok(layer) = u32::try_from(swap.layer) else {
-                return false;
-            };
-            let Ok(evict) = u32::try_from(swap.evict_expert) else {
-                return false;
-            };
-            let Ok(promote) = u32::try_from(swap.promote_expert) else {
-                return false;
-            };
-            resident.can_swap_compacted_slot(experts, layer, evict, promote)
-        });
-        plan.total_swap_bytes = plan
-            .swaps
-            .iter()
-            .fold(0u64, |acc, s| acc.saturating_add(s.bytes));
-        (!plan.swaps.is_empty()).then_some(plan)
+        plan.retain_swaps(|s| {
+            matches!(
+                (
+                    u32::try_from(s.layer),
+                    u32::try_from(s.evict_expert),
+                    u32::try_from(s.promote_expert),
+                ),
+                (Ok(l), Ok(e), Ok(p)) if resident.can_swap_compacted_slot(experts, l, e, p)
+            )
+        })
+        .then_some(plan)
     }
 
     /// Executes a non-empty [`RebalancePlan`] in place against compacted `Bank::Original` slots
@@ -2016,60 +2020,25 @@ impl GgufCuda {
             }
         }
         let elapsed_us = started.elapsed().as_micros().max(1) as u64;
-        let committed_count = committed_swaps.len();
-        if committed_count > 0 || torn_evict.is_some() {
-            let committed_plan = RebalancePlan {
-                epoch: plan.epoch,
-                total_swap_bytes: committed_swaps
-                    .iter()
-                    .fold(0u64, |acc, s| acc.saturating_add(s.bytes)),
-                swaps: committed_swaps,
-            };
-            let _ = heat.with_epoch_tracker(|tracker| {
-                let mut ctrl = ctrl_cell.borrow_mut();
-                if committed_count > 0 {
-                    if swap_err.is_none() {
-                        ctrl.record_pcie_bandwidth_sample(uploaded_bytes, elapsed_us);
-                    }
-                    ctrl.commit_rebalance(&committed_plan, tracker, 512);
-                }
-                if let Some((t_layer, t_expert, t_bytes)) = torn_evict {
-                    let torn_plan = EvictPlan {
-                        reason: EvictPlanReason::PressureEvict,
-                        epoch: plan.epoch,
-                        gross_evict_bytes: t_bytes,
-                        restore_bytes: 0,
-                        to_evict: vec![ExpertMigration {
-                            layer: t_layer,
-                            expert: t_expert,
-                            bytes: t_bytes,
-                            marginal_decode_us_per_tok_x1000: 0,
-                        }],
-                        to_restore: Vec::new(),
-                        resulting_net_reclaimed_bytes: 0,
-                        projected_decode_reload_us_per_tok: 0.0,
-                        projected_prefill_bytes_per_k_tok: 0,
-                    };
-                    ctrl.commit_plan_with_heat(&torn_plan, tracker, 512);
-                }
-            });
-            if committed_count > 0 {
-                let (policy_str, total_swaps, pcie_gb_s) = {
-                    let ctrl = ctrl_cell.borrow();
-                    let rep = ctrl.report();
-                    (
-                        ctrl.config().policy.as_str(),
-                        rep.swaps_committed_total,
-                        rep.observed_pcie_gb_s,
-                    )
-                };
-                eprintln!(
-                    "inkling2 cuda: moe_evict swapped {committed_count} experts at epoch {} (policy={policy_str}, {:.1} MiB in {:.2} ms, total_swaps={total_swaps}, pcie {pcie_gb_s:.1} GB/s)",
+        let (committed_count, summary) = heat
+            .with_epoch_tracker(|tracker| {
+                ctrl_cell.borrow_mut().commit_compacted_rebalance(
+                    tracker,
                     plan.epoch,
-                    uploaded_bytes as f64 / (1024.0 * 1024.0),
-                    elapsed_us as f64 / 1_000.0,
-                );
-            }
+                    committed_swaps,
+                    swap_err.is_none().then_some((uploaded_bytes, elapsed_us)),
+                    torn_evict,
+                    512,
+                )
+            })
+            .unwrap_or((0, None));
+        if let Some((policy_str, total_swaps, pcie_gb_s)) = summary {
+            eprintln!(
+                "inkling2 cuda: moe_evict swapped {committed_count} experts at epoch {} (policy={policy_str}, {:.1} MiB in {:.2} ms, total_swaps={total_swaps}, pcie {pcie_gb_s:.1} GB/s)",
+                plan.epoch,
+                uploaded_bytes as f64 / (1024.0 * 1024.0),
+                elapsed_us as f64 / 1_000.0,
+            );
         }
         if let Some(err) = swap_err {
             return Err(err);
@@ -2107,28 +2076,43 @@ impl GgufCuda {
         ws_cell.borrow_mut().release()
     }
 
+    /// Returns a calibrated [`ResourceCostEstimator`] reflecting this runtime's hardware class,
+    /// negotiated PCIe link, and online transfer measurements for downstream tier planners.
+    pub(in crate::family::inkling2) fn resolved_cost_estimator(
+        &self,
+    ) -> crate::family::mem::resource_cost::ResourceCostEstimator {
+        if let Some(evict) = self.moe_evict.as_ref() {
+            return evict.borrow().cost_estimator().clone();
+        }
+        if let Some(rt_cell) = self.phase_residency.as_ref() {
+            return rt_cell
+                .borrow()
+                .transition
+                .controller
+                .cost_estimator()
+                .clone();
+        }
+        crate::family::mem::resource_cost::resolve_cuda_cost_estimator(&self.context)
+    }
+
     /// The device's free bytes: the figure the cache refill and the transitions plan against.
     pub(in crate::family::inkling2) fn free_device_bytes(&self) -> Result<u64, EngError> {
         Ok(self.context.memory_info()?.free as u64)
     }
 
-    /// Builds a [`MemoryHeadroomInput`] snapshot from live CUDA memory
+    /// Builds an observation-only [`MemoryHeadroomInput`] snapshot from live CUDA memory
     /// facts so `ResourceCostEstimator::check_memory_admission` evaluates admission uniformly.
     fn memory_headroom_input(
         &self,
         reclaimable_bytes: u64,
         transient_peak_bytes: u64,
     ) -> Result<crate::family::mem::resource_cost::MemoryHeadroomInput, EngError> {
-        let info = self.context.memory_info()?;
-        let total = info.total as u64;
-        let free = info.free as u64;
-        Ok(crate::family::mem::resource_cost::MemoryHeadroomInput {
-            capacity_bytes: total,
-            committed_physical_bytes: total.saturating_sub(free),
+        crate::family::mem::resource_cost::cuda_memory_headroom_input(
+            &self.context,
             reclaimable_bytes,
             transient_peak_bytes,
-            active_sessions: 1,
-        })
+            1,
+        )
     }
 
     fn ensure_progressive_kv_inner(
@@ -2189,39 +2173,26 @@ impl GgufCuda {
     ) -> Result<bool, EngError> {
         use crate::family::mem::residency_transition::execute_prefill_transition;
         let pcie_link = resolve_cuda_context_link(&self.context).2;
-        let outcome = if let Some(ref rt_cell) = self.phase_residency {
-            let mut rt = rt_cell.borrow_mut();
-            let PhaseResidencyRuntime { transition, aux } = &mut *rt;
-            let mut target = InklingTransitionTarget {
-                cuda: self,
-                aux: Some(aux),
-                layers,
-                file: Some(file),
-            };
-            execute_prefill_transition(
-                Some(transition),
-                &mut target,
-                populated_tokens,
-                needed_tokens,
-                total_fresh_prefill_tokens,
-                pcie_link,
-            )
-        } else {
-            let mut target = InklingTransitionTarget {
-                cuda: self,
-                aux: None,
-                layers,
-                file: Some(file),
-            };
-            execute_prefill_transition(
-                None,
-                &mut target,
-                populated_tokens,
-                needed_tokens,
-                total_fresh_prefill_tokens,
-                pcie_link,
-            )
+        let mut rt_guard = self.phase_residency.as_ref().map(|rt| rt.borrow_mut());
+        let (transition, aux) = match rt_guard.as_deref_mut() {
+            Some(rt) => (Some(&mut rt.transition), Some(&mut rt.aux)),
+            None => (None, None),
         };
+        let mut target = InklingTransitionTarget {
+            cuda: self,
+            aux,
+            layers,
+            file: Some(file),
+        };
+        let outcome = execute_prefill_transition(
+            transition,
+            &mut target,
+            populated_tokens,
+            needed_tokens,
+            total_fresh_prefill_tokens,
+            pcie_link,
+        );
+        drop(rt_guard);
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(err) => {

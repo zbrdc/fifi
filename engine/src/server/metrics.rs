@@ -1267,6 +1267,20 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
         "counter",
         |e| e.mailbox_decode_misses_total,
     );
+    write_u64(
+        out,
+        "fifi_moe_evict_observed_backing_is_nvme",
+        "1 when host cold-expert reads recently exhibited physical NVMe latency; 0 when warm page-cache/RAM speed.",
+        "gauge",
+        |e| u64::from(e.observed_backing_is_nvme),
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_observed_active_sessions",
+        "Active concurrent session count observed by adaptive MoE rebalance planning.",
+        "gauge",
+        |e| e.observed_active_sessions as u64,
+    );
 }
 
 fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
@@ -2593,6 +2607,8 @@ mod tests {
             physical_reload_us_total: 1_450,
             graph_invalidations_total: 1,
             mailbox_decode_misses_total: 3,
+            observed_backing_is_nvme: true,
+            observed_active_sessions: 8,
             ..Default::default()
         });
         render_moe_evict_metrics(&mut out, &[row]);
@@ -2609,6 +2625,8 @@ mod tests {
             "fifi_moe_evict_swap_bytes_total{engine=\"e1\",model=\"qwen36\"} 12386304",
             "fifi_moe_evict_graph_invalidations_total{engine=\"e1\",model=\"qwen36\"} 1",
             "fifi_moe_evict_mailbox_decode_misses_total{engine=\"e1\",model=\"qwen36\"} 3",
+            "fifi_moe_evict_observed_backing_is_nvme{engine=\"e1\",model=\"qwen36\"} 1",
+            "fifi_moe_evict_observed_active_sessions{engine=\"e1\",model=\"qwen36\"} 8",
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }

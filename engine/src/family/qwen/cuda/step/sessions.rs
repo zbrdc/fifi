@@ -978,6 +978,9 @@ impl LoopStep<'_> {
             let _guard = self.decode_heat_guard();
             walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))?;
         }
+        if let Some(store) = &self.expert_store {
+            store.note_window_sessions(m);
+        }
         self.finish_moe_heat_step(false)?;
 
         let final_resid = &self.rows.core.resid[self.rows.core.cur.get()];

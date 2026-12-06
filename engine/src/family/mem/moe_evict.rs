@@ -91,6 +91,9 @@ pub(crate) enum MoeEvictPolicy {
     /// exceed the 1x promotion transfer cost, combining phase-aware empirical chunk probability
     /// and recent decode reload rate.
     CostAware,
+    /// Dynamically resolve policy, cadence, per-epoch swap cap, and unified cost gating from
+    /// hardware topology, workload phase/concurrency, KV pressure, and measured transfer costs.
+    Auto,
 }
 
 impl MoeEvictPolicy {
@@ -101,6 +104,7 @@ impl MoeEvictPolicy {
             Self::DecayedLfu => "decayed_lfu",
             Self::PhaseAware => "phase_aware",
             Self::CostAware => "cost_aware",
+            Self::Auto => "auto",
         }
     }
 
@@ -111,11 +115,69 @@ impl MoeEvictPolicy {
             "decayed_lfu" | "lfu" => Ok(Self::DecayedLfu),
             "phase_aware" | "phase" => Ok(Self::PhaseAware),
             "cost_aware" | "cost" => Ok(Self::CostAware),
+            "auto" | "adaptive" => Ok(Self::Auto),
             other => Err(bad_request(format!(
-                "{ENV_POLICY}={other:?} is invalid (use static, lru, decayed_lfu, phase_aware, or cost_aware)"
+                "{ENV_POLICY}={other:?} is invalid (use static, lru, decayed_lfu, phase_aware, cost_aware, or auto)"
             ))),
         }
     }
+}
+
+/// Live runtime execution context passed into [`MoeEvictController`] rebalance planning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RebalanceContext {
+    pub(crate) is_prefill: bool,
+    pub(crate) active_sessions: usize,
+    pub(crate) async_cold_staging_active: bool,
+    pub(crate) backing_is_nvme: bool,
+    pub(crate) contention: ContentionState,
+    /// KV pressure / pool utilization fraction in `[0.0, 1.0]`.
+    pub(crate) kv_pressure_ratio: f64,
+}
+
+impl RebalanceContext {
+    pub(crate) fn from_runtime(
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+        backing_is_nvme: bool,
+        storage_degraded: bool,
+        kv_pressure_ratio: f64,
+    ) -> Self {
+        let sessions = active_sessions.max(1);
+        let pressure = if kv_pressure_ratio.is_finite() {
+            kv_pressure_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let contention = if storage_degraded {
+            ContentionState::Degraded
+        } else if sessions >= 8 || pressure >= 0.85 {
+            ContentionState::Contended
+        } else if sessions >= 2 || pressure >= 0.55 {
+            ContentionState::Moderate
+        } else {
+            ContentionState::Idle
+        };
+        Self {
+            is_prefill,
+            active_sessions: sessions,
+            async_cold_staging_active,
+            backing_is_nvme,
+            contention,
+            kv_pressure_ratio: pressure,
+        }
+    }
+}
+
+/// Effective resolved rebalance policy, cadence, cap, and cost-gating parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EffectiveRebalanceDecision {
+    pub(crate) policy: MoeEvictPolicy,
+    pub(crate) use_unified_cost_gate: bool,
+    pub(crate) min_epoch_interval: u64,
+    pub(crate) max_swaps_per_layer: usize,
+    pub(crate) backing_is_nvme: bool,
 }
 
 /// Default decode reload latency budget (`150 us/token` = `0.15 ms/token`).
@@ -630,6 +692,16 @@ impl RebalancePlan {
     pub(crate) fn is_noop(&self) -> bool {
         self.swaps.is_empty()
     }
+
+    /// Retains swaps matching `pred`, recomputes `total_swap_bytes`, and returns whether any remain.
+    pub(crate) fn retain_swaps(&mut self, mut pred: impl FnMut(&ExpertSwap) -> bool) -> bool {
+        self.swaps.retain(|swap| pred(swap));
+        self.total_swap_bytes = self
+            .swaps
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.bytes));
+        !self.swaps.is_empty()
+    }
 }
 
 /// Provenance of [`MoeEvictController`]'s active H2D transfer bandwidth estimate, cleanly
@@ -698,6 +770,9 @@ pub(crate) struct MoeEvictReport {
     pub(crate) physical_reload_us_total: u64,
     pub(crate) graph_invalidations_total: u64,
     pub(crate) mailbox_decode_misses_total: u64,
+    pub(crate) effective_policy: MoeEvictPolicy,
+    pub(crate) observed_backing_is_nvme: bool,
+    pub(crate) observed_active_sessions: usize,
 }
 
 /// Shared cost-bounded, phase-aware physical expert eviction controller.
@@ -749,6 +824,16 @@ pub(crate) struct MoeEvictController {
     shadow_audit: CostShadowAuditor,
     /// True when `FIFI_COST_MODEL_SHADOW=1` (default OFF).
     shadow_enabled: bool,
+    /// True when host backing reads empirically triggered slow storage I/O.
+    observed_backing_is_nvme: bool,
+    /// Consecutive slow (`< 8 GB/s`) host backing read samples for hysteresis.
+    nvme_backing_streak: u8,
+    /// Consecutive warm (`>= 12 GB/s`) host backing read samples for hysteresis.
+    warm_backing_streak: u8,
+    /// Most recently resolved effective rebalance policy.
+    effective_policy: MoeEvictPolicy,
+    /// Last active-session count observed during rebalance evaluation.
+    observed_active_sessions: usize,
     /// Monotonic origin for computing calibration measurement ages without system clock drift.
     clock_origin: Instant,
 }
@@ -839,6 +924,11 @@ impl MoeEvictController {
             cost_estimator: ResourceCostEstimator::new(hardware),
             shadow_audit: CostShadowAuditor::default(),
             shadow_enabled: cfg.shadow_cost_model,
+            observed_backing_is_nvme: false,
+            nvme_backing_streak: 0,
+            warm_backing_streak: 0,
+            effective_policy: cfg.policy,
+            observed_active_sessions: 1,
             clock_origin: Instant::now(),
         };
         if ctrl.cfg.async_cold_staging {
@@ -974,11 +1064,117 @@ impl MoeEvictController {
         active_sessions: usize,
         async_cold_staging_active: bool,
     ) -> Option<RebalancePlan> {
+        self.plan_rebalance_if_due_with_host_link_and_context(
+            heat,
+            RebalanceContext::from_runtime(
+                is_prefill,
+                active_sessions,
+                async_cold_staging_active,
+                self.observed_backing_is_nvme,
+                self.cost_estimator.is_storage_degraded(),
+                0.0,
+            ),
+        )
+    }
+
+    pub(crate) fn plan_rebalance_if_due_with_host_link_and_context(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        ctx: RebalanceContext,
+    ) -> Option<RebalancePlan> {
         if !self.is_rebalance_epoch_due(heat) {
             return None;
         }
         let _ = self.observe_host_pcie_link();
-        self.plan_rebalance_if_due(heat, is_prefill, active_sessions, async_cold_staging_active)
+        self.plan_rebalance_if_due_for_context(heat, ctx)
+    }
+
+    /// Resolves backing classification and degraded storage state from `self`, builds a device
+    /// [`RebalanceContext`], and delegates to [`Self::plan_rebalance_if_due_for_context`].
+    /// Evaluates `kv_pressure_ratio` lazily ONLY when an epoch boundary is actually due so
+    /// off-epoch hot-path calls avoid device memory probes (`cuMemGetInfo`).
+    pub(crate) fn plan_rebalance_if_due_for_device(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        backing_is_nvme_default: bool,
+        kv_pressure_ratio: impl FnOnce() -> f64,
+    ) -> Option<RebalancePlan> {
+        if !self.is_rebalance_epoch_due(heat) {
+            return None;
+        }
+        let backing_is_nvme = self.observed_backing_is_nvme
+            || (backing_is_nvme_default
+                && self.swaps_committed_total == 0
+                && self.physical_reloads_total == 0);
+        let ctx = RebalanceContext::from_runtime(
+            is_prefill,
+            1,
+            false,
+            backing_is_nvme,
+            self.cost_estimator.is_storage_degraded(),
+            kv_pressure_ratio(),
+        );
+        let _ = self.observe_host_pcie_link();
+        self.plan_rebalance_if_due_for_context(heat, ctx)
+    }
+
+    /// True when host backing reads recently exhibited physical NVMe bandwidth rather than DRAM.
+    pub(crate) const fn observed_backing_is_nvme(&self) -> bool {
+        self.observed_backing_is_nvme
+    }
+
+    /// Feeds one observed host backing read timing (`MappedFile` / `GgufWeights::read_range`)
+    /// into [`ResourceCostEstimator`] as [`TransferChannel::NvmeRead`] whenever bandwidth is
+    /// consistently in the physical-storage regime rather than warm DRAM memcpy.
+    ///
+    /// Ignores tiny/sub-10us reads to avoid timer noise and requires two consecutive samples
+    /// across the hysteresis band (`< 8.0 GB/s` vs `>= 12.0 GB/s`) before flipping
+    /// `observed_backing_is_nvme` or updating `NvmeRead` calibration.
+    pub(crate) fn record_host_backing_read(
+        &mut self,
+        bytes: u64,
+        elapsed_us: u64,
+        contention: ContentionState,
+    ) {
+        if bytes < (64 << 10) || elapsed_us < 10 {
+            return;
+        }
+        let gb_s = bytes as f64 / (elapsed_us as f64 * 1_000.0);
+        if gb_s < 8.0 {
+            self.nvme_backing_streak = self.nvme_backing_streak.saturating_add(1);
+            self.warm_backing_streak = 0;
+            if self.nvme_backing_streak >= 2 {
+                let elapsed_ms = (elapsed_us as f64) / 1_000.0;
+                let now_secs = self.clock_origin.elapsed().as_secs_f64();
+                self.cost_estimator.record_transfer(
+                    TransferChannel::NvmeRead,
+                    bytes,
+                    elapsed_ms,
+                    contention,
+                    now_secs,
+                );
+                self.observed_backing_is_nvme = true;
+            }
+        } else if gb_s >= 12.0 {
+            self.warm_backing_streak = self.warm_backing_streak.saturating_add(1);
+            self.nvme_backing_streak = 0;
+            if self.warm_backing_streak >= 2 && !self.cost_estimator.is_storage_degraded() {
+                self.observed_backing_is_nvme = false;
+            }
+        } else {
+            self.nvme_backing_streak = 0;
+            self.warm_backing_streak = 0;
+        }
+    }
+
+    /// Mutual-exclusion guard for slack restoration: only per-expert compacted layers that are not
+    /// currently whole-promoted by phase residency may be restored by eviction slack.
+    pub(crate) const fn is_layer_restorable_by_evict(
+        phase_promoted: bool,
+        is_compacted: bool,
+    ) -> bool {
+        !phase_promoted && is_compacted
     }
 
     /// O(1) check returning `true` when `plan_rebalance_if_due` will evaluate a new heat epoch
@@ -991,7 +1187,12 @@ impl MoeEvictController {
             return false;
         }
         let epoch = heat.epochs_ingested();
-        epoch > 0 && epoch > self.last_rebalance_epoch
+        if epoch == 0 || epoch <= self.last_rebalance_epoch {
+            return false;
+        }
+        self.last_swap_epoch.is_none_or(|prev| {
+            epoch.saturating_sub(prev) >= self.cfg.swap_min_epoch_interval.max(1)
+        })
     }
 
     pub(crate) fn cost_estimator(&self) -> &ResourceCostEstimator {
@@ -1861,17 +2062,118 @@ impl MoeEvictController {
     /// hysteresis (`min_swap_dwell_epochs`), advantage hysteresis (`swap_hysteresis_ratio`),
     /// per-layer swap cap (`max_swaps_per_layer_per_epoch`), and (for [`MoeEvictPolicy::CostAware`])
     /// strict payback over `swap_payback_epochs` against the 1x promotion transfer cost.
+    pub(crate) fn resolve_effective_rebalance(
+        &self,
+        ctx: RebalanceContext,
+    ) -> EffectiveRebalanceDecision {
+        let backing_is_nvme = ctx.backing_is_nvme || self.observed_backing_is_nvme;
+        let base_interval = self.cfg.swap_min_epoch_interval.max(1);
+        let base_cap = self.cfg.max_swaps_per_layer_per_epoch;
+        if self.cfg.policy != MoeEvictPolicy::Auto {
+            return EffectiveRebalanceDecision {
+                policy: self.cfg.policy,
+                use_unified_cost_gate: self.cfg.unified_cost_gate
+                    && self.cfg.policy == MoeEvictPolicy::CostAware,
+                min_epoch_interval: base_interval,
+                max_swaps_per_layer: base_cap,
+                backing_is_nvme,
+            };
+        }
+        if !self.cfg.enabled || self.gross_evicted_bytes == 0 || base_cap == 0 {
+            return EffectiveRebalanceDecision {
+                policy: MoeEvictPolicy::Static,
+                use_unified_cost_gate: false,
+                min_epoch_interval: base_interval,
+                max_swaps_per_layer: 0,
+                backing_is_nvme,
+            };
+        }
+
+        let degraded = ctx.contention == ContentionState::Degraded
+            || self.cost_estimator.is_storage_degraded();
+        let total_expert_bytes: u64 = self
+            .layer_expert_bytes
+            .iter()
+            .copied()
+            .sum::<u64>()
+            .saturating_mul(self.geom.experts_per_layer as u64)
+            .max(1);
+        let evicted_ratio = (self.gross_evicted_bytes as f64) / (total_expert_bytes as f64);
+
+        if matches!(
+            self.hardware,
+            HardwareClass::IntegratedCuda | HardwareClass::UnifiedMlx
+        ) {
+            return EffectiveRebalanceDecision {
+                policy: MoeEvictPolicy::CostAware,
+                use_unified_cost_gate: true,
+                min_epoch_interval: base_interval.max(2),
+                max_swaps_per_layer: base_cap.min(2),
+                backing_is_nvme,
+            };
+        }
+
+        if backing_is_nvme || degraded {
+            return EffectiveRebalanceDecision {
+                policy: MoeEvictPolicy::CostAware,
+                use_unified_cost_gate: true,
+                min_epoch_interval: base_interval.max(2),
+                max_swaps_per_layer: base_cap.min(if degraded { 1 } else { 2 }),
+                backing_is_nvme: true,
+            };
+        }
+
+        if ctx.active_sessions >= 8 || ctx.kv_pressure_ratio >= 0.85 || evicted_ratio >= 0.10 {
+            return EffectiveRebalanceDecision {
+                policy: MoeEvictPolicy::CostAware,
+                use_unified_cost_gate: false,
+                min_epoch_interval: base_interval.max(2),
+                max_swaps_per_layer: base_cap.min(2),
+                backing_is_nvme,
+            };
+        }
+
+        let policy = if ctx.is_prefill && ctx.active_sessions <= 2 {
+            MoeEvictPolicy::PhaseAware
+        } else {
+            MoeEvictPolicy::CostAware
+        };
+        EffectiveRebalanceDecision {
+            policy,
+            use_unified_cost_gate: false,
+            min_epoch_interval: base_interval,
+            max_swaps_per_layer: base_cap,
+            backing_is_nvme,
+        }
+    }
+
     pub(crate) fn plan_rebalance(
         &self,
         heat: &MoeHeatEpochTracker,
         is_prefill: bool,
     ) -> RebalancePlan {
+        self.plan_rebalance_with_resolved(
+            heat,
+            is_prefill,
+            self.cfg.policy,
+            self.cfg.max_swaps_per_layer_per_epoch,
+        )
+    }
+
+    fn plan_rebalance_with_resolved(
+        &self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        policy: MoeEvictPolicy,
+        max_swaps: usize,
+    ) -> RebalancePlan {
         let epoch = heat.epochs_ingested();
         let heat_geom = heat.geometry();
         if !self.cfg.enabled
-            || self.cfg.policy == MoeEvictPolicy::Static
+            || policy == MoeEvictPolicy::Static
+            || policy == MoeEvictPolicy::Auto
             || self.gross_evicted_bytes == 0
-            || self.cfg.max_swaps_per_layer_per_epoch == 0
+            || max_swaps == 0
             || epoch == 0
             || heat_geom.layers != self.geom.layers
             || heat_geom.experts_per_layer != self.geom.experts_per_layer
@@ -1898,8 +2200,8 @@ impl MoeEvictController {
             };
             // Unclamped expected decode reloads per epoch (every decode hit reloads `expert_bytes`).
             let dec_reloads_per_epoch = dec_ema * layer_mult * decode_epoch_steps;
-            match self.cfg.policy {
-                MoeEvictPolicy::Static => (0.0, 0.0),
+            match policy {
+                MoeEvictPolicy::Static | MoeEvictPolicy::Auto => (0.0, 0.0),
                 MoeEvictPolicy::Lru => {
                     let last = heat.last_seen_epoch(flat) as f64;
                     (last, dec_ema + pre_ema)
@@ -1967,17 +2269,14 @@ impl MoeEvictController {
                     .then_with(|| b.2.total_cmp(&a.2))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            let cap = resident
-                .len()
-                .min(evicted.len())
-                .min(self.cfg.max_swaps_per_layer_per_epoch);
+            let cap = resident.len().min(evicted.len()).min(max_swaps);
             for i in 0..cap {
                 let (cold_e, cold_s, _) = resident[i];
                 let (hot_e, hot_s, _) = evicted[i];
                 if hot_s <= cold_s {
                     break;
                 }
-                let advantage_ok = match self.cfg.policy {
+                let advantage_ok = match policy {
                     MoeEvictPolicy::Lru => {
                         // Require hot expert to be strictly more recent by at least 1 epoch.
                         hot_s >= cold_s + 1.0
@@ -1998,7 +2297,7 @@ impl MoeEvictController {
                             hot_s > 0.0
                         }
                     }
-                    MoeEvictPolicy::Static => false,
+                    MoeEvictPolicy::Static | MoeEvictPolicy::Auto => false,
                 };
                 if !advantage_ok {
                     break;
@@ -2030,6 +2329,30 @@ impl MoeEvictController {
         async_cold_staging_active: bool,
         contention: ContentionState,
     ) -> RebalanceShadowSummary {
+        self.shadow_compare_rebalance_with_backing(
+            heat,
+            is_prefill,
+            active_sessions,
+            async_cold_staging_active,
+            contention,
+            self.observed_backing_is_nvme,
+            self.cfg.policy,
+            self.cfg.max_swaps_per_layer_per_epoch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_compare_rebalance_with_backing(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+        contention: ContentionState,
+        backing_is_nvme: bool,
+        resolved_policy: MoeEvictPolicy,
+        max_swaps: usize,
+    ) -> RebalanceShadowSummary {
         let mut summary = RebalanceShadowSummary::default();
         if !self.cfg.enabled || self.gross_evicted_bytes == 0 {
             return summary;
@@ -2040,7 +2363,8 @@ impl MoeEvictController {
         {
             return summary;
         }
-        let legacy_plan = self.plan_rebalance(heat, is_prefill);
+        let legacy_plan =
+            self.plan_rebalance_with_resolved(heat, is_prefill, resolved_policy, max_swaps);
         let legacy_set: std::collections::BTreeSet<(usize, usize, usize)> = legacy_plan
             .swaps
             .iter()
@@ -2107,10 +2431,7 @@ impl MoeEvictController {
                     .then_with(|| b.2.total_cmp(&a.2))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            let cap = resident
-                .len()
-                .min(evicted.len())
-                .min(self.cfg.max_swaps_per_layer_per_epoch);
+            let cap = resident.len().min(evicted.len()).min(max_swaps);
             for i in 0..cap {
                 let (cold_e, cold_r, _) = resident[i];
                 let (hot_e, hot_r, _) = evicted[i];
@@ -2124,7 +2445,7 @@ impl MoeEvictController {
                         hot_reloads_per_epoch: hot_r,
                         cold_reloads_per_epoch: cold_r,
                         payback_epochs: self.cfg.swap_payback_epochs,
-                        backing_is_nvme: false,
+                        backing_is_nvme,
                         async_cold_staging_active,
                         contention,
                         active_sessions,
@@ -2170,17 +2491,49 @@ impl MoeEvictController {
         active_sessions: usize,
         async_cold_staging_active: bool,
     ) -> RebalancePlan {
-        if !(self.cfg.unified_cost_gate && self.cfg.policy == MoeEvictPolicy::CostAware) {
+        self.plan_rebalance_for_context(
+            heat,
+            RebalanceContext::from_runtime(
+                is_prefill,
+                active_sessions,
+                async_cold_staging_active,
+                self.observed_backing_is_nvme,
+                self.cost_estimator.is_storage_degraded(),
+                0.0,
+            ),
+        )
+    }
+
+    pub(crate) fn plan_rebalance_for_context(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        ctx: RebalanceContext,
+    ) -> RebalancePlan {
+        let decision = self.resolve_effective_rebalance(ctx);
+        self.effective_policy = decision.policy;
+        self.observed_active_sessions = ctx.active_sessions.max(1);
+        let is_prefill = ctx.is_prefill;
+        let active_sessions = ctx.active_sessions;
+        let async_cold_staging_active = ctx.async_cold_staging_active;
+        if !decision.use_unified_cost_gate {
             if self.shadow_enabled {
-                let _ = self.shadow_compare_rebalance(
+                let _ = self.shadow_compare_rebalance_with_backing(
                     heat,
                     is_prefill,
                     active_sessions,
                     async_cold_staging_active,
-                    ContentionState::Idle,
+                    ctx.contention,
+                    decision.backing_is_nvme,
+                    decision.policy,
+                    decision.max_swaps_per_layer,
                 );
             }
-            return self.plan_rebalance(heat, is_prefill);
+            return self.plan_rebalance_with_resolved(
+                heat,
+                is_prefill,
+                decision.policy,
+                decision.max_swaps_per_layer,
+            );
         }
 
         let epoch = heat.epochs_ingested();
@@ -2189,7 +2542,10 @@ impl MoeEvictController {
             swaps: Vec::new(),
             total_swap_bytes: 0,
         };
-        if !self.cfg.enabled || self.gross_evicted_bytes == 0 {
+        if !self.cfg.enabled
+            || decision.policy == MoeEvictPolicy::Static
+            || self.gross_evicted_bytes == 0
+        {
             return noop;
         }
         let heat_geom = heat.geometry();
@@ -2202,11 +2558,16 @@ impl MoeEvictController {
         let legacy_set: Option<std::collections::BTreeSet<(usize, usize, usize)>> =
             if self.shadow_enabled {
                 Some(
-                    self.plan_rebalance(heat, is_prefill)
-                        .swaps
-                        .into_iter()
-                        .map(|s| (s.layer, s.evict_expert, s.promote_expert))
-                        .collect(),
+                    self.plan_rebalance_with_resolved(
+                        heat,
+                        is_prefill,
+                        decision.policy,
+                        decision.max_swaps_per_layer,
+                    )
+                    .swaps
+                    .into_iter()
+                    .map(|s| (s.layer, s.evict_expert, s.promote_expert))
+                    .collect(),
                 )
             } else {
                 None
@@ -2277,7 +2638,7 @@ impl MoeEvictController {
             let cap = resident
                 .len()
                 .min(evicted.len())
-                .min(self.cfg.max_swaps_per_layer_per_epoch);
+                .min(decision.max_swaps_per_layer);
             for i in 0..cap {
                 let (cold_e, cold_r, _) = resident[i];
                 let (hot_e, hot_r, _) = evicted[i];
@@ -2299,9 +2660,9 @@ impl MoeEvictController {
                         hot_reloads_per_epoch: hot_r,
                         cold_reloads_per_epoch: cold_r,
                         payback_epochs: self.cfg.swap_payback_epochs,
-                        backing_is_nvme: false,
+                        backing_is_nvme: decision.backing_is_nvme,
                         async_cold_staging_active,
-                        contention: ContentionState::Idle,
+                        contention: ctx.contention,
                         active_sessions,
                         sync_disruption_base_ms: base_disruption_ms,
                     },
@@ -2347,6 +2708,24 @@ impl MoeEvictController {
         active_sessions: usize,
         async_cold_staging_active: bool,
     ) -> Option<RebalancePlan> {
+        self.plan_rebalance_if_due_for_context(
+            heat,
+            RebalanceContext::from_runtime(
+                is_prefill,
+                active_sessions,
+                async_cold_staging_active,
+                self.observed_backing_is_nvme,
+                self.cost_estimator.is_storage_degraded(),
+                0.0,
+            ),
+        )
+    }
+
+    pub(crate) fn plan_rebalance_if_due_for_context(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        ctx: RebalanceContext,
+    ) -> Option<RebalancePlan> {
         if !self.cfg.enabled
             || self.cfg.policy == MoeEvictPolicy::Static
             || self.gross_evicted_bytes == 0
@@ -2357,19 +2736,15 @@ impl MoeEvictController {
         if epoch == 0 || epoch <= self.last_rebalance_epoch {
             return None;
         }
+        let decision = self.resolve_effective_rebalance(ctx);
         if let Some(prev) = self.last_swap_epoch
-            && epoch.saturating_sub(prev) < self.cfg.swap_min_epoch_interval.max(1)
+            && epoch.saturating_sub(prev) < decision.min_epoch_interval.max(1)
         {
             self.last_rebalance_epoch = epoch;
             return None;
         }
         self.last_rebalance_epoch = epoch;
-        let plan = self.plan_rebalance_with_context(
-            heat,
-            is_prefill,
-            active_sessions,
-            async_cold_staging_active,
-        );
+        let plan = self.plan_rebalance_for_context(heat, ctx);
         (!plan.is_noop()).then_some(plan)
     }
 
@@ -2424,6 +2799,61 @@ impl MoeEvictController {
         }
     }
 
+    /// Records PCIe bandwidth, commits succeeded zero-net-VRAM swaps, and mirrors any failed-slot
+    /// unmap into [`Self::commit_plan_with_heat`] so controller placement stays synchronized.
+    pub(crate) fn commit_compacted_rebalance(
+        &mut self,
+        heat: &MoeHeatEpochTracker,
+        epoch: u64,
+        committed_swaps: Vec<ExpertSwap>,
+        bw_sample: Option<(u64, u64)>,
+        torn_evict: Option<(usize, usize, u64)>,
+        prefill_chunk_tokens: usize,
+    ) -> (usize, Option<(&'static str, u64, f64)>) {
+        let committed_count = committed_swaps.len();
+        if committed_count > 0 {
+            if let Some((uploaded_bytes, elapsed_us)) = bw_sample {
+                self.record_pcie_bandwidth_sample(uploaded_bytes, elapsed_us);
+            }
+            let committed_plan = RebalancePlan {
+                epoch,
+                total_swap_bytes: committed_swaps
+                    .iter()
+                    .fold(0u64, |acc, s| acc.saturating_add(s.bytes)),
+                swaps: committed_swaps,
+            };
+            self.commit_rebalance(&committed_plan, heat, prefill_chunk_tokens);
+        }
+        if let Some((t_layer, t_expert, t_bytes)) = torn_evict {
+            let torn_plan = EvictPlan {
+                reason: EvictPlanReason::PressureEvict,
+                epoch,
+                gross_evict_bytes: t_bytes,
+                restore_bytes: 0,
+                to_evict: vec![ExpertMigration {
+                    layer: t_layer,
+                    expert: t_expert,
+                    bytes: t_bytes,
+                    marginal_decode_us_per_tok_x1000: 0,
+                }],
+                to_restore: Vec::new(),
+                resulting_net_reclaimed_bytes: 0,
+                projected_decode_reload_us_per_tok: 0.0,
+                projected_prefill_bytes_per_k_tok: 0,
+            };
+            self.commit_plan_with_heat(&torn_plan, heat, prefill_chunk_tokens);
+        }
+        let summary = (committed_count > 0).then(|| {
+            let rep = self.report();
+            (
+                self.effective_policy.as_str(),
+                rep.swaps_committed_total,
+                rep.observed_pcie_gb_s,
+            )
+        });
+        (committed_count, summary)
+    }
+
     /// Returns a portable telemetry snapshot of current physical eviction state.
     pub(crate) fn report(&self) -> MoeEvictReport {
         let evicted_experts: u64 = self.layer_evicted_count.iter().map(|&c| c as u64).sum();
@@ -2457,6 +2887,9 @@ impl MoeEvictController {
             physical_reload_us_total: self.physical_reload_us_total,
             graph_invalidations_total: self.graph_invalidations_total,
             mailbox_decode_misses_total: self.mailbox_decode_misses_total,
+            effective_policy: self.effective_policy,
+            observed_backing_is_nvme: self.observed_backing_is_nvme,
+            observed_active_sessions: self.observed_active_sessions,
         }
     }
 }
@@ -3936,6 +4369,254 @@ mod tests {
         assert_eq!(
             int_ctrl.cost_estimator().hardware(),
             HardwareClass::IntegratedCuda
+        );
+    }
+
+    #[test]
+    fn moe_evict_auto_policy_resolves_dynamically_and_tracks_host_backing_reads() {
+        assert_eq!(MoeEvictPolicy::parse("auto").unwrap(), MoeEvictPolicy::Auto);
+        assert_eq!(
+            MoeEvictPolicy::parse("adaptive").unwrap(),
+            MoeEvictPolicy::Auto
+        );
+
+        let geom = MoeHeatGeometry::with_default_granule(8, 16, 4, 2 << 20, 4096);
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::Auto,
+            min_epochs_before_evict: 0,
+            min_evict_dwell_epochs: 0,
+            min_swap_dwell_epochs: 0,
+            swap_min_epoch_interval: 1,
+            max_swaps_per_layer_per_epoch: 4,
+            staging_reserve_bytes: 0,
+            ..Default::default()
+        };
+
+        let mut disc = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![2 << 20; 8],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("discrete auto ctrl");
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                epoch_steps: 4,
+                epoch_ema_decay: 0.5,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut pre = vec![0u32; 8 * 16];
+        for l in 0..8 {
+            for e in 0..12 {
+                pre[l * 16 + e] = 80;
+            }
+        }
+        for _ in 0..2 {
+            heat.ingest_epoch_deltas(&pre, &pre);
+        }
+        let evict_plan = disc.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 8 << 20,
+                slack_bytes: 0,
+                prefill_active: true,
+                prefill_chunk_tokens: 512,
+                allow_cold_boot: true,
+                force_restore_all: false,
+            },
+        );
+        assert!(
+            !evict_plan.to_evict.is_empty(),
+            "test setup must commit at least one eviction"
+        );
+        disc.commit_plan_with_heat(&evict_plan, &heat, 512);
+
+        // Warm low-concurrency discrete prefill resolves PhaseAware.
+        let warm_pre = disc.resolve_effective_rebalance(RebalanceContext::from_runtime(
+            true, 1, true, false, false, 0.25,
+        ));
+        assert_eq!(warm_pre.policy, MoeEvictPolicy::PhaseAware);
+        assert!(!warm_pre.use_unified_cost_gate);
+
+        // High session concurrency or KV pressure selects CostAware with capped swaps.
+        let heavy = disc.resolve_effective_rebalance(RebalanceContext::from_runtime(
+            false, 16, true, false, false, 0.90,
+        ));
+        assert_eq!(heavy.policy, MoeEvictPolicy::CostAware);
+        assert!(heavy.max_swaps_per_layer <= 2);
+
+        // Tiny or sub-10us reads are ignored as timer noise; two consecutive slow reads (~2 GB/s)
+        // confirm NVMe classification and enable the unified cost gate.
+        disc.record_host_backing_read(4_096, 100, ContentionState::Contended);
+        disc.record_host_backing_read(2_000_000, 5, ContentionState::Contended);
+        disc.record_host_backing_read(2_000_000, 1_000, ContentionState::Contended);
+        assert!(
+            !disc.report().observed_backing_is_nvme,
+            "single slow sample must not flap NVMe classification"
+        );
+        disc.record_host_backing_read(2_000_000, 1_000, ContentionState::Contended);
+        assert!(disc.report().observed_backing_is_nvme);
+        let cold_nvme = disc.resolve_effective_rebalance(RebalanceContext::from_runtime(
+            false, 8, true, false, false, 0.70,
+        ));
+        assert_eq!(cold_nvme.policy, MoeEvictPolicy::CostAware);
+        assert!(cold_nvme.use_unified_cost_gate);
+        assert!(cold_nvme.backing_is_nvme);
+
+        // Two consecutive fast host backing reads (~20.0 GB/s) clear NVMe flag unless degraded.
+        disc.record_host_backing_read(20_000_000, 1_000, ContentionState::Idle);
+        assert!(
+            disc.report().observed_backing_is_nvme,
+            "single fast sample must not clear NVMe classification"
+        );
+        disc.record_host_backing_read(20_000_000, 1_000, ContentionState::Idle);
+        assert!(!disc.report().observed_backing_is_nvme);
+
+        // Integrated CUDA selects CostAware + unified cost gate regardless of NVMe hint.
+        let mut integ = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![2 << 20; 8],
+            HardwareClass::IntegratedCuda,
+        )
+        .expect("integrated auto ctrl");
+        integ.commit_plan_with_heat(&evict_plan, &heat, 512);
+        let int_dec = integ.resolve_effective_rebalance(RebalanceContext::from_runtime(
+            true, 1, true, false, false, 0.10,
+        ));
+        assert_eq!(int_dec.policy, MoeEvictPolicy::CostAware);
+        assert!(int_dec.use_unified_cost_gate);
+
+        // `plan_rebalance_for_context` records resolved effective policy and session count in report.
+        let _ = disc.plan_rebalance_for_context(
+            &heat,
+            RebalanceContext::from_runtime(false, 16, true, false, false, 0.88),
+        );
+        let rep = disc.report();
+        assert_eq!(rep.effective_policy, MoeEvictPolicy::CostAware);
+        assert_eq!(rep.observed_active_sessions, 16);
+    }
+
+    #[test]
+    fn moe_evict_restore_excludes_arm_j_and_non_compacted_layers() {
+        assert!(MoeEvictController::is_layer_restorable_by_evict(
+            false, true
+        ));
+        assert!(!MoeEvictController::is_layer_restorable_by_evict(
+            true, true
+        ));
+        assert!(!MoeEvictController::is_layer_restorable_by_evict(
+            false, false
+        ));
+        assert!(!MoeEvictController::is_layer_restorable_by_evict(
+            true, false
+        ));
+    }
+
+    #[test]
+    fn device_rebalance_skips_pressure_probe_between_epochs() {
+        let geom = MoeHeatGeometry::with_default_granule(4, 16, 4, 2 << 20, 10_880);
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                epoch_steps: 4,
+                epoch_ema_decay: 0.5,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut pre = vec![0u32; 4 * 16];
+        for l in 0..4 {
+            for e in 0..12 {
+                pre[l * 16 + e] = 80;
+            }
+        }
+        heat.ingest_epoch_deltas(&pre, &pre);
+
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::Auto,
+            min_epochs_before_evict: 0,
+            min_evict_dwell_epochs: 0,
+            min_swap_dwell_epochs: 0,
+            swap_min_epoch_interval: 2,
+            staging_reserve_bytes: 0,
+            ..Default::default()
+        };
+        let mut ctrl = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![2 << 20; 4],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("ctrl");
+        let evict_plan = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 8 << 20,
+                slack_bytes: 0,
+                prefill_active: true,
+                prefill_chunk_tokens: 512,
+                allow_cold_boot: true,
+                force_restore_all: false,
+            },
+        );
+        assert!(!evict_plan.to_evict.is_empty());
+        ctrl.commit_plan_with_heat(&evict_plan, &heat, 512);
+
+        // Same epoch as commit: rebalance is NOT due, so the pressure probe must NOT run.
+        let mut probe_calls = 0usize;
+        let _ = ctrl.plan_rebalance_if_due_for_device(&heat, false, true, || {
+            probe_calls += 1;
+            0.5
+        });
+        assert_eq!(
+            probe_calls, 0,
+            "off-epoch call must not probe device memory"
+        );
+
+        // Advance one epoch: rebalance IS due, so the pressure probe runs exactly once.
+        heat.ingest_epoch_deltas(&pre, &pre);
+        let _ = ctrl.plan_rebalance_if_due_for_device(&heat, false, true, || {
+            probe_calls += 1;
+            0.5
+        });
+        assert_eq!(probe_calls, 1, "due epoch must probe device memory once");
+
+        // Repeated call within the same epoch must not probe again.
+        let _ = ctrl.plan_rebalance_if_due_for_device(&heat, false, true, || {
+            probe_calls += 1;
+            0.5
+        });
+        assert_eq!(
+            probe_calls, 1,
+            "post-eval call in same epoch must not probe"
+        );
+
+        // After committing a swap, cooldown epochs (< swap_min_epoch_interval) skip probing too.
+        let swap_plan = RebalancePlan {
+            epoch: heat.epochs_ingested(),
+            swaps: vec![ExpertSwap {
+                layer: evict_plan.to_evict[0].layer,
+                evict_expert: 0,
+                promote_expert: evict_plan.to_evict[0].expert,
+                bytes: 2 << 20,
+            }],
+            total_swap_bytes: 2 << 20,
+        };
+        ctrl.commit_rebalance(&swap_plan, &heat, 512);
+        heat.ingest_epoch_deltas(&pre, &pre);
+        let _ = ctrl.plan_rebalance_if_due_for_device(&heat, false, true, || {
+            probe_calls += 1;
+            0.5
+        });
+        assert_eq!(
+            probe_calls, 1,
+            "cooldown epoch must skip device memory probe"
         );
     }
 }

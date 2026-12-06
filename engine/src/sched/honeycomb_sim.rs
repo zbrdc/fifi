@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::EngError;
+use crate::family::mem::resource_cost::{
+    ContentionState, EnergyProfile, HardwareClass, ResourceCostEstimator, StorageCalibrationInput,
+    TransferChannel,
+};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -1992,6 +1996,7 @@ struct Simulator<'a> {
     hw: &'a HardwareProfile,
     policy: &'a HoneycombPolicy,
     trace: &'a WorkloadTrace,
+    cost_estimator: ResourceCostEstimator,
 
     now_ns: u64,
     event_seq: u64,
@@ -2323,7 +2328,59 @@ struct MaterializedSlotBlocks {
 }
 
 impl<'a> Simulator<'a> {
+    fn transfer_channel_for(src: StorageTier, dst: StorageTier) -> TransferChannel {
+        match (src, dst) {
+            (StorageTier::PeerGpu, StorageTier::PrimaryGpu)
+            | (StorageTier::PrimaryGpu, StorageTier::PeerGpu) => TransferChannel::PeerLink,
+            (StorageTier::LocalNvme, _) if dst != StorageTier::LocalNvme => {
+                TransferChannel::NvmeRead
+            }
+            (_, StorageTier::LocalNvme) => TransferChannel::NvmeWrite,
+            (StorageTier::PrimaryGpu, _) => TransferChannel::DeviceToHostPcie,
+            _ => TransferChannel::HostToDevicePcie,
+        }
+    }
+
+    fn build_cost_estimator(hw: &HardwareProfile) -> ResourceCostEstimator {
+        let energy = EnergyProfile {
+            stall_watts: hw.stall_power_w,
+            pcie_joules_per_byte: 1.5e-9,
+            nvme_joules_per_byte: 2.2e-9,
+            peer_joules_per_byte: 1.5e-9,
+        };
+        let mut estimator =
+            ResourceCostEstimator::new(HardwareClass::DiscreteCuda).with_energy_profile(energy);
+        estimator.ingest_storage_profile(
+            StorageCalibrationInput {
+                seq_read_bps: hw.nvme_seq_gb_s * 1e9,
+                seq_read_p95_bps: None,
+                seq_read_samples: 1,
+                write_bps: (hw.nvme_write_gb_s > 0.0).then_some(hw.nvme_write_gb_s * 1e9),
+                h2d_bps: (hw.pcie_h2d_gb_s > 0.0).then_some(hw.pcie_h2d_gb_s * 1e9),
+                d2h_bps: (hw.pcie_h2d_gb_s > 0.0).then_some(hw.pcie_h2d_gb_s * 1e9),
+                learned_overlap: None,
+                read_age_secs: 0.0,
+                runtime_degraded: false,
+                payload_bytes_hint: hw.block_bytes,
+            },
+            0.0,
+        );
+        if hw.peer_p2p_gb_s > 0.0 {
+            let sample_bytes = hw.block_bytes.max(1);
+            let elapsed_ms = (sample_bytes as f64 / (hw.peer_p2p_gb_s * 1e9)) * 1_000.0;
+            estimator.record_transfer(
+                TransferChannel::PeerLink,
+                sample_bytes,
+                elapsed_ms,
+                ContentionState::Idle,
+                0.0,
+            );
+        }
+        estimator
+    }
+
     fn new(hw: &'a HardwareProfile, policy: &'a HoneycombPolicy, trace: &'a WorkloadTrace) -> Self {
+        let cost_estimator = Self::build_cost_estimator(hw);
         let mut events = BinaryHeap::new();
         let mut seq = 0u64;
         for req in &trace.requests {
@@ -2347,6 +2404,7 @@ impl<'a> Simulator<'a> {
             hw,
             policy,
             trace,
+            cost_estimator,
             now_ns: 0,
             event_seq: seq,
             events,
@@ -3147,16 +3205,31 @@ impl<'a> Simulator<'a> {
             || (tier == StorageTier::HostRam && meta.clean_in_nvme);
         let next_tier_reload_ms = match next_tier {
             StorageTier::PeerGpu => {
-                (meta.bytes as f64 / (self.hw.peer_p2p_gb_s * 1e9)) * 1000.0
-                    + self.hw.peer_event_setup_us / 1000.0
+                let (xfer_ms, _, _, _) = self.cost_estimator.estimate_transfer_ms(
+                    TransferChannel::PeerLink,
+                    meta.bytes,
+                    ContentionState::Idle,
+                    0.0,
+                );
+                xfer_ms + self.hw.peer_event_setup_us / 1000.0
             }
             StorageTier::HostRam => {
-                (meta.bytes as f64 / (self.hw.pcie_h2d_gb_s * 1e9)) * 1000.0
-                    + self.hw.pcie_dma_setup_us / 1000.0
+                let (xfer_ms, _, _, _) = self.cost_estimator.estimate_transfer_ms(
+                    TransferChannel::HostToDevicePcie,
+                    meta.bytes,
+                    ContentionState::Idle,
+                    0.0,
+                );
+                xfer_ms + self.hw.pcie_dma_setup_us / 1000.0
             }
             StorageTier::LocalNvme => {
-                (meta.bytes as f64 / (self.hw.nvme_seq_gb_s * 1e9)) * 1000.0
-                    + (self.hw.attn_layers as f64 * self.hw.nvme_uncoalesced_setup_us) / 1000.0
+                let (xfer_ms, _, _, _) = self.cost_estimator.estimate_transfer_ms(
+                    TransferChannel::NvmeRead,
+                    meta.bytes,
+                    ContentionState::Idle,
+                    0.0,
+                );
+                xfer_ms + (self.hw.attn_layers as f64 * self.hw.nvme_uncoalesced_setup_us) / 1000.0
             }
             StorageTier::Dropped => recompute_cost_ms,
             StorageTier::PrimaryGpu => 0.0,
@@ -3242,7 +3315,11 @@ impl<'a> Simulator<'a> {
             && from_tier == StorageTier::PrimaryGpu
         {
             self.wasted_prefetch_bytes += tag.bytes;
-            self.wasted_prefetch_joules += 1.5e-9 * tag.bytes as f64;
+            self.wasted_prefetch_joules += self.cost_estimator.energy_profile().estimate_energy_j(
+                TransferChannel::HostToDevicePcie,
+                tag.bytes,
+                0.0,
+            );
             if let Some(m) = self.blocks.get_mut(&key)
                 && let Some(t) = m.prefetched_tag.as_mut()
             {
@@ -3466,14 +3543,19 @@ impl<'a> Simulator<'a> {
             },
         };
 
-        let bw_gb_s = match (src, dst) {
-            (StorageTier::PeerGpu, StorageTier::PrimaryGpu)
-            | (StorageTier::PrimaryGpu, StorageTier::PeerGpu) => self.hw.peer_p2p_gb_s,
-            (StorageTier::LocalNvme, _) if dst != StorageTier::LocalNvme => self.hw.nvme_seq_gb_s,
-            (_, StorageTier::LocalNvme) => self.hw.nvme_write_gb_s,
-            _ => self.hw.pcie_h2d_gb_s,
+        let channel = Self::transfer_channel_for(src, dst);
+        let xfer_us = if per_layer_bytes > 0.0 {
+            let bytes_u64 = (per_layer_bytes.round() as u64).max(1);
+            let (exp_ms, _, _, _) = self.cost_estimator.estimate_transfer_ms(
+                channel,
+                bytes_u64,
+                ContentionState::Idle,
+                0.0,
+            );
+            exp_ms * (per_layer_bytes / bytes_u64 as f64) * 1_000.0
+        } else {
+            0.0
         };
-        let xfer_us = (per_layer_bytes / (bw_gb_s * 1e9)) * 1e6;
         ((setup_us_per_layer + xfer_us) * 1000.0).ceil() as u64
     }
 
@@ -3692,19 +3774,18 @@ impl<'a> Simulator<'a> {
         ) {
             return true;
         }
-        let dma_j = match (meta.tier, dst) {
-            (StorageTier::LocalNvme, _) => 2.2e-9 * meta.bytes as f64,
-            _ => 1.5e-9 * meta.bytes as f64,
-        };
+        let ep = self.cost_estimator.energy_profile();
+        let channel = Self::transfer_channel_for(meta.tier, dst);
+        let dma_j = ep.estimate_energy_j(channel, meta.bytes, 0.0);
         let dst_fill =
             self.tier_used_bytes(dst) as f64 / self.hw.tier_capacity_bytes(dst).max(1) as f64;
         let displacement_risk_j = if dst_fill > 0.85 { 0.04 } else { 0.0 };
         let effective_dma_j = dma_j + displacement_risk_j;
 
-        let stall_dur_s =
+        let stall_dur_ms =
             self.transfer_duration_ns(meta.tier, StorageTier::PrimaryGpu, 1, meta.bytes) as f64
-                / 1e9;
-        let avoided_stall_j = self.hw.stall_power_w * stall_dur_s;
+                / 1e6;
+        let avoided_stall_j = ep.estimate_energy_j(channel, 0, stall_dur_ms);
 
         p_resume * avoided_stall_j >= (1.0 - p_resume) * effective_dma_j
     }
@@ -4957,9 +5038,12 @@ impl<'a> Simulator<'a> {
                     self.nvme_busy_until_ns = self.nvme_busy_until_ns.max(self.now_ns)
                         + (nvme_xfer_ns as f64 * frac) as u64;
                 }
+                let ep = self.cost_estimator.energy_profile();
                 self.wasted_prefetch_bytes += wasted_pcie + wasted_peer + wasted_nvme;
                 self.wasted_prefetch_joules +=
-                    1.5e-9 * (wasted_pcie + wasted_peer) as f64 + 2.2e-9 * wasted_nvme as f64;
+                    ep.estimate_energy_j(TransferChannel::HostToDevicePcie, wasted_pcie, 0.0)
+                        + ep.estimate_energy_j(TransferChannel::PeerLink, wasted_peer, 0.0)
+                        + ep.estimate_energy_j(TransferChannel::NvmeRead, wasted_nvme, 0.0);
                 self.cancelled_req_ids.insert(req_id);
                 self.cancelled_requests += 1;
                 let abort_done_ns = cancel_at_ns.max(self.now_ns + 500_000);
@@ -5496,13 +5580,15 @@ impl<'a> Simulator<'a> {
     }
 
     fn finish_metrics(&mut self) -> SimulationMetrics {
+        let ep = self.cost_estimator.energy_profile();
         // Account for any remaining unaccounted prefetched blocks at simulation end.
         for meta in self.blocks.values() {
             if let Some(tag) = meta.prefetched_tag
                 && !tag.accounted
             {
                 self.wasted_prefetch_bytes += tag.bytes;
-                self.wasted_prefetch_joules += 1.5e-9 * tag.bytes as f64;
+                self.wasted_prefetch_joules +=
+                    ep.estimate_energy_j(TransferChannel::HostToDevicePcie, tag.bytes, 0.0);
             }
         }
         // Account for trailing GPU idle/downclock window up to simulation end.
@@ -5550,9 +5636,16 @@ impl<'a> Simulator<'a> {
                 / self.prefetch_attempts as f64
         };
 
-        let dma_transfer_joules = 1.5e-9
-            * (self.pcie_bytes_transferred + self.peer_p2p_bytes_transferred) as f64
-            + 2.2e-9 * self.nvme_bytes_transferred as f64;
+        let dma_transfer_joules =
+            ep.estimate_energy_j(
+                TransferChannel::HostToDevicePcie,
+                self.pcie_bytes_transferred,
+                0.0,
+            ) + ep.estimate_energy_j(
+                TransferChannel::PeerLink,
+                self.peer_p2p_bytes_transferred,
+                0.0,
+            ) + ep.estimate_energy_j(TransferChannel::NvmeRead, self.nvme_bytes_transferred, 0.0);
         let peer_device_idle_joules = if self.hw.has_peer_tier() && self.policy.peer_tier_enabled {
             22.0 * total_span_s
         } else {
@@ -6877,5 +6970,37 @@ mod tests {
                 assert_eq!(m4.cross_tenant_hits, 0);
             }
         }
+    }
+
+    #[test]
+    fn simulator_cost_estimator_derives_transfer_and_energy_from_hardware_profile() {
+        let hw3090 = HardwareProfile::single_gpu_3090();
+        let est3090 = Simulator::build_cost_estimator(&hw3090);
+        let pcie_ms_per_mb = est3090
+            .estimate_transfer_ms(
+                TransferChannel::HostToDevicePcie,
+                1_000_000,
+                ContentionState::Idle,
+                0.0,
+            )
+            .0;
+        assert!(
+            pcie_ms_per_mb > 0.04 && pcie_ms_per_mb < 0.08,
+            "{pcie_ms_per_mb}"
+        );
+        assert!((est3090.energy_profile().stall_watts - hw3090.stall_power_w).abs() < 1e-9);
+        assert!((est3090.energy_profile().nvme_joules_per_byte - 2.2e-9).abs() < 1e-18);
+
+        let hw_p2p = HardwareProfile::dual_gpu_3080_3060_p2p();
+        let est_p2p = Simulator::build_cost_estimator(&hw_p2p);
+        let p2p_ms = est_p2p
+            .estimate_transfer_ms(
+                TransferChannel::PeerLink,
+                1_000_000,
+                ContentionState::Idle,
+                0.0,
+            )
+            .0;
+        assert!(p2p_ms > 0.06 && p2p_ms < 0.12, "{p2p_ms}");
     }
 }

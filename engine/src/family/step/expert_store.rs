@@ -27,7 +27,7 @@ use crate::EngError;
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::moe_evict::{
     D2D_COMPACT_HEADROOM_BYTES, EvictPlan, MemoryPressureDemand, MoeEvictConfig,
-    MoeEvictController, MoeEvictPolicy, MoeEvictReport, RebalancePlan,
+    MoeEvictController, MoeEvictPolicy, MoeEvictReport, RebalanceContext, RebalancePlan,
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, ExpertKernel, MappedRegion};
@@ -148,6 +148,12 @@ impl CalibTiming {
         let elapsed_us = ((f64::from(ms.max(0.0)) * 1000.0).round() as u64).max(1);
         Ok(Some((self.bytes, elapsed_us)))
     }
+}
+
+struct StagedBatch {
+    bytes: u64,
+    host_read_us: u64,
+    harvested: Vec<(u64, u64)>,
 }
 
 /// Double-buffered cold-staging [`ExpertBank`] pair plus pinned DMA ring for a distinct
@@ -369,7 +375,7 @@ impl ColdStageBank {
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
         sync_drain: bool,
-    ) -> Result<(u64, Vec<(u64, u64)>), EngError> {
+    ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() {
             return Err(EngError::BadRequest(
                 "expert_store: stage_into requires non-empty experts and stacks".into(),
@@ -388,13 +394,14 @@ impl ColdStageBank {
             )));
         }
         let harvested = self.harvest_completed_timings()?;
-        let res = (|| -> Result<u64, EngError> {
+        let res = (|| -> Result<(u64, u64), EngError> {
             // GPU-only WAR fence: ensure compute stream finished reading `banks[bank_idx]`.
             if self.bank_live[bank_idx] {
                 copy_stream.wait(&self.consumed[bank_idx])?;
             }
             let record_calib = !self.calib[bank_idx].active;
             let mut total_bytes = 0u64;
+            let mut host_read_dur = Duration::ZERO;
             let mut started_timing = false;
             let mut scratch_read: Vec<u8> = Vec::new();
             for &which in stacks {
@@ -418,6 +425,7 @@ impl ColdStageBank {
                         slot.buf.wait(&slot.event)?;
                         slot.pending = false;
                     }
+                    let host_read_started = Instant::now();
                     for (step, &expert) in batch.iter().enumerate() {
                         let e = usize::from(expert);
                         let offset =
@@ -450,6 +458,7 @@ impl ColdStageBank {
                             slot.buf.write(step * slice_bytes, &scratch_read)?;
                         }
                     }
+                    host_read_dur = host_read_dur.saturating_add(host_read_started.elapsed());
                     let batch_bytes = batch.len() * slice_bytes;
                     let dst = dst_buf.range(first_channel * slice_bytes, batch_bytes)?;
                     if record_calib && !started_timing {
@@ -481,15 +490,20 @@ impl ColdStageBank {
             } else {
                 copy_stream.record(&self.ready[bank_idx])?;
             }
-            Ok(total_bytes)
+            let host_read_us = host_read_dur.as_micros().min(u128::from(u64::MAX)) as u64;
+            Ok((total_bytes, host_read_us))
         })();
         match res {
-            Ok(total_bytes) => {
+            Ok((total_bytes, host_read_us)) => {
                 let mut harvested = harvested;
                 if sync_drain {
                     harvested.extend(self.harvest_completed_timings()?);
                 }
-                Ok((total_bytes, harvested))
+                Ok(StagedBatch {
+                    bytes: total_bytes,
+                    host_read_us,
+                    harvested,
+                })
             }
             Err(err) => {
                 let _ = self.drain(copy_stream);
@@ -638,6 +652,12 @@ pub(crate) struct CompactedExpertStore {
     /// enabled (`FIFI_MOE_EVICT_ASYNC_STAGE=1`, default ON; `=0` forces same-binary sync mode).
     async_cold_staging: bool,
     compacted_layers: usize,
+    /// Live active pooled session count updated from [`PooledSessions`].
+    runtime_active_sessions: Cell<usize>,
+    /// Most recent batched window sequence count observed by [`Self::note_window_sessions`].
+    window_sessions: Cell<usize>,
+    /// Live normalized KV-pool occupancy pressure in `[0.0, 1.0]`.
+    runtime_kv_pressure: Cell<f64>,
     /// GPU-only WAR fence recorded on compute `stream` before async E1.2 swaps overwrite slots.
     swap_readers_done: RefCell<Option<DeviceEvent>>,
     /// GPU-only RAW fence recorded on `copy_stream` after async E1.2 swaps + `slot_row_dev` DMA.
@@ -946,6 +966,9 @@ impl CompactedExpertStore {
             adaptive_policy: cfg.policy != MoeEvictPolicy::Static,
             async_cold_staging: cfg.async_cold_staging,
             compacted_layers: 0,
+            runtime_active_sessions: Cell::new(1),
+            window_sessions: Cell::new(1),
+            runtime_kv_pressure: Cell::new(0.0),
             swap_readers_done: RefCell::new(None),
             swap_ready: RefCell::new(None),
             swap_calib: RefCell::new(None),
@@ -956,6 +979,36 @@ impl CompactedExpertStore {
 
     pub(crate) fn routed_layer_count(&self) -> usize {
         self.layers.len()
+    }
+
+    pub(crate) fn set_runtime_context(&self, active_sessions: usize, kv_pressure_ratio: f64) {
+        self.runtime_active_sessions.set(active_sessions.max(1));
+        let p = if kv_pressure_ratio.is_finite() {
+            kv_pressure_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.runtime_kv_pressure.set(p);
+    }
+
+    pub(crate) fn note_window_sessions(&self, batch_seqs: usize) {
+        self.window_sessions.set(batch_seqs.max(1));
+    }
+
+    fn rebalance_context(&self, is_prefill: bool, ctrl: &MoeEvictController) -> RebalanceContext {
+        let active_sessions = self
+            .runtime_active_sessions
+            .get()
+            .max(self.window_sessions.get())
+            .max(1);
+        RebalanceContext::from_runtime(
+            is_prefill,
+            active_sessions,
+            self.async_cold_staging,
+            ctrl.observed_backing_is_nvme(),
+            ctrl.cost_estimator().is_storage_degraded(),
+            self.runtime_kv_pressure.get(),
+        )
     }
 
     pub(crate) fn mean_expert_bytes(&self) -> u64 {
@@ -1229,14 +1282,17 @@ impl CompactedExpertStore {
         is_prefill: bool,
         prefill_chunk_tokens: usize,
     ) -> Result<usize, EngError> {
-        if !self.any_compacted() {
+        if !self.adaptive_policy || !self.any_compacted() {
             return Ok(0);
         }
-        let Some(plan) = self
-            .controller
-            .borrow_mut()
-            .plan_rebalance_if_due_with_host_link(heat, is_prefill, 1, self.async_cold_staging)
-        else {
+        let Some(plan) = ({
+            let mut ctrl = self.controller.borrow_mut();
+            if !ctrl.is_rebalance_epoch_due(heat) {
+                return Ok(0);
+            }
+            let ctx_arg = self.rebalance_context(is_prefill, &ctrl);
+            ctrl.plan_rebalance_if_due_with_host_link_and_context(heat, ctx_arg)
+        }) else {
             return Ok(0);
         };
 
@@ -1252,6 +1308,8 @@ impl CompactedExpertStore {
         let mut pre_read_err: Option<EngError> = None;
         let mut host_tmp = self.transfer_host_buf.borrow_mut();
         let mut host_cursor = 0usize;
+        let mut pre_read_bytes = 0u64;
+        let mut pre_read_dur = Duration::ZERO;
         {
             let mut seen_layer_pairs: BTreeMap<
                 usize,
@@ -1302,6 +1360,7 @@ impl CompactedExpertStore {
                     let off2 = off1 + s1;
                     let offsets = [off0, off1, off2];
                     let mut read_ok = true;
+                    let slice_read_started = Instant::now();
                     for (which, &off) in offsets.iter().enumerate() {
                         let n = layer.slice_bytes[which];
                         if let Err(err) = self.read_expert_slice(
@@ -1318,6 +1377,8 @@ impl CompactedExpertStore {
                     if !read_ok {
                         break 'prestage;
                     }
+                    pre_read_dur = pre_read_dur.saturating_add(slice_read_started.elapsed());
+                    pre_read_bytes = pre_read_bytes.saturating_add(expert_total as u64);
                     host_cursor = needed;
                     claimed_evict.push(swap.evict_expert);
                     claimed_promote.push(swap.promote_expert);
@@ -1328,6 +1389,12 @@ impl CompactedExpertStore {
                     });
                 }
             }
+        }
+        if pre_read_bytes > 0 {
+            let pre_read_us = pre_read_dur.as_micros().min(u128::from(u64::MAX)) as u64;
+            let mut ctrl = self.controller.borrow_mut();
+            let contention = self.rebalance_context(is_prefill, &ctrl).contention;
+            ctrl.record_host_backing_read(pre_read_bytes, pre_read_us, contention);
         }
 
         if by_layer.is_empty() {
@@ -1904,9 +1971,15 @@ impl CompactedExpertStore {
         // Pre-read all 3 slices (gate, up, down) into host memory BEFORE issuing any H2D copy
         // into `bank` so any file/mmap read failure never leaves a torn mixed-expert slot.
         let offsets = [0usize, s0, s0 + s1];
+        let read_started = Instant::now();
         for (which, &off) in offsets.iter().enumerate() {
             let n = layer.slice_bytes[which];
             self.read_expert_slice(layer, which, expert, &mut host_tmp[off..off + n])?;
+        }
+        let read_us = read_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if let Ok(mut ctrl) = self.controller.try_borrow_mut() {
+            let contention = self.rebalance_context(false, &ctrl).contention;
+            ctrl.record_host_backing_read(total_slice_bytes as u64, read_us, contention);
         }
         let started = Instant::now();
         let mut copied = 0u64;
@@ -2819,10 +2892,14 @@ impl CompactedExpertStore {
         let x_stride = q8(hidden, 1);
         let stage_cap = stage.cap;
         let batches: Vec<&[u16]> = cold_unique.chunks(stage_cap).collect();
-        let record_reload = |bytes: u64, harvested: Vec<(u64, u64)>| {
+        let record_reload = |staged: StagedBatch| {
             let mut ctrl = self.controller.borrow_mut();
-            ctrl.record_physical_reload(bytes, 0);
-            for (hb, hus) in harvested {
+            ctrl.record_physical_reload(staged.bytes, 0);
+            if staged.host_read_us > 0 {
+                let contention = self.rebalance_context(n > 1, &ctrl).contention;
+                ctrl.record_host_backing_read(staged.bytes, staged.host_read_us, contention);
+            }
+            for (hb, hus) in staged.harvested {
                 ctrl.record_pcie_timing_sample(hb, hus);
             }
         };
@@ -2831,7 +2908,7 @@ impl CompactedExpertStore {
         let xfer_stream = if async_stage { copy_stream } else { io.stream };
         let staged_res = (|| -> Result<(), EngError> {
             if async_stage {
-                let (bytes, harvested) = stage.stage_into(
+                let staged = stage.stage_into(
                     io.ctx,
                     xfer_stream,
                     0,
@@ -2842,7 +2919,7 @@ impl CompactedExpertStore {
                     self.region.as_ref(),
                     false,
                 )?;
-                record_reload(bytes, harvested);
+                record_reload(staged);
             }
 
             for (batch_idx, batch) in batches.iter().enumerate() {
@@ -2853,7 +2930,7 @@ impl CompactedExpertStore {
                 if async_stage {
                     io.stream.wait(&stage.ready[cur])?;
                 } else {
-                    let (bytes, harvested) = stage.stage_into(
+                    let staged = stage.stage_into(
                         io.ctx,
                         xfer_stream,
                         0,
@@ -2864,7 +2941,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         true,
                     )?;
-                    record_reload(bytes, harvested);
+                    record_reload(staged);
                 }
 
                 let (c_gate, c_up, c_down) = (
@@ -3015,7 +3092,7 @@ impl CompactedExpertStore {
                     stage.bank_live[cur] = true;
 
                     if batch_idx + 1 < batches.len() {
-                        let (bytes, harvested) = stage.stage_into(
+                        let staged = stage.stage_into(
                             io.ctx,
                             xfer_stream,
                             next,
@@ -3026,7 +3103,7 @@ impl CompactedExpertStore {
                             self.region.as_ref(),
                             false,
                         )?;
-                        record_reload(bytes, harvested);
+                        record_reload(staged);
                     }
                 }
             }
@@ -3224,10 +3301,14 @@ impl CompactedExpertStore {
         } else {
             &[0, 1]
         };
-        let record_reload = |bytes: u64, harvested: Vec<(u64, u64)>| {
+        let record_reload = |staged: StagedBatch| {
             let mut ctrl = self.controller.borrow_mut();
-            ctrl.record_physical_reload(bytes, 0);
-            for (hb, hus) in harvested {
+            ctrl.record_physical_reload(staged.bytes, 0);
+            if staged.host_read_us > 0 {
+                let contention = self.rebalance_context(n > 1, &ctrl).contention;
+                ctrl.record_host_backing_read(staged.bytes, staged.host_read_us, contention);
+            }
+            for (hb, hus) in staged.harvested {
                 ctrl.record_pcie_timing_sample(hb, hus);
             }
         };
@@ -3265,7 +3346,7 @@ impl CompactedExpertStore {
         let grouped_res = (|| -> Result<(), EngError> {
             // Overlap batch 0 H2D on `copy_stream` with `run_shared_cuda` tail + `bank.gate/up`.
             if async_stage {
-                let (bytes, harvested) = stage.stage_into(
+                let staged = stage.stage_into(
                     io.ctx,
                     xfer_stream,
                     0,
@@ -3276,7 +3357,7 @@ impl CompactedExpertStore {
                     self.region.as_ref(),
                     false,
                 )?;
-                record_reload(bytes, harvested);
+                record_reload(staged);
             }
 
             // Phase 1: cold gate + up (double-buffered ping-pong across `banks[0..2]` when async).
@@ -3287,7 +3368,7 @@ impl CompactedExpertStore {
                 if async_stage {
                     io.stream.wait(&stage.ready[cur])?;
                 } else {
-                    let (bytes, harvested) = stage.stage_into(
+                    let staged = stage.stage_into(
                         io.ctx,
                         xfer_stream,
                         0,
@@ -3298,7 +3379,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         true,
                     )?;
-                    record_reload(bytes, harvested);
+                    record_reload(staged);
                 }
                 routed_gemm(
                     io.ctx,
@@ -3324,7 +3405,7 @@ impl CompactedExpertStore {
                         stage.bank_live[cur] = true;
                     }
                     if batch_idx + 1 < batches.len() {
-                        let (bytes, harvested) = stage.stage_into(
+                        let staged = stage.stage_into(
                             io.ctx,
                             xfer_stream,
                             next,
@@ -3335,7 +3416,7 @@ impl CompactedExpertStore {
                             self.region.as_ref(),
                             false,
                         )?;
-                        record_reload(bytes, harvested);
+                        record_reload(staged);
                     }
                 }
             }
@@ -3414,7 +3495,7 @@ impl CompactedExpertStore {
             } else {
                 // Overlap batch 0 down H2D on `copy_stream` with `swiglu_rows` + `bank.down` when async.
                 if async_stage {
-                    let (bytes, harvested) = stage.stage_into(
+                    let staged = stage.stage_into(
                         io.ctx,
                         xfer_stream,
                         0,
@@ -3425,7 +3506,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         false,
                     )?;
-                    record_reload(bytes, harvested);
+                    record_reload(staged);
                 }
 
                 for (batch_idx, batch) in batches.iter().enumerate() {
@@ -3435,7 +3516,7 @@ impl CompactedExpertStore {
                     if async_stage {
                         io.stream.wait(&stage.ready[cur])?;
                     } else {
-                        let (bytes, harvested) = stage.stage_into(
+                        let staged = stage.stage_into(
                             io.ctx,
                             xfer_stream,
                             0,
@@ -3446,7 +3527,7 @@ impl CompactedExpertStore {
                             self.region.as_ref(),
                             true,
                         )?;
-                        record_reload(bytes, harvested);
+                        record_reload(staged);
                     }
                     routed_gemm(
                         io.ctx,
@@ -3461,7 +3542,7 @@ impl CompactedExpertStore {
                         io.stream.record(&stage.consumed[cur])?;
                         stage.bank_live[cur] = true;
                         if batch_idx + 1 < batches.len() {
-                            let (bytes, harvested) = stage.stage_into(
+                            let staged = stage.stage_into(
                                 io.ctx,
                                 xfer_stream,
                                 next,
@@ -3472,7 +3553,7 @@ impl CompactedExpertStore {
                                 self.region.as_ref(),
                                 false,
                             )?;
-                            record_reload(bytes, harvested);
+                            record_reload(staged);
                         }
                     }
                 }

@@ -224,16 +224,10 @@ mod device {
             part.invalidate_graphs();
         }
 
-        fn moe_evict_reclaimable(&self) -> (usize, u64) {
-            self.moe_evict_reclaimable()
-        }
-
-        fn has_evicted_experts(&self) -> bool {
-            self.has_evicted_experts()
-        }
-
-        fn moe_evict_staging_bytes(&self) -> u64 {
-            self.moe_evict_staging_bytes()
+        fn compacted_expert_store(
+            &self,
+        ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
+            Raon1Device::compacted_expert_store(self)
         }
 
         fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {

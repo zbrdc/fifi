@@ -7,7 +7,10 @@ use crate::{
     EngError,
     family::{
         inkling2::cpu_forward::{route, sigmoid},
-        mem::HostFacts,
+        mem::{
+            HostFacts,
+            resource_cost::{RamTierBudget, plan_host_ram_tier, should_issue_predictive_prefetch},
+        },
         qwen::qwen36::tiered::guess::{LayerRouter, RecallMeter, RouterGuess},
     },
 };
@@ -131,17 +134,22 @@ pub(super) fn cold_stacks(
     Ok(stacks)
 }
 
+const PREDICT_WARMUP_SAMPLES: u64 = 32;
+
 #[derive(Default)]
 struct Stats {
     pending: Option<(usize, Vec<u16>)>,
     meter: RecallMeter,
     advice_bytes: u64,
+    throttled: u64,
     errors: u64,
 }
 
 pub(in crate::family::inkling2) struct RamExperts {
     predictive: BTreeMap<usize, Prediction>,
     stats: RefCell<Stats>,
+    break_even_precision: f64,
+    nvme_degraded: bool,
 }
 
 impl RamExperts {
@@ -152,48 +160,49 @@ impl RamExperts {
         eps: f32,
         limit: u64,
         host_reserve: u64,
-    ) -> Result<Option<Self>, EngError> {
+    ) -> Result<(Option<Self>, bool), EngError> {
         if limit == 0 {
-            return Ok(None);
+            return Ok((None, true));
         }
         let admission = match HostFacts::read("Inkling expert RAM", "Inkling") {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 eprintln!("Inkling expert RAM prefetch unavailable: {e:?}");
-                return Ok(None);
+                return Ok((None, true));
             }
         };
-        let cap = limit.min(admission.payload_spare().saturating_sub(host_reserve));
-        let experts = spec.n_routed_experts as usize;
-        let hidden = spec.hidden_size as usize;
-        let k = spec.num_experts_per_tok as usize;
+        let estimator = cuda.resolved_cost_estimator();
         let stacks = cold_stacks(weights, cuda, spec)?;
-        let total: u64 = stacks.iter().map(Stack::bytes).sum();
-        // Leave space for one speculative wave, including the decoded routers.
-        let metadata = 4 * (hidden * experts + hidden + experts) as u64 * stacks.len() as u64;
-        let wave = stacks
-            .iter()
-            .map(|s| s.bytes() / experts as u64 * k as u64)
-            .max()
-            .unwrap_or(0);
-        let mut warm_budget = if total <= cap {
-            cap
-        } else {
-            cap.saturating_sub(metadata.saturating_add(wave))
-        };
-        let window = cap.saturating_sub(warm_budget).saturating_sub(metadata);
-        let mut warmed = 0;
+        let stack_bytes: Vec<u64> = stacks.iter().map(Stack::bytes).collect();
+        let total: u64 = stack_bytes.iter().sum();
+        let hidden = spec.hidden_size as usize;
+        let plan = plan_host_ram_tier(
+            admission.payload_spare(),
+            &estimator,
+            &stack_bytes,
+            RamTierBudget {
+                limit,
+                host_reserve,
+                experts: spec.n_routed_experts as usize,
+                hidden,
+                top_k: spec.num_experts_per_tok as usize,
+            },
+        );
+        if plan.admitted_bytes > 0
+            && let Err(e) = admission.admit_payload(plan.admitted_bytes, "Inkling expert RAM")
+        {
+            eprintln!("Inkling expert RAM deferred by HostLedger admission: {e:?}");
+            return Ok((None, true));
+        }
+
+        let cold_nvme_backing = plan.has_cold_nvme_backing(stacks.len());
+        let predictive_map: BTreeMap<usize, usize> =
+            plan.predictive_counts.iter().copied().collect();
         let mut predictive = BTreeMap::new();
-        for stack in stacks {
-            if stack.bytes() <= warm_budget {
+        for (idx, stack) in stacks.into_iter().enumerate() {
+            if plan.warm_indices.contains(&idx) {
                 stack.warm(&weights.mapping);
-                warm_budget -= stack.bytes();
-                warmed += stack.bytes();
-            } else {
-                let count = k.min((window / (stack.bytes() / experts as u64)) as usize);
-                if count == 0 {
-                    continue;
-                }
+            } else if let Some(&count) = predictive_map.get(&idx) {
                 predictive.insert(
                     stack.layer,
                     Prediction::load(weights, stack, hidden, eps, count)?,
@@ -202,15 +211,17 @@ impl RamExperts {
         }
         eprintln!(
             "Inkling GGUF expert RAM {}",
-            serde_json::json!({
-                "admitted_bytes": cap, "non_gpu_expert_bytes": total, "warmed_bytes": warmed,
-                "predictive_layers": predictive.len(), "max_advice_bytes_per_visit": window
-            })
+            plan.summary_json(total, predictive.len(), estimator.hardware())
         );
-        Ok((!predictive.is_empty()).then(|| Self {
-            predictive,
-            stats: RefCell::default(),
-        }))
+        Ok((
+            (!predictive.is_empty()).then(|| Self {
+                predictive,
+                stats: RefCell::default(),
+                break_even_precision: plan.break_even_precision,
+                nvme_degraded: plan.nvme_degraded,
+            }),
+            cold_nvme_backing,
+        ))
     }
 
     pub(in crate::family::inkling2) fn predict(
@@ -233,14 +244,26 @@ impl RamExperts {
         let Ok(ids) = route(&scores, &target.bias, target.count) else {
             return;
         };
-        for expert in ids.iter().copied().filter(|&id| !cached(id)) {
-            for range in target.stack.ranges(expert) {
-                let len = range.len();
-                match mapping.prefetch(range) {
-                    Ok(()) => stats.advice_bytes += len as u64,
-                    Err(_) => stats.errors += 1,
+        let (hits, total) = stats.meter.counts();
+        if should_issue_predictive_prefetch(
+            stats.meter.samples(),
+            hits,
+            total,
+            PREDICT_WARMUP_SAMPLES,
+            self.break_even_precision,
+            self.nvme_degraded,
+        ) {
+            for expert in ids.iter().copied().filter(|&id| !cached(id)) {
+                for range in target.stack.ranges(expert) {
+                    let len = range.len();
+                    match mapping.prefetch(range) {
+                        Ok(()) => stats.advice_bytes += len as u64,
+                        Err(_) => stats.errors += 1,
+                    }
                 }
             }
+        } else {
+            stats.throttled += 1;
         }
         stats.pending = Some((layer, ids.into_iter().map(|id| id as u16).collect()));
     }
@@ -258,7 +281,9 @@ impl RamExperts {
                     "Inkling GGUF RAM predictions {}",
                     serde_json::json!({
                         "visits": stats.meter.samples(), "hits": hits, "selected": total,
-                        "advice_bytes": stats.advice_bytes, "advice_errors": stats.errors
+                        "advice_bytes": stats.advice_bytes, "throttled_predictions": stats.throttled,
+                        "advice_errors": stats.errors,
+                        "break_even_precision": (self.break_even_precision * 1000.0).round() / 1000.0,
                     })
                 );
             }
@@ -269,6 +294,7 @@ impl RamExperts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn predicted_expert_selects_only_its_two_gguf_ranges() {
         let stack = Stack {

@@ -621,6 +621,8 @@ impl GgufPlan {
             cuda: None,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             ram: None,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            cold_nvme_backing: true,
         };
         if std::env::var("FIFI_INKLING_GGUF_CACHE_HOST_WEIGHTS").as_deref() == Ok("1") {
             let (tensors, bytes) = host_cache::populate(&mut weights)?;
@@ -639,6 +641,8 @@ pub(super) struct GgufTextWeights {
     cuda: Option<GgufCuda>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     ram: Option<ram::RamExperts>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    cold_nvme_backing: bool,
 }
 
 impl GgufTextWeights {
@@ -771,7 +775,7 @@ impl GgufTextWeights {
                 .collect();
             cuda.enable_cache(layout, spec, budget)?;
         }
-        self.ram =
+        (self.ram, self.cold_nvme_backing) =
             ram::RamExperts::plan(self, &cuda, spec, eps, ram_limit.unwrap_or(0), host_reserve)?;
         self.cuda = Some(cuda);
         Ok(())
