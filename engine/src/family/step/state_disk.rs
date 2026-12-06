@@ -4393,22 +4393,27 @@ mod tests {
             quota_bytes: Some(256 << 20),
         };
         let open_tier = || {
-            open_serial_disk_tier_framed_row_major(
-                "mock streaming",
-                "mock_streaming",
-                "mock.metal",
-                "metal.apple-silicon",
-                Some(&kv_cfg),
-                true,
-                "a".repeat(64),
-                &text_id,
-                &shape,
-                4_096,
-                &PositionEncoding::Relative,
-                64,
-                "metal;kv=int8;prefill=64".to_owned(),
-                frame_rows,
-                false,
+            crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || {
+                    open_serial_disk_tier_framed_row_major(
+                        "mock streaming",
+                        "mock_streaming",
+                        "mock.metal",
+                        "metal.apple-silicon",
+                        Some(&kv_cfg),
+                        true,
+                        "a".repeat(64),
+                        &text_id,
+                        &shape,
+                        4_096,
+                        &PositionEncoding::Relative,
+                        64,
+                        "metal;kv=int8;prefill=64".to_owned(),
+                        frame_rows,
+                        false,
+                    )
+                },
             )
             .expect("open tier")
             .expect("tier active")
