@@ -2,7 +2,8 @@
 //!
 //! Routes: `GET /health`, `GET /ready`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`,
 //! `POST /v1/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, and the server
-//! extensions `POST /v1/token/encode`, `POST /v1/token/decode`, `POST /v1/apply-template`, and
+//! extensions `POST /v1/token/encode`, `POST /v1/token/decode`, `POST /v1/apply-template`,
+//! `POST /v1/spell-check`, and
 //! `GET /v1/recent-requests` (the GUI's live speed panel) and `GET /v1/sampler-trace` (one
 //! reply's armed sampler-trace packet; see `sampler_trace.rs`) and `GET /v1/route-trace` (the
 //! engine-wide routing stage ring; see `route_trace.rs`). The extensions are part of the
@@ -21,7 +22,7 @@ use super::responses::responses;
 use super::route_trace::get_route_trace;
 use super::sampler_trace::get_sampler_trace;
 use super::state::AppState;
-use super::tokenize::{apply_template, decode, encode};
+use super::tokenize::{apply_template, decode, encode, spell_check};
 use super::wire::{ModelList, state_name};
 use axum::Json;
 use axum::Router;
@@ -50,6 +51,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/v1/token/encode", post(encode))
         .route("/v1/token/decode", post(decode))
         .route("/v1/apply-template", post(apply_template))
+        .route("/v1/spell-check", post(spell_check))
         .route(
             "/v1/engines",
             get(super::engines::list).post(super::engines::add),

@@ -1,5 +1,5 @@
-//! The tokenizer routes: `POST /v1/token/encode`, `POST /v1/token/decode`, and
-//! `POST /v1/apply-template`.
+//! The tokenizer routes: `POST /v1/token/encode`, `POST /v1/token/decode`,
+//! `POST /v1/apply-template`, and the spell-check report `POST /v1/spell-check`.
 //!
 //! They answer from the tokenizer bundle of the resolved engine and queue no job, so they work in
 //! every engine state, as `count_tokens` does, and each served request writes one request-log
@@ -13,7 +13,8 @@ use super::reqlog::{RequestLog, default_clock};
 use super::state::{AppState, EngineEntry};
 use super::validate::{check_constrained_output, json_object, thinking};
 use crate::EngError;
-use crate::tokenizer::{PromptMessage, ThinkingControl, ToolSpec};
+use crate::text::spellcheck::{ScanLimits, Truncation};
+use crate::tokenizer::{PromptMessage, Role, ThinkingControl, ToolSpec};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -188,6 +189,90 @@ pub(crate) async fn apply_template(
     Ok(Json(json!({"prompt": prompt})))
 }
 
+/// `POST /v1/spell-check`: the suspected misspellings of `text`, or of the user-role
+/// content of `messages`, each with the engine's nearest words. The engine never changes a
+/// prompt; the route only reports, so a client can show the list to the user or ask the
+/// model for a fix. An engine whose entry carries no `spell_check` dictionary gets 400.
+///
+/// One request is served under one set of bounds ([`ScanLimits::request`]): the suggestion
+/// searches, the issues and the bytes examined are shared by every message of the request, and
+/// the reply says which bound stopped it. The work runs off the async threads, and at most
+/// `SPELL_CHECK_SLOTS` requests run at once, so a burst cannot crowd out inference.
+pub(crate) async fn spell_check(
+    State(state): State<Arc<AppState>>,
+    body: Body,
+) -> Result<Json<Value>, ServerError> {
+    let object = json_object(&read_body(body).await?)?;
+    let source = encode_source(&object)?;
+    // `suggestions: false` reports detection only: a lookup per word, where a suggestion
+    // search costs milliseconds per unknown word.
+    let want_suggestions = match object.get("suggestions") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(bad("suggestions must be a boolean")),
+    };
+    let entry = entry_of(&state, &object)?;
+    let Some(checker) = entry.spell_check.clone() else {
+        return Err(bad(format!(
+            "engine {} has no spell_check dictionary",
+            entry.id
+        )));
+    };
+    // Provenance without the server's layout: the word list's file name and the digest of the
+    // bytes that produced every suggestion below.
+    let dictionary = checker.name().to_string();
+    let dictionary_sha256 = checker.sha256_hex();
+    let Some(_slot) = state.spell_check_slot() else {
+        return Err(ServerError::Overloaded(
+            "every spell-check slot is busy; retry".to_string(),
+        ));
+    };
+    let report = blocking(move || {
+        let mut scanner = checker.scan(ScanLimits::request(), want_suggestions);
+        match source {
+            Source::Text(text) => scanner.scan(None, &text),
+            // Only what the user wrote: system, developer, assistant and tool content is the
+            // operator's or the model's, never flagged. With `messages`, `index` is the
+            // message's position and the offsets are into that message's content.
+            Source::Chat(chat) => {
+                for (index, message) in chat.messages.iter().enumerate() {
+                    if scanner.is_truncated() {
+                        break;
+                    }
+                    if !matches!(message.role, Role::User) {
+                        continue;
+                    }
+                    if let Some(content) = message.content.as_deref() {
+                        scanner.scan(Some(index), content);
+                    }
+                }
+            }
+        }
+        Ok(scanner.finish())
+    })
+    .await?;
+    let truncation = report.truncation.map(|reason| match reason {
+        Truncation::IssueLimit => json!({
+            "reason": "issue_limit",
+            "limit": ScanLimits::request().max_issues,
+        }),
+        Truncation::ByteLimit => json!({
+            "reason": "byte_limit",
+            "limit": ScanLimits::request().max_bytes,
+        }),
+    });
+    let count = report.issues.len();
+    log_served(&state, &entry, 0, "/v1/spell-check");
+    Ok(Json(json!({
+        "dictionary": dictionary,
+        "dictionary_sha256": dictionary_sha256,
+        "count": count,
+        "truncated": truncation.is_some(),
+        "truncation": truncation,
+        "issues": report.issues,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::sched::worker::{Engine, EngineState};
@@ -198,6 +283,7 @@ mod tests {
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
     const PROMPT_OF_HI: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
@@ -256,7 +342,12 @@ mod tests {
         let engine = testkit::engine(Vec::new());
         let app = app(&engine);
         let cap = 16 * 1024 * 1024;
-        for uri in ["/v1/token/encode", "/v1/token/decode", "/v1/apply-template"] {
+        for uri in [
+            "/v1/token/encode",
+            "/v1/token/decode",
+            "/v1/apply-template",
+            "/v1/spell-check",
+        ] {
             let head = r#"{"model":"model-a","pad":""#;
             let tail = r#""}"#;
             let fill = "x".repeat(cap - head.len() - tail.len() + 1);
@@ -714,5 +805,365 @@ mod tests {
         )
         .await;
         assert_eq!(chat_bad, StatusCode::BAD_REQUEST, "{chat_reply}");
+    }
+
+    /// A router whose one engine carries a spell-check dictionary
+    /// (`hello`, `world`, `the`, `receive`; no `.aff`), its state, and the provenance the
+    /// response must echo: the word list's file name and the digest of its bytes.
+    fn spelled_app(engine: &Engine) -> (Router, Arc<AppState>, Value) {
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", engine, 4_096);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = "4\nhello\nworld\nthe\nreceive\n";
+        std::fs::write(dir.path().join("test.dic"), dic).expect("write dic");
+        entry.spell_check =
+            Some(crate::text::spellcheck::shared(&dir.path().join("test.dic")).expect("load"));
+        let provenance = json!({
+            "dictionary": "test.dic",
+            "dictionary_sha256": format!("{:x}", Sha256::digest(dic)),
+        });
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        (router(Arc::clone(&state)), state, provenance)
+    }
+
+    #[tokio::test]
+    async fn spell_check_reports_the_unknown_words_of_a_text_with_suggestions() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, provenance) = spelled_app(&engine);
+        let body = json!({"model": "model-a", "text": "I recieve it, the wrold."});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let mut expected = provenance;
+        expected["count"] = json!(2);
+        expected["truncated"] = json!(false);
+        expected["truncation"] = Value::Null;
+        expected["issues"] = json!([
+            {"index": null, "start": 2, "end": 9, "word": "recieve", "suggestions": ["receive"]},
+            {"index": null, "start": 18, "end": 23, "word": "wrold", "suggestions": ["world"]},
+        ]);
+        assert_eq!(
+            reply, expected,
+            "byte offsets into the text, `index` null, known words absent, provenance echoed"
+        );
+        assert_schema("SpellCheckResponse", &reply);
+    }
+
+    #[tokio::test]
+    async fn spell_check_reports_only_user_messages_by_index() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, provenance) = spelled_app(&engine);
+        let body = json!({"model": "model-a", "messages": [
+            {"role": "system", "content": "wrold"},
+            {"role": "user", "content": "hello wrold"},
+            {"role": "assistant", "content": "wrold"},
+        ]});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["count"], 1);
+        assert_eq!(reply["dictionary"], provenance["dictionary"]);
+        assert_eq!(reply["dictionary_sha256"], provenance["dictionary_sha256"]);
+        assert_eq!(
+            reply["issues"],
+            json!([
+                {"index": 1, "start": 6, "end": 11, "word": "wrold", "suggestions": ["world"]},
+            ]),
+            "offsets are into the message's content; other roles are never flagged"
+        );
+        assert_schema("SpellCheckResponse", &reply);
+        // The text-or-messages rule of the token routes applies here too.
+        let both = json!({"model": "model-a", "text": "wrold", "messages": hi()});
+        let (status, reply) = post(&app, "/v1/spell-check", &both).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("cannot both be set")
+        );
+    }
+
+    #[tokio::test]
+    async fn spell_check_reports_detection_only_on_request() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        let mut body = json!({"model": "model-a", "text": "I recieve it, the wrold."});
+        body["suggestions"] = json!(false);
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["count"], 2);
+        assert_eq!(reply["issues"][0]["word"], "recieve");
+        assert_eq!(reply["issues"][0]["suggestions"], json!([]));
+        assert_eq!(reply["issues"][1]["suggestions"], json!([]));
+        assert_schema("SpellCheckResponse", &reply);
+        body["suggestions"] = json!("no");
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("suggestions must be a boolean")
+        );
+    }
+
+    #[tokio::test]
+    async fn spell_check_refuses_an_engine_without_a_dictionary() {
+        let engine = testkit::engine(Vec::new());
+        let app = app(&engine);
+        let body = json!({"model": "model-a", "text": "hello wrold"});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(error_code(&reply), "bad_request");
+        let message = reply["error"]["message"].as_str().expect("message");
+        assert!(message.contains("spell_check"), "{message}");
+        // The same engine's token routes are untouched by the missing dictionary.
+        let (status, reply) = post(&app, "/v1/token/encode", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["length"], 11, "hello wrold encodes as sent");
+    }
+
+    /// One suggestion budget for the whole request: eight user turns of forty unknown words
+    /// report 320 issues and pay for 32 searches, not 32 per turn.
+    #[tokio::test]
+    async fn spell_check_shares_one_suggestion_budget_across_messages() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        // 320 distinct unknown words across eight user turns: every turn would fit a budget of
+        // its own, so a per-message budget would search all of them.
+        let letters = b"abcdefghijklmnopqrstuvwxyz";
+        let mut messages = Vec::new();
+        let mut index = 0;
+        for _ in 0..8 {
+            let mut content = String::new();
+            for _ in 0..40 {
+                let first = letters[index / 26 % 26] as char;
+                let second = letters[index % 26] as char;
+                content.push_str(&format!("wrold{first}{second} "));
+                index += 1;
+            }
+            messages.push(json!({"role": "user", "content": content}));
+            messages.push(json!({"role": "assistant", "content": "ok"}));
+        }
+        let body = json!({"model": "model-a", "messages": messages});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let issues = reply["issues"].as_array().expect("issues");
+        assert_eq!(issues.len(), 320);
+        let suggested = issues
+            .iter()
+            .filter(|issue| !issue["suggestions"].as_array().expect("list").is_empty())
+            .count();
+        assert!(suggested <= 32, "{suggested} issues carry a suggestion");
+        assert!(
+            issues[32..]
+                .iter()
+                .all(|issue| issue["suggestions"] == json!([])),
+            "past the request's budget no issue carries a suggestion, in any message"
+        );
+        assert_eq!(reply["truncated"], json!(false));
+    }
+
+    /// A word searched once in a request keeps its suggestions for every later occurrence,
+    /// without another search: one distinct word repeated eighty times is searched once.
+    #[tokio::test]
+    async fn spell_check_memoizes_suggestions_within_one_request() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        let body = json!({"model": "model-a", "text": "wrold ".repeat(80)});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let issues = reply["issues"].as_array().expect("issues");
+        assert_eq!(issues.len(), 80);
+        assert!(
+            issues
+                .iter()
+                .all(|issue| issue["suggestions"] == json!(["world"])),
+            "every occurrence carries the one searched result"
+        );
+    }
+
+    /// The issue bound: a text with more unknown words than the bound reports the bound and
+    /// says which bound stopped it.
+    #[tokio::test]
+    async fn spell_check_bounds_the_issues_and_says_so() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        let limit = crate::text::spellcheck::DEFAULT_MAX_ISSUES;
+        let body = json!({"model": "model-a", "text": "wrold ".repeat(limit + 500)});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["count"], json!(limit));
+        assert_eq!(reply["issues"].as_array().expect("issues").len(), limit);
+        assert_eq!(reply["truncated"], json!(true));
+        assert_eq!(
+            reply["truncation"],
+            json!({"reason": "issue_limit", "limit": limit})
+        );
+        assert_schema("SpellCheckResponse", &reply);
+    }
+
+    /// The byte bound: a text longer than the bound is examined up to the bound and says so.
+    #[tokio::test]
+    async fn spell_check_bounds_the_bytes_it_examines() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        let limit = crate::text::spellcheck::DEFAULT_MAX_BYTES;
+        // Known words, so the issue bound is not what stops the scan: the typo sits past the
+        // byte bound and is never reached.
+        let text = format!("{}wrold", "hello ".repeat(limit / 6 + 1_000));
+        let body = json!({"model": "model-a", "text": text, "suggestions": false});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["truncated"], json!(true));
+        assert_eq!(
+            reply["truncation"],
+            json!({"reason": "byte_limit", "limit": limit})
+        );
+        assert_eq!(reply["issues"], json!([]), "the typo is past the bound");
+        assert_schema("SpellCheckResponse", &reply);
+        // A text inside the bound is scanned to its end.
+        let body = json!({"model": "model-a", "text": "hello wrold", "suggestions": false});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["truncated"], json!(false));
+        assert_eq!(reply["truncation"], Value::Null);
+        assert_eq!(reply["count"], json!(1));
+    }
+
+    /// A body at the 16 MiB cap of unknown words answers within the bounds instead of building
+    /// an issue per word: the reply stays small and says it was truncated.
+    #[tokio::test]
+    async fn spell_check_bounds_a_body_at_the_size_cap() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        // Just under the 16 MiB body cap the route shares with the token routes.
+        let text = "wrold ".repeat(16 * 1024 * 1024 / 6 - 100);
+        let body = json!({"model": "model-a", "text": text, "suggestions": false});
+        let started = std::time::Instant::now();
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["truncated"], json!(true));
+        let issues = reply["issues"].as_array().expect("issues");
+        assert!(issues.len() <= crate::text::spellcheck::DEFAULT_MAX_ISSUES);
+        let serialized = serde_json::to_string(&reply).expect("json");
+        assert!(
+            serialized.len() < 512 * 1024,
+            "the reply is {} bytes",
+            serialized.len()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The concurrency bound: with every slot held, a request is refused rather than queued
+    /// behind inference.
+    #[tokio::test]
+    async fn spell_check_refuses_when_every_slot_is_busy() {
+        let engine = testkit::engine(Vec::new());
+        let (app, state, _provenance) = spelled_app(&engine);
+        let _first = state.spell_check_slot().expect("a free slot");
+        let _second = state.spell_check_slot().expect("a free slot");
+        assert!(
+            state.spell_check_slot().is_none(),
+            "the slots are bounded at two"
+        );
+        let body = json!({"model": "model-a", "text": "hello wrold"});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        assert_eq!(error_code(&reply), "overloaded");
+        // The token routes keep answering: the refusal is the route's own bound.
+        let (status, _reply) = post(&app, "/v1/token/encode", &body).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The reply names the word list by file name and digest, never by the directory it sits in.
+    #[tokio::test]
+    async fn spell_check_never_returns_the_dictionary_path() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        let body = json!({"model": "model-a", "text": "hello wrold"});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let dictionary = reply["dictionary"].as_str().expect("dictionary");
+        assert_eq!(dictionary, "test.dic");
+        assert!(!dictionary.contains('/'), "{dictionary}");
+        let serialized = serde_json::to_string(&reply).expect("json");
+        assert!(
+            !serialized.contains(std::env::temp_dir().to_string_lossy().as_ref()),
+            "no server path in the reply: {serialized}"
+        );
+        assert_eq!(
+            reply["dictionary_sha256"].as_str().expect("digest").len(),
+            64
+        );
+    }
+
+    /// Short typos, Markdown emphasis and possessives are prose; code, paths and identifiers
+    /// stay out.
+    #[tokio::test]
+    async fn spell_check_reports_short_typos_emphasis_and_possessives() {
+        let engine = testkit::engine(Vec::new());
+        let (app, _state, _provenance) = spelled_app(&engine);
+        let body = json!({"model": "model-a", "text": "teh *wrold* the wrold's `wrold` wrold.rs"});
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let words: Vec<&str> = reply["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .map(|issue| issue["word"].as_str().expect("word"))
+            .collect();
+        assert_eq!(
+            words,
+            vec!["teh", "wrold", "wrold's"],
+            "the short typo, the emphasized word and the possessive are prose; the code span              and the file name are not"
+        );
+        assert_eq!(reply["issues"][2]["suggestions"], json!(["world's"]));
+    }
+
+    /// The real `en_US` word list through the route, when the host has one.
+    #[tokio::test]
+    async fn spell_check_serves_the_real_dictionary_end_to_end() {
+        let path = std::path::Path::new("/usr/share/hunspell/en_US.dic");
+        if !path.exists() {
+            println!("no /usr/share/hunspell/en_US.dic on this host; skipped");
+            return;
+        }
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        entry.spell_check = Some(crate::text::spellcheck::shared(path).expect("load en_US"));
+        let app = router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])));
+        let body = json!({
+            "model": "model-a",
+            "text": "The wrold is recieved, and numpy is not in the dictionary.",
+        });
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["dictionary"], json!("en_US.dic"));
+        let issues = reply["issues"].as_array().expect("issues");
+        let words: Vec<&str> = issues
+            .iter()
+            .map(|issue| issue["word"].as_str().expect("word"))
+            .collect();
+        assert!(words.contains(&"wrold"), "{words:?}");
+        assert!(words.contains(&"recieved"), "{words:?}");
+        assert!(!words.contains(&"world"), "{words:?}");
+        assert!(!words.contains(&"dictionary"), "{words:?}");
+        let first = issues
+            .iter()
+            .find(|issue| issue["word"] == json!("wrold"))
+            .expect("wrold");
+        assert!(
+            first["suggestions"]
+                .as_array()
+                .expect("list")
+                .contains(&json!("world")),
+            "{first}"
+        );
+        assert_schema("SpellCheckResponse", &reply);
     }
 }

@@ -209,6 +209,7 @@ fn entry_with(
         effective,
         model_dir: std::path::PathBuf::new(),
         family: "fake".to_string(),
+        spell_check: None,
     }
 }
 

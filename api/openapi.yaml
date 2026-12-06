@@ -2025,6 +2025,123 @@ components:
         length:
           type: integer
           description: The count of the ids.
+    SpellCheckRequest:
+      type: object
+      description: >-
+        Server extension. Either text or messages, not both: a request
+        that sets both, or neither, gets 400. With messages, the fields and
+        checks of the chat path apply, and only user-role content is checked.
+      properties:
+        model:
+          type: string
+          description: A model name from GET /v1/models, as on the chat path.
+        x-engine:
+          type: string
+          description: >-
+            Server extension. The id of the engine to use. It overrides model,
+            and an unknown id gets 404.
+        x-session:
+          type: string
+          description: >-
+            Server extension. A named session binds to the engine that serves
+            its first request and returns to it afterwards.
+        text:
+          type: string
+          description: The text checked as written.
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+          description: The chat messages whose user-role content is checked.
+        suggestions:
+          type: boolean
+          default: true
+          description: >-
+            False reports detection only, a dictionary lookup per word. True
+            (the default) runs the suggestion search for at most 32 distinct
+            words in the request, shared by every message; later issues carry
+            no suggestions. The search costs milliseconds per unknown word, so
+            a long text with many unknown words is faster with false.
+    SpellCheckResponse:
+      type: object
+      required: [dictionary, dictionary_sha256, count, truncated, truncation, issues]
+      properties:
+        dictionary:
+          type: string
+          description: >-
+            The file name of the word list the engine's spell_check key named,
+            as loaded. The directory it sits in is never returned.
+        dictionary_sha256:
+          type: string
+          description: >-
+            The SHA-256 of the loaded word list bytes followed by the affix
+            bytes, as 64 lowercase hex digits: the identity of the dictionary
+            that produced every suggestion below.
+        count:
+          type: integer
+          description: The number of issues returned.
+        truncated:
+          type: boolean
+          description: >-
+            True when a bound stopped the scan before the text ended, so the
+            text may hold more issues than are returned.
+        truncation:
+          type: [object, "null"]
+          description: The bound that stopped the scan, or null when none did.
+          properties:
+            reason:
+              type: string
+              enum: [issue_limit, byte_limit]
+              description: >-
+                issue_limit: the request reached its issue bound. byte_limit:
+                the request reached its bound of bytes examined.
+            limit:
+              type: integer
+              description: The value of the bound that was reached.
+        issues:
+          type: array
+          description: >-
+            The unknown words under the engine's spell check policy, in text
+            order. Empty for an engine that knows every word of the text.
+          items:
+            type: object
+            required: [index, start, end, word, suggestions]
+            properties:
+              index:
+                type: [integer, "null"]
+                description: >-
+                  The position of the message whose content holds the word
+                  with messages; null with text.
+              start:
+                type: integer
+                description: The byte offset of the word's first byte in the text or message content.
+              end:
+                type: integer
+                description: The byte offset just past the word.
+              word:
+                type: string
+                description: The word as written.
+              suggestions:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  The dictionary's nearest words, best first, at most three;
+                  empty when none is near, when the request's search budget is
+                  spent, or when the request asked for detection only. A word
+                  searched once in a request keeps its suggestions for every
+                  later occurrence. The engine applies none of them.
+            description: >-
+              A word the dictionary does not know, under the engine's policy:
+              a run of at least three letters and at most 64 characters,
+              lowercase or with one leading capital, between whitespace,
+              prose quotes, brackets or Markdown emphasis and punctuation,
+              outside code blocks and inline code, and outside any token that
+              holds a path, a domain, a file name or a URL. Acronyms,
+              CamelCase, identifiers, elisions and names with a one-letter
+              prefix are never issues. The engine changes no prompt: this list
+              is the whole effect of the route.
     DecodeRequest:
       type: object
       required: [tokens]
@@ -3244,6 +3361,55 @@ paths:
           $ref: "#/components/responses/CheckpointFailure"
         "500":
           $ref: "#/components/responses/BackendFailure"
+  /v1/spell-check:
+    post:
+      operationId: spellCheck
+      summary: Report suspected misspellings (server extension)
+      description: |-
+        Server extension. The unknown words of a text, or of the
+        user-role content of chat messages, each with the engine's nearest
+        words. The engine never changes a prompt: this route reports, and
+        the client decides whether to show the list to the user or to ask
+        the model for a context-aware fix. The route queues no engine job:
+        it answers while an engine loads and after one failed. An engine
+        whose entry sets no spell_check dictionary gets 400.
+
+        One request is served under one set of bounds, shared by every
+        message: at most 32 suggestion searches, at most 1000 issues and at
+        most 1 MiB of text examined. A request that reaches a bound answers
+        with truncated true and the bound it reached. At most two requests
+        run at once, so the route's work cannot crowd out inference; a
+        request that finds no slot gets 503.
+
+        Each served request writes one line to the request log with no
+        finish reason or timings and with prompt_tokens 0, as apply-template
+        does; the request log never shows prompt text.
+      requestBody:
+        description: >-
+          The body may be at most 16 MiB. A larger body gets
+          400 bad_request.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpellCheckRequest"
+      responses:
+        "200":
+          description: The suspected misspellings, in text order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpellCheckResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/BackendFailure"
+        "503":
+          $ref: "#/components/responses/Overloaded"
   /v1/sampler-trace:
     get:
       operationId: getSamplerTrace

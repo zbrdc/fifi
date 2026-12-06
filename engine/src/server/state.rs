@@ -23,6 +23,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The most server events the monitor's ring holds.
 const EVENT_CAP: usize = 512;
 
+/// The spell-check requests served at once. The route's work runs on the blocking pool
+/// beside inference, so the count is bounded and a request that finds no slot is refused.
+const SPELL_CHECK_SLOTS: usize = 2;
+
 /// One server event line for `GET /v1/logs`.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct EventLine {
@@ -69,6 +73,10 @@ pub(crate) struct EngineEntry {
     pub(crate) model_dir: std::path::PathBuf,
     /// The family name the engine was started as.
     pub(crate) family: String,
+    /// The spell-check dictionary this engine reports through, shared with every engine
+    /// that names the same word list; `None` when the entry sets no `spell_check` key or
+    /// the dictionary could not be loaded. The tokenizer never reads it.
+    pub(crate) spell_check: Option<Arc<crate::text::spellcheck::SpellChecker>>,
 }
 
 impl EngineEntry {
@@ -157,6 +165,8 @@ pub(crate) struct AppState {
     nvml: std::sync::OnceLock<Arc<super::nvml::NvmlSampler>>,
     /// Opt-in single-GPU dynamic model residency manager (`residency` config block).
     residency: Option<Arc<super::residency::ResidencyManager>>,
+    /// The spell-check requests served at once; see `SPELL_CHECK_SLOTS`.
+    spell_check_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// How long a GPU telemetry snapshot stays fresh.
@@ -256,6 +266,7 @@ impl AppState {
             serving_counters: Arc::new(super::nvml::ServingTokenCounters::new()),
             nvml: std::sync::OnceLock::new(),
             residency: None,
+            spell_check_slots: Arc::new(tokio::sync::Semaphore::new(SPELL_CHECK_SLOTS)),
         }
     }
 
@@ -269,6 +280,12 @@ impl AppState {
 
     pub(crate) fn residency(&self) -> Option<&Arc<super::residency::ResidencyManager>> {
         self.residency.as_ref()
+    }
+
+    /// A permit for one spell-check request, or `None` when every slot is taken. The
+    /// permit is held for the whole scan and released when the request ends.
+    pub(crate) fn spell_check_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.spell_check_slots).try_acquire_owned().ok()
     }
 
     /// Builder: adds per-tenant API keys while keeping the primary API key.

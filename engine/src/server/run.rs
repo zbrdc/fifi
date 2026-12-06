@@ -318,6 +318,33 @@ fn apply_replay_overrides(
     }
 }
 
+/// The spell-check dictionary `POST /v1/spell-check` reports through for this entry, or `None`
+/// when the entry names none. A dictionary that cannot load is an auxiliary failure: the engine
+/// starts without it, the route answers 400, and the reason is on stderr. Inference is never
+/// withheld over a word list.
+fn resolve_spell_check(
+    id: &str,
+    config: &EngineConfig,
+) -> Option<Arc<crate::text::spellcheck::SpellChecker>> {
+    let dictionary = config.spell_check.as_deref()?;
+    match crate::text::spellcheck::shared(dictionary) {
+        Ok(checker) => {
+            eprintln!(
+                "engine {id}: spell check on (dictionary {}; POST /v1/spell-check reports, prompts are never changed)",
+                checker.name()
+            );
+            Some(checker)
+        }
+        Err(error) => {
+            eprintln!(
+                "engine {id}: spell check off (POST /v1/spell-check answers 400): {}",
+                describe(&error)
+            );
+            None
+        }
+    }
+}
+
 /// Renders engine loading stages on stderr while any engine is still
 /// loading: one line per real stage transition (the family's own start
 /// code announces them; nothing is invented here), then one ready line
@@ -545,7 +572,7 @@ pub(crate) fn start_one(
         engine,
         mut bundle,
         context_limit,
-        effective,
+        mut effective,
     } = {
         // From the first admission of this load to the starter's return, its host promise is
         // visible to the other enginesrv processes (family/mem/host_ledger.rs).
@@ -590,6 +617,7 @@ pub(crate) fn start_one(
     // The env rollback (ENGINESRV_THINK_REPLAY=0) resolved inside
     // the template already wins over anything set here.
     apply_replay_overrides(&config.id, &mut bundle, config)?;
+    let spell_check = resolve_spell_check(&config.id, config);
     // The label comes from the loader result, not from a second `exists` call, so the file
     // cannot change between the read and the log line.
     eprintln!(
@@ -607,6 +635,20 @@ pub(crate) fn start_one(
             if prefix_reuse { "on" } else { "off" }
         );
     }
+    // The capability as the engine actually started with it, for `GET /v1/system`: the word
+    // list's file name, never its directory.
+    effective.push(crate::capability::effective::EffectiveSetting {
+        key: "spell_check",
+        value: spell_check
+            .as_ref()
+            .map(|checker| checker.name().to_string())
+            .unwrap_or_else(|| "off".to_string()),
+        origin: if config.spell_check.is_some() {
+            crate::capability::effective::Origin::ConfigFile
+        } else {
+            crate::capability::effective::Origin::Default
+        },
+    });
     let entry = EngineEntry {
         id: config.id.clone(),
         model: config.model_name(),
@@ -619,6 +661,7 @@ pub(crate) fn start_one(
         effective,
         model_dir: config.model_dir.clone(),
         family: config.family.clone(),
+        spell_check,
     };
     Ok((engine, entry))
 }
@@ -1409,6 +1452,7 @@ mod tests {
             family: "fake".to_string(),
             think_replay: None,
             notice_toolwrap: None,
+            spell_check: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,
@@ -1484,6 +1528,7 @@ mod tests {
             family: family.to_string(),
             think_replay: None,
             notice_toolwrap: None,
+            spell_check: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,

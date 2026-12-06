@@ -16,6 +16,7 @@ pub mod storage_guard;
 pub mod tensor;
 #[cfg(test)]
 mod test_paths;
+pub mod text;
 pub mod tokenizer;
 pub mod weights;
 

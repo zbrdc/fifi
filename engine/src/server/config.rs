@@ -222,6 +222,13 @@ pub(crate) struct EngineConfig {
     /// on; `false` renders demoted notices plain for this entry only.
     /// Like `think_replay`, the flag can only opt out: `true` is rejected.
     pub(crate) notice_toolwrap: Option<bool>,
+    /// Opt-in spell check reporting: the path of a Hunspell `.dic` word list, with
+    /// the `.aff` rules beside it (same stem) applied when present.
+    /// `POST /v1/spell-check` reports the unknown prose words of a text or of
+    /// USER-role message content with the dictionary's nearest words. The engine
+    /// never changes a prompt; whether to apply a suggestion is the client's
+    /// decision. Absent: the route refuses with 400.
+    pub(crate) spell_check: Option<PathBuf>,
     /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry
     /// only: `true` marks the prompt boundary so the engine can save and restore a prefix
     /// state, `false` serves every turn as a full prefill. Unset takes the file flag when
@@ -1173,6 +1180,31 @@ mod tests {
         assert!(
             message(load(&key("1"))).contains("expected a boolean"),
             "a number"
+        );
+    }
+
+    #[test]
+    fn spell_check_is_an_optional_dictionary_path_per_engine() {
+        let key = |value: &str| {
+            VALID.replace(
+                r#""family": "fake""#,
+                &format!(r#""family": "fake", "spell_check": {value}"#),
+            )
+        };
+        let engine = |text: &str| load(text).expect("valid").engines.remove(0);
+        assert_eq!(engine(VALID).spell_check, None, "absent by default: off");
+        assert_eq!(
+            engine(&key(r#""/usr/share/hunspell/en_US.dic""#)).spell_check,
+            Some(PathBuf::from("/usr/share/hunspell/en_US.dic"))
+        );
+        assert_eq!(
+            engine(&key("null")).spell_check,
+            None,
+            "null reads as unset"
+        );
+        assert!(
+            message(load(&key("true"))).contains("path string"),
+            "a boolean is not a path"
         );
     }
 

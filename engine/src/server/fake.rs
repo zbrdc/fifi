@@ -191,6 +191,7 @@ mod tests {
             family: "fake".to_string(),
             think_replay: None,
             notice_toolwrap: None,
+            spell_check: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,
