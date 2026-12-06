@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" width="920" height="448" role="img" aria-label="Eight requests at once, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)">
 <title>Eight requests at once, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)</title>
-<desc>Eight 2,000-token prompts sent at the same time.</desc>
+<desc>Eight 2,000-token prompts sent at the same time. The reply length is not recorded.</desc>
 <style>
   text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
   .title { font-size: 16.5px; font-weight: 700; fill: #0F172A; }
@@ -17,7 +17,7 @@
 </style>
 <rect x="0.5" y="0.5" width="919" height="447" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
 <text x="26" y="31" class="title">Eight requests at once, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)</text>
-<text x="26" y="49" class="subtitle">Eight 2,000-token prompts sent at the same time.</text>
+<text x="26" y="49" class="subtitle">Eight 2,000-token prompts sent at the same time. The reply length is not recorded.</text>
 <rect x="26.0" y="59.0" width="10" height="10" rx="2" fill="#0F766E"/><text x="41.0" y="68.0" class="legend">fifi</text><rect x="86.9" y="59.0" width="10" height="10" rx="2" fill="#64748B"/><text x="101.9" y="68.0" class="legend">llama.cpp</text>
 <rect x="20.0" y="84.0" width="430.0" height="330.0" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
 <text x="36.0" y="106.0" class="panel-title">Token speed</text>
@@ -66,5 +66,5 @@
 <text x="677.0" y="265.3" text-anchor="middle" class="value">1.64</text>
 <rect x="710.0" y="169.1" width="58.0" height="194.9" rx="3" fill="#64748B"/>
 <text x="739.0" y="163.1" text-anchor="middle" class="value">3.45</text>
-<text x="26" y="434" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · measured 2 December 2026 · figures: scripts/charts/measurements.json</text>
+<text x="26" y="434" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · reported 2 December 2026 · figures: scripts/charts/measurements.json</text>
 </svg>

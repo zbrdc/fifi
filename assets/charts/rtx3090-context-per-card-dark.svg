@@ -47,5 +47,5 @@
 <text x="799.7" y="282.5" class="value">262,144</text>
 <rect x="196.0" y="292.0" width="597.7" height="19.0" rx="3" fill="#60A5FA"/>
 <text x="799.7" y="305.5" class="value">262,144</text>
-<text x="26" y="390" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · measured 2 December 2026 · figures: scripts/charts/measurements.json</text>
+<text x="26" y="390" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · reported 2 December 2026 · figures: scripts/charts/measurements.json</text>
 </svg>

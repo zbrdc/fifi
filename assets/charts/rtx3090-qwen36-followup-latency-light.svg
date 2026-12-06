@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" width="920" height="448" role="img" aria-label="Time to the first token of a follow-up turn, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)">
 <title>Time to the first token of a follow-up turn, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)</title>
-<desc>The conversation of the stated length is already in the prompt. Lower is better. The vertical axis is logarithmic.</desc>
+<desc>Q4_K_M weights. The conversation of the stated length is already in the prompt. Lower is better. The vertical axis is logarithmic.</desc>
 <style>
   text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
   .title { font-size: 16.5px; font-weight: 700; fill: #0F172A; }
@@ -17,7 +17,7 @@
 </style>
 <rect x="0.5" y="0.5" width="919" height="447" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
 <text x="26" y="31" class="title">Time to the first token of a follow-up turn, Qwen3.6-35B-A3B on one RTX 3090 (24 GB)</text>
-<text x="26" y="49" class="subtitle">The conversation of the stated length is already in the prompt. Lower is better. The vertical axis is logarithmic.</text>
+<text x="26" y="49" class="subtitle">Q4_K_M weights. The conversation of the stated length is already in the prompt. Lower is better. The vertical axis is logarithmic.</text>
 <rect x="20.0" y="70.0" width="880.0" height="344.0" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
 <text x="36.0" y="92.0" class="panel-title">Seconds to the first token</text>
 <text x="36.0" y="108.0" class="panel-sub">x: conversation length - y: seconds (log scale) - series: where the conversation state comes from</text>
@@ -61,5 +61,5 @@
 <text x="722.0" y="261.8" text-anchor="middle" class="value">1.31</text>
 <text x="749.7" y="356.0" text-anchor="start" class="missing" style="fill:#64748B">not measured</text>
 <text x="801.0" y="343.0" text-anchor="start" class="missing" style="fill:#64748B">not measured</text>
-<text x="26" y="434" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · measured 2 December 2026 · figures: scripts/charts/measurements.json</text>
+<text x="26" y="434" class="footnote">RTX 3090 (24 GB) · Qwen3.6-35B-A3B · reported 2 December 2026 · figures: scripts/charts/measurements.json</text>
 </svg>

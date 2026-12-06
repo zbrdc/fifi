@@ -24,9 +24,11 @@ to start a model without a configuration file. See
 ## What fifi does
 
 - **Long context on one card.** The default 8-bit KV cache holds 256K tokens of Qwen3.6-35B-A3B on a 24 GB GPU with `UD-IQ4_XS` weights. With `Q4_K_M` weights it holds 237,778 tokens, and a 16-bit cache holds 126,524.
-- **Fast follow-up turns.** fifi saves the state of a conversation after each turn, in GPU memory, in host RAM, or on NVMe. The next turn restores that state instead of reading the prompt again.
+- **Follow-up turns from saved state.** fifi saves the state of a conversation after each turn, in GPU memory, in host RAM, or on NVMe. The next turn restores that state instead of reading the prompt again. See [how conversation reuse works](doc/explanation/prefix-reuse.md).
 - **Memory admission at startup.** fifi computes the memory a model needs before it loads weights. It refuses to start when the model does not fit, instead of swapping or failing later.
 - **Reproducible replies.** Concurrent greedy requests return the same tokens as the same request sent alone.
+
+The 8-bit KV cache, the Metal backend on an M4 Max and conversation reuse for Qwen3.6 on CUDA are on by default. Other conversation reuse is opt-in. Multi-GPU execution is experimental. [Current status](doc/explanation/status.md) lists the status of each capability: implemented, qualified, on by default or experimental.
 
 ## Models
 
@@ -48,8 +50,7 @@ E4B, Raon-1, Mellum 2.1, Flash-Next, and SenseNova-Loop) and
 
 ## Performance
 
-These figures come from `enginesrv` on 2 December 2026. Run-to-run variance
-on these hosts is about 4%.
+The project measured these figures with `enginesrv` on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so the figures are not independently verified from raw records. Run-to-run variance on these hosts is about 4%. Each row is one request at a time.
 
 | System | Model | Prompt speed | Token speed | Largest context |
 | --- | --- | ---: | ---: | ---: |
@@ -65,8 +66,7 @@ on these hosts is about 4%.
 </p>
 
 fifi reads a 4K prompt 45% faster than llama.cpp on the same card and weights,
-and a 32K prompt 21% faster. With 256K tokens of context, fifi still generates
-108.2 tokens per second.
+and a 32K prompt 21% faster. Each engine used its default KV cache format.
 
 A second turn in a 32K conversation starts in 0.05–0.13 s when fifi holds the
 state in RAM. It starts in 0.82 s when the state comes from NVMe. A cold prompt
@@ -77,9 +77,9 @@ charts, and the method.
 
 ## Limits
 
-- **Several requests at once.** fifi does not merge the matrix multiplications of concurrent requests. With eight requests, llama.cpp generates 231 tokens per second in total and fifi generates 131. fifi starts each reply sooner: 1.64 s against 3.45 s.
-- **Single turns on a Mac.** MLX-LM is faster on a single turn. It reads a 4K prompt at 1,661 tokens per second against 1,308, and it generates at 115.3 tokens per second against 76.7. It runs in-process with no HTTP server and uses about 20 GiB of memory. fifi uses 1.88–6.43 GiB.
-- **Apple Silicon.** fifi selects the native Metal backend on an M4 Max with at least 28 GiB of working memory. Smaller Macs use the MLX backend unless you set `FIFI_Q36_METAL=1`.
+- **Several requests at once.** fifi does not merge the matrix multiplications of concurrent requests. With eight 2,000-token prompts sent at once, llama.cpp generates 231 tokens per second in total and fifi generates 131. fifi starts each reply sooner: 1.64 s against 3.45 s.
+- **Single turns on a Mac.** MLX-LM is faster on a single turn. It loads its own 4-bit weights in a Python process with no HTTP server. It reads a 4K prompt at 1,661 tokens per second against 1,308 for fifi, and it generates at 115.3 against 76.7. MLX-LM uses about 20 GiB of memory. fifi uses 1.88–6.43 GiB.
+- **Apple Silicon.** fifi selects the native Metal backend by default on an M4 Max with at least 28 GiB of working memory. Smaller Macs use the MLX backend unless you set `FIFI_Q36_METAL=1`.
 - **Models.** fifi supports 12 model families. It does not run arbitrary Hugging Face `AutoModel` code. See the [model reference](doc/reference/models.md) for what runs.
 - **API.** `response_format` of `json_object` or `json_schema` and `tool_choice: "required"` return `400`. Nemotron 3.5 Super on CUDA accepts greedy decoding only. Multi-GPU execution is experimental.
 
