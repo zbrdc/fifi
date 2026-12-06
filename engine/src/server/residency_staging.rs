@@ -61,7 +61,12 @@ pub(crate) fn resolve_predictive_stage_os(
     {
         return parsed;
     }
-    crate::env_switch::eval_rollback_default_on("FIFI_RESIDENCY_PREDICTIVE_STAGE", Some(raw)).0
+    let (enabled, warning) =
+        crate::env_switch::eval_rollback_default_on("FIFI_RESIDENCY_PREDICTIVE_STAGE", Some(raw));
+    if let Some(msg) = warning {
+        eprintln!("residency: {msg}");
+    }
+    enabled
 }
 
 /// Operator override from `FIFI_RESIDENCY_PREDICTIVE_STAGE`, or `None` when unset.
@@ -432,12 +437,13 @@ pub(crate) fn apply_victim_page_cache_policy(
         };
     }
     let Ok(host) = HostFacts::read("the residency manager", "residency") else {
+        let files_advised = reclaim_model_file_page_cache(victim_dir);
         return VictimPageCacheReceipt {
-            action: "retained",
+            action: "reclaimed",
             reason: "host_facts_unavailable",
             advisory_only: true,
             cgroup_bounded: false,
-            files_advised: 0,
+            files_advised,
             victim_weight_bytes,
             target_weight_bytes,
             host_spare_bytes: None,
@@ -446,16 +452,8 @@ pub(crate) fn apply_victim_page_cache_policy(
     };
     let cgroup_room = host.cgroup_payload_room();
     let host_spare = host.payload_spare();
-    let disposition = if matches!(host.provenance(), Provenance::Bare(_)) {
-        PageCacheDisposition::Reclaim("unverified_cgroup_provenance")
-    } else {
-        decide_victim_page_cache(VictimPageCacheInput {
-            victim_weight_bytes,
-            target_weight_bytes: target_uncached_bytes,
-            cgroup_payload_room: cgroup_room,
-            host_spare,
-        })
-    };
+    let disposition =
+        decide_victim_page_cache_with_facts(&host, victim_weight_bytes, target_uncached_bytes);
     match disposition {
         PageCacheDisposition::Retain(reason) => VictimPageCacheReceipt {
             action: "retained",
@@ -728,9 +726,26 @@ impl Drop for ActiveStageJob {
     }
 }
 
-fn admit_host_predictive_staging(remaining_bytes: u64) -> Result<(), &'static str> {
-    let host = HostFacts::read("residency predictive stage", "residency")
-        .map_err(|_| "host_facts_unavailable")?;
+fn decide_victim_page_cache_with_facts(
+    host: &HostFacts,
+    victim_weight_bytes: u64,
+    target_uncached_bytes: u64,
+) -> PageCacheDisposition {
+    if matches!(host.provenance(), Provenance::Bare(_)) {
+        return PageCacheDisposition::Reclaim("unverified_cgroup_provenance");
+    }
+    decide_victim_page_cache(VictimPageCacheInput {
+        victim_weight_bytes,
+        target_weight_bytes: target_uncached_bytes,
+        cgroup_payload_room: host.cgroup_payload_room(),
+        host_spare: host.payload_spare(),
+    })
+}
+
+fn admit_predictive_staging_with_facts(
+    host: &HostFacts,
+    remaining_bytes: u64,
+) -> Result<(), &'static str> {
     if matches!(host.provenance(), Provenance::Bare(_)) {
         return Err("unverified_cgroup_provenance");
     }
@@ -740,6 +755,12 @@ fn admit_host_predictive_staging(remaining_bytes: u64) -> Result<(), &'static st
         host.payload_spare(),
         HOST_MARGIN_BYTES,
     )
+}
+
+fn admit_host_predictive_staging(remaining_bytes: u64) -> Result<(), &'static str> {
+    let host = HostFacts::read("residency predictive stage", "residency")
+        .map_err(|_| "host_facts_unavailable")?;
+    admit_predictive_staging_with_facts(&host, remaining_bytes)
 }
 
 fn warm_files_advisory(
@@ -799,6 +820,7 @@ fn warm_files_with_pressure_check(
         #[cfg(not(target_os = "linux"))]
         let _ = file_len;
 
+        #[cfg(target_os = "linux")]
         let mut file_offset = 0u64;
         let mut touched_this_file = false;
         loop {
@@ -809,11 +831,17 @@ fn warm_files_with_pressure_check(
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    touched_this_file = true;
+                    if !touched_this_file {
+                        touched_this_file = true;
+                        files_touched += 1;
+                    }
                     let n_u64 = n as u64;
                     bytes_warmed = bytes_warmed.saturating_add(n_u64);
                     since_check = since_check.saturating_add(n_u64);
-                    file_offset = file_offset.saturating_add(n_u64);
+                    #[cfg(target_os = "linux")]
+                    {
+                        file_offset = file_offset.saturating_add(n_u64);
+                    }
 
                     #[cfg(target_os = "linux")]
                     if file_offset < file_len && file_offset >= next_willneed_offset {
@@ -842,9 +870,6 @@ fn warm_files_with_pressure_check(
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
-        }
-        if touched_this_file {
-            files_touched += 1;
         }
     }
 
@@ -884,6 +909,7 @@ mod tests {
         assert_eq!(parse_switch_word(" true "), Some(true));
         assert_eq!(parse_switch_word("ON"), Some(true));
         assert_eq!(parse_switch_word("0"), Some(false));
+        assert_eq!(parse_switch_word("false"), Some(false));
         assert_eq!(parse_switch_word("off"), Some(false));
         assert_eq!(parse_switch_word("no"), Some(false));
         assert_eq!(parse_switch_word(""), None);
@@ -1215,8 +1241,28 @@ mod tests {
         );
         assert!(outcome.aborted_pressure, "{outcome:?}");
         assert!(!outcome.canceled_for_load);
+        assert_eq!(outcome.files_touched, 1);
         assert!(checks >= 2);
         assert!(outcome.bytes_warmed < len);
+
+        // Mid-file cancellation must also report `canceled_for_load` and `files_touched == 1`.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let canceled = warm_files_with_pressure_check(
+            vec![(dir.path().join("big.gguf"), len)],
+            len,
+            cancel_flag,
+            8 * 1024,
+            8 * 1024,
+            move |_| {
+                cancel_trigger.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(canceled.canceled_for_load, "{canceled:?}");
+        assert!(!canceled.aborted_pressure);
+        assert_eq!(canceled.files_touched, 1);
+        assert!(canceled.bytes_warmed > 0 && canceled.bytes_warmed < len);
 
         // Partially warm checkpoint (`uncached_target_bytes = 32 KiB < 64 KiB file_len`)
         // checks against remaining uncached bytes rather than full checkpoint size.
@@ -1230,7 +1276,25 @@ mod tests {
             |remaining| remaining <= uncached_half,
         );
         assert!(!partial.aborted_pressure, "{partial:?}");
+        assert_eq!(partial.files_touched, 1);
         assert_eq!(partial.bytes_warmed, len);
+    }
+
+    #[test]
+    fn provenance_bare_fails_closed_for_victim_reclaim_and_staging_admission() {
+        let meminfo = "MemTotal:       67108864 kB\nMemAvailable:   50331648 kB\n";
+        let refusal = crate::EngError::MemoryPlan("simulated cgroup v1 probe failure".into());
+        let bare = HostFacts::bare("test residency", "residency", &refusal, meminfo)
+            .expect("construct bare host facts");
+        assert!(matches!(bare.provenance(), Provenance::Bare(_)));
+        assert_eq!(
+            decide_victim_page_cache_with_facts(&bare, 16 * GIB, 16 * GIB),
+            PageCacheDisposition::Reclaim("unverified_cgroup_provenance")
+        );
+        assert_eq!(
+            admit_predictive_staging_with_facts(&bare, 16 * GIB),
+            Err("unverified_cgroup_provenance")
+        );
     }
 
     #[test]
@@ -1263,7 +1327,9 @@ mod tests {
         assert_eq!(receipt.victim_weight_bytes, 4096);
         assert_eq!(receipt.target_weight_bytes, 8192);
         assert!(
-            receipt.action == "retained" || receipt.reason == "unverified_cgroup_provenance",
+            receipt.action == "retained"
+                || receipt.reason == "unverified_cgroup_provenance"
+                || (!cfg!(target_os = "linux") && receipt.reason == "host_facts_unavailable"),
             "{receipt:?}"
         );
         if receipt.action == "retained" {

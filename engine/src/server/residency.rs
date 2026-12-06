@@ -509,13 +509,16 @@ impl ResidencyManager {
         }
         let target_dir = {
             let inner = self.inner.lock().unwrap_or_else(poison);
-            if inner.switching_target.as_deref() == Some(target_id) {
+            if inner.switching_target.is_some() {
                 return false;
             }
             let Some(slot) = inner.slots.iter().find(|s| s.spec.id == target_id) else {
                 return false;
             };
-            if matches!(slot.phase, SlotPhase::Resident(_) | SlotPhase::Loading) {
+            if matches!(
+                slot.phase,
+                SlotPhase::Resident(_) | SlotPhase::Loading | SlotPhase::Draining
+            ) {
                 return false;
             }
             slot.spec.model_dir.clone()
@@ -536,13 +539,16 @@ impl ResidencyManager {
         let job = ActiveStageJob::start(target_id.to_string(), target_dir, "in_process_prewarmed");
         let still_eligible = {
             let inner = self.inner.lock().unwrap_or_else(poison);
-            inner.switching_target.as_deref() != Some(target_id)
+            inner.switching_target.is_none()
                 && inner
                     .slots
                     .iter()
                     .find(|s| s.spec.id == target_id)
                     .is_some_and(|slot| {
-                        !matches!(slot.phase, SlotPhase::Resident(_) | SlotPhase::Loading)
+                        !matches!(
+                            slot.phase,
+                            SlotPhase::Resident(_) | SlotPhase::Loading | SlotPhase::Draining
+                        )
                     })
         };
         if !still_eligible {
@@ -2551,7 +2557,9 @@ httpd.serve_forever()
             stage_back.mode == "in_process_prewarmed"
                 || stage_back.mode == "skipped_already_warm"
                 || stage_back.mode == "skipped_pressure"
-                || stage_back.skip_reason == Some("unverified_cgroup_provenance"),
+                || stage_back.skip_reason == Some("unverified_cgroup_provenance")
+                || (!cfg!(target_os = "linux")
+                    && stage_back.skip_reason == Some("host_facts_unavailable")),
             "{stage_back:?}"
         );
         assert_eq!(summary2.wasted_stage_jobs, 0);
@@ -2607,18 +2615,38 @@ httpd.serve_forever()
         assert!(final_summary.wasted_stage_bytes >= 4096);
         assert!(final_summary.wasted_stage_physical_read_bytes >= 2048);
 
-        // Proactive staging must also refuse a target whose switch is currently active.
+        // Proactive staging must also refuse any hint while a switch is active or a slot is draining.
         enabled_mgr
             .inner
             .lock()
             .unwrap_or_else(poison)
             .switching_target = Some("alpha".to_string());
         assert!(!enabled_mgr.start_predictive_stage("alpha"));
+        assert!(!enabled_mgr.start_predictive_stage("beta"));
         enabled_mgr
             .inner
             .lock()
             .unwrap_or_else(poison)
             .switching_target = None;
+        enabled_mgr
+            .inner
+            .lock()
+            .unwrap_or_else(poison)
+            .slots
+            .iter_mut()
+            .find(|s| s.spec.id == "beta")
+            .expect("beta slot")
+            .phase = SlotPhase::Draining;
+        assert!(!enabled_mgr.start_predictive_stage("beta"));
+        enabled_mgr
+            .inner
+            .lock()
+            .unwrap_or_else(poison)
+            .slots
+            .iter_mut()
+            .find(|s| s.spec.id == "beta")
+            .expect("beta slot")
+            .phase = SlotPhase::Dormant;
     }
 
     #[test]
