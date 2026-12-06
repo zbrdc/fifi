@@ -914,6 +914,7 @@ mod tests {
             value["state"]["budget"],
             serde_json::json!({"dropped": {"reason": "no_owner_reported"}})
         );
+    }
 
     fn numerical_terms() -> NumericalTerms {
         NumericalTerms {
