@@ -6774,8 +6774,8 @@ fn loop_step_q8_hadamard_end_to_end() {
         )
         .expect("plain step_state park store");
         assert_ne!(
-            park_state.namespace(),
-            park_plain_state.namespace(),
+            park_state.active_namespace(),
+            park_plain_state.active_namespace(),
             "step_state Honeycomb namespaces must isolate transformed and untransformed states"
         );
 
