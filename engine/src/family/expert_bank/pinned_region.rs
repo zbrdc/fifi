@@ -60,6 +60,111 @@ impl Drop for PinnedRegion {
     }
 }
 
+/// Reusable host scratch and shared double-buffered [`crate::kernels::cuda::PinnedUploader`]
+/// for staging file-backed cold expert slices cleanly without per-miss heap allocations or
+/// partial device poisoning on read error.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct PinnedMissStager {
+    host_scratch: Vec<u8>,
+    cursor: usize,
+    uploader: Option<crate::kernels::cuda::PinnedUploader>,
+    chunk_bytes: usize,
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl PinnedMissStager {
+    pub(crate) fn new(
+        ctx: &crate::kernels::cuda::CudaContext,
+        initial_scratch: usize,
+        chunk_bytes: usize,
+    ) -> Result<Self, EngError> {
+        let clamped = chunk_bytes
+            .max(4096)
+            .min(crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES);
+        Ok(Self {
+            host_scratch: vec![0u8; initial_scratch],
+            cursor: 0,
+            uploader: Some(crate::kernels::cuda::PinnedUploader::new(ctx, clamped)?),
+            chunk_bytes: clamped,
+        })
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            host_scratch: Vec::new(),
+            cursor: 0,
+            uploader: None,
+            chunk_bytes: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Reads `len` bytes from `file` at `file_offset` into reusable host scratch before any
+    /// device copy is queued, leaving device state untouched on read failure.
+    pub(crate) fn stage_file_at(
+        &mut self,
+        file: &std::fs::File,
+        file_offset: u64,
+        len: usize,
+        expert: usize,
+    ) -> Result<std::ops::Range<usize>, EngError> {
+        use std::os::unix::fs::FileExt;
+        let end = self
+            .cursor
+            .checked_add(len)
+            .ok_or_else(|| EngError::MemoryPlan("pinned miss stager scratch overflow".into()))?;
+        if self.host_scratch.len() < end {
+            self.host_scratch.resize(end, 0);
+        }
+        let start = self.cursor;
+        file.read_exact_at(&mut self.host_scratch[start..end], file_offset)
+            .map_err(|e| EngError::MemoryPlan(format!("read of expert {expert}: {e}")))?;
+        self.cursor = end;
+        Ok(start..end)
+    }
+
+    pub(crate) fn enqueue(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        dst: &crate::kernels::cuda::DeviceBuffer,
+        dst_offset: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), EngError> {
+        let chunk = self
+            .chunk_bytes
+            .max(range.len())
+            .max(4096)
+            .min(crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES);
+        if self.uploader.is_none() {
+            self.uploader = Some(crate::kernels::cuda::PinnedUploader::new(ctx, chunk)?);
+            self.chunk_bytes = chunk;
+        }
+        self.uploader
+            .as_mut()
+            .expect("uploader initialized")
+            .upload(ctx, dst, dst_offset, &self.host_scratch[range])
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), EngError> {
+        match self.uploader.as_mut() {
+            Some(uploader) => uploader.finish(),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl Drop for PinnedMissStager {
+    fn drop(&mut self) {
+        if let Some(uploader) = self.uploader.as_mut() {
+            let _ = uploader.finish();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::PinnedRegion;

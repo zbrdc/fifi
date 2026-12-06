@@ -13,7 +13,7 @@
 //! expert (what the launches read), so a receipt shows how much of a token's expert bytes the
 //! card already held.
 
-use std::{fs::File, os::unix::fs::FileExt, rc::Rc, sync::Arc, time::Instant};
+use std::{fs::File, rc::Rc, sync::Arc, time::Instant};
 
 use super::super::load::gguf::{
     GgufModel,
@@ -21,7 +21,9 @@ use super::super::load::gguf::{
 };
 use crate::{
     EngError,
-    family::expert_bank::{PassPlan, layer_stream::Home, policy::LayerLru},
+    family::expert_bank::{
+        PassPlan, layer_stream::Home, pinned_region::PinnedMissStager, policy::LayerLru,
+    },
     kernels::cuda::{
         CudaContext, DeviceEvent, DeviceStream, NativeWeight, PinnedBuf,
         resident::matvec_q::QuantType,
@@ -76,8 +78,8 @@ pub(in crate::family::qwen::flash_next) struct ExpertCache {
     copied: DeviceEvent,
     layers: Vec<CacheLayer>,
     store: Vec<PinnedBuf>,
-    /// Host staging of the records a file-backed layer misses.
-    bounce: PinnedBuf,
+    /// Reusable pageable staging and shared async pinned pipeline for file-backed misses.
+    stager: PinnedMissStager,
     experts: usize,
     slots: usize,
     totals: StreamTotals,
@@ -103,7 +105,6 @@ impl ExpertCache {
         let index = model.expert_index()?;
         let copy = ctx.stream()?;
         let mut layers = Vec::with_capacity(stacks.len());
-        let mut bounce_bytes = 0usize;
         for (layer, facts) in stacks.iter().enumerate() {
             let slices = index
                 .slices(layer, 0)
@@ -166,7 +167,6 @@ impl ExpertCache {
                 )?);
                 sources.push(source);
             }
-            bounce_bytes = bounce_bytes.max(plan.top_k * record.iter().sum::<usize>());
             let stacks3: [NativeWeight; 3] = bufs
                 .try_into()
                 .map_err(|_| refuse(format!("layer {layer} lost a stack")))?;
@@ -180,14 +180,13 @@ impl ExpertCache {
                 record,
             });
         }
-        let bounce = ctx.pinned_buf(bounce_bytes.max(4096))?;
         Ok(Self {
             ctx: Rc::clone(ctx),
             copy,
             copied: ctx.host_sync_event()?,
             layers,
             store,
-            bounce,
+            stager: PinnedMissStager::empty(),
             experts,
             slots,
             totals: StreamTotals::default(),
@@ -231,41 +230,37 @@ impl ExpertCache {
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))?;
         let (order, plan, next) = plan_pass(&cache.lru, self.experts, picks)?;
         let record_bytes: usize = cache.record.iter().sum();
-        // Every record of a file-backed layer is read into the bounce buffer before the first
-        // copy queues: the buffer cannot be written while a copy of it is outstanding.
-        let mut bounce_at = 0usize;
-        let mut from_file = false;
-        let mut jobs: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+        // Every record of a file-backed layer is read into reusable host scratch before the first
+        // copy queues: any file read failure returns cleanly without poisoning device slots.
+        self.stager.reset();
+        let mut from_pinned = false;
+        let mut jobs = Vec::with_capacity(plan.moves.len() * 3);
         for slot_move in &plan.moves {
             let (slot, incoming) = (usize::from(slot_move.slot), usize::from(slot_move.incoming));
             for part in 0..3 {
                 let each = cache.record[part];
                 let staged = match &cache.sources[part] {
-                    Source::Pinned { .. } => None,
-                    Source::File { file, offset } => {
-                        let mut host = vec![0u8; each];
-                        file.read_exact_at(&mut host, *offset + (incoming * each) as u64)
-                            .map_err(|error| {
-                                refuse(format!("read of expert {incoming}: {error}"))
-                            })?;
-                        self.bounce.write(bounce_at, &host)?;
-                        from_file = true;
-                        bounce_at += each;
-                        Some(bounce_at - each)
+                    Source::Pinned { .. } => {
+                        from_pinned = true;
+                        None
                     }
+                    Source::File { file, offset } => Some(self.stager.stage_file_at(
+                        file,
+                        *offset + (incoming * each) as u64,
+                        each,
+                        incoming,
+                    )?),
                 };
                 jobs.push((part, slot, incoming, staged));
             }
         }
-        // A failure anywhere in this block, before or after the first copy, poisons the cache:
-        // from the first copy on it leaves copies in flight on `copy` and slots whose bytes the
-        // live row does not describe. The row is not committed.
+        let stager = &mut self.stager;
         let copied = (|| -> Result<(), EngError> {
             for (part, slot, incoming, staged) in jobs {
                 let each = cache.record[part];
-                let dst = cache.stacks[part].buffer().range(slot * each, each)?;
                 match (&cache.sources[part], staged) {
                     (Source::Pinned { buf }, _) => {
+                        let dst = cache.stacks[part].buffer().range(slot * each, each)?;
                         self.ctx.copy_from_pinned(
                             &self.copy,
                             &mut self.store[*buf],
@@ -273,30 +268,28 @@ impl ExpertCache {
                             dst,
                         )?;
                     }
-                    (Source::File { .. }, Some(at)) => {
-                        self.ctx
-                            .copy_from_pinned(&self.copy, &mut self.bounce, at, dst)?;
-                    }
-                    (Source::File { .. }, None) => {
-                        return Err(refuse("a file record was not staged"));
-                    }
+                    (Source::File { .. }, Some(range)) => stager.enqueue(
+                        &self.ctx,
+                        cache.stacks[part].buffer(),
+                        slot * each,
+                        range,
+                    )?,
+                    (Source::File { .. }, None) => return Err(refuse("missing staged file slice")),
                 }
             }
-            if !plan.moves.is_empty() {
+            if from_pinned {
                 self.copy.record(&self.copied)?;
                 self.copied.synchronize()?;
-                if from_file {
-                    self.bounce.wait(&self.copied)?;
-                }
                 for buffer in &mut self.store {
                     if buffer.pending_stream().is_some() {
                         buffer.wait(&self.copied)?;
                     }
                 }
             }
-            Ok(())
+            stager.finish()
         })();
         if let Err(error) = copied {
+            let _ = stager.finish();
             self.poisoned = Some(format!("{error:?}"));
             return Err(error);
         }
@@ -330,6 +323,7 @@ impl Drop for ExpertCache {
         // A failed pass can leave copies in flight on `copy`: they end here, before the slot
         // stacks and the pinned buffers free under them.
         let _ = self.copy.synchronize();
+        let _ = self.stager.finish();
     }
 }
 

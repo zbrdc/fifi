@@ -434,6 +434,11 @@ impl PinnedUploader {
         })
     }
 
+    /// Returns the per-slot chunk capacity in bytes.
+    pub(crate) fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
     /// Streams `bytes` into `dst` starting at byte `offset` through the double-buffered pinned
     /// pipeline. Returns as soon as the final chunk is enqueued; call [`Self::finish`] before
     /// reading `dst` from another stream or the default stream.
@@ -444,33 +449,50 @@ impl PinnedUploader {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), EngError> {
-        if bytes.is_empty() {
+        self.upload_with(ctx, dst, offset, bytes.len(), |src_off, buf| {
+            buf.copy_from_slice(&bytes[src_off..src_off + buf.len()]);
+            Ok(())
+        })
+    }
+
+    /// Streams `total_len` bytes into `dst` starting at byte `offset`, invoking `fill_chunk`
+    /// with `(source_offset, pinned_slice)` to populate each ping-pong pinned slot directly
+    /// without an intermediate host copy.
+    pub(crate) fn upload_with(
+        &mut self,
+        ctx: &CudaContext,
+        dst: &super::DeviceBuffer,
+        offset: usize,
+        total_len: usize,
+        mut fill_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        if total_len == 0 {
             return Ok(());
         }
         let end = offset
-            .checked_add(bytes.len())
+            .checked_add(total_len)
             .ok_or_else(|| refuse("pinned upload offset overflow"))?;
         if end > dst.bytes() {
             return Err(refuse(format!(
-                "pinned upload of {} bytes at offset {offset} exceeds device buffer of {} bytes",
-                bytes.len(),
+                "pinned upload of {total_len} bytes at offset {offset} exceeds device buffer of {} bytes",
                 dst.bytes()
             )));
         }
-        let mut cur = offset;
-        for chunk in bytes.chunks(self.chunk_bytes) {
+        let mut src_off = 0usize;
+        while src_off < total_len {
+            let take = (total_len - src_off).min(self.chunk_bytes);
             let slot = self.next_slot & 1;
             if self.in_flight[slot] {
                 self.bufs[slot].wait(&self.events[slot])?;
                 self.in_flight[slot] = false;
             }
-            self.bufs[slot].write(0, chunk)?;
-            let range = dst.range(cur, chunk.len())?;
+            self.bufs[slot].fill(take, |buf| fill_chunk(src_off, buf))?;
+            let range = dst.range(offset + src_off, take)?;
             ctx.copy_from_pinned(&self.stream, &mut self.bufs[slot], 0, range)?;
             self.stream.record(&self.events[slot])?;
             self.in_flight[slot] = true;
             self.next_slot = slot ^ 1;
-            cur += chunk.len();
+            src_off += take;
         }
         Ok(())
     }
@@ -984,6 +1006,57 @@ mod tests {
             got, payload,
             "double-buffered pinned upload must be bit-exact"
         );
+    }
+
+    #[test]
+    fn pinned_uploader_upload_with_fills_directly_and_stops_cleanly_on_error() {
+        if !testkit::device_present(
+            "pinned_uploader_upload_with_fills_directly_and_stops_cleanly_on_error",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let chunk = 32 * 1024;
+        let len = chunk * 3 + 99;
+        let dst = ctx.allocate(len).expect("device buffer");
+        let mut uploader = PinnedUploader::new(&ctx, chunk).expect("uploader");
+        uploader
+            .upload_with(&ctx, &dst, 0, len, |src_off, dst_slice| {
+                for (i, b) in dst_slice.iter_mut().enumerate() {
+                    let pos = src_off + i;
+                    *b = ((pos.wrapping_mul(17) ^ (pos >> 5)) & 0xFF) as u8;
+                }
+                Ok(())
+            })
+            .expect("upload_with succeeds");
+        uploader.finish().expect("finish upload_with");
+
+        let mut got = vec![0u8; len];
+        let stream = ctx.stream().expect("readback stream");
+        let mut back = ctx.pinned_buf(len).expect("readback pinned");
+        let ev = ctx.host_sync_event().expect("readback event");
+        ctx.copy_to_pinned(&stream, dst.range(0, len).expect("range"), &mut back, 0)
+            .expect("copy_to_pinned");
+        stream.record(&ev).expect("record");
+        back.wait(&ev).expect("wait");
+        back.read(0, &mut got).expect("read");
+        let expected: Vec<u8> = (0..len)
+            .map(|pos| ((pos.wrapping_mul(17) ^ (pos >> 5)) & 0xFF) as u8)
+            .collect();
+        assert_eq!(got, expected);
+
+        let err = uploader
+            .upload_with(&ctx, &dst, 0, len, |src_off, _buf| {
+                if src_off > 0 {
+                    return Err(EngError::BadRequest("injected reader abort".into()));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("injected reader abort"));
+        uploader
+            .finish()
+            .expect("drain prior in-flight slot cleanly after error");
     }
 }
 
