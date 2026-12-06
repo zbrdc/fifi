@@ -56,11 +56,10 @@ pub(crate) fn resolve_predictive_stage_os(
     let Some(raw) = env_value else {
         return qualified_default;
     };
-    if raw
-        .to_str()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("yes"))
+    if let Some(text) = raw.to_str()
+        && let Some(parsed) = parse_switch_word(text)
     {
-        return true;
+        return parsed;
     }
     crate::env_switch::eval_rollback_default_on("FIFI_RESIDENCY_PREDICTIVE_STAGE", Some(raw)).0
 }
@@ -86,8 +85,7 @@ pub(crate) fn resolve_predictive_stage(env_override: Option<bool>) -> bool {
 
 /// Effective runtime state of `FIFI_RESIDENCY_PREDICTIVE_STAGE`.
 pub(crate) fn predictive_stage_enabled() -> bool {
-    let raw = std::env::var_os("FIFI_RESIDENCY_PREDICTIVE_STAGE");
-    resolve_predictive_stage_os(raw.as_deref(), predictive_stage_qualified_default())
+    resolve_predictive_stage(predictive_stage_env_override())
 }
 
 /// Advisory OS page-cache residency snapshot for a model's immutable local weight files.
@@ -557,6 +555,13 @@ impl ActiveStageJob {
     ///
     /// Never fails serving: skips cleanly if the checkpoint is non-local, already warm in OS
     /// page cache, or if host/cgroup headroom does not admit warming.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "paired proactive caller hint surface behind opt-in predictive staging"
+        )
+    )]
     pub(crate) fn start(target_id: String, model_dir: PathBuf, mode: &'static str) -> Self {
         Self::start_with_probe(target_id, model_dir, mode, None)
     }
@@ -904,7 +909,8 @@ mod tests {
             ));
         }
 
-        // Exercise real process environment resolution (`unset`, `=1`, `=0`) via isolated child.
+        // Exercise real process environment resolution (unset, "1", "0", "invalid") via child;
+        // non-UTF-8 default-on rollback is verified above via resolve_predictive_stage_os.
         if std::env::var_os("FIFI_TEST_PREDICTIVE_STAGE_CHILD").is_some() {
             return;
         }

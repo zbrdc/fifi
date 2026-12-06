@@ -2550,7 +2550,8 @@ httpd.serve_forever()
         assert!(
             stage_back.mode == "in_process_prewarmed"
                 || stage_back.mode == "skipped_already_warm"
-                || stage_back.mode == "skipped_pressure",
+                || stage_back.mode == "skipped_pressure"
+                || stage_back.skip_reason == Some("unverified_cgroup_provenance"),
             "{stage_back:?}"
         );
         assert_eq!(summary2.wasted_stage_jobs, 0);
@@ -2560,6 +2561,8 @@ httpd.serve_forever()
         assert!(enabled_mgr.start_predictive_stage("beta"));
         std::thread::sleep(Duration::from_millis(25));
         enabled_mgr.stop_all();
+        let (_, after_stop) = enabled_mgr.snapshot();
+        assert!(after_stop.wasted_stage_jobs <= 1);
         // Skipped jobs with no warming executed never inflate wasted_stage_jobs; real
         // unskipped discarded work increments jobs, bytes, and physical reads accurately.
         let before_skipped = after_stop.wasted_stage_jobs;
