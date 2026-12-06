@@ -21,7 +21,10 @@ use super::{
     card_weights::{load_card_weights, load_card_weights_mapped},
     dims::{KvMode, StepDims, StepOptions, TieredPlan},
     pinned::{ROTARY_DIM, head_rows_of, min_free_after_load},
-    placement::{PlacementPolicy, PlacementRequest, plan_placement, profiles_from_facts},
+    placement::{
+        PlacementPolicy, PlacementRequest, assess_hierarchical_headroom, plan_placement,
+        profiles_from_facts,
+    },
     prefill_driver::{FIXED_ADMISSION_MARGIN, PrefillBudget},
     prefill_plan::Extra,
     resources::{PagedResourcesPlan, STEP_ROWS, StepResources, check_paged_modes},
@@ -55,7 +58,10 @@ use crate::{
         qwen::qwen36::host::HostShape,
         session::DecodeSession,
     },
-    kernels::cuda::peer::{check_peer_facts, enable_peer_access, probe_device_set},
+    kernels::cuda::peer::{
+        PeerTopologyPolicy, PeerTransportKind, enable_peer_access, plan_peer_execution,
+        probe_device_set,
+    },
     sched::worker::{Engine, ReadyNote, spawn_engine_noted},
     tokenizer::TokenizerBundle,
 };
@@ -1279,17 +1285,24 @@ fn make_multi(
     )?;
     stages.begin("probing devices");
     let facts = probe_device_set(&settings.cuda_devices)?;
-    check_peer_facts(&facts).map_err(|refusal| {
+    let topology_policy = PeerTopologyPolicy::from_env();
+    let exec_plan = plan_peer_execution(&facts, topology_policy).map_err(|refusal| {
         EngError::BadRequest(format!(
             "cuda_devices {:?}: {refusal}",
             settings.cuda_devices
         ))
     })?;
-    enable_peer_access(&settings.cuda_devices)?;
+    if exec_plan.transport == PeerTransportKind::DirectP2P {
+        enable_peer_access(&settings.cuda_devices)?;
+    }
     let first = &facts[0];
     eprintln!(
-        "q36 cuda: devices {:?} probed: compute capability {}.{} on every device, peer access full",
-        settings.cuda_devices, first.cc_major, first.cc_minor
+        "q36 cuda: devices {:?} probed: lead cc {}.{}, homogeneous_cc={}, transport={:?}",
+        settings.cuda_devices,
+        first.cc_major,
+        first.cc_minor,
+        exec_plan.homogeneous_cc,
+        exec_plan.transport
     );
     let (model, gguf) = open_gguf(
         &settings.artifact,
@@ -1339,7 +1352,29 @@ fn make_multi(
             profiles: &profiles,
             policy: &policy,
         };
-        let plan = plan_placement(&request)?;
+        let plan = match plan_placement(&request) {
+            Ok(plan) => plan,
+            Err(err) => {
+                if let Some(host_spare) = crate::family::mem::entry_room_bytes("multi-gpu headroom")
+                    && let Ok(need) = assess_hierarchical_headroom(
+                        &profiles,
+                        &policy,
+                        &request,
+                        host_spare,
+                        512 * (1 << 20),
+                    )
+                {
+                    eprintln!(
+                        "q36 cuda: resident placement refused (vram_deficit={} bytes, per_card={:?}, host_admissible={}, recommended_embed_card={})",
+                        need.total_vram_deficit_bytes,
+                        need.per_card_vram_deficit,
+                        need.host_admissible,
+                        need.recommended_embed_card
+                    );
+                }
+                return Err(err);
+            }
+        };
         eprintln!(
             "q36 cuda: placement {} - {}",
             plan.receipt.chosen, plan.receipt.reason
@@ -1389,34 +1424,36 @@ fn make_multi(
             "q36 cuda: Q36_P2P_CHUNK chunked prefill is experimental; its two-card arms are unqualified"
         );
     }
+    let ring_transport = exec_plan.ring_transport();
     let (stack, states) = match (planned.as_ref(), chunk_payload) {
-        (Some(plan), None) => CardStack::with_table(
-            &dims,
-            &options,
-            &settings.cuda_devices,
-            &served_admission(),
-            &plan.table,
-        )?,
-        (None, None) => {
-            CardStack::new(&dims, &options, &settings.cuda_devices, &served_admission())?
-        }
-        (Some(plan), Some(payload)) => CardStack::with_table_payload(
+        (Some(plan), payload) => CardStack::with_payload_and_transport(
             &dims,
             &options,
             &settings.cuda_devices,
             &served_admission(),
             &plan.table,
             payload,
+            ring_transport,
         )?,
-        (None, Some(payload)) => CardStack::with_payload(
+        (None, payload) => CardStack::with_payload_and_transport(
             &dims,
             &options,
             &settings.cuda_devices,
             &served_admission(),
-            &ShardTable::new(&dims.shape, settings.cuda_devices.len(), 32)?,
-            Some(payload),
+            &ShardTable::new(
+                &dims.shape,
+                settings.cuda_devices.len(),
+                weights.column_block,
+            )?,
+            payload,
+            ring_transport,
         )?,
     };
+    eprintln!(
+        "q36 cuda: card stack transport={:?}, combine_moe_sum={}",
+        stack.transport(),
+        stack.combine_moe_sum()
+    );
     crate::family::mem::alloc_sampler::sample("q36_card_stack");
     stages.begin("loading weights");
     // CardStack already allocated the state pools and arenas on these contexts.

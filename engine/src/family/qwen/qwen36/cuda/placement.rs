@@ -12,7 +12,7 @@ use crate::family::gguf_model::Role;
 use crate::family::mem::tp_placement::{ATTN_Q_PER_KV_HEAD, VALUE_BLOCK};
 pub(crate) use crate::family::mem::tp_placement::{
     DealDim, DeviceProfile, PlacementPolicy, PlacementReceipt, TpPlacementBackend, TpRuns,
-    plan_tp_placement, profiles_from_facts, tp_dims,
+    assess_hierarchical_headroom, plan_tp_placement_with_options, profiles_from_facts, tp_dims,
 };
 
 const _: () = assert!(VALUE_BLOCK == SHARD_VALUE_BLOCK);
@@ -168,7 +168,13 @@ impl TpPlacementBackend<ShardTable> for PlacementRequest<'_> {
 
 /// Chooses the multi-GPU placement for `req`.
 pub(crate) fn plan_placement(req: &PlacementRequest) -> Result<PlacementPlan, EngError> {
-    let (runs, table, receipt) = plan_tp_placement(req.profiles, req.policy, req)?;
+    let topology = crate::kernels::cuda::peer::PeerTopologyPolicy::from_env();
+    let (runs, table, receipt) = plan_tp_placement_with_options(
+        req.profiles,
+        req.policy,
+        req,
+        topology.allow_host_staged_fallback,
+    )?;
     Ok(PlacementPlan {
         runs: to_shard_runs(runs),
         table,

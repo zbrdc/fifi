@@ -37,7 +37,7 @@ use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state::ResidentState;
 use crate::family::qwen::qwen36::cuda::dims::{StepDims, StepOptions};
 use crate::family::qwen::qwen36::cuda::step_plan::{KernelScratch, StepPlan};
-use crate::kernels::cuda::peer_ring::{PeerRing, RingMode};
+use crate::kernels::cuda::peer_ring::{PeerRing, RingMode, RingTransport};
 use std::cell::Cell;
 
 use crate::kernels::cuda::{
@@ -112,6 +112,14 @@ pub(crate) struct CardStack {
     sync_broadcasts: bool,
     /// Experimental device-side consumer barrier for broadcast slot reuse.
     async_broadcasts: Cell<bool>,
+    /// Opt-in combined `expert_down + shared_out` exchange under one ring sequence.
+    combine_moe_sum: bool,
+}
+
+fn eager_ring_payload(dims: &StepDims) -> usize {
+    let expert_down = dims.shape.hidden * dims.shape.moe.top_k.max(1);
+    PeerRing::pair_payload_values(expert_down, dims.shape.hidden)
+        .unwrap_or(expert_down + dims.shape.hidden)
 }
 
 impl CardStack {
@@ -143,12 +151,21 @@ impl CardStack {
         admission: &Admission,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
         let table = ShardTable::new(&dims.shape, devices.len(), 32)?;
-        Self::with_table(dims, options, devices, admission, &table)
+        Self::with_payload_and_transport(
+            dims,
+            options,
+            devices,
+            admission,
+            &table,
+            None,
+            RingTransport::DirectP2P,
+        )
     }
 
     /// The ring's mailbox payload cap: the default covers the eager step's
     /// exchanges (hidden*top_k for the fused MoE block); a chunked session
     /// passes m*hidden so every layer sum of a chunk is one sequence.
+    #[cfg(test)]
     pub(crate) fn with_payload(
         dims: &StepDims,
         options: &StepOptions,
@@ -157,36 +174,46 @@ impl CardStack {
         table: &ShardTable,
         payload: Option<usize>,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
-        let ring_payload = payload.unwrap_or(dims.shape.hidden * dims.shape.moe.top_k.max(1));
-        Self::with_table_payload(dims, options, devices, admission, table, ring_payload)
-    }
-
-    /// The stack over an explicit shard table: the placement planner's
-    /// table, whose runs the loader must have used for the same cards.
-    pub(crate) fn with_table(
-        dims: &StepDims,
-        options: &StepOptions,
-        devices: &[usize],
-        admission: &Admission,
-        table: &ShardTable,
-    ) -> Result<(Self, Vec<ResidentState>), EngError> {
-        Self::with_table_payload(
+        Self::with_payload_and_transport(
             dims,
             options,
             devices,
             admission,
             table,
-            dims.shape.hidden * dims.shape.moe.top_k.max(1),
+            payload,
+            RingTransport::DirectP2P,
         )
     }
 
-    pub(crate) fn with_table_payload(
+    pub(crate) fn with_payload_and_transport(
+        dims: &StepDims,
+        options: &StepOptions,
+        devices: &[usize],
+        admission: &Admission,
+        table: &ShardTable,
+        payload: Option<usize>,
+        transport: RingTransport,
+    ) -> Result<(Self, Vec<ResidentState>), EngError> {
+        let ring_payload = payload.unwrap_or_else(|| eager_ring_payload(dims));
+        Self::with_table_payload_transport(
+            dims,
+            options,
+            devices,
+            admission,
+            table,
+            ring_payload,
+            transport,
+        )
+    }
+
+    pub(crate) fn with_table_payload_transport(
         dims: &StepDims,
         options: &StepOptions,
         devices: &[usize],
         admission: &Admission,
         table: &ShardTable,
         ring_payload: usize,
+        transport: RingTransport,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
         if devices.is_empty() {
             return Err(EngError::BadRequest(
@@ -205,7 +232,7 @@ impl CardStack {
         // bare contexts before anything else borrows them. The payload cap
         // covers the MoE all-reduce, which exchanges every `expert_down`
         // pick row (`top_k` hidden rows) in one sequence.
-        let ring = PeerRing::new(&contexts, ring_payload)?;
+        let ring = PeerRing::new_with_transport(&contexts, ring_payload, transport)?;
         let async_broadcasts =
             std::env::var_os("Q36_P2P_ASYNC_BROADCAST").is_some_and(|value| value == "1");
         let broadcast_events = if async_broadcasts {
@@ -218,6 +245,8 @@ impl CardStack {
         };
         let sync_broadcasts =
             std::env::var_os("Q36_P2P_SYNC_BROADCAST").is_some_and(|value| value == "1");
+        let combine_moe_sum =
+            std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").is_some_and(|v| v == "1");
         let mut plans = Vec::with_capacity(devices.len());
         let mut shards = Vec::with_capacity(devices.len());
         let mut states = Vec::with_capacity(devices.len());
@@ -249,6 +278,7 @@ impl CardStack {
                 contexts,
                 sync_broadcasts,
                 async_broadcasts: Cell::new(async_broadcasts),
+                combine_moe_sum,
             },
             states,
         ))
@@ -354,6 +384,40 @@ impl CardStack {
             outs,
             statuses,
             count,
+            mode,
+        )
+    }
+
+    pub(crate) fn combine_moe_sum(&self) -> bool {
+        self.combine_moe_sum
+    }
+
+    pub(crate) fn transport(&self) -> RingTransport {
+        self.ring.transport()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_sum_pair(
+        &self,
+        partials_a: &[DeviceRange<'_>],
+        partials_b: &[DeviceRange<'_>],
+        outs_a: &[DeviceRange<'_>],
+        outs_b: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count_a: usize,
+        count_b: usize,
+        mode: RingMode,
+    ) -> Result<(), EngError> {
+        self.ring.exchange_sum_pair(
+            &self.contexts,
+            &self.streams,
+            partials_a,
+            partials_b,
+            outs_a,
+            outs_b,
+            statuses,
+            count_a,
+            count_b,
             mode,
         )
     }

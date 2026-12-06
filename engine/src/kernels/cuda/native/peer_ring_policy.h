@@ -69,6 +69,28 @@ constexpr int payload_blocks(int count, bool enabled) {
         count, 0, enabled ? MultiblockMode::On : MultiblockMode::Off);
 }
 
+// Align the second region of a paired exchange to 8 values (16 B in f16, 32 B
+// in f32) so both regions inside one mailbox slot keep 16-byte alignment.
+constexpr int pair_b_offset(int count_a) {
+    return (count_a + 7) & ~7;
+}
+
+constexpr bool pair_payload_fits(int count_a, int count_b, int max_values) {
+    return count_a > 0 && count_b > 0 && count_a <= max_values &&
+           count_b <= max_values && pair_b_offset(count_a) <= max_values - count_b;
+}
+
+constexpr int pair_payload_values(int count_a, int count_b) {
+    return pair_b_offset(count_a) + count_b;
+}
+
+static_assert(pair_b_offset(1) == 8 && (pair_b_offset(17) & 7) == 0,
+              "second region offset stays 8-element aligned");
+static_assert(pair_payload_values(16384, 2048) == 18432,
+              "Qwen3.6 top_k=8 expert_down + shared_out fits without gap");
+static_assert(!pair_payload_fits((1 << 20), 1, (1 << 20)),
+              "pair payload rejects boundary overflow cleanly");
+
 static_assert(!vec_enabled(nullptr) && !vec_enabled("0") && vec_enabled("1"),
               "vectorization remains opt-in for controlled baseline A/B");
 static_assert(parse_poll_mode(nullptr) == PollMode::Spin &&

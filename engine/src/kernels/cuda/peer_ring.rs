@@ -34,9 +34,9 @@
     )
 )]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use super::context::{CudaContext, DeviceBuffer, DeviceStream};
+use super::context::{CudaContext, DeviceBuffer, DeviceStream, PinnedBuf};
 use super::native;
 use crate::EngError;
 use crate::kernels::cuda::DeviceRange;
@@ -127,6 +127,30 @@ impl RingMode {
     }
 }
 
+/// Admits pinned host-staging storage through the authoritative [`HostFacts`] /
+/// [`HostLedger`] budget (`payload_spare`, accounting for OS floor, cgroup room,
+/// and other live engine load promises).
+fn admit_host_staging_bytes(cards: usize, stage_bytes: usize) -> Result<u64, EngError> {
+    let total = u64::try_from(cards)
+        .ok()
+        .and_then(|c| c.checked_mul(u64::try_from(stage_bytes).ok()?))
+        .ok_or_else(|| bad("host staging byte total overflows".into()))?;
+    if total == 0 {
+        return Ok(0);
+    }
+    if let Some(spare) = crate::family::mem::entry_room_bytes("peer ring host staging") {
+        if total > spare {
+            return Err(EngError::MemoryPlan(format!(
+                "peer ring host staging needs {total} bytes, only {spare} spare host bytes remain"
+            )));
+        }
+    } else {
+        crate::family::mem::HostFacts::read("peer ring host staging", "peer ring host staging")?
+            .admit_payload(total, "peer ring host staging")?;
+    }
+    Ok(total)
+}
+
 fn check_exchange_count(
     layout: MailboxLayout,
     count: usize,
@@ -146,6 +170,19 @@ fn check_exchange_count(
     Ok(())
 }
 
+/// Selects the physical cross-device publication path used by [`PeerRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingTransport {
+    DirectP2P,
+    HostStaged,
+}
+
+struct HostStaging {
+    dev_stages: Vec<DeviceBuffer>,
+    pinned_stages: RefCell<Vec<PinnedBuf>>,
+    scratch: RefCell<Vec<u8>>,
+}
+
 /// The mailboxes and sequence state of one device set. Not `Send`: the
 /// mailbox buffers share their contexts' leases and thread.
 pub(crate) struct PeerRing {
@@ -156,13 +193,28 @@ pub(crate) struct PeerRing {
     /// whole life, so these stay valid.
     bases: Vec<u64>,
     next_seq: Cell<u32>,
+    transport: RingTransport,
+    host_staging: Option<HostStaging>,
 }
 
 impl PeerRing {
-    /// Allocates and zeroes one mailbox per context. `contexts[i]` owns the
-    /// mailbox that device `i` reads its peer slots from. Zeroing writes go
-    /// through a short-lived stream per context and return only when landed.
+    /// Values required to carry two independent regions (`count_a`, `count_b`)
+    /// in one sequence slot with 16-byte internal alignment for both f16 and f32.
+    pub(crate) const fn pair_payload_values(count_a: usize, count_b: usize) -> Option<usize> {
+        native::peer_ring::pair_payload_values(count_a, count_b)
+    }
+
+    /// Allocates and zeroes one mailbox per context using [`RingTransport::DirectP2P`].
     pub(crate) fn new(contexts: &[CudaContext], max_values: usize) -> Result<Self, EngError> {
+        Self::new_with_transport(contexts, max_values, RingTransport::DirectP2P)
+    }
+
+    /// Allocates and zeroes one mailbox per context under the chosen [`RingTransport`].
+    pub(crate) fn new_with_transport(
+        contexts: &[CudaContext],
+        max_values: usize,
+        transport: RingTransport,
+    ) -> Result<Self, EngError> {
         let layout = MailboxLayout::new(contexts.len(), max_values)?;
         let zeros = vec![0u8; layout.total_bytes()];
         let mut mailboxes = Vec::with_capacity(contexts.len());
@@ -174,12 +226,39 @@ impl PeerRing {
             bases.push(context.owned(&buffer)?.address());
             mailboxes.push(buffer);
         }
+        let host_staging = match transport {
+            RingTransport::DirectP2P => None,
+            RingTransport::HostStaged => {
+                let stage_bytes = layout
+                    .max_values
+                    .checked_mul(VALUE_BYTES)
+                    .ok_or_else(|| bad("host staging buffer overflows".into()))?;
+                let _ = admit_host_staging_bytes(contexts.len(), stage_bytes)?;
+                let mut dev_stages = Vec::with_capacity(contexts.len());
+                let mut pinned_stages = Vec::with_capacity(contexts.len());
+                for context in contexts {
+                    dev_stages.push(context.allocate(stage_bytes)?);
+                    pinned_stages.push(context.pinned_buf(stage_bytes)?);
+                }
+                Some(HostStaging {
+                    dev_stages,
+                    pinned_stages: RefCell::new(pinned_stages),
+                    scratch: RefCell::new(vec![0u8; stage_bytes]),
+                })
+            }
+        };
         Ok(Self {
             layout,
             mailboxes,
             bases,
             next_seq: Cell::new(1),
+            transport,
+            host_staging,
         })
+    }
+
+    pub(crate) fn transport(&self) -> RingTransport {
+        self.transport
     }
 
     pub(crate) fn cards(&self) -> usize {
@@ -275,17 +354,17 @@ impl PeerRing {
         {
             return Err(bad("an exchange range is shorter than its payload".into()));
         }
-        for (source, context) in contexts.iter().enumerate() {
-            let src = context.raw_range(&partials[source])?;
-            for owner in 0..self.layout.cards {
-                if owner == source {
-                    continue;
-                }
-                let dst = self.slot_address(owner, source, seq)?;
-                context.launch_on(&streams[source], |stream| {
-                    native::peer_ring::publish(stream, src, dst, count, seq, mode.f32_payload())
-                })?;
-            }
+        for (source, _) in contexts.iter().enumerate() {
+            self.publish_single_from_source(
+                contexts,
+                streams,
+                source,
+                partials[source],
+                count,
+                seq,
+                mode.f32_payload(),
+                true,
+            )?;
         }
         for (owner, context) in contexts.iter().enumerate() {
             let out = context.raw_range(&outs[owner])?;
@@ -356,14 +435,16 @@ impl PeerRing {
         {
             return Err(bad("a broadcast range is shorter than its payload".into()));
         }
-        let publisher = &contexts[source_card];
-        let src_range = publisher.raw_range(&src)?;
-        for owner in 0..self.layout.cards {
-            let dst = self.slot_address(owner, source_card, seq)?;
-            publisher.launch_on(&streams[source_card], |stream| {
-                native::peer_ring::publish(stream, src_range, dst, count, seq, true)
-            })?;
-        }
+        self.publish_single_from_source(
+            contexts,
+            streams,
+            source_card,
+            src,
+            count,
+            seq,
+            true,
+            false,
+        )?;
         for (owner, context) in contexts.iter().enumerate() {
             let out = context.raw_range(&outs[owner])?;
             let word = context.raw_range(&statuses[owner])?;
@@ -425,18 +506,21 @@ impl PeerRing {
             )));
         }
         let (seq, next) = self.take_seq()?;
-        for (source, context) in contexts.iter().enumerate() {
+        for (source, _) in contexts.iter().enumerate() {
             let count = ranges[source].len();
             if parts[source].bytes() < count * VALUE_BYTES {
                 return Err(bad("a gather part is shorter than its slice".into()));
             }
-            let src = context.raw_range(&parts[source])?;
-            for owner in 0..self.layout.cards {
-                let dst = self.slot_address(owner, source, seq)?;
-                context.launch_on(&streams[source], |stream| {
-                    native::peer_ring::publish(stream, src, dst, count, seq, true)
-                })?;
-            }
+            self.publish_single_from_source(
+                contexts,
+                streams,
+                source,
+                parts[source],
+                count,
+                seq,
+                true,
+                false,
+            )?;
         }
         for (owner, context) in contexts.iter().enumerate() {
             let word = context.raw_range(&statuses[owner])?;
@@ -461,6 +545,291 @@ impl PeerRing {
                     )
                 })?;
             }
+        }
+        self.next_seq.set(next);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_single_from_source(
+        &self,
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        source: usize,
+        src: DeviceRange<'_>,
+        count: usize,
+        seq: u32,
+        f32_payload: bool,
+        skip_self: bool,
+    ) -> Result<(), EngError> {
+        let context = &contexts[source];
+        match self.transport {
+            RingTransport::DirectP2P => {
+                let raw_src = context.raw_range(&src)?;
+                for owner in 0..self.layout.cards {
+                    if skip_self && owner == source {
+                        continue;
+                    }
+                    let dst = self.slot_address(owner, source, seq)?;
+                    context.launch_on(&streams[source], |stream| {
+                        native::peer_ring::publish(stream, raw_src, dst, count, seq, f32_payload)
+                    })?;
+                }
+            }
+            RingTransport::HostStaged => {
+                let staging = self
+                    .host_staging
+                    .as_ref()
+                    .ok_or_else(|| bad("host staging storage is absent".into()))?;
+                let bytes = count * VALUE_BYTES;
+                let src_prefix = src.buffer().range(src.offset(), bytes)?;
+                let needs_remote = (0..self.layout.cards).any(|o| !(skip_self && o == source));
+                if !needs_remote {
+                    return Ok(());
+                }
+                let mut pinned = staging.pinned_stages.borrow_mut();
+                let mut scratch = staging.scratch.borrow_mut();
+                if (0..self.layout.cards).any(|o| o != source) {
+                    context.copy_to_pinned(&streams[source], src_prefix, &mut pinned[source], 0)?;
+                    pinned[source].synchronize(&streams[source])?;
+                    pinned[source].read(0, &mut scratch[..bytes])?;
+                }
+                for (owner, owner_ctx) in contexts.iter().enumerate() {
+                    if skip_self && owner == source {
+                        continue;
+                    }
+                    let dst = self.slot_address(owner, source, seq)?;
+                    if owner == source {
+                        let raw_src = owner_ctx.raw_range(&src)?;
+                        owner_ctx.launch_on(&streams[owner], |stream| {
+                            native::peer_ring::publish(
+                                stream,
+                                raw_src,
+                                dst,
+                                count,
+                                seq,
+                                f32_payload,
+                            )
+                        })?;
+                    } else {
+                        pinned[owner].write(0, &scratch[..bytes])?;
+                        let stage_range = staging.dev_stages[owner].range(0, bytes)?;
+                        owner_ctx.copy_from_pinned(
+                            &streams[owner],
+                            &mut pinned[owner],
+                            0,
+                            stage_range,
+                        )?;
+                        pinned[owner].synchronize(&streams[owner])?;
+                        let raw_stage = owner_ctx.raw_range(&stage_range)?;
+                        owner_ctx.launch_on(&streams[owner], |stream| {
+                            native::peer_ring::publish(
+                                stream,
+                                raw_stage,
+                                dst,
+                                count,
+                                seq,
+                                f32_payload,
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_pair_from_source(
+        &self,
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        source: usize,
+        src_a: DeviceRange<'_>,
+        count_a: usize,
+        src_b: DeviceRange<'_>,
+        count_b: usize,
+        seq: u32,
+        f32_payload: bool,
+    ) -> Result<(), EngError> {
+        let context = &contexts[source];
+        match self.transport {
+            RingTransport::DirectP2P => {
+                let raw_a = context.raw_range(&src_a)?;
+                let raw_b = context.raw_range(&src_b)?;
+                for owner in 0..self.layout.cards {
+                    if owner == source {
+                        continue;
+                    }
+                    let dst = self.slot_address(owner, source, seq)?;
+                    context.launch_on(&streams[source], |stream| {
+                        native::peer_ring::publish_pair(
+                            stream,
+                            raw_a,
+                            count_a,
+                            raw_b,
+                            count_b,
+                            dst,
+                            seq,
+                            f32_payload,
+                        )
+                    })?;
+                }
+            }
+            RingTransport::HostStaged => {
+                let staging = self
+                    .host_staging
+                    .as_ref()
+                    .ok_or_else(|| bad("host staging storage is absent".into()))?;
+                let bytes_a = count_a * VALUE_BYTES;
+                let bytes_b = count_b * VALUE_BYTES;
+                let b_off_elems = native::peer_ring::pair_b_offset(count_a)
+                    .ok_or_else(|| bad("paired payload offset overflows".into()))?;
+                let b_off_bytes = b_off_elems * VALUE_BYTES;
+                let total_bytes = b_off_bytes + bytes_b;
+                let pref_a = src_a.buffer().range(src_a.offset(), bytes_a)?;
+                let pref_b = src_b.buffer().range(src_b.offset(), bytes_b)?;
+                let mut pinned = staging.pinned_stages.borrow_mut();
+                let mut scratch = staging.scratch.borrow_mut();
+                if self.layout.cards > 1 {
+                    context.copy_to_pinned(&streams[source], pref_a, &mut pinned[source], 0)?;
+                    context.copy_to_pinned(
+                        &streams[source],
+                        pref_b,
+                        &mut pinned[source],
+                        b_off_bytes,
+                    )?;
+                    pinned[source].synchronize(&streams[source])?;
+                    pinned[source].read(0, &mut scratch[..total_bytes])?;
+                }
+                for (owner, owner_ctx) in contexts.iter().enumerate() {
+                    if owner == source {
+                        continue;
+                    }
+                    let dst = self.slot_address(owner, source, seq)?;
+                    pinned[owner].write(0, &scratch[..total_bytes])?;
+                    let stage_a = staging.dev_stages[owner].range(0, bytes_a)?;
+                    let stage_b = staging.dev_stages[owner].range(b_off_bytes, bytes_b)?;
+                    owner_ctx.copy_from_pinned(&streams[owner], &mut pinned[owner], 0, stage_a)?;
+                    owner_ctx.copy_from_pinned(
+                        &streams[owner],
+                        &mut pinned[owner],
+                        b_off_bytes,
+                        stage_b,
+                    )?;
+                    pinned[owner].synchronize(&streams[owner])?;
+                    let raw_a = owner_ctx.raw_range(&stage_a)?;
+                    let raw_b = owner_ctx.raw_range(&stage_b)?;
+                    owner_ctx.launch_on(&streams[owner], |stream| {
+                        native::peer_ring::publish_pair(
+                            stream,
+                            raw_a,
+                            count_a,
+                            raw_b,
+                            count_b,
+                            dst,
+                            seq,
+                            f32_payload,
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues one combined exchange over two independent per-device partial
+    /// regions `(partials_a, partials_b)` under a single mailbox sequence,
+    /// writing elementwise peer sums in ring order into `(outs_a, outs_b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_sum_pair(
+        &self,
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        partials_a: &[DeviceRange<'_>],
+        partials_b: &[DeviceRange<'_>],
+        outs_a: &[DeviceRange<'_>],
+        outs_b: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count_a: usize,
+        count_b: usize,
+        mode: RingMode,
+    ) -> Result<(), EngError> {
+        self.check_members(contexts, streams.len())?;
+        if partials_a.len() != self.layout.cards
+            || partials_b.len() != self.layout.cards
+            || outs_a.len() != self.layout.cards
+            || outs_b.len() != self.layout.cards
+            || statuses.len() != self.layout.cards
+        {
+            return Err(bad(
+                "paired partials, outs and statuses are one range per device".into(),
+            ));
+        }
+        let total = Self::pair_payload_values(count_a, count_b).ok_or_else(|| {
+            bad(format!(
+                "invalid paired exchange counts ({count_a}, {count_b})"
+            ))
+        })?;
+        check_exchange_count(self.layout, total, mode)?;
+        let (seq, next) = self.take_seq()?;
+        let bytes_a = count_a * VALUE_BYTES;
+        let bytes_b = count_b * VALUE_BYTES;
+        if partials_a
+            .iter()
+            .chain(outs_a)
+            .any(|range| range.bytes() < bytes_a)
+            || partials_b
+                .iter()
+                .chain(outs_b)
+                .any(|range| range.bytes() < bytes_b)
+            || statuses.iter().any(|range| range.bytes() < 4)
+        {
+            return Err(bad(
+                "a paired exchange range is shorter than its payload".into()
+            ));
+        }
+        for source in 0..self.layout.cards {
+            self.publish_pair_from_source(
+                contexts,
+                streams,
+                source,
+                partials_a[source],
+                count_a,
+                partials_b[source],
+                count_b,
+                seq,
+                mode.f32_payload(),
+            )?;
+        }
+        for (owner, context) in contexts.iter().enumerate() {
+            let out_a = context.raw_range(&outs_a[owner])?;
+            let own_a = context.raw_range(&partials_a[owner])?;
+            let out_b = context.raw_range(&outs_b[owner])?;
+            let own_b = context.raw_range(&partials_b[owner])?;
+            let word = context.raw_range(&statuses[owner])?;
+            let mut slots = Vec::with_capacity(self.layout.cards - 1);
+            for source in 0..self.layout.cards {
+                if source != owner {
+                    slots.push(self.slot_address(owner, source, seq)?);
+                }
+            }
+            context.launch_on(&streams[owner], |stream| {
+                native::peer_ring::wait_sum_pair(
+                    stream,
+                    out_a,
+                    own_a,
+                    count_a,
+                    out_b,
+                    own_b,
+                    count_b,
+                    &slots,
+                    seq,
+                    mode.f32_payload(),
+                    TIMEOUT_CYCLES,
+                    word,
+                )
+            })?;
         }
         self.next_seq.set(next);
         Ok(())
@@ -533,6 +902,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pair_payload_values_keeps_eight_element_alignment() {
+        assert_eq!(PeerRing::pair_payload_values(16_384, 2048), Some(18_432));
+        assert_eq!(PeerRing::pair_payload_values(1, 5), Some(13));
+        assert_eq!(PeerRing::pair_payload_values(17, 3), Some(27));
+        assert_eq!(PeerRing::pair_payload_values(0, 1), None);
+        assert_eq!(PeerRing::pair_payload_values(1, 0), None);
+        let layout = MailboxLayout::new(2, 18_432).expect("combined MoE layout");
+        assert!(check_exchange_count(layout, 18_432, RingMode::F32).is_ok());
+        assert!(check_exchange_count(layout, 18_432, RingMode::F16).is_ok());
+    }
+
+    #[test]
+    fn host_staged_admission_respects_authoritative_host_spare_and_overflow() {
+        assert!(admit_host_staging_bytes(usize::MAX, 4096).is_err());
+        // For MemTotal = 16 GiB, os_floor_of(16 GiB) = 4 GiB. With 4 GiB + 8 MiB
+        // available, 2 MiB fits while 32 MiB must be refused.
+        let tight = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 4202496 kB\n",
+            None,
+        )
+        .expect("tight meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(tight));
+        assert_eq!(
+            admit_host_staging_bytes(2, 1 << 20).expect("2 MiB fits"),
+            2 << 20
+        );
+        let err = admit_host_staging_bytes(2, 16 << 20).expect_err("tight host spare must refuse");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
+        assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
+
+        let roomy = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\n",
+            None,
+        )
+        .expect("roomy meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(roomy));
+        let ok = admit_host_staging_bytes(2, 16 << 20).expect("roomy host spare admits");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(ok, 32 << 20);
     }
 
     #[test]
@@ -1664,6 +2077,195 @@ mod device_tests {
                 assert_eq!(got_a[i], a0[i] + a1[i], "ring_a card {card} idx {i}");
                 assert_eq!(got_b[i], b0[i] + b1[i], "ring_b card {card} idx {i}");
             }
+        }
+    }
+
+    #[test]
+    fn combined_pair_exchange_matches_split_f32_and_f16_and_uses_one_sequence() {
+        if !device_present("combined_pair_exchange_matches_split_f32_and_f16_and_uses_one_sequence")
+        {
+            return;
+        }
+        for &(ca, cb) in &[(17usize, 5usize), (2051usize, 1029usize)] {
+            let cap = PeerRing::pair_payload_values(ca, cb).expect("pair capacity");
+            let (contexts, streams, ring) = two_context_ring(cap);
+            let a0: Vec<f32> = (0..ca).map(|i| ((i % 23) as f32) * 0.25 - 2.0).collect();
+            let a1: Vec<f32> = (0..ca).map(|i| 5.0 - ((i % 19) as f32) * 0.5).collect();
+            let b0: Vec<f32> = (0..cb).map(|i| (i as f32) * 0.125 + 1.0).collect();
+            let b1: Vec<f32> = (0..cb).map(|i| -0.5 + ((i % 13) as f32) * 0.25).collect();
+            let pa = [
+                upload_f32(&contexts[0], &streams[0], &a0).expect("pa0"),
+                upload_f32(&contexts[1], &streams[1], &a1).expect("pa1"),
+            ];
+            let pb = [
+                upload_f32(&contexts[0], &streams[0], &b0).expect("pb0"),
+                upload_f32(&contexts[1], &streams[1], &b1).expect("pb1"),
+            ];
+            let oa_split = [
+                contexts[0].allocate(ca * 4).expect("oas0"),
+                contexts[1].allocate(ca * 4).expect("oas1"),
+            ];
+            let ob_split = [
+                contexts[0].allocate(cb * 4).expect("obs0"),
+                contexts[1].allocate(cb * 4).expect("obs1"),
+            ];
+            let oa_pair = [
+                contexts[0].allocate(ca * 4).expect("oap0"),
+                contexts[1].allocate(ca * 4).expect("oap1"),
+            ];
+            let ob_pair = [
+                contexts[0].allocate(cb * 4).expect("obp0"),
+                contexts[1].allocate(cb * 4).expect("obp1"),
+            ];
+            let s_split = [
+                upload_f32(&contexts[0], &streams[0], &[0.0]).expect("ss0"),
+                upload_f32(&contexts[1], &streams[1], &[0.0]).expect("ss1"),
+            ];
+            let s_pair = [
+                upload_f32(&contexts[0], &streams[0], &[0.0]).expect("sp0"),
+                upload_f32(&contexts[1], &streams[1], &[0.0]).expect("sp1"),
+            ];
+            for mode in [RingMode::F32, RingMode::F16] {
+                let seq_before_split = ring.next_seq.get();
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &[whole(&pa[0]), whole(&pa[1])],
+                    &[whole(&oa_split[0]), whole(&oa_split[1])],
+                    &[whole(&s_split[0]), whole(&s_split[1])],
+                    ca,
+                    mode,
+                )
+                .expect("split a");
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &[whole(&pb[0]), whole(&pb[1])],
+                    &[whole(&ob_split[0]), whole(&ob_split[1])],
+                    &[whole(&s_split[0]), whole(&s_split[1])],
+                    cb,
+                    mode,
+                )
+                .expect("split b");
+                assert_eq!(ring.next_seq.get(), seq_before_split + 2);
+
+                let seq_before_pair = ring.next_seq.get();
+                ring.exchange_sum_pair(
+                    &contexts,
+                    &streams,
+                    &[whole(&pa[0]), whole(&pa[1])],
+                    &[whole(&pb[0]), whole(&pb[1])],
+                    &[whole(&oa_pair[0]), whole(&oa_pair[1])],
+                    &[whole(&ob_pair[0]), whole(&ob_pair[1])],
+                    &[whole(&s_pair[0]), whole(&s_pair[1])],
+                    ca,
+                    cb,
+                    mode,
+                )
+                .expect("pair sum");
+                assert_eq!(ring.next_seq.get(), seq_before_pair + 1);
+
+                for (card, stream) in streams.iter().enumerate() {
+                    stream.synchronize().expect("sync");
+                    assert_eq!(status_of(&s_split[card], stream).expect("ss"), 0);
+                    assert_eq!(status_of(&s_pair[card], stream).expect("sp"), 0);
+                    assert_eq!(
+                        download_f32(&oa_pair[card], stream, ca).expect("dl a pair"),
+                        download_f32(&oa_split[card], stream, ca).expect("dl a split"),
+                        "pair A bit-exact vs split ({ca},{cb}) {mode:?} card {card}"
+                    );
+                    assert_eq!(
+                        download_f32(&ob_pair[card], stream, cb).expect("dl b pair"),
+                        download_f32(&ob_split[card], stream, cb).expect("dl b split"),
+                        "pair B bit-exact vs split ({ca},{cb}) {mode:?} card {card}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_staged_ring_exchanges_f32_f16_pair_and_broadcast_cleanly() {
+        if !device_present("host_staged_ring_exchanges_f32_f16_pair_and_broadcast_cleanly") {
+            return;
+        }
+        let ca = 17usize;
+        let cb = 9usize;
+        let cap = PeerRing::pair_payload_values(ca, cb).expect("pair cap");
+        let contexts = vec![
+            CudaContext::with_admission_on(0, &served_admission()).expect("c0"),
+            CudaContext::with_admission_on(0, &served_admission()).expect("c1"),
+        ];
+        let streams = vec![
+            contexts[0].stream().expect("s0"),
+            contexts[1].stream().expect("s1"),
+        ];
+        let ring =
+            PeerRing::new_with_transport(&contexts, cap, RingTransport::HostStaged).expect("ring");
+        let a0: Vec<f32> = (0..ca).map(|i| i as f32 + 0.5).collect();
+        let a1: Vec<f32> = (0..ca).map(|i| 10.0 - i as f32).collect();
+        let b0: Vec<f32> = (0..cb).map(|i| (i as f32) * 0.25).collect();
+        let b1: Vec<f32> = (0..cb).map(|i| 3.0 + (i as f32) * 0.5).collect();
+        let pa = [
+            upload_f32(&contexts[0], &streams[0], &a0).expect("pa0"),
+            upload_f32(&contexts[1], &streams[1], &a1).expect("pa1"),
+        ];
+        let pb = [
+            upload_f32(&contexts[0], &streams[0], &b0).expect("pb0"),
+            upload_f32(&contexts[1], &streams[1], &b1).expect("pb1"),
+        ];
+        let oa = [
+            contexts[0].allocate(ca * 4).expect("oa0"),
+            contexts[1].allocate(ca * 4).expect("oa1"),
+        ];
+        let ob = [
+            contexts[0].allocate(cb * 4).expect("ob0"),
+            contexts[1].allocate(cb * 4).expect("ob1"),
+        ];
+        let statuses = [
+            upload_f32(&contexts[0], &streams[0], &[0.0]).expect("st0"),
+            upload_f32(&contexts[1], &streams[1], &[0.0]).expect("st1"),
+        ];
+        for mode in [RingMode::F32, RingMode::F16] {
+            ring.exchange_sum_pair(
+                &contexts,
+                &streams,
+                &[whole(&pa[0]), whole(&pa[1])],
+                &[whole(&pb[0]), whole(&pb[1])],
+                &[whole(&oa[0]), whole(&oa[1])],
+                &[whole(&ob[0]), whole(&ob[1])],
+                &[whole(&statuses[0]), whole(&statuses[1])],
+                ca,
+                cb,
+                mode,
+            )
+            .expect("host-staged pair exchange");
+            for (card, stream) in streams.iter().enumerate() {
+                stream.synchronize().expect("sync");
+                assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+                let got_a = download_f32(&oa[card], stream, ca).expect("got_a");
+                let got_b = download_f32(&ob[card], stream, cb).expect("got_b");
+                for i in 0..ca {
+                    assert_eq!(got_a[i], a0[i] + a1[i]);
+                }
+                for i in 0..cb {
+                    assert_eq!(got_b[i], b0[i] + b1[i]);
+                }
+            }
+        }
+        ring.broadcast(
+            &contexts,
+            &streams,
+            1,
+            whole(&pa[1]),
+            &[whole(&oa[0]), whole(&oa[1])],
+            &[whole(&statuses[0]), whole(&statuses[1])],
+            ca,
+        )
+        .expect("host-staged broadcast");
+        for (card, stream) in streams.iter().enumerate() {
+            stream.synchronize().expect("sync bcast");
+            assert_eq!(download_f32(&oa[card], stream, ca).expect("got"), a1);
         }
     }
 }

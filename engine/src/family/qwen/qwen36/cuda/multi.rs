@@ -122,6 +122,31 @@ pub(crate) enum TokenOp {
 /// between them, and inside each full-attention layer a K and a V gather
 /// (two sequences; see [`TokenOp::KvGatherV`]) queued before that layer's
 /// mixer sum.
+/// Runtime `PeerRing` barrier sequences executed per decoded token:
+/// when `combine_moe_sum` is false, `MoeSum` executes two separate
+/// `exchange_sum` calls (`expert_down` and `shared_out`) per layer (`181` vs
+/// `141` on Qwen3.6-35B-A3B); when true, both share one sequence (`-40`
+/// barriers, matching `exchange_plan` 1:1 at `141` sequences). Note that
+/// `RouteBroadcast` internally runs 3 sequential broadcasts and is counted here
+/// as one logical op per layer, identical across both modes.
+pub(crate) fn runtime_moe_and_ring_sequences(
+    layers: &[AttentionKind],
+    combine_moe_sum: bool,
+) -> (usize, usize) {
+    let ops = exchange_plan(layers);
+    let moe_ops = ops
+        .iter()
+        .filter(|op| matches!(op, TokenOp::MoeSum { .. }))
+        .count();
+    let moe_sequences = if combine_moe_sum {
+        moe_ops
+    } else {
+        moe_ops * 2
+    };
+    let total_sequences = ops.len() + (moe_sequences - moe_ops);
+    (moe_sequences, total_sequences)
+}
+
 pub(crate) fn exchange_plan(layers: &[AttentionKind]) -> Vec<TokenOp> {
     let mut ops = Vec::with_capacity(1 + layers.len() * 3 + 20);
     ops.push(TokenOp::EmbedBroadcast);
@@ -237,5 +262,15 @@ mod tests {
             assert_ne!(folded, 0);
             assert_eq!(folded & 0b1111, 0, "ring bits must not alias step bits");
         }
+    }
+
+    #[test]
+    fn combining_moe_sum_saves_forty_ring_barriers_per_token() {
+        let layers: Vec<AttentionKind> = QWEN3_6_35B_A3B.layers_attention.to_vec();
+        let (moe_split, seq_split) = runtime_moe_and_ring_sequences(&layers, false);
+        let (moe_combined, seq_combined) = runtime_moe_and_ring_sequences(&layers, true);
+        assert_eq!((moe_split, seq_split), (80, 181));
+        assert_eq!((moe_combined, seq_combined), (40, 141));
+        assert_eq!(seq_split - seq_combined, layers.len());
     }
 }

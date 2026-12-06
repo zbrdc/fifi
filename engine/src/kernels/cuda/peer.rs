@@ -97,36 +97,173 @@ pub(crate) fn check_device_list(devices: &[usize], visible: usize) -> Result<Vec
 /// set, and direct access for every ordered pair of distinct devices. The
 /// first failing pair is named with the usual causes, because "peer access
 /// off" alone sends the operator to three different settings.
-pub(crate) fn check_peer_facts(facts: &[DeviceFacts]) -> Result<(), String> {
+/// CUDA compute capability version tuple `(major, minor)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ComputeCapability {
+    pub(crate) major: c_int,
+    pub(crate) minor: c_int,
+}
+
+impl ComputeCapability {
+    pub(crate) const fn new(major: c_int, minor: c_int) -> Self {
+        Self { major, minor }
+    }
+
+    pub(crate) const fn supports_system_atomics(self) -> bool {
+        self.major >= 7
+    }
+
+    pub(crate) const fn supports_turing_plus(self) -> bool {
+        self.major > 7 || (self.major == 7 && self.minor >= 5)
+    }
+
+    pub(crate) const fn supports_ampere_mma(self) -> bool {
+        self.major >= 8
+    }
+}
+
+/// Per-device execution capabilities decoupled from peer transport topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceExecutionCapability {
+    pub(crate) device: usize,
+    pub(crate) cc: ComputeCapability,
+    pub(crate) multiprocessors: u32,
+    pub(crate) supports_system_atomics: bool,
+    pub(crate) supports_turing_plus: bool,
+    pub(crate) supports_ampere_mma: bool,
+}
+
+impl DeviceExecutionCapability {
+    pub(crate) fn from_facts(fact: &DeviceFacts) -> Self {
+        let cc = ComputeCapability::new(fact.cc_major, fact.cc_minor);
+        Self {
+            device: fact.device,
+            cc,
+            multiprocessors: fact.multiprocessors,
+            supports_system_atomics: cc.supports_system_atomics(),
+            supports_turing_plus: cc.supports_turing_plus(),
+            supports_ampere_mma: cc.supports_ampere_mma(),
+        }
+    }
+}
+
+/// Communication transport mode qualified across a device set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerTransportKind {
+    DirectP2P,
+    HostStaged,
+}
+
+/// Independent qualification policy gating heterogeneous execution and host-staged transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerTopologyPolicy {
+    pub(crate) allow_mixed_compute_capability: bool,
+    pub(crate) allow_host_staged_fallback: bool,
+    pub(crate) min_cc: ComputeCapability,
+}
+
+impl PeerTopologyPolicy {
+    /// Default strict production policy: identical compute capabilities and bidirectional direct P2P.
+    pub(crate) const fn strict() -> Self {
+        Self {
+            allow_mixed_compute_capability: false,
+            allow_host_staged_fallback: false,
+            min_cc: ComputeCapability::new(7, 0),
+        }
+    }
+
+    /// Reads opt-in overrides (`INFERENCE_CUDA_PEER_MIXED_CC=1`,
+    /// `INFERENCE_CUDA_PEER_HOST_STAGED=1`) while keeping the strict policy default.
+    pub(crate) fn from_env() -> Self {
+        let flag = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        Self {
+            allow_mixed_compute_capability: flag("INFERENCE_CUDA_PEER_MIXED_CC"),
+            allow_host_staged_fallback: flag("INFERENCE_CUDA_PEER_HOST_STAGED"),
+            ..Self::strict()
+        }
+    }
+}
+
+/// Qualified capability and transport verdict for a multi-GPU set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerExecutionPlan {
+    pub(crate) devices: Vec<DeviceExecutionCapability>,
+    pub(crate) transport: PeerTransportKind,
+    pub(crate) homogeneous_cc: bool,
+}
+
+impl PeerExecutionPlan {
+    pub(crate) fn ring_transport(&self) -> super::peer_ring::RingTransport {
+        match self.transport {
+            PeerTransportKind::DirectP2P => super::peer_ring::RingTransport::DirectP2P,
+            PeerTransportKind::HostStaged => super::peer_ring::RingTransport::HostStaged,
+        }
+    }
+}
+
+/// Validates device execution capabilities independently of peer communication transport.
+pub(crate) fn plan_peer_execution(
+    facts: &[DeviceFacts],
+    policy: PeerTopologyPolicy,
+) -> Result<PeerExecutionPlan, String> {
     let Some(first) = facts.first() else {
         return Err("the device set is empty".to_owned());
     };
-    for fact in &facts[1..] {
+    let mut devices = Vec::with_capacity(facts.len());
+    let mut homogeneous_cc = true;
+    for fact in facts {
+        let cap = DeviceExecutionCapability::from_facts(fact);
         if (fact.cc_major, fact.cc_minor) != (first.cc_major, first.cc_minor) {
-            return Err(format!(
-                "device {} is compute capability {}.{} but device {} is {}.{}; \
-                 a device set needs one compute capability",
-                fact.device,
-                fact.cc_major,
-                fact.cc_minor,
-                first.device,
-                first.cc_major,
-                first.cc_minor
-            ));
-        }
-    }
-    for (i, fact) in facts.iter().enumerate() {
-        for (j, peer) in facts.iter().enumerate() {
-            if i != j && !fact.can_access.get(j).copied().unwrap_or(false) {
+            homogeneous_cc = false;
+            if !policy.allow_mixed_compute_capability {
                 return Err(format!(
-                    "device {} cannot directly access device {} \
-                     (peer access off, IOMMU not in pass-through, or BAR1 too small)",
-                    fact.device, peer.device
+                    "device {} is compute capability {}.{} but device {} is {}.{};                      a device set needs one compute capability",
+                    fact.device,
+                    fact.cc_major,
+                    fact.cc_minor,
+                    first.device,
+                    first.cc_major,
+                    first.cc_minor
                 ));
             }
         }
+        if cap.cc < policy.min_cc || !cap.supports_system_atomics {
+            return Err(format!(
+                "device {} is compute capability {}.{}; peer ring requires >= {}.{}",
+                fact.device, cap.cc.major, cap.cc.minor, policy.min_cc.major, policy.min_cc.minor
+            ));
+        }
+        devices.push(cap);
     }
-    Ok(())
+    let mut blocked_pair: Option<(usize, usize)> = None;
+    'outer: for (i, fact) in facts.iter().enumerate() {
+        for (j, peer) in facts.iter().enumerate() {
+            if i != j && !fact.can_access.get(j).copied().unwrap_or(false) {
+                blocked_pair = Some((fact.device, peer.device));
+                break 'outer;
+            }
+        }
+    }
+    let transport = match blocked_pair {
+        None => PeerTransportKind::DirectP2P,
+        Some(_) if policy.allow_host_staged_fallback => PeerTransportKind::HostStaged,
+        Some((src, dst)) => {
+            return Err(format!(
+                "device {src} cannot directly access device {dst}                  (peer access off, IOMMU not in pass-through, or BAR1 too small)"
+            ));
+        }
+    };
+    Ok(PeerExecutionPlan {
+        devices,
+        transport,
+        homogeneous_cc,
+    })
+}
+
+/// Test-only shorthand for `plan_peer_execution(facts, PeerTopologyPolicy::strict())`.
+#[cfg(test)]
+pub(crate) fn check_peer_facts(facts: &[DeviceFacts]) -> Result<(), String> {
+    plan_peer_execution(facts, PeerTopologyPolicy::strict()).map(|_| ())
 }
 
 fn probe_error(status: c_int) -> EngError {
@@ -285,5 +422,51 @@ mod tests {
         );
         assert_eq!(facts[0].can_access, vec![true]);
         enable_peer_access(&[0]).expect("single-device enable is a no-op");
+    }
+
+    #[test]
+    fn capability_and_transport_plan_separates_heterogeneous_execution_from_fallback() {
+        let turing_ampere_p2p = [
+            facts(0, (7, 5), &[true, true]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        assert!(plan_peer_execution(&turing_ampere_p2p, PeerTopologyPolicy::strict()).is_err());
+
+        let mixed_policy = PeerTopologyPolicy {
+            allow_mixed_compute_capability: true,
+            allow_host_staged_fallback: false,
+            min_cc: ComputeCapability::new(7, 5),
+        };
+        let plan = plan_peer_execution(&turing_ampere_p2p, mixed_policy).expect("mixed direct");
+        assert!(!plan.homogeneous_cc);
+        assert_eq!(plan.transport, PeerTransportKind::DirectP2P);
+        assert!(plan.devices[0].supports_turing_plus && !plan.devices[0].supports_ampere_mma);
+        assert!(plan.devices[1].supports_turing_plus && plan.devices[1].supports_ampere_mma);
+
+        let turing_ampere_blocked = [
+            facts(0, (7, 5), &[true, false]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        assert!(plan_peer_execution(&turing_ampere_blocked, mixed_policy).is_err());
+        let staged_policy = PeerTopologyPolicy {
+            allow_host_staged_fallback: true,
+            ..mixed_policy
+        };
+        let staged = plan_peer_execution(&turing_ampere_blocked, staged_policy).expect("staged");
+        assert_eq!(staged.transport, PeerTransportKind::HostStaged);
+        assert_eq!(
+            staged.ring_transport(),
+            super::super::peer_ring::RingTransport::HostStaged
+        );
+
+        let pre_volta = [
+            facts(0, (6, 1), &[true, true]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        assert!(
+            plan_peer_execution(&pre_volta, staged_policy)
+                .expect_err("pre-volta")
+                .contains("peer ring requires >= 7.5")
+        );
     }
 }
