@@ -1499,8 +1499,22 @@ mod tests {
         .expect("the health poll");
         assert!(observed);
         // A worker that reports an identity although the front has the switch off does not
-        // change the front's row: the gate is the front's own switch.
-        worker.status.lock().unwrap_or_else(poison).instance_id = Some(own.clone());
+        // change the front's row: the gate is the front's own switch. With the switch on the
+        // poll read it from the worker's own row, and the test does not write it.
+        if crate::family::engine_identity::EngineIdentity::Enabled.on() {
+            assert_eq!(
+                worker
+                    .status
+                    .lock()
+                    .unwrap_or_else(poison)
+                    .instance_id
+                    .as_deref(),
+                Some(own.as_str()),
+                "the health poll reads the worker's instance identity"
+            );
+        } else {
+            worker.status.lock().unwrap_or_else(poison).instance_id = Some(own.clone());
+        }
         let (status, _headers, bytes) = testkit::send(
             &router(Arc::clone(&state)),
             testkit::get("/v1/engines", Some(testkit::API_KEY)),

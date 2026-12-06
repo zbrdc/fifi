@@ -80,7 +80,7 @@ fn process_nonce() -> [u8; 32] {
 #[cfg(test)]
 pub(crate) fn run_test_with_the_switch_on(test: &str) {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([test, "--test-threads=1"])
+        .args([test, "--exact", "--test-threads=1"])
         .env("FIFI_ENGINE_IDENTITY", "1")
         .output()
         .expect("run the test binary");
