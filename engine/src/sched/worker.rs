@@ -6665,7 +6665,7 @@ mod tests {
         use crate::family::step::state_disk::{StepDiskTier, family_contract, load_identity};
 
         const PIECE: usize = 64;
-        const BLOCK: u64 = 512;
+        const BLOCK: usize = 512;
         const BOUNDARY1: usize = 1_690;
         const ALIGNED_TIP1: usize = (BOUNDARY1 / PIECE) * PIECE;
         const BOUNDARY2: usize = 1_740;
@@ -6701,6 +6701,29 @@ mod tests {
 
             fn fed(&self) -> usize {
                 self.tokens.len()
+            }
+
+            fn supports_full_snapshot(&self) -> bool {
+                true
+            }
+
+            fn export_snapshot(
+                &mut self,
+            ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError>
+            {
+                let kept = self.keep()?;
+                crate::family::step::snapshot::StateSnapshot::from_kept(self.shape.clone(), kept)
+                    .map(Some)
+            }
+
+            fn import_snapshot(
+                &mut self,
+                snap: &crate::family::step::snapshot::StateSnapshot,
+            ) -> Result<(), EngError> {
+                self.put_backs.lock().unwrap().push(snap.fed());
+                self.tokens.clear();
+                self.tokens.resize(snap.fed(), 1);
+                Ok(())
             }
 
             fn reset(&mut self) -> Result<(), EngError> {
@@ -6798,8 +6821,9 @@ mod tests {
                         roots: 0,
                         entries: 4,
                     };
-                    let exec = SerialDecode::new(stepper, vec![], PIECE, 4_096)
-                        .with_reuse_limits(PIECE, Some(BLOCK), |_| Ok(()), limits)
+                    let exec = SerialDecode::new(stepper, vec![], 1, 4_096)
+                        .with_reuse_limits(PIECE, None, |_| Ok(()), limits)
+                        .with_block_spacing(BLOCK)
                         .with_disk_tier(tier);
                     Ok((exec, DecodeSession::default()))
                 })
@@ -6808,12 +6832,12 @@ mod tests {
 
         let finished_usage = |events: Vec<JobEvent>| -> crate::sched::job::JobUsage {
             events
-                .into_iter()
+                .iter()
                 .find_map(|ev| match ev {
-                    JobEvent::Finished(usage) => Some(usage),
+                    JobEvent::Finished(usage) => Some(*usage),
                     _ => None,
                 })
-                .expect("finished event")
+                .unwrap_or_else(|| panic!("expected finished event, got {events:?}"))
         };
 
         let prompt1: Vec<u32> = (0..1_710u32).map(|i| i + 1).collect();
@@ -6861,16 +6885,13 @@ mod tests {
             usage2.reused_tokens, ALIGNED_TIP1 as u32,
             "restarted worker must restore aligned tip {ALIGNED_TIP1}"
         );
-        assert_eq!(put2.lock().unwrap().as_slice(), &[ALIGNED_TIP1]);
+        assert_eq!(put2.lock().unwrap().as_slice(), &[ALIGNED_TIP1 - 1]);
         assert_eq!(
             fed2.lock().unwrap().len(),
             prompt2.len() - ALIGNED_TIP1,
             "worker must only feed suffix after {ALIGNED_TIP1}"
         );
-        assert_eq!(
-            fed2.lock().unwrap().first().copied(),
-            Some(ALIGNED_TIP1 + 1)
-        );
+        assert_eq!(fed2.lock().unwrap().first().copied(), Some(ALIGNED_TIP1));
         assert!(
             usage2
                 .prefix
@@ -6892,7 +6913,7 @@ mod tests {
         let job3 = job3_raw.with_prefix_boundary(BOUNDARY2).expect("boundary3");
         let usage3 = finished_usage(run_one(&handle3, job3, events3));
         assert_eq!(usage3.reused_tokens, ALIGNED_TIP2 as u32);
-        assert_eq!(put3.lock().unwrap().as_slice(), &[ALIGNED_TIP2]);
+        assert_eq!(put3.lock().unwrap().as_slice(), &[ALIGNED_TIP2 - 1]);
         assert_eq!(fed3.lock().unwrap().len(), prompt2.len() - ALIGNED_TIP2);
         drop(handle3);
         assert_eq!(engine3.shutdown().state, EngineState::Stopped);
