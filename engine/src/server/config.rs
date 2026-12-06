@@ -567,14 +567,13 @@ impl Config {
                 || engine.family == INKLING2_FAMILY
                 || engine.family == INKLING_FAMILY
                 || engine.family == MELLUM_FAMILY
+                || engine.family == FLINT_FAMILY
             {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));
                     continue;
                 }
                 engine.kv_cache = Some(cache);
-            } else if engine.family == FLINT_FAMILY {
-                errors.push(refuse("the flint family has no GGUF disk tier yet"));
             } else {
                 errors.push(refuse(&format!(
                     "the {} family does not keep an on-disk prefix cache",
@@ -1732,12 +1731,12 @@ mod tests {
             r#""family": "fake", "kv_cache": {"dir": "/c"}"#,
         );
         assert!(message(load(&fake)).contains("does not keep an on-disk prefix cache"));
-        // Flint has no disk tier: the key says so.
+        // Flint accepts on-disk `kv_cache` for GGUF `StepDiskTier` checkpoints.
         let flint = VALID.replace(
             r#""family": "fake""#,
             r#""family": "flint", "kv_cache": {"dir": "/c"}"#,
         );
-        assert!(message(load(&flint)).contains("no GGUF disk tier yet"));
+        assert!(load(&flint).is_ok());
     }
 
     #[test]

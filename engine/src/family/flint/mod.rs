@@ -44,6 +44,11 @@ mod mlx_state;
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 mod precision;
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) mod recipe;
 #[cfg(test)]
 mod tests;
 #[cfg(any(

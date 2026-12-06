@@ -27,6 +27,7 @@ use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
+    flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
     project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
     qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
@@ -37,6 +38,7 @@ use crate::family::{
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::prefill_geometry::PrefillGeometry,
     step::progressive_kv::StepProgressiveKvCoordinator,
+    step::recipe::{dense_tensors, gate_fuses},
     step::state::{SnapshotShape, StateSnapshot},
     step::state_disk::{DiskPlan, TIER_LABEL},
     step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
@@ -100,15 +102,12 @@ fn load_card_step(
     let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
     let t_ctx = Instant::now();
     let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
-    // The sampler's poller reads only while a context is bound; this binding ends with the
-    // function, before the context changes hands.
     let sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
     crate::family::mem::alloc_sampler::sample("q36_context");
     let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
     let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
     let (model, routing) = model_of(&gguf)?;
-    // The row-projector capacity needs the model's hidden size; checked before any weight loads.
     geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     let dev_mem = crate::family::mem::DEVICE;
@@ -536,6 +535,145 @@ pub(crate) fn start_with_sessions(
     })
 }
 
+/// Starts a Flint GGUF engine on CUDA through the shared [`LoopStep`], [`CardStep`], and
+/// [`StepDiskTier`] execution contract, automatically overflowing trailing routed expert stacks
+/// to pinned host memory (or using `CompactedExpertStore` when `FIFI_MOE_EVICT=1`) when free
+/// VRAM cannot hold all experts plus target KV caches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_flint(
+    file: PathBuf,
+    limits: GgufLimits,
+    ready_note: ReadyNote,
+    eos: Vec<u32>,
+    sampler_vocab: usize,
+    text_identity: crate::tokenizer::TokenizerIdentity,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+    context_limit: Option<u32>,
+    prefix_reuse: bool,
+    geometry: PrefillGeometry,
+) -> Result<(Engine, u32), EngError> {
+    let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
+    let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
+    let gguf_preview = crate::weights::GgufWeights::open_any_type(&file, limits, None)?;
+    let flint = FlintGgufSpec::from_weights(&gguf_preview)?;
+    drop(gguf_preview);
+    let trained = u32::try_from(flint.context).unwrap_or(u32::MAX);
+    bounded_context("card", context_limit, trained)?;
+    geometry.check_capacity(flint.hidden)?;
+    let mut guard = acquire_card_guard()?;
+    let requested = context_limit.map(|v| v as usize);
+    let piece = geometry.piece_rows;
+    let slack = piece.max(16);
+    let pos_enc = flint.position_encoding();
+    let vocab = flint.vocab;
+    let hidden = flint.hidden;
+
+    spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
+        let began = Instant::now();
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
+        let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
+        let model_layers = flint.layers();
+        let all_names = tensors(&model_layers);
+        let (loaded, mut expert_store) = if evict_cfg.enabled {
+            let moe_dims = crate::family::step::moe::Dims {
+                hidden: flint.hidden,
+                inner: flint.expert_ff,
+                experts: flint.experts,
+                used: flint.experts_used,
+                gated_shared: false,
+            };
+            let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
+            let (loaded, store) =
+                crate::family::step::expert_store::open_evict_store_without_routed(
+                    &ctx,
+                    &gguf,
+                    Some(&file),
+                    &model_layers,
+                    flint.head_dim,
+                    moe_dims,
+                    piece,
+                    kv_per_cell,
+                    evict_cfg,
+                )?;
+            (loaded, Some(store))
+        } else {
+            let dense = dense_tensors(&model_layers, Some("output.weight"));
+            let fuses = gate_fuses(&model_layers, flint.head_dim);
+            let target_kv = requested.unwrap_or_else(|| flint.context.min(32_768));
+            let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
+            let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count() as u64;
+            let swa_row_bytes = (2 * flint.heads_kv * flint.head_dim * 2) as u64;
+            let base = crate::family::mem::DEVICE.runtime_overhead_floor
+                + (768 << 20)
+                + swa_layers
+                    .saturating_mul((flint.sliding_window + slack) as u64)
+                    .saturating_mul(swa_row_bytes);
+            let reserve_bytes = crate::family::step::expert_store::kv_device_reserve(
+                "flint",
+                base,
+                kv_per_cell,
+                u64::try_from(target_kv).unwrap_or(u64::MAX),
+            )?;
+            let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
+                "flint",
+                &ctx,
+                &gguf,
+                &model_layers,
+                &all_names,
+                &dense,
+                &fuses,
+                reserve_bytes,
+                &["FIFI_FLINT_HOST_EXPERT_BYTES", "FIFI_HOST_EXPERT_BYTES"],
+            )?;
+            (loaded, None)
+        };
+        guard.commit();
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let dev_mem = crate::family::mem::DEVICE;
+        let mut step = LoopStep::open_flint_planned_with_experts(
+            Rc::clone(&ctx),
+            loaded,
+            &flint,
+            flint.context,
+            requested,
+            dev_mem.runtime_overhead_floor,
+            1,
+            true,
+            &mut expert_store,
+            piece,
+        )?;
+        step.configure_dormant_identity(gguf.header(), true)?;
+        let numeric_path = step.numeric_path();
+        let rows = step.cache_rows();
+        let kv_fmt = step.kv_format_label();
+        let gqa_group = flint.heads_q / flint.heads_kv.max(1);
+        let head_dim = flint.head_dim;
+        let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;
+        announce(u32::try_from(rows).unwrap_or(u32::MAX));
+        let (plain, session) = crate::family::step::stepper::serial_reuse_gguf_disk(
+            device,
+            eos,
+            sampler_vocab,
+            rows,
+            piece,
+            crate::family::flint::FAMILY,
+            "step.flint",
+            kv_cache.as_ref(),
+            prefix_reuse,
+            &file,
+            &header,
+            &text_identity,
+            &pos_enc,
+            numeric_path,
+        )?;
+        eprintln!(
+            "{FLINT_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} (prefix_reuse={prefix_reuse}) serves {rows} positions",
+            began.elapsed().as_secs_f64(),
+        );
+        Ok((plain, session))
+    })
+}
+
 fn open_card_disk(
     step: &LoopStep<'static>,
     prefix_limits: StoreLimits,
@@ -592,12 +730,27 @@ pub(crate) struct CardDevice {
 
 impl CardDevice {
     fn new_with_reserve(
-        mut step: LoopStep<'static>,
+        step: LoopStep<'static>,
         file: &Arc<GgufWeights>,
         model: &Model,
         extra_reserve: u64,
     ) -> Result<Self, EngError> {
-        let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
+        Self::new_for_shape(
+            step,
+            file,
+            model.shape.vocab,
+            model.shape.hidden,
+            extra_reserve,
+        )
+    }
+
+    fn new_for_shape(
+        mut step: LoopStep<'static>,
+        file: &Arc<GgufWeights>,
+        vocab: usize,
+        hidden: usize,
+        extra_reserve: u64,
+    ) -> Result<Self, EngError> {
         // With the table on the device a greedy step picks its token there and the host reads
         // eight bytes; without it the host gathers the row and reads the logits.
         if let Some(table) = crate::family::step::tail::device_table_with_reserve(
@@ -956,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_spill_planner_sizes_routed_recipes_uniformly() {
+    fn shared_spill_planner_sizes_routed_qwen_and_flint_recipes_uniformly() {
         use crate::family::step::expert_placement::{
             DevicePlacementBudget, HostPlacementBudget, PlacementTopology, RoutedWeightRole,
             RoutedWeightSummary, plan_routed_host_spill,
@@ -970,7 +1123,7 @@ mod tests {
         ])
         .unwrap();
         let reserve = crate::family::step::expert_store::kv_device_reserve(
-            "routed-moe",
+            "flint",
             crate::family::mem::DEVICE.runtime_overhead_floor + (768 << 20),
             65_536,
             32_768,
@@ -981,7 +1134,7 @@ mod tests {
             crate::family::mem::DEVICE.runtime_overhead_floor + (768 << 20) + 2_147_483_648
         );
         let plan = plan_routed_host_spill(
-            "routed-moe",
+            "flint",
             &summary,
             DevicePlacementBudget {
                 free_device_bytes: 20 * GIB,

@@ -232,6 +232,9 @@ struct PreTokenizer {
 /// - `minicpm5`: digits isolated in groups of up to three counted from the left, then
 ///   GPT-2 contractions, optional-space letters, digit runs, punctuation runs and
 ///   whitespace runs; no normalization.
+/// - `flint`: digits isolated in groups of up to three counted from the left, CJK/kana runs
+///   isolated, letter/contraction runs, punctuation/symbol runs, and whitespace runs; no
+///   normalization.
 fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
     let (patterns, nfc, ignore_merges) = match pre {
         "raon" => {
@@ -277,6 +280,15 @@ fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
             vec![
                 "\\p{N}{1,3}".to_owned(),
                 "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
+            false,
+            false,
+        ),
+        "flint" => (
+            vec![
+                "\\p{N}{1,3}".to_owned(),
+                format!("[{RAON_CJK}]+"),
+                "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
             ],
             false,
             false,
@@ -532,7 +544,7 @@ impl GgufTokenizer {
     fn byte_level_json(&self) -> Result<serde_json::Value, EngError> {
         let pre = pre_tokenizer(&self.pre).ok_or_else(|| {
             reject(format!(
-                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, mellum2, minicpm5)",
+                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, mellum2, minicpm5, flint)",
                 self.pre
             ))
         })?;
@@ -1572,6 +1584,7 @@ pub(crate) mod tests {
             ("pixtral", false, true),
             ("mellum2", false, false),
             ("minicpm5", false, false),
+            ("flint", false, false),
         ] {
             let path = tiny_file("gpt2", pre);
             let parts = GgufTokenizer::read(&path)

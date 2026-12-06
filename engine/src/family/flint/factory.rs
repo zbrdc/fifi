@@ -229,7 +229,9 @@ fn launch(
 
 #[cfg(any(
     test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
 ))]
 /// The pinned chat-template digest: also the park-identity `template`
 /// field, so engines and parks agree on one template identity.
@@ -238,7 +240,9 @@ const CHAT_TEMPLATE_JINJA_DIGEST: &[u8; 64] =
 
 #[cfg(any(
     test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
 ))]
 pub(super) fn pinned_template_sha() -> [u8; 32] {
     digest(CHAT_TEMPLATE_JINJA_DIGEST)
@@ -246,7 +250,9 @@ pub(super) fn pinned_template_sha() -> [u8; 32] {
 
 #[cfg(any(
     test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
 ))]
 /// The tested tokenizer release for this family, SHA-256 pinned file by
 /// file: RecursiveSI/flint-int4 revision 3b93f905, publisher manifest
@@ -276,7 +282,9 @@ pub(super) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
 
 #[cfg(any(
     test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
 ))]
 const fn digest(hex: &[u8; 64]) -> [u8; 32] {
     const fn nibble(c: u8) -> u8 {

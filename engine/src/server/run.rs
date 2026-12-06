@@ -33,6 +33,7 @@ use crate::storage_guard;
 use crate::tokenizer::TokenizerBundle;
 use axum::serve::ListenerExt;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -715,7 +716,13 @@ fn defaults_line(
 
 fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
     match config.family.as_str() {
-        flint::FAMILY => flint::factory::check_backend(),
+        flint::FAMILY => {
+            if flint_is_gguf_checkpoint(&config.model_dir) {
+                check_flint_gguf_backend(config)
+            } else {
+                flint::factory::check_backend()
+            }
+        }
         gemma4::FAMILY => gemma4::serve::check_backend(
             &config.model_dir,
             &crate::capability::probe::CompiledBackends::of_this_build(),
@@ -774,11 +781,141 @@ pub(crate) struct StartedEngine {
 /// prefix_reuse flag, and the ready note.
 pub(crate) type Starter = fn(&EngineConfig, bool, ReadyNote) -> Result<StartedEngine, EngError>;
 
+fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
+    if crate::family::gguf_select::is_gguf_file(model_dir) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(model_dir) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| crate::family::gguf_select::is_gguf_file(&entry.path()))
+}
+
+fn check_flint_gguf_backend(config: &EngineConfig) -> Result<(), EngError> {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    {
+        return crate::family::step::metal_serve::check_flint_backend(config.context_limit)
+            .map(|_| ());
+    }
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    {
+        let _ = config;
+        Ok(())
+    }
+    #[cfg(not(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    )))]
+    {
+        let _ = config;
+        Err(EngError::BadRequest(
+            "engine config: Flint GGUF requires --features native-cuda on Linux or --features native-metal on Apple Silicon".into(),
+        ))
+    }
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn load_flint_gguf_bundle(
+    gguf_path: &Path,
+    tokenizer_dir: &Path,
+) -> Result<TokenizerBundle, EngError> {
+    if !tokenizer_dir.as_os_str().is_empty() && tokenizer_dir.join("tokenizer.json").is_file() {
+        TokenizerBundle::load_for(
+            tokenizer_dir,
+            &flint::factory::tokenizer_pin(),
+            crate::family::FLINT_PROTOCOL,
+        )
+    } else {
+        crate::tokenizer::gguf::bundle_from_lone_gguf_for(gguf_path, crate::family::FLINT_PROTOCOL)
+    }
+}
+
 fn start_flint(
     config: &EngineConfig,
-    _prefix_reuse: bool,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
+    if flint_is_gguf_checkpoint(&config.model_dir) {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        {
+            if config.kv_cache.is_some() {
+                return Err(EngError::BadRequest(
+                    "engine config: Flint Metal GGUF does not attach kv_cache until unified streaming persistence lands".into(),
+                ));
+            }
+            let (engine, bundle, context_limit) =
+                crate::family::step::metal_serve::start_flint_entry(
+                    &config.model_dir,
+                    &config.tokenizer_dir,
+                    config.context_limit,
+                    prefix_reuse,
+                    ready_note,
+                )?;
+            return Ok(StartedEngine {
+                engine,
+                bundle: Arc::new(bundle),
+                context_limit,
+                effective: Vec::new(),
+            });
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            let files = crate::family::gguf_select::of_architecture(
+                &config.model_dir,
+                flint::recipe::ARCH,
+            )?;
+            let file = files[0].path.clone();
+            let bundle = load_flint_gguf_bundle(&file, &config.tokenizer_dir)?;
+            let eos = bundle.eos_token_ids().to_vec();
+            let sampler_vocab = usize::try_from(bundle.vocab_size())
+                .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
+            let text_identity = *bundle.identity();
+            let kv_cache = config
+                .kv_cache
+                .as_ref()
+                .map(|opts| opts.checked().map_err(EngError::BadRequest))
+                .transpose()?;
+            let limits = crate::weights::GgufLimits {
+                max_header_bytes: 128 << 20,
+                max_tensor_bytes: 8 << 30,
+            };
+            let (engine, context_limit) = crate::family::qwen::cuda::serve::start_flint(
+                file,
+                limits,
+                ready_note,
+                eos,
+                sampler_vocab,
+                text_identity,
+                kv_cache,
+                config.context_limit,
+                prefix_reuse,
+                crate::family::step::prefill_geometry::PrefillGeometry::default(),
+            )?;
+            return Ok(StartedEngine {
+                engine,
+                bundle: Arc::new(bundle),
+                context_limit,
+                effective: Vec::new(),
+            });
+        }
+        #[cfg(not(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "native-cuda", target_os = "linux")
+        )))]
+        {
+            check_flint_gguf_backend(config)?;
+            unreachable!("flint GGUF check must reject unsupported builds");
+        }
+    }
+    let _ = prefix_reuse;
+    flint::factory::check_backend()?;
+    if config.kv_cache.is_some() {
+        return Err(EngError::BadRequest(
+            "engine config: MLX flint checkpoints do not keep an on-disk kv_cache".into(),
+        ));
+    }
     let started =
         flint::factory::start_engine(&config.model_dir, &config.tokenizer_dir, ready_note)?;
     let effective = crate::capability::effective::flint_effective_for_build()?;
