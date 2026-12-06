@@ -6769,7 +6769,7 @@ mod tests {
             let plan = CheckpointPlan::for_layout(layout, 256, 2, None).expect("plan");
             let pos = PositionEncoding::None;
             let contract = family_contract("step.worker-eop", "host", shape, &pos, "chat");
-            let prefix_id = PrefixIdentity::pinned("w-eop".into(), "t-eop".into(), "c-eop".into());
+            let prefix_id = PrefixIdentity::pinned("w-eop", "t-eop", "c-eop");
             let identity = load_identity(&prefix_id, shape, contract, "step-worker-eop".into());
             let mut disk = crate::family::kv_disk::with_test_probe_rate(
                 crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
