@@ -368,12 +368,12 @@ impl KvTransformMeta {
         if tx.is_none() {
             return Ok(Self::NONE);
         }
-        if !allow_carriers && tx.is_research_carrier() {
+        if !allow_carriers && !tx.repr.is_native() {
             return Err(EngError::BadRequest(format!(
                 "{env_name}={raw:?} requires research carrier support"
             )));
         }
-        if let Some(expected_hd) = tx.expected_head_dim()
+        if let Some(expected_hd) = tx.basis.required_head_dim()
             && expected_hd != head_dim
         {
             return Err(EngError::BadRequest(format!(
