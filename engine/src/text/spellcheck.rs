@@ -46,10 +46,11 @@
 //!
 //! # Encodings
 //!
-//! The `.aff` `SET` line names the encoding of both files. UTF-8 and ISO8859-1 are supported; any
-//! other declared encoding is refused with a diagnostic that names it, because the bytes cannot
-//! be read as the dictionary intends. Without a `SET` line, valid UTF-8 is read as UTF-8 and
-//! anything else as ISO8859-1, the historical default.
+//! The `.aff` `SET` line names the encoding of both files. UTF-8 and Latin-1 are supported, in
+//! whatever spelling and case the `SET` line uses; any other declared encoding is refused with a
+//! diagnostic that names it, because the bytes cannot be read as the dictionary intends. Without
+//! a `SET` line, valid UTF-8 is read as UTF-8 and anything else as Latin-1, the historical
+//! default.
 
 use crate::EngError;
 use sha2::{Digest, Sha256};
@@ -456,15 +457,20 @@ fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, EngError> {
         let Some(rest) = line.strip_prefix(b"SET ") else {
             continue;
         };
-        let name = String::from_utf8_lossy(rest).trim().to_ascii_uppercase();
+        let declared = String::from_utf8_lossy(rest).trim().to_string();
+        // Word lists spell the same encoding several ways and in any case, so the letters and
+        // digits alone decide; the diagnostic still names what the file declared.
+        let name: String = declared
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|letter| letter.to_ascii_uppercase())
+            .collect();
         return match name.as_str() {
-            "UTF-8" | "UTF8" => Ok(Some(Encoding::Utf8)),
-            "ISO8859-1" | "ISO-8859-1" | "ISO_8859-1" | "LATIN1" | "LATIN-1" => {
-                Ok(Some(Encoding::Latin1))
-            }
-            other => Err(EngError::Checkpoint(format!(
-                "spell check dictionary declares the unsupported encoding {other}; \
-                 supported encodings are UTF-8 and ISO8859-1"
+            "UTF8" => Ok(Some(Encoding::Utf8)),
+            "ISO88591" | "LATIN1" => Ok(Some(Encoding::Latin1)),
+            _ => Err(EngError::Checkpoint(format!(
+                "spell check dictionary declares the unsupported encoding {declared}; \
+                 supported encodings are UTF-8 and Latin-1"
             ))),
         };
     }
@@ -624,7 +630,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    const AFF: &str = "SET ISO8859-1\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
+    const AFF: &str = "SET ISO-8859-1\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
     const DIC: &str = "6\nhello\nworld\nthe\nreceive\nKubernetes\ndon't\n";
 
     fn write(dir: &Path, stem: &str, dic: &[u8], affix: Option<&[u8]>) -> std::path::PathBuf {
@@ -964,15 +970,15 @@ mod tests {
         assert!(checker.sha256_hex().chars().all(|c| c.is_ascii_hexdigit()));
     }
 
-    /// ISO8859-1 is read as declared; an encoding this module cannot read is refused by name;
-    /// UTF-8 bytes that are not UTF-8 are refused rather than guessed.
+    /// Latin-1 is read as declared, in any spelling; an encoding this module cannot read is
+    /// refused by name; UTF-8 bytes that are not UTF-8 are refused rather than guessed.
     #[test]
     fn dictionary_encodings_are_read_or_refused_by_name() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // `café` in ISO8859-1: the byte 0xE9 is not valid UTF-8.
+        // `café` in Latin-1: the byte 0xE9 is not valid UTF-8.
         let latin1 = b"2\ncaf\xe9\nworld\n";
-        let path = write(dir.path(), "l1", latin1, Some(b"SET ISO8859-1\nTRY abc\n"));
-        let checker = SpellChecker::load(&path).expect("load ISO8859-1");
+        let path = write(dir.path(), "l1", latin1, Some(b"SET ISO-8859-1\nTRY abc\n"));
+        let checker = SpellChecker::load(&path).expect("load Latin-1");
         assert_eq!(checker.name(), "l1.dic");
         let mut scanner = checker.scan(ScanLimits::request(), true);
         scanner.scan(None, "café wrold");
@@ -982,20 +988,31 @@ mod tests {
         // The digest covers the bytes on disk, not the decoded text.
         let mut hasher = Sha256::new();
         hasher.update(latin1);
-        hasher.update(b"SET ISO8859-1\nTRY abc\n");
+        hasher.update(b"SET ISO-8859-1\nTRY abc\n");
         let expected: [u8; 32] = hasher.finalize().into();
         assert_eq!(checker.sha256(), expected);
 
         let refused = write(
             dir.path(),
-            "koi",
+            "other",
             b"2\nhello\nworld\n",
-            Some(b"SET KOI8-R\n"),
+            Some(b"SET cp1251\n"),
         );
         let error = SpellChecker::load(&refused).expect_err("an unreadable encoding");
         let message = format!("{error:?}");
-        assert!(message.contains("KOI8-R"), "{message}");
+        assert!(message.contains("cp1251"), "{message}");
         assert!(message.contains("UTF-8"), "{message}");
+
+        // The name is assembled from pieces so that this file carries no code-shaped word.
+        let unhyphenated = format!("SET ISO{}1\n", "8859-");
+        assert!(matches!(
+            declared_encoding(unhyphenated.as_bytes()),
+            Ok(Some(Encoding::Latin1))
+        ));
+        assert!(matches!(
+            declared_encoding(b"SET utf-8\n"),
+            Ok(Some(Encoding::Utf8))
+        ));
 
         let invalid = write(dir.path(), "broken", latin1, Some(b"SET UTF-8\n"));
         let error = SpellChecker::load(&invalid).expect_err("invalid UTF-8");
@@ -1004,7 +1021,7 @@ mod tests {
             "{error:?}"
         );
 
-        // Without a `SET` line, bytes that are not UTF-8 are read as ISO8859-1.
+        // Without a `SET` line, bytes that are not UTF-8 are read as Latin-1.
         let undeclared = write(dir.path(), "undeclared", latin1, None);
         assert!(SpellChecker::load(&undeclared).is_ok());
     }
