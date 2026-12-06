@@ -6712,7 +6712,7 @@ mod tests {
             ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError>
             {
                 let kept = self.keep()?;
-                crate::family::step::snapshot::StateSnapshot::from_kept(self.shape.clone(), kept)
+                crate::family::step::snapshot::StateSnapshot::from_kept(self.shape.clone(), &kept)
                     .map(Some)
             }
 
@@ -6831,13 +6831,14 @@ mod tests {
             };
 
         let finished_usage = |events: Vec<JobEvent>| -> crate::sched::job::JobUsage {
+            let debug_events = format!("{events:?}");
             events
-                .iter()
+                .into_iter()
                 .find_map(|ev| match ev {
-                    JobEvent::Finished(usage) => Some(*usage),
+                    JobEvent::Finished(usage) => Some(usage),
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("expected finished event, got {events:?}"))
+                .unwrap_or_else(|| panic!("expected finished event, got {debug_events}"))
         };
 
         let prompt1: Vec<u32> = (0..1_710u32).map(|i| i + 1).collect();
