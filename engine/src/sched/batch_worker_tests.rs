@@ -8,7 +8,9 @@ use crate::exec_fake::{FakeExecutor, FakeSession};
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::sampler::{Sampler, SamplingParams};
 use crate::family::session::{SaveKind, StoreLimits};
-use crate::sched::job::{Job, JobEvent, JobHandle, PrefillBankReport, PrefixHit, PrefixReport};
+use crate::sched::job::{
+    BudgetState, Job, JobEvent, JobHandle, KindState, PrefillBankReport, PrefixHit, PrefixReport,
+};
 use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
@@ -85,6 +87,9 @@ struct WindowFake {
     ceiling: Option<u64>,
     fail_after_emit: bool,
     draws: bool,
+    /// The answer of the state contract's positions hook, for a test whose window executor has a
+    /// session that exposes its positions.
+    positions: Option<(usize, Option<u32>)>,
     report: PrefixReport,
     bank_report: Option<PrefillBankReport>,
     /// The number of `prefill` calls so far, for the one-shot piece denial below.
@@ -181,6 +186,7 @@ impl WindowFake {
             ceiling: None,
             fail_after_emit: false,
             draws: false,
+            positions: None,
             report: PrefixReport::default(),
             bank_report: None,
             prefill_calls: 0,
@@ -437,6 +443,10 @@ impl ExecutorOps for WindowFake {
 
     fn history<'s>(&self, row: &'s Row) -> &'s [u32] {
         row.fake.history(&row.state)
+    }
+
+    fn state_positions(&self, _row: &Row) -> Option<(usize, Option<u32>)> {
+        self.positions
     }
 
     fn reset(&mut self, row: &mut Row) -> Result<(), EngError> {
@@ -4955,4 +4965,83 @@ fn inflight_coalescing_handles_leader_cancel_failover_and_follower_cancel_cleanl
     );
     assert_eq!(snap.coalesced_tokens_saved, 64, "{snap:?}");
     engine.shutdown();
+}
+
+/// The events of a job, read to its close without consuming the handle: the state report rides
+/// beside the terminal event on the same handle.
+fn drain(handle: &mut JobHandle) -> Vec<JobEvent> {
+    let deadline = Instant::now() + WAIT;
+    let mut events = Vec::new();
+    loop {
+        match handle.events.try_recv() {
+            Ok(JobEvent::Started) => {}
+            Ok(event) => events.push(event),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return events,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "worker did not close the job");
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// The batch worker reports a job's state kinds at a normal end, as the serial worker does: the
+/// sampler and the pending finish are carried, and every kind this executor does not own at the
+/// boundary is dropped by name. The report is on the handle the reply driver reads.
+#[test]
+fn a_finished_row_reports_the_job_state_kinds_on_its_handle() {
+    let log = Log::default();
+    let (engine, release) = start_with_budget(WindowFake::new(&log), 2);
+    let (job, mut handle) = job(&[0], 4);
+    engine.handle().try_submit(job).unwrap();
+    release.send(()).unwrap();
+    let events = drain(&mut handle);
+    assert!(
+        matches!(events.last(), Some(JobEvent::Finished(_))),
+        "the row finished: {events:?}"
+    );
+    let state = handle
+        .take_state()
+        .expect("the batch worker reported the job's state");
+    assert!(matches!(state.sampler, KindState::Carried { .. }));
+    assert!(matches!(state.pending, KindState::Carried { .. }));
+    assert!(matches!(state.positions, KindState::Dropped { .. }));
+    assert!(matches!(state.grammar, KindState::Dropped { .. }));
+    assert!(matches!(state.kv, KindState::Dropped { .. }));
+    assert!(matches!(state.recurrent, KindState::Dropped { .. }));
+    assert!(matches!(state.budget, BudgetState::Dropped { .. }));
+    engine.shutdown();
+}
+
+/// The batch worker asks the executor's own positions hook at a finished row's end: an executor
+/// whose session exposes its positions has them carried under the contract's digest, and a
+/// different answer is a different digest.
+#[test]
+fn a_finished_row_carries_the_positions_its_executor_exposes() {
+    let digest_for = |positions: Option<(usize, Option<u32>)>| {
+        let log = Log::default();
+        let mut fake = WindowFake::new(&log);
+        fake.positions = positions;
+        let (engine, release) = start_with_budget(fake, 2);
+        let (job, mut handle) = job(&[0], 4);
+        engine.handle().try_submit(job).unwrap();
+        release.send(()).unwrap();
+        let events = drain(&mut handle);
+        assert!(
+            matches!(events.last(), Some(JobEvent::Finished(_))),
+            "the row finished: {events:?}"
+        );
+        let state = handle
+            .take_state()
+            .expect("the batch worker reported the job's state");
+        engine.shutdown();
+        match state.positions {
+            KindState::Carried { digest } => digest,
+            KindState::Dropped { reason } => panic!("the positions were dropped: {reason}"),
+        }
+    };
+    let one = digest_for(Some((7, None)));
+    let other = digest_for(Some((8, None)));
+    assert_ne!(one, other, "a different fed position is a different digest");
+    assert_eq!(one, digest_for(Some((7, None))));
 }

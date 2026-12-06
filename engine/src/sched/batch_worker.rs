@@ -19,7 +19,7 @@ use crate::family::executor::ExecutorOps;
 use crate::family::session::SaveKind;
 use crate::family::session_park::{AnchorKind, ParkReason, SessionParkReport};
 use crate::sched::job::{
-    Job, JobEvent, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
+    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
     send_terminal,
 };
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
@@ -41,6 +41,9 @@ struct Slot<S> {
     usage: JobUsage,
     ready: bool,
     finished: bool,
+    /// The finish status of the last batch this slot emitted: the pending-generation kind of
+    /// the state contract at a normal end. `None` until a batch carries one.
+    finish: Option<DecodeFinish>,
     slow: bool,
     /// Keep attempted work across prefill retries. Publish once the slot becomes ready.
     prefill_bank: Option<crate::sched::job::PrefillBankReport>,
@@ -712,6 +715,7 @@ fn build_slot<E: ExecutorOps>(
         },
         ready: false,
         finished: false,
+        finish: None,
         slow: false,
         prefill_bank: None,
         retried: false,
@@ -2499,6 +2503,7 @@ fn work_loop<E: ExecutorOps>(
                 // served margin rides the slot usage from the window that drew it.
                 slot.usage.first_token_margin = slot.job.generation.sampler.first_top2_margin();
                 slot.finished = batch.finish.is_some();
+                slot.finish = batch.finish;
                 if !batch.tokens.is_empty() {
                     slot.job.generation.flush_logprobs();
                 }
@@ -2542,6 +2547,14 @@ fn work_loop<E: ExecutorOps>(
         for mut slot in done {
             executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
             if !slot.slow {
+                // The token positions at the end of the last decode step, read before the idle
+                // park changes the session; `None` when this executor's session keeps them inside
+                // itself.
+                let positions = executor
+                    .state_positions(&slot.session)
+                    .map(|(fed, pending)| {
+                        JobState::positions_digest(executor.history(&slot.session), fed, pending)
+                    });
                 slot.usage.dormant = dormant_snapshot.map(Box::new);
                 if let Err(error) = executor.park_idle_session(
                     &mut slot.session,
@@ -2559,6 +2572,14 @@ fn work_loop<E: ExecutorOps>(
                         .session_park_telemetry_arc()
                         .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())));
                 }
+                // The one report of this job's state kinds, sent while the sampler that owns two
+                // of them is still alive. Every other exit drops the sender, which reads as no
+                // report.
+                let _ = slot.job.state.send(JobState::at_job_end(
+                    &slot.job.generation.sampler,
+                    positions,
+                    slot.finish,
+                ));
                 send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
                 unregister(shared, &slot.job);
             } else {

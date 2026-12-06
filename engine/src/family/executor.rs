@@ -234,7 +234,11 @@ pub(crate) trait ExecutorOps {
     /// The fed position and the pending token of one session, when this executor's session
     /// exposes them: the token-position kind of the state contract. `None` is the report of a
     /// session that keeps both inside its executor, and the caller records that kind as dropped
-    /// rather than guessing it.
+    /// rather than guessing it. Both workers ask this at a job's end: the serial worker after its
+    /// last decode step, the batch worker at a finished row's end. The answer is the named
+    /// session's own position; a position held in state shared across the rows of a decode window
+    /// is not one, and an executor that runs windows reports `None` unless it tracks the position
+    /// per session.
     fn state_positions(&self, _st: &Self::Session) -> Option<(usize, Option<u32>)> {
         None
     }
@@ -1726,6 +1730,13 @@ where
         }
     }
 
+    fn state_positions(&self, st: &Self::Session) -> Option<(usize, Option<u32>)> {
+        match self {
+            Self::Plain(a) => a.state_positions(st),
+            Self::Spec(b) => b.state_positions(st),
+        }
+    }
+
     fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
         match self {
             Self::Plain(a) => a.reset(st),
@@ -3194,6 +3205,46 @@ mod tests {
             assert!(s.speculator().stats.windows > 0);
             assert!(s.speculator().stats.accepted > 0);
         }
+    }
+
+    /// The plain-or-spec wrapper is transparent for the state contract: the token positions the
+    /// receipt carries are the ones of the arm that runs, not a silent drop at the wrapper.
+    #[test]
+    fn the_plain_or_spec_wrapper_answers_with_the_positions_of_the_arm_that_runs() {
+        let prompt = [0u32, 1, 2, 3, 0, 1, 2];
+        let mut plain = EitherExecutor::Plain(SerialDecode::new(
+            StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
+            vec![],
+            4,
+            128,
+        ));
+        let spec = EitherExecutor::Spec(SpeculativeDecode::new(
+            StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
+            Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 4),
+            vec![],
+            4,
+            128,
+        ));
+        let mut st = DecodeSession::default();
+        plain.reset(&mut st).unwrap();
+        plain.prefill(&mut st, &prompt).unwrap();
+        let inner = match &plain {
+            EitherExecutor::Plain(serial) => serial.state_positions(&st),
+            EitherExecutor::Spec(_) => unreachable!("the plain arm runs here"),
+        };
+        assert!(
+            inner.is_some(),
+            "the serial arm exposes its session's positions"
+        );
+        assert_eq!(plain.state_positions(&st), inner);
+        // The speculative arm keeps its positions inside its own window and says so: the wrapper
+        // reports the arm's answer, not a guess of its own.
+        let inner_spec = match &spec {
+            EitherExecutor::Spec(speculative) => speculative.state_positions(&st),
+            EitherExecutor::Plain(_) => unreachable!("the speculative arm runs here"),
+        };
+        assert_eq!(inner_spec, None);
+        assert_eq!(spec.state_positions(&st), None);
     }
 
     /// A stepper that serves without a part of its plan and says so.
