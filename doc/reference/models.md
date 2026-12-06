@@ -56,7 +56,7 @@ Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text
 | Raon-1-mini, CUDA | Auto-sized from free VRAM | `262,144` (`524,288` opt-in via `FIFI_RAON_MAX_CONTEXT`) |
 | Bolt E4B (`gemma4`), CUDA | Auto-sized from free VRAM | `131,072` (`65,536` typical on 24 GB) |
 | Mellum 2.1 (`mellum2_1`), Apple Silicon (Metal) | `32,768` | `32,768` default-on on M4 Max (`131,072` max with `FIFI_MELLUM_METAL=1`) |
-| Flint, Apple Silicon (MLX / Metal GGUF) | `32,768` | `32,768` on MLX (`8,192` via `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192`); `32,768` default (`262,144` max) on Metal GGUF |
+| Flint, Apple Silicon (MLX / Metal GGUF) | `32,768` | `32,768` default on MLX (`513..=262,144` via `FIFI_FLINT_MLX_CONTEXT_LIMIT` when admitted by unified memory, 256K qualified); `32,768` default (`262,144` max) on Metal GGUF |
 | Flint, CUDA (GGUF) | Auto-sized from free VRAM | `262,144` (automatic routed-expert spillover or `FIFI_MOE_EVICT=1`) |
 | Qwen3.8-Flash-Next, CUDA / MLX | Auto-planned on CUDA (`>= 4,096`); `262,144` on MLX | `262,144` |
 | Nemotron 3.5 Super, CUDA / CPU | Required in `nemotron.context_limit` | `262,144` trained |
