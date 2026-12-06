@@ -14,6 +14,7 @@ use std::{
 use super::state_disk::open_gguf_host_store_disk;
 use super::{
     layout::PositionEncoding,
+    progressive_kv::StepProgressiveKvCoordinator,
     snapshot::{SnapshotShape, StateSnapshot},
     state::AsyncSnapshotImport,
     state_disk::StateFamily,
@@ -27,6 +28,7 @@ use crate::{
         kv_disk::{
             AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
         },
+        mem::phase_residency::{KvGrowthStep, PhaseDecision, WorkloadTurn},
         pooled_sessions::{PartHost, PooledSession, PooledSessions},
         sampler::Sampler,
         session::{
@@ -156,6 +158,22 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         Ok(((0, 0), None))
     }
+    /// Shared progressive KV runtime coordinator owned by this device, if active.
+    fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
+        None
+    }
+    /// Mutable progressive KV runtime coordinator owned by this device, if active.
+    fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
+        None
+    }
+    /// Contracts resident expert cache / whole layers before expanded KV cells commit.
+    fn apply_progressive_kv_growth(&mut self, _step: &KvGrowthStep) -> Result<(), EngError> {
+        Ok(())
+    }
+    /// Applies a breakeven-gated phase residency transition (`DecodeAdaptiveCache` <-> `PrefillWholeLayer`).
+    fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<(), EngError> {
+        Ok(())
+    }
     /// Embedding vocabulary size for prompt token bounds checks.
     fn vocab_rows(&self) -> usize;
     /// Allocates a freshly zeroed sequence part holding `cells` positions.
@@ -242,12 +260,62 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     park: Option<SessionParkStore>,
     prefix_tier: PrefixTier,
     active_h2d: Option<AsyncSnapshotImport>,
+    progressive_kv: Option<StepProgressiveKvCoordinator>,
 }
 
 impl<D: PooledDeviceStep> PooledStepHost<D> {
     fn has_prefix(&self) -> bool {
         let l = self.prefix.limits();
         l.entries > 0 || l.roots > 0
+    }
+
+    /// Attaches a shared [`StepProgressiveKvCoordinator`] to this pooled host.
+    #[allow(
+        dead_code,
+        reason = "shared progressive KV attachment hook for incremental CUDA family adoption"
+    )]
+    pub(crate) fn with_progressive_kv(mut self, coord: StepProgressiveKvCoordinator) -> Self {
+        self.progressive_kv = Some(coord);
+        self
+    }
+
+    /// Read-only breakeven evaluation for `turn` when phase residency is attached.
+    #[allow(
+        dead_code,
+        reason = "shared phase residency query hook for PooledStepHost callers"
+    )]
+    pub(crate) fn evaluate_phase_turn(&self, turn: WorkloadTurn) -> Option<PhaseDecision> {
+        let free_vram = self
+            .stepper
+            .device()
+            .free_device_bytes()
+            .unwrap_or(u64::MAX);
+        PartHost::progressive_kv(self).and_then(|c| c.evaluate_turn(turn, free_vram))
+    }
+
+    /// Evaluates and applies a turn-boundary residency transition on the underlying device.
+    #[allow(
+        dead_code,
+        reason = "shared phase residency transition hook for PooledStepHost callers"
+    )]
+    pub(crate) fn step_phase_turn(
+        &mut self,
+        turn: WorkloadTurn,
+    ) -> Result<Option<PhaseDecision>, EngError> {
+        let free_vram = self
+            .stepper
+            .device()
+            .free_device_bytes()
+            .unwrap_or(u64::MAX);
+        let Some(dec) =
+            PartHost::progressive_kv_mut(self).and_then(|c| c.step_turn(turn, free_vram))
+        else {
+            return Ok(None);
+        };
+        if dec.switched {
+            self.stepper.device_mut().apply_phase_residency_mode(&dec)?;
+        }
+        Ok(Some(dec))
     }
 
     fn require_healthy(&self, operation: &'static str, detail: &str) -> Result<(), EngError> {
@@ -385,7 +453,12 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
-        check_prompt(prompt_tokens, self.stepper.device().ceiling_cells())
+        let limit = if PartHost::progressive_kv(self).is_some() {
+            PartHost::trained_ceiling_cells(self)
+        } else {
+            self.stepper.device().ceiling_cells()
+        };
+        check_prompt(prompt_tokens, limit)
     }
 
     fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
@@ -656,10 +729,16 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     }
 
     fn ceiling_cells(&self) -> usize {
+        if let Some(c) = PartHost::progressive_kv(self) {
+            return c.physical_tokens();
+        }
         self.stepper.device().ceiling_cells()
     }
 
     fn trained_ceiling_cells(&self) -> usize {
+        if let Some(c) = PartHost::progressive_kv(self) {
+            return c.logical_max_tokens();
+        }
         self.stepper.device().trained_ceiling_cells()
     }
 
@@ -718,6 +797,29 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper
             .device_mut()
             .restore_experts_on_slack(slack_bytes, prefill_active)
+    }
+
+    fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
+        self.progressive_kv
+            .as_ref()
+            .or_else(|| self.stepper.device().progressive_kv())
+    }
+
+    fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
+        if let Some(c) = self.progressive_kv.as_mut() {
+            return Some(c);
+        }
+        self.stepper.device_mut().progressive_kv_mut()
+    }
+
+    fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
+        self.stepper.device_mut().apply_progressive_kv_growth(step)
+    }
+
+    fn apply_phase_residency_mode(&mut self, decision: &PhaseDecision) -> Result<(), EngError> {
+        self.stepper
+            .device_mut()
+            .apply_phase_residency_mode(decision)
     }
 
     fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
@@ -1061,6 +1163,7 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
         park,
         prefix_tier: PrefixTier::default(),
         active_h2d: None,
+        progressive_kv: None,
     };
     if host.disk.is_some() {
         host.log_host_budget();

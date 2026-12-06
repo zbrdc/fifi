@@ -27,13 +27,17 @@ use crate::{
             fit_planes, fund_growth, min_session_cells, session_cells_or_queue,
         },
         executor::{BatchPolicy, ExecutorOps, GenerationState, SessionCapacityBounds},
-        mem::kv_expert_arbitrage::{KvBlockClass, VramBoundaryArbitrator},
+        mem::{
+            kv_expert_arbitrage::{KvBlockClass, VramBoundaryArbitrator},
+            phase_residency::{KvGrowthStep, PhaseDecision, WorkloadTurn},
+        },
         sampler::Sampler,
         session::{DecodeSession, Limits, SaveKind, StoreLimits, TokenStepper},
         session_park::{
             AnchorKind, ArbitrageShadowDecision, BLOCK_TOKENS, ParkReason, PressureGate, SaveHint,
             SessionParkMode, SessionParkTelemetry,
         },
+        step::progressive_kv::{ProgressiveKvSnapshot, StepProgressiveKvCoordinator},
         window::WindowRows,
     },
     sched::job::PrefixReport,
@@ -55,6 +59,7 @@ struct SeqSlot<P> {
 }
 
 struct SlotInner<P> {
+    credit_id: u64,
     part_id: u64,
     part: Option<P>,
     lease: CellLease,
@@ -64,6 +69,7 @@ struct SlotInner<P> {
 }
 
 struct WarmIdleEntry<P> {
+    credit_id: u64,
     part_id: u64,
     part: P,
     lease: CellLease,
@@ -143,6 +149,22 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         _prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>)> {
         Ok(((0, 0), None))
+    }
+    /// Shared progressive KV runtime coordinator, when enabled.
+    fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
+        None
+    }
+    /// Mutable progressive KV runtime coordinator, when enabled.
+    fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
+        None
+    }
+    /// Contracts resident expert cache / whole layers before `CellPool` commits expanded KV cells.
+    fn apply_progressive_kv_growth(&mut self, _step: &KvGrowthStep) -> Result<()> {
+        Ok(())
+    }
+    /// Applies a breakeven-gated `DecodeAdaptiveCache` <-> `PrefillWholeLayer` transition.
+    fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<()> {
+        Ok(())
     }
     /// A zeroed part holding `cells` positions.
     fn new_part(&mut self, cells: usize) -> Result<Self::Part>;
@@ -317,6 +339,7 @@ pub(crate) struct PooledSessions<E: PartHost> {
     sampler_vocab: usize,
     idle_slots: Vec<Weak<SeqSlot<E::Part>>>,
     live_slots: Vec<Weak<SeqSlot<E::Part>>>,
+    credit_slots: Vec<(u64, Weak<SeqSlot<E::Part>>)>,
     pressure_gate: PressureGate,
     idle_timeout: Duration,
     park_telemetry: Arc<SessionParkTelemetry>,
@@ -350,6 +373,7 @@ impl<E: PartHost> PooledSessions<E> {
         // On-demand growing hosts (`context_cells() < ceiling_cells()`) stay `!single` so
         // `grow_part` still expands past `INITIAL_CELLS`.
         let single = allow_single
+            && step.progressive_kv().is_none()
             && (step.check_sessions().is_err()
                 || (max_seqs <= 1 && step.context_cells() >= step.ceiling_cells()));
         if !single {
@@ -376,8 +400,10 @@ impl<E: PartHost> PooledSessions<E> {
             // The step's own planes are the session's; the lease still follows the tokens it
             // has, and grows with them.
             let lease = pool.lease_for(INITIAL_CELLS.min(ceiling), ceiling)?;
+            let credit_id = next_serial();
             let slot = Rc::new(SeqSlot {
                 inner: RefCell::new(SlotInner {
+                    credit_id,
                     part_id: next_serial(),
                     part: None,
                     lease,
@@ -408,6 +434,7 @@ impl<E: PartHost> PooledSessions<E> {
                 sampler_vocab: step.sampler_vocab(),
                 idle_slots: Vec::new(),
                 live_slots: vec![Rc::downgrade(&slot)],
+                credit_slots: vec![(credit_id, Rc::downgrade(&slot))],
                 pressure_gate,
                 idle_timeout,
                 park_telemetry,
@@ -435,8 +462,10 @@ impl<E: PartHost> PooledSessions<E> {
         E::invalidate_part_graphs(&mut first);
         drop(first);
         let part = step.new_part(initial)?;
+        let credit_id = next_serial();
         let slot = Rc::new(SeqSlot {
             inner: RefCell::new(SlotInner {
+                credit_id,
                 part_id: next_serial(),
                 part: Some(part),
                 lease,
@@ -469,6 +498,7 @@ impl<E: PartHost> PooledSessions<E> {
             sampler_vocab: step.sampler_vocab(),
             idle_slots: Vec::new(),
             live_slots: vec![Rc::downgrade(&slot)],
+            credit_slots: vec![(credit_id, Rc::downgrade(&slot))],
             pressure_gate,
             idle_timeout,
             park_telemetry,
@@ -529,6 +559,10 @@ impl<E: PartHost> PooledSessions<E> {
     /// trims idle sessions) leaves it here, so one call at each entry covers them all.
     fn reclaim(&mut self) {
         if self.orphaned() {
+            let orphan_credit_id = self
+                .resident
+                .as_ref()
+                .map(|res| res.inner.borrow().credit_id);
             if !self.single
                 && PartHost::semantic_anchors_armed(&self.step)
                 && let Some(res) = &self.resident
@@ -546,11 +580,154 @@ impl<E: PartHost> PooledSessions<E> {
             // name a session nothing can restore.
             self.step.discard_save();
             self.force_deactivate();
+            if let Some(cid) = orphan_credit_id {
+                self.release_progressive_credit(cid);
+            }
         }
+        self.sweep_dropped_progressive_credits();
         // Only update the continuous calm dwell clock here; physical expert restoration runs
         // asynchronously from `background_step()` so incoming request admission never stalls
         // synchronously or restores experts right before another pressure wave allocates KV.
         self.update_moe_calm_clock(Instant::now());
+    }
+
+    fn track_credit_slot(&mut self, credit_id: u64, slot: &Rc<SeqSlot<E::Part>>) {
+        self.sweep_dropped_progressive_credits();
+        if !self.credit_slots.iter().any(|(id, _)| *id == credit_id) {
+            self.credit_slots.push((credit_id, Rc::downgrade(slot)));
+        }
+    }
+
+    fn sweep_dropped_progressive_credits(&mut self) {
+        let mut released = Vec::new();
+        let warm_ids: Vec<u64> = self.warm_idle.iter().map(|e| e.credit_id).collect();
+        self.credit_slots.retain(|(cid, weak)| {
+            if weak.upgrade().is_some() {
+                return true;
+            }
+            if !warm_ids.contains(cid) {
+                released.push(*cid);
+            }
+            false
+        });
+        if let Some(coord) = self.step.progressive_kv_mut() {
+            for cid in released {
+                coord.release_session(cid);
+            }
+        }
+    }
+
+    fn apply_progressive_growth_step(&mut self, growth: Option<KvGrowthStep>) -> Result<()> {
+        let Some(step) = growth else {
+            return Ok(());
+        };
+        self.invalidate_all_graphs();
+        self.step.apply_progressive_kv_growth(&step)?;
+        if step.new_physical_tokens > self.pool.total() {
+            let extra = step.new_physical_tokens - self.pool.total();
+            self.pool.grow_total(extra);
+            self.ceiling = self.pool.total().min(self.max_pool_ceiling);
+        }
+        self.moe_calm_since.set(None);
+        self.sync_allocated_cells();
+        Ok(())
+    }
+
+    fn reserve_progressive_turn(
+        &mut self,
+        credit_id: u64,
+        base_populated: usize,
+        turn_credit_tokens: usize,
+    ) -> Result<()> {
+        self.sweep_dropped_progressive_credits();
+        let growth = match self.step.progressive_kv_mut() {
+            Some(coord) => coord.reserve_turn(credit_id, base_populated, turn_credit_tokens)?,
+            None => return Ok(()),
+        };
+        self.apply_progressive_growth_step(growth)
+    }
+
+    fn ensure_progressive_lease_target(
+        &mut self,
+        credit_id: u64,
+        target_cells: usize,
+        min_cells: usize,
+    ) -> Result<()> {
+        self.sweep_dropped_progressive_credits();
+        let growth = match self.step.progressive_kv_mut() {
+            Some(coord) => match coord.ensure_lease_target(credit_id, target_cells) {
+                Ok(g) => g,
+                Err(EngError::MemoryPlan(_)) if min_cells < target_cells => {
+                    coord.ensure_lease_target(credit_id, min_cells)?
+                }
+                Err(e) => return Err(e),
+            },
+            None => return Ok(()),
+        };
+        self.apply_progressive_growth_step(growth)
+    }
+
+    fn advance_progressive_populated(&mut self, credit_id: u64, populated: usize) -> Result<()> {
+        let growth = match self.step.progressive_kv_mut() {
+            Some(coord) => coord.advance_populated(credit_id, populated)?,
+            None => return Ok(()),
+        };
+        self.apply_progressive_growth_step(growth)
+    }
+
+    fn finish_progressive_turn(&mut self, credit_id: u64, populated: usize) -> Result<()> {
+        let growth = match self.step.progressive_kv_mut() {
+            Some(coord) => coord.finish_turn(credit_id, populated)?,
+            None => return Ok(()),
+        };
+        self.apply_progressive_growth_step(growth)
+    }
+
+    fn release_progressive_credit(&mut self, credit_id: u64) {
+        if let Some(coord) = self.step.progressive_kv_mut() {
+            coord.release_session(credit_id);
+        }
+    }
+
+    /// Snapshot of progressive KV arbitration and phase residency telemetry when attached.
+    #[allow(
+        dead_code,
+        reason = "shared progressive KV telemetry reader for pooled step executors"
+    )]
+    pub(crate) fn progressive_kv_snapshot(&self) -> Option<ProgressiveKvSnapshot> {
+        self.step
+            .progressive_kv()
+            .map(StepProgressiveKvCoordinator::snapshot)
+    }
+
+    /// Read-only breakeven evaluation for `turn` when phase residency is attached.
+    #[allow(
+        dead_code,
+        reason = "shared phase residency query hook for pooled step executors"
+    )]
+    pub(crate) fn evaluate_phase_turn(&self, turn: WorkloadTurn) -> Option<PhaseDecision> {
+        let free_vram = self.free_device_bytes().unwrap_or(u64::MAX);
+        self.step
+            .progressive_kv()
+            .and_then(|c| c.evaluate_turn(turn, free_vram))
+    }
+
+    /// Evaluates and commits a turn-boundary residency transition (`DecodeAdaptiveCache` <->
+    /// `PrefillWholeLayer`), invalidating captured session CUDA graphs before mode switch.
+    pub(crate) fn step_phase_turn(&mut self, turn: WorkloadTurn) -> Result<Option<PhaseDecision>> {
+        let free_vram = self.free_device_bytes().unwrap_or(u64::MAX);
+        let Some(dec) = self
+            .step
+            .progressive_kv_mut()
+            .and_then(|c| c.step_turn(turn, free_vram))
+        else {
+            return Ok(None);
+        };
+        if dec.switched {
+            self.invalidate_all_graphs();
+            self.step.apply_phase_residency_mode(&dec)?;
+        }
+        Ok(Some(dec))
     }
 
     /// Drops recorded CUDA graphs on every inactive part owned by this executor before any
@@ -875,12 +1052,15 @@ impl<E: PartHost> PooledSessions<E> {
                 Err(error) => {
                     // Release both lease and part on failure so a rejected request leaves zero
                     // leaked cells or VRAM on the slot.
-                    let mut inner = session.slot.inner.borrow_mut();
-                    inner.lease.resize(0);
-                    inner.part_id = next_serial();
-                    inner.valid_prefix = Arc::from([]);
-                    inner.idle = true;
-                    drop(inner);
+                    let credit_id = {
+                        let mut inner = session.slot.inner.borrow_mut();
+                        inner.lease.resize(0);
+                        inner.part_id = next_serial();
+                        inner.valid_prefix = Arc::from([]);
+                        inner.idle = true;
+                        inner.credit_id
+                    };
+                    self.release_progressive_credit(credit_id);
                     self.track_idle_slot(&session.slot);
                     return Err(error);
                 }
@@ -912,6 +1092,12 @@ impl<E: PartHost> PooledSessions<E> {
         let needed_more = positions.saturating_sub(held);
         let needed_bytes = self.step.part_bytes_at(positions);
         self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
+        if self.step.progressive_kv().is_some() {
+            let credit_id = session.slot.inner.borrow().credit_id;
+            let prog_target =
+                crate::family::cell_pool::grow_target(held, positions, self.max_pool_ceiling);
+            self.ensure_progressive_lease_target(credit_id, prog_target, positions)?;
+        }
         let who = session.serial;
         let cells = fund_growth(
             &mut session.slot.inner.borrow_mut().lease,
@@ -1398,6 +1584,7 @@ impl<E: PartHost> PooledSessions<E> {
         E::invalidate_part_graphs(&mut entry.part);
         drop(entry.part);
         drop(entry.lease);
+        self.release_progressive_credit(entry.credit_id);
         let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.park_telemetry.record_park(reason, vram_freed, cells);
         self.park_telemetry.record_reclaim_duration(ns);
@@ -1438,13 +1625,13 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.step.sync_for_reclaim()?;
-        let mut dropped_part = {
+        let (credit_id, mut dropped_part) = {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
             inner.pending_target_cells = None;
             inner.valid_prefix = Arc::from([]);
-            inner.part.take()
+            (inner.credit_id, inner.part.take())
         };
         let vram_freed = if let Some(part) = dropped_part.as_mut() {
             E::invalidate_part_graphs(part);
@@ -1453,6 +1640,7 @@ impl<E: PartHost> PooledSessions<E> {
             0
         };
         drop(dropped_part);
+        self.release_progressive_credit(credit_id);
         let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.park_telemetry.record_park(reason, vram_freed, cells);
         self.park_telemetry.record_reclaim_duration(ns);
@@ -1488,18 +1676,19 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.step.sync_for_reclaim()?;
-        let mut dropped_part = {
+        let (credit_id, mut dropped_part) = {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
             inner.pending_target_cells = None;
             inner.valid_prefix = Arc::from([]);
-            inner.part.take()
+            (inner.credit_id, inner.part.take())
         };
         if let Some(part) = dropped_part.as_mut() {
             E::invalidate_part_graphs(part);
         }
         drop(dropped_part);
+        self.release_progressive_credit(credit_id);
         self.sync_allocated_cells();
         self.track_idle_slot(slot);
         Ok(true)
@@ -1828,6 +2017,9 @@ impl<E: PartHost> PooledSessions<E> {
 
     fn stash_slot_warm_idle(&mut self, st: &mut PooledSession<E::Part>) -> Result<bool> {
         self.deactivate_if_resident(st)?;
+        let old_cid = st.slot.inner.borrow().credit_id;
+        let _ = self.finish_progressive_turn(old_cid, st.core.history().len());
+        let new_credit_id = next_serial();
         let zero_lease = self.pool.lease(0).expect("zero-cell lease");
         let extracted = {
             let mut inner = st.slot.inner.borrow_mut();
@@ -1838,11 +2030,13 @@ impl<E: PartHost> PooledSessions<E> {
             };
             let lease = std::mem::replace(&mut inner.lease, zero_lease);
             inner.idle = true;
+            let credit_id = std::mem::replace(&mut inner.credit_id, new_credit_id);
             let part_id = inner.part_id;
             let prev_valid = std::mem::replace(&mut inner.valid_prefix, Arc::from([]));
-            (part_id, part, lease, prev_valid)
+            (credit_id, part_id, part, lease, prev_valid)
         };
-        let (part_id, part, lease, prev_valid) = extracted;
+        let (credit_id, part_id, part, lease, prev_valid) = extracted;
+        self.track_credit_slot(new_credit_id, &st.slot);
         let hist = st.core.history();
         let part_fed = E::part_fed(&part);
         let exact_history =
@@ -1853,6 +2047,7 @@ impl<E: PartHost> PooledSessions<E> {
             prev_valid
         };
         self.warm_idle.push(WarmIdleEntry {
+            credit_id,
             part_id,
             part,
             lease,
@@ -1876,20 +2071,26 @@ impl<E: PartHost> PooledSessions<E> {
         if st.slot.inner.borrow().part.is_some() {
             self.step.sync_for_reclaim()?;
         }
-        {
+        let replaced_credit_id = {
             let mut inner = st.slot.inner.borrow_mut();
             if let Some(mut old_part) = inner.part.take() {
                 E::invalidate_part_graphs(&mut old_part);
                 drop(old_part);
             }
             inner.lease.resize(0);
+            let old_cid = std::mem::replace(&mut inner.credit_id, entry.credit_id);
             inner.part_id = entry.part_id;
             inner.part = Some(entry.part);
             inner.lease = entry.lease;
             inner.idle = false;
             inner.pending_target_cells = None;
             inner.valid_prefix = entry.valid_prefix;
+            old_cid
+        };
+        if replaced_credit_id != entry.credit_id {
+            self.release_progressive_credit(replaced_credit_id);
         }
+        self.track_credit_slot(entry.credit_id, &st.slot);
         if let Some(target) = pending_target
             && st.slot.inner.borrow().lease.cells() < target
         {
@@ -2139,8 +2340,10 @@ impl<E: PartHost> PooledSessions<E> {
             let lease = self
                 .pool
                 .lease_for(INITIAL_CELLS.min(self.ceiling), self.ceiling)?;
+            let credit_id = next_serial();
             let slot = Rc::new(SeqSlot {
                 inner: RefCell::new(SlotInner {
+                    credit_id,
                     part_id: next_serial(),
                     part: None,
                     lease,
@@ -2150,6 +2353,7 @@ impl<E: PartHost> PooledSessions<E> {
                 }),
             });
             self.track_live_slot(&slot);
+            self.track_credit_slot(credit_id, &slot);
             self.resident = Some(Rc::clone(&slot));
             return Ok(PooledSession {
                 core: DecodeSession::default(),
@@ -2157,11 +2361,16 @@ impl<E: PartHost> PooledSessions<E> {
                 serial: next_serial(),
             });
         }
+        let credit_id = next_serial();
+        if self.pool.free() < cells && self.step.progressive_kv().is_some() {
+            self.reserve_progressive_turn(credit_id, 0, cells)?;
+        }
         let lease = loop {
             match self.pool.lease_for(cells, self.ceiling) {
                 Ok(lease) => break lease,
                 Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
                 Err(error) => {
+                    self.release_progressive_credit(credit_id);
                     if !self.waiting.replace(true) {
                         eprintln!(
                             "{}: a request waits for a session: the pool holds {} of {} cells \
@@ -2180,7 +2389,10 @@ impl<E: PartHost> PooledSessions<E> {
             match self.step.new_part(cells) {
                 Ok(part) => break part,
                 Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.release_progressive_credit(credit_id);
+                    return Err(error);
+                }
             }
         };
         let session = PooledSession {
@@ -2188,6 +2400,7 @@ impl<E: PartHost> PooledSessions<E> {
             serial: next_serial(),
             slot: Rc::new(SeqSlot {
                 inner: RefCell::new(SlotInner {
+                    credit_id,
                     part_id: next_serial(),
                     part: Some(part),
                     lease,
@@ -2198,6 +2411,7 @@ impl<E: PartHost> PooledSessions<E> {
             }),
         };
         self.track_live_slot(&session.slot);
+        self.track_credit_slot(credit_id, &session.slot);
         // The free VRAM with this many sessions live: one reading when the count is a new most.
         let live = Arc::strong_count(&self.pool).saturating_sub(1);
         let step = &self.step;
@@ -2314,6 +2528,20 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if base_cells_ok && base_vram_ok {
             return true;
         }
+        if let Some(coord) = self.step.progressive_kv() {
+            let prog_expand = coord.logical_max_tokens().saturating_sub(self.pool.total());
+            let prog_cells_ok = self
+                .pool
+                .free()
+                .saturating_add(reclaim_cells)
+                .saturating_add(prog_expand)
+                >= initial
+                && coord.outstanding_credits().saturating_add(initial)
+                    <= coord.logical_max_tokens();
+            if prog_cells_ok && base_vram_ok {
+                return true;
+            }
+        }
         let (evict_cells, evict_vram) = self.step.moe_evict_reclaimable();
         if evict_cells == 0 && evict_vram == 0 {
             return false;
@@ -2360,7 +2588,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
-        crate::family::session::check_prompt(prompt_tokens, self.ceiling)
+        let limit = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling
+        } else {
+            self.ceiling
+        };
+        crate::family::session::check_prompt(prompt_tokens, limit)
     }
 
     fn prefix_limits(&self) -> StoreLimits {
@@ -2431,7 +2664,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         let min_needed = request.prompt.saturating_add(1);
         if !self.single
             && (room.reachable < min_needed || room.ceiling < min_needed)
-            && self.step.moe_evict_reclaimable().0 > 0
+            && (self.step.moe_evict_reclaimable().0 > 0 || self.step.progressive_kv().is_some())
         {
             let held = st.slot.inner.borrow().lease.cells();
             let target = request
@@ -2453,7 +2686,34 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .saturating_add(idle_cells_now);
             room.ceiling = self.ceiling;
         }
+        let credit_id = st.slot.inner.borrow().credit_id;
+        if let Some(coord) = self.step.progressive_kv() {
+            let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
+            let (cur_pop, cur_cred) = coord.session_state(credit_id);
+            let other_outstanding = coord
+                .outstanding_credits()
+                .saturating_sub(cur_pop.saturating_add(cur_cred));
+            let prog_avail = logical.saturating_sub(other_outstanding);
+            let pool_expandable = logical.saturating_sub(self.pool.total());
+            room.reachable = room
+                .reachable
+                .saturating_add(pool_expandable)
+                .min(prog_avail);
+            room.ceiling = logical;
+        }
         let cells = self.map_alloc_err(session_cells_or_queue(request, room))?;
+        if self.step.progressive_kv().is_some() {
+            // Reserve physical KV capacity and run expert cache contraction BEFORE committing
+            // cells from `CellPool`.
+            let res = self.reserve_progressive_turn(credit_id, 0, cells);
+            self.map_alloc_err(res)?;
+            let est_decode = completion_limit.map_or(INITIAL_CELLS, |c| c as usize);
+            let _ = self.step_phase_turn(WorkloadTurn {
+                fresh_prefill_tokens: prompt_tokens,
+                decode_tokens: est_decode,
+                cold_storage: ExecutorOps::has_disk_tier(&self.step),
+            })?;
+        }
         if self.effective_park_mode() == SessionParkMode::Auto
             && !self.single
             && !self.warm_idle.is_empty()
@@ -2463,10 +2723,25 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
             return Ok(());
         }
-        let least =
-            min_session_cells(prompt_tokens, completion_limit, self.ceiling).unwrap_or(cells);
-        self.resize_for_request(st, cells, least)?;
-        self.reset(st)
+        let least_cap = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling
+        } else {
+            self.ceiling
+        };
+        let least = min_session_cells(prompt_tokens, completion_limit, least_cap).unwrap_or(cells);
+        if let Err(err) = self.resize_for_request(st, cells, least) {
+            self.release_progressive_credit(credit_id);
+            return Err(err);
+        }
+        let actual_leased = st.slot.inner.borrow().lease.cells();
+        if self.step.progressive_kv().is_some() && actual_leased < cells {
+            let _ = self.reserve_progressive_turn(credit_id, 0, actual_leased);
+        }
+        if let Err(err) = self.reset(st) {
+            self.release_progressive_credit(credit_id);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn prefill(&mut self, st: &mut PooledSession<E::Part>, toks: &[u32]) -> Result<()> {
@@ -2475,10 +2750,17 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         // server answers with; only then does the session ask the pool for room: one more cell
         // than its tokens.
         let total = st.core.history().len() + toks.len();
-        crate::family::session::check_prompt(total, self.ceiling)?;
+        let limit = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling
+        } else {
+            self.ceiling
+        };
+        crate::family::session::check_prompt(total, limit)?;
         self.make_room(st, total + 1)?;
         self.activate(&st.slot)?;
-        ExecutorOps::prefill(&mut self.step, &mut st.core, toks)
+        ExecutorOps::prefill(&mut self.step, &mut st.core, toks)?;
+        let credit_id = st.slot.inner.borrow().credit_id;
+        self.advance_progressive_populated(credit_id, st.core.history().len())
     }
 
     fn prefill_piece(&self) -> Option<usize> {
@@ -2497,13 +2779,22 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         self.step.before_decode();
         // The session ends at the cells one session can reach, not at the cells it holds now:
         // it grows before the step that needs more.
+        let context_limit = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling
+        } else {
+            self.ceiling
+        };
         let limits = Limits {
             eos: &self.eos,
             sampler_vocab: self.sampler_vocab,
-            context_limit: self.ceiling,
+            context_limit,
         };
-        st.core
-            .decode(&mut RowStep(&mut self.step), generation, &limits)
+        let batch = st
+            .core
+            .decode(&mut RowStep(&mut self.step), generation, &limits)?;
+        let credit_id = st.slot.inner.borrow().credit_id;
+        self.advance_progressive_populated(credit_id, st.core.history().len())?;
+        Ok(batch)
     }
 
     /// A host with a batched body steps the window's rows in one step through the shared window
@@ -2542,6 +2833,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn boundary(&mut self, st: &mut PooledSession<E::Part>) {
+        let credit_id = st.slot.inner.borrow().credit_id;
+        let _ = self.finish_progressive_turn(credit_id, st.core.history().len());
         ExecutorOps::boundary(&mut self.step, &mut st.core);
     }
 
@@ -3141,6 +3434,9 @@ mod tests {
         ceiling_override: Option<usize>,
         new_parts: usize,
         async_h2d_report: Option<crate::sched::job::PrefixReport>,
+        progressive_kv: Option<StepProgressiveKvCoordinator>,
+        growth_log: Vec<(usize, u64, usize)>,
+        phase_log: Vec<crate::family::mem::phase_residency::ResidencyMode>,
     }
 
     impl Fake {
@@ -3174,6 +3470,9 @@ mod tests {
                 ceiling_override: None,
                 new_parts: 0,
                 async_h2d_report: None,
+                progressive_kv: None,
+                growth_log: Vec::new(),
+                phase_log: Vec::new(),
             }
         }
 
@@ -3302,10 +3601,16 @@ mod tests {
         }
 
         fn ceiling_cells(&self) -> usize {
+            if let Some(c) = &self.progressive_kv {
+                return c.physical_tokens();
+            }
             self.ceiling_override.unwrap_or(self.running.cells)
         }
 
         fn trained_ceiling_cells(&self) -> usize {
+            if let Some(c) = &self.progressive_kv {
+                return c.logical_max_tokens();
+            }
             self.evict_trained_ceiling
                 .unwrap_or_else(|| self.ceiling_cells())
         }
@@ -3357,6 +3662,28 @@ mod tests {
                 self.running.graph_invalidations += 1;
             }
             Ok(((give_back, give_back as u64), None))
+        }
+
+        fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
+            self.progressive_kv.as_ref()
+        }
+
+        fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
+            self.progressive_kv.as_mut()
+        }
+
+        fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<()> {
+            self.growth_log.push((
+                step.new_physical_tokens,
+                step.new_expert_budget_bytes,
+                self.new_parts,
+            ));
+            Ok(())
+        }
+
+        fn apply_phase_residency_mode(&mut self, decision: &PhaseDecision) -> Result<()> {
+            self.phase_log.push(decision.chosen_mode);
+            Ok(())
         }
 
         fn new_part(&mut self, cells: usize) -> Result<FakePart> {
@@ -6547,6 +6874,162 @@ mod tests {
                 + snap_with_moe.arbitrage_shadow_tie
                 >= 1,
             "expected shadow arbitrage observation when MoE reclaimable > 0: {snap_with_moe:?}"
+        );
+    }
+
+    fn fake_with_progressive_kv(logical_max_tokens: usize, phase_enabled: bool) -> Fake {
+        use crate::family::mem::phase_residency::{
+            DEFAULT_DECODE_CACHE_FRACTION, PhaseResidencyConfig, ResidencyGeometry,
+        };
+        use crate::family::step::progressive_kv::{PhaseResidencySpec, StepProgressiveKvEnv};
+
+        let mut visits = vec![1usize; 24];
+        for v in visits.iter_mut().take(18).skip(6) {
+            *v = 3;
+        }
+        let geom = ResidencyGeometry::new(
+            vec![256 * 1024 * 1024; 24],
+            visits,
+            128,
+            3_000 * 1024 * 1024,
+        )
+        .expect("geometry");
+        let env = StepProgressiveKvEnv {
+            override_enabled: Some(true),
+            phase_override_enabled: Some(phase_enabled),
+            initial_physical_tokens: 16_384,
+            block_tokens: 128,
+            growth_headroom_tokens: 512,
+            cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
+            phase_residency: PhaseResidencyConfig {
+                enabled: phase_enabled,
+                ..PhaseResidencyConfig::default()
+            },
+        };
+        let cfg = env
+            .build_kv_config(
+                logical_max_tokens,
+                64 * 1024 * 1024,
+                10_880,
+                5_120 * 1024 * 1024,
+            )
+            .expect("kv config");
+        let coord = StepProgressiveKvCoordinator::new(
+            cfg,
+            geom,
+            env.cache_fraction,
+            Some(PhaseResidencySpec {
+                config: env.resolved_phase_config(false),
+                ..PhaseResidencySpec::default()
+            }),
+        )
+        .expect("coordinator");
+        let mut fake = Fake::new(false);
+        fake.running.cells = 16_384;
+        fake.progressive_kv = Some(coord);
+        fake
+    }
+
+    #[test]
+    fn pooled_sessions_progressive_kv_contracts_experts_before_cell_commit_and_rolls_back_on_cancel()
+     {
+        use crate::family::mem::phase_residency::ResidencyMode;
+
+        let fake = fake_with_progressive_kv(131_072, true);
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        // Starts at 16K physical pool under a 128K logical ceiling!
+        assert_eq!(engine.pool.total(), 16_384);
+        assert_eq!(engine.ceiling, 16_384);
+        assert_eq!(engine.max_pool_ceiling, 131_072);
+        ExecutorOps::check_prompt(&engine, 100_000).expect("logical ceiling admits 100K check");
+
+        // 1. Session 1 admits a 10,000-token repo ingest turn (no completion cap -> 11,024 cells):
+        //    fits inside initial 16K rung; phase controller transitions to PrefillWholeLayer!
+        engine
+            .reset_for_request(&mut s1, 10_000, Some(256), false)
+            .expect("s1 admitted on 16K rung");
+        assert_eq!(engine.pool.total(), 16_384);
+        assert!(engine.step.growth_log.is_empty());
+        assert_eq!(
+            engine.step.phase_log.last().copied(),
+            Some(ResidencyMode::PrefillWholeLayer)
+        );
+        let prompt_10k: Vec<u32> = (0..10_000u32).map(|i| i % 8).collect();
+        engine.prefill(&mut s1, &prompt_10k).expect("s1 prefill");
+        let snap1 = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(snap1.populated_tokens, 10_000);
+        assert!(snap1.committed_turn_credits > 0);
+        assert_eq!(snap1.outstanding_credits, engine.session_lease_cells(&s1));
+
+        // 2. Concurrent Session 2 admits an 8,000-token turn -> 11,264 + 8,192 = 19,456 > 16,384!
+        //    Expert contraction (`apply_progressive_kv_growth`) MUST execute BEFORE `s2`'s resized
+        //    part (`new_part`) is allocated!
+        let mut s2 = engine.new_session().expect("s2 admitted");
+        let parts_before_s2_req = engine.step.new_parts;
+        engine
+            .reset_for_request(&mut s2, 8_000, Some(128), false)
+            .expect("s2 triggers 16K -> 32K progressive rung");
+        assert_eq!(engine.pool.total(), 32_768);
+        assert_eq!(engine.ceiling, 32_768);
+        assert_eq!(engine.step.growth_log.len(), 1);
+        let (new_rung, new_expert_budget, parts_at_contraction) = engine.step.growth_log[0];
+        assert_eq!(new_rung, 32_768);
+        assert_eq!(
+            parts_at_contraction, parts_before_s2_req,
+            "expert cache contraction must fire BEFORE allocating s2's expanded KV planes"
+        );
+        let snap2 = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(
+            snap2.current_kv_bytes + new_expert_budget,
+            snap2.total_arbitrable_bytes
+        );
+
+        // 3. Cancel Session 2 mid-turn -> reservation credit rolls back immediately to s1 alone!
+        let cancel = AtomicBool::new(true);
+        engine
+            .park_idle_session(&mut s2, ParkReason::Cancelled, &cancel)
+            .expect("cancel s2");
+        let snap_after_cancel = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(
+            snap_after_cancel.outstanding_credits, snap1.outstanding_credits,
+            "cancelled turn must release all committed credits cleanly"
+        );
+
+        // 4. Turn boundary on s1 releases unused turn credit, leaving exact populated_tokens;
+        //    subsequent long decode phase transitions back to DecodeAdaptiveCache!
+        ExecutorOps::boundary(&mut engine, &mut s1);
+        let snap_boundary = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(snap_boundary.committed_turn_credits, 0);
+        assert_eq!(snap_boundary.populated_tokens, 10_000);
+        let preview = engine
+            .evaluate_phase_turn(WorkloadTurn {
+                fresh_prefill_tokens: 0,
+                decode_tokens: 2_048,
+                cold_storage: false,
+            })
+            .expect("phase preview");
+        assert!(preview.switched);
+        let dec_back = engine
+            .step_phase_turn(WorkloadTurn {
+                fresh_prefill_tokens: 0,
+                decode_tokens: 2_048,
+                cold_storage: false,
+            })
+            .expect("phase step")
+            .expect("controller attached");
+        assert!(dec_back.switched);
+        assert_eq!(dec_back.chosen_mode, ResidencyMode::DecodeAdaptiveCache);
+
+        // 5. Dropping s1 releases all remaining populated credits on next reclaim.
+        drop(s1);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
         );
     }
 }

@@ -253,6 +253,11 @@ pub(crate) mod pooled_host;
     )
 )]
 pub(crate) mod prefill_geometry;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test progressive KV arbitration; CUDA step families adopt hooks incrementally"
+)]
+pub(crate) mod progressive_kv;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

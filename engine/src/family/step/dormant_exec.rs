@@ -23,6 +23,10 @@ use super::dormant_stage::{
 };
 use super::layout::{AttentionSpec, KV_INT8_G32, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use super::peer_tier::{PeerTierConfig, SharedPeerPool};
+use super::progressive_kv::{
+    PhaseResidencySpec, QUALIFIED_DEFAULT_PHASE_RESIDENCY, QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV,
+    StepProgressiveKvCoordinator, StepProgressiveKvEnv,
+};
 use super::recipe::{Layer, Mixer, Scoring};
 use super::rows::{Cuda, StepIo};
 use super::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
@@ -3818,6 +3822,89 @@ pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Resu
     })
 }
 
+/// Pure per-position KV byte footprint of a [`StepPlanSpec`] derived from canonical state layout
+/// (independent of process environment variables).
+#[allow(
+    dead_code,
+    reason = "shared progressive KV byte-rate helper adopted across CUDA step families"
+)]
+pub(crate) fn step_layout_kv_bytes_per_token(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+) -> Result<u64, EngError> {
+    let at_one = count_state_bytes(spec, 1, q8_kv)?;
+    let at_two = count_state_bytes(spec, 2, q8_kv)?;
+    at_two.checked_sub(at_one).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: canonical state layout byte count was non-monotonic ({at_one} -> {at_two})",
+            spec.family
+        ))
+    })
+}
+
+/// Builds a [`StepProgressiveKvCoordinator`] from a [`StepPlanSpec`] and routed expert geometry
+/// using canonical state-layout byte rates (`fixed_kv_base_bytes` and `kv_bytes_per_token`).
+#[allow(
+    dead_code,
+    reason = "shared progressive KV startup builder adopted across CUDA step families"
+)]
+pub(crate) fn build_step_progressive_kv(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    logical_max_tokens: usize,
+    total_arbitrable_bytes: u64,
+    geometry: crate::family::mem::phase_residency::ResidencyGeometry,
+    env: &StepProgressiveKvEnv,
+    phase_spec: Option<PhaseResidencySpec>,
+) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+    if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
+        return Ok(None);
+    }
+    let fixed_kv_base_bytes = step_session_fixed_bytes(spec, q8_kv)?;
+    let kv_bytes_per_token = step_layout_kv_bytes_per_token(spec, q8_kv)?;
+    let cfg = env.build_kv_config(
+        logical_max_tokens,
+        fixed_kv_base_bytes,
+        kv_bytes_per_token,
+        total_arbitrable_bytes,
+    )?;
+    let phase_cfg = env.resolved_phase_config(QUALIFIED_DEFAULT_PHASE_RESIDENCY);
+    let resolved_phase = phase_spec.or_else(|| {
+        phase_cfg.enabled.then(|| PhaseResidencySpec {
+            config: phase_cfg,
+            ..PhaseResidencySpec::default()
+        })
+    });
+    let coord =
+        StepProgressiveKvCoordinator::new(cfg, geometry, env.cache_fraction, resolved_phase)?;
+    Ok(Some(coord))
+}
+
+/// Environment-gated convenience wrapper over [`build_step_progressive_kv`].
+#[allow(
+    dead_code,
+    reason = "shared progressive KV startup builder adopted across CUDA step families"
+)]
+pub(crate) fn open_step_progressive_kv_from_env(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    logical_max_tokens: usize,
+    total_arbitrable_bytes: u64,
+    geometry: crate::family::mem::phase_residency::ResidencyGeometry,
+    phase_spec: Option<PhaseResidencySpec>,
+) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+    let env = StepProgressiveKvEnv::from_env()?;
+    build_step_progressive_kv(
+        spec,
+        q8_kv,
+        logical_max_tokens,
+        total_arbitrable_bytes,
+        geometry,
+        &env,
+        phase_spec,
+    )
+}
+
 /// Decomposed multi-session device reserve: `(total_reserve, per_session_fixed, idle_kv_bytes)`.
 ///
 /// Multi-session serving (`sessions > 1`) can hold up to `sessions + 1` resident [`State`]
@@ -5185,5 +5272,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn step_plan_spec_progressive_kv_matches_short_context_expert_budget_at_token_zero() {
+        use crate::family::mem::phase_residency::{PhaseResidencyConfig, ResidencyGeometry};
+
+        let spec = qwen36_plan_spec();
+        let geom = ResidencyGeometry::uniform(40, 256, 120 * 1024 * 1024, 2_800 * 1024 * 1024)
+            .expect("uniform geometry");
+        let env = StepProgressiveKvEnv {
+            override_enabled: Some(true),
+            phase_override_enabled: Some(true),
+            initial_physical_tokens: 16_384,
+            phase_residency: PhaseResidencyConfig {
+                enabled: true,
+                ..PhaseResidencyConfig::default()
+            },
+            ..StepProgressiveKvEnv::default()
+        };
+        let arbitrable = 6_000u64 << 20;
+
+        let c64 =
+            build_step_progressive_kv(&spec, true, 65_536, arbitrable, geom.clone(), &env, None)
+                .unwrap()
+                .expect("enabled");
+        let c262 = build_step_progressive_kv(&spec, true, 262_144, arbitrable, geom, &env, None)
+            .unwrap()
+            .expect("enabled");
+
+        assert_eq!(c64.physical_tokens(), 16_384);
+        assert_eq!(c262.physical_tokens(), 16_384);
+        assert_eq!(
+            c64.current_expert_budget_bytes(),
+            c262.current_expert_budget_bytes()
+        );
+        assert_eq!(c64.current_allocation(), c262.current_allocation());
+        assert!(c262.saved_vs_fixed_bytes() > c64.saved_vs_fixed_bytes());
     }
 }

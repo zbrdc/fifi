@@ -1,0 +1,1003 @@
+//! Shared progressive KV runtime coordinator for `family::step` and `PooledSessions`.
+//!
+//! Connects [`ProgressiveKvArbitrator`] and [`PhaseResidencyController`] from
+//! `family::mem::phase_residency` directly to shared step admission and pooled-session cell
+//! leasing without introducing a duplicate planner:
+//! - Startup initializes physical KV capacity at `initial_physical_tokens` (clamped to
+//!   `logical_max_tokens`) so a long-context logical ceiling (`64K`, `128K`, `262K`) starts with
+//!   the same expert residency budget as a short-context configuration.
+//! - Reservation credits track in-flight turns and prefill chunks
+//!   (`outstanding_credits = populated_tokens + committed_turn_credits`), running
+//!   [`ProgressiveKvArbitrator::ensure_capacity`] before `CellPool` commits cells so expert cache
+//!   contraction completes before physical KV bytes can exceed `total_arbitrable_bytes`.
+//! - Optional turn-boundary hooks delegate breakeven-gated `DecodeAdaptiveCache` vs
+//!   `PrefillWholeLayer` transitions to [`PhaseResidencyController`] while keeping phase budgets
+//!   synchronized whenever progressive KV advances to a higher rung.
+
+use std::collections::BTreeMap;
+
+use crate::EngError;
+use crate::family::mem::phase_residency::{
+    DEFAULT_DECODE_CACHE_FRACTION, KvGrowthStep, PhaseDecision, PhaseResidencyConfig,
+    PhaseResidencyController, PhaseThroughput, ProgressiveKvArbitrator, ProgressiveKvConfig,
+    ResidencyAllocation, ResidencyGeometry, ResidencyMode, TransitionCostModel, WorkloadTurn,
+};
+
+/// Opt-in environment switch enabling progressive KV arbitration on shared `family::step` hosts.
+pub(crate) const ENV_STEP_PROGRESSIVE_KV: &str = "FIFI_STEP_PROGRESSIVE_KV";
+/// Optional override for initial physical KV token capacity when progressive KV is enabled.
+pub(crate) const ENV_STEP_PROGRESSIVE_INITIAL_TOKENS: &str = "FIFI_STEP_PROGRESSIVE_INITIAL_TOKENS";
+
+/// Default initial physical KV token rung (`16K` tokens, clamped to `logical_max_tokens`).
+pub(crate) const DEFAULT_INITIAL_PHYSICAL_TOKENS: usize = 16_384;
+/// Default physical block alignment matching 128-token block-table KV8 slabs.
+pub(crate) const DEFAULT_PROGRESSIVE_BLOCK_TOKENS: usize = 128;
+/// Default free-token headroom before triggering the next power-of-two KV rung.
+pub(crate) const DEFAULT_GROWTH_HEADROOM_TOKENS: usize = 512;
+/// Qualified hardware/path default for progressive KV arbitration (starts `false` until qualified).
+pub(crate) const QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV: bool = false;
+/// Qualified hardware/path default for phase residency transitions (starts `false` until qualified).
+pub(crate) const QUALIFIED_DEFAULT_PHASE_RESIDENCY: bool = false;
+
+fn bad_request(msg: impl Into<String>) -> EngError {
+    EngError::BadRequest(format!("step_progressive_kv: {}", msg.into()))
+}
+
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn parse_tristate_switch(var_name: &str, raw: Option<&str>) -> Result<Option<bool>, EngError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "0" | "false" | "off" | "no" => Ok(Some(false)),
+        "1" | "true" | "on" | "yes" => Ok(Some(true)),
+        other => Err(bad_request(format!(
+            "{var_name}={other:?} is invalid (use 0 or 1)"
+        ))),
+    }
+}
+
+/// Environment-parsed runtime policy for shared `family::step` progressive KV arbitration.
+///
+/// Uses tri-state `Option<bool>` overrides (`Some(true)` force on, `Some(false)` force off
+/// rollback, `None` -> `qualified_default`) starting `false` until qualified on target hardware.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StepProgressiveKvEnv {
+    pub(crate) override_enabled: Option<bool>,
+    pub(crate) phase_override_enabled: Option<bool>,
+    pub(crate) initial_physical_tokens: usize,
+    pub(crate) block_tokens: usize,
+    pub(crate) growth_headroom_tokens: usize,
+    pub(crate) cache_fraction: f64,
+    pub(crate) phase_residency: PhaseResidencyConfig,
+}
+
+impl Default for StepProgressiveKvEnv {
+    fn default() -> Self {
+        Self {
+            override_enabled: None,
+            phase_override_enabled: None,
+            initial_physical_tokens: DEFAULT_INITIAL_PHYSICAL_TOKENS,
+            block_tokens: DEFAULT_PROGRESSIVE_BLOCK_TOKENS,
+            growth_headroom_tokens: DEFAULT_GROWTH_HEADROOM_TOKENS,
+            cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
+            phase_residency: PhaseResidencyConfig::default(),
+        }
+    }
+}
+
+impl StepProgressiveKvEnv {
+    /// Resolves whether progressive KV is active given `qualified_default` for the execution path.
+    pub(crate) const fn is_enabled(&self, qualified_default: bool) -> bool {
+        match self.override_enabled {
+            Some(v) => v,
+            None => qualified_default,
+        }
+    }
+
+    /// Resolves whether progressive KV is active under the current default (`false` until qualified).
+    pub(crate) const fn enabled(&self) -> bool {
+        self.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV)
+    }
+
+    /// Resolves whether phase residency switching is active given `qualified_default`.
+    pub(crate) const fn is_phase_enabled(&self, qualified_default: bool) -> bool {
+        match self.phase_override_enabled {
+            Some(v) => v,
+            None => qualified_default || self.phase_residency.enabled,
+        }
+    }
+
+    /// Resolves [`PhaseResidencyConfig`] honoring tri-state rollback over `qualified_default`.
+    pub(crate) const fn resolved_phase_config(
+        &self,
+        qualified_default: bool,
+    ) -> PhaseResidencyConfig {
+        let mut cfg = self.phase_residency;
+        cfg.enabled = self.is_phase_enabled(qualified_default);
+        cfg
+    }
+
+    /// Reads opt-in progressive KV and phase-residency settings from environment variables.
+    /// Defaults to `None` (`false` until qualified on target hardware/execution paths).
+    pub(crate) fn from_env() -> Result<Self, EngError> {
+        let read = |name: &str| -> Result<Option<String>, EngError> {
+            match std::env::var(name) {
+                Ok(v) => Ok(Some(v)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    Err(bad_request(format!("{name} is not valid UTF-8")))
+                }
+            }
+        };
+        let phase_raw = read("FIFI_PHASE_RESIDENCY")?;
+        let phase_override = parse_tristate_switch("FIFI_PHASE_RESIDENCY", phase_raw.as_deref())?;
+        let phase_residency = PhaseResidencyConfig::from_env()?;
+        let mut out = Self::parse_env(
+            read(ENV_STEP_PROGRESSIVE_KV)?.as_deref(),
+            read(ENV_STEP_PROGRESSIVE_INITIAL_TOKENS)?.as_deref(),
+            phase_residency,
+        )?;
+        out.phase_override_enabled = phase_override;
+        Ok(out)
+    }
+
+    pub(crate) fn parse_env(
+        enable: Option<&str>,
+        initial_tokens: Option<&str>,
+        phase_residency: PhaseResidencyConfig,
+    ) -> Result<Self, EngError> {
+        let override_enabled = parse_tristate_switch(ENV_STEP_PROGRESSIVE_KV, enable)?;
+        let phase_override_enabled = phase_residency.enabled.then_some(true);
+        let mut out = Self {
+            override_enabled,
+            phase_override_enabled,
+            phase_residency,
+            ..Self::default()
+        };
+        if let Some(raw) = initial_tokens {
+            let v: usize = raw.trim().parse().map_err(|_| {
+                bad_request(format!(
+                    "{ENV_STEP_PROGRESSIVE_INITIAL_TOKENS}={raw:?} is not a positive integer"
+                ))
+            })?;
+            if v == 0 {
+                return Err(bad_request(format!(
+                    "{ENV_STEP_PROGRESSIVE_INITIAL_TOKENS} must be >= 1"
+                )));
+            }
+            out.initial_physical_tokens = v;
+        }
+        Ok(out)
+    }
+
+    /// Initial physical token target clamped and aligned for `logical_max_tokens`.
+    pub(crate) fn effective_initial_tokens(&self, logical_max_tokens: usize) -> usize {
+        if logical_max_tokens == 0 {
+            return 0;
+        }
+        let block = gcd_usize(logical_max_tokens, self.block_tokens.max(1)).max(1);
+        let clamped = self.initial_physical_tokens.min(logical_max_tokens).max(1);
+        clamped
+            .div_ceil(block)
+            .saturating_mul(block)
+            .min(logical_max_tokens)
+    }
+
+    /// Constructs the underlying [`ProgressiveKvConfig`] for a concrete KV byte budget.
+    pub(crate) fn build_kv_config(
+        &self,
+        logical_max_tokens: usize,
+        fixed_kv_base_bytes: u64,
+        kv_bytes_per_token: u64,
+        total_arbitrable_bytes: u64,
+    ) -> Result<ProgressiveKvConfig, EngError> {
+        if logical_max_tokens == 0 {
+            return Err(bad_request("logical_max_tokens must be >= 1"));
+        }
+        let block_tokens = gcd_usize(logical_max_tokens, self.block_tokens.max(1)).max(1);
+        let initial_physical_tokens = self.effective_initial_tokens(logical_max_tokens);
+        let max_headroom = (initial_physical_tokens / 4).max(1);
+        let growth_headroom_tokens = if initial_physical_tokens >= logical_max_tokens {
+            0
+        } else {
+            self.growth_headroom_tokens.min(max_headroom)
+        };
+        Ok(ProgressiveKvConfig {
+            logical_max_tokens,
+            fixed_kv_base_bytes,
+            kv_bytes_per_token,
+            total_arbitrable_bytes,
+            initial_physical_tokens,
+            block_tokens,
+            growth_headroom_tokens,
+        })
+    }
+}
+
+/// Optional phase-residency calibration bundle attached to [`StepProgressiveKvCoordinator`].
+#[derive(Clone, Debug)]
+pub(crate) struct PhaseResidencySpec {
+    pub(crate) config: PhaseResidencyConfig,
+    pub(crate) cost_model: TransitionCostModel,
+    pub(crate) decode_mode_perf: PhaseThroughput,
+    pub(crate) prefill_mode_perf: PhaseThroughput,
+    pub(crate) initial_mode: ResidencyMode,
+}
+
+impl Default for PhaseResidencySpec {
+    fn default() -> Self {
+        Self {
+            config: PhaseResidencyConfig::default(),
+            cost_model: TransitionCostModel::default(),
+            decode_mode_perf: PhaseThroughput {
+                prefill_tok_s: 16.0,
+                decode_tok_s: 12.0,
+            },
+            prefill_mode_perf: PhaseThroughput {
+                prefill_tok_s: 32.0,
+                decode_tok_s: 6.0,
+            },
+            initial_mode: ResidencyMode::DecodeAdaptiveCache,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ManagedPhaseController {
+    geometry_template: ResidencyGeometry,
+    spec: PhaseResidencySpec,
+    controller: PhaseResidencyController,
+    cumulative_transitions: u64,
+    cumulative_migrated_bytes: u64,
+}
+
+impl ManagedPhaseController {
+    fn new(mut geometry: ResidencyGeometry, expert_budget: u64, spec: PhaseResidencySpec) -> Self {
+        geometry.expert_budget_bytes = expert_budget;
+        let controller = PhaseResidencyController::new(
+            geometry.clone(),
+            spec.config,
+            spec.cost_model,
+            spec.decode_mode_perf,
+            spec.prefill_mode_perf,
+            spec.initial_mode,
+        );
+        Self {
+            geometry_template: geometry,
+            spec,
+            controller,
+            cumulative_transitions: 0,
+            cumulative_migrated_bytes: 0,
+        }
+    }
+
+    fn sync_expert_budget(&mut self, new_expert_budget: u64) {
+        let mode = self.controller.current_mode();
+        let decode_perf = self
+            .controller
+            .throughput_for(ResidencyMode::DecodeAdaptiveCache);
+        let prefill_perf = self
+            .controller
+            .throughput_for(ResidencyMode::PrefillWholeLayer);
+        self.geometry_template.expert_budget_bytes = new_expert_budget;
+        self.controller = PhaseResidencyController::new(
+            self.geometry_template.clone(),
+            self.spec.config,
+            self.spec.cost_model,
+            decode_perf,
+            prefill_perf,
+            mode,
+        );
+    }
+
+    fn step_turn(&mut self, turn: WorkloadTurn, free_vram_bytes: u64) -> PhaseDecision {
+        let dec = self.controller.step_turn(turn, free_vram_bytes);
+        if dec.switched {
+            self.cumulative_transitions = self.cumulative_transitions.saturating_add(1);
+            self.cumulative_migrated_bytes = self
+                .cumulative_migrated_bytes
+                .saturating_add(dec.transition_cost.bytes_migrated);
+        }
+        dec
+    }
+}
+
+/// Telemetry snapshot of progressive KV arbitration and phase residency transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProgressiveKvSnapshot {
+    pub(crate) logical_max_tokens: usize,
+    pub(crate) physical_tokens: usize,
+    pub(crate) populated_tokens: usize,
+    pub(crate) committed_turn_credits: usize,
+    pub(crate) outstanding_credits: usize,
+    pub(crate) current_kv_bytes: u64,
+    pub(crate) current_expert_budget_bytes: u64,
+    pub(crate) total_arbitrable_bytes: u64,
+    pub(crate) saved_vs_fixed_bytes: u64,
+    pub(crate) rung_transitions: u64,
+    pub(crate) cache_slots_reclaimed: usize,
+    pub(crate) whole_layers_demoted: usize,
+    pub(crate) phase_transitions: u64,
+    pub(crate) phase_migrated_bytes: u64,
+}
+
+/// Shared runtime coordinator coupling [`ProgressiveKvArbitrator`], per-session reservation-credit
+/// accounting, and optional [`PhaseResidencyController`] turn-boundary evaluation.
+#[derive(Clone, Debug)]
+pub(crate) struct StepProgressiveKvCoordinator {
+    cfg: ProgressiveKvConfig,
+    arbitrator: ProgressiveKvArbitrator,
+    session_populated: BTreeMap<u64, usize>,
+    turn_credits: BTreeMap<u64, usize>,
+    populated_tokens: usize,
+    committed_turn_credits: usize,
+    rung_transitions: u64,
+    total_cache_slots_reclaimed: usize,
+    total_whole_layers_demoted: usize,
+    last_growth: Option<KvGrowthStep>,
+    phase: Option<ManagedPhaseController>,
+}
+
+impl StepProgressiveKvCoordinator {
+    /// Creates a progressive KV runtime coordinator initialized at the startup physical rung.
+    pub(crate) fn new(
+        cfg: ProgressiveKvConfig,
+        geometry: ResidencyGeometry,
+        cache_fraction: f64,
+        phase_spec: Option<PhaseResidencySpec>,
+    ) -> Result<Self, EngError> {
+        let arbitrator =
+            ProgressiveKvArbitrator::new(cfg.clone(), geometry.clone(), cache_fraction)?;
+        let initial_expert_budget = cfg.expert_budget_for(arbitrator.physical_tokens());
+        let phase = phase_spec
+            .map(|spec| ManagedPhaseController::new(geometry, initial_expert_budget, spec));
+        Ok(Self {
+            cfg,
+            arbitrator,
+            session_populated: BTreeMap::new(),
+            turn_credits: BTreeMap::new(),
+            populated_tokens: 0,
+            committed_turn_credits: 0,
+            rung_transitions: 0,
+            total_cache_slots_reclaimed: 0,
+            total_whole_layers_demoted: 0,
+            last_growth: None,
+            phase,
+        })
+    }
+
+    pub(crate) fn config(&self) -> &ProgressiveKvConfig {
+        &self.cfg
+    }
+
+    pub(crate) fn logical_max_tokens(&self) -> usize {
+        self.cfg.logical_max_tokens
+    }
+
+    pub(crate) fn physical_tokens(&self) -> usize {
+        self.arbitrator.physical_tokens()
+    }
+
+    pub(crate) fn populated_tokens(&self) -> usize {
+        self.populated_tokens
+    }
+
+    pub(crate) fn committed_turn_credits(&self) -> usize {
+        self.committed_turn_credits
+    }
+
+    /// Total physical KV positions accounted across populated prefixes and admitted turn credits.
+    pub(crate) fn outstanding_credits(&self) -> usize {
+        self.populated_tokens
+            .saturating_add(self.committed_turn_credits)
+    }
+
+    pub(crate) fn session_state(&self, session_id: u64) -> (usize, usize) {
+        (
+            self.session_populated
+                .get(&session_id)
+                .copied()
+                .unwrap_or(0),
+            self.turn_credits.get(&session_id).copied().unwrap_or(0),
+        )
+    }
+
+    pub(crate) fn current_allocation(&self) -> &ResidencyAllocation {
+        self.arbitrator.current_allocation()
+    }
+
+    pub(crate) fn active_residency_allocation(&self) -> &ResidencyAllocation {
+        if let Some(p) = &self.phase
+            && p.spec.config.enabled
+        {
+            return p.controller.allocation_for(p.controller.current_mode());
+        }
+        self.arbitrator.current_allocation()
+    }
+
+    pub(crate) fn current_kv_bytes(&self) -> u64 {
+        self.cfg.kv_bytes_for(self.arbitrator.physical_tokens())
+    }
+
+    pub(crate) fn current_expert_budget_bytes(&self) -> u64 {
+        self.cfg
+            .expert_budget_for(self.arbitrator.physical_tokens())
+    }
+
+    pub(crate) fn total_arbitrable_bytes(&self) -> u64 {
+        self.cfg.total_arbitrable_bytes
+    }
+
+    pub(crate) fn saved_vs_fixed_bytes(&self) -> u64 {
+        self.arbitrator.saved_vs_fixed_bytes()
+    }
+
+    pub(crate) fn last_growth(&self) -> Option<&KvGrowthStep> {
+        self.last_growth.as_ref()
+    }
+
+    pub(crate) fn snapshot(&self) -> ProgressiveKvSnapshot {
+        let (phase_transitions, phase_migrated_bytes) = self.phase.as_ref().map_or((0, 0), |p| {
+            (p.cumulative_transitions, p.cumulative_migrated_bytes)
+        });
+        ProgressiveKvSnapshot {
+            logical_max_tokens: self.cfg.logical_max_tokens,
+            physical_tokens: self.physical_tokens(),
+            populated_tokens: self.populated_tokens,
+            committed_turn_credits: self.committed_turn_credits,
+            outstanding_credits: self.outstanding_credits(),
+            current_kv_bytes: self.current_kv_bytes(),
+            current_expert_budget_bytes: self.current_expert_budget_bytes(),
+            total_arbitrable_bytes: self.cfg.total_arbitrable_bytes,
+            saved_vs_fixed_bytes: self.saved_vs_fixed_bytes(),
+            rung_transitions: self.rung_transitions,
+            cache_slots_reclaimed: self.total_cache_slots_reclaimed,
+            whole_layers_demoted: self.total_whole_layers_demoted,
+            phase_transitions,
+            phase_migrated_bytes,
+        }
+    }
+
+    fn record_growth(&mut self, step: &KvGrowthStep) {
+        self.rung_transitions = self.rung_transitions.saturating_add(1);
+        self.total_cache_slots_reclaimed = self
+            .total_cache_slots_reclaimed
+            .saturating_add(step.cache_slots_reclaimed);
+        self.total_whole_layers_demoted = self
+            .total_whole_layers_demoted
+            .saturating_add(step.whole_layers_demoted);
+        if let Some(p) = self.phase.as_mut() {
+            p.sync_expert_budget(step.new_expert_budget_bytes);
+        }
+        self.last_growth = Some(step.clone());
+    }
+
+    fn prospective_totals(
+        &self,
+        session_id: u64,
+        next_populated: usize,
+        next_credit: usize,
+    ) -> Result<(usize, usize, usize), EngError> {
+        let old_pop = self
+            .session_populated
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0);
+        let old_cred = self.turn_credits.get(&session_id).copied().unwrap_or(0);
+        let new_pop_total = self
+            .populated_tokens
+            .saturating_sub(old_pop)
+            .checked_add(next_populated)
+            .ok_or_else(|| {
+                EngError::MemoryPlan("progressive KV populated token overflow".into())
+            })?;
+        let new_cred_total = self
+            .committed_turn_credits
+            .saturating_sub(old_cred)
+            .checked_add(next_credit)
+            .ok_or_else(|| EngError::MemoryPlan("progressive KV turn credit overflow".into()))?;
+        let required = new_pop_total
+            .checked_add(new_cred_total)
+            .ok_or_else(|| EngError::MemoryPlan("progressive KV credit total overflow".into()))?;
+        Ok((new_pop_total, new_cred_total, required))
+    }
+
+    fn commit_session_entry(
+        &mut self,
+        session_id: u64,
+        next_populated: usize,
+        next_credit: usize,
+        new_pop_total: usize,
+        new_cred_total: usize,
+    ) {
+        if next_populated == 0 {
+            self.session_populated.remove(&session_id);
+        } else {
+            self.session_populated.insert(session_id, next_populated);
+        }
+        if next_credit == 0 {
+            self.turn_credits.remove(&session_id);
+        } else {
+            self.turn_credits.insert(session_id, next_credit);
+        }
+        self.populated_tokens = new_pop_total;
+        self.committed_turn_credits = new_cred_total;
+    }
+
+    /// Atomically reserves `turn_credit_tokens` above `base_populated` for `session_id`,
+    /// running [`ProgressiveKvArbitrator::ensure_capacity`] on `populated_tokens + committed_turn_credits`
+    /// BEFORE committing the reservation credit. Leaves state untouched on error.
+    pub(crate) fn reserve_turn(
+        &mut self,
+        session_id: u64,
+        base_populated: usize,
+        turn_credit_tokens: usize,
+    ) -> Result<Option<KvGrowthStep>, EngError> {
+        let (new_pop_total, new_cred_total, required) =
+            self.prospective_totals(session_id, base_populated, turn_credit_tokens)?;
+        if required > self.cfg.logical_max_tokens {
+            return Err(EngError::MemoryPlan(format!(
+                "progressive KV reservation ({required} tokens) exceeds logical ceiling ({})",
+                self.cfg.logical_max_tokens
+            )));
+        }
+        let growth = self.arbitrator.ensure_capacity(required)?;
+        if let Some(step) = &growth {
+            self.record_growth(step);
+        }
+        self.commit_session_entry(
+            session_id,
+            base_populated,
+            turn_credit_tokens,
+            new_pop_total,
+            new_cred_total,
+        );
+        Ok(growth)
+    }
+
+    /// Materializes populated tokens for `session_id` (consuming any outstanding turn credit first)
+    /// and ensures physical KV capacity covers any growth beyond the initial credit.
+    pub(crate) fn advance_populated(
+        &mut self,
+        session_id: u64,
+        populated: usize,
+    ) -> Result<Option<KvGrowthStep>, EngError> {
+        let (old_pop, old_cred) = self.session_state(session_id);
+        let added = populated.saturating_sub(old_pop);
+        let next_cred = old_cred.saturating_sub(added);
+        let (new_pop_total, new_cred_total, required) =
+            self.prospective_totals(session_id, populated, next_cred)?;
+        if required > self.cfg.logical_max_tokens {
+            return Err(EngError::ContextLimit(format!(
+                "progressive KV required tokens ({required}) exceed logical ceiling ({})",
+                self.cfg.logical_max_tokens
+            )));
+        }
+        let growth = self.arbitrator.ensure_capacity(required)?;
+        if let Some(step) = &growth {
+            self.record_growth(step);
+        }
+        self.commit_session_entry(
+            session_id,
+            populated,
+            next_cred,
+            new_pop_total,
+            new_cred_total,
+        );
+        Ok(growth)
+    }
+
+    /// Ensures physical KV capacity for a cell lease growth target on `session_id` before
+    /// `CellPool` commits additional cells.
+    pub(crate) fn ensure_lease_target(
+        &mut self,
+        session_id: u64,
+        lease_target_tokens: usize,
+    ) -> Result<Option<KvGrowthStep>, EngError> {
+        let (cur_pop, cur_cred) = self.session_state(session_id);
+        let cur_covered = cur_pop.saturating_add(cur_cred);
+        if lease_target_tokens <= cur_covered {
+            return Ok(None);
+        }
+        let next_cred = lease_target_tokens - cur_pop;
+        let (new_pop_total, new_cred_total, required) =
+            self.prospective_totals(session_id, cur_pop, next_cred)?;
+        if required > self.cfg.logical_max_tokens {
+            return Err(EngError::MemoryPlan(format!(
+                "progressive KV lease target ({required} tokens) exceeds logical ceiling ({})",
+                self.cfg.logical_max_tokens
+            )));
+        }
+        let growth = self.arbitrator.ensure_capacity(required)?;
+        if let Some(step) = &growth {
+            self.record_growth(step);
+        }
+        self.commit_session_entry(
+            session_id,
+            cur_pop,
+            next_cred,
+            new_pop_total,
+            new_cred_total,
+        );
+        Ok(growth)
+    }
+
+    /// Settles `session_id` at turn completion: records `final_populated` and releases any unused
+    /// remainder of its turn reservation credit.
+    pub(crate) fn finish_turn(
+        &mut self,
+        session_id: u64,
+        final_populated: usize,
+    ) -> Result<Option<KvGrowthStep>, EngError> {
+        let (new_pop_total, new_cred_total, required) =
+            self.prospective_totals(session_id, final_populated, 0)?;
+        let growth = self.arbitrator.ensure_capacity(required)?;
+        if let Some(step) = &growth {
+            self.record_growth(step);
+        }
+        self.commit_session_entry(
+            session_id,
+            final_populated,
+            0,
+            new_pop_total,
+            new_cred_total,
+        );
+        Ok(growth)
+    }
+
+    /// Rolls back an in-flight turn on cancellation or admission failure, releasing its committed
+    /// turn credit and restoring `session_id`'s populated count to `rollback_populated`.
+    pub(crate) fn cancel_turn(&mut self, session_id: u64, rollback_populated: usize) {
+        let old_pop = self
+            .session_populated
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0);
+        let old_cred = self.turn_credits.remove(&session_id).unwrap_or(0);
+        self.committed_turn_credits = self.committed_turn_credits.saturating_sub(old_cred);
+        let base = self.populated_tokens.saturating_sub(old_pop);
+        if rollback_populated == 0 {
+            self.session_populated.remove(&session_id);
+            self.populated_tokens = base;
+        } else {
+            self.session_populated
+                .insert(session_id, rollback_populated);
+            self.populated_tokens = base.saturating_add(rollback_populated);
+        }
+    }
+
+    /// Releases all populated tokens and turn credits owned by `session_id` (on park, eviction, or drop).
+    pub(crate) fn release_session(&mut self, session_id: u64) {
+        self.cancel_turn(session_id, 0);
+    }
+
+    /// Current phase residency mode when a [`PhaseResidencyController`] is attached.
+    pub(crate) fn current_residency_mode(&self) -> Option<ResidencyMode> {
+        self.phase.as_ref().map(|p| p.controller.current_mode())
+    }
+
+    /// Read-only breakeven evaluation for `turn` via [`PhaseResidencyController::evaluate_turn`].
+    pub(crate) fn evaluate_turn(
+        &self,
+        turn: WorkloadTurn,
+        free_vram_bytes: u64,
+    ) -> Option<PhaseDecision> {
+        self.phase
+            .as_ref()
+            .map(|p| p.controller.evaluate_turn(turn, free_vram_bytes))
+    }
+
+    /// Evaluates and commits a turn-boundary residency decision via [`PhaseResidencyController::step_turn`].
+    pub(crate) fn step_turn(
+        &mut self,
+        turn: WorkloadTurn,
+        free_vram_bytes: u64,
+    ) -> Option<PhaseDecision> {
+        self.phase
+            .as_mut()
+            .map(|p| p.step_turn(turn, free_vram_bytes))
+    }
+
+    /// Feeds observed prefill/decode token rates into the phase residency EWMA calibrator.
+    pub(crate) fn observe_throughput(
+        &mut self,
+        mode: ResidencyMode,
+        prefill_tok_s: Option<f64>,
+        decode_tok_s: Option<f64>,
+    ) {
+        if let Some(p) = self.phase.as_mut() {
+            p.controller
+                .observe_throughput(mode, prefill_tok_s, decode_tok_s);
+        }
+    }
+
+    /// Feeds observed weight migration bandwidth into the phase residency cost model.
+    pub(crate) fn observe_migration_bandwidth(
+        &mut self,
+        bytes: u64,
+        elapsed_ms: f64,
+        cold_storage: bool,
+    ) {
+        if let Some(p) = self.phase.as_mut() {
+            p.controller
+                .observe_migration_bandwidth(bytes, elapsed_ms, cold_storage);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_moe_geometry() -> ResidencyGeometry {
+        // 24 physical MoE layers (core layers 6..18 visited 3x/token, outer layers 1x/token),
+        // 128 experts/layer, 192 MiB/layer (total 4,608 MiB expert weights).
+        let mut visits = vec![1usize; 24];
+        for v in visits.iter_mut().take(18).skip(6) {
+            *v = 3;
+        }
+        let layer_bytes = vec![192 * 1024 * 1024; 24];
+        ResidencyGeometry::new(layer_bytes, visits, 128, 3_000 * 1024 * 1024).expect("geometry")
+    }
+
+    fn build_coordinator_at_ceiling(
+        logical_max_tokens: usize,
+        phase_enabled: bool,
+    ) -> StepProgressiveKvCoordinator {
+        // Arbitrable VRAM: 5,120 MiB shared between KV and routed experts.
+        // KV rate: 10,880 B/tok + 64 MiB fixed base (262K KV = ~2,784 MiB, leaving >2.3 GiB experts).
+        let env = StepProgressiveKvEnv {
+            override_enabled: Some(true),
+            phase_override_enabled: Some(phase_enabled),
+            initial_physical_tokens: 16_384,
+            block_tokens: 128,
+            growth_headroom_tokens: 512,
+            cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
+            phase_residency: PhaseResidencyConfig {
+                enabled: phase_enabled,
+                ..PhaseResidencyConfig::default()
+            },
+        };
+        let cfg = env
+            .build_kv_config(
+                logical_max_tokens,
+                64 * 1024 * 1024,
+                10_880,
+                5_120 * 1024 * 1024,
+            )
+            .expect("kv config");
+        let phase_spec = PhaseResidencySpec {
+            config: env.resolved_phase_config(QUALIFIED_DEFAULT_PHASE_RESIDENCY),
+            ..PhaseResidencySpec::default()
+        };
+        StepProgressiveKvCoordinator::new(
+            cfg,
+            sample_moe_geometry(),
+            env.cache_fraction,
+            Some(phase_spec),
+        )
+        .expect("coordinator")
+    }
+
+    #[test]
+    fn token_zero_expert_budget_is_identical_across_64k_128k_and_262k_ceilings() {
+        let c16 = build_coordinator_at_ceiling(16_384, false);
+        let c64 = build_coordinator_at_ceiling(65_536, false);
+        let c128 = build_coordinator_at_ceiling(131_072, false);
+        let c262 = build_coordinator_at_ceiling(262_144, false);
+
+        for c in [&c64, &c128, &c262] {
+            assert_eq!(c.physical_tokens(), 16_384);
+            assert_eq!(c.current_kv_bytes(), c16.current_kv_bytes());
+            assert_eq!(
+                c.current_expert_budget_bytes(),
+                c16.current_expert_budget_bytes(),
+                "token-0 expert budget at {} ceiling must equal 16K short-context budget",
+                c.logical_max_tokens()
+            );
+            assert_eq!(
+                c.current_allocation(),
+                c16.current_allocation(),
+                "token-0 ResidencyAllocation must be identical across ceilings"
+            );
+        }
+
+        // Savings relative to static upfront ceiling reservation grow monotonically with ceiling.
+        assert_eq!(c16.saved_vs_fixed_bytes(), 0);
+        assert!(c64.saved_vs_fixed_bytes() > 500 * 1024 * 1024);
+        assert!(c128.saved_vs_fixed_bytes() > c64.saved_vs_fixed_bytes());
+        assert!(c262.saved_vs_fixed_bytes() > c128.saved_vs_fixed_bytes());
+    }
+
+    #[test]
+    fn rung_growth_16k_to_262k_strictly_honors_arbitrable_vram_invariant() {
+        let mut coord = build_coordinator_at_ceiling(262_144, true);
+        let cap = coord.total_arbitrable_bytes();
+        assert_eq!(coord.physical_tokens(), 16_384);
+        assert!(coord.current_kv_bytes() + coord.current_allocation().total_bytes() <= cap);
+
+        // Staying well below 16K triggers zero growth steps.
+        assert!(coord.reserve_turn(1, 0, 12_000).unwrap().is_none());
+        assert_eq!(coord.physical_tokens(), 16_384);
+        coord.finish_turn(1, 12_000).unwrap();
+
+        // Cross each rung boundary: 16K -> 32K -> 64K -> 128K -> 262K.
+        let expected_rungs = [
+            (16_000usize, 32_768usize),
+            (32_400, 65_536),
+            (65_200, 131_072),
+            (130_800, 262_144),
+        ];
+        let mut prev_expert_budget = coord.current_expert_budget_bytes();
+        for (req_tokens, expected_rung) in expected_rungs {
+            let cur_pop = coord.session_state(1).0;
+            let turn_credit = req_tokens - cur_pop;
+            let step = coord
+                .reserve_turn(1, cur_pop, turn_credit)
+                .unwrap()
+                .expect("expected rung transition");
+            assert_eq!(step.new_physical_tokens, expected_rung);
+            assert!(step.new_expert_budget_bytes < prev_expert_budget);
+            assert_eq!(step.new_kv_bytes + step.new_expert_budget_bytes, cap);
+            assert!(
+                step.new_kv_bytes + coord.current_allocation().total_bytes() <= cap,
+                "decode residency allocation exceeded arbitrable cap at rung {expected_rung}"
+            );
+            // Switch into PrefillWholeLayer and verify prefill allocation also stays within cap.
+            let dec = coord
+                .step_turn(
+                    WorkloadTurn {
+                        fresh_prefill_tokens: 8_192,
+                        decode_tokens: 0,
+                        cold_storage: false,
+                    },
+                    512 * 1024 * 1024,
+                )
+                .expect("phase controller attached");
+            assert!(
+                step.new_kv_bytes + coord.active_residency_allocation().total_bytes() <= cap,
+                "active phase allocation ({:?}) exceeded arbitrable cap at rung {expected_rung}",
+                dec.chosen_mode
+            );
+            prev_expert_budget = step.new_expert_budget_bytes;
+            coord.finish_turn(1, req_tokens).unwrap();
+        }
+
+        assert_eq!(coord.physical_tokens(), 262_144);
+        assert_eq!(coord.saved_vs_fixed_bytes(), 0);
+        assert_eq!(coord.snapshot().rung_transitions, 4);
+        assert_eq!(coord.config().logical_max_tokens, 262_144);
+        assert_eq!(
+            coord.last_growth().map(|g| g.new_physical_tokens),
+            Some(262_144)
+        );
+        assert!(coord.current_residency_mode().is_some());
+        coord.observe_throughput(ResidencyMode::DecodeAdaptiveCache, Some(18.0), Some(14.0));
+        coord.observe_migration_bandwidth(256 << 20, 25.0, false);
+    }
+
+    #[test]
+    fn reservation_credits_preserve_invariants_across_concurrency_and_cancellation() {
+        let mut coord = build_coordinator_at_ceiling(131_072, true);
+        assert_eq!(coord.physical_tokens(), 16_384);
+
+        // Session 1 reserves 10,000 tokens -> fits inside 16K rung.
+        assert!(coord.reserve_turn(1, 0, 10_000).unwrap().is_none());
+        assert_eq!(coord.populated_tokens(), 0);
+        assert_eq!(coord.committed_turn_credits(), 10_000);
+        assert_eq!(coord.outstanding_credits(), 10_000);
+
+        // Session 1 populates 6,000 tokens during chunked prefill -> 4,000 turn credit remains,
+        // total outstanding stays 10,000.
+        assert!(coord.advance_populated(1, 6_000).unwrap().is_none());
+        assert_eq!(coord.session_state(1), (6_000, 4_000));
+        assert_eq!(coord.outstanding_credits(), 10_000);
+
+        // Concurrent Session 2 admits a turn with 8,000 credit -> 10,000 + 8,000 = 18,000 > 16K!
+        // Arbitrator contracts expert budget BEFORE Session 2's credit commits.
+        let growth = coord
+            .reserve_turn(2, 0, 8_000)
+            .unwrap()
+            .expect("concurrent turn credit must trigger 16K -> 32K rung");
+        assert_eq!(growth.old_physical_tokens, 16_384);
+        assert_eq!(growth.new_physical_tokens, 32_768);
+        assert_eq!(coord.populated_tokens(), 6_000);
+        assert_eq!(coord.committed_turn_credits(), 12_000);
+        assert_eq!(coord.outstanding_credits(), 18_000);
+
+        // Session 3 attempts an over-ceiling reservation (120,000 tokens -> 138,000 > 131,072):
+        // rejected atomically without mutating Session 1 or Session 2 credits!
+        assert!(coord.reserve_turn(3, 0, 120_000).is_err());
+        assert_eq!(coord.outstanding_credits(), 18_000);
+        assert_eq!(coord.session_state(3), (0, 0));
+
+        // Session 2 prefills 3,000 tokens and is then cancelled mid-turn, rolling back to 0!
+        assert!(coord.advance_populated(2, 3_000).unwrap().is_none());
+        assert_eq!(coord.session_state(2), (3_000, 5_000));
+        coord.cancel_turn(2, 0);
+        assert_eq!(coord.session_state(2), (0, 0));
+        assert_eq!(coord.populated_tokens(), 6_000);
+        assert_eq!(coord.committed_turn_credits(), 4_000);
+        assert_eq!(coord.outstanding_credits(), 10_000);
+
+        // Session 1 completes its turn early at 7,500 tokens -> unused 2,500 credit is released!
+        coord.finish_turn(1, 7_500).unwrap();
+        assert_eq!(coord.session_state(1), (7_500, 0));
+        assert_eq!(coord.populated_tokens(), 7_500);
+        assert_eq!(coord.committed_turn_credits(), 0);
+        assert_eq!(coord.outstanding_credits(), 7_500);
+
+        // Releasing Session 1 returns coordinator to zero outstanding credits.
+        coord.release_session(1);
+        assert_eq!(coord.outstanding_credits(), 0);
+    }
+
+    #[test]
+    fn env_parsing_defaults_off_and_clamps_non_power_of_two_ceilings() {
+        let live_env = StepProgressiveKvEnv::from_env().expect("read process env");
+        assert!(live_env.initial_physical_tokens >= 1);
+        let def =
+            StepProgressiveKvEnv::parse_env(None, None, PhaseResidencyConfig::default()).unwrap();
+        assert_eq!(def.override_enabled, None);
+        assert!(!def.enabled());
+        assert!(!def.is_enabled(false));
+        assert!(
+            def.is_enabled(true),
+            "None override follows qualified path default"
+        );
+        assert_eq!(def.initial_physical_tokens, DEFAULT_INITIAL_PHYSICAL_TOKENS);
+
+        // Explicit 0 acts as a rollback override even on a qualified-default-on path.
+        let forced_off =
+            StepProgressiveKvEnv::parse_env(Some("0"), None, PhaseResidencyConfig::default())
+                .unwrap();
+        assert_eq!(forced_off.override_enabled, Some(false));
+        assert!(!forced_off.is_enabled(true));
+
+        let on = StepProgressiveKvEnv::parse_env(
+            Some("1"),
+            Some("8192"),
+            PhaseResidencyConfig {
+                enabled: true,
+                ..PhaseResidencyConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(on.override_enabled, Some(true));
+        assert!(on.enabled());
+        assert!(on.is_enabled(false));
+        assert_eq!(on.initial_physical_tokens, 8_192);
+        // Short logical ceiling below 8,192 clamps cleanly to logical_max_tokens.
+        assert_eq!(on.effective_initial_tokens(4_096), 4_096);
+        let short_cfg = on
+            .build_kv_config(10_000, 0, 1024, 64 * 1024 * 1024)
+            .unwrap();
+        let mut short_arb = ProgressiveKvArbitrator::new(
+            short_cfg,
+            sample_moe_geometry(),
+            DEFAULT_DECODE_CACHE_FRACTION,
+        )
+        .unwrap();
+        let s = short_arb.ensure_capacity(10_000).unwrap().unwrap();
+        assert_eq!(s.new_physical_tokens, 10_000);
+
+        assert!(
+            StepProgressiveKvEnv::parse_env(Some("invalid"), None, PhaseResidencyConfig::default())
+                .is_err()
+        );
+        assert!(
+            StepProgressiveKvEnv::parse_env(Some("1"), Some("0"), PhaseResidencyConfig::default())
+                .is_err()
+        );
+    }
+}
