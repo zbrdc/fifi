@@ -656,37 +656,55 @@ impl TokenStepper for CpuForward {
         self.serve.is_some()
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     fn supports_streaming_disk_io(&self) -> bool {
-        self.serve.is_some() && self.has_metal_relative_rings()
+        self.serve.is_some() && self.has_native_relative_rings()
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     fn export_sparse_slot(
         &mut self,
         skip_prefix_rows: usize,
     ) -> Result<Option<crate::family::step::state_disk::SparseSlotParts>, EngError> {
-        self.export_metal_sparse_slot(skip_prefix_rows)
+        self.export_device_sparse_slot(skip_prefix_rows)
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     fn begin_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
-        self.begin_metal_streaming_restore(positions)
+        self.begin_device_streaming_restore(positions)
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     fn place_streaming_chunk(&mut self, slab_offset: usize, bytes: &[u8]) -> Result<(), EngError> {
-        self.place_metal_streaming_chunk(slab_offset, bytes)
+        self.place_device_streaming_chunk(slab_offset, bytes)
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     fn finish_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
-        self.finish_metal_streaming_restore(positions)
+        self.finish_device_streaming_restore(positions)
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     fn abort_streaming_restore(&mut self) {
-        self.abort_metal_streaming_restore();
+        self.abort_device_streaming_restore();
     }
 
     fn export_snapshot(&mut self) -> Result<Option<StateSnapshot>, EngError> {

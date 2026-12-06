@@ -316,12 +316,18 @@ pub(crate) struct CpuForward {
     last_idle_restore_probe: Option<std::time::Instant>,
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     resident_pair: [std::cell::RefCell<Option<resident_visit::Pair>>; 2],
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    metal_streaming_restore: Option<MetalStreamingRestore>,
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    device_streaming_restore: Option<DeviceStreamingRestore>,
 }
 
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-type MetalStreamingRestore = crate::family::step::state_disk::RowStreamingReassembler;
+#[cfg(any(
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+type DeviceStreamingRestore = crate::family::step::state_disk::RowStreamingReassembler;
 
 pub(super) struct PrefixState {
     position: usize,
@@ -829,8 +835,11 @@ impl CpuForward {
             last_idle_restore_probe: None,
             #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
             resident_pair: Default::default(),
-            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-            metal_streaming_restore: None,
+            #[cfg(any(
+                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+                all(feature = "native-cuda", target_os = "linux")
+            ))]
+            device_streaming_restore: None,
         })
     }
 
@@ -1718,7 +1727,13 @@ impl CpuForward {
             if let Some((metal, _, _)) = self.weights.metal_ref() {
                 metal.invalidate_resident_decode_convs();
             }
-            self.metal_streaming_restore = None;
+        }
+        #[cfg(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "native-cuda", target_os = "linux")
+        ))]
+        {
+            self.device_streaming_restore = None;
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
@@ -1735,6 +1750,56 @@ impl CpuForward {
         self.position = positions;
         self.failed = false;
         Ok(())
+    }
+
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    fn read_device_ring_raw_range(
+        &self,
+        slot: usize,
+        positions: usize,
+        start: usize,
+        rows: usize,
+        k_dst: &mut [u8],
+        v_opt: Option<&mut [u8]>,
+    ) -> Result<(), EngError> {
+        let v_dst = v_opt.ok_or_else(|| bad("Inkling native visit requires V plane"))?;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Ok(metal) = self.metal_relative_ref() {
+            return metal.read_relative_ring_raw_range(slot, positions, start, rows, k_dst, v_dst);
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Ok(attn) = self.cuda_relative_attention() {
+            return attn.read_ring_raw_range(slot, positions, start, rows, k_dst, v_dst);
+        }
+        Err(bad(
+            "Inkling native persistence requires active device rings",
+        ))
+    }
+
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    fn write_device_ring_raw_slice(
+        &self,
+        slot: usize,
+        first_pos: usize,
+        count: usize,
+        is_value: bool,
+        raw: &[u8],
+    ) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Ok(metal) = self.metal_relative_ref() {
+            return metal.write_relative_ring_raw_slice(slot, first_pos, count, is_value, raw);
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Ok(attn) = self.cuda_relative_attention() {
+            return attn.write_ring_raw_slice(slot, first_pos, count, is_value, raw);
+        }
+        Err(bad("Inkling native restore requires active device rings"))
     }
 
     /// Packs the active Metal or CUDA state (fixed conv ring + native F16/Int8/transformed K
@@ -1757,19 +1822,7 @@ impl CpuForward {
             positions,
             conv_buf,
             |slot, start, rows, k_dst, v_opt| {
-                let v_dst = v_opt.ok_or_else(|| bad("Inkling native visit requires V plane"))?;
-                #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-                if let Ok(metal) = this.metal_relative_ref() {
-                    return metal
-                        .read_relative_ring_raw_range(slot, positions, start, rows, k_dst, v_dst);
-                }
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                if let Ok(attn) = this.cuda_relative_attention() {
-                    return attn.read_ring_raw_range(slot, positions, start, rows, k_dst, v_dst);
-                }
-                Err(bad(
-                    "Inkling native persistence requires active device rings",
-                ))
+                this.read_device_ring_raw_range(slot, positions, start, rows, k_dst, v_opt)
             },
         )
     }
@@ -1818,20 +1871,7 @@ impl CpuForward {
                 fed,
                 data,
                 |slot, first_pos, count, is_value, raw| {
-                    #[cfg(all(
-                        feature = "native-metal",
-                        target_os = "macos",
-                        target_arch = "aarch64"
-                    ))]
-                    if let Ok(metal) = this.metal_relative_ref() {
-                        return metal
-                            .write_relative_ring_raw_slice(slot, first_pos, count, is_value, raw);
-                    }
-                    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                    if let Ok(attn) = this.cuda_relative_attention() {
-                        return attn.write_ring_raw_slice(slot, first_pos, count, is_value, raw);
-                    }
-                    Err(bad("Inkling native restore requires active device rings"))
+                    this.write_device_ring_raw_slice(slot, first_pos, count, is_value, raw)
                 },
             )?
         };
@@ -1842,39 +1882,44 @@ impl CpuForward {
     /// all 40 local SWA windows (`160 MiB`), and ONLY the dirty global rows
     /// `skip_prefix_rows..self.position` across the 8 global visits via shared
     /// [`crate::family::step::state_disk::export_sparse_snapshot_slot`].
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn export_metal_sparse_slot(
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn export_device_sparse_slot(
         &mut self,
         skip_prefix_rows: usize,
     ) -> Result<Option<crate::family::step::state_disk::SparseSlotParts>, EngError> {
         let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
             return Ok(None);
         };
-        if !self.has_metal_relative_rings() {
+        if !self.has_native_relative_rings() {
             return Ok(None);
         }
         let positions = self.position;
         let conv_buf = self.pack_device_conv_ring(positions, shape.ring.unwrap_or(0))?;
-        let metal = self.metal_relative_ref()?;
+        let this = &*self;
         crate::family::step::state_disk::export_sparse_snapshot_slot(
             &shape,
             positions,
             skip_prefix_rows,
             conv_buf,
             |slot, read_start, read_rows, k_seg, v_opt| {
-                let v_seg = v_opt.ok_or_else(|| bad("Inkling Metal visit requires V plane"))?;
-                metal.read_relative_ring_raw_range(
-                    slot, positions, read_start, read_rows, k_seg, v_seg,
+                this.read_device_ring_raw_range(
+                    slot, positions, read_start, read_rows, k_seg, v_opt,
                 )
             },
         )
         .map(Some)
     }
 
-    /// Initializes bounded-RAM streaming NVMe restoration directly into Metal rings via
+    /// Initializes bounded-RAM streaming NVMe restoration directly into Metal or CUDA rings via
     /// [`crate::family::step::state_disk::RowStreamingReassembler`].
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn begin_metal_streaming_restore(
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn begin_device_streaming_restore(
         &mut self,
         positions: usize,
     ) -> Result<(), EngError> {
@@ -1884,8 +1929,8 @@ impl CpuForward {
             .ok_or_else(|| bad("streaming restore requires an armed Inkling serve state"))?
             .snapshot_shape
             .clone();
-        if !self.has_metal_relative_rings() {
-            return Err(bad("streaming restore requires active Metal rings"));
+        if !self.has_native_relative_rings() {
+            return Err(bad("streaming restore requires active native rings"));
         }
         if positions > self.context {
             return Err(bad(format!(
@@ -1893,7 +1938,12 @@ impl CpuForward {
                 self.context
             )));
         }
-        self.metal_streaming_restore = Some(
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if self.cuda_relative_attention().is_ok() {
+            self.cuda_relative_attention()?.invalidate();
+            self.ensure_progressive_kv_capacity(positions)?;
+        }
+        self.device_streaming_restore = Some(
             crate::family::step::state_disk::RowStreamingReassembler::from_snapshot_shape(
                 &shape, positions,
             )?,
@@ -1901,50 +1951,66 @@ impl CpuForward {
         Ok(())
     }
 
-    /// Places one verified chunk directly into Metal rings or fixed conv staging.
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn place_metal_streaming_chunk(
+    /// Places one verified chunk directly into Metal or CUDA rings or fixed conv staging.
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn place_device_streaming_chunk(
         &mut self,
         slab_offset: usize,
         bytes: &[u8],
     ) -> Result<(), EngError> {
-        let metal = self
-            .weights
-            .metal_ref()
-            .filter(|(m, _, _)| m.has_relative_rings())
-            .map(|(m, _, _)| m)
-            .ok_or_else(|| bad("streaming restore requires active Metal rings"))?;
-        let Some(ref mut reassembler) = self.metal_streaming_restore else {
-            return Err(bad("streaming restore chunk arrived before begin"));
+        if !self.has_native_relative_rings() {
+            return Err(bad("streaming restore requires active native rings"));
+        }
+        let mut reassembler = self
+            .device_streaming_restore
+            .take()
+            .ok_or_else(|| bad("streaming restore chunk arrived before begin"))?;
+        let res = {
+            let this = &*self;
+            reassembler.place_chunk(
+                slab_offset,
+                bytes,
+                |visit_slot, first_pos, count, is_value, raw| {
+                    this.write_device_ring_raw_slice(visit_slot, first_pos, count, is_value, raw)
+                },
+            )
         };
-        reassembler.place_chunk(
-            slab_offset,
-            bytes,
-            |visit_slot, first_pos, count, is_value, raw| {
-                metal.write_relative_ring_raw_slice(visit_slot, first_pos, count, is_value, raw)
-            },
-        )
+        self.device_streaming_restore = Some(reassembler);
+        res
     }
 
     /// Commits a completed streaming restore into `self` after full-slab verification.
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn finish_metal_streaming_restore(
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn finish_device_streaming_restore(
         &mut self,
         positions: usize,
     ) -> Result<(), EngError> {
-        let Some(reassembler) = self.metal_streaming_restore.take() else {
+        let Some(reassembler) = self.device_streaming_restore.take() else {
             return Err(bad(
                 "streaming restore finish called without active session",
             ));
         };
         let conv_buf = reassembler.finish(positions)?;
-        self.commit_device_restore(positions, &conv_buf, false)
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let ring_only = self.cuda_relative_attention().is_ok() && positions > 0;
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let ring_only = false;
+        self.commit_device_restore(positions, &conv_buf, ring_only)
     }
 
     /// Aborts a failed or corrupt streaming restore and resets sequence state cleanly.
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn abort_metal_streaming_restore(&mut self) {
-        self.metal_streaming_restore = None;
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn abort_device_streaming_restore(&mut self) {
+        self.device_streaming_restore = None;
         self.reset();
     }
 
@@ -2067,10 +2133,20 @@ impl CpuForward {
             _ => "off".to_owned(),
         };
         let mut path = format_disk_numeric_path(backend, prefill_rows, &self.math, &dspark);
-        crate::family::kv_format::KvTransformMeta::append_inkling_disk_tag(
-            matches!(backend, super::TextBackend::Cuda),
-            &mut path,
-        );
+        let (_, _, active_tx) = self.device_kv_formats_and_transform();
+        let tx = if !active_tx.is_none() {
+            active_tx
+        } else if matches!(backend, super::TextBackend::Cuda) {
+            crate::family::kv_format::KvTransformMeta::parse_env_for_head_dim(
+                "FIFI_KV_HADAMARD",
+                self.snapshot_spec().global_head_dim,
+                false,
+            )
+            .unwrap_or(crate::family::kv_format::KvTransformMeta::NONE)
+        } else {
+            crate::family::kv_format::KvTransformMeta::NONE
+        };
+        crate::family::kv_format::KvTransformMeta::append_disk_tag(tx, &mut path);
         path
     }
 
@@ -3648,19 +3724,19 @@ mod query_scale_tests {
         };
         let q8_plain_shape = q8_plain_spec.shape().expect("plain q8 shape");
 
-        q8_plain_spec.kv_transform = KvTransformMeta::QWEN36_Q8_DH256;
+        q8_plain_spec.kv_transform = KvTransformMeta::FWHT_Q8_D256;
         assert!(
             q8_plain_spec.shape().is_err(),
             "head_dim=128 Inkling layout must reject d=256 transform"
         );
 
-        q8_plain_spec.kv_transform = KvTransformMeta::INKLING_DH128;
+        q8_plain_spec.kv_transform = KvTransformMeta::FWHT_Q8_D128;
         let h128_shape = q8_plain_spec.shape().expect("h128 shape");
         assert!(h128_shape.has_visit_transforms());
         for slot in 0..h128_shape.visits.len() {
             assert_eq!(
                 h128_shape.effective_visit_transform(slot),
-                KvTransformMeta::INKLING_DH128
+                KvTransformMeta::FWHT_Q8_D128
             );
         }
         assert!(
@@ -3716,6 +3792,92 @@ mod query_scale_tests {
         .expect("unpack native Int8 + dh128 slab");
         assert_eq!(fixed_out, fixed_in.as_slice());
         assert_eq!(restored_planes.len(), h128_shape.visits.len() * 2);
+
+        // Sparse slot export + bounded-RAM chunked streaming restore must preserve transformed
+        // representation bitwise across uneven chunk splits without inverse FWHT or requant.
+        let (sparse_pos, sparse_total, sparse_slot) =
+            crate::family::step::state_disk::export_sparse_snapshot_slot(
+                &h128_shape,
+                positions,
+                6,
+                fixed_in.clone(),
+                |slot, first, rows, k_dst, v_opt| {
+                    let v_dst = v_opt.expect("V plane");
+                    let k_row = k_dst.len() / rows;
+                    for r in 0..rows {
+                        for i in 0..k_row {
+                            k_dst[r * k_row + i] = plane_pattern(slot, false, first, r, i);
+                            v_dst[r * k_row + i] = plane_pattern(slot, true, first, r, i);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .expect("export sparse h128 slot");
+        assert_eq!(sparse_pos, positions);
+        assert_eq!(sparse_total as usize, snap.buffer().len());
+
+        let mut raw_full = vec![0u8; snap.buffer().len()];
+        crate::family::kv_disk::SlotBytes::read(sparse_slot.as_ref(), 0, &mut raw_full)
+            .expect("read sparse slot");
+        // Verify tail rows (6..positions) + fixed conv match canonical snap bitwise while chunking into RowStreamingReassembler.
+        let mut reasm =
+            crate::family::step::state_disk::RowStreamingReassembler::from_snapshot_shape(
+                &h128_shape,
+                positions,
+            )
+            .expect("streaming reassembler");
+        let mut restored_stream = Vec::new();
+        let mut off = 0usize;
+        for step_chunk in [17usize, 97, 251, 509, 1024] {
+            if off >= snap.buffer().len() {
+                break;
+            }
+            let end = (off + step_chunk).min(snap.buffer().len());
+            reasm
+                .place_chunk(
+                    off,
+                    &snap.buffer()[off..end],
+                    |slot, first_pos, rows, is_v, bytes| {
+                        let row_bytes = bytes.len() / rows;
+                        for r in 0..rows {
+                            for (i, &got) in
+                                bytes[r * row_bytes..(r + 1) * row_bytes].iter().enumerate()
+                            {
+                                assert_eq!(got, plane_pattern(slot, is_v, first_pos, r, i));
+                            }
+                        }
+                        restored_stream.push((slot, first_pos, rows, is_v));
+                        Ok(())
+                    },
+                )
+                .expect("place streaming chunk");
+            off = end;
+        }
+        if off < snap.buffer().len() {
+            reasm
+                .place_chunk(
+                    off,
+                    &snap.buffer()[off..],
+                    |slot, first_pos, rows, is_v, bytes| {
+                        let row_bytes = bytes.len() / rows;
+                        for r in 0..rows {
+                            for (i, &got) in
+                                bytes[r * row_bytes..(r + 1) * row_bytes].iter().enumerate()
+                            {
+                                assert_eq!(got, plane_pattern(slot, is_v, first_pos, r, i));
+                            }
+                        }
+                        restored_stream.push((slot, first_pos, rows, is_v));
+                        Ok(())
+                    },
+                )
+                .expect("place final streaming chunk");
+        }
+        assert_eq!(reasm.finish(positions).unwrap(), fixed_in);
+        assert!(!restored_stream.is_empty());
+        // Prefix rows skipped in global attention stay zeroed in sparse export; tail + fixed match snap.
+        assert_eq!(&raw_full[..conv_bytes], fixed_in.as_slice());
     }
 
     #[test]

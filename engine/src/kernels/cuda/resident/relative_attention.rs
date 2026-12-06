@@ -742,7 +742,7 @@ impl RelativeAttentionTile {
 }
 
 pub(crate) const KV_DTYPE_ENV: &str = "FIFI_INKLING_CUDA_KV_DTYPE";
-pub(crate) const INKLING_KV_HADAMARD_ENV: &str = "FIFI_INKLING_KV_HADAMARD";
+pub(crate) const KV_HADAMARD_ENV: &str = "FIFI_KV_HADAMARD";
 
 pub(crate) fn kv_dtype_override() -> Result<Option<RelativeKvFormat>, EngError> {
     let Some(raw) = std::env::var_os(KV_DTYPE_ENV) else {
@@ -758,7 +758,7 @@ pub(crate) fn kv_dtype_override() -> Result<Option<RelativeKvFormat>, EngError> 
     })
 }
 
-pub(crate) fn admit_inkling_kv_hadamard(
+pub(crate) fn admit_relative_kv_hadamard(
     tx: KvTransformMeta,
     kv_format: RelativeKvFormat,
 ) -> Result<(), EngError> {
@@ -767,9 +767,10 @@ pub(crate) fn admit_inkling_kv_hadamard(
     }
     let fmt = kv_format.kv_format();
     tx.validate_for_formats(fmt, Some(fmt), HEAD_DIM as u64)?;
-    if tx != KvTransformMeta::INKLING_DH128 || kv_format != RelativeKvFormat::Int8 {
+    let expected = KvTransformMeta::for_head_dim(HEAD_DIM as u64);
+    if Some(tx) != expected || kv_format != RelativeKvFormat::Int8 {
         return Err(EngError::BadRequest(format!(
-            "{INKLING_KV_HADAMARD_ENV}={} requires Int8 KV (got {})",
+            "{KV_HADAMARD_ENV}={} requires Int8 KV for head_dim={HEAD_DIM} (got {})",
             tx.tag(),
             kv_format.name()
         )));
@@ -785,7 +786,7 @@ pub(crate) fn inkling_kv_candidates(
     let requested = kv_dtype_override()?;
     if tx.uses_hadamard() {
         if let Some(fmt) = requested {
-            admit_inkling_kv_hadamard(tx, fmt)?;
+            admit_relative_kv_hadamard(tx, fmt)?;
         }
         return Ok(vec![RelativeKvFormat::Int8]);
     }

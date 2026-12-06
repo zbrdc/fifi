@@ -1675,39 +1675,67 @@ fn hadamard_inkling_switch_and_admission_fail_closed() {
     use crate::family::kv_format::KvTransformMeta;
 
     assert_eq!(
-        KvTransformMeta::parse_inkling_value(None).unwrap(),
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, None, HEAD_DIM as u64, false).unwrap(),
         KvTransformMeta::NONE
     );
     assert_eq!(
-        KvTransformMeta::parse_inkling_value(Some("0")).unwrap(),
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("0"), HEAD_DIM as u64, false)
+            .unwrap(),
         KvTransformMeta::NONE
     );
     assert_eq!(
-        KvTransformMeta::parse_inkling_value(Some("none")).unwrap(),
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("none"), HEAD_DIM as u64, false)
+            .unwrap(),
         KvTransformMeta::NONE
     );
     assert_eq!(
-        KvTransformMeta::parse_inkling_value(Some("1")).unwrap(),
-        KvTransformMeta::INKLING_DH128
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("1"), HEAD_DIM as u64, false)
+            .unwrap(),
+        KvTransformMeta::FWHT_Q8_D128
     );
     assert_eq!(
-        KvTransformMeta::parse_inkling_value(Some("q8_dh128")).unwrap(),
-        KvTransformMeta::INKLING_DH128
+        KvTransformMeta::parse_for_geometry(
+            KV_HADAMARD_ENV,
+            Some("q8_dh128"),
+            HEAD_DIM as u64,
+            false
+        )
+        .unwrap(),
+        KvTransformMeta::FWHT_Q8_D128
     );
-    assert!(KvTransformMeta::parse_inkling_value(Some("q8_dh256")).is_err());
-    assert!(KvTransformMeta::parse_inkling_value(Some("q4_sym_dh256")).is_err());
-    assert!(KvTransformMeta::parse_inkling_value(Some("bogus")).is_err());
+    assert!(
+        KvTransformMeta::parse_for_geometry(
+            KV_HADAMARD_ENV,
+            Some("q8_dh256"),
+            HEAD_DIM as u64,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        KvTransformMeta::parse_for_geometry(
+            KV_HADAMARD_ENV,
+            Some("q4_sym_dh256"),
+            HEAD_DIM as u64,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("bogus"), HEAD_DIM as u64, false)
+            .is_err()
+    );
 
-    assert!(admit_inkling_kv_hadamard(KvTransformMeta::NONE, RelativeKvFormat::F32).is_ok());
-    assert!(admit_inkling_kv_hadamard(KvTransformMeta::NONE, RelativeKvFormat::Int8).is_ok());
+    assert!(admit_relative_kv_hadamard(KvTransformMeta::NONE, RelativeKvFormat::F32).is_ok());
+    assert!(admit_relative_kv_hadamard(KvTransformMeta::NONE, RelativeKvFormat::Int8).is_ok());
     assert!(
-        admit_inkling_kv_hadamard(KvTransformMeta::INKLING_DH128, RelativeKvFormat::Int8).is_ok()
+        admit_relative_kv_hadamard(KvTransformMeta::FWHT_Q8_D128, RelativeKvFormat::Int8).is_ok()
     );
     assert!(
-        admit_inkling_kv_hadamard(KvTransformMeta::INKLING_DH128, RelativeKvFormat::F16).is_err()
+        admit_relative_kv_hadamard(KvTransformMeta::FWHT_Q8_D128, RelativeKvFormat::F16).is_err()
     );
     assert!(
-        admit_inkling_kv_hadamard(KvTransformMeta::INKLING_DH128, RelativeKvFormat::F32).is_err()
+        admit_relative_kv_hadamard(KvTransformMeta::FWHT_Q8_D128, RelativeKvFormat::F32).is_err()
     );
 }
 
@@ -1721,7 +1749,7 @@ fn hadamard_int8_ring_upload_and_download_round_trips_canonical_rows() {
     let capacity = 6usize;
     let kv_heads = 2usize;
     let kv_words = kv_heads * HEAD_DIM;
-    let seed = crate::family::kv_format::KvTransformMeta::INKLING_DH128.layer_seed(3);
+    let seed = crate::family::kv_format::KvTransformMeta::FWHT_Q8_D128.layer_seed(3);
     let cache_bytes = capacity * RelativeKvFormat::Int8.row_bytes(kv_heads);
     let arena = upload_filled(&ctx, 0xaa, cache_bytes);
     let rows: Vec<Vec<f32>> = (0..capacity).map(|i| pattern(kv_words, 1200 + i)).collect();
@@ -1780,7 +1808,7 @@ fn hadamard_f32_and_f16_orthogonal_invariance_across_decode_split_and_tiles() {
     }
     let ctx = CudaContext::new().unwrap();
     let stream = ctx.stream().unwrap();
-    let seed = crate::family::kv_format::KvTransformMeta::INKLING_DH128.layer_seed(7);
+    let seed = crate::family::kv_format::KvTransformMeta::FWHT_Q8_D128.layer_seed(7);
 
     // 1. Exact F32 + F16 decode, split-K decode (incl. group=8 H=4 where head0 % group != 0),
     //    and prefill snapshot_tile + snapshot_commit across multiple seeds & GQA geometries.
@@ -2061,7 +2089,7 @@ fn hadamard_int8_mma_split_decode_and_outliers_beat_plain_int8() {
     }
     let ctx = CudaContext::new().unwrap();
     let stream = ctx.stream().unwrap();
-    let seed = crate::family::kv_format::KvTransformMeta::INKLING_DH128.layer_seed(11);
+    let seed = crate::family::kv_format::KvTransformMeta::FWHT_Q8_D128.layer_seed(11);
     let shape = RelativeAttentionShape {
         query_heads: 16,
         kv_heads: 2,

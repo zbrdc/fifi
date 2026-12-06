@@ -2085,11 +2085,12 @@ pub(crate) type SparseSlotParts = (usize, u64, Rc<dyn SlotBytes>);
 #[cfg_attr(
     not(any(
         test,
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
     )),
     allow(
         dead_code,
-        reason = "shared sparse slab helper used by native Metal disk spill and tests"
+        reason = "shared sparse slab helper used by native Metal/CUDA disk spill and tests"
     )
 )]
 pub(crate) fn export_sparse_snapshot_slot(
@@ -2182,11 +2183,12 @@ pub(crate) fn export_sparse_snapshot_slot(
 #[cfg_attr(
     not(any(
         test,
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
     )),
     allow(
         dead_code,
-        reason = "shared streaming slab reassembler methods used by native Metal disk restore and tests"
+        reason = "shared streaming slab reassembler methods used by native Metal/CUDA disk restore and tests"
     )
 )]
 impl RowStreamingReassembler {

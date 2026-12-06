@@ -22,8 +22,8 @@ use crate::{
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
             relative_attention::{
-                HEAD_DIM, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
-                admit_inkling_kv_hadamard, decode_splits, inkling_kv_candidates,
+                HEAD_DIM, KV_HADAMARD_ENV, RelativeAttentionCall, RelativeAttentionShape,
+                RelativeKvFormat, admit_relative_kv_hadamard, decode_splits, inkling_kv_candidates,
                 split_scratch_bytes,
             },
             step_params::POS_MAX,
@@ -219,7 +219,8 @@ impl Plan {
         let hidden = spec.hidden_size as usize;
         let projected_rows = (Switch::ChainAttentionOutput.on()).then_some(hidden);
         let local_enabled = (1..=4096).contains(&hidden) && Switch::ChainLocalDecode.on();
-        let kv_transform = KvTransformMeta::parse_inkling_override()?;
+        let kv_transform =
+            KvTransformMeta::parse_env_for_head_dim(KV_HADAMARD_ENV, HEAD_DIM as u64, false)?;
         let progressive_policy = ProgressiveKvRuntimePolicy::from_env()?;
         let mut local_workspace = None::<(usize, usize)>;
         let mut visits = Vec::new();
@@ -498,7 +499,7 @@ impl Plan {
             );
             return Ok(Err(self));
         };
-        admit_inkling_kv_hadamard(self.kv_transform, chosen_format)?;
+        admit_relative_kv_hadamard(self.kv_transform, chosen_format)?;
         let (scratch_at, arena_bytes, progressive_state, global_bytes) =
             if let Some((init_ctx, policy)) = active_progressive {
                 let scratch_at = self.apply_kv_format_layout(chosen_format, false)?;
@@ -2675,7 +2676,7 @@ mod tests {
             return;
         }
         let ctx = CudaContext::new().unwrap();
-        let tx = KvTransformMeta::INKLING_DH128;
+        let tx = KvTransformMeta::FWHT_Q8_D128;
         let seed = tx.layer_seed(0);
         let init_cap = 8usize;
         let logical_cap = 32usize;
@@ -2921,5 +2922,9 @@ mod tests {
             prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
             Some(seed)
         );
+        prog_attn.invalidate();
+        for t in 0..2usize {
+            verify_step(t, "post-contract");
+        }
     }
 }
