@@ -135,7 +135,8 @@ mod tests {
         for _ in 0..2 {
             let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([
-                    "a_child_process_prints_the_instance_id_of_one_configured_id",
+                    "family::engine_identity::tests::a_child_process_prints_the_instance_id_of_one_configured_id",
+                    "--exact",
                     "--nocapture",
                     "--test-threads=1",
                 ])

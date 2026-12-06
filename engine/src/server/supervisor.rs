@@ -80,7 +80,9 @@ pub(crate) struct WorkerStatus {
     pub(crate) context_limit: Option<u32>,
     /// The executor's account of what it serves without, when it does.
     pub(crate) degradation: Option<String>,
-    /// The worker's own instance identity, once its health poll reports one.
+    /// The worker's own instance identity, once its health poll reports one. It is kept when
+    /// the worker exits, so a failed row names the instance that failed; a restart makes a new
+    /// worker that starts with none.
     pub(crate) instance_id: Option<String>,
 }
 
