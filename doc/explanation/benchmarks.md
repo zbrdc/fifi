@@ -20,7 +20,7 @@ The renderer generates each chart on this page from `scripts/charts/measurements
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-qwen36-speed-dark.svg">
-    <img alt="Prompt speed of fifi and llama.cpp at 4K, 32K, and 128K, and token speed of fifi from 32K to 256K of context" src="../../assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
+    <img alt="Prompt speed of fifi and llama.cpp at 4K, 32K and 128K. Token speed of fifi from 32K to 256K." src="../../assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
   </picture>
 </p>
 
@@ -54,7 +54,7 @@ fifi computes the memory a model needs before it loads weights. It admits the la
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-context-per-card-dark.svg">
-    <img alt="Largest context that three weight quantizations admit on a 24 GB RTX 3090, with an 8-bit and a 16-bit KV cache" src="../../assets/charts/rtx3090-context-per-card-light.svg" width="880">
+    <img alt="Largest context that three weight quantizations admit on a 24 GB RTX 3090. Each quantization has an 8-bit and a 16-bit KV cache." src="../../assets/charts/rtx3090-context-per-card-light.svg" width="880">
   </picture>
 </p>
 
@@ -78,7 +78,7 @@ A chat client sends the whole conversation again on every turn. fifi saves the s
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-qwen36-followup-latency-dark.svg">
-    <img alt="Seconds to the first token of a follow-up turn at 32K, 67K, and 128K, from a cold prompt, from NVMe, and from RAM" src="../../assets/charts/rtx3090-qwen36-followup-latency-light.svg" width="880">
+    <img alt="Seconds to the first token of a follow-up turn at 32K, 67K and 128K. The state comes from a cold prompt, from NVMe or from RAM." src="../../assets/charts/rtx3090-qwen36-followup-latency-light.svg" width="880">
   </picture>
 </p>
 
@@ -105,7 +105,7 @@ The test sends eight 2,000-token prompts at the same time.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-concurrent-requests-dark.svg">
-    <img alt="Total and per-request token speed and median time to first token for fifi and llama.cpp with eight requests at once" src="../../assets/charts/rtx3090-concurrent-requests-light.svg" width="880">
+    <img alt="Total and per-request token speed for fifi and llama.cpp with eight requests at once. The chart also gives the median time to the first token." src="../../assets/charts/rtx3090-concurrent-requests-light.svg" width="880">
   </picture>
 </p>
 

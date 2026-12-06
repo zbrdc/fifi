@@ -60,7 +60,7 @@ on these hosts is about 4%.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/charts/rtx3090-qwen36-speed-dark.svg">
-    <img alt="Prompt speed of fifi and llama.cpp at 4K, 32K, and 128K, and token speed of fifi from 32K to 256K of context" src="assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
+    <img alt="Prompt speed of fifi and llama.cpp at 4K, 32K and 128K. Token speed of fifi from 32K to 256K." src="assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
   </picture>
 </p>
 
