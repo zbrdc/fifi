@@ -11,8 +11,8 @@
 
 use super::{
     ActiveJob, EngineState, Message, PromptPlan, QueueTicket, Shared, cancel_unstarted, classified,
-    drain, engine_error, evict_for_retry, injected_fault, lock, prompt_tokens, reject, save_points,
-    span, sync_prefix_catalog,
+    drain, engine_error, evict_for_retry, injected_fault, lock, prefill_save_points, prompt_tokens,
+    reject, span, sync_prefix_catalog,
 };
 use crate::EngError;
 use crate::family::executor::ExecutorOps;
@@ -572,12 +572,13 @@ fn finish_slot_after_restore<E: ExecutorOps>(
         // prefill tail that follows it, so a restarted slot never saves.
         VecDeque::new()
     } else {
-        save_points(
+        prefill_save_points(
             &plan,
             restored,
             super::effective_prefix_limits(executor),
             super::request_prefill_chunk(executor, &slot.session, prefill_chunk),
             super::block_spacing(executor.prefix_block_spacing(), plan.boundary),
+            executor.aligned_tip_checkpoint_piece(),
         )
         .into()
     };

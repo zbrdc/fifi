@@ -1482,6 +1482,46 @@ fn save_points(
     points
 }
 
+/// Plans [`save_points`] and, when a lattice-aligned executor reports `tip_align = Some(align)`
+/// (`align > 1`) with `tip` between `align`-token boundaries, schedules or promotes the deepest
+/// `align`-aligned point below `tip` (strictly above `restored` and any saved root) as
+/// [`SaveKind::Tip`]. Committing at `aligned` persists the prefill prefix before the final
+/// remainder advances past the lattice.
+fn prefill_save_points(
+    plan: &PromptPlan<'_>,
+    restored: usize,
+    limits: StoreLimits,
+    piece: usize,
+    block: Option<usize>,
+    tip_align: Option<usize>,
+) -> Vec<(usize, SaveKind)> {
+    let mut points = save_points(plan, restored, limits, piece, block);
+    let (Some(tip), Some(align)) = (plan.boundary, tip_align.filter(|&a| a > 1)) else {
+        return points;
+    };
+    if points.is_empty() || tip <= restored || tip.is_multiple_of(align) {
+        return points;
+    }
+    let aligned = (tip / align) * align;
+    let root_floor = if limits.roots > 0 {
+        plan.root.filter(|&r| r > restored && r < tip).unwrap_or(0)
+    } else {
+        0
+    };
+    if aligned <= restored.max(root_floor) {
+        return points;
+    }
+    if let Some((_, existing)) = points.iter_mut().find(|(pos, _)| *pos == aligned) {
+        if matches!(existing, SaveKind::Periodic | SaveKind::Block) {
+            *existing = SaveKind::Tip;
+        }
+        return points;
+    }
+    let idx = points.partition_point(|&(pos, _)| pos < aligned);
+    points.insert(idx, (aligned, SaveKind::Tip));
+    points
+}
+
 /// A failed allocation can return after the client has cancelled. Check the
 /// request again before spending another conversation's cached state on a retry.
 fn evict_for_retry<E: ExecutorOps>(
@@ -1935,12 +1975,13 @@ fn start<E: ExecutorOps>(
     let points = if retrying {
         Vec::new()
     } else {
-        save_points(
+        prefill_save_points(
             plan,
             restored,
             effective_prefix_limits(executor),
             prefill_chunk,
             block_spacing(executor.prefix_block_spacing(), plan.boundary),
+            executor.aligned_tip_checkpoint_piece(),
         )
     };
     for (point, kind) in points {
@@ -6544,6 +6585,307 @@ mod tests {
             vec![(2_048, SaveKind::Root), (3_000, SaveKind::Tip)],
             "one root place is enough"
         );
+    }
+
+    #[test]
+    fn prefill_save_points_inserts_or_promotes_aligned_tip_for_lattice_executors() {
+        let tokens = vec![0; 500_000];
+        let plan = super::PromptPlan {
+            tokens: &tokens[..483_000],
+            boundary: Some(482_873),
+            root: Some(2_048),
+        };
+        let limits = StoreLimits {
+            roots: 1,
+            entries: 4,
+        };
+        let pts = super::prefill_save_points(&plan, 0, limits, 64, Some(4_096), Some(64));
+        assert_eq!(
+            pts.last().copied(),
+            Some((482_873, SaveKind::Tip)),
+            "requested boundary stays final"
+        );
+        assert!(
+            pts.contains(&(482_816, SaveKind::Tip)),
+            "deepest 64-aligned checkpoint before 482_873 must be Tip: {pts:?}"
+        );
+        assert_eq!(
+            pts.iter()
+                .filter(|&&(p, _)| p == 479_232)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![(479_232, SaveKind::Block)],
+            "earlier block point stays intact before aligned tip"
+        );
+
+        // When the aligned cut lands on an existing Block boundary, promote it to Tip rather than duplicating.
+        let plan_on_block = super::PromptPlan {
+            tokens: &tokens[..10_100],
+            boundary: Some(10_010),
+            root: None,
+        };
+        let promoted =
+            super::prefill_save_points(&plan_on_block, 0, limits, 64, Some(64), Some(64));
+        assert_eq!(
+            promoted,
+            vec![(9_984, SaveKind::Tip), (10_010, SaveKind::Tip)],
+            "coincident block boundary promotes cleanly to Tip without duplicate point"
+        );
+
+        // When tip is already aligned, or aligned <= restored/root, or tip_align is None, no extra point is added.
+        let exact_plan = super::PromptPlan {
+            tokens: &tokens[..482_880],
+            boundary: Some(482_816),
+            root: Some(2_048),
+        };
+        assert_eq!(
+            super::prefill_save_points(&exact_plan, 0, limits, 64, Some(4_096), Some(64)),
+            super::save_points(&exact_plan, 0, limits, 64, Some(4_096))
+        );
+        assert_eq!(
+            super::prefill_save_points(&plan, 482_816, limits, 64, Some(4_096), Some(64)),
+            vec![(482_873, SaveKind::Tip)]
+        );
+        assert_eq!(
+            super::prefill_save_points(&plan, 0, limits, 64, Some(4_096), None),
+            super::save_points(&plan, 0, limits, 64, Some(4_096))
+        );
+    }
+
+    #[test]
+    fn worker_end_of_prefill_checkpoint_survives_step_disk_tier_restart() {
+        use crate::family::executor::SerialDecode;
+        use crate::family::kv_disk::{HostStoreDisk, Resolved};
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::session::{
+            DecodeSession, Kept, PrefixIdentity, StoreLimits, TokenStepper,
+        };
+        use crate::family::step::layout::{CheckpointPlan, PositionEncoding, StepStateLayout};
+        use crate::family::step::snapshot::SnapshotShape;
+        use crate::family::step::state_disk::{StepDiskTier, family_contract, load_identity};
+
+        const PIECE: usize = 64;
+        const BLOCK: usize = 512;
+        const BOUNDARY1: usize = 1_690;
+        const ALIGNED_TIP1: usize = (BOUNDARY1 / PIECE) * PIECE;
+        const BOUNDARY2: usize = 1_740;
+        const ALIGNED_TIP2: usize = (BOUNDARY2 / PIECE) * PIECE;
+
+        struct WorkerDiskStepper {
+            shape: SnapshotShape,
+            tokens: Vec<u32>,
+            put_backs: Arc<Mutex<Vec<usize>>>,
+            prefill_positions: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl TokenStepper for WorkerDiskStepper {
+            const OPERATION: &'static str = "test_worker_disk_stepper";
+
+            fn stepper_prefill_piece(&self) -> Option<usize> {
+                Some(PIECE)
+            }
+
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.tokens.push(token);
+                self.prefill_positions
+                    .lock()
+                    .unwrap()
+                    .push(self.tokens.len());
+                Ok(())
+            }
+
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.tokens.push(token);
+                Ok(vec![1.0])
+            }
+
+            fn fed(&self) -> usize {
+                self.tokens.len()
+            }
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.tokens.clear();
+                Ok(())
+            }
+
+            fn kept_bytes(&self) -> Option<u64> {
+                let total = self.shape.bytes(self.tokens.len()).ok()?;
+                Some(total.max(1) as u64)
+            }
+
+            fn keep(&mut self) -> Result<Kept, EngError> {
+                let rows = self.tokens.len();
+                let shape_parts = self.shape.parts(rows)?;
+                let mut parts = Vec::with_capacity(shape_parts.len());
+                for (part_idx, sp) in shape_parts.into_iter().filter(|p| p.bytes > 0).enumerate() {
+                    let seed = (rows as u8)
+                        .wrapping_mul(31)
+                        .wrapping_add(part_idx as u8)
+                        .wrapping_add(1);
+                    let safe = if seed == crate::family::step::layout::POISON_BYTE {
+                        seed ^ 0x11
+                    } else {
+                        seed
+                    };
+                    parts.push(vec![safe; sp.bytes]);
+                }
+                Ok(Kept { rows, parts })
+            }
+
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.put_backs.lock().unwrap().push(kept.rows);
+                self.tokens.clear();
+                self.tokens.resize(kept.rows, 1);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = StepStateLayout::builder(4_096)
+            .recurrent(2, 64, 256)
+            .attention_uniform(
+                2,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let shape = SnapshotShape::from_layout(&layout, 0).expect("shape");
+
+        let open_tier = || {
+            let resolved = Resolved {
+                dir: dir.path().join("kv"),
+                quota_bytes: 1 << 30,
+                host_bytes: None,
+            };
+            let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).expect("plan");
+            let pos = PositionEncoding::None;
+            let contract = family_contract("step.worker-eop", "host", &shape, &pos, "chat");
+            let prefix_id = PrefixIdentity::pinned("w-eop".into(), "t-eop".into(), "c-eop".into());
+            let identity = load_identity(&prefix_id, &shape, contract, "step-worker-eop".into());
+            let mut disk = crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || HostStoreDisk::open("worker-eop-test", &resolved, "test", &identity, 4),
+            )
+            .expect("disk tier opens");
+            disk.tier.cache.set_min_free(0);
+            StepDiskTier::new(disk, &layout, plan, Vec::new()).expect("step disk tier")
+        };
+
+        let spawn_persistent =
+            |put_backs: Arc<Mutex<Vec<usize>>>, prefill_positions: Arc<Mutex<Vec<usize>>>| {
+                let tier = open_tier();
+                let shape = shape.clone();
+                spawn_engine(PIECE, move |_| {
+                    let stepper = WorkerDiskStepper {
+                        shape,
+                        tokens: Vec::new(),
+                        put_backs,
+                        prefill_positions,
+                    };
+                    let limits = StoreLimits {
+                        roots: 0,
+                        entries: 4,
+                    };
+                    let exec = SerialDecode::new(stepper, vec![], PIECE, 4_096)
+                        .with_reuse_limits(PIECE, Some(BLOCK), |_| Ok(()), limits)
+                        .with_disk_tier(tier);
+                    Ok((exec, DecodeSession::default()))
+                })
+                .expect("spawn persistent engine")
+            };
+
+        let finished_usage = |events: Vec<JobEvent>| -> crate::sched::job::JobUsage {
+            events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    JobEvent::Finished(usage) => Some(usage),
+                    _ => None,
+                })
+                .expect("finished event")
+        };
+
+        let prompt1: Vec<u32> = (0..1_710u32).map(|i| i + 1).collect();
+        let prompt2: Vec<u32> = (0..1_760u32).map(|i| i + 1).collect();
+
+        // Process 1: cold prefill across periodic points with an unaligned boundary (1_690).
+        // End-of-prefill persistence must commit the deepest 64-aligned cut (1_664) cleanly.
+        let put1 = Arc::new(Mutex::new(Vec::new()));
+        let fed1 = Arc::new(Mutex::new(Vec::new()));
+        let engine1 = spawn_persistent(Arc::clone(&put1), Arc::clone(&fed1));
+        let handle1 = engine1.handle();
+        let (job1_raw, events1) =
+            Job::new(prompt1.clone(), generation().with_max_tokens(1)).expect("job1");
+        let job1 = job1_raw.with_prefix_boundary(BOUNDARY1).expect("boundary1");
+        let usage1 = finished_usage(run_one(&handle1, job1, events1));
+        assert_eq!(usage1.reused_tokens, 0);
+        assert_eq!(usage1.prompt_tokens, prompt1.len() as u32);
+        drop(handle1);
+        assert_eq!(engine1.shutdown().state, EngineState::Stopped);
+
+        // Verify on-disk catalog before restarting: 1_664 is durable, unaligned 1_690 is absent.
+        {
+            let inspect = open_tier();
+            assert!(
+                inspect.has_exact(&prompt1[..ALIGNED_TIP1]),
+                "aligned tip {ALIGNED_TIP1} must be committed to disk"
+            );
+            assert!(
+                !inspect.has_exact(&prompt1[..BOUNDARY1]),
+                "unaligned boundary {BOUNDARY1} must not land on disk"
+            );
+        }
+
+        // Process 2 (fresh engine, empty RAM cache): extend past prompt1 with boundary 1_740.
+        // Restores 1_664 from StepDiskTier (not 1_536) and saves the new aligned tip 1_728.
+        let put2 = Arc::new(Mutex::new(Vec::new()));
+        let fed2 = Arc::new(Mutex::new(Vec::new()));
+        let engine2 = spawn_persistent(Arc::clone(&put2), Arc::clone(&fed2));
+        let handle2 = engine2.handle();
+        let (job2_raw, events2) =
+            Job::new(prompt2.clone(), generation().with_max_tokens(1)).expect("job2");
+        let job2 = job2_raw.with_prefix_boundary(BOUNDARY2).expect("boundary2");
+        let usage2 = finished_usage(run_one(&handle2, job2, events2));
+        assert_eq!(
+            usage2.reused_tokens, ALIGNED_TIP1 as u32,
+            "restarted worker must restore aligned tip {ALIGNED_TIP1}"
+        );
+        assert_eq!(put2.lock().unwrap().as_slice(), &[ALIGNED_TIP1]);
+        assert_eq!(
+            fed2.lock().unwrap().len(),
+            prompt2.len() - ALIGNED_TIP1,
+            "worker must only feed suffix after {ALIGNED_TIP1}"
+        );
+        assert_eq!(
+            fed2.lock().unwrap().first().copied(),
+            Some(ALIGNED_TIP1 + 1)
+        );
+        assert!(
+            usage2.prefix.as_ref().is_some_and(|p| p.disk_bytes > 0),
+            "prefix report must record disk restore bytes: {:?}",
+            usage2.prefix
+        );
+        drop(handle2);
+        assert_eq!(engine2.shutdown().state, EngineState::Stopped);
+
+        // Process 3: verify the extended prompt's aligned tip (1_728) also survived shutdown.
+        let put3 = Arc::new(Mutex::new(Vec::new()));
+        let fed3 = Arc::new(Mutex::new(Vec::new()));
+        let engine3 = spawn_persistent(Arc::clone(&put3), Arc::clone(&fed3));
+        let handle3 = engine3.handle();
+        let (job3_raw, events3) =
+            Job::new(prompt2.clone(), generation().with_max_tokens(1)).expect("job3");
+        let job3 = job3_raw.with_prefix_boundary(BOUNDARY2).expect("boundary3");
+        let usage3 = finished_usage(run_one(&handle3, job3, events3));
+        assert_eq!(usage3.reused_tokens, ALIGNED_TIP2 as u32);
+        assert_eq!(put3.lock().unwrap().as_slice(), &[ALIGNED_TIP2]);
+        assert_eq!(fed3.lock().unwrap().len(), prompt2.len() - ALIGNED_TIP2);
+        drop(handle3);
+        assert_eq!(engine3.shutdown().state, EngineState::Stopped);
     }
 
     #[test]

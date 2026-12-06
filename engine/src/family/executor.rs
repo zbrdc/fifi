@@ -334,6 +334,11 @@ pub(crate) trait ExecutorOps {
     fn prefix_block_spacing(&self) -> Option<usize> {
         crate::family::session::prefix_block_spacing()
     }
+    /// Alignment granularity required for saved tip checkpoints when reuse is lattice-aligned, or
+    /// `None` when any token boundary may be persisted directly.
+    fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
+        None
+    }
     /// Saves the session as an entry of the engine's prefix store. `kind` names the save point:
     /// `SaveKind::Root` a pinned root at the end of the first system message, `SaveKind::Periodic`
     /// a periodic checkpoint of a long prompt, and `SaveKind::Tip` the last message boundary. `key`
@@ -577,6 +582,17 @@ pub(crate) trait ExecutorOps {
 /// The rows a cache holds by position stay on the device, so one sequence is held at a time.
 /// The model counts a generation up when a sequence starts at position 0, and a restore drops
 /// every longer entry before a row is written over.
+fn aligned_piece_for(
+    piece: Option<usize>,
+    has_kept_bytes: bool,
+    has_disk_tier: bool,
+) -> Option<usize> {
+    if !has_kept_bytes || !has_disk_tier {
+        return None;
+    }
+    piece.filter(|&p| p > 1)
+}
+
 pub(crate) struct SerialDecode<S> {
     step: S,
     eos: Vec<u32>,
@@ -889,6 +905,14 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn prefill_piece(&self) -> Option<usize> {
         self.step.stepper_prefill_piece()
+    }
+
+    fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
+        aligned_piece_for(
+            self.reuse.as_ref().map(|r| r.piece),
+            self.step.kept_bytes().is_some(),
+            self.has_disk_tier(),
+        )
     }
 
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
@@ -1478,6 +1502,14 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         self.model.stepper_prefill_piece()
     }
 
+    fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
+        aligned_piece_for(
+            self.reuse.as_ref().map(|r| r.piece),
+            self.model.kept_bytes().is_some(),
+            self.has_disk_tier(),
+        )
+    }
+
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         self.model.stepper_prefill_bank_report()
     }
@@ -1886,6 +1918,13 @@ where
         match self {
             Self::Plain(a) => a.has_disk_tier(),
             Self::Spec(b) => b.has_disk_tier(),
+        }
+    }
+
+    fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
+        match self {
+            Self::Plain(a) => a.aligned_tip_checkpoint_piece(),
+            Self::Spec(b) => b.aligned_tip_checkpoint_piece(),
         }
     }
 
@@ -4253,5 +4292,79 @@ mod tests {
             super::EitherExecutor::Spec(FlagExec(false));
         assert!(plain.coalesce_qualified_default());
         assert!(!spec.coalesce_qualified_default());
+    }
+
+    #[test]
+    fn aligned_tip_checkpoint_persists_last_lattice_cut_before_unaligned_tip() {
+        #[derive(Default)]
+        struct LatticeStepper {
+            tokens: Vec<u32>,
+        }
+        impl TokenStepper for LatticeStepper {
+            const OPERATION: &'static str = "test_lattice_stepper";
+            fn stepper_prefill_piece(&self) -> Option<usize> {
+                Some(8)
+            }
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.tokens.push(token);
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.feed(token)?;
+                Ok(vec![0.0; 8])
+            }
+            fn fed(&self) -> usize {
+                self.tokens.len()
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.tokens.clear();
+                Ok(())
+            }
+            fn kept_bytes(&self) -> Option<u64> {
+                Some(self.tokens.len() as u64 * 8)
+            }
+            fn keep(&mut self) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows: self.tokens.len(),
+                    parts: vec![(self.tokens.len() as u64).to_le_bytes().to_vec()],
+                })
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.tokens.resize(kept.rows, 0);
+                Ok(())
+            }
+        }
+
+        let limits = StoreLimits {
+            roots: 0,
+            entries: 4,
+        };
+        let mut exec = SerialDecode::new(LatticeStepper::default(), vec![], 8, 256)
+            .with_reuse_limits(8, None, |_| Ok(()), limits);
+        let mut st = DecodeSession::default();
+        // When persistence (`StepDiskTier`) is not armed, `aligned_tip_checkpoint_piece` stays
+        // `None` to leave RAM-only lattice behavior untouched; when `StepDiskTier` is armed (or
+        // on explicit lattice save points), `aligned_tip_checkpoint_piece` reports the piece.
+        assert_eq!(exec.aligned_tip_checkpoint_piece(), None);
+        let prompt1: Vec<u32> = (1..=30).collect();
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &prompt1[..24]).unwrap();
+        assert!(
+            exec.save_prefix(&st, &prompt1[..24], SaveKind::Tip)
+                .unwrap(),
+            "lattice-aligned end-of-prefill checkpoint must commit"
+        );
+        // Unaligned tip tail pushes off-lattice and declines without clobbering 24.
+        exec.prefill(&mut st, &prompt1[24..29]).unwrap();
+        assert!(
+            !exec
+                .save_prefix(&st, &prompt1[..29], SaveKind::Tip)
+                .unwrap()
+        );
+        exec.prefill(&mut st, &prompt1[29..30]).unwrap();
+
+        let prompt2: Vec<u32> = (1..=35).collect();
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &prompt2).unwrap(), 24);
     }
 }

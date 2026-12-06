@@ -3658,6 +3658,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::has_disk_tier(&self.step)
     }
 
+    fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
+        ExecutorOps::aligned_tip_checkpoint_piece(&self.step)
+    }
+
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         ExecutorOps::dormant_report(&self.step)
     }
