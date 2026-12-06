@@ -78,9 +78,10 @@ impl PinnedMissStager {
         initial_scratch: usize,
         chunk_bytes: usize,
     ) -> Result<Self, EngError> {
-        let clamped = chunk_bytes
-            .max(4096)
-            .min(crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES);
+        let clamped = chunk_bytes.clamp(
+            4096,
+            crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES,
+        );
         Ok(Self {
             host_scratch: vec![0u8; initial_scratch],
             cursor: 0,
@@ -133,11 +134,10 @@ impl PinnedMissStager {
         dst_offset: usize,
         range: std::ops::Range<usize>,
     ) -> Result<(), EngError> {
-        let chunk = self
-            .chunk_bytes
-            .max(range.len())
-            .max(4096)
-            .min(crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES);
+        let chunk = self.chunk_bytes.max(range.len()).clamp(
+            4096,
+            crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES,
+        );
         if self.uploader.is_none() {
             self.uploader = Some(crate::kernels::cuda::PinnedUploader::new(ctx, chunk)?);
             self.chunk_bytes = chunk;

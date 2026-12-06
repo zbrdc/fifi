@@ -1568,12 +1568,20 @@ impl CompactedExpertStore {
     }
 
     /// Total physical VRAM currently occupied by routed experts (full + compacted + staging).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
+    )]
     pub(crate) fn total_vram_bytes(&self) -> u64 {
         let resident: u64 = self.layers.iter().map(LayerEntry::current_vram_bytes).sum();
         resident.saturating_add(self.staging_vram_bytes())
     }
 
     /// VRAM occupied by compacted adaptive expert banks and cold staging buffers.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
+    )]
     pub(crate) fn compacted_vram_bytes(&self) -> u64 {
         let banks: u64 = self
             .layers
@@ -1585,6 +1593,10 @@ impl CompactedExpertStore {
     }
 
     /// Number of routed layers currently holding full whole-layer expert residency on device.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
+    )]
     pub(crate) fn full_layer_count(&self) -> usize {
         self.layers
             .iter()
@@ -1594,6 +1606,10 @@ impl CompactedExpertStore {
 
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,
     /// invalidating caller graphs and synchronizing `stream` before mutating residency.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
+    )]
     pub(crate) fn evict_whole_layers_for_headroom(
         &mut self,
         ctx: &CudaContext,
@@ -1640,6 +1656,10 @@ impl CompactedExpertStore {
     /// Promotes compacted routed layers back to full whole-layer residency under `headroom_bytes`.
     /// On partial failure, returns `(promoted_layers_to_roll_back, err)` matching
     /// [`ResidencyTransitionTarget::promote_whole_layers`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
+    )]
     pub(crate) fn promote_whole_layers_for_headroom(
         &mut self,
         ctx: &CudaContext,
@@ -1697,6 +1717,10 @@ impl CompactedExpertStore {
 
     /// Demotes the specified promoted whole layers back toward compacted residency and returns
     /// freed device bytes.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
+    )]
     pub(crate) fn evict_specific_layers(
         &mut self,
         ctx: &CudaContext,
@@ -2565,9 +2589,7 @@ impl CompactedExpertStore {
         ctx: &CudaContext,
         min_chunk_bytes: usize,
     ) -> Result<std::cell::RefMut<'a, PinnedUploader>, EngError> {
-        let desired = min_chunk_bytes
-            .max(4096)
-            .min(PinnedUploader::DEFAULT_CHUNK_BYTES);
+        let desired = min_chunk_bytes.clamp(4096, PinnedUploader::DEFAULT_CHUNK_BYTES);
         let mut slot = uploader_cell.borrow_mut();
         if slot.as_ref().is_none_or(|u| u.chunk_bytes() < desired) {
             *slot = Some(PinnedUploader::new(ctx, desired)?);
@@ -7416,17 +7438,28 @@ mod tests {
         }
         heat.ingest_epoch_deltas(&dec, &vec![0u32; layers * n_experts]);
 
+        let full_before = store.full_layer_count();
+        let total_before = store.total_vram_bytes();
+        assert_eq!(full_before, layers);
+        assert!(total_before > 0);
+        assert_eq!(store.compacted_vram_bytes(), store.staging_vram_bytes());
+
         let evicted = store
             .evict_whole_layers_for_headroom(&ctx, &stream, &heat, 2 << 20, || {})
             .expect("evict via shared headroom helper");
         assert!(!evicted.is_empty());
         assert!(store.any_compacted());
+        assert!(store.full_layer_count() < full_before);
+        assert!(store.compacted_vram_bytes() > 0);
         let outcome = store
             .promote_whole_layers_for_headroom(&ctx, &stream, &heat, 64 << 20, || {})
             .expect("promote via PinnedUploader");
         assert!(!outcome.promoted_layers.is_empty());
         assert!(outcome.pinned_dma);
         assert!(store.report().physical_reloads_total > 0);
+        let rolled =
+            store.evict_specific_layers(&ctx, &stream, &heat, &outcome.promoted_layers, || {});
+        assert!(rolled > 0 || store.any_compacted());
         let _ = std::fs::remove_file(&tmp);
     }
 }
