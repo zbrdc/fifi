@@ -36,6 +36,7 @@ mod pieces;
 mod reply;
 mod reqlog;
 pub(crate) mod residency;
+mod residency_staging;
 mod responses;
 mod route_trace;
 mod router;

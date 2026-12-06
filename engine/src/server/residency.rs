@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,6 +21,13 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::config::{Config, EngineConfig, ResidencyOptions, StartupError};
+#[cfg(test)]
+use super::residency_staging::reclaim_model_file_page_cache;
+use super::residency_staging::{
+    ActiveStageJob, PageCacheResidency, PredictiveStageReceipt, VictimPageCacheReceipt,
+    WorkerIoReceipt, apply_victim_page_cache_policy, predictive_stage_enabled,
+    probe_model_page_cache, probe_worker_io_and_rss,
+};
 use super::supervisor::WorkerView;
 
 const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
@@ -80,6 +87,31 @@ pub(crate) struct DrainOutcomeRecord {
     pub(crate) exit_code: Option<i32>,
 }
 
+/// Worker-side GGUF upload telemetry captured from `fifi: load_profile` when `FIFI_LOAD_PROFILE=1`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LoadProfileRecord {
+    #[serde(default)]
+    pub(crate) native_tensors: usize,
+    #[serde(default)]
+    pub(crate) native_bytes: u64,
+    #[serde(default)]
+    pub(crate) native_chunks: u64,
+    #[serde(default)]
+    pub(crate) scan_ms: f64,
+    #[serde(default)]
+    pub(crate) alloc_ms: f64,
+    #[serde(default)]
+    pub(crate) read_ms: f64,
+    #[serde(default)]
+    pub(crate) wait_ms: f64,
+    #[serde(default)]
+    pub(crate) h2d_ms: f64,
+    #[serde(default)]
+    pub(crate) drain_ms: f64,
+    #[serde(default)]
+    pub(crate) total_ms: f64,
+}
+
 /// Timing, VRAM, and durability telemetry for one residency transition.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SwitchReceipt {
@@ -96,7 +128,23 @@ pub(crate) struct SwitchReceipt {
     pub(crate) vram_after_unload_mib: Option<u64>,
     pub(crate) vram_released_mib: Option<i64>,
     pub(crate) vram_within_baseline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vram_after_load_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vram_loaded_delta_mib: Option<i64>,
     pub(crate) drain_outcome: Option<DrainOutcomeRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) victim_page_cache: Option<VictimPageCacheReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_page_cache_before: Option<PageCacheResidency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_page_cache_after: Option<PageCacheResidency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) worker_io: Option<WorkerIoReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) load_profile: Option<LoadProfileRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) predictive_stage: Option<PredictiveStageReceipt>,
 }
 
 /// Why a request could not reach its managed engine. A failed load leaves the engine not
@@ -136,6 +184,10 @@ pub(crate) struct ResidencySummary {
     pub(crate) vram_baseline_mib: Option<u64>,
     pub(crate) total_switches: u64,
     pub(crate) resident_engine: Option<String>,
+    pub(crate) predictive_staging_enabled: bool,
+    pub(crate) wasted_stage_jobs: u64,
+    pub(crate) wasted_stage_bytes: u64,
+    pub(crate) wasted_stage_physical_read_bytes: u64,
     pub(crate) switches: Vec<SwitchReceipt>,
 }
 
@@ -275,6 +327,9 @@ struct ResidencyInner {
     slots: Vec<ManagedSlot>,
     use_seq: u64,
     switch_seq: u64,
+    wasted_stage_jobs: u64,
+    wasted_stage_bytes: u64,
+    wasted_stage_physical_read_bytes: u64,
     switches: VecDeque<SwitchReceipt>,
 }
 
@@ -314,7 +369,9 @@ pub(crate) struct ResidencyManager {
     binary: Option<PathBuf>,
     vram_probe: VramProbeFn,
     vram_baseline_mib: Option<u64>,
+    predictive_staging_enabled: bool,
     inner: Mutex<ResidencyInner>,
+    active_stage: Mutex<Option<ActiveStageJob>>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
     inflight_zero: Notify,
     spawn_seq: AtomicU64,
@@ -382,21 +439,132 @@ impl ResidencyManager {
                     .join(",")
             );
         }
+        let predictive_staging_enabled = predictive_stage_enabled();
         Ok(Self {
             policy,
             binary,
             vram_probe,
             vram_baseline_mib,
+            predictive_staging_enabled,
             inner: Mutex::new(ResidencyInner {
                 slots,
                 use_seq: 0,
                 switch_seq: 0,
+                wasted_stage_jobs: 0,
+                wasted_stage_bytes: 0,
+                wasted_stage_physical_read_bytes: 0,
                 switches: VecDeque::new(),
             }),
+            active_stage: Mutex::new(None),
             switch_lock: Arc::new(tokio::sync::Mutex::new(())),
             inflight_zero: Notify::new(),
             spawn_seq: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    fn with_predictive_staging(mut self, enabled: bool) -> Self {
+        self.predictive_staging_enabled = enabled;
+        self
+    }
+
+    /// Starts opt-in advisory in-process page-cache warming for a dormant managed engine ahead of
+    /// an expected model switch. Returns `false` when predictive staging is disabled, the target
+    /// is unknown, or the target is already resident.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "proactive caller hint surface paired with automatic drain-overlapped staging"
+        )
+    )]
+    pub(crate) fn start_predictive_stage(&self, target_id: &str) -> bool {
+        if !self.predictive_staging_enabled {
+            return false;
+        }
+        let target_dir = {
+            let inner = self.inner.lock().unwrap_or_else(poison);
+            let Some(slot) = inner.slots.iter().find(|s| s.spec.id == target_id) else {
+                return false;
+            };
+            if matches!(slot.phase, SlotPhase::Resident(_) | SlotPhase::Loading) {
+                return false;
+            }
+            slot.spec.model_dir.clone()
+        };
+        let prev = {
+            let mut active = self.active_stage.lock().unwrap_or_else(poison);
+            if active
+                .as_ref()
+                .is_some_and(|job| job.target_id() == target_id)
+            {
+                return true;
+            }
+            active.take()
+        };
+        if let Some(prev_job) = prev {
+            let discarded_target = prev_job.target_id().to_string();
+            let discarded = prev_job.cancel_and_join();
+            self.record_wasted_stage(&discarded_target, &discarded, "superseded_by_new_hint");
+        }
+        let job = ActiveStageJob::start(target_id.to_string(), target_dir, "in_process_prewarmed");
+        let still_eligible = {
+            let inner = self.inner.lock().unwrap_or_else(poison);
+            inner
+                .slots
+                .iter()
+                .find(|s| s.spec.id == target_id)
+                .is_some_and(|slot| {
+                    !matches!(slot.phase, SlotPhase::Resident(_) | SlotPhase::Loading)
+                })
+        };
+        if !still_eligible {
+            let discarded = job.cancel_and_join();
+            self.record_wasted_stage(
+                target_id,
+                &discarded,
+                "target_became_active_during_stage_start",
+            );
+            return false;
+        }
+        let displaced = self.active_stage.lock().unwrap_or_else(poison).replace(job);
+        if let Some(prev_job) = displaced {
+            let discarded_target = prev_job.target_id().to_string();
+            let discarded = prev_job.cancel_and_join();
+            self.record_wasted_stage(&discarded_target, &discarded, "superseded_by_new_hint");
+        }
+        true
+    }
+
+    fn record_wasted_stage(
+        &self,
+        discarded_target: &str,
+        receipt: &PredictiveStageReceipt,
+        reason: &'static str,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(poison);
+        inner.wasted_stage_jobs = inner.wasted_stage_jobs.saturating_add(1);
+        inner.wasted_stage_bytes = inner
+            .wasted_stage_bytes
+            .saturating_add(receipt.bytes_warmed);
+        if let Some(phys) = receipt.physical_storage_read_bytes {
+            inner.wasted_stage_physical_read_bytes =
+                inner.wasted_stage_physical_read_bytes.saturating_add(phys);
+        }
+        eprintln!(
+            "residency: discarded speculative stage for {discarded_target} (reason={reason}, bytes_warmed={}, physical_read_bytes={:?})",
+            receipt.bytes_warmed, receipt.physical_storage_read_bytes
+        );
+    }
+
+    /// Cancels and joins any active predictive-staging job.
+    pub(crate) fn cancel_predictive_stage(&self) {
+        let job = self.active_stage.lock().unwrap_or_else(poison).take();
+        if let Some(job) = job {
+            let discarded_target = job.target_id().to_string();
+            let discarded = job.cancel_and_join();
+            self.record_wasted_stage(&discarded_target, &discarded, "cancelled_before_use");
+        }
     }
 
     pub(crate) fn initial_engine(&self) -> Option<&str> {
@@ -515,6 +683,10 @@ impl ResidencyManager {
             vram_baseline_mib: self.vram_baseline_mib,
             total_switches: inner.switch_seq,
             resident_engine,
+            predictive_staging_enabled: self.predictive_staging_enabled,
+            wasted_stage_jobs: inner.wasted_stage_jobs,
+            wasted_stage_bytes: inner.wasted_stage_bytes,
+            wasted_stage_physical_read_bytes: inner.wasted_stage_physical_read_bytes,
             switches: inner.switches.iter().cloned().collect(),
         };
         (rows, summary)
@@ -623,12 +795,17 @@ impl ResidencyManager {
         if let Some(failure) = in_cooldown {
             return Err(failure);
         }
-        // 1. Identify any resident victim(s) to unload (including dead resident workers).
-        let victim = {
+        // 1. Resolve target model directory and identify any resident victim(s) to unload.
+        let (target_model_dir, victim) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
-            if !inner.slots.iter().any(|s| s.spec.id == target_id) {
+            let Some(target_dir) = inner
+                .slots
+                .iter()
+                .find(|s| s.spec.id == target_id)
+                .map(|s| s.spec.model_dir.clone())
+            else {
                 return Err(format!("unknown managed engine {target_id}"));
-            }
+            };
             let victim_idx = inner
                 .slots
                 .iter()
@@ -636,7 +813,7 @@ impl ResidencyManager {
                 .filter(|(_, s)| matches!(s.phase, SlotPhase::Resident(_)))
                 .min_by_key(|(_, s)| s.last_used_seq)
                 .map(|(i, _)| i);
-            victim_idx.map(|idx| {
+            let victim = victim_idx.map(|idx| {
                 let slot = &mut inner.slots[idx];
                 let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
                 let worker = match old_phase {
@@ -644,8 +821,53 @@ impl ResidencyManager {
                     _ => unreachable!("filtered on Resident"),
                 };
                 (slot.spec.id.clone(), slot.spec.model_dir.clone(), worker)
-            })
+            });
+            (target_dir, victim)
         };
+
+        let probe_before_dir = target_model_dir.clone();
+        let target_page_cache_before =
+            tokio::task::spawn_blocking(move || probe_model_page_cache(&probe_before_dir))
+                .await
+                .ok()
+                .flatten();
+
+        // Adopt any matching proactive staging job, or launch drain-overlapped advisory warming
+        // when predictive staging is opted in and a victim is about to drain.
+        let taken_stage = self.active_stage.lock().unwrap_or_else(poison).take();
+        let mut stage_job: Option<ActiveStageJob> = match taken_stage {
+            Some(job) if job.target_id() == target_id => Some(job),
+            Some(other) => {
+                let discarded_target = other.target_id().to_string();
+                if let Ok(discarded) =
+                    tokio::task::spawn_blocking(move || other.cancel_and_join()).await
+                {
+                    self.record_wasted_stage(
+                        &discarded_target,
+                        &discarded,
+                        "switch_requested_different_model",
+                    );
+                }
+                None
+            }
+            None => None,
+        };
+        if stage_job.is_none() && self.predictive_staging_enabled && victim.is_some() {
+            let stage_id = target_id.to_string();
+            let stage_dir = target_model_dir.clone();
+            let pre_probe = target_page_cache_before.clone();
+            stage_job = tokio::task::spawn_blocking(move || {
+                ActiveStageJob::start_with_probe(
+                    stage_id,
+                    stage_dir,
+                    "in_process_overlapped",
+                    pre_probe.as_ref(),
+                )
+            })
+            .await
+            .ok();
+        }
+        let overlap_began = Instant::now();
 
         let mut from_engine = None;
         let mut wait_inflight_ms = 0.0;
@@ -656,6 +878,7 @@ impl ResidencyManager {
         let mut vram_released_mib = None;
         let mut vram_within_baseline = None;
         let mut drain_outcome = None;
+        let mut victim_page_cache = None;
 
         if let Some((victim_id, victim_model_dir, victim_worker)) = victim {
             from_engine = Some(victim_id.clone());
@@ -696,27 +919,77 @@ impl ResidencyManager {
 
             let drain_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
             let drain_began = Instant::now();
-            let outcome =
-                tokio::task::spawn_blocking(move || victim_worker.graceful_stop(drain_timeout))
-                    .await
-                    .map_err(|e| format!("victim {victim_id} drain task failed: {e}"))?;
+            let outcome = match tokio::task::spawn_blocking(move || {
+                victim_worker.graceful_stop(drain_timeout)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        let discarded_target = job.target_id().to_string();
+                        if let Ok(discarded) =
+                            tokio::task::spawn_blocking(move || job.cancel_and_join()).await
+                        {
+                            self.record_wasted_stage(
+                                &discarded_target,
+                                &discarded,
+                                "victim_drain_failed",
+                            );
+                        }
+                    }
+                    return Err(format!("victim {victim_id} drain task failed: {err}"));
+                }
+            };
             drain_and_unload_ms = drain_began.elapsed().as_secs_f64() * 1000.0;
 
-            // Inside a memory-bounded cgroup, drop the unloaded model's weight page cache so
-            // stale `active_file` pages from the dead worker do not starve the next worker's
-            // cgroup host-memory budget. Uncapped hosts keep warm weight pages intact.
-            if cgroup_is_memory_bounded() {
+            // Retain clean immutable victim page cache whenever host and cgroup headroom fit the
+            // incoming model (and always retain when reloading the same model after a crash);
+            // reclaim via `POSIX_FADV_DONTNEED` only under measured pressure.
+            if victim_id == target_id || victim_model_dir == target_model_dir {
+                let bytes = target_page_cache_before
+                    .as_ref()
+                    .map_or(0, |pc| pc.total_bytes);
+                victim_page_cache = Some(VictimPageCacheReceipt {
+                    action: "retained",
+                    reason: "same_model_reload",
+                    advisory_only: true,
+                    cgroup_bounded: false,
+                    files_advised: 0,
+                    victim_weight_bytes: bytes,
+                    target_weight_bytes: bytes,
+                    host_spare_bytes: None,
+                    cgroup_payload_room_bytes: None,
+                });
+            } else {
                 let dir = victim_model_dir.clone();
+                let incoming_dir = target_model_dir.clone();
+                let target_resident = target_page_cache_before
+                    .as_ref()
+                    .and_then(|pc| pc.resident_bytes);
                 let id_for_log = victim_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let files = reclaim_model_file_page_cache(&dir);
-                    if files > 0 {
+                if let Ok(pc_receipt) = tokio::task::spawn_blocking(move || {
+                    let receipt =
+                        apply_victim_page_cache_policy(&dir, &incoming_dir, target_resident);
+                    if receipt.action == "reclaimed" && receipt.files_advised > 0 {
                         eprintln!(
-                            "residency: reclaimed cgroup page cache for unloaded {id_for_log} ({files} weight file(s))"
+                            "residency: reclaimed page cache for unloaded {id_for_log} ({} weight file(s), reason={})",
+                            receipt.files_advised, receipt.reason
+                        );
+                    } else if receipt.victim_weight_bytes > 0 {
+                        eprintln!(
+                            "residency: retained warm page cache for unloaded {id_for_log} (reason={}, host_spare={:?}, cgroup_room={:?})",
+                            receipt.reason,
+                            receipt.host_spare_bytes,
+                            receipt.cgroup_payload_room_bytes
                         );
                     }
+                    receipt
                 })
-                .await;
+                .await
+                {
+                    victim_page_cache = Some(pc_receipt);
+                }
             }
 
             if outcome.forced_kill || (outcome.observed && !outcome.complete) {
@@ -776,6 +1049,20 @@ impl ResidencyManager {
             }
         }
 
+        let overlapped_with_drain_ms = if from_engine.is_some() {
+            overlap_began.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        let predictive_stage = match stage_job {
+            Some(job) => {
+                tokio::task::spawn_blocking(move || job.finish_for_load(overlapped_with_drain_ms))
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+
         // 2. Mark target as Loading and spawn its worker process.
         let spec = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
@@ -798,8 +1085,8 @@ impl ResidencyManager {
         .await
         .map_err(|e| format!("target {target_id} spawn task failed: {e}"))?;
 
-        let worker = match spawned {
-            Ok(worker) => Arc::new(worker),
+        let (worker, worker_io, load_profile) = match spawned {
+            Ok((worker, worker_io, load_profile)) => (Arc::new(worker), worker_io, load_profile),
             Err(error) => {
                 let mut inner = self.inner.lock().unwrap_or_else(poison);
                 if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
@@ -810,6 +1097,24 @@ impl ResidencyManager {
             }
         };
         let load_ms = load_began.elapsed().as_secs_f64() * 1000.0;
+        let probe = Arc::clone(&self.vram_probe);
+        let vram_after_load_mib = tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
+            .await
+            .ok()
+            .flatten();
+        let vram_loaded_delta_mib = match (
+            vram_after_load_mib,
+            vram_after_unload_mib.or(self.vram_baseline_mib),
+        ) {
+            (Some(after), Some(base)) => Some(after as i64 - base as i64),
+            _ => None,
+        };
+        let probe_after_dir = target_model_dir;
+        let target_page_cache_after =
+            tokio::task::spawn_blocking(move || probe_model_page_cache(&probe_after_dir))
+                .await
+                .ok()
+                .flatten();
         let total_switch_ms = total_began.elapsed().as_secs_f64() * 1000.0;
 
         // 3. Install Resident worker, record receipt, and immediately acquire caller's lease.
@@ -842,7 +1147,15 @@ impl ResidencyManager {
                 vram_after_unload_mib,
                 vram_released_mib,
                 vram_within_baseline,
+                vram_after_load_mib,
+                vram_loaded_delta_mib,
                 drain_outcome,
+                victim_page_cache,
+                target_page_cache_before,
+                target_page_cache_after,
+                worker_io,
+                load_profile,
+                predictive_stage,
             };
             if inner.switches.len() >= SWITCH_HISTORY_CAP {
                 inner.switches.pop_front();
@@ -861,6 +1174,7 @@ impl ResidencyManager {
 
     /// Gracefully drains and stops every resident worker synchronously on coordinator shutdown.
     pub(crate) fn stop_all(&self) {
+        self.cancel_predictive_stage();
         let residents: Vec<(String, Arc<LiveWorker>)> = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             let mut list = Vec::new();
@@ -886,6 +1200,12 @@ impl ResidencyManager {
                 outcome.exit_code
             );
         }
+    }
+}
+
+impl Drop for ResidencyManager {
+    fn drop(&mut self) {
+        self.cancel_predictive_stage();
     }
 }
 
@@ -972,12 +1292,28 @@ fn parse_drain_outcome_line(line: &str) -> Option<DrainOutcomeRecord> {
     Some(record)
 }
 
+fn parse_load_profile_line(line: &str) -> Option<LoadProfileRecord> {
+    let (_, payload) = line.split_once("fifi: load_profile ")?;
+    let value: Value = serde_json::from_str(payload).ok()?;
+    if value.get("phase").and_then(Value::as_str) != Some("borrowed_loader") {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
 fn spawn_and_wait_ready(
     spec: &ManagedSpec,
     binary: Option<PathBuf>,
     seq: u64,
     load_timeout: Duration,
-) -> Result<LiveWorker, String> {
+) -> Result<
+    (
+        LiveWorker,
+        Option<WorkerIoReceipt>,
+        Option<LoadProfileRecord>,
+    ),
+    String,
+> {
     let exe = match binary {
         Some(path) => path,
         None => std::env::current_exe()
@@ -1018,6 +1354,7 @@ fn spawn_and_wait_ready(
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<String>();
     let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
     let drain_outcome = Arc::new(Mutex::new(None::<DrainOutcomeRecord>));
+    let load_profile = Arc::new(Mutex::new(None::<LoadProfileRecord>));
 
     let out_tail = Arc::clone(&stderr_tail);
     let out_id = spec.id.clone();
@@ -1039,6 +1376,7 @@ fn spawn_and_wait_ready(
 
     let err_tail = Arc::clone(&stderr_tail);
     let err_drain = Arc::clone(&drain_outcome);
+    let err_profile = Arc::clone(&load_profile);
     let err_id = spec.id.clone();
     std::thread::Builder::new()
         .name(format!("residency-{}-stderr", spec.id))
@@ -1047,6 +1385,9 @@ fn spawn_and_wait_ready(
             for line in reader.lines().map_while(Result::ok) {
                 if let Some(parsed) = parse_drain_outcome_line(&line) {
                     *err_drain.lock().unwrap_or_else(poison) = Some(parsed);
+                }
+                if let Some(parsed) = parse_load_profile_line(&line) {
+                    *err_profile.lock().unwrap_or_else(poison) = Some(parsed);
                 }
                 eprintln!("[worker:{err_id}] {line}");
                 let mut tail = err_tail.lock().unwrap_or_else(poison);
@@ -1105,24 +1446,30 @@ fn spawn_and_wait_ready(
             }
             match engine.get("state").and_then(Value::as_str) {
                 Some("ready") | Some("busy") => {
-                    return Ok(LiveWorker {
-                        id: spec.id.clone(),
-                        model,
-                        addr,
-                        key,
-                        context_limit,
-                        instance_id: engine
-                            .get("instance_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        degradation: engine
-                            .get("degradation")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        child: Mutex::new(Some(child)),
-                        config_path,
-                        drain_outcome,
-                    });
+                    let worker_io = probe_worker_io_and_rss(child.id());
+                    let captured_profile = load_profile.lock().unwrap_or_else(poison).clone();
+                    return Ok((
+                        LiveWorker {
+                            id: spec.id.clone(),
+                            model,
+                            addr,
+                            key,
+                            context_limit,
+                            instance_id: engine
+                                .get("instance_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            degradation: engine
+                                .get("degradation")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            child: Mutex::new(Some(child)),
+                            config_path,
+                            drain_outcome,
+                        },
+                        worker_io,
+                        captured_profile,
+                    ));
                 }
                 Some("error") | Some("failed") | Some("native-failed") | Some("stopped") => {
                     let detail = engine
@@ -1193,62 +1540,6 @@ fn parse_vram_csv_line(line: &str) -> Option<VramReading> {
     })
 }
 
-/// Returns whether this process is constrained by a numeric Linux cgroup v2 `memory.max` limit.
-/// The host facts read the cgroup tree: a payload room is `Some` only where a limit binds.
-#[cfg(target_os = "linux")]
-fn cgroup_is_memory_bounded() -> bool {
-    crate::family::mem::HostFacts::read("the residency manager", "residency")
-        .is_ok_and(|host| host.cgroup_payload_room().is_some())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cgroup_is_memory_bounded() -> bool {
-    false
-}
-
-/// Advises the kernel to evict clean file page cache for the unloaded model's weight file(s).
-/// Returns the number of files advised.
-#[cfg(target_os = "linux")]
-fn reclaim_model_file_page_cache(model_path: &Path) -> usize {
-    use std::fs::File;
-    let advise_one = |p: &Path| -> bool {
-        let Ok(file) = File::open(p) else {
-            return false;
-        };
-        rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).is_ok()
-    };
-    if model_path.is_file() {
-        return usize::from(advise_one(model_path));
-    }
-    let Ok(entries) = std::fs::read_dir(model_path) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_weight = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("gguf")
-                    || ext.eq_ignore_ascii_case("safetensors")
-                    || ext.eq_ignore_ascii_case("bin")
-            });
-        if is_weight && advise_one(&path) {
-            count += 1;
-        }
-    }
-    count
-}
-
-#[cfg(not(target_os = "linux"))]
-fn reclaim_model_file_page_cache(_model_path: &Path) -> usize {
-    0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,6 +1574,14 @@ mod tests {
         assert_eq!(parsed.unwritten, 0);
         assert_eq!(parsed.elapsed_ms, 145);
         assert!(parse_drain_outcome_line("unrelated stderr line").is_none());
+
+        let profile_line = r#"[worker:qwen36] fifi: load_profile {"phase":"borrowed_loader","read_threads":4,"total_tensors":410,"native_tensors":398,"native_bytes":19327352832,"native_chunks":612,"native_drains":1,"scan_ms":0.0,"ring_init_ms":1.2,"alloc_ms":42.5,"read_ms":7200.1,"wait_ms":15.3,"h2d_ms":750.4,"drain_ms":4.8,"raw_and_other_ms":12.0,"total_ms":8026.3}"#;
+        let profile = parse_load_profile_line(profile_line).expect("parse load profile");
+        assert_eq!(profile.native_bytes, 19_327_352_832);
+        assert_eq!(profile.native_tensors, 398);
+        assert_eq!(profile.native_chunks, 612);
+        assert_eq!(profile.h2d_ms, 750.4);
+        assert!(parse_load_profile_line("unrelated line").is_none());
     }
 
     #[test]
@@ -1967,5 +2266,262 @@ httpd.serve_forever()
             reclaim_model_file_page_cache(&dir.path().join("does-not-exist")),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn switch_records_adaptive_page_cache_retention_worker_io_and_overlapped_staging() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED switch_records_adaptive_page_cache_retention_worker_io_and_overlapped_staging: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_a = dir.path().join("model-a");
+        let dir_b = dir.path().join("model-b");
+        std::fs::create_dir_all(&dir_a).expect("dir_a");
+        std::fs::create_dir_all(&dir_b).expect("dir_b");
+        let weight_a = dir_a.join("alpha.gguf");
+        let weight_b = dir_b.join("beta.gguf");
+        std::fs::write(&weight_a, vec![0x11u8; 2 * 1024 * 1024]).expect("write a");
+        std::fs::write(&weight_b, vec![0x22u8; 2 * 1024 * 1024]).expect("write b");
+        std::fs::File::open(&weight_b)
+            .expect("open b")
+            .sync_all()
+            .expect("sync b");
+        let _ = reclaim_model_file_page_cache(&dir_b);
+
+        let script = dir.path().join("mock-worker-staging.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys, threading, time
+
+cfg = json.load(open(sys.argv[3]))
+eng = cfg["engines"][0]
+eid = eng["id"]
+model = eng.get("model", eid)
+key = os.environ["ENGINESRV_API_KEY"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.headers.get("authorization") != f"Bearer {{key}}":
+            self.send_response(401); self.end_headers(); return
+        body = json.dumps({{"engines": [{{"id": eid, "model": model, "state": "ready", "context_limit": 1024}}]}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+
+def on_term(signum, frame):
+    time.sleep(0.12)
+    sys.stderr.write('{prefix}' + json.dumps({{
+        "label": eid,
+        "complete": True,
+        "persisted_entries": 0,
+        "persisted_bytes": 0,
+        "disk_entries": 0,
+        "unwritten": 0,
+        "dropped": 0,
+        "paused": False,
+        "timed_out": False,
+        "hurried": False,
+        "failed": 0,
+        "elapsed_ms": 120
+    }}) + '\n')
+    sys.stderr.flush()
+    threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, on_term)
+sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.flush()
+httpd.serve_forever()
+"#,
+                prefix = crate::family::kv_disk::DRAIN_OUTCOME_PREFIX
+            ),
+        )
+        .expect("write worker");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+
+        let cfg_path = dir.path().join("residency-staging.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 1,
+                    "drain_timeout_secs": 15,
+                    "load_timeout_secs": 30,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": [
+                    {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": dir_a, "tokenizer_dir": dir.path()},
+                    {"id": "beta", "family": "fake", "model": "beta", "model_dir": dir_b, "tokenizer_dir": dir.path()}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+        let config = Config::from_file(&cfg_path).expect("parse cfg");
+        let policy = config.residency.clone().expect("policy");
+        let probe: VramProbeFn = Arc::new(|| {
+            Some(VramReading {
+                used_mib: 1000,
+                total_mib: 24576,
+            })
+        });
+
+        // 1. Default-off rollback: predictive staging hint returns false and produces no stage receipt.
+        let disabled_mgr = Arc::new(
+            ResidencyManager::from_config_with(
+                &config,
+                policy.clone(),
+                Some(script.clone()),
+                Arc::clone(&probe),
+            )
+            .expect("disabled manager")
+            .with_predictive_staging(false),
+        );
+        assert!(!disabled_mgr.start_predictive_stage("beta"));
+        let lease_a = disabled_mgr
+            .ensure_resident("alpha")
+            .await
+            .expect("load alpha");
+        drop(lease_a);
+        let lease_b = disabled_mgr
+            .ensure_resident("beta")
+            .await
+            .expect("swap beta");
+        drop(lease_b);
+        let (_, disabled_summary) = disabled_mgr.snapshot();
+        assert!(!disabled_summary.predictive_staging_enabled);
+        let sw_disabled = disabled_summary.switches.last().expect("switch");
+        assert!(sw_disabled.predictive_stage.is_none());
+        let pc_disabled = sw_disabled
+            .victim_page_cache
+            .as_ref()
+            .expect("victim page cache receipt");
+        assert!(pc_disabled.advisory_only);
+        assert_eq!(pc_disabled.victim_weight_bytes, 2 * 1024 * 1024);
+        disabled_mgr.stop_all();
+
+        // 2. Opt-in predictive staging: overlapped drain staging + proactive prewarm hint.
+        let _ = reclaim_model_file_page_cache(&dir_b);
+        let enabled_mgr = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("enabled manager")
+                .with_predictive_staging(true),
+        );
+        let lease_a = enabled_mgr
+            .ensure_resident("alpha")
+            .await
+            .expect("load alpha");
+        drop(lease_a);
+        let lease_b = enabled_mgr
+            .ensure_resident("beta")
+            .await
+            .expect("swap to beta");
+        drop(lease_b);
+        let (_, summary) = enabled_mgr.snapshot();
+        assert!(summary.predictive_staging_enabled);
+        let sw = summary.switches.last().expect("beta switch");
+        let stage = sw
+            .predictive_stage
+            .as_ref()
+            .expect("predictive stage receipt");
+        assert!(stage.enabled);
+        assert!(stage.advisory_only);
+        if stage.skip_reason.is_some() {
+            assert_eq!(stage.overlapped_with_drain_ms, 0.0, "{stage:?}");
+        } else {
+            assert!(stage.overlapped_with_drain_ms > 0.0, "{stage:?}");
+        }
+        let before = sw
+            .target_page_cache_before
+            .as_ref()
+            .expect("target page cache before");
+        let after = sw
+            .target_page_cache_after
+            .as_ref()
+            .expect("target page cache after");
+        assert!(before.advisory_only && after.advisory_only);
+        assert_eq!(before.total_bytes, 2 * 1024 * 1024);
+        assert_eq!(after.total_bytes, 2 * 1024 * 1024);
+        #[cfg(target_os = "linux")]
+        {
+            let io = sw.worker_io.as_ref().expect("linux worker io receipt");
+            assert!(io.peak_rss_bytes.is_some(), "{io:?}");
+            assert!(io.logical_read_bytes.is_some(), "{io:?}");
+        }
+
+        // Proactive hint while beta is resident warms alpha before the switch starts.
+        assert!(!enabled_mgr.start_predictive_stage("beta"));
+        assert!(enabled_mgr.start_predictive_stage("alpha"));
+        std::thread::sleep(Duration::from_millis(40));
+        let lease_a2 = enabled_mgr
+            .ensure_resident("alpha")
+            .await
+            .expect("swap back to alpha");
+        drop(lease_a2);
+        let (_, summary2) = enabled_mgr.snapshot();
+        let sw_back = summary2.switches.last().expect("alpha switch");
+        let stage_back = sw_back
+            .predictive_stage
+            .as_ref()
+            .expect("prewarmed stage receipt");
+        assert!(stage_back.enabled && stage_back.advisory_only);
+        assert!(
+            stage_back.mode == "in_process_prewarmed"
+                || stage_back.mode == "skipped_already_warm"
+                || stage_back.mode == "skipped_pressure",
+            "{stage_back:?}"
+        );
+        assert_eq!(summary2.wasted_stage_jobs, 0);
+
+        // Speculatively staging beta and then switching to a different hint / cancelling records
+        // wasted speculative staging accurately.
+        assert!(enabled_mgr.start_predictive_stage("beta"));
+        std::thread::sleep(Duration::from_millis(25));
+        enabled_mgr.stop_all();
+        let (_, after_stop) = enabled_mgr.snapshot();
+        assert_eq!(after_stop.wasted_stage_jobs, 1);
+    }
+
+    #[test]
+    fn parse_load_profile_line_keeps_borrowed_loader_and_ignores_other_phases() {
+        let lines = [
+            r#"fifi: load_profile {"phase":"borrowed_loader","native_tensors":120,"native_bytes":8024442304,"native_chunks":64,"scan_ms":12.5,"alloc_ms":45.0,"read_ms":650.2,"wait_ms":14.0,"h2d_ms":300.1,"drain_ms":5.0,"total_ms":1026.8}"#,
+            r#"fifi: load_profile {"phase":"load_card_step","total_ms":1200.0}"#,
+            r#"fifi: load_profile {"phase":"kv_disk_probe","entries":2}"#,
+            r#"fifi: load_profile {"phase":"serve_ready","total_ms":1250.0}"#,
+        ];
+        let mut captured: Option<LoadProfileRecord> = None;
+        for line in lines {
+            if let Some(parsed) = parse_load_profile_line(line) {
+                captured = Some(parsed);
+            }
+        }
+        let rec = captured.expect("borrowed_loader record preserved");
+        assert_eq!(rec.native_tensors, 120);
+        assert_eq!(rec.native_bytes, 8_024_442_304);
+        assert_eq!(rec.native_chunks, 64);
+        assert_eq!(rec.read_ms, 650.2);
+        assert_eq!(rec.h2d_ms, 300.1);
+        assert_eq!(rec.total_ms, 1026.8);
     }
 }

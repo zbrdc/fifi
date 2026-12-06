@@ -1,0 +1,1188 @@
+//! Pressure-aware page-cache retention, advisory residency probes, worker storage-traffic
+//! telemetry, and opt-in in-process asynchronous predictive staging for [`super::residency`].
+//!
+//! All cached weight bytes managed here live strictly in the kernel's reclaimable OS page cache.
+//! Advisory readahead and warming are explicitly distinguished from guaranteed residency and
+//! committed physical allocations: no persistent host weight cache or second memory authority is
+//! created, and mandatory host/cgroup limits continue to be read exclusively through
+//! [`crate::family::mem::HostFacts`].
+//!
+//! `FIFI_RESIDENCY_PREDICTIVE_STAGE` follows tri-state resolution
+//! (`env_override.unwrap_or(qualified_default)` with `qualified_default = false` until qualified
+//! on device model-switch campaigns; explicit `0`/`false`/`off`/`no` retains rollback).
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use serde::Serialize;
+
+use crate::family::mem::{HOST_MARGIN_BYTES, HostFacts};
+
+/// Chunk size read per loop iteration during advisory warming (keeps transient buffer RSS <= 4 MiB).
+const STAGE_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Advisory kernel readahead lookahead issued ahead of the sequential streaming buffer.
+#[cfg(target_os = "linux")]
+const STAGE_WILLNEED_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bytes warmed between mid-flight host/cgroup pressure re-checks.
+const STAGE_PRESSURE_RECHECK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Residency threshold (percent) at or above which a checkpoint is already warm in OS page cache.
+const ALREADY_WARM_PCT: f64 = 98.0;
+
+/// Parses an operator boolean word (`1`/`true`/`on`/`yes` vs `0`/`false`/`off`/`no`).
+pub(crate) fn parse_switch_word(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// Operator override from `FIFI_RESIDENCY_PREDICTIVE_STAGE`, or `None` when unset/unrecognized.
+pub(crate) fn predictive_stage_env_override() -> Option<bool> {
+    parse_switch_word(&std::env::var("FIFI_RESIDENCY_PREDICTIVE_STAGE").ok()?)
+}
+
+/// Qualified default for predictive staging: off until qualified on real checkpoint switches.
+pub(crate) const fn predictive_stage_qualified_default() -> bool {
+    false
+}
+
+/// Tri-state resolution for predictive staging (`env_override.unwrap_or(qualified_default)`).
+pub(crate) fn resolve_predictive_stage(env_override: Option<bool>) -> bool {
+    env_override.unwrap_or(predictive_stage_qualified_default())
+}
+
+/// Effective runtime state of `FIFI_RESIDENCY_PREDICTIVE_STAGE`.
+pub(crate) fn predictive_stage_enabled() -> bool {
+    resolve_predictive_stage(predictive_stage_env_override())
+}
+
+/// Advisory OS page-cache residency snapshot for a model's immutable local weight files.
+///
+/// `advisory_only` is always `true`: OS page cache is reclaimable by the kernel at any time and
+/// never counts as guaranteed residency or committed physical backing.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct PageCacheResidency {
+    pub(crate) advisory_only: bool,
+    pub(crate) file_count: usize,
+    pub(crate) total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resident_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resident_pct: Option<f64>,
+}
+
+/// Actual physical storage traffic and host RSS high-water telemetry captured from a worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct WorkerIoReceipt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) logical_read_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) physical_storage_read_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peak_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) current_rss_bytes: Option<u64>,
+}
+
+/// Inputs to the pressure-aware victim page-cache retention decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VictimPageCacheInput {
+    pub(crate) victim_weight_bytes: u64,
+    pub(crate) target_weight_bytes: u64,
+    pub(crate) cgroup_payload_room: Option<u64>,
+    pub(crate) host_spare: u64,
+}
+
+/// Outcome of the pressure-aware victim page-cache policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageCacheDisposition {
+    Retain(&'static str),
+    Reclaim(&'static str),
+}
+
+/// Structured receipt recording why an unloaded victim's OS page cache was retained or reclaimed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct VictimPageCacheReceipt {
+    pub(crate) action: &'static str,
+    pub(crate) reason: &'static str,
+    pub(crate) advisory_only: bool,
+    pub(crate) cgroup_bounded: bool,
+    pub(crate) files_advised: usize,
+    pub(crate) victim_weight_bytes: u64,
+    pub(crate) target_weight_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_spare_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cgroup_payload_room_bytes: Option<u64>,
+}
+
+/// Telemetry receipt for opt-in advisory predictive staging during or ahead of a model switch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct PredictiveStageReceipt {
+    pub(crate) enabled: bool,
+    pub(crate) advisory_only: bool,
+    pub(crate) mode: &'static str,
+    pub(crate) target_weight_bytes: u64,
+    pub(crate) bytes_warmed: u64,
+    pub(crate) files_touched: usize,
+    pub(crate) elapsed_ms: f64,
+    pub(crate) overlapped_with_drain_ms: f64,
+    pub(crate) aborted_pressure: bool,
+    pub(crate) canceled_for_load: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) physical_storage_read_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skip_reason: Option<&'static str>,
+}
+
+/// Lists immutable regular model weight files (`*.gguf`, `*.safetensors`, `*.bin`) deterministically,
+/// following symlinks (e.g. HuggingFace hub snapshot symlinks into `blobs/`).
+pub(crate) fn model_weight_files(model_path: &Path) -> Vec<(PathBuf, u64)> {
+    if model_path.is_file() {
+        let len = std::fs::metadata(model_path).map_or(0, |m| m.len());
+        return vec![(model_path.to_path_buf(), len)];
+    }
+    let Ok(entries) = std::fs::read_dir(model_path) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_weight = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("gguf")
+                    || ext.eq_ignore_ascii_case("safetensors")
+                    || ext.eq_ignore_ascii_case("bin")
+            });
+        if is_weight {
+            files.push((path, meta.len()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+/// Lists immutable model weight files only after verifying both `model_path` and every resolved
+/// weight file reside on local storage (`storage_guard::LocalGuard`).
+fn local_model_weight_files(model_path: &Path) -> Result<Vec<(PathBuf, u64)>, &'static str> {
+    if !model_path.exists() {
+        return Ok(Vec::new());
+    }
+    let guard = crate::storage_guard::LocalGuard::new().map_err(|_| "non_local_storage")?;
+    guard
+        .check(model_path, "model weights")
+        .map_err(|_| "non_local_storage")?;
+    let files = model_weight_files(model_path);
+    for (path, _) in &files {
+        guard
+            .check(path, "model weights")
+            .map_err(|_| "non_local_storage")?;
+    }
+    Ok(files)
+}
+
+/// Total size in bytes of immutable local weight files under `model_path`.
+pub(crate) fn model_weight_bytes(model_path: &Path) -> u64 {
+    model_weight_files(model_path)
+        .into_iter()
+        .map(|(_, len)| len)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Parses `fincore --bytes --noheadings --output RES,SIZE` output into summed `(resident, total)`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_fincore_output(stdout: &str) -> Option<(u64, u64)> {
+    let mut saw_row = false;
+    let mut resident = 0u64;
+    let mut total = 0u64;
+    for line in stdout.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(res_str) = fields.next() else {
+            continue;
+        };
+        let size_str = fields.next()?;
+        let res = res_str.parse::<u64>().ok()?;
+        let size = size_str.parse::<u64>().ok()?;
+        resident = resident.saturating_add(res.min(size));
+        total = total.saturating_add(size);
+        saw_row = true;
+    }
+    saw_row.then_some((resident, total))
+}
+
+/// Observes read-only OS page-cache residency of `model_path`'s local weight files via `fincore`.
+///
+/// Returns `None` when `model_path` contains no regular weight files or resides on non-local
+/// storage (refused by `storage_guard` before invoking `fincore`).
+pub(crate) fn probe_model_page_cache(model_path: &Path) -> Option<PageCacheResidency> {
+    let files = local_model_weight_files(model_path).ok()?;
+    if files.is_empty() {
+        return None;
+    }
+    let file_count = files.len();
+    let total_bytes: u64 = files
+        .iter()
+        .map(|(_, len)| *len)
+        .fold(0u64, u64::saturating_add);
+    let resident_bytes = probe_files_fincore(&files).map(|res| res.min(total_bytes));
+    let resident_pct = resident_bytes.and_then(|res| {
+        (total_bytes > 0).then(|| round2((res as f64 / total_bytes as f64) * 100.0))
+    });
+    Some(PageCacheResidency {
+        advisory_only: true,
+        file_count,
+        total_bytes,
+        resident_bytes,
+        resident_pct,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_files_fincore(files: &[(PathBuf, u64)]) -> Option<u64> {
+    let mut cmd = Command::new("fincore");
+    cmd.args(["--bytes", "--noheadings", "--output", "RES,SIZE", "--"]);
+    for (path, _) in files {
+        cmd.arg(path);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let (resident, _) = parse_fincore_output(&stdout)?;
+    Some(resident)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_files_fincore(_files: &[(PathBuf, u64)]) -> Option<u64> {
+    None
+}
+
+/// Parses Linux `/proc/<pid>/io` into `(rchar, read_bytes)`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_proc_io(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut rchar = None;
+    let mut read_bytes = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("rchar:") {
+            rchar = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("read_bytes:") {
+            read_bytes = rest.trim().parse::<u64>().ok();
+        }
+    }
+    (rchar, read_bytes)
+}
+
+/// Parses Linux `/proc/<pid>/status` into `(VmHWM bytes, VmRSS bytes)`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_proc_status_rss(text: &str) -> (Option<u64>, Option<u64>) {
+    let parse_kib = |rest: &str| -> Option<u64> {
+        let mut fields = rest.split_whitespace();
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        (fields.next() == Some("kB")).then(|| kib.saturating_mul(1024))
+    };
+    let mut hwm = None;
+    let mut rss = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = parse_kib(rest);
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = parse_kib(rest);
+        }
+    }
+    (hwm, rss)
+}
+
+/// Reads physical/logical read traffic and peak/current host RSS for a live worker pid on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_worker_io_and_rss(pid: u32) -> Option<WorkerIoReceipt> {
+    let (logical_read_bytes, physical_storage_read_bytes) =
+        std::fs::read_to_string(format!("/proc/{pid}/io"))
+            .ok()
+            .map_or((None, None), |text| parse_proc_io(&text));
+    let (peak_rss_bytes, current_rss_bytes) =
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .map_or((None, None), |text| parse_proc_status_rss(&text));
+    if logical_read_bytes.is_none()
+        && physical_storage_read_bytes.is_none()
+        && peak_rss_bytes.is_none()
+        && current_rss_bytes.is_none()
+    {
+        return None;
+    }
+    Some(WorkerIoReceipt {
+        logical_read_bytes,
+        physical_storage_read_bytes,
+        peak_rss_bytes,
+        current_rss_bytes,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn probe_worker_io_and_rss(_pid: u32) -> Option<WorkerIoReceipt> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn thread_physical_read_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/thread-self/io")
+        .or_else(|_| std::fs::read_to_string("/proc/self/io"))
+        .ok()?;
+    parse_proc_io(&text).1
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_physical_read_bytes() -> Option<u64> {
+    None
+}
+
+/// Decides whether an unloaded victim model's OS page cache should be retained or reclaimed.
+///
+/// Unlike an unconditional discard on bounded cgroups, clean immutable checkpoint pages are
+/// retained whenever both host payload spare headroom and enclosing cgroup payload room are
+/// positive and fit the incoming target model's uncached bytes, avoiding cold NVMe re-reads on
+/// back-and-forth switches. Zero headroom always reclaims so stale victim `active_file` pages
+/// never block the next worker's admission even when the target checkpoint is already warm.
+pub(crate) fn decide_victim_page_cache(input: VictimPageCacheInput) -> PageCacheDisposition {
+    if input.victim_weight_bytes == 0 {
+        return PageCacheDisposition::Retain("no_victim_weight_files");
+    }
+    if let Some(cgroup_room) = input.cgroup_payload_room {
+        if cgroup_room == 0 || cgroup_room < input.target_weight_bytes {
+            return PageCacheDisposition::Reclaim("bounded_cgroup_pressure");
+        }
+        if input.host_spare == 0 || input.host_spare < input.target_weight_bytes {
+            return PageCacheDisposition::Reclaim("host_spare_pressure_in_bounded_cgroup");
+        }
+        return PageCacheDisposition::Retain("bounded_cgroup_headroom_fits_target");
+    }
+    if input.host_spare > 0 && input.host_spare >= input.target_weight_bytes {
+        PageCacheDisposition::Retain("uncapped_host_headroom_fits_target")
+    } else {
+        PageCacheDisposition::Reclaim("host_spare_pressure")
+    }
+}
+
+/// Evaluates pressure-aware retention via [`HostFacts`] and advises `POSIX_FADV_DONTNEED` only
+/// when headroom pressure requires releasing the unloaded victim's clean file cache.
+pub(crate) fn apply_victim_page_cache_policy(
+    victim_dir: &Path,
+    target_dir: &Path,
+    target_already_resident_bytes: Option<u64>,
+) -> VictimPageCacheReceipt {
+    let victim_weight_bytes = model_weight_bytes(victim_dir);
+    let target_weight_bytes = model_weight_bytes(target_dir);
+    let target_uncached_bytes = target_weight_bytes.saturating_sub(
+        target_already_resident_bytes
+            .unwrap_or(0)
+            .min(target_weight_bytes),
+    );
+    if victim_weight_bytes == 0 {
+        return VictimPageCacheReceipt {
+            action: "retained",
+            reason: "no_victim_weight_files",
+            advisory_only: true,
+            cgroup_bounded: false,
+            files_advised: 0,
+            victim_weight_bytes,
+            target_weight_bytes,
+            host_spare_bytes: None,
+            cgroup_payload_room_bytes: None,
+        };
+    }
+    let Ok(host) = HostFacts::read("the residency manager", "residency") else {
+        return VictimPageCacheReceipt {
+            action: "retained",
+            reason: "host_facts_unavailable",
+            advisory_only: true,
+            cgroup_bounded: false,
+            files_advised: 0,
+            victim_weight_bytes,
+            target_weight_bytes,
+            host_spare_bytes: None,
+            cgroup_payload_room_bytes: None,
+        };
+    };
+    let cgroup_room = host.cgroup_payload_room();
+    let host_spare = host.payload_spare();
+    let disposition = decide_victim_page_cache(VictimPageCacheInput {
+        victim_weight_bytes,
+        target_weight_bytes: target_uncached_bytes,
+        cgroup_payload_room: cgroup_room,
+        host_spare,
+    });
+    match disposition {
+        PageCacheDisposition::Retain(reason) => VictimPageCacheReceipt {
+            action: "retained",
+            reason,
+            advisory_only: true,
+            cgroup_bounded: cgroup_room.is_some(),
+            files_advised: 0,
+            victim_weight_bytes,
+            target_weight_bytes,
+            host_spare_bytes: Some(host_spare),
+            cgroup_payload_room_bytes: cgroup_room,
+        },
+        PageCacheDisposition::Reclaim(reason) => {
+            let files_advised = reclaim_model_file_page_cache(victim_dir);
+            VictimPageCacheReceipt {
+                action: "reclaimed",
+                reason,
+                advisory_only: true,
+                cgroup_bounded: cgroup_room.is_some(),
+                files_advised,
+                victim_weight_bytes,
+                target_weight_bytes,
+                host_spare_bytes: Some(host_spare),
+                cgroup_payload_room_bytes: cgroup_room,
+            }
+        }
+    }
+}
+
+/// Advises the kernel to evict clean file page cache for the unloaded model's weight file(s).
+/// Returns the number of files advised.
+#[cfg(target_os = "linux")]
+pub(crate) fn reclaim_model_file_page_cache(model_path: &Path) -> usize {
+    let files = model_weight_files(model_path);
+    let mut count = 0usize;
+    for (path, _) in files {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        if rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).is_ok() {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn reclaim_model_file_page_cache(_model_path: &Path) -> usize {
+    0
+}
+
+/// Checks whether advisory page-cache warming is safe under current host and cgroup headroom.
+pub(crate) fn admit_predictive_staging(
+    remaining_bytes: u64,
+    cgroup_payload_room: Option<u64>,
+    host_payload_spare: u64,
+    host_safety_margin: u64,
+) -> Result<(), &'static str> {
+    if let Some(cgroup_room) = cgroup_payload_room
+        && (cgroup_room == 0 || cgroup_room < remaining_bytes)
+    {
+        return Err("cgroup_room_insufficient");
+    }
+    if host_payload_spare < host_safety_margin {
+        return Err("host_spare_below_margin");
+    }
+    if host_payload_spare < remaining_bytes {
+        return Err("host_spare_insufficient_for_target");
+    }
+    Ok(())
+}
+
+/// Internal outcome produced by a background predictive-staging worker thread.
+#[derive(Debug)]
+struct StageThreadOutcome {
+    bytes_warmed: u64,
+    files_touched: usize,
+    elapsed_ms: f64,
+    aborted_pressure: bool,
+    canceled_for_load: bool,
+    physical_storage_read_bytes: Option<u64>,
+}
+
+/// Handle to one in-process cancellable advisory predictive-staging job.
+pub(crate) struct ActiveStageJob {
+    target_id: String,
+    mode: &'static str,
+    target_weight_bytes: u64,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+    handle: Option<JoinHandle<StageThreadOutcome>>,
+    immediate_receipt: Option<PredictiveStageReceipt>,
+}
+
+impl ActiveStageJob {
+    /// Starts an in-process cancellable advisory staging job for `target_id` / `model_dir`.
+    ///
+    /// Never fails serving: skips cleanly if the checkpoint is non-local, already warm in OS
+    /// page cache, or if host/cgroup headroom does not admit warming.
+    pub(crate) fn start(target_id: String, model_dir: PathBuf, mode: &'static str) -> Self {
+        Self::start_with_probe(target_id, model_dir, mode, None)
+    }
+
+    /// Starts an in-process advisory staging job reusing an optional pre-existing `fincore` probe.
+    pub(crate) fn start_with_probe(
+        target_id: String,
+        model_dir: PathBuf,
+        mode: &'static str,
+        pre_probe: Option<&PageCacheResidency>,
+    ) -> Self {
+        let started_at = Instant::now();
+        let files = match local_model_weight_files(&model_dir) {
+            Ok(files) => files,
+            Err(reason) => return Self::skipped(target_id, 0, reason),
+        };
+        let target_weight_bytes: u64 = files
+            .iter()
+            .map(|(_, len)| *len)
+            .fold(0u64, u64::saturating_add);
+        if files.is_empty() || target_weight_bytes == 0 {
+            return Self::skipped(target_id, target_weight_bytes, "no_weight_files");
+        }
+        let owned_probe;
+        let probe = match pre_probe {
+            Some(existing) => Some(existing),
+            None => {
+                owned_probe = probe_model_page_cache(&model_dir);
+                owned_probe.as_ref()
+            }
+        };
+        let mut already_resident_bytes = 0u64;
+        if let Some(probe) = probe {
+            if probe
+                .resident_pct
+                .is_some_and(|pct| pct >= ALREADY_WARM_PCT)
+            {
+                return Self::skipped(target_id, target_weight_bytes, "already_warm");
+            }
+            already_resident_bytes = probe.resident_bytes.unwrap_or(0);
+        }
+        let uncached_bytes = target_weight_bytes.saturating_sub(already_resident_bytes);
+        match HostFacts::read("residency predictive stage", "residency") {
+            Ok(host) => {
+                if let Err(reason) = admit_predictive_staging(
+                    uncached_bytes,
+                    host.cgroup_payload_room(),
+                    host.payload_spare(),
+                    HOST_MARGIN_BYTES,
+                ) {
+                    return Self::skipped(target_id, target_weight_bytes, reason);
+                }
+            }
+            Err(_) => {
+                return Self::skipped(target_id, target_weight_bytes, "host_facts_unavailable");
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let thread_name = format!("residency-stage-{target_id}");
+        let spawned = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || warm_files_advisory(files, target_weight_bytes, cancel_worker));
+        match spawned {
+            Ok(handle) => Self {
+                target_id,
+                mode,
+                target_weight_bytes,
+                cancel,
+                started_at,
+                handle: Some(handle),
+                immediate_receipt: None,
+            },
+            Err(_) => Self::skipped(target_id, target_weight_bytes, "thread_spawn_failed"),
+        }
+    }
+
+    fn skipped(target_id: String, target_weight_bytes: u64, reason: &'static str) -> Self {
+        let mode = match reason {
+            "already_warm" => "skipped_already_warm",
+            "non_local_storage" => "skipped_non_local",
+            "cgroup_room_insufficient"
+            | "host_spare_below_margin"
+            | "host_spare_insufficient_for_target" => "skipped_pressure",
+            _ => "skipped",
+        };
+        Self {
+            target_id,
+            mode,
+            target_weight_bytes,
+            cancel: Arc::new(AtomicBool::new(true)),
+            started_at: Instant::now(),
+            handle: None,
+            immediate_receipt: Some(PredictiveStageReceipt {
+                enabled: true,
+                advisory_only: true,
+                mode,
+                target_weight_bytes,
+                bytes_warmed: 0,
+                files_touched: 0,
+                elapsed_ms: 0.0,
+                overlapped_with_drain_ms: 0.0,
+                aborted_pressure: false,
+                canceled_for_load: false,
+                physical_storage_read_bytes: None,
+                skip_reason: Some(reason),
+            }),
+        }
+    }
+
+    pub(crate) fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    /// Signals cancellation, joins the background warmer thread cleanly, and builds its receipt.
+    pub(crate) fn finish_for_load(
+        mut self,
+        overlapped_with_drain_ms: f64,
+    ) -> PredictiveStageReceipt {
+        if let Some(receipt) = self.immediate_receipt.take() {
+            return receipt;
+        }
+        self.cancel.store(true, Ordering::Release);
+        let outcome = self
+            .handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_else(|| StageThreadOutcome {
+                bytes_warmed: 0,
+                files_touched: 0,
+                elapsed_ms: self.started_at.elapsed().as_secs_f64() * 1000.0,
+                aborted_pressure: false,
+                canceled_for_load: true,
+                physical_storage_read_bytes: None,
+            });
+        PredictiveStageReceipt {
+            enabled: true,
+            advisory_only: true,
+            mode: self.mode,
+            target_weight_bytes: self.target_weight_bytes,
+            bytes_warmed: outcome.bytes_warmed,
+            files_touched: outcome.files_touched,
+            elapsed_ms: round2(outcome.elapsed_ms),
+            overlapped_with_drain_ms: round2(overlapped_with_drain_ms),
+            aborted_pressure: outcome.aborted_pressure,
+            canceled_for_load: outcome.canceled_for_load,
+            physical_storage_read_bytes: outcome.physical_storage_read_bytes,
+            skip_reason: None,
+        }
+    }
+
+    /// Cancels and joins the warmer on shutdown or target replacement, returning its receipt so
+    /// wasted speculative staging bytes and physical reads are accounted explicitly.
+    pub(crate) fn cancel_and_join(mut self) -> PredictiveStageReceipt {
+        if let Some(receipt) = self.immediate_receipt.take() {
+            return receipt;
+        }
+        self.cancel.store(true, Ordering::Release);
+        let outcome = self
+            .handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_else(|| StageThreadOutcome {
+                bytes_warmed: 0,
+                files_touched: 0,
+                elapsed_ms: self.started_at.elapsed().as_secs_f64() * 1000.0,
+                aborted_pressure: false,
+                canceled_for_load: true,
+                physical_storage_read_bytes: None,
+            });
+        PredictiveStageReceipt {
+            enabled: true,
+            advisory_only: true,
+            mode: self.mode,
+            target_weight_bytes: self.target_weight_bytes,
+            bytes_warmed: outcome.bytes_warmed,
+            files_touched: outcome.files_touched,
+            elapsed_ms: round2(outcome.elapsed_ms),
+            overlapped_with_drain_ms: 0.0,
+            aborted_pressure: outcome.aborted_pressure,
+            canceled_for_load: true,
+            physical_storage_read_bytes: outcome.physical_storage_read_bytes,
+            skip_reason: None,
+        }
+    }
+}
+
+impl Drop for ActiveStageJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn warm_files_advisory(
+    files: Vec<(PathBuf, u64)>,
+    total_bytes: u64,
+    cancel: Arc<AtomicBool>,
+) -> StageThreadOutcome {
+    warm_files_with_pressure_check(
+        files,
+        total_bytes,
+        cancel,
+        STAGE_READ_CHUNK_BYTES,
+        STAGE_PRESSURE_RECHECK_BYTES,
+        |remaining| {
+            HostFacts::read("residency predictive stage", "residency").is_ok_and(|host| {
+                admit_predictive_staging(
+                    remaining,
+                    host.cgroup_payload_room(),
+                    host.payload_spare(),
+                    HOST_MARGIN_BYTES,
+                )
+                .is_ok()
+            })
+        },
+    )
+}
+
+fn warm_files_with_pressure_check(
+    files: Vec<(PathBuf, u64)>,
+    total_bytes: u64,
+    cancel: Arc<AtomicBool>,
+    chunk_bytes: usize,
+    pressure_recheck_bytes: u64,
+    mut pressure_ok_fn: impl FnMut(u64) -> bool,
+) -> StageThreadOutcome {
+    let began = Instant::now();
+    let io_before = thread_physical_read_bytes();
+    let mut buf = vec![0u8; chunk_bytes.max(4096)];
+    let mut bytes_warmed = 0u64;
+    let mut since_check = 0u64;
+    let mut files_touched = 0usize;
+    let mut aborted_pressure = false;
+    let mut canceled_for_load = false;
+
+    'outer: for (path, file_len) in files {
+        if cancel.load(Ordering::Acquire) {
+            canceled_for_load = true;
+            break;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        let mut next_willneed_offset = {
+            let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Sequential);
+            let initial_window = file_len.min(STAGE_WILLNEED_WINDOW_BYTES);
+            if initial_window > 0 {
+                let _ = rustix::fs::fadvise(
+                    &file,
+                    0,
+                    std::num::NonZeroU64::new(initial_window),
+                    rustix::fs::Advice::WillNeed,
+                );
+            }
+            STAGE_WILLNEED_WINDOW_BYTES
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = file_len;
+
+        let mut file_offset = 0u64;
+        let mut touched_this_file = false;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                canceled_for_load = true;
+                break 'outer;
+            }
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    touched_this_file = true;
+                    let n_u64 = n as u64;
+                    bytes_warmed = bytes_warmed.saturating_add(n_u64);
+                    since_check = since_check.saturating_add(n_u64);
+                    file_offset = file_offset.saturating_add(n_u64);
+
+                    #[cfg(target_os = "linux")]
+                    if file_offset < file_len && file_offset >= next_willneed_offset {
+                        let ahead = (file_len - file_offset).min(STAGE_WILLNEED_WINDOW_BYTES);
+                        if let Some(len) = std::num::NonZeroU64::new(ahead) {
+                            let _ = rustix::fs::fadvise(
+                                &file,
+                                file_offset,
+                                Some(len),
+                                rustix::fs::Advice::WillNeed,
+                            );
+                        }
+                        next_willneed_offset =
+                            file_offset.saturating_add(STAGE_WILLNEED_WINDOW_BYTES);
+                    }
+
+                    if since_check >= pressure_recheck_bytes {
+                        since_check = 0;
+                        let remaining = total_bytes.saturating_sub(bytes_warmed);
+                        if !pressure_ok_fn(remaining) {
+                            aborted_pressure = true;
+                            break 'outer;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if touched_this_file {
+            files_touched += 1;
+        }
+    }
+
+    let io_after = thread_physical_read_bytes();
+    let physical_storage_read_bytes = match (io_before, io_after) {
+        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
+        _ => None,
+    };
+
+    StageThreadOutcome {
+        bytes_warmed,
+        files_touched,
+        elapsed_ms: began.elapsed().as_secs_f64() * 1000.0,
+        aborted_pressure,
+        canceled_for_load,
+        physical_storage_read_bytes,
+    }
+}
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn predictive_stage_switch_resolves_tri_state_with_default_off_and_rollback() {
+        assert!(!predictive_stage_qualified_default());
+        assert!(!resolve_predictive_stage(None));
+        assert!(resolve_predictive_stage(Some(true)));
+        assert!(!resolve_predictive_stage(Some(false)));
+        assert_eq!(parse_switch_word("1"), Some(true));
+        assert_eq!(parse_switch_word(" true "), Some(true));
+        assert_eq!(parse_switch_word("ON"), Some(true));
+        assert_eq!(parse_switch_word("0"), Some(false));
+        assert_eq!(parse_switch_word("off"), Some(false));
+        assert_eq!(parse_switch_word("no"), Some(false));
+        assert_eq!(parse_switch_word(""), None);
+        assert_eq!(parse_switch_word("maybe"), None);
+    }
+
+    #[test]
+    fn victim_page_cache_policy_retains_when_headroom_fits_and_reclaims_only_under_pressure() {
+        // Bounded cgroup with ample room for the incoming target retains victim cache instead
+        // of unconditionally discarding warm checkpoint pages.
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 12 * GIB,
+                cgroup_payload_room: Some(20 * GIB),
+                host_spare: 32 * GIB,
+            }),
+            PageCacheDisposition::Retain("bounded_cgroup_headroom_fits_target")
+        );
+
+        // Tight bounded cgroup where incoming target exceeds cgroup payload room reclaims.
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 12 * GIB,
+                cgroup_payload_room: Some(8 * GIB),
+                host_spare: 32 * GIB,
+            }),
+            PageCacheDisposition::Reclaim("bounded_cgroup_pressure")
+        );
+
+        // Roomy cgroup but tight host spare still reclaims cleanly.
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 12 * GIB,
+                cgroup_payload_room: Some(20 * GIB),
+                host_spare: 6 * GIB,
+            }),
+            PageCacheDisposition::Reclaim("host_spare_pressure_in_bounded_cgroup")
+        );
+
+        // Uncapped host with spare >= target retains warm victim cache.
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 12 * GIB,
+                cgroup_payload_room: None,
+                host_spare: 24 * GIB,
+            }),
+            PageCacheDisposition::Retain("uncapped_host_headroom_fits_target")
+        );
+
+        // Uncapped host under host memory pressure reclaims victim cache.
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 12 * GIB,
+                cgroup_payload_room: None,
+                host_spare: 8 * GIB,
+            }),
+            PageCacheDisposition::Reclaim("host_spare_pressure")
+        );
+
+        // Zero cgroup room or zero host spare must reclaim stale victim active_file even when
+        // the incoming target is already warm (target_weight_bytes == 0 uncached).
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 0,
+                cgroup_payload_room: Some(0),
+                host_spare: 16 * GIB,
+            }),
+            PageCacheDisposition::Reclaim("bounded_cgroup_pressure")
+        );
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 16 * GIB,
+                target_weight_bytes: 0,
+                cgroup_payload_room: None,
+                host_spare: 0,
+            }),
+            PageCacheDisposition::Reclaim("host_spare_pressure")
+        );
+
+        // No victim weight files is always a no-op retain.
+        assert_eq!(
+            decide_victim_page_cache(VictimPageCacheInput {
+                victim_weight_bytes: 0,
+                target_weight_bytes: 12 * GIB,
+                cgroup_payload_room: Some(0),
+                host_spare: 0,
+            }),
+            PageCacheDisposition::Retain("no_victim_weight_files")
+        );
+    }
+
+    #[test]
+    fn predictive_staging_admission_enforces_cgroup_room_and_host_margin() {
+        assert_eq!(
+            admit_predictive_staging(10 * GIB, None, 16 * GIB, HOST_MARGIN_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            admit_predictive_staging(10 * GIB, Some(12 * GIB), 16 * GIB, HOST_MARGIN_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            admit_predictive_staging(10 * GIB, Some(8 * GIB), 16 * GIB, HOST_MARGIN_BYTES),
+            Err("cgroup_room_insufficient")
+        );
+        assert_eq!(
+            admit_predictive_staging(0, Some(0), 16 * GIB, HOST_MARGIN_BYTES),
+            Err("cgroup_room_insufficient")
+        );
+        assert_eq!(
+            admit_predictive_staging(10 * GIB, None, HOST_MARGIN_BYTES - 1, HOST_MARGIN_BYTES),
+            Err("host_spare_below_margin")
+        );
+        // Uncapped host above HOST_MARGIN_BYTES but below remaining target size must refuse.
+        assert_eq!(
+            admit_predictive_staging(20 * GIB, None, 4 * GIB, HOST_MARGIN_BYTES),
+            Err("host_spare_insufficient_for_target")
+        );
+    }
+
+    #[test]
+    fn parses_fincore_proc_io_and_proc_status_cleanly() {
+        let fincore_out = "4096 8192\n16384 16384\n";
+        assert_eq!(parse_fincore_output(fincore_out), Some((20480, 24576)));
+        assert_eq!(parse_fincore_output(""), None);
+        assert_eq!(parse_fincore_output("bad line\n"), None);
+
+        let proc_io = "rchar: 123456\nwchar: 789\nread_bytes: 65536\nwrite_bytes: 0\n";
+        assert_eq!(parse_proc_io(proc_io), (Some(123_456), Some(65_536)));
+
+        let proc_status = "Name:\tenginesrv\nVmHWM:\t  4096 kB\nVmRSS:\t  2048 kB\n";
+        assert_eq!(
+            parse_proc_status_rss(proc_status),
+            (Some(4096 * 1024), Some(2048 * 1024))
+        );
+    }
+
+    #[test]
+    fn active_stage_job_warms_local_weight_file_and_reports_advisory_receipt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let weight = dir.path().join("model.gguf");
+        let payload = vec![0x5au8; 2 * 1024 * 1024];
+        std::fs::write(&weight, &payload).expect("write weight");
+        let file = File::open(&weight).expect("open");
+        file.sync_all().expect("sync");
+        drop(file);
+        // Evict clean cache so predictive stage actually warms the file (on non-tmpfs local FS).
+        let _ = reclaim_model_file_page_cache(dir.path());
+
+        let job = ActiveStageJob::start(
+            "target-a".to_string(),
+            dir.path().to_path_buf(),
+            "in_process_overlapped",
+        );
+        // Wait briefly for the 2 MiB local fixture read to complete before joining.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let receipt = job.finish_for_load(12.345);
+        assert!(receipt.enabled);
+        assert!(receipt.advisory_only);
+        assert_eq!(receipt.target_weight_bytes, payload.len() as u64);
+        if receipt.skip_reason.is_some() {
+            assert_eq!(receipt.overlapped_with_drain_ms, 0.0);
+        } else {
+            assert_eq!(receipt.overlapped_with_drain_ms, 12.35);
+        }
+        // On tmpfs / already-cached FS, fincore may report already_warm; on block FS it warms 2 MiB;
+        // on non-Linux hosts under cfg(test), `/proc/meminfo` is absent.
+        assert!(
+            receipt.bytes_warmed == payload.len() as u64
+                || receipt.skip_reason == Some("already_warm")
+                || receipt.skip_reason == Some("cgroup_room_insufficient")
+                || receipt.skip_reason == Some("host_spare_below_margin")
+                || receipt.skip_reason == Some("host_spare_insufficient_for_target")
+                || (!cfg!(target_os = "linux")
+                    && receipt.skip_reason == Some("host_facts_unavailable")),
+            "{receipt:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn active_stage_job_refuses_non_local_nfs_storage_and_symlinked_nfs_shards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let weight = dir.path().join("model.gguf");
+        std::fs::write(&weight, vec![0x11u8; 8192]).expect("write weight");
+        let receipt = crate::storage_guard::seam::with_nfs_at(dir.path(), || {
+            assert_eq!(probe_model_page_cache(dir.path()), None);
+            let job = ActiveStageJob::start(
+                "nfs-model".to_string(),
+                dir.path().to_path_buf(),
+                "in_process_overlapped",
+            );
+            job.finish_for_load(0.0)
+        });
+        assert_eq!(receipt.mode, "skipped_non_local");
+        assert_eq!(receipt.skip_reason, Some("non_local_storage"));
+        assert_eq!(receipt.bytes_warmed, 0);
+        assert_eq!(receipt.overlapped_with_drain_ms, 0.0);
+        assert!(receipt.advisory_only);
+
+        // A local directory containing a shard symlinked into an NFS mount must also be refused.
+        let local_dir = tempfile::tempdir().expect("local dir");
+        let nfs_dir = tempfile::tempdir().expect("nfs dir");
+        let nfs_blob = nfs_dir.path().join("blob.gguf");
+        std::fs::write(&nfs_blob, vec![0x22u8; 8192]).expect("write blob");
+        std::os::unix::fs::symlink(&nfs_blob, local_dir.path().join("shard.gguf"))
+            .expect("symlink to nfs");
+        let receipt = crate::storage_guard::seam::with_nfs_at(nfs_dir.path(), || {
+            assert_eq!(probe_model_page_cache(local_dir.path()), None);
+            let job = ActiveStageJob::start(
+                "nfs-symlink-model".to_string(),
+                local_dir.path().to_path_buf(),
+                "in_process_overlapped",
+            );
+            job.finish_for_load(10.0)
+        });
+        assert_eq!(receipt.mode, "skipped_non_local");
+        assert_eq!(receipt.skip_reason, Some("non_local_storage"));
+        assert_eq!(receipt.overlapped_with_drain_ms, 0.0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn model_weight_files_follows_local_huggingface_hub_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blobs = dir.path().join("blobs");
+        let snap = dir.path().join("snapshots/rev1");
+        std::fs::create_dir_all(&blobs).expect("blobs");
+        std::fs::create_dir_all(&snap).expect("snap");
+        let blob = blobs.join("sha256-deadbeef");
+        std::fs::write(&blob, vec![0x42u8; 12288]).expect("write blob");
+        let link = snap.join("model.gguf");
+        std::os::unix::fs::symlink(&blob, &link).expect("symlink");
+
+        let found = model_weight_files(&snap);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, link);
+        assert_eq!(found[0].1, 12288);
+        let probe = probe_model_page_cache(&snap).expect("probe symlinked snapshot");
+        assert!(probe.advisory_only);
+        assert_eq!(probe.file_count, 1);
+        assert_eq!(probe.total_bytes, 12288);
+    }
+
+    #[test]
+    fn warm_files_aborts_mid_flight_when_pressure_check_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let weight = dir.path().join("big.gguf");
+        let len = 64 * 1024u64;
+        std::fs::write(&weight, vec![0x77u8; len as usize]).expect("write");
+        let mut checks = 0usize;
+        let outcome = warm_files_with_pressure_check(
+            vec![(weight, len)],
+            len,
+            Arc::new(AtomicBool::new(false)),
+            8 * 1024,
+            16 * 1024,
+            |remaining| {
+                checks += 1;
+                remaining > len / 2
+            },
+        );
+        assert!(outcome.aborted_pressure, "{outcome:?}");
+        assert!(!outcome.canceled_for_load);
+        assert!(checks >= 2);
+        assert!(outcome.bytes_warmed < len);
+    }
+
+    #[test]
+    fn probe_model_page_cache_marks_advisory_only_and_handles_missing_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(probe_model_page_cache(dir.path()), None);
+        let weight = dir.path().join("weights.safetensors");
+        std::fs::write(&weight, vec![0x22u8; 16384]).expect("write");
+        let probe = probe_model_page_cache(dir.path()).expect("probe");
+        assert!(probe.advisory_only);
+        assert_eq!(probe.file_count, 1);
+        assert_eq!(probe.total_bytes, 16384);
+        if let Some(res) = probe.resident_bytes {
+            assert!(res <= 16384);
+        }
+    }
+
+    #[test]
+    fn apply_victim_page_cache_policy_accounts_for_already_resident_target_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim");
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&victim).expect("victim dir");
+        std::fs::create_dir_all(&target).expect("target dir");
+        std::fs::write(victim.join("v.gguf"), vec![0x33u8; 4096]).expect("write victim");
+        std::fs::write(target.join("t.gguf"), vec![0x44u8; 8192]).expect("write target");
+
+        let receipt = apply_victim_page_cache_policy(&victim, &target, Some(8192));
+        assert!(receipt.advisory_only);
+        assert_eq!(receipt.victim_weight_bytes, 4096);
+        assert_eq!(receipt.target_weight_bytes, 8192);
+        assert_eq!(receipt.action, "retained");
+        assert_eq!(receipt.files_advised, 0);
+    }
+}
