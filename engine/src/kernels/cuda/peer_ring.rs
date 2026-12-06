@@ -2634,4 +2634,199 @@ mod device_tests {
             assert_eq!(download_f32(&oa[card], stream, ca).expect("got"), a1);
         }
     }
+
+    fn verify_ring_routes_roundtrip(
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        routes: Vec<Vec<LinkTransport>>,
+        iterations: usize,
+    ) {
+        let ca = 259usize;
+        let cb = 131usize;
+        let cap = PeerRing::pair_payload_values(ca, cb).expect("pair cap");
+        let ring = PeerRing::new_with_routes(contexts, cap, routes).expect("ring");
+
+        let a0: Vec<f32> = (0..ca).map(|i| ((i % 17) as f32) * 0.25 + 0.5).collect();
+        let a1: Vec<f32> = (0..ca).map(|i| 8.0 - ((i % 13) as f32) * 0.5).collect();
+        let b0: Vec<f32> = (0..cb).map(|i| ((i % 11) as f32) * 0.125 - 1.0).collect();
+        let b1: Vec<f32> = (0..cb).map(|i| 2.0 + ((i % 7) as f32) * 0.25).collect();
+        let pa = [
+            upload_f32(&contexts[0], &streams[0], &a0).expect("pa0"),
+            upload_f32(&contexts[1], &streams[1], &a1).expect("pa1"),
+        ];
+        let pb = [
+            upload_f32(&contexts[0], &streams[0], &b0).expect("pb0"),
+            upload_f32(&contexts[1], &streams[1], &b1).expect("pb1"),
+        ];
+        let oa = [
+            contexts[0].allocate(ca * 4).expect("oa0"),
+            contexts[1].allocate(ca * 4).expect("oa1"),
+        ];
+        let ob = [
+            contexts[0].allocate(cb * 4).expect("ob0"),
+            contexts[1].allocate(cb * 4).expect("ob1"),
+        ];
+        let statuses = [
+            upload_f32(&contexts[0], &streams[0], &[0.0]).expect("st0"),
+            upload_f32(&contexts[1], &streams[1], &[0.0]).expect("st1"),
+        ];
+
+        // Queue consecutive exchanges across both parity slots without intermediate stream syncs
+        // to exercise double-buffered async H2D/D2H overlap and fence reuse.
+        for iter in 0..iterations {
+            let mode = if iter % 2 == 0 {
+                RingMode::F32
+            } else {
+                RingMode::F16
+            };
+            ring.exchange_sum_pair(
+                contexts,
+                streams,
+                &[whole(&pa[0]), whole(&pa[1])],
+                &[whole(&pb[0]), whole(&pb[1])],
+                &[whole(&oa[0]), whole(&oa[1])],
+                &[whole(&ob[0]), whole(&ob[1])],
+                &[whole(&statuses[0]), whole(&statuses[1])],
+                ca,
+                cb,
+                mode,
+            )
+            .expect("pipelined pair exchange");
+        }
+        // Validate pre-launch error atomicity leaves next_seq and prior outputs intact.
+        let seq_before_err = ring.next_seq.get();
+        assert!(
+            ring.exchange_sum(
+                contexts,
+                streams,
+                &[whole(&pa[0]), whole(&pa[1])],
+                &[whole(&oa[0]), whole(&oa[1])],
+                &[whole(&statuses[0]), whole(&statuses[1])],
+                cap + 1,
+                RingMode::F32,
+            )
+            .is_err()
+        );
+        assert_eq!(ring.next_seq.get(), seq_before_err);
+
+        for (card, stream) in streams.iter().enumerate() {
+            stream.synchronize().expect("sync pipelined");
+            assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+            let got_a = download_f32(&oa[card], stream, ca).expect("got_a");
+            let got_b = download_f32(&ob[card], stream, cb).expect("got_b");
+            for i in 0..ca {
+                assert_eq!(got_a[i], a0[i] + a1[i]);
+            }
+            for i in 0..cb {
+                assert_eq!(got_b[i], b0[i] + b1[i]);
+            }
+        }
+
+        // Reset settles pending staging buffers cleanly and restarts sequence at 1.
+        ring.reset(contexts, streams).expect("reset");
+        assert_eq!(ring.next_seq.get(), 1);
+        let gather_total = 128usize;
+        let g0: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let g1: Vec<f32> = (64..128).map(|i| i as f32).collect();
+        let gp = [
+            upload_f32(&contexts[0], &streams[0], &g0).expect("gp0"),
+            upload_f32(&contexts[1], &streams[1], &g1).expect("gp1"),
+        ];
+        ring.all_gather_row(
+            contexts,
+            streams,
+            &[whole(&gp[0]), whole(&gp[1])],
+            &[whole(&oa[0]), whole(&oa[1])],
+            &[whole(&statuses[0]), whole(&statuses[1])],
+            &[0..64, 64..128],
+            gather_total,
+        )
+        .expect("post-reset mixed gather");
+        for (card, stream) in streams.iter().enumerate() {
+            stream.synchronize().expect("sync gather");
+            assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+            let got = download_f32(&oa[card], stream, gather_total).expect("gather");
+            let expected: Vec<f32> = (0..gather_total).map(|i| i as f32).collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn mixed_asymmetric_routes_ring_exchanges_and_pipelined_reuse() {
+        if !device_present("mixed_asymmetric_routes_ring_exchanges_and_pipelined_reuse") {
+            return;
+        }
+        let contexts = [
+            CudaContext::with_admission_on(0, &served_admission()).expect("c0"),
+            CudaContext::with_admission_on(0, &served_admission()).expect("c1"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("s0"),
+            contexts[1].stream().expect("s1"),
+        ];
+        let routes = vec![
+            vec![LinkTransport::LocalSelf, LinkTransport::HostStaged],
+            vec![LinkTransport::DirectP2P, LinkTransport::LocalSelf],
+        ];
+        verify_ring_routes_roundtrip(&contexts, &streams, routes, 6);
+        assert_eq!(
+            crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires two physical CUDA devices; run under the GPU lease"]
+    fn physical_multi_gpu_direct_staged_and_mixed_routes_qualify() {
+        const NAME: &str = "physical_multi_gpu_direct_staged_and_mixed_routes_qualify";
+        assert!(device_present(NAME), "{NAME}: CUDA devices required");
+        let devices = vec![0usize, 1usize];
+        let facts = crate::kernels::cuda::peer::probe_device_set(&devices).expect("probe 0,1");
+        let policy = crate::kernels::cuda::peer::PeerTopologyPolicy {
+            allow_mixed_compute_capability: true,
+            allow_host_staged_fallback: true,
+            min_cc: crate::kernels::cuda::peer::ComputeCapability::new(7, 0),
+        };
+        let plan = crate::kernels::cuda::peer::plan_peer_execution(&facts, policy)
+            .expect("peer execution plan");
+        if plan.has_direct_p2p() {
+            crate::kernels::cuda::peer::enable_qualified_peer_links(&facts, &plan)
+                .expect("enable qualified links");
+        }
+        let contexts = [
+            CudaContext::with_admission_on(devices[0], &served_admission()).expect("c0"),
+            CudaContext::with_admission_on(devices[1], &served_admission()).expect("c1"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("s0"),
+            contexts[1].stream().expect("s1"),
+        ];
+        verify_ring_routes_roundtrip(
+            &contexts,
+            &streams,
+            uniform_routes(2, RingTransport::HostStaged),
+            6,
+        );
+        if plan.route(0, 1) == Some(LinkTransport::DirectP2P)
+            && plan.route(1, 0) == Some(LinkTransport::DirectP2P)
+        {
+            verify_ring_routes_roundtrip(
+                &contexts,
+                &streams,
+                uniform_routes(2, RingTransport::DirectP2P),
+                6,
+            );
+            verify_ring_routes_roundtrip(
+                &contexts,
+                &streams,
+                vec![
+                    vec![LinkTransport::LocalSelf, LinkTransport::HostStaged],
+                    vec![LinkTransport::DirectP2P, LinkTransport::LocalSelf],
+                ],
+                6,
+            );
+        } else {
+            verify_ring_routes_roundtrip(&contexts, &streams, plan.ring_routes(), 6);
+        }
+    }
 }
