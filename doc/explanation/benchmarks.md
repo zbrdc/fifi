@@ -127,7 +127,7 @@ In a 100-turn + 16-subagent coding session on RTX 3090 (`Qwen3.6 Q4_K_M`), `fifi
   </picture>
 </p>
 
-On Apple M4 Max (`>= 28 GiB` recommended Metal working set), native Metal serving is **enabled by default** as of 2 December 2026 for **Qwen3.6-35B-A3B GGUF** (`<= 262,144` context), **Inkling 2 Mini safetensors** (`<= 262,144` F16 context, including warm prefix reuse and GPU-resident multi-row prefill), and **Mellum 2.1 GGUF** (`<= 32,768` context), with `=0` env flags rolling back to MLX.
+On Apple M4 Max (`>= 28 GiB` recommended Metal working set), native Metal serving is **enabled by default** as of 2 December 2026 for **Qwen3.6-35B-A3B GGUF** (`<= 262,144` context), **Inkling 2 Mini safetensors** (`<= 262,144` F16 context, including warm prefix reuse and GPU-resident multi-row prefill), and **Mellum 2.1 GGUF** (`<= 32,768` context), with `=0` env flags rolling back to MLX. See the [M4 Max Metal vs MLX qualification matrix](metal-mlx-qualification-matrix.md) for full methodology and hardware power traces.
 
 | Model & backend (M4 Max, 36 GB) | 4K prefill (tok/s) | 4K decode (tok/s) | Long-context prefill / decode | Warm 32K Turn-2 TTFT | Process RAM (`phys_footprint`) | Notes & tradeoffs |
 | --- | ---: | ---: | --- | ---: | ---: | --- |

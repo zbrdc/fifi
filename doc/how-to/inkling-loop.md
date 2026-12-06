@@ -9,14 +9,12 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
 `inkling2_loop` requires a `--config` JSON file (`enginesrv serve` does not yet synthesize a bare startup for `inkling2_loop`).
 
 1. Download the pinned safetensors checkpoint (`thinkingmachines/Inkling-2-Mini`, revision `ed40e7da625f594fc9c4990f5f66be24873c22d7`) or a published fixed-loop text GGUF alongside the pinned tokenizer files.
-2. From the repository root, build `enginesrv` for CPU:
+2. Build `enginesrv` (add `--features native-cuda` on Linux for GPU execution):
 
    ```sh
-   cd engine
-   cargo build --release --locked --bin enginesrv
+   cd fifi/engine
+   cargo build --release --locked --bin enginesrv --features native-cuda
    ```
-
-   For CUDA on Linux, use `cargo build --release --locked --bin enginesrv --features native-cuda` instead.
 
 3. Create `inkling-loop.json` with full local paths:
 
@@ -61,4 +59,4 @@ For `enginesrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 | `FIFI_INKLING_DSPARK_GGUF` | unset | Path to the Inkling 2 Mini DSpark sidecar GGUF for speculative decoding. |
 
 To reuse conversation prefixes without holding four full sliding-window copies in host RAM at long context, configure an on-disk `kv_cache` directory alongside `"prefix_reuse": true` (or see [single-GPU residency](single-gpu-residency.md) for multi-model NVMe rotation).
-Send requests with `"model": "inkling2"`; see [Connect a client](clients.md).
+For internal CUDA kernel, progressive KV, and DSpark flags, see [Internal and experimental environment variables](../reference/internal-environment.md#inkling-2-mini-diagnostics-and-kernel-flags).

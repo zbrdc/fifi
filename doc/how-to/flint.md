@@ -42,14 +42,14 @@ The checkpoint is 22.6 GB.
    }
    ```
 
-4. Start the server:
+4. Start the server and wait for `/ready`:
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
    target/release/enginesrv --config flint.json
    ```
 
-In another terminal, wait for `curl --fail http://127.0.0.1:18791/ready` to return ready, then send requests with `"model": "flint"`; see [Connect a client](clients.md).
+Send requests with `"model": "flint"`.
 The context limit is 32,768 tokens. To use less memory, set `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192` before starting.
 Experimental conversation prefix reuse can be enabled with `"prefix_reuse": true` and `FIFI_FLINT_PREFIX_REUSE=1` (with optional `kv_cache` incremental `PageChunk` disk persistence).
 

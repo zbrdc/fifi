@@ -16,10 +16,9 @@ hf download thinkingmachines/Inkling-2-Mini \
   --local-dir ~/models/inkling2-mini
 ```
 
-2. From the repository root, build with `native-metal,native-mlx` and start the server:
+2. Build with `native-metal,native-mlx` and start the server from `engine/`:
 
 ```sh
-cd engine
 export ENGINESRV_API_KEY=my-secret-key
 cargo build --release --locked --features native-metal,native-mlx --bin enginesrv
 target/release/enginesrv serve --model ~/models/inkling2-mini \
@@ -57,4 +56,5 @@ curl --fail-with-body --silent --show-error http://127.0.0.1:18795/v1/completion
   -d '{"model":"inkling2_mini","prompt":"The capital of France is","max_tokens":3,"temperature":0}'
 ```
 
-For chat requests, see [Connect a client](clients.md).
+For serving checks and benchmarks, see `engine/tests/tools/check_inkling_serving.py`, `engine/tests/tools/bench_inkling.py`, and the [M4 Max Metal vs MLX qualification matrix](../explanation/metal-mlx-qualification-matrix.md).
+For internal Metal and MLX kernel flags, see [Internal and experimental environment variables](../reference/internal-environment.md#inkling-2-mini-diagnostics-and-kernel-flags).
