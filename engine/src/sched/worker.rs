@@ -6668,7 +6668,7 @@ mod tests {
         const BLOCK: usize = 512;
         const BOUNDARY1: usize = 1_690;
         const ALIGNED_TIP1: usize = (BOUNDARY1 / PIECE) * PIECE;
-        const BOUNDARY2: usize = 1_740;
+        const BOUNDARY2: usize = 2_260;
         const ALIGNED_TIP2: usize = (BOUNDARY2 / PIECE) * PIECE;
 
         struct WorkerDiskStepper {
@@ -6842,7 +6842,7 @@ mod tests {
         };
 
         let prompt1: Vec<u32> = (0..1_710u32).map(|i| i + 1).collect();
-        let prompt2: Vec<u32> = (0..1_760u32).map(|i| i + 1).collect();
+        let prompt2: Vec<u32> = (0..2_280u32).map(|i| i + 1).collect();
 
         // Process 1: cold prefill across periodic points with an unaligned boundary (1_690).
         // End-of-prefill persistence must commit the deepest 64-aligned cut (1_664) cleanly.
@@ -6872,8 +6872,8 @@ mod tests {
             );
         }
 
-        // Process 2 (fresh engine, empty RAM cache): extend past prompt1 with boundary 1_740.
-        // Restores 1_664 from StepDiskTier (not 1_536) and saves the new aligned tip 1_728.
+        // Process 2 (fresh engine, empty RAM cache): extend past prompt1 by >= 512 tokens with
+        // unaligned boundary 2_260. Restores 1_664 from StepDiskTier and saves aligned tip 2_240.
         let put2 = Arc::new(Mutex::new(Vec::new()));
         let fed2 = Arc::new(Mutex::new(Vec::new()));
         let engine2 = spawn_persistent(Arc::clone(&put2), Arc::clone(&fed2));
@@ -6904,7 +6904,7 @@ mod tests {
         drop(handle2);
         assert_eq!(engine2.shutdown().state, EngineState::Stopped);
 
-        // Process 3: verify the extended prompt's aligned tip (1_728) also survived shutdown.
+        // Process 3: verify the extended prompt's aligned tip (2_240) also survived shutdown.
         let put3 = Arc::new(Mutex::new(Vec::new()));
         let fed3 = Arc::new(Mutex::new(Vec::new()));
         let engine3 = spawn_persistent(Arc::clone(&put3), Arc::clone(&fed3));
