@@ -88,6 +88,25 @@ pub(crate) enum InputRows {
     },
 }
 
+/// The n-gram input rows of a model, named through a map: the stored layer they fold in after,
+/// the six tensors of the block and the table their rows come from. What a step stages to fold
+/// them in; the execution itself is shared (`family::step::input_rows`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NgramInput {
+    pub(crate) layer: u32,
+    /// `width x embed` and `hidden x embed`.
+    pub(crate) key: String,
+    pub(crate) value: String,
+    /// `width` each.
+    pub(crate) norm_key: String,
+    pub(crate) norm_query: String,
+    pub(crate) norm_conv: String,
+    /// `width x conv_kernel`.
+    pub(crate) conv: String,
+    /// The table the hashed rows are read from.
+    pub(crate) table: String,
+}
+
 /// The output head.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Head {
@@ -535,6 +554,30 @@ impl Recipe {
             globals.push(Global::NgramTable);
         }
         globals
+    }
+
+    /// The n-gram input rows of the model, when it has them, named through `map`: what a step
+    /// stages to fold them in. `None` for a model without them.
+    pub(crate) fn input_rows(&self, map: &dyn WeightMap) -> Result<Option<NgramInput>, EngError> {
+        let InputRows::Ngram { layer } = self.input else {
+            return Ok(None);
+        };
+        let name = |role: Role| {
+            map.layer(layer, role)
+                .ok_or_else(|| refuse(format!("stored layer {layer} has no {role:?}")))
+        };
+        Ok(Some(NgramInput {
+            layer,
+            key: name(Role::PleKey)?,
+            value: name(Role::PleValue)?,
+            norm_key: name(Role::PleNormKey)?,
+            norm_query: name(Role::PleNormQuery)?,
+            norm_conv: name(Role::PleNormConv)?,
+            conv: name(Role::PleConv)?,
+            table: map
+                .global(Global::NgramTable)
+                .ok_or_else(|| refuse("the checkpoint has no NgramTable".to_owned()))?,
+        }))
     }
 
     /// `Ok` when `map` names every tensor the model reads, so that no step meets a missing

@@ -1,0 +1,481 @@
+//! The n-gram input rows of a step: the block a model folds into its residual after a stored
+//! layer, and the storage its rows come from.
+//!
+//! The two halves are separate on purpose. [`NgramRowSource`] is the storage provider: it hashes
+//! the token history into row ids and reads the rows its table stores, in whatever encoding and
+//! layout the file uses, so a GGUF table of IQ4_NL rows and a pack's n-gram file are two
+//! implementations of one trait. [`NgramBlock`] is the execution: it decodes the rows on the card,
+//! projects them, gates them against the residual streams and convolves them through the ring,
+//! with the three shared PLE kernels and the two dense projections. The arithmetic does not depend
+//! on where the rows came from.
+//!
+//! A block keeps two things between chunks: the token history the hash reads, and the convolution
+//! ring the kernels advance in place. A session restores both.
+//!
+//! The execution is CUDA-only today; a step on another device refuses input rows by name until a
+//! block for it is implemented and qualified.
+
+// No step folds input rows in yet: the Qwen4 step is the first caller, and its tests reach the
+// provider and the gather until then.
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the first step that folds input rows in is still to come")
+)]
+
+use crate::EngError;
+
+/// The rows of one token, and the history after it.
+pub(crate) struct RowPlan {
+    /// The rows the token hashes to, in the order the block reads them.
+    pub(crate) rows: Vec<u64>,
+    /// The history after the token, which the next token hashes under.
+    pub(crate) history: Vec<u32>,
+}
+
+/// Where a model's n-gram rows come from: the hash that picks them and the bytes its table stores
+/// them in. One implementation per weight format.
+pub(crate) trait NgramRowSource: Sync {
+    /// The values of one row.
+    fn row_dim(&self) -> usize;
+    /// The bytes one row is stored in.
+    fn row_bytes(&self) -> usize;
+    /// The rows of `token` under the history before it, and that history afterwards.
+    fn plan(&self, history: &[u32], token: u32) -> Result<RowPlan, EngError>;
+    /// Appends the stored bytes of `rows` to `out`, in the order asked. A source reads a row once,
+    /// however many tokens hash to it.
+    fn read_rows(&self, rows: &[u64], out: &mut Vec<u8>) -> Result<(), EngError>;
+}
+
+/// The stored rows of a chunk of tokens, in token order, and the history after the last token.
+#[derive(Debug)]
+pub(crate) struct RowBatch {
+    /// `tokens * rows_per_token` rows, each `row_bytes` long.
+    pub(crate) bytes: Vec<u8>,
+    /// The history after the last token of the chunk.
+    pub(crate) history: Vec<u32>,
+    /// The rows of one token, and the values of one row: what a block sizes its decode by.
+    pub(crate) rows_per_token: usize,
+    pub(crate) row_dim: usize,
+}
+
+/// Plans `tokens` under `history` and reads their rows in one batch: the distinct row ids, sorted
+/// so that a file reads them in address order, each read once however many tokens hash to it. The
+/// rows come back in token order, which is the order the block projects them.
+pub(crate) fn gather(
+    source: &dyn NgramRowSource,
+    history: &[u32],
+    tokens: &[u32],
+) -> Result<RowBatch, EngError> {
+    let (row_bytes, row_dim) = (source.row_bytes(), source.row_dim());
+    if row_bytes == 0 || row_dim == 0 {
+        return Err(EngError::BadRequest(
+            "an n-gram row holds no bytes or no values".to_owned(),
+        ));
+    }
+    let mut plans = Vec::with_capacity(tokens.len());
+    let mut next = history.to_vec();
+    for &token in tokens {
+        let plan = source.plan(&next, token)?;
+        next.clone_from(&plan.history);
+        plans.push(plan.rows);
+    }
+    let rows_per_token = plans.first().map_or(0, Vec::len);
+    if plans.iter().any(|rows| rows.len() != rows_per_token) {
+        return Err(EngError::BadRequest(
+            "the tokens of a chunk hash to different counts of n-gram rows".to_owned(),
+        ));
+    }
+    let mut distinct: Vec<u64> = plans.iter().flatten().copied().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut raw = Vec::with_capacity(distinct.len() * row_bytes);
+    source.read_rows(&distinct, &mut raw)?;
+    if raw.len() != distinct.len() * row_bytes {
+        return Err(EngError::BadRequest(format!(
+            "an n-gram source returned {} bytes for {} rows of {row_bytes}",
+            raw.len(),
+            distinct.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(tokens.len() * rows_per_token * row_bytes);
+    for rows in &plans {
+        for row in rows {
+            let at = distinct.binary_search(row).map_err(|_| {
+                EngError::BadRequest("a planned n-gram row was not read".to_owned())
+            })?;
+            bytes.extend_from_slice(&raw[at * row_bytes..(at + 1) * row_bytes]);
+        }
+    }
+    Ok(RowBatch {
+        bytes,
+        history: next,
+        rows_per_token,
+        row_dim,
+    })
+}
+
+/// The f32 values of the ring a block keeps for its session: every channel's `conv_kernel - 1`
+/// taps, each `ngram` steps back.
+pub(crate) fn ring_len(width: usize, conv_kernel: usize, ngram: usize) -> Result<usize, EngError> {
+    if conv_kernel == 0 || ngram == 0 {
+        return Err(EngError::BadRequest(
+            "an n-gram convolution needs a kernel and an n-gram size".to_owned(),
+        ));
+    }
+    width
+        .checked_mul(conv_kernel - 1)
+        .and_then(|taps| taps.checked_mul(ngram))
+        .ok_or_else(|| EngError::BadRequest("the n-gram ring overflows".to_owned()))
+}
+
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::ple_block::{PleConvCall, PleGateCall, PleRowsCall};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::row_add::RowAddCall;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+
+#[cfg(feature = "native-cuda")]
+const F32: usize = size_of::<f32>();
+
+/// The n-gram block of a model on the card: its constants, the six tensors it reads, the scratch
+/// of a chunk and the ring of the session.
+///
+/// A chunk runs in two calls. [`NgramBlock::project`] decodes and projects every row of the chunk
+/// at once; [`NgramBlock::fold`] gates and convolves them one token at a time, because the
+/// convolution ring advances per token, and adds the update to the residual.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct NgramBlock<'a> {
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    /// The values of one token's rows together.
+    pub(crate) embed: usize,
+    /// The rows of one token, the values of one row and the bytes one row is stored in. The
+    /// decode kernel reads IQ4_NL rows (`row_dim / 32` blocks of 18 bytes); a source of another
+    /// encoding is refused by that kernel's own range check, not silently resized.
+    pub(crate) rows_per_token: usize,
+    pub(crate) row_dim: usize,
+    pub(crate) row_bytes: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) ngram: usize,
+    pub(crate) eps: f32,
+    /// The scale the stored rows are decoded under.
+    pub(crate) scale: f32,
+    pub(crate) dtype: DenseDtype,
+    /// `width x embed` and `hidden x embed`.
+    pub(crate) key: DeviceRange<'a>,
+    pub(crate) value: DeviceRange<'a>,
+    /// `width` each.
+    pub(crate) norm_key: DeviceRange<'a>,
+    pub(crate) norm_query: DeviceRange<'a>,
+    pub(crate) norm_conv: DeviceRange<'a>,
+    /// `width x conv_kernel`.
+    pub(crate) conv: DeviceRange<'a>,
+    /// The stored rows of a chunk.
+    pub(crate) raw: &'a DeviceBuffer,
+    /// The decoded rows of a chunk: `rows x embed`.
+    pub(crate) rows: &'a DeviceBuffer,
+    /// The keys of a chunk: `rows x width`.
+    pub(crate) keys: &'a DeviceBuffer,
+    /// The value of a chunk: `rows x hidden`.
+    pub(crate) projected: &'a DeviceBuffer,
+    /// The gate and the normed gate of the token being folded: `width` each.
+    pub(crate) gated: &'a DeviceBuffer,
+    pub(crate) normed: &'a DeviceBuffer,
+    /// The update of every token of a chunk: `rows x width`.
+    pub(crate) update: &'a DeviceBuffer,
+    /// The ring of the session.
+    pub(crate) ring: &'a DeviceBuffer,
+}
+
+#[cfg(feature = "native-cuda")]
+impl NgramBlock<'_> {
+    /// The values of one token's streams.
+    pub(crate) fn width(&self) -> usize {
+        self.branches * self.hidden
+    }
+
+    /// The f32 values of the ring.
+    pub(crate) fn ring_len(&self) -> Result<usize, EngError> {
+        ring_len(self.width(), self.conv_kernel, self.ngram)
+    }
+
+    /// Refuses a block the shared kernels cannot run. The stream width is added back with the
+    /// shared row add, which works in whole groups of 32 values, so a width that is not one is
+    /// refused here by name instead of partway through a chunk.
+    pub(crate) fn check(&self) -> Result<(), EngError> {
+        let width = self.width();
+        if !width.is_multiple_of(32) {
+            return Err(EngError::BadRequest(format!(
+                "an n-gram block folds into streams of {width} values, which is not a multiple of 32"
+            )));
+        }
+        self.ring_len().map(drop)
+    }
+
+    /// The bytes of every buffer a chunk of `rows` tokens needs, aside from the tensors and the
+    /// ring: the stored rows, the decoded rows, the keys, the value, the update, and the two
+    /// single-token scratch rows. A step charges these to its workspace before it allocates.
+    pub(crate) fn workspace_bytes(&self, rows: usize) -> Result<u64, EngError> {
+        let width = self.width();
+        let floats = |count: usize| -> Result<u64, EngError> {
+            count
+                .checked_mul(F32)
+                .map(|bytes| bytes as u64)
+                .ok_or_else(|| EngError::MemoryPlan("the n-gram workspace overflows".to_owned()))
+        };
+        let stored = rows
+            .checked_mul(self.rows_per_token)
+            .and_then(|rows| rows.checked_mul(self.row_bytes))
+            .ok_or_else(|| EngError::MemoryPlan("the n-gram rows overflow".to_owned()))?;
+        let mut total = stored as u64;
+        for count in [
+            rows * self.embed,
+            rows * width,
+            rows * self.hidden,
+            rows * width,
+            width,
+            width,
+        ] {
+            total = total
+                .checked_add(floats(count)?)
+                .ok_or_else(|| EngError::MemoryPlan("the n-gram workspace overflows".to_owned()))?;
+        }
+        Ok(total)
+    }
+
+    /// Decodes the `n` tokens' stored rows and projects them into the keys and the value. The rows
+    /// are the ones [`gather`] returned for the chunk, already in `raw`.
+    pub(crate) fn project(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        n: usize,
+    ) -> Result<(), EngError> {
+        ctx.ple_rows(
+            stream,
+            PleRowsCall {
+                out: self.rows.range(0, n * self.embed * F32)?,
+                raw: self.raw.range(0, n * self.rows_per_token * self.row_bytes)?,
+                scale: self.scale,
+                rows: n * self.rows_per_token,
+                head_dim: self.row_dim,
+            },
+        )?;
+        for (features, weight, out) in [
+            (self.width(), self.key, self.keys),
+            (self.hidden, self.value, self.projected),
+        ] {
+            ctx.dense_gemv(
+                stream,
+                DenseGemvCall {
+                    shape: DenseGemvShape::packed(n, features, self.embed),
+                    dtype: self.dtype,
+                    w: weight,
+                    x: self.rows.range(0, n * self.embed * F32)?,
+                    y: out.range(0, n * features * F32)?,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Folds the `n` projected tokens into the residual: `next = cur + update`, so the caller
+    /// flips to `next`. Every token gates against its own streams and advances the ring, in order.
+    pub(crate) fn fold(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        cur: DeviceRange<'_>,
+        next: DeviceRange<'_>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        self.check()?;
+        let width = self.width();
+        for token in 0..n {
+            let at = token * width * F32;
+            ctx.ple_gate(
+                stream,
+                PleGateCall {
+                    keys: self.keys.range(at, width * F32)?,
+                    hyper: cur.slice(at, width * F32)?,
+                    value: self.projected.range(token * self.hidden * F32, self.hidden * F32)?,
+                    norm_key: self.norm_key,
+                    norm_query: self.norm_query,
+                    norm_conv: self.norm_conv,
+                    gated: self.gated.range(0, width * F32)?,
+                    normed: self.normed.range(0, width * F32)?,
+                    eps: self.eps,
+                    branches: self.branches,
+                    hidden: self.hidden,
+                },
+            )?;
+            ctx.ple_conv(
+                stream,
+                PleConvCall {
+                    gated: self.gated.range(0, width * F32)?,
+                    normed: self.normed.range(0, width * F32)?,
+                    conv: self.conv,
+                    ring: self.ring.range(0, self.ring_len()? * F32)?,
+                    out: self.update.range(at, width * F32)?,
+                    width,
+                    conv_kernel: self.conv_kernel,
+                    ngram: self.ngram,
+                },
+            )?;
+        }
+        ctx.row_add(
+            stream,
+            RowAddCall {
+                out: next,
+                x: cur,
+                y: self.update.range(0, n * width * F32)?,
+                n: n * width,
+                flag: None,
+                fused: false,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A table of four-byte rows; a token hashes to `rows_per_token` rows of `(token + head) % 4`,
+    /// so tokens that share a row id share the row.
+    struct Table {
+        reads: Mutex<Vec<u64>>,
+        rows_per_token: usize,
+    }
+
+    impl Table {
+        fn new(rows_per_token: usize) -> Self {
+            Self {
+                reads: Mutex::new(Vec::new()),
+                rows_per_token,
+            }
+        }
+    }
+
+    impl NgramRowSource for Table {
+        fn row_dim(&self) -> usize {
+            4
+        }
+        fn row_bytes(&self) -> usize {
+            4
+        }
+        fn plan(&self, history: &[u32], token: u32) -> Result<RowPlan, EngError> {
+            let rows = (0..self.rows_per_token)
+                .map(|head| u64::from((token + head as u32) % 4))
+                .collect();
+            let mut history = history.to_vec();
+            history.push(token);
+            Ok(RowPlan { rows, history })
+        }
+        fn read_rows(&self, rows: &[u64], out: &mut Vec<u8>) -> Result<(), EngError> {
+            self.reads.lock().unwrap().extend_from_slice(rows);
+            for row in rows {
+                out.extend_from_slice(&(*row as u32).to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    fn ids(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks(4)
+            .map(|row| u32::from_le_bytes(row.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_chunk_reads_every_distinct_row_once_and_keeps_token_order() {
+        let table = Table::new(2);
+        // Token 3 hashes to [3, 0] and token 4 to [0, 1]: row 0 is asked for twice.
+        let batch = gather(&table, &[1], &[3, 4]).unwrap();
+        assert_eq!(batch.rows_per_token, 2);
+        assert_eq!(batch.row_dim, 4, "the batch carries the row width a block decodes by");
+        assert_eq!(batch.history, vec![1, 3, 4], "the history runs through the chunk");
+        assert_eq!(
+            *table.reads.lock().unwrap(),
+            vec![0, 1, 3],
+            "the distinct rows are read once, in ascending order"
+        );
+        assert_eq!(
+            ids(&batch.bytes),
+            vec![3, 0, 0, 1],
+            "the rows come back in token order, duplicates included"
+        );
+    }
+
+    #[test]
+    fn a_source_that_returns_the_wrong_bytes_is_refused() {
+        struct Short;
+        impl NgramRowSource for Short {
+            fn row_dim(&self) -> usize {
+                4
+            }
+            fn row_bytes(&self) -> usize {
+                4
+            }
+            fn plan(&self, _: &[u32], _: u32) -> Result<RowPlan, EngError> {
+                Ok(RowPlan {
+                    rows: vec![1],
+                    history: Vec::new(),
+                })
+            }
+            fn read_rows(&self, _: &[u64], out: &mut Vec<u8>) -> Result<(), EngError> {
+                out.extend_from_slice(&[0, 0]);
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            gather(&Short, &[], &[1]),
+            Err(EngError::BadRequest(message)) if message.contains("2 bytes for 1 rows of 4")
+        ));
+    }
+
+    #[test]
+    fn a_chunk_of_uneven_rows_is_refused() {
+        struct Uneven;
+        impl NgramRowSource for Uneven {
+            fn row_dim(&self) -> usize {
+                4
+            }
+            fn row_bytes(&self) -> usize {
+                4
+            }
+            fn plan(&self, history: &[u32], token: u32) -> Result<RowPlan, EngError> {
+                let mut history = history.to_vec();
+                history.push(token);
+                Ok(RowPlan {
+                    rows: vec![u64::from(token); 1 + (token % 2) as usize],
+                    history,
+                })
+            }
+            fn read_rows(&self, rows: &[u64], out: &mut Vec<u8>) -> Result<(), EngError> {
+                for row in rows {
+                    out.extend_from_slice(&(*row as u32).to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            gather(&Uneven, &[], &[1, 2]),
+            Err(EngError::BadRequest(message)) if message.contains("different counts")
+        ));
+    }
+
+    #[test]
+    fn the_ring_holds_every_channel_s_taps() {
+        assert_eq!(ring_len(8, 4, 3).unwrap(), 8 * 3 * 3);
+        assert_eq!(ring_len(8, 1, 3).unwrap(), 0, "one tap keeps nothing");
+        assert!(ring_len(8, 0, 3).is_err());
+        assert!(ring_len(8, 4, 0).is_err());
+        assert!(ring_len(usize::MAX, 4, 3).is_err());
+    }
+}

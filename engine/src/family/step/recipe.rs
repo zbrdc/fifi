@@ -655,6 +655,12 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     }
     /// What visit `visit` of a chunk of `n` rows at `p0` needs before its first half (see
     /// [`Visits::enter`]).
+    /// The n-gram input rows folded into the residual after `visit`, when the model has them. The
+    /// default does nothing; a model whose recipe names input rows implements this, and refuses
+    /// at its open when it cannot apply them.
+    fn input_rows(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
+        Ok(())
+    }
     fn enter(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
     }
@@ -887,6 +893,10 @@ fn mixer_skips_q8<D: Device>(io: &StepIo<'_, D>, mixer: &Mixer, n: usize) -> boo
 
 #[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
+    fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+        self.0.input_rows(visit, n, p0)
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         0..self.0.layers().len()
     }
@@ -1210,6 +1220,10 @@ impl<M: Model> Visits for Walk<'_, M> {
 
 #[cfg(not(feature = "native-cuda"))]
 impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
+    fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+        self.0.input_rows(visit, n, p0)
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         0..self.0.layers().len()
     }
@@ -1368,6 +1382,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
 
 #[cfg(not(feature = "native-cuda"))]
 impl<M: Model<DefaultDevice>> Visits for Walk<'_, M> {
+    fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).input_rows(visit, n, p0)
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).range()
     }

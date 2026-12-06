@@ -150,6 +150,13 @@ pub(crate) trait Visits {
     fn branch(&mut self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError>;
     /// The return of the branch rows to the residual.
     fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError>;
+    /// The input rows folded into the residual after `visit`: an n-gram block a model adds once
+    /// the visit's feed-forward half returned. The default does nothing, so a model without them
+    /// is unchanged; a model whose recipe names input rows implements this, and its open path
+    /// refuses when it cannot apply them.
+    fn input_rows(&mut self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
+        Ok(())
+    }
 }
 
 /// Runs a chunk of `n` rows whose first row sits at `p0` through every visit of `model`. `tap`
@@ -182,6 +189,7 @@ pub(crate) fn visits_in<V: Visits + ?Sized>(
             model.apply(visit, half, n)?;
             tap(visit, half)?;
         }
+        model.input_rows(visit, n, p0)?;
     }
     Ok(())
 }
