@@ -442,8 +442,8 @@ pub(crate) fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile 
 }
 
 /// The one assembly of a profile from a capability record and the refusals named so far.
-/// Production calls it with this process's record; a test varies the record's observations
-/// through it, so a figure that reached the profile would change the test's digests.
+/// Production calls it with this process's record; the volatility test calls it with records
+/// whose observations differ and compares the assembled profiles.
 fn profile_of_record(
     build: BuildIdentity,
     record: &CapabilityRecord,
@@ -560,6 +560,69 @@ mod tests {
         Capability::new("storage.io", CapabilityState::Unknown, "")
     }
 
+    /// A deterministic generator for sampled observations.
+    struct Draw(u64);
+
+    impl Draw {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % bound
+        }
+
+        /// One figure: unknown one time in three, otherwise a known value; its owner, its
+        /// instant and its reason are drawn too.
+        fn figure(&mut self) -> Observation<u64> {
+            let owner = SAMPLED_OWNERS[self.next(SAMPLED_OWNERS.len() as u64) as usize];
+            if self.next(3) == 0 {
+                let reason = SAMPLED_REASONS[self.next(SAMPLED_REASONS.len() as u64) as usize];
+                Observation::unknown(owner, reason)
+            } else {
+                Observation::known(self.next(1 << 40), owner, self.next(1_000))
+            }
+        }
+    }
+
+    const SAMPLED_OWNERS: [&str; 3] = [HOST, THREADS, "another owner"];
+    const SAMPLED_REASONS: [&str; 2] = ["no owner", "another reason"];
+
+    /// One sampled set of observations: every figure, owner, instant and reason is drawn, and
+    /// the storage holds zero, one or two mounts.
+    fn sampled_observations(seed: u64) -> Observations {
+        let mut draw = Draw(seed);
+        let cpu_threads = if draw.next(3) == 0 {
+            let reason = SAMPLED_REASONS[draw.next(SAMPLED_REASONS.len() as u64) as usize];
+            Observation::unknown(THREADS, reason)
+        } else {
+            Observation::known(draw.next(64) as u32, THREADS, draw.next(1_000))
+        };
+        let mounts = draw.next(3);
+        let storage = (0..mounts)
+            .map(|index| {
+                mount_of(
+                    &format!("/sampled-{seed}-{index}"),
+                    draw.figure(),
+                    draw.figure(),
+                    Capability::new("storage.io", CapabilityState::Unknown, ""),
+                )
+            })
+            .collect();
+        Observations {
+            cpu_threads,
+            host_memory_total: draw.figure(),
+            host_memory_available: draw.figure(),
+            host_memory_reserved: draw.figure(),
+            host_memory_reclaimable: draw.figure(),
+            host_commitments: draw.figure(),
+            host_pressure: draw.figure(),
+            device_memory_available: draw.figure(),
+            residency: draw.figure(),
+            storage,
+        }
+    }
+
     /// The sorted keys of a serialized object.
     fn object_keys(value: &serde_json::Value) -> Vec<&str> {
         let mut keys: Vec<&str> = value
@@ -640,6 +703,19 @@ mod tests {
 
     #[test]
     fn volatile_observations_leave_the_fingerprints_unchanged() {
+        // What this test establishes: two records whose static parts, build and refusals are the
+        // same assemble the same profile, whatever their observations are, and the identities
+        // built from those profiles carry the same digests. It checks that three ways.
+        //
+        // 1. The assembled profile's fields are its inputs and it has no other field, so a
+        //    figure sampled from the observations has nowhere to enter.
+        // 2. Each listed variant changes every property of one observation of the baseline, and
+        //    the assembled profile and both digests stay equal.
+        // 3. Sampled pairs of observation sets, drawn independently, give equal profiles and
+        //    equal digests.
+        //
+        // The listed variants are not an enumeration of all observation sets; check 1 is what
+        // makes the claim general.
         let build = BuildIdentity::of_this_build();
         // The baseline knows every figure, so each field can be varied on its own and no variant
         // is equal to it by accident.
@@ -655,16 +731,67 @@ mod tests {
             baseline_io(),
         )];
         let quiet = CapabilityRecord::new(statics(), baseline.clone());
-        let one = ExecutionIdentity::new(
-            &profile_of_record(build.clone(), &quiet, &[]),
-            &[],
-            PreparedTerms::default(),
+        let one_profile = profile_of_record(build.clone(), &quiet, &[]);
+        let one = ExecutionIdentity::new(&one_profile, &[], PreparedTerms::default());
+
+        // Check 1: the profile's fields are its inputs, and its serialized shape holds no field
+        // beyond them.
+        assert_eq!(one_profile.schema, 2);
+        assert_eq!(one_profile.build, build);
+        assert!(one_profile.decisions.is_empty());
+        assert_eq!(one_profile.hardware, quiet.statics);
+        assert_eq!(
+            object_keys(&serde_json::to_value(&one_profile).expect("json")),
+            ["build", "decisions", "digest", "hardware", "schema"]
         );
-        // Production's assembly, varied through its own inputs. Each variant changes every
-        // property of one observation of the baseline — its value, its owner, its sampling
-        // instant, and the reason when no owner reports it — or one part of a storage mount: its
-        // root, its I/O record, or the number of mounts. A profile or an identity that depended
-        // on any property of an observation would therefore change a digest here.
+
+        // A sampled figure added anywhere in the static part breaks this: every descriptor keeps
+        // its own keys, and an observation's keys appear at no depth.
+        let statics_json = serde_json::to_value(&quiet.statics).expect("json");
+        assert_eq!(
+            object_keys(&statics_json),
+            [
+                "capabilities",
+                "cpu_arch",
+                "cpu_isa",
+                "devices",
+                "memory_topology"
+            ]
+        );
+        for capability in statics_json["capabilities"].as_array().expect("an array") {
+            assert_eq!(object_keys(capability), ["because", "name", "state"]);
+        }
+        let mut observation_shaped = Vec::new();
+        observation_keys(&statics_json, &mut observation_shaped);
+        assert!(
+            observation_shaped.is_empty(),
+            "an observation is inside the static part: {observation_shaped:?}"
+        );
+        // The same guard on a static part that names a device.
+        let mut with_device = statics();
+        with_device.devices.push(DeviceRef {
+            name: None,
+            uuid: None,
+            compute_capability: Some("8.6".into()),
+            sm_count: Some(82),
+            vram_total_bytes: Some(24 << 30),
+            driver: None,
+            cuda_runtime: None,
+            unified_addressing: None,
+            managed_memory: None,
+            pcie_link: None,
+        });
+        let device_json = serde_json::to_value(&with_device).expect("json");
+        assert_eq!(object_keys(&device_json["devices"][0]), DEVICE_REF_KEYS);
+        let mut observation_shaped = Vec::new();
+        observation_keys(&device_json, &mut observation_shaped);
+        assert!(
+            observation_shaped.is_empty(),
+            "an observation is inside a device descriptor: {observation_shaped:?}"
+        );
+
+        // Check 2: production's assembly, varied through its own inputs. Each variant changes
+        // every property of one observation of the baseline, or one part of a storage mount.
         let changes: [(&str, ObservationChange); 25] = [
             ("cpu_threads", |o| {
                 o.cpu_threads = Observation::known(2, "another owner", 2)
@@ -776,85 +903,100 @@ mod tests {
                 o.storage.push(o.storage[0].clone())
             }),
         ];
-        let mut busy = baseline.clone();
         for (name, change) in changes {
             let mut next = baseline.clone();
             change(&mut next);
             assert_ne!(next, baseline, "{name} did not change the observations");
-            change(&mut busy);
             let record = CapabilityRecord::new(statics(), next);
-            let two = ExecutionIdentity::new(
-                &profile_of_record(build.clone(), &record, &[]),
-                &[],
-                PreparedTerms::default(),
-            );
+            let two_profile = profile_of_record(build.clone(), &record, &[]);
+            assert_eq!(one_profile, two_profile, "{name} changed the profile");
+            let two = ExecutionIdentity::new(&two_profile, &[], PreparedTerms::default());
             assert_eq!(
                 one.profile_digest, two.profile_digest,
-                "{name} reached the profile"
+                "{name} reached the profile digest"
             );
-            assert_eq!(one.digest, two.digest, "{name} reached the identity");
+            assert_eq!(one.digest, two.digest, "{name} reached the identity digest");
         }
-        // Every observation at once.
-        assert_ne!(busy, baseline);
-        let every = ExecutionIdentity::new(
-            &profile_of_record(build.clone(), &CapabilityRecord::new(statics(), busy), &[]),
-            &[],
-            PreparedTerms::default(),
+
+        // Every observation at once: an explicit set in which each observation differs from the
+        // baseline's, named one by one.
+        let busy = Observations {
+            cpu_threads: Observation::known(2, "another owner", 2),
+            host_memory_total: Observation::known(1 << 41, "another owner", 2),
+            host_memory_available: Observation::unknown("another owner", "another reason"),
+            host_memory_reserved: Observation::known(2 << 30, "another owner", 2),
+            host_memory_reclaimable: Observation::unknown("another owner", "another reason"),
+            host_commitments: Observation::known(4 << 30, "another owner", 2),
+            host_pressure: Observation::unknown("another owner", "another reason"),
+            device_memory_available: Observation::known(21 << 30, "another owner", 2),
+            residency: Observation::unknown("another owner", "another reason"),
+            storage: vec![
+                mount_of(
+                    "/busy-a",
+                    Observation::known(22, "another owner", 2),
+                    Observation::known(2 << 40, "another owner", 2),
+                    Capability::new(
+                        "storage.other_io",
+                        CapabilityState::Unmeasured,
+                        "another reason",
+                    ),
+                ),
+                mount_of(
+                    "/busy-b",
+                    Observation::unknown("another owner", "another reason"),
+                    Observation::unknown("another owner", "another reason"),
+                    Capability::new("storage.io", CapabilityState::Unsupported, "no io here"),
+                ),
+            ],
+        };
+        assert_ne!(busy.cpu_threads, baseline.cpu_threads);
+        assert_ne!(busy.host_memory_total, baseline.host_memory_total);
+        assert_ne!(busy.host_memory_available, baseline.host_memory_available);
+        assert_ne!(busy.host_memory_reserved, baseline.host_memory_reserved);
+        assert_ne!(
+            busy.host_memory_reclaimable,
+            baseline.host_memory_reclaimable
         );
+        assert_ne!(busy.host_commitments, baseline.host_commitments);
+        assert_ne!(busy.host_pressure, baseline.host_pressure);
+        assert_ne!(
+            busy.device_memory_available,
+            baseline.device_memory_available
+        );
+        assert_ne!(busy.residency, baseline.residency);
+        assert_ne!(busy.storage, baseline.storage);
+        let every_profile =
+            profile_of_record(build.clone(), &CapabilityRecord::new(statics(), busy), &[]);
+        assert_eq!(one_profile, every_profile);
+        let every = ExecutionIdentity::new(&every_profile, &[], PreparedTerms::default());
         assert_eq!(one.profile_digest, every.profile_digest);
         assert_eq!(one.digest, every.digest);
-        // A sampled figure added anywhere in the static part breaks this: every descriptor keeps
-        // its own keys, and an observation's keys appear at no depth.
-        let statics_json = serde_json::to_value(&quiet.statics).expect("json");
-        assert_eq!(
-            object_keys(&statics_json),
-            [
-                "capabilities",
-                "cpu_arch",
-                "cpu_isa",
-                "devices",
-                "memory_topology"
-            ]
-        );
-        for capability in statics_json["capabilities"].as_array().expect("an array") {
-            assert_eq!(object_keys(capability), ["because", "name", "state"]);
-        }
-        let mut observation_shaped = Vec::new();
-        observation_keys(&statics_json, &mut observation_shaped);
-        assert!(
-            observation_shaped.is_empty(),
-            "an observation is inside the static part: {observation_shaped:?}"
-        );
-        // The same guard on a static part that names a device.
-        let mut with_device = statics();
-        with_device.devices.push(DeviceRef {
-            name: None,
-            uuid: None,
-            compute_capability: Some("8.6".into()),
-            sm_count: Some(82),
-            vram_total_bytes: Some(24 << 30),
-            driver: None,
-            cuda_runtime: None,
-            unified_addressing: None,
-            managed_memory: None,
-            pcie_link: None,
-        });
-        let device_json = serde_json::to_value(&with_device).expect("json");
-        assert_eq!(object_keys(&device_json["devices"][0]), DEVICE_REF_KEYS);
-        let mut observation_shaped = Vec::new();
-        observation_keys(&device_json, &mut observation_shaped);
-        assert!(
-            observation_shaped.is_empty(),
-            "an observation is inside a device descriptor: {observation_shaped:?}"
-        );
 
+        // Check 3: sampled pairs of observation sets.
+        for round in 0..64_u64 {
+            let left = CapabilityRecord::new(statics(), sampled_observations(round));
+            let right = CapabilityRecord::new(statics(), sampled_observations(round + 1_000));
+            assert_ne!(left.observations, right.observations, "round {round}");
+            let left_profile = profile_of_record(build.clone(), &left, &[]);
+            let right_profile = profile_of_record(build.clone(), &right, &[]);
+            assert_eq!(left_profile, right_profile, "round {round}");
+            let left_identity =
+                ExecutionIdentity::new(&left_profile, &[], PreparedTerms::default());
+            let right_identity =
+                ExecutionIdentity::new(&right_profile, &[], PreparedTerms::default());
+            assert_eq!(
+                left_identity.profile_digest, right_identity.profile_digest,
+                "round {round}"
+            );
+            assert_eq!(left_identity.digest, right_identity.digest, "round {round}");
+        }
+
+        // A different static part changes both, which is the other half of the contract.
         let mut other = quiet.statics.clone();
         other.memory_topology = MemoryTopologyClass::Unified;
-        let three = ExecutionIdentity::new(
-            &profile_of_record(build, &CapabilityRecord::new(other, baseline.clone()), &[]),
-            &[],
-            PreparedTerms::default(),
-        );
+        let three_profile = profile_of_record(build, &CapabilityRecord::new(other, baseline), &[]);
+        assert_ne!(one_profile, three_profile);
+        let three = ExecutionIdentity::new(&three_profile, &[], PreparedTerms::default());
         assert_ne!(one.profile_digest, three.profile_digest);
         assert_ne!(one.digest, three.digest);
     }
