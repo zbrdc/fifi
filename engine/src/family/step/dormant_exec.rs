@@ -24,8 +24,7 @@ use super::dormant_stage::{
 use super::layout::{AttentionSpec, KV_INT8_G32, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use super::peer_tier::{PeerTierConfig, SharedPeerPool};
 use super::progressive_kv::{
-    PhaseResidencySpec, QUALIFIED_DEFAULT_PHASE_RESIDENCY, QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV,
-    StepProgressiveKvCoordinator, StepProgressiveKvEnv,
+    PhaseResidencySpec, StepProgressiveKvCoordinator, StepProgressiveKvEnv,
 };
 use super::recipe::{Layer, Mixer, Scoring};
 use super::rows::{Cuda, StepIo};
@@ -3824,10 +3823,6 @@ pub(crate) fn step_session_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Resu
 
 /// Pure per-position KV byte footprint of a [`StepPlanSpec`] derived from canonical state layout
 /// (independent of process environment variables).
-#[allow(
-    dead_code,
-    reason = "shared progressive KV byte-rate helper adopted across CUDA step families"
-)]
 pub(crate) fn step_layout_kv_bytes_per_token(
     spec: &StepPlanSpec,
     q8_kv: bool,
@@ -3844,9 +3839,12 @@ pub(crate) fn step_layout_kv_bytes_per_token(
 
 /// Builds a [`StepProgressiveKvCoordinator`] from a [`StepPlanSpec`] and routed expert geometry
 /// using canonical state-layout byte rates (`fixed_kv_base_bytes` and `kv_bytes_per_token`).
-#[allow(
-    dead_code,
-    reason = "shared progressive KV startup builder adopted across CUDA step families"
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared progressive KV test helper over StepPlanSpec"
+    )
 )]
 pub(crate) fn build_step_progressive_kv(
     spec: &StepPlanSpec,
@@ -3857,50 +3855,15 @@ pub(crate) fn build_step_progressive_kv(
     env: &StepProgressiveKvEnv,
     phase_spec: Option<PhaseResidencySpec>,
 ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
-    if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
-        return Ok(None);
-    }
     let fixed_kv_base_bytes = step_session_fixed_bytes(spec, q8_kv)?;
     let kv_bytes_per_token = step_layout_kv_bytes_per_token(spec, q8_kv)?;
-    let cfg = env.build_kv_config(
-        logical_max_tokens,
+    super::progressive_kv::build_step_progressive_kv_from_rates(
         fixed_kv_base_bytes,
         kv_bytes_per_token,
-        total_arbitrable_bytes,
-    )?;
-    let phase_cfg = env.resolved_phase_config(QUALIFIED_DEFAULT_PHASE_RESIDENCY);
-    let resolved_phase = phase_spec.or_else(|| {
-        phase_cfg.enabled.then(|| PhaseResidencySpec {
-            config: phase_cfg,
-            ..PhaseResidencySpec::default()
-        })
-    });
-    let coord =
-        StepProgressiveKvCoordinator::new(cfg, geometry, env.cache_fraction, resolved_phase)?;
-    Ok(Some(coord))
-}
-
-/// Environment-gated convenience wrapper over [`build_step_progressive_kv`].
-#[allow(
-    dead_code,
-    reason = "shared progressive KV startup builder adopted across CUDA step families"
-)]
-pub(crate) fn open_step_progressive_kv_from_env(
-    spec: &StepPlanSpec,
-    q8_kv: bool,
-    logical_max_tokens: usize,
-    total_arbitrable_bytes: u64,
-    geometry: crate::family::mem::phase_residency::ResidencyGeometry,
-    phase_spec: Option<PhaseResidencySpec>,
-) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
-    let env = StepProgressiveKvEnv::from_env()?;
-    build_step_progressive_kv(
-        spec,
-        q8_kv,
         logical_max_tokens,
         total_arbitrable_bytes,
         geometry,
-        &env,
+        env,
         phase_spec,
     )
 }

@@ -23,6 +23,7 @@ use super::step::{
     LoopPart, LoopPrefixPath, LoopStep, Routing, looped, step_pooled_sessions_from_env,
 };
 use crate::EngError;
+use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
@@ -35,6 +36,7 @@ use crate::family::{
     session_park::SingleEngineGuard,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::prefill_geometry::PrefillGeometry,
+    step::progressive_kv::StepProgressiveKvCoordinator,
     step::state::{SnapshotShape, StateSnapshot},
     step::state_disk::{DiskPlan, TIER_LABEL},
     step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
@@ -408,7 +410,8 @@ pub(crate) fn start_with_sessions(
                 );
             }
             let admitted_seqs = crate::family::executor::ExecutorOps::max_seqs(&pooled);
-            announce(u32::try_from(rows).unwrap_or(u32::MAX));
+            let advertised = pooled.advertised_cells().max(rows);
+            announce(u32::try_from(advertised).unwrap_or(u32::MAX));
             eprintln!(
                 "{} cuda: ready in {:.1} s; kv={kv_fmt} tx={kv_tx} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {admitted_seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions in prefill pieces of {} rows",
                 model.family,
@@ -568,6 +571,7 @@ macro_rules! fwd_field {
 /// table (it feeds the rows from the host when no device table is resident).
 pub(crate) struct CardDevice {
     step: LoopStep<'static>,
+    gguf: Arc<GgufWeights>,
     embd: crate::family::project::gguf::GgufMatrix,
     projector: crate::family::project::gguf::GgufProjector,
 }
@@ -593,6 +597,7 @@ impl CardDevice {
         }
         Ok(Self {
             step,
+            gguf: Arc::clone(file),
             embd: crate::family::project::gguf::GgufMatrix::new(
                 file.header(),
                 "token_embd.weight",
@@ -719,6 +724,16 @@ impl PooledDeviceStep for CardDevice {
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         self.step
             .restore_experts_on_slack(slack_bytes, prefill_active)
+    }
+
+    fn open_progressive_kv_from_env(
+        &self,
+    ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+        self.step.open_progressive_kv_from_env(self.gguf.header())
+    }
+
+    fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
+        self.step.apply_progressive_kv_growth(step)
     }
 
     fn vocab_rows(&self) -> usize {

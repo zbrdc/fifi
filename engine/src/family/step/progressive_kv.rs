@@ -17,10 +17,12 @@
 use std::collections::BTreeMap;
 
 use crate::EngError;
+#[cfg(test)]
+use crate::family::mem::phase_residency::ResidencyAllocation;
 use crate::family::mem::phase_residency::{
     DEFAULT_DECODE_CACHE_FRACTION, KvGrowthStep, PhaseDecision, PhaseResidencyConfig,
     PhaseResidencyController, PhaseThroughput, ProgressiveKvArbitrator, ProgressiveKvConfig,
-    ResidencyAllocation, ResidencyGeometry, ResidencyMode, TransitionCostModel, WorkloadTurn,
+    ResidencyGeometry, ResidencyMode, TransitionCostModel, WorkloadTurn,
 };
 
 /// Opt-in environment switch enabling progressive KV arbitration on shared `family::step` hosts.
@@ -52,7 +54,10 @@ const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-fn parse_tristate_switch(var_name: &str, raw: Option<&str>) -> Result<Option<bool>, EngError> {
+pub(crate) fn parse_tristate_switch(
+    var_name: &str,
+    raw: Option<&str>,
+) -> Result<Option<bool>, EngError> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -105,6 +110,7 @@ impl StepProgressiveKvEnv {
     }
 
     /// Resolves whether progressive KV is active under the current default (`false` until qualified).
+    #[cfg(test)]
     pub(crate) const fn enabled(&self) -> bool {
         self.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV)
     }
@@ -313,6 +319,7 @@ impl ManagedPhaseController {
 }
 
 /// Telemetry snapshot of progressive KV arbitration and phase residency transitions.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProgressiveKvSnapshot {
     pub(crate) logical_max_tokens: usize,
@@ -344,6 +351,7 @@ pub(crate) struct StepProgressiveKvCoordinator {
     rung_transitions: u64,
     total_cache_slots_reclaimed: usize,
     total_whole_layers_demoted: usize,
+    #[cfg(test)]
     last_growth: Option<KvGrowthStep>,
     phase: Option<ManagedPhaseController>,
 }
@@ -371,11 +379,13 @@ impl StepProgressiveKvCoordinator {
             rung_transitions: 0,
             total_cache_slots_reclaimed: 0,
             total_whole_layers_demoted: 0,
+            #[cfg(test)]
             last_growth: None,
             phase,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn config(&self) -> &ProgressiveKvConfig {
         &self.cfg
     }
@@ -388,10 +398,12 @@ impl StepProgressiveKvCoordinator {
         self.arbitrator.physical_tokens()
     }
 
+    #[cfg(test)]
     pub(crate) fn populated_tokens(&self) -> usize {
         self.populated_tokens
     }
 
+    #[cfg(test)]
     pub(crate) fn committed_turn_credits(&self) -> usize {
         self.committed_turn_credits
     }
@@ -412,10 +424,12 @@ impl StepProgressiveKvCoordinator {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn current_allocation(&self) -> &ResidencyAllocation {
         self.arbitrator.current_allocation()
     }
 
+    #[cfg(test)]
     pub(crate) fn active_residency_allocation(&self) -> &ResidencyAllocation {
         if let Some(p) = &self.phase
             && p.spec.config.enabled
@@ -434,18 +448,22 @@ impl StepProgressiveKvCoordinator {
             .expert_budget_for(self.arbitrator.physical_tokens())
     }
 
+    #[cfg(test)]
     pub(crate) fn total_arbitrable_bytes(&self) -> u64 {
         self.cfg.total_arbitrable_bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn saved_vs_fixed_bytes(&self) -> u64 {
         self.arbitrator.saved_vs_fixed_bytes()
     }
 
+    #[cfg(test)]
     pub(crate) fn last_growth(&self) -> Option<&KvGrowthStep> {
         self.last_growth.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> ProgressiveKvSnapshot {
         let (phase_transitions, phase_migrated_bytes) = self.phase.as_ref().map_or((0, 0), |p| {
             (p.cumulative_transitions, p.cumulative_migrated_bytes)
@@ -479,7 +497,12 @@ impl StepProgressiveKvCoordinator {
         if let Some(p) = self.phase.as_mut() {
             p.sync_expert_budget(step.new_expert_budget_bytes);
         }
-        self.last_growth = Some(step.clone());
+        #[cfg(test)]
+        {
+            self.last_growth = Some(step.clone());
+        }
+        #[cfg(not(test))]
+        let _ = step;
     }
 
     fn prospective_totals(
@@ -534,6 +557,45 @@ impl StepProgressiveKvCoordinator {
         self.committed_turn_credits = new_cred_total;
     }
 
+    fn map_capacity_err(&self, required: usize, err: EngError) -> EngError {
+        let target = self.cfg.target_rung(required);
+        let needed = self.cfg.kv_bytes_for(target);
+        if needed > self.cfg.total_arbitrable_bytes {
+            EngError::MemoryPlan(format!(
+                "progressive KV target ({target} tokens = {needed} B) exceeds arbitrable VRAM budget ({} B)",
+                self.cfg.total_arbitrable_bytes
+            ))
+        } else {
+            err
+        }
+    }
+
+    fn apply_capacity_and_commit(
+        &mut self,
+        session_id: u64,
+        next_populated: usize,
+        next_credit: usize,
+        new_pop_total: usize,
+        new_cred_total: usize,
+        required: usize,
+    ) -> Result<Option<KvGrowthStep>, EngError> {
+        let growth = self
+            .arbitrator
+            .ensure_capacity(required)
+            .map_err(|err| self.map_capacity_err(required, err))?;
+        if let Some(step) = &growth {
+            self.record_growth(step);
+        }
+        self.commit_session_entry(
+            session_id,
+            next_populated,
+            next_credit,
+            new_pop_total,
+            new_cred_total,
+        );
+        Ok(growth)
+    }
+
     /// Atomically reserves `turn_credit_tokens` above `base_populated` for `session_id`,
     /// running [`ProgressiveKvArbitrator::ensure_capacity`] on `populated_tokens + committed_turn_credits`
     /// BEFORE committing the reservation credit. Leaves state untouched on error.
@@ -551,18 +613,14 @@ impl StepProgressiveKvCoordinator {
                 self.cfg.logical_max_tokens
             )));
         }
-        let growth = self.arbitrator.ensure_capacity(required)?;
-        if let Some(step) = &growth {
-            self.record_growth(step);
-        }
-        self.commit_session_entry(
+        self.apply_capacity_and_commit(
             session_id,
             base_populated,
             turn_credit_tokens,
             new_pop_total,
             new_cred_total,
-        );
-        Ok(growth)
+            required,
+        )
     }
 
     /// Materializes populated tokens for `session_id` (consuming any outstanding turn credit first)
@@ -583,18 +641,14 @@ impl StepProgressiveKvCoordinator {
                 self.cfg.logical_max_tokens
             )));
         }
-        let growth = self.arbitrator.ensure_capacity(required)?;
-        if let Some(step) = &growth {
-            self.record_growth(step);
-        }
-        self.commit_session_entry(
+        self.apply_capacity_and_commit(
             session_id,
             populated,
             next_cred,
             new_pop_total,
             new_cred_total,
-        );
-        Ok(growth)
+            required,
+        )
     }
 
     /// Ensures physical KV capacity for a cell lease growth target on `session_id` before
@@ -618,18 +672,14 @@ impl StepProgressiveKvCoordinator {
                 self.cfg.logical_max_tokens
             )));
         }
-        let growth = self.arbitrator.ensure_capacity(required)?;
-        if let Some(step) = &growth {
-            self.record_growth(step);
-        }
-        self.commit_session_entry(
+        self.apply_capacity_and_commit(
             session_id,
             cur_pop,
             next_cred,
             new_pop_total,
             new_cred_total,
-        );
-        Ok(growth)
+            required,
+        )
     }
 
     /// Settles `session_id` at turn completion: records `final_populated` and releases any unused
@@ -641,18 +691,14 @@ impl StepProgressiveKvCoordinator {
     ) -> Result<Option<KvGrowthStep>, EngError> {
         let (new_pop_total, new_cred_total, required) =
             self.prospective_totals(session_id, final_populated, 0)?;
-        let growth = self.arbitrator.ensure_capacity(required)?;
-        if let Some(step) = &growth {
-            self.record_growth(step);
-        }
-        self.commit_session_entry(
+        self.apply_capacity_and_commit(
             session_id,
             final_populated,
             0,
             new_pop_total,
             new_cred_total,
-        );
-        Ok(growth)
+            required,
+        )
     }
 
     /// Rolls back an in-flight turn on cancellation or admission failure, releasing its committed
@@ -682,11 +728,13 @@ impl StepProgressiveKvCoordinator {
     }
 
     /// Current phase residency mode when a [`PhaseResidencyController`] is attached.
+    #[cfg(test)]
     pub(crate) fn current_residency_mode(&self) -> Option<ResidencyMode> {
         self.phase.as_ref().map(|p| p.controller.current_mode())
     }
 
     /// Read-only breakeven evaluation for `turn` via [`PhaseResidencyController::evaluate_turn`].
+    #[cfg(test)]
     pub(crate) fn evaluate_turn(
         &self,
         turn: WorkloadTurn,
@@ -709,6 +757,7 @@ impl StepProgressiveKvCoordinator {
     }
 
     /// Feeds observed prefill/decode token rates into the phase residency EWMA calibrator.
+    #[cfg(test)]
     pub(crate) fn observe_throughput(
         &mut self,
         mode: ResidencyMode,
@@ -722,6 +771,7 @@ impl StepProgressiveKvCoordinator {
     }
 
     /// Feeds observed weight migration bandwidth into the phase residency cost model.
+    #[cfg(test)]
     pub(crate) fn observe_migration_bandwidth(
         &mut self,
         bytes: u64,
@@ -732,6 +782,273 @@ impl StepProgressiveKvCoordinator {
             p.controller
                 .observe_migration_bandwidth(bytes, elapsed_ms, cold_storage);
         }
+    }
+}
+
+/// Derives `(fixed_kv_base_bytes, kv_bytes_per_token)` from canonical shared [`super::layout::StepStateLayout`] descriptors.
+pub(crate) fn step_state_layout_kv_rates(
+    mut make_layout: impl FnMut(usize) -> Result<super::layout::StepStateLayout, EngError>,
+    family: &str,
+) -> Result<(u64, u64), EngError> {
+    let s1 = make_layout(1)?.standalone_bytes()?;
+    let s2 = make_layout(2)?.standalone_bytes()?;
+    let per_tok = s2.checked_sub(s1).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{family}: canonical state layout byte count was non-monotonic ({s1} -> {s2})"
+        ))
+    })?;
+    let fixed = s1.checked_sub(per_tok).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{family}: canonical state layout fixed-byte underflow ({s1} < {per_tok})"
+        ))
+    })?;
+    Ok((fixed, per_tok))
+}
+
+/// Builds a [`StepProgressiveKvCoordinator`] from layout-derived byte rates and MoE geometry.
+pub(crate) fn build_step_progressive_kv_from_rates(
+    fixed_kv_base_bytes: u64,
+    kv_bytes_per_token: u64,
+    logical_max_tokens: usize,
+    total_arbitrable_bytes: u64,
+    geometry: ResidencyGeometry,
+    env: &StepProgressiveKvEnv,
+    phase_spec: Option<PhaseResidencySpec>,
+) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+    if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
+        return Ok(None);
+    }
+    let cfg = env.build_kv_config(
+        logical_max_tokens,
+        fixed_kv_base_bytes,
+        kv_bytes_per_token,
+        total_arbitrable_bytes,
+    )?;
+    let phase_cfg = env.resolved_phase_config(QUALIFIED_DEFAULT_PHASE_RESIDENCY);
+    let resolved_phase = phase_spec.or_else(|| {
+        phase_cfg.enabled.then(|| PhaseResidencySpec {
+            config: phase_cfg,
+            ..PhaseResidencySpec::default()
+        })
+    });
+    let coord =
+        StepProgressiveKvCoordinator::new(cfg, geometry, env.cache_fraction, resolved_phase)?;
+    Ok(Some(coord))
+}
+
+/// Builds a shared progressive KV coordinator directly from a CUDA step device's shared state
+/// descriptor rates, routed layer recipe, free device headroom, and optional compacted expert store.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_cuda_step_progressive_kv_from_env(
+    family: &str,
+    make_layout: impl FnMut(usize) -> Result<super::layout::StepStateLayout, EngError>,
+    layers: &[super::recipe::Layer],
+    experts_per_layer: usize,
+    mut stack_bytes: impl FnMut(&str) -> Result<u64, EngError>,
+    expert_store: Option<&super::expert_store::CompactedExpertStore>,
+    logical_max_tokens: usize,
+    free_device_bytes: Option<u64>,
+    runtime_floor_bytes: u64,
+) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+    let env = StepProgressiveKvEnv::from_env()?;
+    if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
+        return Ok(None);
+    }
+    let (fixed_kv_base_bytes, kv_bytes_per_token) =
+        step_state_layout_kv_rates(make_layout, family)?;
+    let initial_tokens = env.effective_initial_tokens(logical_max_tokens);
+    let initial_kv_cfg = env.build_kv_config(
+        logical_max_tokens,
+        fixed_kv_base_bytes,
+        kv_bytes_per_token,
+        u64::MAX,
+    )?;
+    let initial_kv_bytes = initial_kv_cfg.kv_bytes_for(initial_tokens);
+    let free_headroom = free_device_bytes
+        .unwrap_or(0)
+        .saturating_sub(runtime_floor_bytes);
+
+    let (visit_to_routed, entries) = super::expert_store::routed_visit_entries(layers);
+    let geometry = if let Some(store) = expert_store
+        && !entries.is_empty()
+        && experts_per_layer > 0
+    {
+        let mut layer_bytes = Vec::with_capacity(entries.len());
+        for stacks in &entries {
+            let mut sum = 0u64;
+            for name in stacks {
+                sum = sum.saturating_add(stack_bytes(name)?);
+            }
+            layer_bytes.push(sum);
+        }
+        let mut visit_counts = vec![0usize; entries.len()];
+        for idx in visit_to_routed.into_iter().flatten() {
+            visit_counts[idx] = visit_counts[idx].saturating_add(1);
+        }
+        let gross_evicted = store.report().gross_evicted_bytes;
+        let total_routed: u64 = layer_bytes.iter().copied().sum();
+        let resident_experts = total_routed.saturating_sub(gross_evicted);
+        let budget = free_headroom.saturating_add(resident_experts);
+        ResidencyGeometry::new(layer_bytes, visit_counts, experts_per_layer, budget)?
+    } else {
+        ResidencyGeometry::uniform(1, 1, 0, free_headroom)?
+    };
+    let total_arbitrable_bytes = initial_kv_bytes
+        .saturating_add(geometry.expert_budget_bytes)
+        .max(initial_kv_bytes);
+    build_step_progressive_kv_from_rates(
+        fixed_kv_base_bytes,
+        kv_bytes_per_token,
+        logical_max_tokens,
+        total_arbitrable_bytes,
+        geometry,
+        &env,
+        None,
+    )
+}
+
+/// Resolves `(prog_active, plan_requested)` for startup physical allocation when progressive KV
+/// is enabled, shrinking the startup physical allocation target to `effective_initial_tokens` while
+/// preserving `logical_max` as the logical ceiling.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn initial_request_for_progressive_kv(
+    requested: Option<usize>,
+    logical_max: usize,
+) -> Result<(bool, Option<usize>), EngError> {
+    let env = StepProgressiveKvEnv::from_env()?;
+    let active = env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV);
+    let req = if active {
+        Some(env.effective_initial_tokens(logical_max))
+    } else {
+        requested
+    };
+    Ok((active, req))
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn advertised_context_cells(
+    ceiling: usize,
+    trained_ceiling: usize,
+    is_pooled: bool,
+) -> Result<usize, EngError> {
+    let prog = StepProgressiveKvEnv::from_env()?.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV);
+    Ok(if is_pooled && prog {
+        trained_ceiling
+    } else {
+        ceiling
+    })
+}
+
+#[cfg(feature = "native-cuda")]
+fn moe_demand_plan(
+    store: Option<&super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    deficit_bytes: Option<u64>,
+    slack_restore: Option<(u64, bool)>,
+    prefill_active: bool,
+    prefill_chunk_tokens: usize,
+) -> Option<crate::family::mem::moe_evict::EvictPlan> {
+    let demand = match (deficit_bytes, slack_restore) {
+        (Some(deficit), None) if deficit > 0 => {
+            crate::family::mem::moe_evict::MemoryPressureDemand {
+                deficit_bytes: deficit,
+                slack_bytes: 0,
+                prefill_active,
+                prefill_chunk_tokens,
+                allow_cold_boot: false,
+                force_restore_all: false,
+            }
+        }
+        (None, Some((slack, _)))
+            if slack > 0
+                && store.is_some_and(super::expert_store::CompactedExpertStore::has_evicted) =>
+        {
+            crate::family::mem::moe_evict::MemoryPressureDemand {
+                deficit_bytes: 0,
+                slack_bytes: slack,
+                prefill_active,
+                prefill_chunk_tokens,
+                allow_cold_boot: false,
+                force_restore_all: false,
+            }
+        }
+        _ => return None,
+    };
+    let check_ctx = slack_restore.and_then(|(_, check)| check.then_some(ctx));
+    super::expert_store::CompactedExpertStore::plan_demand(store, heat, check_ctx, demand)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_would_demand(
+    store: Option<&super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    deficit_bytes: Option<u64>,
+    slack_restore: Option<(u64, bool)>,
+    prefill_active: bool,
+    prefill_chunk_tokens: usize,
+) -> bool {
+    moe_demand_plan(
+        store,
+        heat,
+        ctx,
+        deficit_bytes,
+        slack_restore,
+        prefill_active,
+        prefill_chunk_tokens,
+    )
+    .is_some()
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_run_demand(
+    store: &mut Option<super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    family: &str,
+    deficit_bytes: Option<(u64, usize)>,
+    slack_restore: Option<(u64, bool)>,
+    prefill_active: bool,
+    prefill_chunk_tokens: usize,
+    invalidate: impl FnOnce(),
+) -> Result<((usize, u64), Option<EngError>), EngError> {
+    let Some(planned) = moe_demand_plan(
+        store.as_ref(),
+        heat,
+        ctx,
+        deficit_bytes.map(|(d, _)| d),
+        slack_restore,
+        prefill_active,
+        prefill_chunk_tokens,
+    ) else {
+        return Ok(((0, 0), None));
+    };
+    invalidate();
+    stream.synchronize()?;
+    if let Some((_, pool_free_cells)) = deficit_bytes {
+        super::expert_store::CompactedExpertStore::apply_reclaim(
+            store.as_mut(),
+            heat,
+            ctx,
+            stream,
+            &planned,
+            family,
+            pool_free_cells,
+        )
+    } else {
+        super::expert_store::CompactedExpertStore::apply_restore(
+            store.as_mut(),
+            heat,
+            ctx,
+            stream,
+            &planned,
+            family,
+        )
     }
 }
 

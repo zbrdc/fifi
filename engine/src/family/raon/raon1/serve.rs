@@ -14,6 +14,11 @@ use crate::{
     EngError, family::qwen::flash_next::factory::StartedEngine, sched::worker::ReadyNote,
     tokenizer::TokenizerBundle,
 };
+#[cfg(feature = "native-cuda")]
+use crate::{
+    family::mem::phase_residency::KvGrowthStep,
+    family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator},
+};
 
 /// The server-family key a config names to select this family.
 pub(crate) const FAMILY: &str = "raon1";
@@ -255,6 +260,16 @@ mod device {
             self.restore_experts_on_slack(slack_bytes, prefill_active)
         }
 
+        fn open_progressive_kv_from_env(
+            &self,
+        ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+            Raon1Device::open_progressive_kv_from_env(self)
+        }
+
+        fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
+            Raon1Device::apply_progressive_kv_growth(self, step)
+        }
+
         fn vocab_rows(&self) -> usize {
             self.vocab()
         }
@@ -423,13 +438,16 @@ mod device {
                 let model = Raon1Device::load_with_mode(&path, wanted, load_mode, &mut |_| {})?;
                 let device_load_ms = t_all.elapsed().as_secs_f64() * 1e3;
                 validate_vocab(&model, &eos, vocab)?;
-                let (ceiling, header, pos_enc, is_pooled) = (
+                let (ceiling, trained_ceiling, header, pos_enc, is_pooled) = (
                     model.ceiling_cells(),
+                    model.trained_ceiling_cells(),
                     model.weights_header().clone(),
                     model.position_encoding(),
                     model.is_pooled(),
                 );
-                announce(u32::try_from(ceiling).unwrap_or(u32::MAX));
+                let advertised =
+                    prog_kv::advertised_context_cells(ceiling, trained_ceiling, is_pooled)?;
+                announce(u32::try_from(advertised).unwrap_or(u32::MAX));
                 let numeric = format!(
                     "raon1-cuda-f16-mla; {}",
                     crate::kernels::cuda::numeric_switches()

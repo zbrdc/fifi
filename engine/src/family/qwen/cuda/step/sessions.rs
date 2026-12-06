@@ -354,7 +354,7 @@ impl Visits for WindowWalk<'_, '_, '_> {
 }
 
 impl LoopStep<'_> {
-    fn state_layout_for(&self, cells: usize) -> Result<StepStateLayout, EngError> {
+    pub(super) fn state_layout_for(&self, cells: usize) -> Result<StepStateLayout, EngError> {
         let recurrent = (self.spec.delta_slots > 0).then_some((
             RecurrentKind::DeltaNet,
             self.spec.ring_floats,

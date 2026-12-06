@@ -25,6 +25,7 @@ use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
 use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictConfig, MoeEvictReport};
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
+use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
@@ -35,6 +36,7 @@ use crate::family::step::layout::{
     AttentionSpec, PositionEncoding, RecurrentKind, StepStateLayout,
 };
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
+use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
 use crate::family::step::recipe::{
     Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, attention_slots,
     layer_visit_report, looped_visits, number_slots,
@@ -192,16 +194,7 @@ fn parse_loop_passes(text: &str) -> Result<usize, EngError> {
 const ENV_RAON_COLD_BOOT_EMBED: &str = "FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED";
 
 fn parse_cold_boot_embed_env(raw: Option<&str>) -> Result<bool, EngError> {
-    let Some(raw) = raw else {
-        return Ok(false);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "off" | "no" => Ok(false),
-        "1" | "true" | "on" | "yes" => Ok(true),
-        other => Err(EngError::BadRequest(format!(
-            "{ENV_RAON_COLD_BOOT_EMBED}={other:?} is invalid (use 0 or 1)"
-        ))),
-    }
+    Ok(prog_kv::parse_tristate_switch(ENV_RAON_COLD_BOOT_EMBED, raw)?.unwrap_or(false))
 }
 
 fn raon_cold_boot_embed_enabled() -> Result<bool, EngError> {
@@ -574,6 +567,14 @@ impl Raon1Device {
             )?;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
         let max_context = planned_max_context()?;
+        let logical_max = context_limit.map_or(max_context, |req| req.min(max_context));
+        let (prog_active, prog_req) =
+            prog_kv::initial_request_for_progressive_kv(context_limit, logical_max)?;
+        let plan_requested = if mode != RaonLoadMode::ForceSerial {
+            prog_req
+        } else {
+            context_limit
+        };
         let cells = crate::family::engine_announce::plan_context(
             "raon1",
             crate::family::engine_announce::ContextBudget {
@@ -581,7 +582,7 @@ impl Raon1Device {
                 fixed,
                 per_position: kv_per_position,
                 trained: max_context,
-                requested: context_limit,
+                requested: plan_requested,
                 floor: MIN_CONTEXT,
                 align: 256,
             },
@@ -831,10 +832,8 @@ impl Raon1Device {
                 }
             }
         }
-        let trained_ceiling = if expert_store.is_some() {
-            context_limit
-                .map_or(max_context, |req| req.min(max_context))
-                .max(ceiling)
+        let trained_ceiling = if expert_store.is_some() || (prog_active && pooled) {
+            logical_max.max(ceiling)
         } else {
             ceiling
         };
@@ -922,6 +921,45 @@ impl Raon1Device {
         self.trained_ceiling
     }
 
+    pub(crate) fn open_progressive_kv_from_env(
+        &self,
+    ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+        if !self.pooled {
+            return Ok(None);
+        }
+        prog_kv::open_cuda_step_progressive_kv_from_env(
+            "raon1",
+            |cells| state_layout(&self.layers, cells),
+            &self.layers,
+            EXPERTS,
+            |name| {
+                self.model
+                    .weights()
+                    .header()
+                    .tensor(name)
+                    .map(|t| t.byte_len())
+                    .ok_or_else(|| {
+                        EngError::Checkpoint(format!("raon1: missing routed stack {name}"))
+                    })
+            },
+            self.expert_store.as_ref(),
+            self.trained_ceiling,
+            self.free_device_bytes(),
+            DEVICE.raon_headroom,
+        )
+    }
+
+    pub(crate) fn apply_progressive_kv_growth(
+        &mut self,
+        step: &KvGrowthStep,
+    ) -> Result<(), EngError> {
+        self.ceiling = self
+            .ceiling
+            .max(step.new_physical_tokens)
+            .min(self.trained_ceiling);
+        Ok(())
+    }
+
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
     }
@@ -943,60 +981,59 @@ impl Raon1Device {
         deficit_bytes: u64,
         prefill_active: bool,
     ) -> bool {
-        if deficit_bytes == 0 {
-            return false;
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes,
-            slack_bytes: 0,
-            prefill_active,
-            prefill_chunk_tokens: CHUNK,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        CompactedExpertStore::plan_demand(
+        prog_kv::moe_would_demand(
             self.expert_store.as_ref(),
             self.moe_heat.as_ref(),
+            &self.ctx,
+            Some(deficit_bytes),
             None,
-            demand,
+            prefill_active,
+            CHUNK,
         )
-        .is_some()
     }
 
     pub(crate) fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
         let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
-        if !self
-            .expert_store
-            .as_ref()
-            .is_some_and(CompactedExpertStore::has_evicted)
-            || usable == 0
-        {
-            return false;
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes: 0,
-            slack_bytes: usable,
-            prefill_active,
-            prefill_chunk_tokens: CHUNK,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        CompactedExpertStore::plan_demand(
+        prog_kv::moe_would_demand(
             self.expert_store.as_ref(),
             self.moe_heat.as_ref(),
-            Some(&self.ctx),
-            demand,
+            &self.ctx,
+            None,
+            Some((usable, true)),
+            prefill_active,
+            CHUNK,
         )
-        .is_some()
     }
 
-    /// Drops recorded CUDA graphs on this device and advances `expert_generation` so every
-    /// inactive [`Raon1Part`] also drops stale graphs before replaying.
-    pub(crate) fn invalidate_expert_graphs(&mut self) {
-        self.decode_replay = Replay::default();
-        self.tail_replay = Replay::default();
-        self.expert_generation = self.expert_generation.wrapping_add(1);
-        self.active_graph_generation = self.expert_generation;
+    fn run_moe_demand(
+        &mut self,
+        deficit_bytes: Option<(u64, usize)>,
+        slack_restore: Option<(u64, bool)>,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        let (dec, tail, egen, agen) = (
+            &mut self.decode_replay,
+            &mut self.tail_replay,
+            &mut self.expert_generation,
+            &mut self.active_graph_generation,
+        );
+        prog_kv::moe_run_demand(
+            &mut self.expert_store,
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            "raon1",
+            deficit_bytes,
+            slack_restore,
+            prefill_active,
+            CHUNK,
+            || {
+                *dec = Replay::default();
+                *tail = Replay::default();
+                *egen = egen.wrapping_add(1);
+                *agen = *egen;
+            },
+        )
     }
 
     /// Runs cost-bounded, demand-driven physical expert eviction when `deficit_bytes > 0`.
@@ -1006,36 +1043,7 @@ impl Raon1Device {
         pool_free_cells: usize,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        if deficit_bytes == 0 {
-            return Ok(((0, 0), None));
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes,
-            slack_bytes: 0,
-            prefill_active,
-            prefill_chunk_tokens: CHUNK,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        let Some(plan) = CompactedExpertStore::plan_demand(
-            self.expert_store.as_ref(),
-            self.moe_heat.as_ref(),
-            None,
-            demand,
-        ) else {
-            return Ok(((0, 0), None));
-        };
-        self.invalidate_expert_graphs();
-        self.stream.synchronize()?;
-        CompactedExpertStore::apply_reclaim(
-            self.expert_store.as_mut(),
-            self.moe_heat.as_ref(),
-            &self.ctx,
-            &self.stream,
-            &plan,
-            "raon1",
-            pool_free_cells,
-        )
+        self.run_moe_demand(Some((deficit_bytes, pool_free_cells)), None, prefill_active)
     }
 
     /// Runs hysteresis-guarded restoration when idle KV slack returns.
@@ -1045,40 +1053,7 @@ impl Raon1Device {
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
-        if !self
-            .expert_store
-            .as_ref()
-            .is_some_and(CompactedExpertStore::has_evicted)
-            || usable == 0
-        {
-            return Ok(((0, 0), None));
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes: 0,
-            slack_bytes: usable,
-            prefill_active,
-            prefill_chunk_tokens: CHUNK,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        let Some(plan) = CompactedExpertStore::plan_demand(
-            self.expert_store.as_ref(),
-            self.moe_heat.as_ref(),
-            Some(&self.ctx),
-            demand,
-        ) else {
-            return Ok(((0, 0), None));
-        };
-        self.invalidate_expert_graphs();
-        self.stream.synchronize()?;
-        CompactedExpertStore::apply_restore(
-            self.expert_store.as_mut(),
-            self.moe_heat.as_ref(),
-            &self.ctx,
-            &self.stream,
-            &plan,
-            "raon1",
-        )
+        self.run_moe_demand(None, Some((usable, true)), prefill_active)
     }
 
     /// Disarms the cold-expert mailbox server and validates device-side tiered status after a

@@ -26,12 +26,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::EngError;
-use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictReport};
+use crate::family::mem::moe_evict::MoeEvictReport;
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
+use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
 use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
+use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
 use crate::family::step::recipe::Layer;
 #[cfg(test)]
 use crate::family::step::recipe::{Forward, Mixer};
@@ -378,13 +380,15 @@ impl<'a> LoopStep<'a> {
     ) -> Result<Self, EngError> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
-        let floor = requested.unwrap_or(trained).min(prefill_rows);
+        let (_prog_active, plan_requested) =
+            prog_kv::initial_request_for_progressive_kv(requested, max_ceiling)?;
+        let floor = plan_requested.unwrap_or(trained).min(prefill_rows);
         let spec = Self::plan_spec(model)?;
         let (rows, funded_sessions, q8, dormant) = plan_step_rows(
             &ctx,
             &spec,
             trained,
-            requested,
+            plan_requested,
             keep_free,
             floor,
             sessions,
@@ -658,23 +662,11 @@ impl<'a> LoopStep<'a> {
             .map(StepDormantExecutor::root_session_guard);
         let experts_per_layer = moe.as_ref().map_or(1, |(d, _)| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
-            let mut map_v = Vec::with_capacity(layers.len());
-            let mut count = 0usize;
-            for layer in &layers {
-                if matches!(
-                    layer.forward,
-                    crate::family::step::recipe::Forward::Routed(_)
-                ) {
-                    map_v.push(Some(count));
-                    count += 1;
-                } else {
-                    map_v.push(None);
-                }
-            }
+            let (map_v, entries) = crate::family::step::expert_store::routed_visit_entries(&layers);
             let e_bytes = expert_store
                 .as_ref()
                 .map_or(1, CompactedExpertStore::mean_expert_bytes);
-            (map_v, count, e_bytes)
+            (map_v, entries.len(), e_bytes)
         } else {
             routed_visit_map_and_expert_bytes(&layers, experts_per_layer, |name| {
                 Ok(native(weights, family, name)?.bytes() as u64)
@@ -1110,146 +1102,132 @@ impl<'a> LoopStep<'a> {
         self.expert_store.as_ref()
     }
 
+    pub(crate) fn open_progressive_kv_from_env(
+        &self,
+        header: &crate::weights::GgufHeader,
+    ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+        let experts_per_layer = self.moe.as_ref().map_or(0, |(dims, _)| dims.experts);
+        prog_kv::open_cuda_step_progressive_kv_from_env(
+            self.family,
+            |cells| self.state_layout_for(cells),
+            &self.layers,
+            experts_per_layer,
+            |name| Ok(header.tensor(name).map_or(0, |t| t.byte_len())),
+            self.expert_store.as_ref(),
+            self.trained_ceiling_cells,
+            self.free_device_bytes(),
+            crate::family::mem::DEVICE.runtime_overhead_floor,
+        )
+    }
+
+    pub(crate) fn apply_progressive_kv_growth(
+        &mut self,
+        step: &KvGrowthStep,
+    ) -> Result<(), EngError> {
+        self.ceiling_cells = self
+            .ceiling_cells
+            .max(step.new_physical_tokens)
+            .min(self.trained_ceiling_cells);
+        Ok(())
+    }
+
+    pub(crate) fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        self.expert_store
+            .as_ref()
+            .map_or((0, 0), CompactedExpertStore::potential_reclaimable)
+    }
+
+    pub(crate) fn has_evicted_experts(&self) -> bool {
+        self.expert_store
+            .as_ref()
+            .is_some_and(CompactedExpertStore::has_evicted)
+    }
+
+    pub(crate) fn moe_evict_staging_bytes(&self) -> u64 {
+        self.expert_store
+            .as_ref()
+            .map_or(0, CompactedExpertStore::staging_vram_bytes)
+    }
+
     pub(crate) fn would_reclaim_for_demand(
         &self,
         deficit_bytes: u64,
         prefill_active: bool,
     ) -> bool {
-        if deficit_bytes == 0 {
-            return false;
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes,
-            slack_bytes: 0,
-            prefill_active,
-            prefill_chunk_tokens: self.rows.piece_rows,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        CompactedExpertStore::plan_demand(
+        prog_kv::moe_would_demand(
             self.expert_store.as_ref(),
             self.moe_heat.as_ref(),
+            &self.ctx,
+            Some(deficit_bytes),
             None,
-            demand,
+            prefill_active,
+            self.rows.piece_rows,
         )
-        .is_some()
     }
 
     pub(crate) fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
-        if !self
-            .expert_store
-            .as_ref()
-            .is_some_and(CompactedExpertStore::has_evicted)
-            || slack_bytes == 0
-        {
-            return false;
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes: 0,
-            slack_bytes,
-            prefill_active,
-            prefill_chunk_tokens: self.rows.piece_rows,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        CompactedExpertStore::plan_demand(
+        prog_kv::moe_would_demand(
             self.expert_store.as_ref(),
             self.moe_heat.as_ref(),
+            &self.ctx,
             None,
-            demand,
+            Some((slack_bytes, false)),
+            prefill_active,
+            self.rows.piece_rows,
         )
-        .is_some()
     }
 
-    /// Drops recorded graphs on this step and advances the expert generation counter so every
-    /// inactive [`LoopPart`] also drops stale graphs before replaying.
-    pub(crate) fn invalidate_expert_graphs(&mut self) {
-        self.forget_records();
-        self.expert_generation = self.expert_generation.wrapping_add(1);
+    fn run_moe_demand(
+        &mut self,
+        deficit_bytes: Option<(u64, usize)>,
+        slack_restore: Option<(u64, bool)>,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        let piece_rows = self.rows.piece_rows;
+        let (r, tr, vs, eg) = (
+            &mut self.replay,
+            &mut self.tail_replay,
+            &mut self.verify_spec,
+            &mut self.expert_generation,
+        );
+        prog_kv::moe_run_demand(
+            &mut self.expert_store,
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            self.family,
+            deficit_bytes,
+            slack_restore,
+            prefill_active,
+            piece_rows,
+            || {
+                *r = Replay::default();
+                *tr = Replay::default();
+                if let Some(spec) = vs.as_mut() {
+                    spec.clear_graphs();
+                }
+                *eg = eg.wrapping_add(1);
+            },
+        )
     }
 
     /// Runs cost-bounded, demand-driven physical expert eviction when `deficit_bytes > 0`.
-    /// Returns `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)` so callers
-    /// ALWAYS reconcile `CellPool` against any layers committed before a partial failure.
     pub(crate) fn reclaim_experts_for_demand(
         &mut self,
         deficit_bytes: u64,
         pool_free_cells: usize,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        if deficit_bytes == 0 {
-            return Ok(((0, 0), None));
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes,
-            slack_bytes: 0,
-            prefill_active,
-            prefill_chunk_tokens: self.rows.piece_rows,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        let Some(plan) = CompactedExpertStore::plan_demand(
-            self.expert_store.as_ref(),
-            self.moe_heat.as_ref(),
-            None,
-            demand,
-        ) else {
-            return Ok(((0, 0), None));
-        };
-        self.invalidate_expert_graphs();
-        self.stream.synchronize()?;
-        CompactedExpertStore::apply_reclaim(
-            self.expert_store.as_mut(),
-            self.moe_heat.as_ref(),
-            &self.ctx,
-            &self.stream,
-            &plan,
-            self.family,
-            pool_free_cells,
-        )
+        self.run_moe_demand(Some((deficit_bytes, pool_free_cells)), None, prefill_active)
     }
 
-    /// Runs hysteresis-guarded restoration when idle KV slack returns. Returns
-    /// `((cells_to_shrink, restored_bytes), partial_err)`.
+    /// Runs hysteresis-guarded restoration when idle KV slack returns.
     pub(crate) fn restore_experts_on_slack(
         &mut self,
         slack_bytes: u64,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        if !self
-            .expert_store
-            .as_ref()
-            .is_some_and(CompactedExpertStore::has_evicted)
-            || slack_bytes == 0
-        {
-            return Ok(((0, 0), None));
-        }
-        let demand = MemoryPressureDemand {
-            deficit_bytes: 0,
-            slack_bytes,
-            prefill_active,
-            prefill_chunk_tokens: self.rows.piece_rows,
-            allow_cold_boot: false,
-            force_restore_all: false,
-        };
-        let Some(plan) = CompactedExpertStore::plan_demand(
-            self.expert_store.as_ref(),
-            self.moe_heat.as_ref(),
-            None,
-            demand,
-        ) else {
-            return Ok(((0, 0), None));
-        };
-        self.invalidate_expert_graphs();
-        self.stream.synchronize()?;
-        CompactedExpertStore::apply_restore(
-            self.expert_store.as_mut(),
-            self.moe_heat.as_ref(),
-            &self.ctx,
-            &self.stream,
-            &plan,
-            self.family,
-        )
+        self.run_moe_demand(None, Some((slack_bytes, false)), prefill_active)
     }
 
     #[cfg(test)]

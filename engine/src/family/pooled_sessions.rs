@@ -19,6 +19,8 @@
     )
 )]
 
+#[cfg(test)]
+use crate::family::step::progressive_kv::ProgressiveKvSnapshot;
 use crate::{
     EngError,
     family::{
@@ -37,7 +39,7 @@ use crate::{
             AnchorKind, ArbitrageShadowDecision, BLOCK_TOKENS, ParkReason, PressureGate, SaveHint,
             SessionParkMode, SessionParkTelemetry,
         },
-        step::progressive_kv::{ProgressiveKvSnapshot, StepProgressiveKvCoordinator},
+        step::progressive_kv::StepProgressiveKvCoordinator,
         window::WindowRows,
     },
     sched::job::PrefixReport,
@@ -1180,11 +1182,24 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    /// Snapshot of progressive KV arbitration and phase residency telemetry when attached.
-    #[allow(
-        dead_code,
-        reason = "shared progressive KV telemetry reader for pooled step executors"
+    /// Advertised context capacity (`logical_max_tokens` when progressive KV is active, else `ceiling`).
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "CUDA serve announce path reads advertised capacity"
+        )
     )]
+    pub(crate) fn advertised_cells(&self) -> usize {
+        if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling.max(self.ceiling)
+        } else {
+            self.ceiling
+        }
+    }
+
+    /// Snapshot of progressive KV arbitration and phase residency telemetry when attached.
+    #[cfg(test)]
     pub(crate) fn progressive_kv_snapshot(&self) -> Option<ProgressiveKvSnapshot> {
         self.step
             .progressive_kv()
@@ -1192,15 +1207,43 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Read-only breakeven evaluation for `turn` when phase residency is attached.
-    #[allow(
-        dead_code,
-        reason = "shared phase residency query hook for pooled step executors"
-    )]
+    #[cfg(test)]
     pub(crate) fn evaluate_phase_turn(&self, turn: WorkloadTurn) -> Option<PhaseDecision> {
         let free_vram = self.free_device_bytes().unwrap_or(u64::MAX);
         self.step
             .progressive_kv()
             .and_then(|c| c.evaluate_turn(turn, free_vram))
+    }
+
+    fn ensure_restore_capacity(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        target_tokens: usize,
+        limit_ceiling: usize,
+    ) -> Result<()> {
+        if target_tokens == 0 || self.single {
+            return Ok(());
+        }
+        let need = target_tokens
+            .saturating_add(1)
+            .max(INITIAL_CELLS)
+            .min(limit_ceiling);
+        let credit_id = st.slot.inner.borrow().credit_id;
+        let missing_part = !self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            && st.slot.inner.borrow().part.is_none();
+        if missing_part {
+            if self.step.progressive_kv().is_some() {
+                self.ensure_progressive_lease_target(credit_id, need, target_tokens.min(need))?;
+            }
+            self.resize(st, need)?;
+            self.reset(st)?;
+        } else if self.held_cells(st) < need {
+            self.make_room(st, need)?;
+        }
+        Ok(())
     }
 
     /// Evaluates and commits a turn-boundary residency transition (`DecodeAdaptiveCache` <->
@@ -2685,6 +2728,12 @@ impl<E: PartHost> PooledSessions<E> {
             .len()
             .saturating_sub(1)
             .min(tip_limit.unwrap_or(usize::MAX));
+        let limit_ceiling = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling
+        } else {
+            self.ceiling
+        };
+        let credit_id = st.slot.inner.borrow().credit_id;
         let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
         let park_store_armed = PartHost::session_parking_armed(&self.step)
             || PartHost::semantic_anchors_armed(&self.step);
@@ -2729,9 +2778,16 @@ impl<E: PartHost> PooledSessions<E> {
             {
                 let entry = self.warm_idle.remove(exact_idx);
                 let hist = entry.exact_history.clone().expect("checked");
-                self.adopt_warm_entry(st, entry, adopt_target)?;
+                let need = exact_len
+                    .saturating_add(1)
+                    .max(INITIAL_CELLS)
+                    .min(limit_ceiling);
+                let target = adopt_target.map_or(Some(need), |t| Some(t.max(need)));
+                self.adopt_warm_entry(st, entry, target)?;
                 self.activate(&st.slot)?;
                 st.core.apply_restored_prefix(&hist);
+                let cid = st.slot.inner.borrow().credit_id;
+                self.advance_progressive_populated(cid, hist.len())?;
                 self.park_telemetry
                     .record_warm_device_hit(AnchorKind::PostDecode);
                 self.last_restore_semantic = true;
@@ -2766,8 +2822,14 @@ impl<E: PartHost> PooledSessions<E> {
                     let entry = self.warm_idle.remove(widx);
                     let entry_part_id = entry.part_id;
                     let entry_valid_prefix = Arc::clone(&entry.valid_prefix);
-                    self.adopt_warm_entry(st, entry, adopt_target)?;
+                    let need = sem_len
+                        .saturating_add(1)
+                        .max(INITIAL_CELLS)
+                        .min(limit_ceiling);
+                    let target = adopt_target.map_or(Some(need), |t| Some(t.max(need)));
+                    self.adopt_warm_entry(st, entry, target)?;
                     self.activate(&st.slot)?;
+                    let cid = st.slot.inner.borrow().credit_id;
                     self.materialize_resident_part(
                         entry_part_id,
                         &entry_valid_prefix,
@@ -2780,10 +2842,14 @@ impl<E: PartHost> PooledSessions<E> {
                         .restore_semantic_anchor(&mut st.core, prompt, limit)
                         .inspect_err(|_| {
                             let _ = self.park_telemetry.take_restore_skip_blocks();
+                        })
+                        .inspect_err(|_| {
+                            self.release_progressive_credit(cid);
                         })?;
                     let _ = self.park_telemetry.take_restore_skip_blocks();
                     if semantic_n > 0 {
                         st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
+                        self.advance_progressive_populated(cid, semantic_n)?;
                     } else {
                         self.reset(st)?;
                     }
@@ -2793,7 +2859,30 @@ impl<E: PartHost> PooledSessions<E> {
             }
         }
 
+        let legacy_len = if limit > 0 {
+            self.step
+                .prefix_store_match_len(prompt)
+                .max(self.step.disk_match_len(prompt))
+                .min(limit)
+        } else {
+            0
+        };
+        let best_anchor = (park_store_armed && limit > 0)
+            .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
+            .flatten();
+        let sem_len = if park_store_armed && limit > 0 {
+            best_anchor
+                .as_ref()
+                .map(|a| a.key.len())
+                .unwrap_or_else(|| self.step.peek_semantic_anchor_len(prompt, limit))
+        } else {
+            0
+        };
+
         if let Some(target) = pending_target {
+            if self.step.progressive_kv().is_some() {
+                self.ensure_progressive_lease_target(credit_id, target, prompt.len().min(target))?;
+            }
             self.resize(st, target)?;
             self.reset(st)?;
         } else if !self.single
@@ -2805,78 +2894,82 @@ impl<E: PartHost> PooledSessions<E> {
         {
             let needed = prompt
                 .len()
+                .max(sem_len)
+                .max(legacy_len)
                 .saturating_add(1)
                 .max(INITIAL_CELLS)
-                .min(self.ceiling);
+                .min(limit_ceiling);
+            if self.step.progressive_kv().is_some() {
+                self.ensure_progressive_lease_target(credit_id, needed, prompt.len().min(needed))?;
+            }
             self.resize(st, needed)?;
             self.reset(st)?;
         }
 
-        self.activate(&st.slot)?;
-        if park_store_armed {
-            let legacy_len = if limit > 0 {
-                self.step
-                    .prefix_store_match_len(prompt)
-                    .max(self.step.disk_match_len(prompt))
-                    .min(limit)
-            } else {
-                0
-            };
-            let best_anchor = (limit > 0)
-                .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
-                .flatten();
-            let sem_len = best_anchor
-                .as_ref()
-                .map(|a| a.key.len())
-                .unwrap_or_else(|| {
-                    if limit > 0 {
-                        self.step.peek_semantic_anchor_len(prompt, limit)
-                    } else {
-                        0
-                    }
-                });
-            if (sem_len > 0 && sem_len >= legacy_len)
-                || (legacy_len == 0 && PartHost::session_parking_armed(&self.step))
-            {
-                if let Some(owner_id) = best_anchor.as_ref().and_then(|a| a.vram_owner_slot) {
-                    self.materialize_owner_anywhere(owner_id)?;
-                    self.activate(&st.slot)?;
-                }
-                let semantic_n = self
-                    .step
-                    .restore_semantic_anchor(&mut st.core, prompt, limit)?;
-                if semantic_n > 0 {
-                    st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
-                }
-                if semantic_n > 0
-                    || (PartHost::session_parking_armed(&self.step)
-                        && !ExecutorOps::has_disk_tier(&self.step))
-                {
-                    self.last_restore_semantic = true;
-                    return Ok(semantic_n);
-                }
-            } else if sem_len == 0 {
-                let _ = self.step.restore_semantic_anchor(
-                    &mut st.core,
-                    &prompt[..1.min(prompt.len())],
-                    0,
-                );
+        if park_store_armed
+            && ((sem_len > 0 && sem_len >= legacy_len)
+                || (legacy_len == 0 && PartHost::session_parking_armed(&self.step)))
+        {
+            self.ensure_restore_capacity(st, sem_len, limit_ceiling)?;
+            self.activate(&st.slot)?;
+            if let Some(owner_id) = best_anchor.as_ref().and_then(|a| a.vram_owner_slot) {
+                self.materialize_owner_anywhere(owner_id)?;
+                self.activate(&st.slot)?;
             }
-            if legacy_len == 0
-                && !ExecutorOps::has_disk_tier(&self.step)
-                && ExecutorOps::prefix_report(&self.step).is_none()
+            let semantic_n = self
+                .step
+                .restore_semantic_anchor(&mut st.core, prompt, limit)
+                .inspect_err(|_| {
+                    self.release_progressive_credit(credit_id);
+                })?;
+            if semantic_n > 0 {
+                st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
+                self.advance_progressive_populated(credit_id, semantic_n)?;
+            }
+            if semantic_n > 0
+                || (PartHost::session_parking_armed(&self.step)
+                    && !ExecutorOps::has_disk_tier(&self.step))
             {
                 self.last_restore_semantic = true;
-                return Ok(0);
+                return Ok(semantic_n);
+            }
+        } else {
+            self.activate(&st.slot)?;
+            if park_store_armed {
+                if sem_len == 0 {
+                    let _ = self.step.restore_semantic_anchor(
+                        &mut st.core,
+                        &prompt[..1.min(prompt.len())],
+                        0,
+                    );
+                }
+                if legacy_len == 0
+                    && !ExecutorOps::has_disk_tier(&self.step)
+                    && ExecutorOps::prefix_report(&self.step).is_none()
+                {
+                    self.last_restore_semantic = true;
+                    return Ok(0);
+                }
             }
         }
+        if legacy_len > 0 {
+            self.ensure_restore_capacity(st, legacy_len, limit_ceiling)?;
+            self.activate(&st.slot)?;
+        }
         self.last_restore_semantic = false;
-        match tip_limit {
+        let restored = match tip_limit {
             Some(tip) => {
                 ExecutorOps::restore_prefix_under(&mut self.step, &mut st.core, prompt, tip)
             }
             None => ExecutorOps::restore_prefix(&mut self.step, &mut st.core, prompt),
         }
+        .inspect_err(|_| {
+            self.release_progressive_credit(credit_id);
+        })?;
+        if restored > 0 {
+            self.advance_progressive_populated(credit_id, restored)?;
+        }
+        Ok(restored)
     }
 
     fn new_session_inner(&mut self) -> Result<PooledSession<E::Part>> {
@@ -7822,5 +7915,78 @@ mod tests {
         assert_eq!(snap_end.active_cell_slack_sessions, 0);
         assert_eq!(snap_end.held_cell_slack_cells, 0);
         assert_eq!(engine.pool.free(), 32_768);
+    }
+
+    #[test]
+    fn honeycomb_anchor_restore_grows_progressive_kv_and_contracts_experts_before_write() {
+        let mut fake = fake_with_progressive_kv(131_072, false);
+        fake.parking_armed = true;
+        fake.anchoring_armed = true;
+        let anchor_24k: Vec<u32> = (0..24_000u32).map(|i| (i % 19) + 1).collect();
+        fake.anchors
+            .push((anchor_24k.clone(), AnchorKind::PostDecode));
+
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        assert_eq!(engine.pool.total(), 16_384);
+
+        // Even before `reset_for_request` knows the prompt exceeds 16K, restoring a 24K Honeycomb
+        // anchor transactionally triggers 16K -> 32K progressive KV growth (contracting experts
+        // BEFORE CellPool & Part growth) and leaves the resident part sized >= 24_001!
+        let mut prompt_24k = anchor_24k.clone();
+        prompt_24k.extend((0..64u32).map(|i| (i % 13) + 20));
+        let restored = ExecutorOps::restore_prefix(&mut engine, &mut s1, &prompt_24k)
+            .expect("restore 24K Honeycomb anchor");
+        assert_eq!(restored, 24_000);
+        assert_eq!(engine.pool.total(), 32_768);
+        assert!(
+            engine.step.running.cells >= 24_001,
+            "resident part must grow to cover restored Honeycomb anchor BEFORE write; got {}",
+            engine.step.running.cells
+        );
+        assert_eq!(engine.step.growth_log.last().map(|s| s.0), Some(32_768));
+        let snap1 = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(snap1.physical_tokens, 32_768);
+        assert_eq!(snap1.populated_tokens, 24_000);
+        // Settling s1's turn releases unused grow headroom credit, leaving 24_000 exact tokens.
+        ExecutorOps::boundary(&mut engine, &mut s1);
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .committed_turn_credits,
+            0
+        );
+
+        // Next: a 40K Honeycomb anchor (past 32K) triggers 32K -> 64K growth cleanly on s2
+        // (24_000 + 40_960 lease + 512 headroom = 65_472 <= 65_536).
+        let anchor_40k: Vec<u32> = (0..40_000u32).map(|i| (i % 23) + 3).collect();
+        engine
+            .step
+            .anchors
+            .push((anchor_40k.clone(), AnchorKind::PostDecode));
+        let mut s2 = engine.new_session().expect("s2");
+        let mut prompt_40k = anchor_40k.clone();
+        prompt_40k.extend((0..32u32).map(|i| (i % 11) + 30));
+        let restored2 = ExecutorOps::restore_prefix(&mut engine, &mut s2, &prompt_40k)
+            .expect("restore 40K Honeycomb anchor");
+        assert_eq!(restored2, 40_000);
+        assert_eq!(engine.pool.total(), 65_536);
+        assert!(engine.step.running.cells >= 40_001);
+        let snap2 = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(snap2.physical_tokens, 65_536);
+        assert_eq!(snap2.populated_tokens, 64_000);
+
+        // Dropping s1 + s2 releases all populated tokens and turn credits cleanly.
+        drop(s1);
+        drop(s2);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
+        );
     }
 }

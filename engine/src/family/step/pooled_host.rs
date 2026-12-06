@@ -28,7 +28,7 @@ use crate::{
         kv_disk::{
             AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
         },
-        mem::phase_residency::{KvGrowthStep, PhaseDecision, WorkloadTurn},
+        mem::phase_residency::{KvGrowthStep, PhaseDecision},
         pooled_sessions::{PartHost, PooledSession, PooledSessions},
         sampler::Sampler,
         session::{
@@ -166,6 +166,13 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
         None
     }
+    /// Opens a shared [`StepProgressiveKvCoordinator`] from process settings and this device's
+    /// canonical state descriptor + MoE residency geometry, when supported.
+    fn open_progressive_kv_from_env(
+        &self,
+    ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+        Ok(None)
+    }
     /// Contracts resident expert cache / whole layers before expanded KV cells commit.
     fn apply_progressive_kv_growth(&mut self, _step: &KvGrowthStep) -> Result<(), EngError> {
         Ok(())
@@ -274,55 +281,6 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
         l.entries > 0 || l.roots > 0
     }
 
-    /// Attaches a shared [`StepProgressiveKvCoordinator`] to this pooled host.
-    #[allow(
-        dead_code,
-        reason = "shared progressive KV attachment hook for incremental CUDA family adoption"
-    )]
-    pub(crate) fn with_progressive_kv(mut self, coord: StepProgressiveKvCoordinator) -> Self {
-        self.progressive_kv = Some(coord);
-        self
-    }
-
-    /// Read-only breakeven evaluation for `turn` when phase residency is attached.
-    #[allow(
-        dead_code,
-        reason = "shared phase residency query hook for PooledStepHost callers"
-    )]
-    pub(crate) fn evaluate_phase_turn(&self, turn: WorkloadTurn) -> Option<PhaseDecision> {
-        let free_vram = self
-            .stepper
-            .device()
-            .free_device_bytes()
-            .unwrap_or(u64::MAX);
-        PartHost::progressive_kv(self).and_then(|c| c.evaluate_turn(turn, free_vram))
-    }
-
-    /// Evaluates and applies a turn-boundary residency transition on the underlying device.
-    #[allow(
-        dead_code,
-        reason = "shared phase residency transition hook for PooledStepHost callers"
-    )]
-    pub(crate) fn step_phase_turn(
-        &mut self,
-        turn: WorkloadTurn,
-    ) -> Result<Option<PhaseDecision>, EngError> {
-        let free_vram = self
-            .stepper
-            .device()
-            .free_device_bytes()
-            .unwrap_or(u64::MAX);
-        let Some(dec) =
-            PartHost::progressive_kv_mut(self).and_then(|c| c.step_turn(turn, free_vram))
-        else {
-            return Ok(None);
-        };
-        if dec.switched {
-            self.stepper.device_mut().apply_phase_residency_mode(&dec)?;
-        }
-        Ok(Some(dec))
-    }
-
     fn require_healthy(&self, operation: &'static str, detail: &str) -> Result<(), EngError> {
         if self.stepper.is_failed() {
             return Err(EngError::Backend {
@@ -383,7 +341,7 @@ impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
         &mut self,
         _restore: Option<()>,
     ) -> Option<DiskParts<'_, StateFamily<'_, D::PrefixPath>>> {
-        let longest = self.stepper.device().ceiling_cells();
+        let longest = PartHost::trained_ceiling_cells(self);
         let disk = self.disk.as_mut()?;
         Some(DiskParts {
             disk,
@@ -818,13 +776,60 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     }
 
     fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
-        self.stepper.device_mut().apply_progressive_kv_growth(step)
+        let runtime_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let dev = self.stepper.device_mut();
+        let (_, reclaimable_bytes) = dev.moe_evict_reclaimable();
+        let free = dev.free_device_bytes().unwrap_or(u64::MAX);
+        if reclaimable_bytes > 0
+            && (free < step.added_kv_bytes.saturating_add(runtime_floor)
+                || step.cache_slots_reclaimed > 0
+                || step.whole_layers_demoted > 0)
+        {
+            let deficit = free
+                .checked_sub(step.added_kv_bytes.saturating_add(runtime_floor))
+                .map_or_else(
+                    || {
+                        step.added_kv_bytes
+                            .saturating_add(runtime_floor)
+                            .saturating_sub(free)
+                    },
+                    |_| step.added_kv_bytes,
+                );
+            let ((_, _), partial_err) = dev.reclaim_experts_for_demand(deficit, 0, true)?;
+            if let Some(err) = partial_err {
+                return Err(err);
+            }
+        }
+        dev.apply_progressive_kv_growth(step)
     }
 
     fn apply_phase_residency_mode(&mut self, decision: &PhaseDecision) -> Result<(), EngError> {
-        self.stepper
-            .device_mut()
-            .apply_phase_residency_mode(decision)
+        if !decision.switched {
+            return Ok(());
+        }
+        let runtime_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let dev = self.stepper.device_mut();
+        let free = dev.free_device_bytes().unwrap_or(0);
+        match decision.chosen_mode {
+            crate::family::mem::phase_residency::ResidencyMode::PrefillWholeLayer => {
+                if dev.has_evicted_experts() {
+                    let keep =
+                        runtime_floor.saturating_add(decision.transition_cost.temp_headroom_bytes);
+                    let slack = free.saturating_sub(keep);
+                    if slack > 0 {
+                        let _ = dev.restore_experts_on_slack(slack, true)?;
+                    }
+                }
+            }
+            crate::family::mem::phase_residency::ResidencyMode::DecodeAdaptiveCache => {
+                let (_, reclaimable_bytes) = dev.moe_evict_reclaimable();
+                if reclaimable_bytes > 0 && free < runtime_floor {
+                    let deficit = runtime_floor.saturating_sub(free);
+                    let _ = dev.reclaim_experts_for_demand(deficit, 0, false)?;
+                }
+            }
+        }
+        dev.apply_phase_residency_mode(decision)
     }
 
     fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
@@ -1160,6 +1165,18 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
     disk: Option<HostStoreDisk>,
     park: Option<SessionParkStore>,
 ) -> Result<BuiltPooledStep<D>, EngError> {
+    let progressive_kv = device.open_progressive_kv_from_env()?;
+    if let Some(ref coord) = progressive_kv {
+        eprintln!(
+            "{}: step_progressive_kv armed ({}=1, initial_physical={}, logical_max={}, kv_bytes={}, expert_budget={})",
+            D::LABEL,
+            crate::family::step::progressive_kv::ENV_STEP_PROGRESSIVE_KV,
+            coord.physical_tokens(),
+            coord.logical_max_tokens(),
+            coord.current_kv_bytes(),
+            coord.current_expert_budget_bytes(),
+        );
+    }
     let mut host = PooledStepHost {
         stepper: DeviceStepper::over(device),
         eos: Arc::from(eos),
@@ -1172,7 +1189,7 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
         park,
         prefix_tier: PrefixTier::default(),
         active_h2d: None,
-        progressive_kv: None,
+        progressive_kv,
     };
     if host.disk.is_some() {
         host.log_host_budget();

@@ -253,9 +253,12 @@ pub(crate) mod pooled_host;
     )
 )]
 pub(crate) mod prefill_geometry;
-#[allow(
-    dead_code,
-    reason = "host builds compile and test progressive KV arbitration; CUDA step families adopt hooks incrementally"
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "host builds compile and test progressive KV arbitration; CUDA step hosts open coordinators at serve startup"
+    )
 )]
 pub(crate) mod progressive_kv;
 #[cfg(any(
