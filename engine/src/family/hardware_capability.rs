@@ -9,12 +9,12 @@
 //!
 //! Provenance is each figure's `source` with its sampling instant. Uncertainty is
 //! `unknown_because` for a figure no owner reports and the capability state for an operation; a
-//! measured tolerance arrives with HX-6's measurements.
+//! measured tolerance arrives with the measurements that calibrate the operation.
 //!
 //! A named operation carries one of the five capability states. The list starts with the
 //! operations whose gates exist on main; a device's arithmetic, quantization and execution names
-//! follow its facts (HX-7's adapter), and the transfer characteristics of a link or a mount are
-//! measured by HX-6, the only writer of `Calibrated`.
+//! follow its facts (the device adapter), and the transfer characteristics of a link or a mount are
+//! measured by the calibration pass, the only writer of `Calibrated`.
 //!
 //! Driver, runtime and compiled-kernel compatibility stay `BuildIdentity`'s fields, which the
 //! profile already hashes.
@@ -75,26 +75,26 @@ impl<T> Observation<T> {
 }
 
 /// What is known about one named operation on this build and host. This record owns the
-/// vocabulary; HX-6 is the only writer of [`CapabilityState::Calibrated`].
+/// vocabulary; only the calibration pass writes [`CapabilityState::Calibrated`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CapabilityState {
     /// No owner says whether it exists here.
     Unknown,
     /// It exists in principle and cannot be had right now: no device, a switch off. Reserved:
-    /// nothing at this tip states it. HX-7's adapters write it once a probed device can
+    /// nothing at this tip states it. The device adapters write it once a probed device can
     /// establish it.
     #[allow(
         dead_code,
-        reason = "reserved for a probed device and for HX-7's adapters; nothing constructs it yet"
+        reason = "reserved for a probed device and for the device adapters; nothing constructs it yet"
     )]
     Unavailable,
     /// It exists and nobody has measured what it costs.
     Unmeasured,
     /// This build or this hardware does not have it.
     Unsupported,
-    /// Measured. HX-6 writes this state and nothing else does.
-    #[allow(dead_code, reason = "HX-6 is the only writer of the measured state")]
+    /// Measured. Only the calibration pass writes this state.
+    #[allow(dead_code, reason = "only the calibration pass writes it")]
     Calibrated,
 }
 
@@ -162,7 +162,7 @@ impl StaticCapability {
         not(test),
         allow(
             dead_code,
-            reason = "HX-7's adapters report a loaded executor's facts through this constructor"
+            reason = "the device adapters report a loaded executor's facts through this constructor"
         )
     )]
     pub(crate) fn from_hardware_facts(facts: &tuning::HardwareFacts) -> Self {
@@ -204,8 +204,8 @@ fn capabilities_of_this_build() -> Vec<Capability> {
         Capability::new(
             "interconnect:host_device_transfer",
             CapabilityState::Unknown,
-            "no device is probed at engine start; the link comes with the device and HX-6 measures \
-             its transfer",
+            "no device is probed at engine start; the link comes with the device and the \
+             calibration pass measures its transfer",
         ),
     ]
 }
@@ -215,7 +215,7 @@ fn capabilities_of_this_build() -> Vec<Capability> {
     not(test),
     allow(
         dead_code,
-        reason = "the constructor HX-7's adapters call is the one that reaches this"
+        reason = "the constructor the device adapters call is the one that reaches this"
     )
 )]
 fn device_ref_of(device: &tuning::DeviceFacts) -> DeviceRef {
@@ -236,7 +236,7 @@ fn device_ref_of(device: &tuning::DeviceFacts) -> DeviceRef {
 }
 
 /// One storage root: which filesystem holds it, the free bytes of that filesystem, and what is
-/// known about its I/O. The filesystem id is the identity HX-4's budgets group directories by.
+/// known about its I/O. The filesystem id is the identity the storage budgets group directories by.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct StorageMount {
     pub(crate) root: String,
@@ -265,13 +265,13 @@ impl StorageMount {
             io: Capability::new(
                 "io:random_read",
                 CapabilityState::Unmeasured,
-                "no transfer is measured at engine start; HX-6 measures it",
+                "no transfer is measured at engine start; the calibration pass measures it",
             ),
         }
     }
 }
 
-/// The roots an engine start knows without configuration; HX-4's discovery adds the configured
+/// The roots an engine start knows without configuration; the storage discovery adds the configured
 /// artifact, cache and scratch roots through the same constructor.
 fn storage_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -436,7 +436,8 @@ pub(crate) fn record() -> &'static CapabilityRecord {
 /// This process's execution profile as of now: the static part of the record and every refusal
 /// named so far, never an observation. The identity takes it when it is first asked for.
 /// shortcut: an identity already built keeps its digest, so a refusal named after that question
-/// is in the live list and in no emitted digest, upgrade when HX-6 makes an identity rebuildable.
+/// is in the live list and in no emitted digest, upgrade when the calibration pass makes an
+/// identity rebuildable.
 pub(crate) fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile {
     profile_of_record(build, record(), &recorded_refusals())
 }
