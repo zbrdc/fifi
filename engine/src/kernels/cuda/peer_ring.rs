@@ -534,6 +534,20 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn high_sequence_parity_keeps_aligned_alternating_slots() {
+        let layout = MailboxLayout::new(2, 2051).expect("odd wide layout");
+        for source in 0..2 {
+            let odd = layout.slot_offset(source, u32::MAX).expect("max seq");
+            let even = layout.slot_offset(source, u32::MAX - 1).expect("max-1 seq");
+            assert_ne!(odd, even);
+            assert_eq!(odd, layout.slot_offset(source, 1).expect("seq 1"));
+            assert_eq!(even, layout.slot_offset(source, 2).expect("seq 2"));
+            assert_eq!(odd % 16, 0);
+            assert_eq!(even % 16, 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1471,6 +1485,185 @@ mod device_tests {
                 0,
                 "card {card}: every chained exchange succeeded"
             );
+        }
+    }
+
+    #[test]
+    fn odd_tail_and_wraparound_exchanges_preserve_exact_parity() {
+        if !device_present("odd_tail_and_wraparound_exchanges_preserve_exact_parity") {
+            return;
+        }
+        const MAX_N: usize = 2051;
+        let (contexts, streams, ring) = two_context_ring(MAX_N);
+        let counts = [1usize, 2, 3, 4, 5, 7, 15, 17, 63, 2049, 2051];
+        let mut seq_calls = 0usize;
+        for &n in &counts {
+            let a: Vec<f32> = (0..n).map(|i| ((i % 29) as f32) * 0.25 - 3.5).collect();
+            let b: Vec<f32> = (0..n).map(|i| 11.0 - ((i % 17) as f32) * 0.5).collect();
+            let partials = [
+                upload_f32(&contexts[0], &streams[0], &a).expect("partial 0"),
+                upload_f32(&contexts[1], &streams[1], &b).expect("partial 1"),
+            ];
+            let outs = [
+                contexts[0].allocate(n * 4).expect("out 0"),
+                contexts[1].allocate(n * 4).expect("out 1"),
+            ];
+            let statuses = [
+                upload_f32(&contexts[0], &streams[0], &[0.0]).expect("status 0"),
+                upload_f32(&contexts[1], &streams[1], &[0.0]).expect("status 1"),
+            ];
+            for mode in [RingMode::F32, RingMode::F16] {
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &[whole(&partials[0]), whole(&partials[1])],
+                    &[whole(&outs[0]), whole(&outs[1])],
+                    &[whole(&statuses[0]), whole(&statuses[1])],
+                    n,
+                    mode,
+                )
+                .expect("odd-tail exchange");
+                seq_calls += 1;
+                for (card, stream) in streams.iter().enumerate() {
+                    stream.synchronize().expect("sync");
+                    assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+                    let got = download_f32(&outs[card], stream, n).expect("download");
+                    for (i, (&g, (&x, &y))) in got.iter().zip(a.iter().zip(&b)).enumerate() {
+                        assert_eq!(g, x + y, "mode {mode:?} count {n} card {card} idx {i}");
+                    }
+                }
+            }
+            let bcast_outs = [
+                contexts[0].allocate(n * 4).expect("bcast 0"),
+                contexts[1].allocate(n * 4).expect("bcast 1"),
+            ];
+            ring.broadcast(
+                &contexts,
+                &streams,
+                0,
+                whole(&partials[0]),
+                &[whole(&bcast_outs[0]), whole(&bcast_outs[1])],
+                &[whole(&statuses[0]), whole(&statuses[1])],
+                n,
+            )
+            .expect("odd-tail broadcast");
+            seq_calls += 1;
+            for (card, stream) in streams.iter().enumerate() {
+                stream.synchronize().expect("sync");
+                assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+                let got = download_f32(&bcast_outs[card], stream, n).expect("download");
+                assert_eq!(got, a, "broadcast count {n} card {card}");
+            }
+        }
+        assert!(seq_calls > 25, "must cycle slot parity across many rounds");
+        // Verify sequence exhaustion refuses without advancing and reset recovers.
+        ring.next_seq.set(u32::MAX);
+        let p0 = upload_f32(&contexts[0], &streams[0], &[1.0]).expect("p0");
+        let p1 = upload_f32(&contexts[1], &streams[1], &[2.0]).expect("p1");
+        let o0 = contexts[0].allocate(4).expect("o0");
+        let o1 = contexts[1].allocate(4).expect("o1");
+        let s0 = upload_f32(&contexts[0], &streams[0], &[0.0]).expect("s0");
+        let s1 = upload_f32(&contexts[1], &streams[1], &[0.0]).expect("s1");
+        assert!(
+            ring.exchange_sum(
+                &contexts,
+                &streams,
+                &[whole(&p0), whole(&p1)],
+                &[whole(&o0), whole(&o1)],
+                &[whole(&s0), whole(&s1)],
+                1,
+                RingMode::F32,
+            )
+            .is_err()
+        );
+        ring.reset(&contexts, &streams)
+            .expect("reset after exhaustion");
+        ring.exchange_sum(
+            &contexts,
+            &streams,
+            &[whole(&p0), whole(&p1)],
+            &[whole(&o0), whole(&o1)],
+            &[whole(&s0), whole(&s1)],
+            1,
+            RingMode::F32,
+        )
+        .expect("exchange after reset");
+        for (card, (stream, out)) in streams.iter().zip([&o0, &o1]).enumerate() {
+            stream.synchronize().expect("sync");
+            assert_eq!(status_of([&s0, &s1][card], stream).expect("status"), 0);
+            assert_eq!(download_f32(out, stream, 1).expect("out"), vec![3.0]);
+        }
+    }
+
+    #[test]
+    fn concurrent_independent_rings_exchange_without_interference() {
+        if !device_present("concurrent_independent_rings_exchange_without_interference") {
+            return;
+        }
+        const N: usize = 2051;
+        let (contexts_a, streams_a, ring_a) = two_context_ring(N);
+        let (contexts_b, streams_b, ring_b) = two_context_ring(N);
+        let a0: Vec<f32> = (0..N).map(|i| i as f32 * 0.5).collect();
+        let a1: Vec<f32> = (0..N).map(|i| 100.0 - i as f32 * 0.25).collect();
+        let b0: Vec<f32> = (0..N).map(|i| -(i as f32) * 0.125).collect();
+        let b1: Vec<f32> = (0..N).map(|i| (i % 19) as f32 + 1.5).collect();
+        let pa = [
+            upload_f32(&contexts_a[0], &streams_a[0], &a0).expect("pa0"),
+            upload_f32(&contexts_a[1], &streams_a[1], &a1).expect("pa1"),
+        ];
+        let pb = [
+            upload_f32(&contexts_b[0], &streams_b[0], &b0).expect("pb0"),
+            upload_f32(&contexts_b[1], &streams_b[1], &b1).expect("pb1"),
+        ];
+        let oa = [
+            contexts_a[0].allocate(N * 4).expect("oa0"),
+            contexts_a[1].allocate(N * 4).expect("oa1"),
+        ];
+        let ob = [
+            contexts_b[0].allocate(N * 4).expect("ob0"),
+            contexts_b[1].allocate(N * 4).expect("ob1"),
+        ];
+        let sa = [
+            upload_f32(&contexts_a[0], &streams_a[0], &[0.0]).expect("sa0"),
+            upload_f32(&contexts_a[1], &streams_a[1], &[0.0]).expect("sa1"),
+        ];
+        let sb = [
+            upload_f32(&contexts_b[0], &streams_b[0], &[0.0]).expect("sb0"),
+            upload_f32(&contexts_b[1], &streams_b[1], &[0.0]).expect("sb1"),
+        ];
+        ring_a
+            .exchange_sum(
+                &contexts_a,
+                &streams_a,
+                &[whole(&pa[0]), whole(&pa[1])],
+                &[whole(&oa[0]), whole(&oa[1])],
+                &[whole(&sa[0]), whole(&sa[1])],
+                N,
+                RingMode::F32,
+            )
+            .expect("ring_a");
+        ring_b
+            .exchange_sum(
+                &contexts_b,
+                &streams_b,
+                &[whole(&pb[0]), whole(&pb[1])],
+                &[whole(&ob[0]), whole(&ob[1])],
+                &[whole(&sb[0]), whole(&sb[1])],
+                N,
+                RingMode::F32,
+            )
+            .expect("ring_b");
+        for card in 0..2 {
+            streams_a[card].synchronize().expect("sync a");
+            streams_b[card].synchronize().expect("sync b");
+            assert_eq!(status_of(&sa[card], &streams_a[card]).expect("sa"), 0);
+            assert_eq!(status_of(&sb[card], &streams_b[card]).expect("sb"), 0);
+            let got_a = download_f32(&oa[card], &streams_a[card], N).expect("got_a");
+            let got_b = download_f32(&ob[card], &streams_b[card], N).expect("got_b");
+            for i in 0..N {
+                assert_eq!(got_a[i], a0[i] + a1[i], "ring_a card {card} idx {i}");
+                assert_eq!(got_b[i], b0[i] + b1[i], "ring_b card {card} idx {i}");
+            }
         }
     }
 }
