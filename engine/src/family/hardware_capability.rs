@@ -312,7 +312,8 @@ pub(crate) struct Observations {
     pub(crate) cpu_threads: Observation<u32>,
     pub(crate) host_memory_total: Observation<u64>,
     /// The available host memory. On Linux this is [`HostFacts::budget`]: `MemAvailable` clamped
-    /// by every enclosing cgroup's remaining bytes, before a plan's own reserve (which
+    /// by every enclosing cgroup's remaining bytes when the cgroup tree is verified, and bare
+    /// `MemAvailable` when it is not, in both cases before a plan's own reserve (which
     /// `host_memory_reserved` reports). Off Linux no owner measures available memory;
     /// [`HostFacts::from_unified`] fills that figure with the physical total, so there the
     /// observation is unknown.
@@ -528,17 +529,35 @@ mod tests {
         StaticCapability::of_this_process()
     }
 
-    /// One storage mount of a record's observations; `free` is `None` when no owner reports it.
-    fn mount(root: &str, id: u64, free: Option<u64>) -> StorageMount {
+    /// One change to a copy of the baseline observations.
+    type ObservationChange = fn(&mut Observations);
+
+    /// One storage mount of a record's observations; `None` is a figure no owner reports and
+    /// `at` is the sampling instant.
+    fn mount_with(
+        root: &str,
+        id: Option<u64>,
+        free: Option<u64>,
+        io: CapabilityState,
+        at: u64,
+    ) -> StorageMount {
         StorageMount {
             root: root.to_owned(),
-            filesystem_id: Observation::known(id, STAT, 1),
+            filesystem_id: id.map_or_else(
+                || Observation::unknown(STAT, "no filesystem id is readable for the path"),
+                |value| Observation::known(value, STAT, at),
+            ),
             free_bytes: free.map_or_else(
                 || Observation::unknown(STAT, "no owner reports the free bytes"),
-                |bytes| Observation::known(bytes, STAT, 1),
+                |bytes| Observation::known(bytes, STAT, at),
             ),
-            io: Capability::new("storage.io", CapabilityState::Unknown, ""),
+            io: Capability::new("storage.io", io, ""),
         }
+    }
+
+    /// A mount sampled at instant 1, the instant every baseline figure carries.
+    fn mount(root: &str, id: u64, free: Option<u64>) -> StorageMount {
+        mount_with(root, Some(id), free, CapabilityState::Unknown, 1)
     }
 
     /// The sorted keys of a serialized object.
@@ -636,21 +655,28 @@ mod tests {
             &[],
             PreparedTerms::default(),
         );
-        // Production's assembly, varied through its own inputs, one observation at a time: a
-        // figure sampled from any of them that reached the profile or the identity would change
-        // a digest here.
-        let changes: [(&str, fn(&mut Observations)); 20] = [
+        // Production's assembly, varied through its own inputs. Each variant changes one thing
+        // about one observation of the baseline: a figure's value, whether an owner reported it,
+        // its sampling instant, or one part of a storage mount. A sampled figure that reached
+        // the profile or the identity would change a digest here.
+        let changes: [(&str, ObservationChange); 28] = [
             ("cpu_threads", |o| {
                 o.cpu_threads = Observation::known(2, THREADS, 1)
             }),
             ("cpu_threads unknown", |o| {
                 o.cpu_threads = Observation::unknown(THREADS, "no owner")
             }),
+            ("cpu_threads sampling instant", |o| {
+                o.cpu_threads = Observation::known(8, THREADS, 2)
+            }),
             ("host_memory_total", |o| {
                 o.host_memory_total = Observation::known(1 << 41, HOST, 1)
             }),
             ("host_memory_total unknown", |o| {
                 o.host_memory_total = Observation::unknown(HOST, "no owner")
+            }),
+            ("host_memory_total sampling instant", |o| {
+                o.host_memory_total = Observation::known(1 << 40, HOST, 2)
             }),
             ("host_memory_available", |o| {
                 o.host_memory_available = Observation::known(2 << 30, HOST, 1)
@@ -694,12 +720,46 @@ mod tests {
             ("residency unknown", |o| {
                 o.residency = Observation::unknown("ResidencyManager", "no owner")
             }),
-            ("storage", |o| {
-                o.storage = vec![mount("/variant", 22, Some(2 << 40))]
+            ("storage root", |o| {
+                o.storage = vec![mount("/variant", 11, Some(1 << 40))]
             }),
-            ("storage unknown", |o| {
-                o.storage = vec![mount("/variant", 22, None)]
+            ("storage filesystem id", |o| {
+                o.storage = vec![mount("/baseline", 22, Some(1 << 40))]
             }),
+            ("storage filesystem id unknown", |o| {
+                o.storage = vec![mount_with(
+                    "/baseline",
+                    None,
+                    Some(1 << 40),
+                    CapabilityState::Unknown,
+                    1,
+                )]
+            }),
+            ("storage free bytes", |o| {
+                o.storage = vec![mount("/baseline", 11, Some(2 << 40))]
+            }),
+            ("storage free bytes unknown", |o| {
+                o.storage = vec![mount("/baseline", 11, None)]
+            }),
+            ("storage io state", |o| {
+                o.storage = vec![mount_with(
+                    "/baseline",
+                    Some(11),
+                    Some(1 << 40),
+                    CapabilityState::Unmeasured,
+                    1,
+                )]
+            }),
+            ("storage sampling instant", |o| {
+                o.storage = vec![mount_with(
+                    "/baseline",
+                    Some(11),
+                    Some(1 << 40),
+                    CapabilityState::Unknown,
+                    2,
+                )]
+            }),
+            ("storage mount count", |o| o.storage.push(o.storage[0].clone())),
         ];
         let mut busy = baseline.clone();
         for (name, change) in changes {
