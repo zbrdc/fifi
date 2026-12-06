@@ -1192,6 +1192,13 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
     );
     write_u64(
         out,
+        "fifi_moe_evict_pcie_link_available",
+        "Whether the physical PCIe link can be identified and read (1) or is unavailable (0).",
+        "gauge",
+        |e| u64::from(e.pcie_link.is_some()),
+    );
+    write_u64(
+        out,
         "fifi_moe_evict_bandwidth_calibrated",
         "1 when effective expert transfer bandwidth reflects measured DMA timings; 0 when prior-only.",
         "gauge",
@@ -2595,7 +2602,7 @@ mod tests {
             mailbox_decode_misses_total: 3,
             ..Default::default()
         });
-        render_moe_evict_metrics(&mut out, &[row]);
+        render_moe_evict_metrics(&mut out, std::slice::from_ref(&row));
         for expected in [
             "fifi_moe_evict_enabled{engine=\"e1\",model=\"qwen36\"} 1",
             "fifi_moe_evict_evicted_experts{engine=\"e1\",model=\"qwen36\"} 512",
@@ -2603,6 +2610,7 @@ mod tests {
             "fifi_moe_evict_projected_decode_reload_us_per_tok{engine=\"e1\",model=\"qwen36\"} 14.5000",
             "fifi_moe_evict_observed_pcie_gb_s{engine=\"e1\",model=\"qwen36\"} 15.2500",
             "fifi_moe_evict_prior_pcie_gb_s{engine=\"e1\",model=\"qwen36\"} 22.4000",
+            "fifi_moe_evict_pcie_link_available{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_moe_evict_bandwidth_calibrated{engine=\"e1\",model=\"qwen36\"} 1",
             "fifi_moe_evict_bandwidth_samples{engine=\"e1\",model=\"qwen36\"} 12",
             "fifi_moe_evict_swaps_committed_total{engine=\"e1\",model=\"qwen36\"} 7",
@@ -2612,5 +2620,16 @@ mod tests {
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }
+
+        row.snapshot.moe_evict.as_mut().unwrap().pcie_link =
+            Some(crate::family::mem::resource_cost::PcieLinkState {
+                generation: 3,
+                width: 4,
+            });
+        out.clear();
+        render_moe_evict_metrics(&mut out, &[row]);
+        assert!(
+            out.contains("fifi_moe_evict_pcie_link_available{engine=\"e1\",model=\"qwen36\"} 1")
+        );
     }
 }

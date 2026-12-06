@@ -3071,9 +3071,7 @@ impl GgufCuda {
                     ResidencyMode::DecodeAdaptiveCache,
                 )
                 .with_hardware(hardware);
-                if let Some(link) = initial_pcie {
-                    ctrl.observe_pcie_link(link);
-                }
+                ctrl.observe_pcie_link(initial_pcie);
                 eprintln!(
                     "Inkling Arm J phase residency armed {}",
                     serde_json::json!({

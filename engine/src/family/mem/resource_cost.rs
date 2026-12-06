@@ -894,14 +894,13 @@ impl ResourceCostEstimator {
         self
     }
 
-    /// Observes the active negotiated PCIe link state. If the link generation or width changed
-    /// since the previous observation, invalidates stale PCIe H2D/D2H transfer calibration buckets
-    /// (preserving NVMe calibration) and returns `true`.
-    pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+    /// Observes the negotiated PCIe link or its absence. A change or loss of an observed link
+    /// invalidates PCIe H2D/D2H calibration, preserves NVMe calibration, and returns `true`.
+    pub(crate) fn observe_pcie_link(&mut self, link: Option<PcieLinkState>) -> bool {
         if self.hardware != HardwareClass::DiscreteCuda {
             return false;
         }
-        let changed = self.observed_pcie_link.is_some_and(|prev| prev != link);
+        let changed = self.observed_pcie_link.is_some() && self.observed_pcie_link != link;
         if changed {
             self.channels.retain(|scope, _| {
                 !matches!(
@@ -916,7 +915,7 @@ impl ResourceCostEstimator {
                 )
             });
         }
-        self.observed_pcie_link = Some(link);
+        self.observed_pcie_link = link;
         changed
     }
 
@@ -2061,10 +2060,10 @@ mod tests {
     #[test]
     fn pcie_link_change_invalidates_pcie_calibration_only() {
         let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
-        assert!(!est.observe_pcie_link(PcieLinkState {
+        assert!(!est.observe_pcie_link(Some(PcieLinkState {
             generation: 1,
             width: 8
-        }));
+        })));
         est.record_transfer(
             TransferChannel::HostToDevicePcie,
             1 << 30,
@@ -2080,10 +2079,10 @@ mod tests {
             10.0,
         );
         // Same link must not invalidate calibration.
-        assert!(!est.observe_pcie_link(PcieLinkState {
+        assert!(!est.observe_pcie_link(Some(PcieLinkState {
             generation: 1,
             width: 8
-        }));
+        })));
         let (_, _, h2d_before, _) = est.estimate_transfer_ms(
             TransferChannel::HostToDevicePcie,
             1 << 30,
@@ -2093,10 +2092,10 @@ mod tests {
         assert_eq!(h2d_before.sample_count, 1);
 
         // Negotiated link upshifts Gen 1 -> Gen 4: PCIe calibration clears, NVMe stays intact.
-        assert!(est.observe_pcie_link(PcieLinkState {
+        assert!(est.observe_pcie_link(Some(PcieLinkState {
             generation: 4,
             width: 8
-        }));
+        })));
         let (_, _, h2d_after, _) = est.estimate_transfer_ms(
             TransferChannel::HostToDevicePcie,
             1 << 30,
@@ -2111,6 +2110,32 @@ mod tests {
         );
         assert_eq!(h2d_after.sample_count, 0);
         assert_eq!(nvme_after.sample_count, 1);
+
+        est.record_transfer(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            80.0,
+            ContentionState::Idle,
+            16.0,
+        );
+        assert!(est.observe_pcie_link(None));
+        assert!(!est.observe_pcie_link(None));
+        let (_, _, confidence, _, provenance) = est.estimate_transfer_with_provenance(
+            TransferChannel::HostToDevicePcie,
+            1 << 30,
+            ContentionState::Idle,
+            17.0,
+        );
+        assert_eq!(confidence.sample_count, 0);
+        assert_eq!(provenance.pcie_link, None);
+        assert_eq!(provenance.source, TransferSource::HardwareClassPrior);
+        let (_, _, nvme_without_link, _) = est.estimate_transfer_ms(
+            TransferChannel::NvmeRead,
+            1 << 30,
+            ContentionState::Idle,
+            17.0,
+        );
+        assert_eq!(nvme_without_link.sample_count, 1);
     }
 
     #[test]
@@ -2195,10 +2220,10 @@ mod tests {
         // uncalibrated estimates must reflect the observed device topology rather than generic
         // DiscreteCuda class constants.
         let mut est = ResourceCostEstimator::new(HardwareClass::DiscreteCuda);
-        assert!(!est.observe_pcie_link(PcieLinkState {
+        assert!(!est.observe_pcie_link(Some(PcieLinkState {
             generation: 1,
             width: 8,
-        }));
+        })));
         let (slow_exp_ms, slow_cons_ms, slow_conf, _, slow_prov) = est
             .estimate_transfer_with_provenance(
                 TransferChannel::HostToDevicePcie,
@@ -2240,10 +2265,10 @@ mod tests {
         );
         assert_eq!(mid_conf.sample_count, 1);
         assert_eq!(mid_prov.source, TransferSource::MeasuredExact);
-        assert!(est.observe_pcie_link(PcieLinkState {
+        assert!(est.observe_pcie_link(Some(PcieLinkState {
             generation: 4,
             width: 8,
-        }));
+        })));
         let (fast_exp_ms, _, fast_conf, _, fast_prov) = est.estimate_transfer_with_provenance(
             TransferChannel::HostToDevicePcie,
             1 << 30,
@@ -2285,10 +2310,10 @@ mod tests {
         // IntegratedCuda ignores PCIe link overrides and zero-byte checks report DirectOrZeroCost
         // with no PCIe link attribution.
         let mut int_mut = ResourceCostEstimator::new(HardwareClass::IntegratedCuda);
-        assert!(!int_mut.observe_pcie_link(PcieLinkState {
+        assert!(!int_mut.observe_pcie_link(Some(PcieLinkState {
             generation: 4,
             width: 16,
-        }));
+        })));
         assert_eq!(int_mut.observed_pcie_link(), None);
         let (_, _, _, _, zero_prov) = est.estimate_transfer_with_provenance(
             TransferChannel::HostToDevicePcie,
