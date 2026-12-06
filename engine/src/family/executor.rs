@@ -3211,6 +3211,80 @@ mod tests {
     /// receipt carries are the ones of the arm that runs, not a silent drop at the wrapper.
     #[test]
     fn the_plain_or_spec_wrapper_answers_with_the_positions_of_the_arm_that_runs() {
+        // The same local backend the neighbouring wrapper test uses, owned by this test so the
+        // test reads on its own.
+        use super::{EitherExecutor, SpeculativeDecode};
+        use crate::family::speculate::driver::{RepeatDrafter, Speculator};
+        use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
+
+        struct CyclicBackend {
+            fed: Vec<u32>,
+        }
+
+        impl CyclicBackend {
+            fn logits_for(&self, seq: &[u32]) -> Vec<f32> {
+                let last = seq.last().copied().unwrap_or(0) as usize;
+                let mut row = vec![-5.0f32; 4];
+                row[(last + 1) % 4] = 8.0;
+                row
+            }
+        }
+
+        impl StepVerifyBackend for CyclicBackend {
+            const OPERATION: &'static str = "cyclic_test";
+
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.fed.truncate(pos);
+                self.fed.extend_from_slice(tokens);
+                Ok(())
+            }
+
+            fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                self.fed.truncate(pos);
+                self.fed.push(token);
+                Ok(self.logits_for(&self.fed))
+            }
+
+            fn verify_rows_logits(
+                &mut self,
+                tokens: &[u32],
+                pos: usize,
+            ) -> Result<Vec<Vec<f32>>, EngError> {
+                self.fed.truncate(pos);
+                let mut out = Vec::with_capacity(tokens.len());
+                for &t in tokens {
+                    self.fed.push(t);
+                    out.push(self.logits_for(&self.fed));
+                }
+                Ok(out)
+            }
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.fed.truncate(kept.rows);
+                Ok(())
+            }
+        }
         let prompt = [0u32, 1, 2, 3, 0, 1, 2];
         let mut plain = EitherExecutor::Plain(SerialDecode::new(
             StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
