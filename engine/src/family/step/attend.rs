@@ -597,6 +597,200 @@ impl<'a, D: Device> Attend<'a, D> {
     }
 }
 
+/// Environment variable arming opt-in Walsh-Hadamard KV rotation on shared [`LoopStep`]
+/// (default-off until numerical quality and performance gates pass; set to `none`/`0`/`off`
+/// for explicit rollback).
+pub(crate) const KV_HADAMARD_VAR: &str = "FIFI_KV_HADAMARD";
+
+/// Admits an already-parsed [`KvTransformMeta`] against the resolved step geometry and modes,
+/// failing closed whenever unsupported.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit scalar geometry and feature admission guard"
+)]
+pub(crate) fn admit_step_kv_transform(
+    tx: crate::family::kv_format::KvTransformMeta,
+    q8_kv: bool,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
+    use crate::family::kv_format::KvFormat;
+
+    if tx.is_none() {
+        return Ok(tx);
+    }
+    let fmt = if q8_kv {
+        KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        }
+    } else {
+        KvFormat::F16
+    };
+    tx.validate_for_formats(fmt, Some(fmt), head_dim as u64)?;
+    if !q8_kv {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} requires Int8G32 KV cache (got F16)",
+            tx.tag()
+        )));
+    }
+    if !tx.uses_fused_kv8() {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} is not supported on shared LoopStep (requires fused native Int8 Hadamard such as q8_dh256)",
+            tx.tag()
+        )));
+    }
+    if has_indexer {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} does not support sparse indexer-scored attention visits",
+            tx.tag()
+        )));
+    }
+    if !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} requires GQA group 4 or 8 and head_dim 256 (got heads={heads}, kv_heads={kv_heads}, head_dim={head_dim})",
+            tx.tag()
+        )));
+    }
+    if dormant_on {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} cannot be combined with dormant KV recall on shared LoopStep",
+            tx.tag()
+        )));
+    }
+    Ok(tx)
+}
+
+/// Resolves and admits an explicit or default KV transform string on a step executor.
+/// Fails closed if an explicitly requested transform is invalid or unsupported on the resolved
+/// `(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)` execution path.
+pub(crate) fn resolve_step_kv_transform(
+    raw: Option<&str>,
+    q8_kv: bool,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
+    use crate::family::kv_format::KvTransformMeta;
+
+    let tx = match raw {
+        None => KvTransformMeta::NONE,
+        Some(text) => KvTransformMeta::parse(text)?,
+    };
+    admit_step_kv_transform(
+        tx,
+        q8_kv,
+        heads,
+        kv_heads,
+        head_dim,
+        has_indexer,
+        dormant_on,
+    )
+}
+
+/// Reads [`KV_HADAMARD_VAR`] and applies [`resolve_step_kv_transform`] against the resolved step
+/// geometry and feature modes.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep::open_model_with_config")
+)]
+pub(crate) fn step_kv_transform_from_env(
+    q8_kv: bool,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
+    let raw = match std::env::var(KV_HADAMARD_VAR) {
+        Ok(val) => Some(val),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(EngError::BadRequest(format!(
+                "{KV_HADAMARD_VAR} is not valid UTF-8"
+            )));
+        }
+    };
+    resolve_step_kv_transform(
+        raw.as_deref(),
+        q8_kv,
+        heads,
+        kv_heads,
+        head_dim,
+        has_indexer,
+        dormant_on,
+    )
+}
+
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep::open_model_with_config")
+)]
+pub(crate) fn resolve_step_kv_transform_for_open(
+    explicit: Option<crate::family::kv_format::KvTransformMeta>,
+    q8_kv: bool,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
+    match explicit {
+        Some(tx) => admit_step_kv_transform(
+            tx,
+            q8_kv,
+            heads,
+            kv_heads,
+            head_dim,
+            has_indexer,
+            dormant_on,
+        ),
+        None => {
+            step_kv_transform_from_env(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)
+        }
+    }
+}
+
+/// Formats the canonical numerical recipe path string for shared `LoopStep` instances, preserving
+/// existing untransformed text bit-for-bit when `kv_transform.is_none()`.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep::numeric_path")
+)]
+pub(crate) fn format_step_numeric_path(
+    q8_kv: bool,
+    dq: bool,
+    exact_chunks: bool,
+    piece_rows: usize,
+    routing_desc: &dyn std::fmt::Debug,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
+) -> String {
+    let tx_suffix = kv_transform
+        .canonical_tag()
+        .map(|tag| format!("; kv_transform {tag}"))
+        .unwrap_or_default();
+    format!(
+        "kv {}; decode projections {}; chunk projections {}; prefill rows {}; routing {routing_desc:?}{tx_suffix}",
+        if q8_kv { "int8-g32" } else { "f16" },
+        if dq {
+            "f32 decode matvec"
+        } else {
+            "q8_1 matvec"
+        },
+        if exact_chunks {
+            "dequantizing gemm"
+        } else {
+            "mmq"
+        },
+        piece_rows,
+    )
+}
+
 /// Scratch and plane layout for `Int8G32` attention visits: post-rope f32 `k_rows`
 /// and `v_rows` (`[m][kv_heads][head_dim]`) plus the byte offset of the fp16 scale sub-plane
 /// inside each `Cache` buffer (`codes` at `0..`, `scales` at `scales_offset..`).
@@ -604,6 +798,7 @@ pub(crate) struct Q8Attend<'a, D: Device = DefaultDevice> {
     pub(crate) k_rows: &'a D::Buffer,
     pub(crate) v_rows: &'a D::Buffer,
     pub(crate) scales_offset: usize,
+    pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
     #[cfg(feature = "native-cuda")]
     pub(crate) dormant: Option<(&'a super::dormant_exec::StepDormantExecutor, usize)>,
 }
@@ -1434,6 +1629,7 @@ mod tests {
                         k_rows: &self.k_rows,
                         v_rows: &self.v_rows,
                         scales_offset: plane_scales_offset(CACHE_ROWS, HKV, HD),
+                        kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
                         dormant: None,
                     }),
                 }
@@ -2153,5 +2349,59 @@ mod tests {
                 "a one-block budget must not reproduce the read over three blocks"
             );
         }
+    }
+
+    #[test]
+    fn shared_step_kv_transform_resolution_fails_closed_when_unsupported() {
+        use crate::family::kv_format::KvTransformMeta;
+
+        // Default off when unset or explicitly disabled.
+        assert_eq!(
+            resolve_step_kv_transform(None, true, 16, 2, 256, false, false).unwrap(),
+            KvTransformMeta::NONE
+        );
+        assert_eq!(
+            resolve_step_kv_transform(Some("0"), false, 16, 2, 256, true, true).unwrap(),
+            KvTransformMeta::NONE
+        );
+
+        // Positive admission for fused Int8G32 D*H_256.
+        assert_eq!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, false, false).unwrap(),
+            KvTransformMeta::QWEN36_Q8_DH256
+        );
+        assert_eq!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, 8, 2, 256, false, false).unwrap(),
+            KvTransformMeta::QWEN36_Q8_DH256
+        );
+
+        // Reject F16, unsupported sub-byte research carriers, dormant recall, sparse indexers,
+        // mismatched geometry, and unknown values fail-closed.
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), false, 16, 2, 256, false, false).is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q4_sym_dh256"), true, 16, 2, 256, false, false)
+                .is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh128"), true, 16, 2, 256, false, false).is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 128, false, false).is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, 12, 2, 256, false, false).is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, true, false).is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, false, true).is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("invalid_mode"), true, 16, 2, 256, false, false)
+                .is_err()
+        );
     }
 }

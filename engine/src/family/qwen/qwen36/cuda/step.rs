@@ -71,7 +71,10 @@ use super::{
         Decision, FailureAction, action_for, bad_token_error, decide, entered_after_failed_sync,
     },
 };
-use crate::family::decode_step::state_layout::StateLayout;
+use crate::family::decode_step::{
+    hadamard::set_specialist_kv_transform, state_layout::StateLayout,
+};
+use crate::family::kv_format::KvTransformMeta;
 use crate::family::state_words::Word;
 use crate::{
     EngError,
@@ -382,7 +385,7 @@ pub(crate) struct QwenResidentStep<'a> {
     /// and the cap is set, and only for a session whose pre-arena verdict passes (`needs_arena`).
     /// Declared BEFORE the state: the arena drops before the state's buffers by drop order.
     prefill: Option<PrefillArena>,
-    state: ResidentState,
+    pub(super) state: ResidentState,
     word: PinnedWord,
     event: DeviceEvent,
     stream: DeviceStream,
@@ -874,11 +877,17 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    pub(super) fn set_kv_transform(
-        &mut self,
-        tx: crate::family::kv_format::KvTransform,
-    ) -> Result<(), EngError> {
-        self.state.set_kv_transform(tx)
+    pub(super) fn set_kv_transform(&mut self, tx: KvTransformMeta) -> Result<(), EngError> {
+        let a = &self.res.dims.shape.attn;
+        set_specialist_kv_transform(
+            &mut self.state,
+            self.disk.is_some(),
+            self.park.as_mut(),
+            a.rotary_dim,
+            a.theta,
+            &self.prefix_identity,
+            tx,
+        )
     }
 
     /// Admits the session's prefill arena: the two guards first (before the first token, at most

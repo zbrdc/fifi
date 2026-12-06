@@ -515,6 +515,7 @@ impl Model for LoopStep<'_> {
                     k_rows,
                     v_rows,
                     scales_offset,
+                    kv_transform: self.kv_transform,
                     dormant: self.dormant.as_deref().map(|exec| (exec, p0)),
                 }),
         };

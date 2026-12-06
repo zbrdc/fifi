@@ -93,8 +93,8 @@ fn kv_quality_leg() {
         other => panic!("KVQ_KV is f16|q8, not {other}"),
     };
     let kv_transform = match std::env::var("KVQ_HADAMARD") {
-        Ok(raw) => crate::family::kv_format::KvTransform::parse(&raw).expect("KVQ_HADAMARD"),
-        Err(std::env::VarError::NotPresent) => crate::family::kv_format::KvTransform::None,
+        Ok(raw) => crate::family::kv_format::KvTransformMeta::parse(&raw).expect("KVQ_HADAMARD"),
+        Err(std::env::VarError::NotPresent) => crate::family::kv_format::KvTransformMeta::NONE,
         Err(std::env::VarError::NotUnicode(_)) => panic!("KVQ_HADAMARD is not valid UTF-8"),
     };
     let run = Run::from_env().expect("run");
@@ -123,8 +123,9 @@ fn kv_quality_leg() {
     let layout_kind = weights.layout().expect("layout kind");
     let free_after_load = projector.memory_info().expect("memory").free;
     println!(
-        "kvq kv={:?} hadamard={:?} free after load {free_after_load}",
-        kv, kv_transform
+        "kvq kv={:?} hadamard={} free after load {free_after_load}",
+        kv,
+        kv_transform.tag()
     );
     let options = StepOptions {
         kv_mode: kv,
@@ -140,7 +141,7 @@ fn kv_quality_leg() {
         let mut step =
             QwenResidentStep::new(projector.context(), &res, &weights, &options, rules())
                 .expect("step");
-        if kv_transform != crate::family::kv_format::KvTransform::None {
+        if !kv_transform.is_none() {
             step.set_kv_transform(kv_transform)
                 .expect("set_kv_transform");
         }

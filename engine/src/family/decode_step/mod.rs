@@ -35,7 +35,7 @@ pub(crate) enum ChunkVerdict {
 pub(crate) mod arena_state;
 pub(crate) mod draw;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(crate) mod hadamard;
+pub(in crate::family) mod hadamard;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,

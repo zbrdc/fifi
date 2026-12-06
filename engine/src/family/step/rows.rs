@@ -2382,49 +2382,77 @@ impl Device for Cuda {
                             inv_freq,
                         },
                     )?;
-                    io.ctx.kv8_append(
-                        io.stream,
-                        Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
-                        Kv8Data {
-                            k: k_rows,
-                            v: v_rows,
-                            k_codes,
-                            k_scales,
-                            v_codes,
-                            v_scales,
-                        },
-                        pos,
-                        status,
-                    )?;
+                    let tx = q8_cfg.kv_transform;
+                    if tx.is_none() {
+                        io.ctx.kv8_append(
+                            io.stream,
+                            Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
+                            Kv8Data {
+                                k: k_rows,
+                                v: v_rows,
+                                k_codes,
+                                k_scales,
+                                v_codes,
+                                v_scales,
+                            },
+                            pos,
+                            status,
+                        )?;
+                    } else if tx.uses_fused_kv8() {
+                        io.ctx.kv8_append_hadamard(
+                            io.stream,
+                            Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
+                            Kv8Data {
+                                k: k_rows,
+                                v: v_rows,
+                                k_codes,
+                                k_scales,
+                                v_codes,
+                                v_scales,
+                            },
+                            pos,
+                            status,
+                            tx.layer_seed(cache.slot),
+                        )?;
+                    } else {
+                        return Err(EngError::BadRequest(format!(
+                            "loop step decode does not support KV transform {}",
+                            tx.tag()
+                        )));
+                    }
                     let split = AttnSplit {
                         max_splits: dims.row_splits,
                         min_keys: AttnSplit::Q8.min_keys,
                     };
-                    return io.ctx.attn_decode_q8(
-                        io.stream,
-                        AttnDecodeQ8Call {
-                            shape: AttnQ8Shape {
-                                m: n,
-                                n_head: hq,
-                                n_kv_head: hkv,
-                                head_dim: hd,
-                                cells: cache_rows,
-                                ld,
-                            },
-                            span: CudaAttnSpan::FULL,
-                            split,
-                            scale: dims.scale,
-                            q: query,
-                            proj: Some(proj),
-                            k_codes,
-                            k_scales,
-                            v_codes,
-                            v_scales,
-                            kv_len,
-                            part: part
-                                .range(0, attn_q8_part_bytes_for(n, hq, hd, dims.row_splits)?)?,
-                            out: attended,
+                    let call = AttnDecodeQ8Call {
+                        shape: AttnQ8Shape {
+                            m: n,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            cells: cache_rows,
+                            ld,
                         },
+                        span: CudaAttnSpan::FULL,
+                        split,
+                        scale: dims.scale,
+                        q: query,
+                        proj: Some(proj),
+                        k_codes,
+                        k_scales,
+                        v_codes,
+                        v_scales,
+                        kv_len,
+                        part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, dims.row_splits)?)?,
+                        out: attended,
+                    };
+                    if tx.is_none() {
+                        return io.ctx.attn_decode_q8(io.stream, call);
+                    }
+                    return io.ctx.attn_decode_q8_hadamard(
+                        io.stream,
+                        call,
+                        tx.layer_seed(cache.slot),
                     );
                 }
                 let (k_cache, v_cache) = (
@@ -2552,19 +2580,45 @@ impl Device for Cuda {
                                 inv_freq,
                             },
                         )?;
-                        io.ctx.kv8_chunk(
-                            io.stream,
-                            Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
-                            Kv8Data {
-                                k: k_rows,
-                                v: v_rows,
-                                k_codes,
-                                k_scales,
-                                v_codes,
-                                v_scales,
-                            },
-                            p0,
-                        )?;
+                        let tx = q8_cfg.kv_transform;
+                        if tx.is_none() {
+                            io.ctx.kv8_chunk(
+                                io.stream,
+                                Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
+                                Kv8Data {
+                                    k: k_rows,
+                                    v: v_rows,
+                                    k_codes,
+                                    k_scales,
+                                    v_codes,
+                                    v_scales,
+                                },
+                                p0,
+                            )?;
+                        } else if tx.uses_fused_kv8() {
+                            crate::family::decode_step::hadamard::rotate_q_rows(
+                                io.ctx, io.stream, tx, cache.slot, n, hq, hd, query,
+                            )?;
+                            io.ctx.kv8_chunk_hadamard(
+                                io.stream,
+                                Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
+                                Kv8Data {
+                                    k: k_rows,
+                                    v: v_rows,
+                                    k_codes,
+                                    k_scales,
+                                    v_codes,
+                                    v_scales,
+                                },
+                                p0,
+                                tx.layer_seed(cache.slot),
+                            )?;
+                        } else {
+                            return Err(EngError::BadRequest(format!(
+                                "loop step prefill does not support KV transform {}",
+                                tx.tag()
+                            )));
+                        }
                         if let Some((exec, _)) = q8_cfg.dormant {
                             exec.sketch_chunk(io.ctx, io.stream, cache.slot, k_rows, p0, n)?;
                         }
@@ -2611,6 +2665,15 @@ impl Device for Cuda {
                         (AttnKvStorage::F16, None, k_cache, v_cache)
                     }
                 };
+                let chunk_tx = q8.map_or(crate::family::kv_format::KvTransformMeta::NONE, |q| {
+                    q.kv_transform
+                });
+                if !chunk_tx.is_none() && (q8.is_none() || !chunk_tx.uses_fused_kv8()) {
+                    return Err(EngError::BadRequest(format!(
+                        "loop step chunk attention does not support KV transform {}",
+                        chunk_tx.tag()
+                    )));
+                }
                 let plan = cpf_attn_launch_plan(
                     CpfAttnGeometry {
                         m: n,
@@ -2644,7 +2707,7 @@ impl Device for Cuda {
                         q_tile: CPF_ATTN_Q_TILE,
                         scale: dims.scale,
                         q: query,
-                        proj: Some(proj),
+                        proj: (!chunk_tx.uses_hadamard()).then_some(proj),
                         sinks: None,
                         k_cache,
                         v_cache,
@@ -2652,6 +2715,9 @@ impl Device for Cuda {
                         out: attended,
                         status: None,
                     },
+                )?;
+                crate::family::decode_step::hadamard::finish_attn_out(
+                    io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
                 )
             }
         }

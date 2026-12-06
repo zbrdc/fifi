@@ -65,7 +65,6 @@ use crate::{
             embed::EmbedNativeCall,
             gdn_conv::{ConvCall, ConvShape},
             gdn_delta::{DeltaShape, DeltaWeights},
-            kv8_append::Kv8Data,
             matvec_q::QuantType,
             moe_combine::{CombineCall, CombineOut, SharedTerm},
             multi_row::{
@@ -2039,8 +2038,10 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
             v_cache: run.state.kv_plane(ctx.ord, Plane::V)?,
         }
     };
-    launch.ctx.attn_prep_chunk(
-        launch.stream,
+    kv_hadamard::specialist_chunk_attn_prep(
+        (launch.ctx, launch.stream),
+        (run.state, ctx.ord, g),
+        [run.rows.m(), run.rows.p0()],
         AttnPrepChunkCall {
             shape: chunk_prep_shape(g, &run.rows, run.state.layout().kv.capacity),
             rope: RopeParams {
@@ -2057,95 +2058,35 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
             status: Some(status),
             inv_freq: crate::family::yarn_policy::inv_freq_range(run.model.inv_freq)?,
         },
+        kv8.as_ref()
+            .map(|p| (kv8_shape(g, run.state.layout().kv.capacity), p.k, p.v)),
     )?;
-    let tx = run.state.kv_transform();
-    if let Some(parts) = kv8 {
-        if tx.uses_fused_kv8() {
-            kv_hadamard::rotate_q_rows(
-                launch.ctx,
-                launch.stream,
-                tx,
-                ctx.ord,
-                run.rows.m(),
-                g.attn.heads_q,
-                g.attn.head_dim,
-                run.v(ChunkSlot::Q)?,
-            )?;
-        } else {
-            kv_hadamard::rotate_qkv_rows(
-                launch.ctx,
-                launch.stream,
-                tx,
-                ctx.ord,
-                run.rows.m(),
-                g.attn.heads_q,
-                g.attn.heads_kv,
-                g.attn.head_dim,
-                run.v(ChunkSlot::Q)?,
-                parts.k,
-                parts.v,
-            )?;
-        }
-        let mut shape = kv8_shape(g, run.state.layout().kv.capacity);
-        shape.rows = run.rows.m();
-        kv_hadamard::append_kv8_or_int4_chunk(
-            launch.ctx,
-            launch.stream,
-            tx,
-            ctx.ord,
-            shape,
-            Kv8Data {
-                k: parts.k,
-                v: parts.v,
-                k_codes: run.state.kv_plane(ctx.ord, Plane::K)?,
-                k_scales: run.state.kv_plane(ctx.ord, Plane::KScales)?,
-                v_codes: run.state.kv_plane(ctx.ord, Plane::V)?,
-                v_scales: run.state.kv_plane(ctx.ord, Plane::VScales)?,
-            },
-            run.rows.p0(),
-        )?;
+    if let Some(parts) = kv8
+        && let Some(sp) = &run.sparse
+        && let Some(plane) = sp.plane_for(ctx.ord)
+    {
         // The sketch of the just-committed rows: same stream, after the quantize, so it
         // reads exactly the f32 k bytes `kv8_chunk` committed. `cell = position`, so the
         // sketch rows of this chunk are [p0, p0 + m) and match the KV cells one to one.
         // The host-side selection gate (sketch prefix) grows only when the whole chunk
         // revalidates, so these cells are never selectable early; a failed launch fails
         // the chunk (poison), never a partially initialized sketch.
-        if let Some(sp) = &run.sparse
-            && let Some(plane) = sp.plane_for(ctx.ord)
-        {
-            let exec = sp.exec;
-            launch.ctx.sparse_sketch_chunk(
-                launch.stream,
-                SparseSketchShape {
-                    rows: run.rows.m(),
-                    n_kv_head: exec.n_kv_head(),
-                    head_dim: exec.head_dim(),
-                    rank: exec.rank(),
-                    cells: exec.cells(),
-                },
-                SparseSketchData {
-                    k: parts.k,
-                    basis: exec.basis_range()?,
-                    sketch: exec.sketch_plane(plane)?,
-                },
-                run.rows.p0(),
-            )?;
-        }
-    } else {
-        kv_hadamard::apply_asym4_fp16_chunk(
-            launch.ctx,
+        let exec = sp.exec;
+        launch.ctx.sparse_sketch_chunk(
             launch.stream,
-            tx,
-            ctx.ord,
-            run.rows.m(),
+            SparseSketchShape {
+                rows: run.rows.m(),
+                n_kv_head: exec.n_kv_head(),
+                head_dim: exec.head_dim(),
+                rank: exec.rank(),
+                cells: exec.cells(),
+            },
+            SparseSketchData {
+                k: parts.k,
+                basis: exec.basis_range()?,
+                sketch: exec.sketch_plane(plane)?,
+            },
             run.rows.p0(),
-            g.attn.heads_q,
-            g.attn.heads_kv,
-            g.attn.head_dim,
-            run.state.layout().kv.capacity,
-            run.v(ChunkSlot::Q)?,
-            run.state.kv_plane(ctx.ord, Plane::K)?,
-            run.state.kv_plane(ctx.ord, Plane::V)?,
         )?;
     }
     Ok(())
@@ -2326,51 +2267,35 @@ fn attn_flash_kv8_direct(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resu
 
 /// Stage 5a, the flash attention: the launch plan's split, the flat-capped `part`.
 pub(super) fn attn_flash(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
-    if run.state.layout().kv.mode == KvMode::Int8G32 {
-        if let Some(staging) = run.bufs.kv8_staging {
-            if staging.plan.covers(run.rows.end()) {
-                // Large chunks retain their projections while the bounded query
-                // planner reuses the fixed partial buffer across subtiles.
-                if run.rows.m() > 2048 {
-                    attn_flash_segmented(run, ctx, staging)?;
-                } else {
-                    attn_flash_staged(run, ctx, staging)?;
-                }
-            } else if staging.segmented && kv8_use_segments(run.rows.m()) {
-                attn_flash_segmented(run, ctx, staging)?;
-            } else if kv8_direct_prefill_active(ctx.launch.ctx, run.model.geometry)? {
-                attn_flash_kv8_direct(run, ctx)?;
-            } else {
-                attn_flash_kv8(run, ctx)?;
-            }
-        } else if kv8_direct_prefill_active(ctx.launch.ctx, run.model.geometry)? {
-            attn_flash_kv8_direct(run, ctx)?;
-        } else {
-            attn_flash_kv8(run, ctx)?;
-        }
-    } else {
+    let (g, m, end) = (run.model.geometry, run.rows.m(), run.rows.end());
+    let st = run.bufs.kv8_staging;
+    let pl = |p| run.state.kv_plane(ctx.ord, p);
+    if run.state.layout().kv.mode != KvMode::Int8G32 {
         attn_flash_fp16(
             run,
             ctx,
             run.state.layout().kv.capacity,
-            [
-                run.state.kv_plane(ctx.ord, Plane::K)?,
-                run.state.kv_plane(ctx.ord, Plane::V)?,
-            ],
+            [pl(Plane::K)?, pl(Plane::V)?],
         )?;
+    } else if let Some(s) =
+        st.filter(|s| s.plan.covers(end) || (s.segmented && kv8_use_segments(m)))
+    {
+        if s.plan.covers(end) && m <= 2048 {
+            attn_flash_staged(run, ctx, s)?;
+        } else {
+            attn_flash_segmented(run, ctx, s)?;
+        }
+    } else if kv8_direct_prefill_active(ctx.launch.ctx, g)? {
+        attn_flash_kv8_direct(run, ctx)?;
+    } else {
+        attn_flash_kv8(run, ctx)?;
     }
-    let a = &run.model.geometry.attn;
-    kv_hadamard::finish_attn_out(
-        ctx.launch.ctx,
-        ctx.launch.stream,
-        run.state.kv_transform(),
-        ctx.ord,
-        run.rows.m(),
-        a.heads_q,
-        a.head_dim,
-        a.ld,
-        run.v(ChunkSlot::AttnOut)?,
-        run.v(ChunkSlot::ProjA)?,
+    let rw = |s| run.v(s);
+    kv_hadamard::specialist_finish_attn_out(
+        (ctx.launch.ctx, ctx.launch.stream),
+        (run.state, ctx.ord, g),
+        m,
+        [rw(ChunkSlot::AttnOut)?, rw(ChunkSlot::ProjA)?],
     )
 }
 

@@ -1,20 +1,35 @@
-//! Shared CUDA dispatch helpers for opt-in Walsh-Hadamard KV transforms (`KvTransform`).
+//! Shared CUDA dispatch helpers for opt-in Walsh-Hadamard KV transforms (`KvTransformMeta`).
 //!
 //! Keeps family mixer/prefill wiring thin while guaranteeing exact gated-attention invariance
-//! (`O = (O_rot R^T) * sigmoid(gate)`) and zero extra launches when `KvTransform::None` is active.
+//! (`O = (O_rot R^T) * sigmoid(gate)`) and zero extra launches when `KvTransformMeta::NONE` is active.
 
+use super::mixer_geometry::MixerGeometry;
+use super::state::{ResidentState, StepField};
+use super::state_layout::Plane;
 use crate::EngError;
-use crate::family::kv_format::KvTransform;
+use crate::family::kv_format::KvTransformMeta;
+use crate::family::session::PrefixIdentity;
+use crate::family::session_park::SessionParkStore;
+use crate::family::step::dormant_exec::bytes_range;
+use crate::kernels::cuda::prefill::attn_prep_chunk::AttnPrepChunkCall;
+use crate::kernels::cuda::resident::attn_decode::{AttnDecodeCall, AttnShape, AttnSpan, AttnSplit};
+use crate::kernels::cuda::resident::attn_decode_q8::{
+    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes, attn_q8_part_bytes_for,
+};
+use crate::kernels::cuda::resident::attn_prep::{AttnPrepCall, AttnPrepRowsCall};
 use crate::kernels::cuda::resident::hadamard_kv::{HadamardRowsCall, KvAsym4Fp16Call};
-use crate::kernels::cuda::resident::kv8_append::{Kv8Data, Kv8Shape};
-use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
+use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
+use crate::kernels::cuda::resident::multi_row::{
+    Append16MultiCall, AppendMultiCall, DecodeMultiCall, KvRows,
+};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
 /// Applies forward `R = H_d D_l` in place to `q`, `k`, and `v` rows when `tx.uses_hadamard()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rotate_qkv_rows(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     rows: usize,
     heads_q: usize,
@@ -51,7 +66,7 @@ pub(crate) fn rotate_qkv_rows(
 pub(crate) fn rotate_q_rows(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     rows: usize,
     heads_q: usize,
@@ -82,7 +97,7 @@ pub(crate) fn rotate_q_rows(
 pub(crate) fn append_kv8_or_int4_decode(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     fused_kv8: bool,
     shape: Kv8Shape,
@@ -104,7 +119,7 @@ pub(crate) fn append_kv8_or_int4_decode(
 pub(crate) fn append_kv8_or_int4_chunk(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     shape: Kv8Shape,
     data: Kv8Data<'_>,
@@ -125,7 +140,7 @@ pub(crate) fn append_kv8_or_int4_chunk(
 pub(crate) fn apply_asym4_fp16_decode(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     heads_q: usize,
     heads_kv: usize,
@@ -176,7 +191,7 @@ pub(crate) fn apply_asym4_fp16_decode(
 pub(crate) fn apply_asym4_fp16_chunk(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     rows: usize,
     pos0: usize,
@@ -226,7 +241,7 @@ pub(crate) fn apply_asym4_fp16_chunk(
 pub(crate) fn finish_attn_out(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    tx: KvTransform,
+    tx: KvTransformMeta,
     layer_ord: usize,
     rows: usize,
     heads_q: usize,
@@ -251,6 +266,480 @@ pub(crate) fn finish_attn_out(
             inverse: true,
         },
     )
+}
+
+/// Parses `FIFI_KV_HADAMARD` for the controlled diagnostic specialist path (`FIFI_Q36_SHARED_STEP=0`)
+/// and validates admission for `(kv_mode, is_paged, head_dim)`.
+#[allow(
+    dead_code,
+    reason = "used by diagnostic specialist QwenResidentStep path when explicitly selected"
+)]
+pub(crate) fn parse_specialist_env(
+    kv_mode: crate::family::step_dims::KvMode,
+    is_paged: bool,
+    head_dim: usize,
+) -> Result<KvTransformMeta, EngError> {
+    use crate::family::kv_format::KvFormat;
+    use crate::family::step_dims::KvMode;
+
+    let raw = match std::env::var("FIFI_KV_HADAMARD") {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(KvTransformMeta::NONE),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(EngError::BadRequest(
+                "FIFI_KV_HADAMARD is not valid UTF-8".into(),
+            ));
+        }
+    };
+    let tx = KvTransformMeta::parse(&raw)?;
+    if !tx.is_none() {
+        if is_paged {
+            return Err(EngError::BadRequest(format!(
+                "q36 cuda specialist: FIFI_KV_HADAMARD={} is not supported on paged KV cache",
+                tx.tag()
+            )));
+        }
+        let fmt = match kv_mode {
+            KvMode::Int8G32 => KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            KvMode::Fp16 => KvFormat::F16,
+        };
+        tx.validate_for_formats(fmt, Some(fmt), head_dim as u64)?;
+        eprintln!(
+            "q36 cuda specialist: opt-in FIFI_KV_HADAMARD={} active",
+            tx.tag()
+        );
+    }
+    Ok(tx)
+}
+
+/// Validates `FIFI_KV_HADAMARD` early before weight/tokenizer loading on Qwen3.6 starts.
+#[allow(
+    dead_code,
+    reason = "called from qwen36::cuda::start::check_start before tokenizer load"
+)]
+pub(crate) fn check_q36_env(explicit_f16: bool) -> Result<(), EngError> {
+    let raw = match std::env::var("FIFI_KV_HADAMARD") {
+        Ok(val) => val,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(EngError::BadRequest(
+                "FIFI_KV_HADAMARD is not valid UTF-8".into(),
+            ));
+        }
+    };
+    let tx = KvTransformMeta::parse(&raw)?;
+    if !tx.is_none() && explicit_f16 && !tx.is_int4_asym() {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_KV_HADAMARD={} requires Int8G32 KV cache, not explicit F16",
+            tx.tag()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `attn_prep` plus any opt-in asym4 Fp16 carrier decode prep on a resident state layer.
+pub(crate) fn specialist_state_attn_prep(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, ord, g): (&ResidentState, usize, &MixerGeometry),
+    call: AttnPrepCall<'_>,
+) -> Result<(), EngError> {
+    let (q, pos, status) = (call.q, call.pos, call.status);
+    ctx.attn_prep(stream, call)?;
+    apply_asym4_fp16_decode(
+        ctx,
+        stream,
+        state.kv_transform(),
+        ord,
+        g.attn.heads_q,
+        g.attn.heads_kv,
+        g.attn.head_dim,
+        state.layout().kv.capacity,
+        q,
+        state.kv_plane(ord, Plane::K)?,
+        state.kv_plane(ord, Plane::V)?,
+        pos,
+        status,
+    )
+}
+
+/// Compact argmax/decode helper for diagnostic specialist `AttnDecode`.
+pub(crate) fn specialist_state_decode_fp16(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, ord): (&ResidentState, usize),
+    shape: AttnShape,
+    scale: f32,
+    [q, proj, part, out]: [DeviceRange<'_>; 4],
+    kv_len_field: StepField,
+) -> Result<(), EngError> {
+    let tx = state.kv_transform();
+    ctx.attn_decode(
+        stream,
+        AttnDecodeCall {
+            shape,
+            span: AttnSpan::FULL,
+            split: AttnSplit::STAGE1,
+            scale,
+            q,
+            proj: (!tx.uses_hadamard()).then_some(proj),
+            k_cache: state.kv_plane(ord, Plane::K)?,
+            v_cache: state.kv_plane(ord, Plane::V)?,
+            kv_len: state.step_field(kv_len_field)?,
+            part,
+            out,
+        },
+    )?;
+    finish_attn_out(
+        ctx,
+        stream,
+        tx,
+        ord,
+        shape.m,
+        shape.n_head,
+        shape.head_dim,
+        shape.ld,
+        out,
+        proj,
+    )
+}
+
+/// Runs `attn_prep_rows` plus any pre-quantization Hadamard rotation on the scratch rows.
+pub(crate) fn specialist_state_attn_prep_rows(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, ord, g): (&ResidentState, usize, &MixerGeometry),
+    paged_or_sparse: bool,
+    call: AttnPrepRowsCall<'_>,
+) -> Result<(), EngError> {
+    let (q, k_rows, v_rows) = (call.q, call.k_rows, call.v_rows);
+    ctx.attn_prep_rows(stream, call)?;
+    let tx = state.kv_transform();
+    if tx.uses_fused_kv8() && !paged_or_sparse {
+        return Ok(());
+    }
+    rotate_qkv_rows(
+        ctx,
+        stream,
+        tx,
+        ord,
+        1,
+        g.attn.heads_q,
+        g.attn.heads_kv,
+        g.attn.head_dim,
+        q,
+        k_rows,
+        v_rows,
+    )
+}
+
+/// Dispatches specialist single-token KV8/Int4 append against `ResidentState` planes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn specialist_state_kv8_append(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, ord): (&ResidentState, usize),
+    sparse_on: bool,
+    shape: Kv8Shape,
+    [k, v]: [DeviceRange<'_>; 2],
+    [k_codes, k_scales, v_codes, v_scales]: [Plane; 4],
+    [pos, status]: [StepField; 2],
+) -> Result<(), EngError> {
+    let tx = state.kv_transform();
+    append_kv8_or_int4_decode(
+        ctx,
+        stream,
+        tx,
+        ord,
+        tx.uses_fused_kv8() && !sparse_on,
+        shape,
+        Kv8Data {
+            k,
+            v,
+            k_codes: state.kv_plane(ord, k_codes)?,
+            k_scales: state.kv_plane(ord, k_scales)?,
+            v_codes: state.kv_plane(ord, v_codes)?,
+            v_scales: state.kv_plane(ord, v_scales)?,
+        },
+        state.step_field(pos)?,
+        state.step_field(status)?,
+    )
+}
+
+/// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform when
+/// armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multi_row_attend(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    q8_kv: bool,
+    tx: KvTransformMeta,
+    slot: usize,
+    n: usize,
+    row_splits: usize,
+    scale: f32,
+    [heads_q, heads_kv, head_dim, ld]: [usize; 4],
+    [q, k_rows, v_rows, proj, attended]: [DeviceRange<'_>; 5],
+    part_buf: &DeviceBuffer,
+    kv_table: &KvRows<'_>,
+) -> Result<(), EngError> {
+    if !q8_kv && !tx.is_none() {
+        return Err(EngError::BadRequest(format!(
+            "loop step batched window F16 cache does not support KV transform {}",
+            tx.tag()
+        )));
+    }
+    if q8_kv && !tx.is_none() {
+        if !tx.uses_fused_kv8() {
+            return Err(EngError::BadRequest(format!(
+                "loop step batched window does not support KV transform {}",
+                tx.tag()
+            )));
+        }
+        rotate_qkv_rows(
+            ctx, stream, tx, slot, n, heads_q, heads_kv, head_dim, q, k_rows, v_rows,
+        )?;
+    }
+    if q8_kv {
+        ctx.kv8_append_multi(
+            stream,
+            AppendMultiCall {
+                shape: Kv8Shape::linear(1, heads_kv, head_dim, 1, Kv8CodeScale::StoredHalf),
+                k: k_rows,
+                v: v_rows,
+                rows: kv_table,
+            },
+        )?;
+    } else {
+        ctx.kv16_append_multi(
+            stream,
+            Append16MultiCall {
+                n_kv_head: heads_kv,
+                head_dim,
+                k: k_rows,
+                v: v_rows,
+                rows: kv_table,
+            },
+        )?;
+    }
+    let split = AttnSplit {
+        max_splits: row_splits,
+        min_keys: AttnSplit::Q8.min_keys,
+    };
+    let part_bytes = if q8_kv {
+        attn_q8_part_bytes_for(n, heads_q, head_dim, split.max_splits)?
+    } else {
+        attn_q8_part_bytes(n, heads_kv, head_dim, split.max_splits)?
+    };
+    let call = DecodeMultiCall {
+        shape: AttnQ8Shape {
+            m: n,
+            n_head: heads_q,
+            n_kv_head: heads_kv,
+            head_dim,
+            cells: 1,
+            ld,
+        },
+        span: AttnSpan::FULL,
+        split,
+        scale,
+        q,
+        proj: (!(q8_kv && tx.uses_hadamard())).then_some(proj),
+        rows: kv_table,
+        part: bytes_range(part_buf, part_bytes)?,
+        out: attended,
+    };
+    if q8_kv {
+        ctx.attn_decode_q8_multi(stream, call)?;
+        finish_attn_out(
+            ctx, stream, tx, slot, n, heads_q, head_dim, ld, attended, proj,
+        )
+    } else {
+        ctx.attn_decode_multi(stream, call)
+    }
+}
+
+/// Compact fused Q8 decode dispatch helper shared by the diagnostic specialist mixer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn specialist_state_decode_q8(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, ord): (&ResidentState, usize),
+    sparse_on: bool,
+    rows: usize,
+    shape: AttnQ8Shape,
+    split: AttnSplit,
+    scale: f32,
+    [q, proj, part, out]: [DeviceRange<'_>; 4],
+    [k_codes, k_scales, v_codes, v_scales]: [Plane; 4],
+    kv_len_field: StepField,
+) -> Result<(), EngError> {
+    let tx = state.kv_transform();
+    let fused = tx.uses_fused_kv8() && !sparse_on;
+    let (heads_q, head_dim, ld) = (shape.n_head, shape.head_dim, shape.ld);
+    let call = AttnDecodeQ8Call {
+        shape,
+        span: AttnSpan::FULL,
+        split,
+        scale,
+        q,
+        proj: (fused || !tx.uses_hadamard()).then_some(proj),
+        k_codes: state.kv_plane(ord, k_codes)?,
+        k_scales: state.kv_plane(ord, k_scales)?,
+        v_codes: state.kv_plane(ord, v_codes)?,
+        v_scales: state.kv_plane(ord, v_scales)?,
+        kv_len: state.step_field(kv_len_field)?,
+        part,
+        out,
+    };
+    if fused {
+        return ctx.attn_decode_q8_hadamard(stream, call, tx.layer_seed(ord));
+    }
+    ctx.attn_decode_q8(stream, call)?;
+    finish_attn_out(ctx, stream, tx, ord, rows, heads_q, head_dim, ld, out, proj)
+}
+
+/// Runs `attn_prep_chunk` plus chunk KV8/Int4/asym4 Hadamard rotation & append on a specialist
+/// `ResidentState` layer.
+pub(crate) fn specialist_chunk_attn_prep(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, layer_ord, g): (&ResidentState, usize, &MixerGeometry),
+    [rows, pos0]: [usize; 2],
+    call: AttnPrepChunkCall<'_>,
+    kv8: Option<(Kv8Shape, DeviceRange<'_>, DeviceRange<'_>)>,
+) -> Result<(), EngError> {
+    let q = call.q;
+    ctx.attn_prep_chunk(stream, call)?;
+    match kv8 {
+        Some((shape, k, v)) => specialist_chunk_kv8_append(
+            ctx,
+            stream,
+            state,
+            layer_ord,
+            g,
+            [rows, pos0],
+            shape,
+            [q, k, v],
+        ),
+        None => specialist_chunk_asym4_fp16(ctx, stream, state, layer_ord, g, [rows, pos0], q),
+    }
+}
+
+/// Compact chunk-prefill Hadamard helper shared by the diagnostic specialist prefill driver.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn specialist_chunk_kv8_append(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &ResidentState,
+    layer_ord: usize,
+    g: &MixerGeometry,
+    [rows, pos0]: [usize; 2],
+    mut shape: Kv8Shape,
+    [q, k, v]: [DeviceRange<'_>; 3],
+) -> Result<(), EngError> {
+    let tx = state.kv_transform();
+    let (heads_q, heads_kv, head_dim) = (g.attn.heads_q, g.attn.heads_kv, g.attn.head_dim);
+    shape.rows = rows;
+    if tx.uses_fused_kv8() {
+        rotate_q_rows(ctx, stream, tx, layer_ord, rows, heads_q, head_dim, q)?;
+    } else {
+        rotate_qkv_rows(
+            ctx, stream, tx, layer_ord, rows, heads_q, heads_kv, head_dim, q, k, v,
+        )?;
+    }
+    append_kv8_or_int4_chunk(
+        ctx,
+        stream,
+        tx,
+        layer_ord,
+        shape,
+        Kv8Data {
+            k,
+            v,
+            k_codes: state.kv_plane(layer_ord, Plane::K)?,
+            k_scales: state.kv_plane(layer_ord, Plane::KScales)?,
+            v_codes: state.kv_plane(layer_ord, Plane::V)?,
+            v_scales: state.kv_plane(layer_ord, Plane::VScales)?,
+        },
+        pos0,
+    )
+}
+
+/// Compact chunk asym4 Fp16 carrier helper shared by the diagnostic specialist prefill driver.
+pub(crate) fn specialist_chunk_asym4_fp16(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &ResidentState,
+    layer_ord: usize,
+    g: &MixerGeometry,
+    [rows, pos0]: [usize; 2],
+    q: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    apply_asym4_fp16_chunk(
+        ctx,
+        stream,
+        state.kv_transform(),
+        layer_ord,
+        rows,
+        pos0,
+        g.attn.heads_q,
+        g.attn.heads_kv,
+        g.attn.head_dim,
+        state.layout().kv.capacity,
+        q,
+        state.kv_plane(layer_ord, Plane::K)?,
+        state.kv_plane(layer_ord, Plane::V)?,
+    )
+}
+
+/// Compact inverse Hadamard + output gate helper reading transform state from `ResidentState`.
+pub(crate) fn specialist_finish_attn_out(
+    (ctx, stream): (&CudaContext, &DeviceStream),
+    (state, layer_ord, g): (&ResidentState, usize, &MixerGeometry),
+    rows: usize,
+    [out, proj]: [DeviceRange<'_>; 2],
+) -> Result<(), EngError> {
+    finish_attn_out(
+        ctx,
+        stream,
+        state.kv_transform(),
+        layer_ord,
+        rows,
+        g.attn.heads_q,
+        g.attn.head_dim,
+        g.attn.ld,
+        out,
+        proj,
+    )
+}
+
+/// Arms `tx` on a diagnostic specialist [`ResidentState`] and updates any attached park namespace.
+pub(crate) fn set_specialist_kv_transform(
+    state: &mut ResidentState,
+    disk_attached: bool,
+    park: Option<&mut SessionParkStore>,
+    rotary_dim: usize,
+    theta: f32,
+    identity: &PrefixIdentity,
+    tx: KvTransformMeta,
+) -> Result<(), EngError> {
+    if state.kv_transform() == tx {
+        return Ok(());
+    }
+    if disk_attached && !tx.is_none() {
+        return Err(EngError::BadRequest(
+            "kv transform: cannot enable transform after persistent disk tier is attached".into(),
+        ));
+    }
+    state.set_kv_transform(tx)?;
+    if let Some(park) = park {
+        park.set_qwen36_identity_with_transform(
+            state.layout(),
+            rotary_dim,
+            theta,
+            identity,
+            state.kv_transform(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -303,10 +792,10 @@ mod tests {
         let opts = test_opts(KvMode::Int8G32);
         let layout = StateLayout::new(&dims, &opts).unwrap();
         let base_id = StateIdentity::new(&dims, KvMode::Int8G32);
-        assert_eq!(base_id.kv_transform, KvTransform::None);
+        assert_eq!(base_id.kv_transform, KvTransformMeta::NONE);
 
         let mut rotated_id = base_id.clone();
-        rotated_id.kv_transform = KvTransform::Int4SymDH256;
+        rotated_id.kv_transform = KvTransformMeta::RESEARCH_Q4_SYM_DH256;
 
         let empty_export = crate::family::decode_step::state::export::ExportedState {
             identity: rotated_id.clone(),
@@ -327,10 +816,10 @@ mod tests {
         // Matching transform imports cleanly; every mismatch is refused fail-closed.
         assert!(check_import(&layout, &rotated_id, &empty_export).is_ok());
         for other in [
-            KvTransform::None,
-            KvTransform::Int8DH256,
-            KvTransform::Int4SymPlain,
-            KvTransform::Int4SymDH256Sink4,
+            KvTransformMeta::NONE,
+            KvTransformMeta::QWEN36_Q8_DH256,
+            KvTransformMeta::RESEARCH_Q4_SYM_PLAIN,
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4,
         ] {
             let mut target = base_id.clone();
             target.kv_transform = other;
@@ -366,19 +855,22 @@ mod tests {
         let mut f16_state = ResidentState::allocate(&ctx, &stream, &dims, &opts_f16).expect("f16");
 
         // Incompatible kv_mode must fail closed
-        assert!(src.set_kv_transform(KvTransform::Int4AsymH256).is_err());
+        assert!(
+            src.set_kv_transform(KvTransformMeta::RESEARCH_Q4_ASYM_H256)
+                .is_err()
+        );
         assert!(
             f16_state
-                .set_kv_transform(KvTransform::Int4SymDH256)
+                .set_kv_transform(KvTransformMeta::RESEARCH_Q4_SYM_DH256)
                 .is_err()
         );
         f16_state
-            .set_kv_transform(KvTransform::Int4AsymH256)
+            .set_kv_transform(KvTransformMeta::RESEARCH_Q4_ASYM_H256)
             .expect("asym4 on f16");
 
-        // Arm Int4SymDH256 on src, write 16 rotated tokens
-        src.set_kv_transform(KvTransform::Int4SymDH256)
-            .expect("arm int4_sym_dh256");
+        // Arm RESEARCH_Q4_SYM_DH256 on src, write 16 rotated tokens
+        src.set_kv_transform(KvTransformMeta::RESEARCH_Q4_SYM_DH256)
+            .expect("arm q4_sym_dh256");
         let mut rng = SplitMix64(0x2026_1202_57a7_e001);
         let rows = 16usize;
         let (heads_q, heads_kv, head_dim, cells) = (16usize, 2usize, 256usize, 64usize);
@@ -450,24 +942,27 @@ mod tests {
         src.revalidate(&stream, rows, 0).expect("revalidate");
 
         // Changing transform after commit must fail closed
-        assert!(src.set_kv_transform(KvTransform::None).is_err());
+        assert!(src.set_kv_transform(KvTransformMeta::NONE).is_err());
 
         // Export and test fail-closed refusal on mismatched destination + bitwise import on matching destination
         let exported = src.export_state(&stream).expect("export");
-        assert_eq!(exported.identity.kv_transform, KvTransform::Int4SymDH256);
+        assert_eq!(
+            exported.identity.kv_transform,
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256
+        );
 
         let mut plain_dst = ResidentState::allocate(&ctx, &stream, &dims, &opts_q8).expect("plain");
         assert!(plain_dst.import_state(&stream, &exported).is_err());
 
         let mut sink_dst = ResidentState::allocate(&ctx, &stream, &dims, &opts_q8).expect("sink");
         sink_dst
-            .set_kv_transform(KvTransform::Int4SymDH256Sink4)
+            .set_kv_transform(KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4)
             .expect("arm sink4");
         assert!(sink_dst.import_state(&stream, &exported).is_err());
 
         let mut match_dst = ResidentState::allocate(&ctx, &stream, &dims, &opts_q8).expect("match");
         match_dst
-            .set_kv_transform(KvTransform::Int4SymDH256)
+            .set_kv_transform(KvTransformMeta::RESEARCH_Q4_SYM_DH256)
             .expect("arm match");
         match_dst
             .import_state(&stream, &exported)
@@ -484,7 +979,7 @@ mod tests {
             HadamardRowsCall {
                 x: q1.range(0, q1.bytes()).unwrap(),
                 proj: None,
-                sign_seed: KvTransform::Int4SymDH256.layer_seed(0),
+                sign_seed: KvTransformMeta::RESEARCH_Q4_SYM_DH256.layer_seed(0),
                 rows: 1,
                 n_head: heads_q,
                 head_dim,

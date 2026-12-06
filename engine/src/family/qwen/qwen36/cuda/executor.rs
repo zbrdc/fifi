@@ -364,10 +364,8 @@ impl QwenResidentStep<'_> {
     /// The numeric path with the load identity: a state restores only under the path and the
     /// load that saved it.
     pub(super) fn prefill_path(&self) -> (CudaPrefillPath, PrefixIdentity) {
-        (
-            CudaPrefillPath::Steps(self.state_layout().kv.mode),
-            self.prefix_identity(),
-        )
+        let path = CudaPrefillPath::for_kv(self.state_layout().kv.mode, self.state.kv_transform());
+        (path, self.prefix_identity())
     }
 
     /// One stderr line per saved or restored entry; the turn gate's log parser reads the copy

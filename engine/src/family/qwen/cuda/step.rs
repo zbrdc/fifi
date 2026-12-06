@@ -130,6 +130,8 @@ pub(crate) struct LoopStep<'a> {
     expert_generation: u64,
     /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
     q8_kv: bool,
+    /// Authoritative KV basis, sign diagonal, sink policy, and stored representation.
+    kv_transform: crate::family::kv_format::KvTransformMeta,
     /// Whether batched multi-sequence decode windows are enabled (`FIFI_STEP_BATCHED_WINDOW`).
     batched_window: bool,
     /// Reusable device scratch for batched multi-sequence decode windows (allocated lazily).
@@ -381,7 +383,7 @@ impl<'a> LoopStep<'a> {
             exact_sessions,
             |q8| {
                 let mut probe_none = None;
-                let probe = Self::open_model_with(
+                let probe = Self::open_model_with_config(
                     Rc::clone(&ctx),
                     weights,
                     model,
@@ -393,12 +395,13 @@ impl<'a> LoopStep<'a> {
                     has_external_routed,
                     max_ceiling,
                     prefill_rows,
+                    None,
                 )?;
                 let supports_sessions = probe.check_sessions().is_ok();
                 Ok((probe, supports_sessions))
             },
         )?;
-        let mut step = Self::open_model_with(
+        let mut step = Self::open_model_with_config(
             ctx,
             weights,
             model,
@@ -410,6 +413,7 @@ impl<'a> LoopStep<'a> {
             has_external_routed,
             max_ceiling,
             prefill_rows,
+            None,
         )?;
         step.funded_sessions = Some(funded_sessions);
         Ok(step)
@@ -467,7 +471,7 @@ impl<'a> LoopStep<'a> {
         cache_rows: usize,
     ) -> Result<Self, EngError> {
         let mut none_store = None;
-        Self::open_model_with(
+        Self::open_model_with_config(
             ctx,
             weights,
             model,
@@ -479,6 +483,7 @@ impl<'a> LoopStep<'a> {
             false,
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
+            None,
         )
     }
 
@@ -499,7 +504,7 @@ impl<'a> LoopStep<'a> {
             None
         };
         let mut none_store = None;
-        Self::open_model_with(
+        Self::open_model_with_config(
             ctx,
             weights,
             model,
@@ -511,6 +516,34 @@ impl<'a> LoopStep<'a> {
             false,
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_model_with_kv_transform(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        cache_rows: usize,
+        q8_kv: bool,
+        kv_transform: crate::family::kv_format::KvTransformMeta,
+    ) -> Result<Self, EngError> {
+        let mut none_store = None;
+        Self::open_model_with_config(
+            ctx,
+            weights,
+            model,
+            routing,
+            cache_rows,
+            q8_kv,
+            DormantExecConfig::from_env()?,
+            &mut none_store,
+            false,
+            cache_rows,
+            Self::test_prefill_rows(model.shape.hidden),
+            Some(kv_transform),
         )
     }
 
@@ -525,7 +558,7 @@ impl<'a> LoopStep<'a> {
         dormant: Option<DormantExecConfig>,
     ) -> Result<Self, EngError> {
         let mut none_store = None;
-        Self::open_model_with(
+        Self::open_model_with_config(
             ctx,
             weights,
             model,
@@ -537,11 +570,12 @@ impl<'a> LoopStep<'a> {
             false,
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_model_with(
+    fn open_model_with_config(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
         model: &Model,
@@ -553,6 +587,7 @@ impl<'a> LoopStep<'a> {
         external_routed: bool,
         trained_ceiling_cells: usize,
         prefill_rows: usize,
+        explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
     ) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let h = shape.hidden;
@@ -589,7 +624,19 @@ impl<'a> LoopStep<'a> {
         layers.iter().try_for_each(|layer| {
             layer.check_with_external_routed(&map, dims, Some(attn_dims), external_routed)
         })?;
-        let spec = Self::plan_spec(model)?;
+        let mut spec = Self::plan_spec(model)?;
+        let kv_transform = attend::resolve_step_kv_transform_for_open(
+            explicit_kv_transform,
+            q8_kv,
+            shape.heads_q,
+            shape.heads_kv,
+            shape.head_dim,
+            spec.indexer.is_some(),
+            dormant_cfg.is_some(),
+        )?;
+        if !kv_transform.is_none() {
+            spec = spec.with_kv_transform(kv_transform);
+        }
         let (d, a, ff) = (dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
         let (state, dormant) =
@@ -659,6 +706,7 @@ impl<'a> LoopStep<'a> {
             prefill_rows,
             prefill::indexer_scratch(&layers, cache_rows),
         )?;
+        let kv_transform = spec.kv_transform;
         Ok(Self {
             stream,
             layers,
@@ -688,6 +736,7 @@ impl<'a> LoopStep<'a> {
             funded_sessions: None,
             expert_generation: 0,
             q8_kv,
+            kv_transform,
             batched_window: sessions::step_batched_window_from_env(),
             window: None,
             window_kv_scratch: None,

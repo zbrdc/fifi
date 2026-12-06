@@ -30,11 +30,12 @@ impl QwenResidentStep<'_> {
         self.prefix_identity = identity;
         if let Some(park) = &mut self.park {
             let attn = &self.res.dims.shape.attn;
-            park.set_qwen36_identity(
+            park.set_qwen36_identity_with_transform(
                 self.state.layout(),
                 attn.rotary_dim,
                 attn.theta,
                 &self.prefix_identity,
+                self.state.kv_transform(),
             );
         }
     }

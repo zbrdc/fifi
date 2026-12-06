@@ -1305,6 +1305,12 @@ impl StepDormantExecutor {
         status_word: DeviceRange<'_>,
     ) -> Result<(), EngError> {
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        if !q8_cfg.kv_transform.is_none() {
+            return Err(bad_request(format!(
+                "dormant recall does not support KV transform {}",
+                q8_cfg.kv_transform.tag()
+            )));
+        }
         let rope = RopeParams {
             eps: dims.eps,
             rope_base: dims.freq_base,

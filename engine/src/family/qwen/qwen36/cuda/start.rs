@@ -33,6 +33,7 @@ use super::{
         names_without_experts, planning_geometry, tiered_chunk_arm,
     },
 };
+use crate::family::decode_step::hadamard as kv_hadamard;
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 use crate::family::engine_announce::{Announcement, announce_failure, await_announced};
@@ -1983,6 +1984,7 @@ fn card_fit(
 /// The startup checks both CUDA starts make before the tokenizer is read: a setting no CUDA
 /// start serves, or a misspelled admission flag, stops either path with the same message.
 fn check_start(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
+    kv_hadamard::check_q36_env(!settings.kv_auto && settings.kv != KvDtype::Q8)?;
     check_cuda_serves(settings)?;
     runtime_modes(settings)
 }
@@ -2231,6 +2233,7 @@ fn make(
         options.context_tokens = initial.cells;
     }
     let is_paged = paged.is_some();
+    let head_dim = dims.shape.attn.head_dim;
     let res = match paged {
         Some(plan) => StepResources::allocate_paged(projector.context(), plan)?,
         None => StepResources::new(projector.context(), dims, &inventory, &options)?,
@@ -2248,29 +2251,9 @@ fn make(
     let res: &'static StepResources = Box::leak(Box::new(res));
     guard.commit();
     let mut step = QwenResidentStep::new(projector.context(), res, weights, &options, rules)?;
-    // Opt-in Walsh-Hadamard KV rotation (default-off until full qualification gates pass).
-    let kv_transform = match std::env::var("FIFI_KV_HADAMARD") {
-        Ok(raw) => crate::family::kv_format::KvTransform::parse(&raw)?,
-        Err(std::env::VarError::NotPresent) => crate::family::kv_format::KvTransform::None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(EngError::BadRequest(
-                "FIFI_KV_HADAMARD is not valid UTF-8".into(),
-            ));
-        }
-    };
-    if kv_transform != crate::family::kv_format::KvTransform::None {
-        if kv_mode != KvMode::Int8G32 || !kv_transform.uses_fused_kv8() || is_paged {
-            return Err(EngError::BadRequest(format!(
-                "FIFI_KV_HADAMARD={:?} requires non-paged Int8G32 KV cache (got kv_mode={kv_mode:?}, paged={is_paged})",
-                kv_transform.tag(),
-            )));
-        }
-        step.set_kv_transform(kv_transform)?;
-        eprintln!(
-            "q36 cuda: opt-in FIFI_KV_HADAMARD={} active (fused Int8G32 D*H_256)",
-            kv_transform.tag()
-        );
-    }
+    step.set_kv_transform(kv_hadamard::parse_specialist_env(
+        kv_mode, is_paged, head_dim,
+    )?)?;
     if initial_cells.is_some() {
         // The state is built small; the context the config named is what a session may grow to.
         step.set_ceiling_cells(ceiling_cells);

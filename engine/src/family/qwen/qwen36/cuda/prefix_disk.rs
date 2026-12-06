@@ -134,27 +134,14 @@ impl HostFamily for QwenFamily<'_> {
 fn load_identity_of(
     identity: &crate::family::session::PrefixIdentity,
     layout: &StateLayout,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
 ) -> LoadIdentity {
-    let per_token: usize = layout
-        .kv
-        .prefix_ranges(0, 1)
-        .map_or(0, |ranges| ranges.iter().map(|range| range.bytes).sum());
-    LoadIdentity::from_prefix(
-        identity,
-        format!(
-            "{:?}; {}",
-            CudaPrefillPath::Steps(layout.kv.mode),
-            crate::kernels::cuda::numeric_switches()
-        ),
-        format!(
-            "{LAYOUT_TAG}; delta {} layers rec {} conv {}; kv {} layers {:?} {per_token} B/token/layer",
-            layout.delta.layers,
-            layout.delta.rec_values,
-            layout.delta.conv_values,
-            layout.kv.layers,
-            layout.kv.mode,
-        ),
+    crate::family::decode_step::prefix::qwen36_load_identity(
+        LAYOUT_TAG,
         CONTRACT,
+        identity,
+        layout,
+        kv_transform,
     )
 }
 
@@ -197,16 +184,17 @@ impl<'s> DiskOwner for QwenResidentStep<'s> {
     }
 
     fn restore_path(&self) -> Self::Path {
-        (
-            CudaPrefillPath::Steps(self.state.layout().kv.mode),
-            self.prefix_identity.clone(),
-        )
+        self.prefill_path()
     }
 }
 
 impl QwenResidentStep<'_> {
     fn load_identity(&self) -> LoadIdentity {
-        load_identity_of(&self.prefix_identity, self.state.layout())
+        load_identity_of(
+            &self.prefix_identity,
+            self.state.layout(),
+            self.state.kv_transform(),
+        )
     }
 
     /// Opens the disk tier at `resolved`, or logs why the tier stays off. It runs after the pinned
@@ -322,7 +310,11 @@ mod tests {
         )
         .unwrap();
         let layout = StateLayout::new(&dims, &options).unwrap();
-        let load = load_identity_of(&identity(), &layout);
+        let load = load_identity_of(
+            &identity(),
+            &layout,
+            crate::family::kv_format::KvTransformMeta::NONE,
+        );
         assert!(load.is_complete());
         load.namespace()
     }

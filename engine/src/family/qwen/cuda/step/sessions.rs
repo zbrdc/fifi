@@ -21,7 +21,7 @@ use crate::family::decode_step::draw::route;
 use crate::family::decode_step::window::{
     WINDOW_MAX_ROWS, WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::family::sampler::Sampler;
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, RecurrentKind, StepStateLayout};
@@ -31,17 +31,12 @@ use crate::family::step::scratch::{Alloc, OnDevice, Zeroed};
 use crate::family::step::state::{SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
-use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
-use crate::kernels::cuda::resident::attn_decode_q8::{
-    AttnQ8Shape, GROUP, attn_q8_part_bytes, attn_q8_part_bytes_for,
-};
+use crate::kernels::cuda::resident::attn_decode_q8::GROUP;
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams};
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
-use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Shape};
 use crate::kernels::cuda::resident::multi_row::{
-    Append16MultiCall, AppendMultiCall, ConvMultiCall, DecodeMultiCall, DeltaMultiCall, KvRow,
-    KvRows, PrepMultiCall, StateRows,
+    ConvMultiCall, DeltaMultiCall, KvRow, KvRows, PrepMultiCall, StateRows,
 };
 use crate::kernels::cuda::resident::shortlist;
 
@@ -73,6 +68,7 @@ pub(super) fn step_pinned_stage_from_env() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LoopPrefixPath {
     q8_kv: bool,
+    kv_transform: KvTransformMeta,
     delta_slots: usize,
     attend_slots: usize,
     heads_kv: usize,
@@ -292,62 +288,22 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
                 inv_freq: Some(inv_freq),
             },
         )?;
-        if step.q8_kv {
-            step.ctx.kv8_append_multi(
-                &step.stream,
-                AppendMultiCall {
-                    shape: Kv8Shape::linear(1, hkv, hd, 1, Kv8CodeScale::StoredHalf),
-                    k: self.1.k_rows,
-                    v: self.1.v_rows,
-                    rows: kv_table,
-                },
-            )?;
-        } else {
-            step.ctx.kv16_append_multi(
-                &step.stream,
-                Append16MultiCall {
-                    n_kv_head: hkv,
-                    head_dim: hd,
-                    k: self.1.k_rows,
-                    v: self.1.v_rows,
-                    rows: kv_table,
-                },
-            )?;
-        }
-        let split = AttnSplit {
-            max_splits: resolved.row_splits,
-            min_keys: AttnSplit::Q8.min_keys,
-        };
-        let part_bytes = if step.q8_kv {
-            attn_q8_part_bytes_for(n, hq, hd, split.max_splits)?
-        } else {
-            attn_q8_part_bytes(n, hkv, hd, split.max_splits)?
-        };
         let attended_buf = step.rows.attn_out();
         let attended_f32 = bytes_range(attended_buf, n * width * F32)?;
-        let call = DecodeMultiCall {
-            shape: AttnQ8Shape {
-                m: n,
-                n_head: hq,
-                n_kv_head: hkv,
-                head_dim: hd,
-                cells: 1,
-                ld,
-            },
-            span: AttnSpan::FULL,
-            split,
-            scale: resolved.scale,
-            q: query,
-            proj: Some(proj),
-            rows: kv_table,
-            part: bytes_range(&step.rows.part, part_bytes)?,
-            out: attended_f32,
-        };
-        if step.q8_kv {
-            step.ctx.attn_decode_q8_multi(&step.stream, call)?;
-        } else {
-            step.ctx.attn_decode_multi(&step.stream, call)?;
-        }
+        crate::family::decode_step::hadamard::multi_row_attend(
+            &step.ctx,
+            &step.stream,
+            step.q8_kv,
+            step.kv_transform,
+            slot,
+            n,
+            resolved.row_splits,
+            resolved.scale,
+            [hq, hkv, hd, ld],
+            [query, self.1.k_rows, self.1.v_rows, proj, attended_f32],
+            &step.rows.part,
+            kv_table,
+        )?;
         let attended_rows = StepRows::both(&step.rows.q8a, attended_buf);
         if io.reads_q8(resolved.o, attended_rows, n) {
             CudaDev::quantize_q8_1_rows(&io, attended_f32, attended_rows.q8, width, n)?;
@@ -414,7 +370,8 @@ impl LoopStep<'_> {
             head_dim: self.spec.head_dim as u64,
         };
         StepStateLayout::from_step_layers(cells, &self.layers, recurrent, |_, _| {
-            let spec = AttentionSpec::uniform(fmt, row_shape, None);
+            let spec =
+                AttentionSpec::uniform(fmt, row_shape, None).with_transform(self.kv_transform);
             Ok(match self.spec.indexer {
                 Some(i) => spec.with_indexer(i),
                 None => spec,
@@ -564,6 +521,7 @@ impl LoopStep<'_> {
     pub(crate) fn prefix_path(&self) -> LoopPrefixPath {
         LoopPrefixPath {
             q8_kv: self.q8_kv,
+            kv_transform: self.kv_transform,
             delta_slots: self.spec.delta_slots,
             attend_slots: self.spec.attend_slots,
             heads_kv: self.spec.heads_kv,
@@ -586,21 +544,13 @@ impl LoopStep<'_> {
     /// a chunk and the routing of a two-stream range. A prefix kept outside the process is named
     /// by them, so a load that computes otherwise never reads one.
     pub(crate) fn numeric_path(&self) -> String {
-        format!(
-            "kv {}; decode projections {}; chunk projections {}; prefill rows {}; routing {:?}",
-            if self.q8_kv { "int8-g32" } else { "f16" },
-            if self.dq {
-                "f32 decode matvec"
-            } else {
-                "q8_1 matvec"
-            },
-            if self.exact_chunks {
-                "dequantizing gemm"
-            } else {
-                "mmq"
-            },
+        attend::format_step_numeric_path(
+            self.q8_kv,
+            self.dq,
+            self.exact_chunks,
             self.rows.piece_rows,
-            self.routing,
+            &self.routing,
+            self.kv_transform,
         )
     }
 
@@ -796,6 +746,7 @@ impl LoopStep<'_> {
             && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
             && !self.dq
             && !self.exact_chunks
+            && (self.kv_transform.is_none() || self.kv_transform.uses_fused_kv8())
             && self.attn_dims.head_dim == HEAD_DIM
             && gqa_ok
             && (self.spec.delta_slots == 0

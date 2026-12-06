@@ -101,18 +101,48 @@ fn lineage_quality_leg() {
     // `=rows` the one-row steps (the scored positions, and a prompt's last piece when it is one
     // row); any other value puts both. Exact reference runs always keep `F16` KV caches.
     let exact = std::env::var("KVQ_EXACT").ok();
+    let kv_transform = match std::env::var("KVQ_HADAMARD") {
+        Ok(raw) => crate::family::kv_format::KvTransformMeta::parse(&raw).expect("KVQ_HADAMARD"),
+        Err(std::env::VarError::NotPresent) => crate::family::kv_format::KvTransformMeta::NONE,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("KVQ_HADAMARD is not valid UTF-8"),
+    };
+    let kv_override = match std::env::var("KVQ_KV") {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "f16" | "fp16" | "f32" => Some(false),
+            "q8" | "int8" | "int8_g32" => Some(true),
+            other => panic!("KVQ_KV must be f16 or q8, got {other:?}"),
+        },
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("KVQ_KV is not valid UTF-8"),
+    };
     let q8_kv = if exact.is_some() {
+        assert!(
+            kv_override != Some(true),
+            "KVQ_KV=q8 cannot be combined with KVQ_EXACT exact F16 reference"
+        );
+        assert!(
+            kv_transform.is_none(),
+            "KVQ_HADAMARD={} cannot be combined with KVQ_EXACT exact F16 reference",
+            kv_transform.tag()
+        );
         false
     } else {
-        LoopStep::default_q8_kv(&model)
+        kv_override.unwrap_or_else(|| LoopStep::default_q8_kv(&model))
     };
-    let mut step = LoopStep::open_model_with_kv(
+    assert!(
+        q8_kv || kv_transform.is_none(),
+        "KVQ_HADAMARD={} requires q8 KV cache, not F16",
+        kv_transform.tag()
+    );
+    let mut step = LoopStep::open_model_with_kv_transform(
         ctx.clone(),
         &loaded,
         &model,
         routing,
         run.context + 1,
         q8_kv,
+        kv_transform,
     )
     .expect("step");
     let (rows, chunks) = match exact.as_deref() {
@@ -123,8 +153,9 @@ fn lineage_quality_leg() {
     };
     step.set_exact_routes(rows, chunks);
     println!(
-        "kvq lineage leg: {} exact={exact:?} q8_kv={q8_kv}",
-        model.family
+        "kvq lineage leg: {} exact={exact:?} q8_kv={q8_kv} hadamard={}",
+        model.family,
+        kv_transform.tag()
     );
     let shape = model.shape;
     // `KVQ_EXACT_CLASS` puts one class of products of the looped Q4_K_M file on the decoding

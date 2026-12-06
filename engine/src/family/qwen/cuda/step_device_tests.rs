@@ -5745,265 +5745,334 @@ fn sensenova_q8_kv_quality_and_512k_envelope() {
     );
 }
 
+struct SynthG4Fixture {
+    ctx: Rc<CudaContext>,
+    model: crate::family::qwen::recipe::Model,
+    routing: super::step::Routing,
+    loaded: crate::family::project::cuda::CudaWeights,
+    embed_table: Vec<f32>,
+}
+
+const SYNTH_HIDDEN: usize = 256;
+const SYNTH_FF: usize = 512;
+const SYNTH_HQ: usize = 16;
+const SYNTH_HKV: usize = 4;
+const SYNTH_HD: usize = 256;
+const SYNTH_VOCAB: usize = 256;
+const SYNTH_CEILING_ROWS: usize = 512;
+
+impl SynthG4Fixture {
+    fn open() -> Self {
+        use crate::family::project::cuda::{CudaWeight, CudaWeights};
+        use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
+        use crate::family::qwen::sensenova::RopePlan;
+        use crate::family::qwen::sensenova::weights::LoopShape;
+        use crate::kernels::cuda::QuantTensor;
+        use crate::weights::GgufType;
+
+        fn lcg_f32(state: &mut u64) -> f32 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+        }
+
+        fn q8_0_weight(
+            ctx: &CudaContext,
+            name: &str,
+            rows: usize,
+            k: usize,
+            seed: u64,
+            scale: f32,
+        ) -> CudaWeight {
+            let blocks_per_row = k / 32;
+            let row_bytes = blocks_per_row * 34;
+            let source_len = rows * row_bytes;
+            let mut data = vec![0u8; source_len];
+            let mut rng = seed;
+            let scale_bits = half::f16::from_f32(scale).to_le_bytes();
+            for row in 0..rows {
+                for blk in 0..blocks_per_row {
+                    let off = row * row_bytes + blk * 34;
+                    data[off..off + 2].copy_from_slice(&scale_bits);
+                    for j in 0..32 {
+                        let q = (lcg_f32(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
+                        data[off + 2 + j] = q as u8;
+                    }
+                }
+            }
+            let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                dst.copy_from_slice(&data[at..at + dst.len()]);
+                Ok(())
+            };
+            let weight = ctx
+                .upload_native(
+                    QuantTensor {
+                        name: "synth_g4",
+                        ty: GgufType::Q80,
+                        n_rows: rows,
+                        k,
+                        source_len,
+                    },
+                    1 << 20,
+                    &mut read,
+                )
+                .unwrap();
+            CudaWeight::Native {
+                name: name.to_owned(),
+                weight,
+            }
+        }
+
+        fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
+            CudaWeight::Raw {
+                name: name.to_owned(),
+                ty: GgufType::F32,
+                buffer: ctx.upload(&le_f32(vals)).unwrap(),
+            }
+        }
+
+        let ctx = Rc::new(CudaContext::new().unwrap());
+        let shape = LoopShape {
+            hidden: SYNTH_HIDDEN,
+            feed_forward: SYNTH_FF,
+            heads_q: SYNTH_HQ,
+            heads_kv: SYNTH_HKV,
+            head_dim: SYNTH_HD,
+            delta_key_heads: 2,
+            delta_key_dim: 128,
+            delta_value_heads: 4,
+            delta_value_dim: 128,
+            conv_kernel: 4,
+            vocab: SYNTH_VOCAB,
+            context: SYNTH_CEILING_ROWS,
+            eps: 1e-6,
+        };
+        let visits: Vec<Visit> = every_nth_attends(4, 4);
+        let model = Model {
+            family: "sensenova",
+            shape,
+            visits,
+            blocks: Blocks {
+                split_delta_inputs: false,
+                experts: false,
+            },
+            experts: None,
+            rope: RopePlan {
+                dims: 64,
+                sections: [32, 0, 0, 0],
+                freq_base: 10_000.0,
+                factor: 1.0,
+                original_context: SYNTH_CEILING_ROWS,
+            },
+        };
+        let routing = super::step::Routing {
+            pre_scale: 1.0,
+            iterations: 1,
+            fixed_identity: false,
+        };
+        let ones_h = vec![1.0_f32; SYNTH_HIDDEN];
+        let ones_hd = vec![1.0_f32; SYNTH_HD];
+        let ones_vd = vec![1.0_f32; shape.delta_value_dim];
+        let mut weights_vec = vec![
+            raw_f32(&ctx, "output_norm.weight", &ones_h),
+            q8_0_weight(&ctx, "output.weight", SYNTH_VOCAB, SYNTH_HIDDEN, 101, 0.01),
+        ];
+        for b in 0..4usize {
+            let stem = format!("blk.{b}");
+            weights_vec.push(raw_f32(&ctx, &format!("{stem}.attn_norm.weight"), &ones_h));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.post_attention_norm.weight"),
+                &ones_h,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ffn_gate.weight"),
+                SYNTH_FF,
+                SYNTH_HIDDEN,
+                200 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ffn_up.weight"),
+                SYNTH_FF,
+                SYNTH_HIDDEN,
+                300 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ffn_down.weight"),
+                SYNTH_HIDDEN,
+                SYNTH_FF,
+                400 + b as u64,
+                0.002,
+            ));
+            if b != 3 {
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.attn_qkv_gate.weight"),
+                    shape.qkvz_dim(),
+                    SYNTH_HIDDEN,
+                    500 + b as u64,
+                    0.002,
+                ));
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.ssm_beta_alpha.weight"),
+                    2 * shape.delta_value_heads,
+                    SYNTH_HIDDEN,
+                    600 + b as u64,
+                    0.002,
+                ));
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.ssm_out.weight"),
+                    SYNTH_HIDDEN,
+                    shape.delta_inner(),
+                    700 + b as u64,
+                    0.002,
+                ));
+                weights_vec.push(raw_f32(
+                    &ctx,
+                    &format!("{stem}.ssm_conv1d.weight"),
+                    &vec![0.1_f32; shape.conv_dim() * shape.conv_kernel],
+                ));
+                weights_vec.push(raw_f32(
+                    &ctx,
+                    &format!("{stem}.ssm_a"),
+                    &vec![-0.2_f32; shape.delta_value_heads],
+                ));
+                weights_vec.push(raw_f32(
+                    &ctx,
+                    &format!("{stem}.ssm_dt.bias"),
+                    &vec![0.05_f32; shape.delta_value_heads],
+                ));
+                weights_vec.push(raw_f32(&ctx, &format!("{stem}.ssm_norm.weight"), &ones_vd));
+            } else {
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.attn_q.weight"),
+                    2 * SYNTH_HQ * SYNTH_HD,
+                    SYNTH_HIDDEN,
+                    801,
+                    0.0015,
+                ));
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.attn_k.weight"),
+                    SYNTH_HKV * SYNTH_HD,
+                    SYNTH_HIDDEN,
+                    802,
+                    0.0015,
+                ));
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.attn_v.weight"),
+                    SYNTH_HKV * SYNTH_HD,
+                    SYNTH_HIDDEN,
+                    803,
+                    0.0015,
+                ));
+                weights_vec.push(q8_0_weight(
+                    &ctx,
+                    &format!("{stem}.attn_output.weight"),
+                    SYNTH_HIDDEN,
+                    SYNTH_HQ * SYNTH_HD,
+                    804,
+                    0.001,
+                ));
+                weights_vec.push(raw_f32(
+                    &ctx,
+                    &format!("{stem}.attn_q_norm.weight"),
+                    &ones_hd,
+                ));
+                weights_vec.push(raw_f32(
+                    &ctx,
+                    &format!("{stem}.attn_k_norm.weight"),
+                    &ones_hd,
+                ));
+            }
+        }
+        let loaded = CudaWeights::from_weights(weights_vec).unwrap();
+        let mut embed_table = vec![0.0_f32; SYNTH_VOCAB * SYNTH_HIDDEN];
+        let mut rng = 0xCAFE_4444_0001_u64;
+        for v in &mut embed_table {
+            *v = 0.25 * lcg_f32(&mut rng);
+        }
+        Self {
+            ctx,
+            model,
+            routing,
+            loaded,
+            embed_table,
+        }
+    }
+
+    fn gather(&self, toks: &[u32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(toks.len() * SYNTH_HIDDEN);
+        for &t in toks {
+            let base = (t as usize) * SYNTH_HIDDEN;
+            out.extend_from_slice(&self.embed_table[base..base + SYNTH_HIDDEN]);
+        }
+        out
+    }
+
+    fn argmax(logits: &[f32]) -> u32 {
+        logits[..SYNTH_VOCAB]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx as u32)
+            .unwrap()
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let (xf, yf) = (x as f64, y as f64);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+    }
+}
+
 #[test]
 fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
     use super::step::LoopStep;
-    use crate::family::project::cuda::{CudaWeight, CudaWeights};
-    use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
-    use crate::family::qwen::sensenova::RopePlan;
-    use crate::family::qwen::sensenova::weights::LoopShape;
     use crate::family::sampler::{Sampler, SamplingParams};
-    use crate::kernels::cuda::QuantTensor;
-    use crate::weights::GgufType;
 
     if !device_present("loopstep_group4_q8_batched_window_parity_and_graph_replay") {
         return;
     }
 
-    const HIDDEN: usize = 256;
-    const FF: usize = 512;
-    const HQ: usize = 16;
-    const HKV: usize = 4;
-    const HD: usize = 256;
-    const VOCAB: usize = 256;
-    const CEILING_ROWS: usize = 512;
-
-    fn lcg_f32(state: &mut u64) -> f32 {
-        *state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
-    }
-
-    fn q8_0_weight(
-        ctx: &CudaContext,
-        name: &str,
-        rows: usize,
-        k: usize,
-        seed: u64,
-        scale: f32,
-    ) -> CudaWeight {
-        let blocks_per_row = k / 32;
-        let row_bytes = blocks_per_row * 34;
-        let source_len = rows * row_bytes;
-        let mut data = vec![0u8; source_len];
-        let mut rng = seed;
-        let scale_bits = half::f16::from_f32(scale).to_le_bytes();
-        for row in 0..rows {
-            for blk in 0..blocks_per_row {
-                let off = row * row_bytes + blk * 34;
-                data[off..off + 2].copy_from_slice(&scale_bits);
-                for j in 0..32 {
-                    let q = (lcg_f32(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
-                    data[off + 2 + j] = q as u8;
-                }
-            }
-        }
-        let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
-            dst.copy_from_slice(&data[at..at + dst.len()]);
-            Ok(())
-        };
-        let weight = ctx
-            .upload_native(
-                QuantTensor {
-                    name: "synth_g4",
-                    ty: GgufType::Q80,
-                    n_rows: rows,
-                    k,
-                    source_len,
-                },
-                1 << 20,
-                &mut read,
-            )
-            .unwrap();
-        CudaWeight::Native {
-            name: name.to_owned(),
-            weight,
-        }
-    }
-
-    fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
-        CudaWeight::Raw {
-            name: name.to_owned(),
-            ty: GgufType::F32,
-            buffer: ctx.upload(&le_f32(vals)).unwrap(),
-        }
-    }
-
-    let ctx = Rc::new(CudaContext::new().unwrap());
-    let shape = LoopShape {
-        hidden: HIDDEN,
-        feed_forward: FF,
-        heads_q: HQ,
-        heads_kv: HKV,
-        head_dim: HD,
-        delta_key_heads: 2,
-        delta_key_dim: 128,
-        delta_value_heads: 4,
-        delta_value_dim: 128,
-        conv_kernel: 4,
-        vocab: VOCAB,
-        context: CEILING_ROWS,
-        eps: 1e-6,
-    };
-    let visits: Vec<Visit> = every_nth_attends(4, 4);
-    let model = Model {
-        family: "sensenova",
-        shape,
-        visits,
-        blocks: Blocks {
-            split_delta_inputs: false,
-            experts: false,
-        },
-        experts: None,
-        rope: RopePlan {
-            dims: 64,
-            sections: [32, 0, 0, 0],
-            freq_base: 10_000.0,
-            factor: 1.0,
-            original_context: CEILING_ROWS,
-        },
-    };
-    let routing = super::step::Routing {
-        pre_scale: 1.0,
-        iterations: 1,
-        fixed_identity: false,
-    };
-
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
     // Pin default-on allowlist and format-identity separation (Int8G32 vs F16).
-    assert!(LoopStep::default_q8_kv(&model));
-    let ones_h = vec![1.0_f32; HIDDEN];
-    let ones_hd = vec![1.0_f32; HD];
-    let ones_vd = vec![1.0_f32; shape.delta_value_dim];
-    let mut weights_vec = vec![
-        raw_f32(&ctx, "output_norm.weight", &ones_h),
-        q8_0_weight(&ctx, "output.weight", VOCAB, HIDDEN, 101, 0.01),
-    ];
-    for b in 0..4usize {
-        let stem = format!("blk.{b}");
-        weights_vec.push(raw_f32(&ctx, &format!("{stem}.attn_norm.weight"), &ones_h));
-        weights_vec.push(raw_f32(
-            &ctx,
-            &format!("{stem}.post_attention_norm.weight"),
-            &ones_h,
-        ));
-        weights_vec.push(q8_0_weight(
-            &ctx,
-            &format!("{stem}.ffn_gate.weight"),
-            FF,
-            HIDDEN,
-            200 + b as u64,
-            0.002,
-        ));
-        weights_vec.push(q8_0_weight(
-            &ctx,
-            &format!("{stem}.ffn_up.weight"),
-            FF,
-            HIDDEN,
-            300 + b as u64,
-            0.002,
-        ));
-        weights_vec.push(q8_0_weight(
-            &ctx,
-            &format!("{stem}.ffn_down.weight"),
-            HIDDEN,
-            FF,
-            400 + b as u64,
-            0.002,
-        ));
-        if b != 3 {
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.attn_qkv_gate.weight"),
-                shape.qkvz_dim(),
-                HIDDEN,
-                500 + b as u64,
-                0.002,
-            ));
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.ssm_beta_alpha.weight"),
-                2 * shape.delta_value_heads,
-                HIDDEN,
-                600 + b as u64,
-                0.002,
-            ));
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.ssm_out.weight"),
-                HIDDEN,
-                shape.delta_inner(),
-                700 + b as u64,
-                0.002,
-            ));
-            weights_vec.push(raw_f32(
-                &ctx,
-                &format!("{stem}.ssm_conv1d.weight"),
-                &vec![0.1_f32; shape.conv_dim() * shape.conv_kernel],
-            ));
-            weights_vec.push(raw_f32(
-                &ctx,
-                &format!("{stem}.ssm_a"),
-                &vec![-0.2_f32; shape.delta_value_heads],
-            ));
-            weights_vec.push(raw_f32(
-                &ctx,
-                &format!("{stem}.ssm_dt.bias"),
-                &vec![0.05_f32; shape.delta_value_heads],
-            ));
-            weights_vec.push(raw_f32(&ctx, &format!("{stem}.ssm_norm.weight"), &ones_vd));
-        } else {
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.attn_q.weight"),
-                2 * HQ * HD,
-                HIDDEN,
-                801,
-                0.0015,
-            ));
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.attn_k.weight"),
-                HKV * HD,
-                HIDDEN,
-                802,
-                0.0015,
-            ));
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.attn_v.weight"),
-                HKV * HD,
-                HIDDEN,
-                803,
-                0.0015,
-            ));
-            weights_vec.push(q8_0_weight(
-                &ctx,
-                &format!("{stem}.attn_output.weight"),
-                HIDDEN,
-                HQ * HD,
-                804,
-                0.001,
-            ));
-            weights_vec.push(raw_f32(
-                &ctx,
-                &format!("{stem}.attn_q_norm.weight"),
-                &ones_hd,
-            ));
-            weights_vec.push(raw_f32(
-                &ctx,
-                &format!("{stem}.attn_k_norm.weight"),
-                &ones_hd,
-            ));
-        }
-    }
-    let loaded = CudaWeights::from_weights(weights_vec).unwrap();
+    assert!(LoopStep::default_q8_kv(&f.model));
 
-    let mut batched = LoopStep::open_model(ctx.clone(), &loaded, &model, routing, CEILING_ROWS)
-        .expect("open default-on g4 Int8G32 step");
-    let f16_step =
-        LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, CEILING_ROWS, false)
-            .expect("open explicit f16 step");
+    let mut batched = LoopStep::open_model(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+    )
+    .expect("open default-on g4 Int8G32 step");
+    let f16_step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open explicit f16 step");
     assert_eq!(batched.kv_format_label(), "int8-g32");
     assert_eq!(f16_step.kv_format_label(), "f16");
     assert_ne!(batched.prefix_path(), f16_step.prefix_path());
@@ -6013,30 +6082,26 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
     assert!(!f16_step.can_batch_window());
     drop(f16_step);
 
-    let mut seq =
-        LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, CEILING_ROWS, true)
-            .expect("open sequential reference g4 Int8G32 step");
-
-    let mut embed_table = vec![0.0_f32; VOCAB * HIDDEN];
-    let mut rng = 0xCAFE_4444_0001_u64;
-    for v in &mut embed_table {
-        *v = 0.25 * lcg_f32(&mut rng);
-    }
-    let gather = |toks: &[u32]| -> Vec<f32> {
-        let mut out = Vec::with_capacity(toks.len() * HIDDEN);
-        for &t in toks {
-            let base = (t as usize) * HIDDEN;
-            out.extend_from_slice(&embed_table[base..base + HIDDEN]);
-        }
-        out
-    };
+    let mut seq = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+    )
+    .expect("open sequential reference g4 Int8G32 step");
 
     // Three live concurrent sessions with distinct prompt lengths crossing 64-key tile boundaries.
     let prompts: [Vec<u32>; 3] = [
-        (0..71u32).map(|i| (i * 7 + 3) % (VOCAB as u32)).collect(),
-        (0..135u32).map(|i| (i * 11 + 5) % (VOCAB as u32)).collect(),
+        (0..71u32)
+            .map(|i| (i * 7 + 3) % (SYNTH_VOCAB as u32))
+            .collect(),
+        (0..135u32)
+            .map(|i| (i * 11 + 5) % (SYNTH_VOCAB as u32))
+            .collect(),
         (0..205u32)
-            .map(|i| (i * 19 + 13) % (VOCAB as u32))
+            .map(|i| (i * 19 + 13) % (SYNTH_VOCAB as u32))
             .collect(),
     ];
     let mut parts_b = [
@@ -6050,7 +6115,7 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
         seq.new_part(256).unwrap(),
     ];
     for i in 0..3 {
-        let emb = gather(&prompts[i]);
+        let emb = f.gather(&prompts[i]);
         batched.swap_part(&mut parts_b[i]);
         batched.prefill(&emb, 0).unwrap();
         batched.swap_part(&mut parts_b[i]);
@@ -6062,10 +6127,14 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
         parts_s[i].fed = prompts[i].len();
     }
     // Exercise dynamic grow_part on live Int8G32 group=4 sessions before batched decode.
-    batched.grow_part(&mut parts_b[1], CEILING_ROWS).unwrap();
-    batched.grow_part(&mut parts_b[2], CEILING_ROWS).unwrap();
-    seq.grow_part(&mut parts_s[1], CEILING_ROWS).unwrap();
-    seq.grow_part(&mut parts_s[2], CEILING_ROWS).unwrap();
+    batched
+        .grow_part(&mut parts_b[1], SYNTH_CEILING_ROWS)
+        .unwrap();
+    batched
+        .grow_part(&mut parts_b[2], SYNTH_CEILING_ROWS)
+        .unwrap();
+    seq.grow_part(&mut parts_s[1], SYNTH_CEILING_ROWS).unwrap();
+    seq.grow_part(&mut parts_s[2], SYNTH_CEILING_ROWS).unwrap();
 
     // Run 8 decode steps comparing batched WindowWalk (`step_parts_drawn`) against sequential
     // per-session decode with CUDA Graph capture + replay (`decode`).
@@ -6078,27 +6147,21 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
                 &mut [p0, p1, p2],
                 &cur,
                 &[&greedy, &greedy, &greedy],
-                VOCAB,
-                |t| Ok(gather(t)),
+                SYNTH_VOCAB,
+                |t| Ok(f.gather(t)),
             )
             .expect("batched g4 Int8G32 step_parts_drawn");
 
         let mut drawn_s = Vec::with_capacity(3);
         for i in 0..3 {
-            let emb = gather(&[cur[i]]);
+            let emb = f.gather(&[cur[i]]);
             let pos = parts_s[i].fed;
             seq.swap_part(&mut parts_s[i]);
             seq.decode(&emb, pos).expect("sequential g4 decode + graph");
-            let logits = drain_row(&ctx, &seq);
+            let logits = drain_row(&f.ctx, &seq);
             seq.swap_part(&mut parts_s[i]);
             parts_s[i].fed = pos + 1;
-            let next_tok = logits[..VOCAB]
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(idx, _)| idx as u32)
-                .unwrap();
-            drawn_s.push(next_tok);
+            drawn_s.push(SynthG4Fixture::argmax(&logits));
         }
         assert_eq!(
             drawn_b, drawn_s,
@@ -6108,6 +6171,442 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
     }
     eprintln!(
         "loopstep_group4_q8_batched_window: 3 live sessions x 8 steps matched sequential graph decode bit-identically"
+    );
+}
+
+#[test]
+fn loop_step_q8_hadamard_end_to_end() {
+    use super::step::LoopStep;
+    use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, Resolved, with_test_probe_rate};
+    use crate::family::kv_format::KvTransformMeta;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::session::{PrefixIdentity, PrefixStore, SaveKind, StoreLimits};
+    use crate::family::session_park::open_card_disk;
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+    use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::spec_host::TappedStep;
+    use crate::family::step::state_disk::StateFamily;
+
+    if !device_present("loop_step_q8_hadamard_end_to_end") {
+        return;
+    }
+
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+
+    // 1. Unsupported transform modes/formats/geometries must fail closed on LoopStep.
+    assert!(
+        LoopStep::open_model_with_kv_transform(
+            f.ctx.clone(),
+            &f.loaded,
+            &f.model,
+            f.routing,
+            SYNTH_CEILING_ROWS,
+            false,
+            KvTransformMeta::QWEN36_Q8_DH256,
+        )
+        .is_err(),
+        "explicit F16 LoopStep must reject q8_dh256"
+    );
+    assert!(
+        LoopStep::open_model_with_kv_transform(
+            f.ctx.clone(),
+            &f.loaded,
+            &f.model,
+            f.routing,
+            SYNTH_CEILING_ROWS,
+            true,
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256,
+        )
+        .is_err(),
+        "LoopStep must reject sub-byte research carrier q4_sym_dh256"
+    );
+    assert!(
+        LoopStep::open_model_with_kv_transform(
+            f.ctx.clone(),
+            &f.loaded,
+            &f.model,
+            f.routing,
+            SYNTH_CEILING_ROWS,
+            true,
+            KvTransformMeta::INKLING_DH128,
+        )
+        .is_err(),
+        "d=256 LoopStep must reject dh128"
+    );
+
+    // 2. Transform identity separation vs untransformed Int8G32.
+    let mut step_rot = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+        KvTransformMeta::QWEN36_Q8_DH256,
+    )
+    .expect("open rotated LoopStep");
+    let mut step_plain = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+    )
+    .expect("open plain LoopStep");
+
+    assert_ne!(step_rot.prefix_path(), step_plain.prefix_path());
+    let expected_tx_tag = format!("kv_transform {}", KvTransformMeta::QWEN36_Q8_DH256.tag());
+    assert!(
+        step_rot.numeric_path().contains(&expected_tx_tag),
+        "expected {expected_tx_tag:?} in numeric_path: {}",
+        step_rot.numeric_path()
+    );
+    assert!(!step_plain.numeric_path().contains("kv_transform "));
+    assert!(step_rot.can_batch_window());
+    assert!(step_rot.snapshot_shape().has_visit_transforms());
+    assert!(!step_plain.snapshot_shape().has_visit_transforms());
+
+    // 3. Chunk prefill (At::Chunk) + speculative multi-row verify (At::Row m=4) vs 40 single-token
+    //    decodes (At::Row n=1) with CUDA Graph capture/replay.
+    let prompt: Vec<u32> = (0..48u32)
+        .map(|i| (i * 13 + 7) % (SYNTH_VOCAB as u32))
+        .collect();
+    step_rot
+        .prefill(&f.gather(&prompt[..36]), 0)
+        .expect("rotated chunk prefill");
+    let mut taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step_rot.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    let verify_logits = step_rot
+        .verify_rows_tapped(&f.gather(&prompt[36..40]), 36, &mut taps)
+        .expect("rotated At::Row m=4 verify");
+    assert_eq!(verify_logits.len(), 4);
+
+    let mut step_seq = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+        KvTransformMeta::QWEN36_Q8_DH256,
+    )
+    .expect("open sequential rotated LoopStep");
+    let mut seq_logits = Vec::with_capacity(4);
+    for (pos, &tok) in prompt.iter().take(40).enumerate() {
+        step_seq
+            .decode(&f.gather(&[tok]), pos)
+            .expect("rotated single-token decode");
+        if pos >= 36 {
+            seq_logits.push(drain_row(&f.ctx, &step_seq));
+        }
+    }
+    for k in 0..4usize {
+        let cos = SynthG4Fixture::cosine(
+            &verify_logits[k][..SYNTH_VOCAB],
+            &seq_logits[k][..SYNTH_VOCAB],
+        );
+        assert!(
+            cos > 0.9999,
+            "At::Chunk + At::Row m=4 verify row {k} diverged from sequential decode: cos={cos:.6}"
+        );
+        assert_eq!(
+            SynthG4Fixture::argmax(&verify_logits[k]),
+            SynthG4Fixture::argmax(&seq_logits[k]),
+            "At::Row m=4 top-1 mismatch at verify offset {k}"
+        );
+    }
+    drop(step_rot);
+
+    // 4. Batched multi-sequence window (`step_parts_drawn` + `grow_part`) vs sequential `decode`
+    //    under QWEN36_Q8_DH256 (pins unfused batched WindowWalk == fused single-token decode).
+    let mut batched = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+        KvTransformMeta::QWEN36_Q8_DH256,
+    )
+    .expect("open batched rotated LoopStep");
+    let prompts: [Vec<u32>; 3] = [
+        (0..71u32)
+            .map(|i| (i * 7 + 3) % (SYNTH_VOCAB as u32))
+            .collect(),
+        (0..135u32)
+            .map(|i| (i * 11 + 5) % (SYNTH_VOCAB as u32))
+            .collect(),
+        (0..205u32)
+            .map(|i| (i * 19 + 13) % (SYNTH_VOCAB as u32))
+            .collect(),
+    ];
+    let mut parts_b = [
+        batched.new_part(256).unwrap(),
+        batched.new_part(256).unwrap(),
+        batched.new_part(256).unwrap(),
+    ];
+    let mut parts_s = [
+        step_seq.new_part(256).unwrap(),
+        step_seq.new_part(256).unwrap(),
+        step_seq.new_part(256).unwrap(),
+    ];
+    for i in 0..3 {
+        let emb = f.gather(&prompts[i]);
+        batched.swap_part(&mut parts_b[i]);
+        batched.prefill(&emb, 0).unwrap();
+        batched.swap_part(&mut parts_b[i]);
+        parts_b[i].fed = prompts[i].len();
+
+        step_seq.swap_part(&mut parts_s[i]);
+        step_seq.prefill(&emb, 0).unwrap();
+        step_seq.swap_part(&mut parts_s[i]);
+        parts_s[i].fed = prompts[i].len();
+    }
+    batched
+        .grow_part(&mut parts_b[1], SYNTH_CEILING_ROWS)
+        .unwrap();
+    batched
+        .grow_part(&mut parts_b[2], SYNTH_CEILING_ROWS)
+        .unwrap();
+    step_seq
+        .grow_part(&mut parts_s[1], SYNTH_CEILING_ROWS)
+        .unwrap();
+    step_seq
+        .grow_part(&mut parts_s[2], SYNTH_CEILING_ROWS)
+        .unwrap();
+
+    let greedy = Sampler::new(SamplingParams::greedy(), 0);
+    let mut cur = [17u32, 42u32, 99u32];
+    for step_idx in 0..6usize {
+        let [p0, p1, p2] = &mut parts_b;
+        let drawn_b = batched
+            .step_parts_drawn(
+                &mut [p0, p1, p2],
+                &cur,
+                &[&greedy, &greedy, &greedy],
+                SYNTH_VOCAB,
+                |t| Ok(f.gather(t)),
+            )
+            .expect("batched rotated step_parts_drawn");
+        let mut drawn_s = Vec::with_capacity(3);
+        for i in 0..3 {
+            let emb = f.gather(&[cur[i]]);
+            let pos = parts_s[i].fed;
+            step_seq.swap_part(&mut parts_s[i]);
+            step_seq
+                .decode(&emb, pos)
+                .expect("sequential rotated decode");
+            let logits = drain_row(&f.ctx, &step_seq);
+            step_seq.swap_part(&mut parts_s[i]);
+            parts_s[i].fed = pos + 1;
+            drawn_s.push(SynthG4Fixture::argmax(&logits));
+        }
+        assert_eq!(
+            drawn_b, drawn_s,
+            "rotated batched WindowWalk diverged from sequential decode at step {step_idx}"
+        );
+        cur = [drawn_b[0], drawn_b[1], drawn_b[2]];
+    }
+    drop(batched);
+    drop(step_seq);
+
+    // 5. Prefix snapshot + StepDiskTier persistence + cross-transform negative isolation + restart
+    //    parity & continued greedy generation.
+    let mut step_persist = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+        KvTransformMeta::QWEN36_Q8_DH256,
+    )
+    .expect("open persist rotated LoopStep");
+    step_persist
+        .prefill(&f.gather(&prompt[..40]), 0)
+        .expect("prefill for persistence");
+    let snap_rot = step_persist
+        .export_snapshot(40)
+        .expect("export rotated snapshot");
+    assert_eq!(
+        snap_rot.shape().visit_transforms,
+        vec![KvTransformMeta::QWEN36_Q8_DH256]
+    );
+    assert!(
+        step_plain
+            .import_snapshot(&snap_rot, Some(&prompt[..40]))
+            .is_err(),
+        "untransformed LoopStep must reject rotated StateSnapshot"
+    );
+
+    let mut golden_tokens = Vec::with_capacity(4);
+    let mut tok = prompt[40];
+    for pos in 40..44usize {
+        step_persist
+            .decode(&f.gather(&[tok]), pos)
+            .expect("golden continued decode");
+        tok = SynthG4Fixture::argmax(&drain_row(&f.ctx, &step_persist));
+        golden_tokens.push(tok);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let resolved = Resolved {
+        dir: dir.path().join("cache"),
+        quota_bytes: 128 << 20,
+        host_bytes: None,
+    };
+    let limits = StoreLimits {
+        roots: 0,
+        entries: 4,
+    };
+    let ident = PrefixIdentity::pinned("synth_g4_w", "synth_g4_tok", "synth_g4_tpl");
+    let pos_enc = PositionEncoding::rotary(
+        f.model.rope.dims,
+        f.model.rope.freq_base,
+        f.model.rope.factor,
+        f.model.rope.original_context,
+        [
+            f.model.rope.sections[0] as u32,
+            f.model.rope.sections[1] as u32,
+            f.model.rope.sections[2] as u32,
+        ],
+        None,
+    );
+    {
+        let mut store = PrefixStore::with_limits(limits);
+        assert!(
+            store
+                .save_loaded(
+                    &prompt[..41],
+                    prompt[40],
+                    step_persist.prefix_path(),
+                    SaveKind::Tip,
+                    snap_rot.clone(),
+                )
+                .unwrap()
+        );
+        let shape_persist = step_persist.snapshot_shape();
+        let mut disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+            open_card_disk(
+                limits,
+                &ident,
+                step_persist.dormant_recall(),
+                &shape_persist,
+                &resolved,
+                None,
+                "hadamard-rot",
+                &step_persist.numeric_path(),
+                step_persist.can_batch_window(),
+                &pos_enc,
+            )
+        })
+        .expect("open rotated card disk");
+        let family = StateFamily::new(&shape_persist, 1 << 20);
+        disk.drain_within(&family, &store, &|_, _| std::time::Duration::from_secs(30));
+        assert!(disk.tier.cache.has_exact(&prompt[..41]));
+    }
+    drop(step_persist);
+
+    // Reopen under plain NONE -> must never hit or restore rotated disk entry.
+    {
+        let mut store_plain = PrefixStore::with_limits(limits);
+        let shape_plain = step_plain.snapshot_shape();
+        let mut disk_plain = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+            open_card_disk(
+                limits,
+                &ident,
+                step_plain.dormant_recall(),
+                &shape_plain,
+                &resolved,
+                None,
+                "hadamard-plain",
+                &step_plain.numeric_path(),
+                step_plain.can_batch_window(),
+                &pos_enc,
+            )
+        })
+        .expect("open plain card disk");
+        let mut family_plain = StateFamily::new(&shape_plain, 1 << 20);
+        disk_plain.promote(
+            &mut family_plain,
+            &mut store_plain,
+            &step_plain.prefix_path(),
+            &prompt[..42],
+        );
+        assert!(
+            store_plain
+                .snapshot_for(&prompt[..41], &step_plain.prefix_path())
+                .is_none(),
+            "plain disk reopen must isolate rotated entries"
+        );
+    }
+
+    // Reopen under matching QWEN36_Q8_DH256 -> promote from disk, import, continue greedy tokens bit-identically.
+    let mut step_reopen = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+        KvTransformMeta::QWEN36_Q8_DH256,
+    )
+    .expect("reopen rotated LoopStep");
+    let mut store_reopen = PrefixStore::with_limits(limits);
+    let shape_reopen = step_reopen.snapshot_shape();
+    let mut disk_reopen = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        open_card_disk(
+            limits,
+            &ident,
+            step_reopen.dormant_recall(),
+            &shape_reopen,
+            &resolved,
+            None,
+            "hadamard-reopen",
+            &step_reopen.numeric_path(),
+            step_reopen.can_batch_window(),
+            &pos_enc,
+        )
+    })
+    .expect("reopen rotated card disk");
+    let mut family_reopen = StateFamily::new(&shape_reopen, 1 << 20);
+    disk_reopen.promote(
+        &mut family_reopen,
+        &mut store_reopen,
+        &step_reopen.prefix_path(),
+        &prompt[..42],
+    );
+    let restored_snap = store_reopen
+        .snapshot_for(&prompt[..41], &step_reopen.prefix_path())
+        .expect("rotated disk entry must promote under matching transform");
+    step_reopen
+        .import_snapshot(restored_snap, Some(&prompt[..40]))
+        .expect("import restored rotated snapshot");
+    let mut reopen_tokens = Vec::with_capacity(4);
+    let mut tok_r = prompt[40];
+    for pos in 40..44usize {
+        step_reopen
+            .decode(&f.gather(&[tok_r]), pos)
+            .expect("reopened continued decode");
+        tok_r = SynthG4Fixture::argmax(&drain_row(&f.ctx, &step_reopen));
+        reopen_tokens.push(tok_r);
+    }
+    assert_eq!(
+        reopen_tokens, golden_tokens,
+        "continued generation after rotated disk restore must match bit-identically"
+    );
+
+    eprintln!(
+        "LOOP_STEP_Q8_HADAMARD_E2E_OK verify_m4_parity=true batched_window_parity=true disk_restart_parity=true golden_tokens={golden_tokens:?}"
     );
 }
 
