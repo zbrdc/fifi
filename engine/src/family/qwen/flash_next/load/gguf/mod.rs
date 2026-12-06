@@ -69,6 +69,7 @@ mod testkit;
 pub(in super::super) mod token_feed;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod trunk;
+mod qwen4_recipe;
 mod weight_map;
 
 use std::path::Path;
