@@ -1492,8 +1492,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         Some(self.lru.remove(index).saved.state)
     }
 
-    /// Drops all non-root LRU snapshots from host RAM (for single-tip replacement or zero-COW
-    /// disk-backed continuation when a live session takes exclusive ownership of a restored tip).
+    /// Returns the sole non-root LRU entry `(key, kind, state, tenant_label)` when this store holds
+    /// zero pinned roots and a single LRU tip (`roots == 0, lru.len() == 1`).
     #[cfg_attr(
         not(any(
             test,
@@ -1501,14 +1501,66 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         )),
         allow(
             dead_code,
-            reason = "used by unified-memory disk-backed retention paths"
+            reason = "used by single-session unified-memory disk-backed retention paths"
         )
     )]
-    pub(crate) fn clear_lru(&mut self) {
-        self.lru.clear();
-        if self.restored.is_some() && !self.roots.iter().any(|r| Some(r.id) == self.restored) {
+    pub(crate) fn only_lru_entry(&self) -> Option<(&[u32], SaveKind, &S, Option<&str>)> {
+        if !self.roots.is_empty() || self.lru.len() != 1 {
+            return None;
+        }
+        let stored = self.lru.first()?;
+        (stored.saved.tenant == self.active_tenant).then_some((
+            stored.saved.key.as_slice(),
+            stored.kind,
+            &stored.saved.state,
+            stored.saved.tenant_label.as_deref(),
+        ))
+    }
+
+    /// Returns the most recently restored non-root LRU entry for the active tenant, if any.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "used by single-session unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn restored_lru_entry(&self) -> Option<(&[u32], SaveKind, &S, Option<&str>)> {
+        let restored = self.restored?;
+        let stored = self.lru.iter().find(|entry| entry.id == restored)?;
+        (stored.saved.tenant == self.active_tenant).then_some((
+            stored.saved.key.as_slice(),
+            stored.kind,
+            &stored.saved.state,
+            stored.saved.tenant_label.as_deref(),
+        ))
+    }
+
+    /// Removes the exact matching non-root LRU entry for `(key, active_tenant)` from host RAM.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "used by single-session unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn remove_lru_key(&mut self, key: &[u32]) -> bool {
+        let Some(index) = self.lru.iter().position(|stored| {
+            stored.saved.key == key && stored.saved.tenant == self.active_tenant
+        }) else {
+            return false;
+        };
+        let removed = self.lru.remove(index);
+        if self.restored == Some(removed.id) {
             self.restored = None;
         }
+        true
     }
 
     /// Transfers a replaceable Tip only after the executor proves exclusive live ownership.

@@ -16,7 +16,7 @@ use crate::{
 #[cfg(test)]
 use std::ops::Range;
 
-pub(super) const WINDOW: u32 = 513;
+pub(crate) const WINDOW: u32 = 513;
 const HEADS_KV: u64 = 4;
 const HEAD_DIM: u64 = PREFILL_FLASH_HEAD_DIM as u64;
 const ROPE_THETA: f32 = 10_000.0;
@@ -128,7 +128,7 @@ pub(in crate::family::flint) fn plane_copy_samples() -> Vec<PlaneCopySample> {
 
 /// The model-pinned context ceiling: no `with_limit` may exceed it, whatever the
 /// budget would allow (the budget check still refuses below it when memory is short).
-pub(super) const CONTEXT_CEILING: u32 = 262_144;
+pub(crate) const CONTEXT_CEILING: u32 = 262_144;
 
 #[derive(Clone, Debug)]
 pub(super) struct CacheStep {
@@ -395,6 +395,16 @@ mod native {
 
         pub(in crate::family::flint) fn host_copy(&self) -> &HostCopy {
             &self.host
+        }
+
+        pub(in crate::family::flint) fn has_only_owners(&self, live: Option<&State>) -> bool {
+            self.host.get().is_none()
+                && crate::tensor::ExecutionTensor::all_plane_pairs_unshared(
+                    &self.planes,
+                    live.map(|s| s.planes.as_slice()),
+                    |p| (&p.key, &p.value),
+                    |p| (&p.key, &p.value),
+                )
         }
 
         /// Exports a canonical `StateSnapshot` host buffer on demand for the disk writer without

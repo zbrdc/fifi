@@ -687,7 +687,7 @@ fn flint_mlx_framed_disk_roundtrip_reuses_page_chunks_and_restores_async() {
     });
     disk.host_bytes = Some(1); // force immediate budget spill
 
-    let path = super::super::mlx_executor::FlintPath::now(dir.path(), 512);
+    let path = super::super::mlx_executor::FlintPath::of(dir.path(), 512, 32768);
     let mut store: PrefixStore<PrefixSnapshot, super::super::mlx_executor::FlintPath> =
         PrefixStore::with_limits(StoreLimits {
             roots: 0,

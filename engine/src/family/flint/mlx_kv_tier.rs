@@ -8,7 +8,7 @@
 //! device planes via `PrefixSnapshot::from_canonical_snapshot`.
 
 use super::{
-    factory::{context_limit, tokenizer_pin},
+    factory::tokenizer_pin,
     mlx_executor::{FlintExecutor, FlintPath, PREFIX_STORE_LIMITS},
     mlx_state::{
         PrefixSnapshot, capacity_target, compact_kv_flagged, mlx_canonical_snapshot_shape,
@@ -40,6 +40,7 @@ pub(super) struct FlintDiskFamily<'a> {
     pub(super) context_limit: usize,
     pub(super) frame_rows: Option<usize>,
     pub(super) retention_cap: u64,
+    pub(super) retained_bytes: u64,
 }
 
 impl VecFamily for FlintDiskFamily<'_> {
@@ -128,7 +129,11 @@ impl VecFamily for FlintDiskFamily<'_> {
         let full_cap = restored_full_capacity(pos, limit);
         let need =
             super::mlx_state::mlx_step_state_layout(full_cap as usize)?.standalone_bytes()?;
-        if !crate::family::mlx_budget::disk_restore_admitted(need, 0, self.retention_cap) {
+        if !crate::family::mlx_budget::disk_restore_admitted(
+            need,
+            self.retained_bytes,
+            self.retention_cap,
+        ) {
             return Err(EngError::MemoryPlan(format!(
                 "flint disk restore requires {need} B over retention cap {}",
                 self.retention_cap
@@ -216,12 +221,12 @@ impl FlintExecutor {
         let frame_rows = if mlx_incremental_snapshot_flagged() {
             Some(state_disk::framed_layout_rows(
                 &shape,
-                context_limit() as usize,
+                self.context_limit as usize,
             )?)
         } else {
             None
         };
-        let path = FlintPath::now(&self.root, self.prefill_piece);
+        let path = FlintPath::of(&self.root, self.prefill_piece, self.context_limit);
         let load = match load_identity(&self.root, &self.template_sha, &path, frame_rows) {
             Ok(load) => load,
             Err(error) => {
@@ -244,15 +249,8 @@ impl FlintExecutor {
             PREFIX_STORE_LIMITS.roots + PREFIX_STORE_LIMITS.entries,
         );
         if let Some(disk) = self.disk.as_mut() {
-            disk.set_single_session_mode(true);
-            match frame_rows {
-                Some(rows) => eprintln!(
-                    "{TIER_LABEL}: kv disk snapshot format: step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates whole-layer v2 entries)"
-                ),
-                None => eprintln!(
-                    "{TIER_LABEL}: kv disk snapshot format: step-state-v2 (canonical, whole-layer)"
-                ),
-            }
+            crate::family::mlx_budget::init_single_session_disk_mode(disk);
+            crate::family::mlx_budget::log_snapshot_format(TIER_LABEL, frame_rows);
         }
         Ok(())
     }
@@ -274,19 +272,26 @@ impl DiskOwner for FlintExecutor {
 
     fn disk_parts(&mut self, _restore: Option<()>) -> Option<DiskParts<'_, FlintDiskFamily<'_>>> {
         let disk = self.disk.as_mut()?;
+        let retained_bytes = crate::family::mlx_budget::zero_cow_retained_bytes(
+            &self.prefix,
+            disk,
+            PREFIX_STORE_LIMITS,
+            PrefixSnapshot::charged_bytes,
+        );
         Some(DiskParts {
             disk,
             family: FlintDiskFamily {
                 kernels: RefCell::new(&mut self.model.kernels),
-                context_limit: context_limit() as usize,
+                context_limit: self.context_limit as usize,
                 frame_rows: self.disk_frame_rows,
                 retention_cap: self.prefix_retention_cap,
+                retained_bytes,
             },
             store: &mut self.prefix,
         })
     }
 
     fn restore_path(&self) -> FlintPath {
-        FlintPath::now(&self.root, self.prefill_piece)
+        FlintPath::of(&self.root, self.prefill_piece, self.context_limit)
     }
 }

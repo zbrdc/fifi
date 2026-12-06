@@ -38,7 +38,7 @@ mod mlx_qualification;
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
-mod mlx_state;
+pub(crate) mod mlx_state;
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")

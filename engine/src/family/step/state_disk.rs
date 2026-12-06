@@ -785,7 +785,9 @@ impl StepDiskTier {
         plan: CheckpointPlan,
         part_lengths: Vec<usize>,
     ) -> Self {
-        disk.set_single_session_mode(true);
+        if !disk.has_shared_budget() {
+            disk.set_single_session_mode(true);
+        }
         let failed_before_drain = disk.tier.counters.failed;
         Self {
             disk,
@@ -1494,6 +1496,24 @@ impl StepDiskTier {
             .with_row_major_frames(self.row_major_frame_rows)
             .with_available(self.available);
         self.disk.pump_phase(&family, phase);
+    }
+
+    /// Configures single-session vs concurrent reader ring policy on the underlying disk tier.
+    #[allow(dead_code, reason = "shared concurrency control for StepDiskTier")]
+    pub(crate) fn set_single_session_mode(&mut self, single_session: bool) {
+        self.disk.set_single_session_mode(single_session);
+    }
+
+    /// Attaches a shared physical storage budget coordinated with Honeycomb NVMe spill.
+    #[allow(
+        dead_code,
+        reason = "shared Honeycomb disk coordination for StepDiskTier"
+    )]
+    pub(crate) fn attach_shared_budget(
+        &mut self,
+        budget: std::sync::Arc<crate::family::kv_disk::SharedDiskBudget>,
+    ) {
+        self.disk.attach_shared_budget(budget);
     }
 
     /// Whether any background disk write is still queued or running.

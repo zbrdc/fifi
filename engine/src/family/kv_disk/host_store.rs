@@ -787,6 +787,53 @@ impl HostStoreDisk {
         self.allow_concurrent_readers = !single_session;
     }
 
+    /// Whether this disk tier is exclusively configured for single-session operation without
+    /// concurrent reader streams.
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn is_single_session_mode(&self) -> bool {
+        !self.allow_concurrent_readers
+    }
+
+    /// Whether a shared NVMe disk budget (e.g. Honeycomb) is attached to this tier.
+    pub(crate) fn has_shared_budget(&self) -> bool {
+        self.shared_budget.is_some()
+    }
+
+    /// Whether any asynchronous NVMe restore or reader handle is currently active.
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn has_active_readers(&self) -> bool {
+        self.tier.cache.active_async_read_count() > 0 || !self.async_promotes.is_empty()
+    }
+
+    /// Whether `(key, tenant_scope)` is durably committed in the on-disk catalog (not merely queued
+    /// or copying in host RAM).
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn is_durably_published_in_scope(
+        &self,
+        key: &[u32],
+        tenant_scope: Option<&str>,
+    ) -> bool {
+        self.tier.is_durably_published_in_scope(key, tenant_scope)
+    }
+
     /// Synchronizes F3d storage calibration and `RestoreCostModel` state into the shared
     /// [`ResourceCostEstimator`] without issuing duplicate storage probes.
     pub(crate) fn sync_cost_estimator(&mut self) {
@@ -900,7 +947,12 @@ impl HostStoreDisk {
 
     /// Attaches the authoritative physical storage budget coordinated with Honeycomb NVMe spill
     /// into [`KvDisk`] and syncs this tier's current live byte usage and eviction counter into it.
+    /// When Honeycomb reserves a non-zero NVMe quota on the same storage tier, preserves concurrent
+    /// reader ring headroom.
     pub(crate) fn attach_shared_budget(&mut self, budget: Arc<super::SharedDiskBudget>) {
+        if budget.kv_disk_quota_bytes() > 0 && budget.honeycomb_quota_bytes() > 0 {
+            self.set_single_session_mode(false);
+        }
         self.tier.cache.attach_shared_budget(Arc::clone(&budget));
         self.shared_budget = Some(budget);
         self.sync_shared_budget();
@@ -1114,6 +1166,129 @@ impl HostStoreDisk {
         {
             self.tier.enqueue(held);
         }
+    }
+
+    /// Ensures `(key, tenant_scope)` is durably published in the NVMe catalog before releasing its
+    /// host RAM copy, queuing with `Reason::Stop` if needed and pumping until committed or
+    /// `timeout` expires.
+    #[cfg_attr(
+        not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by unified-memory disk-backed retention paths"
+        )
+    )]
+    pub(crate) fn ensure_entry_durable<F: HostFamily>(
+        &mut self,
+        family: &F,
+        key: &[u32],
+        kind: SaveKind,
+        snapshot: &F::Snapshot,
+        tenant_scope: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        if self.is_durably_published_in_scope(key, tenant_scope) && !self.tier.pending() {
+            return true;
+        }
+        if !self.tier.has_scoped(key, tenant_scope)
+            && let Some(held) =
+                self.prepare_held(family, key, kind, snapshot, Reason::Stop, tenant_scope)
+        {
+            self.tier.enqueue(held);
+        }
+        let hurry = hurry_flag();
+        let began = Instant::now();
+        while (!self.is_durably_published_in_scope(key, tenant_scope) || self.tier.pending())
+            && self.tier.pending()
+            && !hurry.load(Ordering::Relaxed)
+            && began.elapsed() < timeout
+        {
+            self.pump_with(family, super::PUMP_IDLE_BYTES);
+            if (!self.is_durably_published_in_scope(key, tenant_scope) || self.tier.pending())
+                && !hurry.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        self.sync_shared_budget();
+        self.is_durably_published_in_scope(key, tenant_scope) && !self.tier.pending()
+    }
+
+    /// Verifies single-session exclusivity, absence of active async disk readers, durable NVMe
+    /// publication, and absence of external live snapshot references before releasing host RAM.
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn ensure_entry_durable_for_release<F: HostFamily>(
+        &mut self,
+        family: &F,
+        key: &[u32],
+        kind: SaveKind,
+        snapshot: &F::Snapshot,
+        tenant_scope: Option<&str>,
+        unshared: &impl Fn(&F::Snapshot) -> bool,
+    ) -> bool {
+        if !self.is_single_session_mode() || self.has_active_readers() {
+            return false;
+        }
+        self.ensure_entry_durable(
+            family,
+            key,
+            kind,
+            snapshot,
+            tenant_scope,
+            std::time::Duration::from_secs(60),
+        ) && !self.has_active_readers()
+            && unshared(snapshot)
+    }
+
+    /// Shared unified-memory save admission over `parts`, proving durable NVMe publication and
+    /// exclusive ownership before displacing a zero-COW tip from RAM.
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn admit_zero_cow_parts<F: HostFamily>(
+        parts: DiskParts<'_, F>,
+        new_charge: u64,
+        charge_of: impl Fn(&F::Snapshot) -> u64,
+        cap: u64,
+        unshared: impl Fn(&F::Snapshot) -> bool,
+    ) -> (crate::family::mlx_budget::RetentionAdmission, u64) {
+        let disk = parts.disk;
+        let family = &parts.family;
+        let single = disk.is_single_session_mode();
+        crate::family::mlx_budget::admit_prefix_save_in_store(
+            parts.store,
+            new_charge,
+            charge_of,
+            cap,
+            true,
+            single,
+            |k, kind, snap, scope| {
+                disk.ensure_entry_durable_for_release(family, k, kind, snap, scope, &unshared)
+            },
+        )
+    }
+
+    /// Shared unified-memory post-restore RAM release over `parts`, dropping the duplicate RAM
+    /// handle only when single-session zero-COW applies and the entry is durably published without
+    /// active readers or extra live references.
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn release_zero_cow_parts<F: HostFamily>(
+        parts: DiskParts<'_, F>,
+        restored_charge: u64,
+        cap: u64,
+        unshared: impl Fn(&F::Snapshot) -> bool,
+    ) -> bool {
+        let disk = parts.disk;
+        let family = &parts.family;
+        let single = disk.is_single_session_mode();
+        crate::family::mlx_budget::release_ram_if_disk_backed_zero_cow(
+            parts.store,
+            restored_charge,
+            cap,
+            true,
+            single,
+            |k, kind, snap, scope| {
+                disk.ensure_entry_durable_for_release(family, k, kind, snap, scope, &unshared)
+            },
+        )
     }
 
     /// The largest snapshot the store holds, for the host-memory check of a spill.
@@ -2000,6 +2175,8 @@ pub(crate) trait DiskOwner {
         }
     }
 
+    /// Ensures `(key, kind)` is durably published in the NVMe catalog and free of active disk
+    /// readers or non-exclusive live handles before releasing its host RAM copy.
     /// Test support: queues the entries the next saves would push out as if the host were short.
     #[cfg(test)]
     fn spill_now(&mut self) {

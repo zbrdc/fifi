@@ -14,7 +14,7 @@ use crate::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
         kv_disk::{DiskOwner, HostStoreDisk, PumpPhase},
         mlx_budget::{self, RetentionAdmission},
-        mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
+        mlx_report::MlxExecutionPlan,
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
         },
@@ -73,6 +73,8 @@ pub(super) struct FlintExecutor {
     /// env value, or the derived one. Always finite - `open` refuses to
     /// start when neither can be established.
     pub(super) prefix_retention_cap: u64,
+    /// Capability-admitted context limit for this executor instance.
+    pub(super) context_limit: u32,
 }
 
 pub(super) struct FlintSession {
@@ -176,46 +178,36 @@ impl FlintExecutor {
             super::prefix_reuse_opt_in(),
             std::env::var_os("FIFI_FLINT_PREFIX_BUDGET_BYTES").as_deref(),
             crate::family::mem::mac_memory,
-            || weights_charge(root),
+            || crate::family::mem::safetensors_weights_charge(root),
         )
         .map_err(EngError::Checkpoint)?;
         if retention_cap > 0 {
             eprintln!("flint prefix retention cap {retention_cap} bytes");
         }
-        // A host too small for the resident model sizes from its own budget and streams the
-        // routed experts; one that holds the model keeps the plain import.
-        let device = crate::family::mlx_budget::DeviceBudget::detect_or_implied(root)?;
-        let reserve = device
-            .map(|device| {
-                let charges = device_session_charges(retention_cap)?;
-                let weights = device.remaining("Flint MLX", &charges)?;
-                Ok::<_, EngError>((device, charges, weights))
-            })
-            .transpose()?;
+        let disk_backed = super::prefix_reuse_opt_in()
+            && crate::family::step::state_disk::mlx_canonical_snapshot_flagged()
+            && crate::family::kv_disk::plan_tier_explicit(None, "flint", "flint mlx")?.is_some();
+        let (admitted_limit, reserve) = crate::family::mlx_budget::admit_unified_for_session(
+            "Flint MLX",
+            "FIFI_FLINT_MLX_CONTEXT_LIMIT",
+            std::env::var_os("FIFI_FLINT_MLX_CONTEXT_LIMIT").as_deref(),
+            32768,
+            (super::mlx_state::WINDOW, super::mlx_state::CONTEXT_CEILING),
+            root,
+            crate::family::mem::DEVICE.flint_headroom,
+            |ctx| Ok(device_session_charges(ctx, retention_cap, disk_backed)?.to_vec()),
+        )?;
+        super::factory::set_admitted_context_limit(admitted_limit);
         let model = Model::open_for_budget(root, reserve.as_ref().map(|(_, _, bytes)| *bytes))?;
         let max_rows = super::factory::prefill_chunk_rows(super::factory::os_setting(
             std::env::var_os("FIFI_FLINT_MLX_BATCH_PREFILL").as_deref(),
         ));
         let (prefill_piece, memory, flash_prefill) = if let Some((device, charges, _)) = reserve {
             let (piece, memory, flash_prefill) =
-                device_prefill_piece(device, &model, max_rows, &charges)?;
+                device_prefill_piece(device, &model, max_rows, admitted_limit, &charges)?;
             (piece, Some(memory), flash_prefill)
         } else {
             (max_rows, None, false)
-        };
-        let (placement, placement_reason) = if model.streamed_expert_bytes != 0 {
-            ("disk_experts", "full expert banks exceed the device budget")
-        } else {
-            ("resident", "routed expert banks are imported at startup")
-        };
-        let reason = if max_rows == 1 {
-            PrefillReason::RowCeiling
-        } else if memory.is_none() {
-            PrefillReason::Configured
-        } else if prefill_piece == 1 {
-            PrefillReason::Workspace
-        } else {
-            PrefillReason::Admitted
         };
         let request_sized_kv = memory.is_some()
             && super::factory::request_sized_kv_enabled(
@@ -233,12 +225,10 @@ impl FlintExecutor {
         } else {
             PrefillPairPolicy::Off
         };
-        let mlx_plan = MlxExecutionPlan::new(
-            placement,
-            placement_reason,
+        let mlx_plan = mlx_budget::build_resident_execution_plan(
+            model.streamed_expert_bytes,
             max_rows,
             prefill_piece,
-            reason,
             memory,
         );
         let mut executor = Self {
@@ -264,6 +254,7 @@ impl FlintExecutor {
             prefix_uncached_shared: 0,
             prefix_budget_refusals: 0,
             prefix_retention_cap: retention_cap,
+            context_limit: admitted_limit,
         };
         executor.enable_canonical_disk_tier()?;
         Ok((
@@ -468,13 +459,16 @@ fn prefill_pair_admission_accounts_for_both_pieces_before_mutation() {
     }
 }
 
-fn device_session_charges(retention_cap: u64) -> Result<[(&'static str, u64); 5]> {
+fn device_session_charges(
+    context: u32,
+    retention_cap: u64,
+    disk_backed: bool,
+) -> Result<[(&'static str, u64); 5]> {
     use crate::family::{
         kv_format::{KvFormat, KvRowShape},
         mlx_budget::PRESSURE_MARGIN,
     };
 
-    let context = context_limit();
     let full = super::config::FULL_LAYERS.len() as u64;
     let sliding = super::config::LAYERS as u64 - full;
     let row_bytes = KvFormat::Bf16.layer_position_bytes(KvRowShape {
@@ -483,7 +477,8 @@ fn device_session_charges(retention_cap: u64) -> Result<[(&'static str, u64); 5]
     })?;
     let full_plane_bytes = u64::from(context) * row_bytes;
     let state = full * full_plane_bytes + sliding * u64::from(super::mlx_state::WINDOW) * row_bytes;
-    let retained = retention_cap.min(state * 3);
+    let retained =
+        crate::family::mlx_budget::retained_charge_for(state, retention_cap, disk_backed);
     let cache = super::mlx_model::cache_limit_bytes();
     Ok([
         ("session_state_bytes", state),
@@ -498,8 +493,9 @@ fn device_prefill_piece(
     device: crate::family::mlx_budget::DeviceBudget,
     model: &Model,
     max_rows: usize,
+    context: u32,
     session: &[(&'static str, u64)],
-) -> Result<(usize, MlxPrefillMemory, bool)> {
+) -> Result<(usize, crate::family::mlx_report::MlxPrefillMemory, bool)> {
     // Model::open_for_budget has imported its resident arrays. The allocator
     // count includes those arrays; the prefill reserve separately prices the
     // whole session including the fixed-size rings.
@@ -524,13 +520,7 @@ fn device_prefill_piece(
         PREFILL_FLASH_DTYPE,
         super::config::PREFILL_FLASH_HEAD_DIM,
     )?;
-    let rows = fitting_prefill_piece(
-        max_rows,
-        context_limit(),
-        remaining,
-        per_expert,
-        flash_prefill,
-    )?;
+    let rows = fitting_prefill_piece(max_rows, context, remaining, per_expert, flash_prefill)?;
     let terms = charges
         .iter()
         .map(|(name, bytes)| format!("{name}={bytes}"))
@@ -543,13 +533,7 @@ fn device_prefill_piece(
     );
     Ok((
         rows,
-        MlxPrefillMemory {
-            prefill_budget_bytes: device.bytes(),
-            remaining_bytes: remaining,
-            device: Some(device.ceiling_report()),
-            base_charges: charges.into_iter().collect(),
-            workspace: [("expert_staging_bytes", staging)].into(),
-        },
+        mlx_budget::build_prefill_memory(&device, charges, remaining, staging),
         flash_prefill,
     ))
 }
@@ -720,7 +704,7 @@ impl ExecutorOps for FlintExecutor {
     type Session = FlintSession;
 
     fn check_prompt(&self, tokens: usize) -> Result<()> {
-        check_prompt(tokens, context_limit() as usize)
+        check_prompt(tokens, self.context_limit as usize)
     }
 
     fn history<'s>(&self, st: &'s FlintSession) -> &'s [u32] {
@@ -752,7 +736,7 @@ impl ExecutorOps for FlintExecutor {
             let mut rows = self.prefill_piece;
             // Prefix snapshots keep their established chunk tiling.
             if !has_prefix_boundary && let Some(memory) = &self.mlx_plan.memory {
-                let prompt_rows = prompt_tokens.min(context_limit() as usize);
+                let prompt_rows = prompt_tokens.min(self.context_limit as usize);
                 rows = rows.max(fitting_prefill_piece(
                     self.mlx_plan.configured_prefill_rows.min(prompt_rows),
                     prompt_rows as u32,
@@ -768,7 +752,7 @@ impl ExecutorOps for FlintExecutor {
             st.state.full_capacity = super::mlx_state::initial_request_capacity(
                 prompt_tokens,
                 completion_limit,
-                context_limit(),
+                self.context_limit,
             );
         }
         Ok(())
@@ -780,7 +764,7 @@ impl ExecutorOps for FlintExecutor {
         let outcome = st.core.prefill(
             &mut Step::new(&mut self.model, &mut st.state),
             tokens,
-            context_limit() as usize,
+            self.context_limit as usize,
         );
         if outcome.is_ok() {
             let rows = (st.state.pos as usize).saturating_sub(before);
@@ -822,7 +806,7 @@ impl ExecutorOps for FlintExecutor {
         let cancel = self.cancel_prefill_pair.then_some(cancel);
         let forward = st
             .core
-            .prefill_with(tokens, context_limit() as usize, |rows| {
+            .prefill_with(tokens, self.context_limit as usize, |rows| {
                 self.model.prefill_pair(&mut st.state, rows, plan, cancel)
             })?;
         if forward.is_break() {
@@ -843,7 +827,7 @@ impl ExecutorOps for FlintExecutor {
         let limits = Limits {
             eos: &self.eos,
             sampler_vocab: self.vocab,
-            context_limit: context_limit() as usize,
+            context_limit: self.context_limit as usize,
         };
         st.core.decode(
             &mut Step::new(&mut self.model, &mut st.state),
@@ -899,13 +883,18 @@ impl ExecutorOps for FlintExecutor {
         // entry. The refusal is counted in save_refusals and logged once
         // per refused save (at most one per job).
         let charge = st.state.snapshot_prefix().charged_bytes();
-        let (admission, retained) = mlx_budget::admit_prefix_save_in_store(
-            &mut self.prefix,
-            charge,
-            PrefixSnapshot::charged_bytes,
-            self.prefix_retention_cap,
-            self.disk.is_some(),
-        );
+        let cap = self.prefix_retention_cap;
+        let (admission, retained) = if let Some(parts) = self.disk_parts(None) {
+            HostStoreDisk::admit_zero_cow_parts(
+                parts,
+                charge,
+                PrefixSnapshot::charged_bytes,
+                cap,
+                |snap| snap.has_only_owners(Some(&st.state)),
+            )
+        } else {
+            mlx_budget::admit_ram_save(&mut self.prefix, charge, PrefixSnapshot::charged_bytes, cap)
+        };
         if admission == RetentionAdmission::Refuse {
             self.prefix_budget_refusals += 1;
             eprintln!(
@@ -917,7 +906,7 @@ impl ExecutorOps for FlintExecutor {
         let saved = st.core.save_prefix(
             &mut self.prefix,
             key,
-            FlintPath::now(&self.root, self.prefill_piece),
+            FlintPath::of(&self.root, self.prefill_piece, self.context_limit),
             st.state.pos as usize,
             kind,
             || Ok(st.state.snapshot_prefix()),
@@ -933,7 +922,7 @@ impl ExecutorOps for FlintExecutor {
     }
 
     fn restore_prefix(&mut self, st: &mut FlintSession, prompt: &[u32]) -> Result<usize> {
-        let path = FlintPath::now(&self.root, self.prefill_piece);
+        let path = FlintPath::of(&self.root, self.prefill_piece, self.context_limit);
         self.promote_from_disk((), prompt);
         let state = &mut st.state;
         let restored = st
@@ -958,12 +947,13 @@ impl ExecutorOps for FlintExecutor {
             } else {
                 PrefixTier::default()
             };
-            mlx_budget::release_ram_if_disk_backed_zero_cow(
-                &mut self.prefix,
-                st.state.snapshot_prefix().charged_bytes(),
-                self.prefix_retention_cap,
-                self.disk.is_some(),
-            );
+            let restored_charge = st.state.snapshot_prefix().charged_bytes();
+            let cap = self.prefix_retention_cap;
+            if let Some(parts) = self.disk_parts(None) {
+                HostStoreDisk::release_zero_cow_parts(parts, restored_charge, cap, |snap| {
+                    snap.has_only_owners(Some(&st.state))
+                });
+            }
         }
         restored
     }
@@ -1052,35 +1042,6 @@ impl ExecutorOps for FlintExecutor {
     }
 }
 
-/// The loaded-weights charge: the safetensors bytes under the model root,
-/// charged the way the loader actually opens them (weights.rs): a
-/// non-recursive root listing, each shard OPENED so a symlinked shard
-/// charges its target's true length (a no-follow walk would charge symlink
-/// length and overstate headroom), every error propagated (fail closed,
-/// never a swallowed undercount), sums checked. File size is the resident
-/// proxy for the MLX load; no tensors touched.
-fn weights_charge(root: &Path) -> std::result::Result<u64, String> {
-    let entries = std::fs::read_dir(root)
-        .map_err(|e| format!("weights charge: cannot read {root:?}: {e}"))?;
-    let mut total = 0u64;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("weights charge: bad dir entry: {e}"))?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "safetensors") {
-            let file = std::fs::File::open(&path)
-                .map_err(|e| format!("weights charge: open {}: {e}", path.display()))?;
-            let len = file
-                .metadata()
-                .map_err(|e| format!("weights charge: stat {}: {e}", path.display()))?
-                .len();
-            total = total
-                .checked_add(len)
-                .ok_or_else(|| "weights charge: byte count overflow".to_string())?;
-        }
-    }
-    Ok(total)
-}
-
 /// The environment flags a [`FlintPath`] binds as their FROZEN EFFECTIVE
 /// values, not the raw env strings: the numerics depend only on the
 /// effective flag, so "1", "true", and "on" collapse to one fingerprint, and
@@ -1119,11 +1080,11 @@ pub(super) struct FlintPath {
 }
 
 impl FlintPath {
-    pub(super) fn now(root: &Path, prefill_piece: usize) -> Self {
+    pub(super) fn of(root: &Path, prefill_piece: usize, limit: u32) -> Self {
         use crate::kernels::mlx;
         Self::from_env_values(
             root,
-            context_limit(),
+            limit,
             FlintEnv {
                 // The same resolvers the serving path uses, so the
                 // fingerprint can never disagree with the route.
@@ -1140,7 +1101,7 @@ impl FlintPath {
         )
     }
 
-    /// The pure half of [`FlintPath::now`] - every fingerprint input is an
+    /// The pure half of [`FlintPath::of`] - every fingerprint input is an
     /// explicit value, so the fingerprint contract is testable without
     /// mutating the process environment (real-env coverage stays with the
     /// per-arm test-bin processes of the qualification window).

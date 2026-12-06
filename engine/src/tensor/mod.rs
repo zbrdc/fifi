@@ -46,12 +46,38 @@ impl ExecutionTensor {
         }
     }
 
+    pub(crate) fn ref_count(&self) -> usize {
+        Rc::strong_count(&self.storage)
+    }
+
     pub(crate) fn owner_key(&self) -> OwnerKey {
         self.storage.owner_key()
     }
 
     pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.storage, &other.storage)
+    }
+
+    pub(crate) fn all_plane_pairs_unshared<A, B>(
+        snaps: &[Option<A>],
+        live: Option<&[Option<B>]>,
+        snap_kv: impl Fn(&A) -> (&Self, &Self),
+        live_kv: impl Fn(&B) -> (&Self, &Self),
+    ) -> bool {
+        let shared = live.is_some_and(|live_planes| {
+            live_planes.iter().zip(snaps).any(|(a, b)| {
+                matches!((a, b), (Some(a), Some(b)) if {
+                    let (ak, av) = live_kv(a);
+                    let (bk, bv) = snap_kv(b);
+                    ak.shares_storage_with(bk) || av.shares_storage_with(bv)
+                })
+            })
+        });
+        let cap = 1 + usize::from(shared);
+        snaps.iter().flatten().all(|p| {
+            let (pk, pv) = snap_kv(p);
+            pk.ref_count() <= cap && pv.ref_count() <= cap
+        })
     }
 }
 

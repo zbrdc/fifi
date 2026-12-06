@@ -293,6 +293,21 @@ pub(crate) fn disk_restore_admitted(need: u64, retained: u64, cap: u64) -> bool 
     need.saturating_add(retained) <= cap
 }
 
+/// Computes the session prefix-reserve charge in bytes, crediting zero RAM duplicate headroom when
+/// an active NVMe disk tier allows single-copy zero-COW retention.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn retained_charge_for(state: u64, retention_cap: u64, disk_backed: bool) -> u64 {
+    let zero_cow = disk_backed && !retention_admitted(state, 0, retention_cap);
+    if retention_cap == 0 || zero_cow {
+        0
+    } else {
+        retention_cap.min(state)
+    }
+}
+
 /// Shared unified-memory prefix retention outcome under `cap` once any displaced slot is accounted
 /// for (`retained_after_evict`).
 #[cfg(any(
@@ -334,8 +349,9 @@ pub(crate) fn prefix_save_admission(
     }
 }
 
-/// Evaluates prefix save admission for `store` under `cap`, automatically clearing the displaced
-/// tip of a single-tip (`roots == 0, entries == 1`) store when replacing it admits the new entry.
+/// Evaluates prefix save admission for `store` under `cap` when in zero-root single-tip mode,
+/// verifying durability, single-session exclusivity, and reader/reference safety through
+/// `ensure_durable_and_unshared` before evicting an existing disk-backed tip from host RAM.
 /// Returns `(admission, retained_bytes_before_evict)`.
 #[cfg(any(
     test,
@@ -347,6 +363,13 @@ pub(crate) fn admit_prefix_save_in_store<S, P: PartialEq>(
     charge_of: impl Fn(&S) -> u64,
     cap: u64,
     disk_backed: bool,
+    single_session_exclusive: bool,
+    mut ensure_durable_and_unshared: impl FnMut(
+        &[u32],
+        crate::family::session::SaveKind,
+        &S,
+        Option<&str>,
+    ) -> bool,
 ) -> (RetentionAdmission, u64) {
     let retained: u64 = store.snapshots().map(charge_of).sum();
     let admission = prefix_save_admission(new_charge, retained, cap, disk_backed);
@@ -354,19 +377,52 @@ pub(crate) fn admit_prefix_save_in_store<S, P: PartialEq>(
         return (admission, retained);
     }
     let limits = store.limits();
-    if retained > 0 && limits.roots == 0 && limits.entries == 1 {
+    if retained > 0
+        && limits.roots == 0
+        && limits.entries == 1
+        && let Some((key, kind, snapshot, tenant_scope)) = store.only_lru_entry()
+    {
+        let key_vec = key.to_vec();
         let after_evict = prefix_save_admission(new_charge, 0, cap, disk_backed);
-        if after_evict != RetentionAdmission::Refuse {
-            store.clear_lru();
+        let safe_to_release = if disk_backed {
+            single_session_exclusive
+                && ensure_durable_and_unshared(&key_vec, kind, snapshot, tenant_scope)
+        } else {
+            after_evict == RetentionAdmission::KeepInRam
+        };
+        if after_evict != RetentionAdmission::Refuse && safe_to_release {
+            store.remove_lru_key(&key_vec);
             return (after_evict, retained);
         }
     }
     (RetentionAdmission::Refuse, retained)
 }
 
-/// Drops duplicate RAM `Rc` handles from `store` after restoring a `restored_charge`-byte
-/// snapshot when `disk_backed` is true and 2x COW does not fit `cap`, letting MLX mutate in-place
-/// with zero COW duplication.
+/// Evaluates RAM-only prefix save admission when no disk backing tier is active.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn admit_ram_save<S, P: PartialEq>(
+    store: &mut crate::family::session::PrefixStore<S, P>,
+    new_charge: u64,
+    charge_of: impl Fn(&S) -> u64,
+    cap: u64,
+) -> (RetentionAdmission, u64) {
+    admit_prefix_save_in_store(
+        store,
+        new_charge,
+        charge_of,
+        cap,
+        false,
+        false,
+        |_, _, _, _| false,
+    )
+}
+
+/// Releases the restored LRU entry from `store` only when `disk_backed && single_session_exclusive`,
+/// 2x COW does not fit `cap`, `store` is zero-root single-tip, and `ensure_durable_and_unshared`
+/// proves the entry is durably committed on disk with no active readers or extra live references.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -376,17 +432,38 @@ pub(crate) fn release_ram_if_disk_backed_zero_cow<S, P: PartialEq>(
     restored_charge: u64,
     cap: u64,
     disk_backed: bool,
-) {
-    if restored_charge > 0 && disk_backed && !retention_admitted(restored_charge, 0, cap) {
-        store.clear_lru();
+    single_session_exclusive: bool,
+    mut ensure_durable_and_unshared: impl FnMut(
+        &[u32],
+        crate::family::session::SaveKind,
+        &S,
+        Option<&str>,
+    ) -> bool,
+) -> bool {
+    let limits = store.limits();
+    if restored_charge == 0
+        || !disk_backed
+        || !single_session_exclusive
+        || retention_admitted(restored_charge, 0, cap)
+        || limits.roots > 0
+        || limits.entries > 1
+    {
+        return false;
+    }
+    let Some((key, kind, snapshot, tenant_scope)) = store.restored_lru_entry() else {
+        return false;
+    };
+    let key_vec = key.to_vec();
+    if ensure_durable_and_unshared(&key_vec, kind, snapshot, tenant_scope) {
+        store.remove_lru_key(&key_vec)
+    } else {
+        false
     }
 }
 
-/// Shared fail-closed context-limit resolver for Apple Silicon MLX families.
-///
-/// Unset returns `default.min(model_ceiling)`. Any explicitly set string must parse as a `u32`
-/// present in `allowed` and `<= model_ceiling`; unrecognized, malformed, or out-of-ceiling values
-/// fail closed to `fail_safe`.
+/// Shared context-limit resolver across continuous model range `min_context..=model_ceiling`.
+/// Unset returns `default.clamp(min_context, model_ceiling)`. Malformed or out-of-range strings
+/// return `fail_safe`.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -395,20 +472,259 @@ pub(crate) fn resolve_context_limit(
     setting: Option<&str>,
     default: u32,
     fail_safe: u32,
-    allowed: &[u32],
+    min_context: u32,
     model_ceiling: u32,
 ) -> u32 {
+    let default = default.clamp(min_context, model_ceiling);
     let Some(raw) = setting else {
-        return default.min(model_ceiling);
+        return default;
     };
     let Ok(value) = raw.trim().parse::<u32>() else {
         return fail_safe;
     };
-    if value <= model_ceiling && allowed.contains(&value) {
+    if value >= min_context && value <= model_ceiling {
         value
     } else {
         fail_safe
     }
+}
+
+/// Parses an explicit context-limit environment setting strictly within `min_context..=model_ceiling`
+/// without silently downgrading malformed or out-of-ceiling requests.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn parse_context_limit_strict(
+    var_name: &str,
+    setting: Option<&std::ffi::OsStr>,
+    min_context: u32,
+    model_ceiling: u32,
+) -> Result<Option<u32>, EngError> {
+    let Some(raw_os) = setting else {
+        return Ok(None);
+    };
+    let raw = raw_os.to_str().ok_or_else(|| {
+        EngError::BadRequest(format!("{var_name} is set but not valid UTF-8 text"))
+    })?;
+    let trimmed = raw.trim();
+    let value = trimmed.parse::<u32>().map_err(|_| {
+        EngError::BadRequest(format!(
+            "{var_name}={trimmed:?} must be a whole number in {min_context}..={model_ceiling}"
+        ))
+    })?;
+    if value < min_context || value > model_ceiling {
+        return Err(EngError::BadRequest(format!(
+            "{var_name}={value} is outside the qualified model range {min_context}..={model_ceiling}"
+        )));
+    }
+    Ok(Some(value))
+}
+
+/// Capability-aware unified-memory context-limit admission built directly on shared
+/// [`crate::family::mem::MacHostFacts`], [`crate::family::mem::largest_context`], and
+/// [`crate::family::mem::shortfall_text`].
+///
+/// Returns `Ok((admitted_context_limit, requires_staged_device_budget))` or an explicit refusal
+/// when requested capacity exceeds `min_context..=model_ceiling` or physical unified memory.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn admit_unified_context_limit(
+    var_name: &str,
+    setting: Option<&std::ffi::OsStr>,
+    default: u32,
+    (min_context, model_ceiling): (u32, u32),
+    host: Option<(
+        crate::family::mem::MacHostFacts,
+        Option<crate::family::mem::ExpertFacts>,
+    )>,
+    reserve_for: impl Fn(u32) -> Result<u64, EngError>,
+) -> Result<(u32, bool), EngError> {
+    let explicit = parse_context_limit_strict(var_name, setting, min_context, model_ceiling)?;
+    if let Some(req) = explicit {
+        let reserve = reserve_for(req)?;
+        let Some((facts, experts)) = host else {
+            return Ok((req, false));
+        };
+        let budget = facts.memory().budget();
+        if crate::family::mem::shortfall_text(facts, budget, reserve, req).is_none() {
+            return Ok((req, false));
+        }
+        if let Some(exp) = experts {
+            let staged = facts.staged(exp);
+            if crate::family::mem::shortfall_text(staged, budget, reserve, req).is_none() {
+                return Ok((req, true));
+            }
+        }
+        let reason = crate::family::mem::shortfall_text(facts, budget, reserve, req)
+            .unwrap_or_else(|| {
+                format!("context_limit={req} exceeds unified memory budget {budget}")
+            });
+        return Err(EngError::MemoryPlan(reason));
+    }
+
+    let target = default.clamp(min_context, model_ceiling);
+    let reserve = reserve_for(target)?;
+    let Some((facts, experts)) = host else {
+        return Ok((target, false));
+    };
+    let budget = facts.memory().budget();
+    if crate::family::mem::shortfall_text(facts, budget, reserve, target).is_none() {
+        return Ok((target, false));
+    }
+    if let Some(exp) = experts {
+        let staged = facts.staged(exp);
+        if crate::family::mem::shortfall_text(staged, budget, reserve, target).is_none() {
+            return Ok((target, true));
+        }
+        let fixed = reserve_for(0)?;
+        let per_pos = reserve_for(1)?.saturating_sub(fixed);
+        if let Some(derived) = crate::family::mem::largest_context(staged, budget, per_pos, fixed) {
+            let derived = derived.clamp(min_context, target);
+            return Ok((derived, true));
+        }
+    }
+    let fixed = reserve_for(0)?;
+    let per_pos = reserve_for(1)?.saturating_sub(fixed);
+    if let Some(derived) = crate::family::mem::largest_context(facts, budget, per_pos, fixed) {
+        let derived = derived.clamp(min_context, target);
+        return Ok((derived, false));
+    }
+    let reason =
+        crate::family::mem::shortfall_text(facts, budget, reserve, target).unwrap_or_else(|| {
+            format!("default context_limit={target} exceeds unified memory budget {budget}")
+        });
+    Err(EngError::MemoryPlan(reason))
+}
+
+/// Computes the retained prefix-snapshot byte charge, returning `0` when single-session
+/// zero-COW disk mode owns the single tip slot.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn zero_cow_retained_bytes<S, P>(
+    prefix: &crate::family::session::PrefixStore<S, P>,
+    disk: &crate::family::kv_disk::HostStoreDisk,
+    single_limits: crate::family::session::StoreLimits,
+    charged: impl Fn(&S) -> u64,
+) -> u64 {
+    if disk.is_single_session_mode() && prefix.limits() == single_limits {
+        0
+    } else {
+        prefix.snapshots().map(charged).sum()
+    }
+}
+
+/// Enables single-session disk mode only when `disk` is not coordinated through a shared budget.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn init_single_session_disk_mode(disk: &mut crate::family::kv_disk::HostStoreDisk) {
+    if !disk.has_shared_budget() {
+        disk.set_single_session_mode(true);
+    }
+}
+
+/// Logs the active canonical step-state-v2 snapshot format for an MLX disk tier.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn log_snapshot_format(tier_label: &str, frame_rows: Option<usize>) {
+    match frame_rows {
+        Some(rows) => eprintln!(
+            "{tier_label}: kv disk snapshot format: step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates whole-layer v2 entries)"
+        ),
+        None => eprintln!(
+            "{tier_label}: kv disk snapshot format: step-state-v2 (canonical, whole-layer)"
+        ),
+    }
+}
+
+/// Builds a standardized [`crate::family::mlx_report::MlxPrefillMemory`] receipt entry.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn build_prefill_memory(
+    device: &DeviceBudget,
+    charges: Vec<(&'static str, u64)>,
+    remaining: u64,
+    staging_bytes: u64,
+) -> crate::family::mlx_report::MlxPrefillMemory {
+    crate::family::mlx_report::MlxPrefillMemory {
+        prefill_budget_bytes: device.bytes(),
+        remaining_bytes: remaining,
+        device: Some(device.ceiling_report()),
+        base_charges: charges.into_iter().collect(),
+        workspace: [("expert_staging_bytes", staging_bytes)].into(),
+    }
+}
+
+/// Builds a standardized [`crate::family::mlx_report::MlxExecutionPlan`] for MLX executors.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn build_resident_execution_plan(
+    streamed_expert_bytes: u64,
+    max_rows: usize,
+    prefill_piece: usize,
+    memory: Option<crate::family::mlx_report::MlxPrefillMemory>,
+) -> crate::family::mlx_report::MlxExecutionPlan {
+    use crate::family::mlx_report::{MlxExecutionPlan, PrefillReason};
+    let (placement, placement_reason) = if streamed_expert_bytes != 0 {
+        ("disk_experts", "full expert banks exceed the device budget")
+    } else {
+        ("resident", "routed expert banks are imported at startup")
+    };
+    let reason = if max_rows == 1 {
+        PrefillReason::RowCeiling
+    } else if memory.is_none() {
+        PrefillReason::Configured
+    } else if prefill_piece == 1 {
+        PrefillReason::Workspace
+    } else {
+        PrefillReason::Admitted
+    };
+    MlxExecutionPlan::new(
+        placement,
+        placement_reason,
+        max_rows,
+        prefill_piece,
+        reason,
+        memory,
+    )
+}
+
+/// Resolves an MLX family's unified-memory context limit and device/expert-streaming budget as one
+/// physical capacity domain, failing explicitly when requested capacity exceeds bounds or memory.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn admit_unified_for_session(
+    family_label: &'static str,
+    var_name: &str,
+    setting: Option<&std::ffi::OsStr>,
+    default: u32,
+    bounds: (u32, u32),
+    root: &std::path::Path,
+    headroom: u64,
+    session_charges: impl Fn(u32) -> Result<Vec<(&'static str, u64)>, EngError>,
+) -> Result<(u32, Option<(DeviceBudget, Vec<(&'static str, u64)>, u64)>), EngError> {
+    let host_facts = crate::family::mem::MacHostFacts::probe(root)
+        .map(|facts| (facts, crate::family::mem::expert_facts(root)));
+    let (admitted_limit, needs_staged_budget) =
+        admit_unified_context_limit(var_name, setting, default, bounds, host_facts, |ctx| {
+            Ok(session_charges(ctx)?
+                .iter()
+                .map(|&(_, bytes)| bytes)
+                .sum::<u64>()
+                .saturating_add(headroom))
+        })?;
+    let device = match DeviceBudget::detect()? {
+        Some(budget) => Some(budget),
+        None if needs_staged_budget => crate::family::mem::mac_memory()
+            .map(DeviceBudget::from_memory)
+            .transpose()?,
+        None => DeviceBudget::detect_or_implied(root)?,
+    };
+    let reserve = device
+        .map(|dev| {
+            let charges = session_charges(admitted_limit)?;
+            let weights = dev.remaining(family_label, &charges)?;
+            Ok::<_, EngError>((dev, charges, weights))
+        })
+        .transpose()?;
+    Ok((admitted_limit, reserve))
 }
 
 /// Strict plain-byte-count parser for `var_name`: absent -> `Ok(None)`, malformed/non-UTF-8 -> `Err`.
@@ -618,41 +934,113 @@ mod tests {
 
     #[test]
     fn shared_context_limit_and_disk_backed_zero_cow_admission() {
-        let allowed = [8192, 32768, 65536, 131072, 262144];
         let ceiling = 262_144;
+        let min_ctx = 513;
+        // Continuous range admitted without discrete power-of-two whitelist.
         assert_eq!(
-            resolve_context_limit(None, 32768, 8192, &allowed, ceiling),
+            resolve_context_limit(None, 32768, 8192, min_ctx, ceiling),
             32768
         );
+        for valid in [" 16384 ", "49152", " 65536 ", "131072", "200000", "262144"] {
+            let expected: u32 = valid.trim().parse().unwrap();
+            assert_eq!(
+                resolve_context_limit(Some(valid), 32768, 8192, min_ctx, ceiling),
+                expected
+            );
+        }
         assert_eq!(
-            resolve_context_limit(Some(" 65536 "), 32768, 8192, &allowed, ceiling),
-            65536
-        );
-        assert_eq!(
-            resolve_context_limit(Some("131072"), 32768, 8192, &allowed, ceiling),
-            131072
-        );
-        assert_eq!(
-            resolve_context_limit(Some("262144"), 32768, 8192, &allowed, ceiling),
-            262144
-        );
-        assert_eq!(
-            resolve_context_limit(Some("524288"), 32768, 8192, &allowed, ceiling),
+            resolve_context_limit(Some("524288"), 32768, 8192, min_ctx, ceiling),
             8192
         );
         assert_eq!(
-            resolve_context_limit(Some("16384"), 32768, 8192, &allowed, ceiling),
+            resolve_context_limit(Some("512"), 32768, 8192, min_ctx, ceiling),
             8192
         );
         assert_eq!(
-            resolve_context_limit(Some("invalid"), 32768, 8192, &allowed, ceiling),
+            resolve_context_limit(Some("invalid"), 32768, 8192, min_ctx, ceiling),
             8192
         );
-        // Ceiling overrides even a misconfigured allowed list entry.
         assert_eq!(
-            resolve_context_limit(Some("262144"), 32768, 8192, &allowed, 131072),
+            resolve_context_limit(Some("262144"), 32768, 8192, min_ctx, 131072),
             8192
         );
+
+        // Capability-aware unified-memory context admission + explicit refusal.
+        let host_36 = crate::family::mem::MacHostFacts {
+            memory_bytes: 36 << 30,
+            metal_bytes: Some(31_744 << 20),
+            ceiling_bytes: None,
+            model_bytes: 22_568_912_600,
+        };
+        let exp = crate::family::mem::ExpertFacts {
+            total_bytes: 21_290_287_104,
+            stage_bytes: 452_984_832,
+        };
+        let reserve_fn = |ctx: u32| Ok(u64::from(ctx) * 28_672 + (3 << 30));
+        assert_eq!(
+            admit_unified_context_limit(
+                "FIFI_TEST_CTX",
+                Some(OsStr::new("49152")),
+                32768,
+                (min_ctx, ceiling),
+                Some((host_36, Some(exp))),
+                reserve_fn,
+            )
+            .unwrap(),
+            (49152, false)
+        );
+        assert_eq!(
+            admit_unified_context_limit(
+                "FIFI_TEST_CTX",
+                Some(OsStr::new("262144")),
+                32768,
+                (min_ctx, ceiling),
+                Some((host_36, Some(exp))),
+                reserve_fn,
+            )
+            .unwrap(),
+            (262144, true)
+        );
+        assert!(matches!(
+            admit_unified_context_limit(
+                "FIFI_TEST_CTX",
+                Some(OsStr::new("524288")),
+                32768,
+                (min_ctx, ceiling),
+                Some((host_36, Some(exp))),
+                reserve_fn,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            admit_unified_context_limit(
+                "FIFI_TEST_CTX",
+                Some(OsStr::new("invalid")),
+                32768,
+                (min_ctx, ceiling),
+                Some((host_36, Some(exp))),
+                reserve_fn,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        // Tight host without sufficient staged room must refuse explicitly.
+        let host_16 = crate::family::mem::MacHostFacts {
+            memory_bytes: 16 << 30,
+            metal_bytes: Some(11 << 30),
+            ceiling_bytes: None,
+            model_bytes: 22_568_912_600,
+        };
+        assert!(matches!(
+            admit_unified_context_limit(
+                "FIFI_TEST_CTX",
+                Some(OsStr::new("262144")),
+                32768,
+                (min_ctx, ceiling),
+                Some((host_16, None)),
+                reserve_fn,
+            ),
+            Err(EngError::MemoryPlan(_))
+        ));
 
         let cap = 9u64 << 30;
         let kv_128k = 3600u64 << 20;
@@ -676,7 +1064,7 @@ mod tests {
         assert!(disk_restore_admitted(kv_256k, 0, cap));
         assert!(!disk_restore_admitted(cap + 1, 0, cap));
 
-        // Single-tip store replacement + zero-COW RAM release.
+        // Single-tip store replacement + durable/reader-guarded zero-COW RAM release.
         let mut store: crate::family::session::PrefixStore<u64, u8> =
             crate::family::session::PrefixStore::with_limits(crate::family::session::StoreLimits {
                 roots: 0,
@@ -696,15 +1084,41 @@ mod tests {
             )
             .unwrap()
         );
-        // With 128K already in the 1-tip store, 2*kv_128k + kv_128k > cap, so
-        // admit_prefix_save_in_store clears the displaced tip and admits KeepInRam.
-        let (adm_128k, retained) =
-            admit_prefix_save_in_store(&mut store, kv_128k, |&b| b, cap, false);
+        // Unpublished displaced tip refuses zero-COW save displacement; published succeeds.
+        let (refused_unpub, _) = admit_prefix_save_in_store(
+            &mut store,
+            kv_256k,
+            |&b| b,
+            cap,
+            true,
+            true,
+            |_, _, _, _| false,
+        );
+        assert_eq!(refused_unpub, RetentionAdmission::Refuse);
+        assert_eq!(store.entries_len(), 1);
+        // Concurrent/multi-session mode also refuses zero-COW displacement.
+        let (refused_conc, _) = admit_prefix_save_in_store(
+            &mut store,
+            kv_256k,
+            |&b| b,
+            cap,
+            true,
+            false,
+            |_, _, _, _| true,
+        );
+        assert_eq!(refused_conc, RetentionAdmission::Refuse);
+        assert_eq!(store.entries_len(), 1);
+
+        assert_eq!(retained_charge_for(kv_256k, cap, false), kv_256k);
+        assert_eq!(retained_charge_for(kv_256k, cap, true), 0);
+        assert_eq!(retained_charge_for(kv_128k, cap, true), kv_128k);
+
+        let (adm_128k, retained) = admit_ram_save(&mut store, kv_128k, |&b| b, cap);
         assert_eq!(retained, kv_128k);
         assert_eq!(adm_128k, RetentionAdmission::KeepInRam);
         assert_eq!(store.entries_len(), 0);
-        // Zero-COW release drops the RAM clone when 2*charge > cap on a disk-backed store,
-        // and keeps it when 2*charge <= cap or when disk_backed is false.
+
+        // Save 256K entry and simulate restore so `restored_lru_entry` points to it.
         assert!(
             sess.save_prefix(
                 &mut store,
@@ -716,11 +1130,48 @@ mod tests {
             )
             .unwrap()
         );
-        release_ram_if_disk_backed_zero_cow(&mut store, kv_128k, cap, true);
+        let mut sess2 = crate::family::session::DecodeSession::default();
+        assert_eq!(
+            sess2
+                .restore_prefix(&mut store, &[1, 2, 3, 4, 5], 0u8, |_| Ok(()))
+                .unwrap(),
+            4
+        );
+        // Concurrent sessions or unpublished state MUST keep RAM intact.
+        assert!(!release_ram_if_disk_backed_zero_cow(
+            &mut store,
+            kv_256k,
+            cap,
+            false,
+            true,
+            |_, _, _, _| true,
+        ));
+        assert!(!release_ram_if_disk_backed_zero_cow(
+            &mut store,
+            kv_256k,
+            cap,
+            true,
+            false,
+            |_, _, _, _| true,
+        ));
+        assert!(!release_ram_if_disk_backed_zero_cow(
+            &mut store,
+            kv_256k,
+            cap,
+            true,
+            true,
+            |_, _, _, _| false,
+        ));
         assert_eq!(store.entries_len(), 1);
-        release_ram_if_disk_backed_zero_cow(&mut store, kv_256k, cap, false);
-        assert_eq!(store.entries_len(), 1);
-        release_ram_if_disk_backed_zero_cow(&mut store, kv_256k, cap, true);
+        // Once durable & unshared & single-session, zero-COW releases only the restored key.
+        assert!(release_ram_if_disk_backed_zero_cow(
+            &mut store,
+            kv_256k,
+            cap,
+            true,
+            true,
+            |_, _, _, _| true,
+        ));
         assert_eq!(store.entries_len(), 0);
     }
 

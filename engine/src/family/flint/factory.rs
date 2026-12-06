@@ -12,16 +12,19 @@ use crate::{
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
-/// Mac MLX serving context limit. Default 32768 (full-attention KV planes grow
-/// on demand and reach +0.656 GiB BF16 over 8192 only at the full 32K depth: 14
-/// full layers keep the whole prefix, the ring layers clamp to WINDOW=513).
-/// Rollback: FIFI_FLINT_MLX_CONTEXT_LIMIT=8192 (read once per process at first
-/// use; changes require a restart); an unrecognized SET value fails safe to
-/// 8192, not 32768.
+static ADMITTED_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn set_admitted_context_limit(limit: u32) {
+    let _ = ADMITTED_LIMIT.set(limit);
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) fn context_limit() -> u32 {
-    use std::sync::OnceLock;
-    static LIMIT: OnceLock<u32> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
+    *ADMITTED_LIMIT.get_or_init(|| {
         context_limit_with(os_setting(
             std::env::var_os("FIFI_FLINT_MLX_CONTEXT_LIMIT").as_deref(),
         ))
@@ -33,12 +36,11 @@ pub(crate) fn context_limit() -> u32 {
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(super) fn context_limit_with(setting: Option<&str>) -> u32 {
-    // Fail CLOSED to 8192 on unrecognized or out-of-ceiling values.
     crate::family::mlx_budget::resolve_context_limit(
         setting,
         32768,
         8192,
-        &[8192, 32768, 65536, 131072, 262144],
+        super::mlx_state::WINDOW,
         super::mlx_state::CONTEXT_CEILING,
     )
 }
@@ -201,6 +203,12 @@ fn launch(
 ) -> Result<StartedEngine, EngError> {
     use crate::sched::worker::spawn_engine_noted;
 
+    let _ = crate::family::mlx_budget::parse_context_limit_strict(
+        "FIFI_FLINT_MLX_CONTEXT_LIMIT",
+        std::env::var_os("FIFI_FLINT_MLX_CONTEXT_LIMIT").as_deref(),
+        super::mlx_state::WINDOW,
+        super::mlx_state::CONTEXT_CEILING,
+    )?;
     let bundle = load_tokenizer(tokenizer_dir)?;
     let eos = bundle.eos_token_ids().to_vec();
     let vocab = bundle.vocab_size() as usize;
@@ -310,11 +318,8 @@ mod tests {
         assert_eq!(super::context_limit_with(None), 32768);
         assert_eq!(super::context_limit_with(Some("32768")), 32768);
         assert_eq!(super::context_limit_with(Some(" 8192 ")), 8192);
-        assert_eq!(super::context_limit_with(Some("65536")), 65536);
-        assert_eq!(super::context_limit_with(Some("131072")), 131072);
-        assert_eq!(super::context_limit_with(Some("262144")), 262144);
+        assert_eq!(super::context_limit_with(Some("49152")), 49152);
         assert_eq!(super::context_limit_with(Some("524288")), 8192);
-        assert_eq!(super::context_limit_with(Some("16384")), 8192);
         assert_eq!(super::context_limit_with(Some("invalid")), 8192);
         assert_eq!(super::context_limit_with(Some("")), 8192);
     }

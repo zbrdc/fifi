@@ -992,19 +992,34 @@ impl DiskTier {
         !self.queued.is_empty() || self.copying.is_some() || self.finishing > 0
     }
 
-    /// Whether `key` is already on disk, waiting for the writer or being copied.
-    pub(crate) fn has(&self, key: &[u32]) -> bool {
-        self.has_scoped(key, None)
-    }
-
-    pub(crate) fn has_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
+    fn is_queued_or_copying_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
         self.queued
             .iter()
             .any(|held| held.key == key && held.tenant_scope.as_deref() == tenant_scope)
             || self.copying.as_ref().is_some_and(|c| {
                 c.held.key == key && c.held.tenant_scope.as_deref() == tenant_scope
             })
+    }
+
+    /// Whether `key` is already on disk, waiting for the writer or being copied.
+    pub(crate) fn has(&self, key: &[u32]) -> bool {
+        self.has_scoped(key, None)
+    }
+
+    pub(crate) fn has_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
+        self.is_queued_or_copying_scoped(key, tenant_scope)
             || self.cache.has_exact_in_scope(key, tenant_scope)
+    }
+
+    /// Whether `key` under `tenant_scope` is durably committed in the on-disk catalog (not
+    /// merely queued or actively copying in RAM).
+    pub(crate) fn is_durably_published_in_scope(
+        &self,
+        key: &[u32],
+        tenant_scope: Option<&str>,
+    ) -> bool {
+        !self.is_queued_or_copying_scoped(key, tenant_scope)
+            && self.cache.has_exact_in_scope(key, tenant_scope)
     }
 
     /// Evaluates and records anti-thrash admission rules for background (`Watermark`/`Budget`)

@@ -362,6 +362,34 @@ pub(crate) fn shard_bytes(model_dir: &std::path::Path) -> Option<u64> {
     (shards > 0).then_some(total)
 }
 
+/// Fail-closed summed size of top-level `*.safetensors` files under `root`, opening each shard so
+/// symlinked files charge their target's length.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn safetensors_weights_charge(root: &std::path::Path) -> Result<u64, String> {
+    let entries = std::fs::read_dir(root)
+        .map_err(|e| format!("weights charge: cannot read {root:?}: {e}"))?;
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("weights charge: bad dir entry: {e}"))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "safetensors") {
+            let file = std::fs::File::open(&path)
+                .map_err(|e| format!("weights charge: open {}: {e}", path.display()))?;
+            let len = file
+                .metadata()
+                .map_err(|e| format!("weights charge: stat {}: {e}", path.display()))?
+                .len();
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| "weights charge: byte count overflow".to_string())?;
+        }
+    }
+    Ok(total)
+}
+
 // The derived defaults of an MLX start, read by every family's settings.
 
 use std::path::Path;
