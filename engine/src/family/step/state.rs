@@ -265,10 +265,7 @@ impl<B> State<B> {
 
     /// Recurrent convolution ring buffer, if this state carries recurrent visits.
     #[cfg_attr(
-        not(any(
-            test,
-            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-        )),
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code, reason = "used by streaming Metal persistence")
     )]
     pub(crate) fn ring_buffer(&self) -> Option<&B> {
@@ -277,10 +274,7 @@ impl<B> State<B> {
 
     /// Recurrent state record buffer, if this state carries recurrent visits.
     #[cfg_attr(
-        not(any(
-            test,
-            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-        )),
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code, reason = "used by streaming Metal persistence")
     )]
     pub(crate) fn record_buffer(&self) -> Option<&B> {
