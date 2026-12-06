@@ -1791,6 +1791,11 @@ mod tests {
     /// `memory.current`), and the save admission admits exactly that figure.
     #[test]
     fn the_cgroup_room_counts_the_reclaimable_file_cache_as_free() {
+        // The admission credits the process's own materialized bytes back while a load window is
+        // open, and the ledger's tests open one: this test reads no ledger, so it waits for them.
+        let _serialized = crate::family::mem::host_ledger::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         const GIB: u64 = 1 << 30;
         let room_with = |inactive: Option<u64>| {
             let (_root, _proc, directory, proc_dir) = namespace_root("12884901888\n", "memory\n");

@@ -86,7 +86,7 @@ static WINDOW_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
 static WINDOW_LEDGER: std::sync::Mutex<Option<HostLedger>> = std::sync::Mutex::new(None);
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// The switch word of the operator: `Some(on)` for an enable or disable word, `None` for
 /// anything else.
