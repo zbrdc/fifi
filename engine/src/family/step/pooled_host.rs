@@ -14,7 +14,7 @@ use std::{
 use super::state_disk::open_gguf_host_store_disk;
 use super::{
     layout::PositionEncoding,
-    progressive_kv::StepProgressiveKvCoordinator,
+    progressive_kv::{ExpertResidencyOp, ExpertResidencyOpResult, StepProgressiveKvCoordinator},
     snapshot::{SnapshotShape, StateSnapshot},
     state::AsyncSnapshotImport,
     state_disk::StateFamily,
@@ -28,7 +28,14 @@ use crate::{
         kv_disk::{
             AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
         },
-        mem::phase_residency::{KvGrowthStep, PhaseDecision},
+        mem::{
+            phase_residency::{KvGrowthStep, PhaseDecision},
+            residency_transition::{
+                KvGrowthPlan, KvResizeOutcome, ResidencyTransitionTarget,
+                WholeLayerPromotionOutcome, execute_kv_growth, execute_phase_decision,
+            },
+            resource_cost::MemoryHeadroomInput,
+        },
         pooled_sessions::{PartHost, PooledSession, PooledSessions},
         sampler::Sampler,
         session::{
@@ -143,20 +150,33 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     /// `((unlocked_kv_cells, net_bytes), partial_err)`.
     fn reclaim_experts_for_demand(
         &mut self,
-        _deficit_bytes: u64,
-        _pool_free_cells: usize,
-        _prefill_active: bool,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        Ok(((0, 0), None))
+        let r = self
+            .run_expert_residency_op(ExpertResidencyOp::ReclaimDemand {
+                deficit_bytes,
+                pool_free_cells,
+                prefill_active,
+            })
+            .map_err(|(_, err)| err)?;
+        Ok(((r.restored_slots, r.bytes), r.partial_err))
     }
     /// Runs hysteresis-guarded expert restoration on idle slack and returns
     /// `((shrink_cells, restored_bytes), partial_err)`.
     fn restore_experts_on_slack(
         &mut self,
-        _slack_bytes: u64,
-        _prefill_active: bool,
+        slack_bytes: u64,
+        prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        Ok(((0, 0), None))
+        let r = self
+            .run_expert_residency_op(ExpertResidencyOp::RestoreSlack {
+                slack_bytes,
+                prefill_active,
+            })
+            .map_err(|(_, err)| err)?;
+        Ok(((r.restored_slots, r.bytes), r.partial_err))
     }
     /// Shared progressive KV runtime coordinator owned by this device, if active.
     fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
@@ -205,6 +225,25 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn part_bytes_at(&self, cells: usize) -> u64;
     /// Free device VRAM bytes now, when queryable.
     fn free_device_bytes(&self) -> Option<u64>;
+    /// Total physical device VRAM capacity in bytes, when queryable.
+    fn total_device_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Routed expert VRAM snapshot: `(total_vram_bytes, compacted_vram_bytes, full_layer_count)`.
+    fn expert_residency_vram(&self) -> (u64, u64, usize) {
+        (0, 0, 0)
+    }
+    /// Executes an atomic [`ExpertResidencyOp`] against this device's compacted expert store.
+    fn run_expert_residency_op(
+        &mut self,
+        _op: ExpertResidencyOp<'_>,
+    ) -> Result<ExpertResidencyOpResult, (Vec<u32>, EngError)> {
+        Ok(ExpertResidencyOpResult::default())
+    }
+    /// Releases transient workspace buffers if supported and returns reclaimed bytes.
+    fn release_transient_workspace(&mut self) -> u64 {
+        0
+    }
     /// Synchronizes the compute stream before dropping an inactive part's device buffers.
     fn sync_for_reclaim(&mut self) -> Result<(), EngError>;
     /// Canonical snapshot layout shape of this device's state.
@@ -317,6 +356,161 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
     #[cfg(test)]
     pub(crate) fn park_store_anchor_count_for_test(&self) -> usize {
         self.park.as_ref().map_or(0, |p| p.anchors().len())
+    }
+}
+
+struct PooledStepTransitionTarget<'a, D: PooledDeviceStep> {
+    dev: &'a mut D,
+    runtime_floor: u64,
+    kv_context: usize,
+    initial_kv_context: usize,
+    kv_bytes: u64,
+    planned_growth: Option<KvGrowthPlan>,
+    pending_kv_step: Option<KvGrowthStep>,
+}
+
+impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarget<'_, D> {
+    fn free_device_bytes(&self) -> Result<u64, EngError> {
+        self.dev
+            .free_device_bytes()
+            .ok_or_else(|| EngError::Backend {
+                operation: D::LABEL,
+                message: "device memory query unavailable during residency transition".into(),
+            })
+    }
+
+    fn device_headroom_bytes(&self) -> Result<u64, EngError> {
+        Ok(self.runtime_floor)
+    }
+
+    fn memory_headroom_input(
+        &self,
+        reclaimable_bytes: u64,
+        transient_peak_bytes: u64,
+    ) -> Result<MemoryHeadroomInput, EngError> {
+        let free = self.free_device_bytes()?;
+        let capacity_bytes = self.dev.total_device_bytes().unwrap_or_else(|| {
+            free.saturating_add(self.kv_bytes)
+                .saturating_add(self.resident_expert_bytes())
+        });
+        let committed_physical_bytes = capacity_bytes.saturating_sub(free);
+        Ok(MemoryHeadroomInput {
+            capacity_bytes,
+            committed_physical_bytes,
+            reclaimable_bytes: reclaimable_bytes.min(committed_physical_bytes),
+            transient_peak_bytes,
+            active_sessions: 1,
+        })
+    }
+
+    fn resident_expert_bytes(&self) -> u64 {
+        self.dev.expert_residency_vram().0
+    }
+
+    fn estimated_cache_bytes(&self) -> u64 {
+        self.dev.expert_residency_vram().1
+    }
+
+    fn total_whole_layers(&self) -> usize {
+        self.dev.expert_residency_vram().2
+    }
+
+    fn synchronize_readers(&mut self, _operation: &'static str) -> Result<(), EngError> {
+        self.dev.sync_for_reclaim()
+    }
+
+    fn snapshot_warmth(&mut self) {}
+
+    fn release_transient_workspace(&mut self) -> u64 {
+        self.dev.release_transient_workspace()
+    }
+
+    fn clear_disposable_cache(&mut self) -> (u64, usize) {
+        (0, 0)
+    }
+
+    fn refill_disposable_cache(&mut self) -> Result<(u64, usize), EngError> {
+        let free = self.free_device_bytes().unwrap_or(0);
+        let slack_bytes = free.saturating_sub(self.runtime_floor);
+        if slack_bytes == 0 {
+            return Ok((0, 0));
+        }
+        let res = self
+            .dev
+            .run_expert_residency_op(ExpertResidencyOp::RefillCache { slack_bytes })
+            .map_err(|(_, err)| err)?;
+        if let Some(err) = res.partial_err {
+            return Err(err);
+        }
+        Ok((res.bytes, res.restored_slots))
+    }
+
+    fn plan_kv_growth(&self, _needed_tokens: usize) -> Result<Option<KvGrowthPlan>, EngError> {
+        Ok(self.planned_growth)
+    }
+
+    fn evict_whole_layers_for_headroom(
+        &mut self,
+        required_free: u64,
+    ) -> Result<Vec<u32>, EngError> {
+        let free = self.free_device_bytes()?;
+        let deficit_bytes = required_free.saturating_sub(free);
+        if deficit_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let res = self
+            .dev
+            .run_expert_residency_op(ExpertResidencyOp::EvictWholeLayers { deficit_bytes })
+            .map_err(|(_, err)| err)?;
+        Ok(res.layers)
+    }
+
+    fn resize_physical_kv(
+        &mut self,
+        target_context: usize,
+        _populated_tokens: usize,
+        _swap_floor_bytes: u64,
+    ) -> Result<KvResizeOutcome, EngError> {
+        let old_context = self.kv_context;
+        let old_bytes = self.kv_bytes;
+        let new_bytes = if let Some(step) = self.pending_kv_step.take() {
+            self.dev.apply_progressive_kv_growth(&step)?;
+            step.new_kv_bytes
+        } else {
+            old_bytes
+        };
+        self.kv_context = target_context;
+        self.kv_bytes = new_bytes;
+        Ok(KvResizeOutcome {
+            old_context,
+            new_context: target_context,
+            old_bytes,
+            new_bytes,
+            global_visits: 1,
+            min_free_bytes: self.free_device_bytes().unwrap_or(0),
+        })
+    }
+
+    fn contract_physical_kv_to_initial(&mut self) -> Result<Option<KvResizeOutcome>, EngError> {
+        if self.kv_context <= self.initial_kv_context {
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    fn promote_whole_layers(
+        &mut self,
+        headroom_bytes: u64,
+    ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)> {
+        self.dev
+            .run_expert_residency_op(ExpertResidencyOp::PromoteWholeLayers { headroom_bytes })
+            .map(|res| res.promotion)
+    }
+
+    fn evict_whole_layers(&mut self, layers: &[u32]) -> u64 {
+        self.dev
+            .run_expert_residency_op(ExpertResidencyOp::EvictSpecificLayers { layers })
+            .map_or(0, |res| res.bytes)
     }
 }
 
@@ -776,60 +970,83 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     }
 
     fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
-        let runtime_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
-        let dev = self.stepper.device_mut();
-        let (_, reclaimable_bytes) = dev.moe_evict_reclaimable();
-        let free = dev.free_device_bytes().unwrap_or(u64::MAX);
-        if reclaimable_bytes > 0
-            && (free < step.added_kv_bytes.saturating_add(runtime_floor)
-                || step.cache_slots_reclaimed > 0
-                || step.whole_layers_demoted > 0)
-        {
-            let deficit = free
-                .checked_sub(step.added_kv_bytes.saturating_add(runtime_floor))
-                .map_or_else(
-                    || {
-                        step.added_kv_bytes
-                            .saturating_add(runtime_floor)
-                            .saturating_sub(free)
-                    },
-                    |_| step.added_kv_bytes,
-                );
-            let ((_, _), partial_err) = dev.reclaim_experts_for_demand(deficit, 0, true)?;
-            if let Some(err) = partial_err {
-                return Err(err);
-            }
+        if self.stepper.device().free_device_bytes().is_none() {
+            return self.stepper.device_mut().apply_progressive_kv_growth(step);
         }
-        dev.apply_progressive_kv_growth(step)
+        let runtime_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let populated = self
+            .progressive_kv
+            .as_ref()
+            .map_or(0, |c| c.outstanding_credits());
+        let initial_kv = self.progressive_kv.as_ref().map_or_else(
+            || self.stepper.device().context_cells(),
+            |c| c.initial_physical_tokens(),
+        );
+        let kv_context = self.stepper.device().ceiling_cells();
+        let growth_plan = KvGrowthPlan {
+            target_context: step.new_physical_tokens,
+            delta_bytes: step.added_kv_bytes,
+            one_visit_bytes: self.stepper.device().part_bytes_at(1),
+        };
+        let mut target = PooledStepTransitionTarget {
+            dev: self.stepper.device_mut(),
+            runtime_floor,
+            kv_context,
+            initial_kv_context: initial_kv,
+            kv_bytes: step.new_kv_bytes.saturating_sub(step.added_kv_bytes),
+            planned_growth: Some(growth_plan),
+            pending_kv_step: Some(step.clone()),
+        };
+        let rt = self
+            .progressive_kv
+            .as_mut()
+            .and_then(StepProgressiveKvCoordinator::phase_runtime_mut);
+        execute_kv_growth(rt, &mut target, populated, step.new_physical_tokens, true)?;
+        Ok(())
     }
 
     fn apply_phase_residency_mode(&mut self, decision: &PhaseDecision) -> Result<(), EngError> {
         if !decision.switched {
             return Ok(());
         }
-        let runtime_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
-        let dev = self.stepper.device_mut();
-        let free = dev.free_device_bytes().unwrap_or(0);
-        match decision.chosen_mode {
-            crate::family::mem::phase_residency::ResidencyMode::PrefillWholeLayer => {
-                if dev.has_evicted_experts() {
-                    let keep =
-                        runtime_floor.saturating_add(decision.transition_cost.temp_headroom_bytes);
-                    let slack = free.saturating_sub(keep);
-                    if slack > 0 {
-                        let _ = dev.restore_experts_on_slack(slack, true)?;
-                    }
-                }
-            }
-            crate::family::mem::phase_residency::ResidencyMode::DecodeAdaptiveCache => {
-                let (_, reclaimable_bytes) = dev.moe_evict_reclaimable();
-                if reclaimable_bytes > 0 && free < runtime_floor {
-                    let deficit = runtime_floor.saturating_sub(free);
-                    let _ = dev.reclaim_experts_for_demand(deficit, 0, false)?;
-                }
+        if self.stepper.device().free_device_bytes().is_some()
+            && self
+                .progressive_kv
+                .as_mut()
+                .and_then(StepProgressiveKvCoordinator::phase_runtime_mut)
+                .is_some()
+        {
+            let runtime_floor = crate::family::mem::DEVICE
+                .runtime_overhead_floor
+                .saturating_add(decision.transition_cost.temp_headroom_bytes);
+            let (initial_kv, kv_bytes) = self.progressive_kv.as_ref().map_or_else(
+                || (self.stepper.device().context_cells(), 0),
+                |c| (c.initial_physical_tokens(), c.current_kv_bytes()),
+            );
+            let kv_context = self.stepper.device().ceiling_cells();
+            let mut target = PooledStepTransitionTarget {
+                dev: self.stepper.device_mut(),
+                runtime_floor,
+                kv_context,
+                initial_kv_context: initial_kv,
+                kv_bytes,
+                planned_growth: None,
+                pending_kv_step: None,
+            };
+            let transitioned_bytes = {
+                let rt = self
+                    .progressive_kv
+                    .as_mut()
+                    .and_then(StepProgressiveKvCoordinator::phase_runtime_mut);
+                execute_phase_decision(rt, &mut target, decision)?
+            };
+            if let Some(coord) = self.progressive_kv.as_mut() {
+                coord.record_phase_transition_bytes(transitioned_bytes);
             }
         }
-        dev.apply_phase_residency_mode(decision)
+        self.stepper
+            .device_mut()
+            .apply_phase_residency_mode(decision)
     }
 
     fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
@@ -5205,5 +5422,365 @@ mod tests {
         );
         engine.step_mut().clear_park_anchors_for_test();
         let _ = std::fs::remove_dir_all(&base_nvme);
+    }
+
+    #[test]
+    fn pooled_step_host_drives_residency_transition_target_and_rolls_back() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use crate::family::mem::phase_residency::{
+            DEFAULT_DECODE_CACHE_FRACTION, PhaseResidencyConfig, ResidencyGeometry, ResidencyMode,
+            WorkloadTurn,
+        };
+        use crate::family::step::progressive_kv::{PhaseResidencySpec, StepProgressiveKvEnv};
+
+        #[derive(Default)]
+        struct TransitionState {
+            free_bytes: u64,
+            total_bytes: u64,
+            workspace_bytes: u64,
+            ceiling: usize,
+            syncs: usize,
+            ops: Vec<String>,
+            fail_promote: bool,
+            promoted_layers: Vec<u32>,
+        }
+
+        struct MockPart {
+            cells: usize,
+            fed: usize,
+            failed: bool,
+        }
+
+        struct MockTransitionDevice {
+            st: Rc<RefCell<TransitionState>>,
+        }
+
+        impl DeviceStep for MockTransitionDevice {
+            const OPERATION: &'static str = "mock_transition_step";
+            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn takes_tokens(&self) -> bool {
+                true
+            }
+            fn decode_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _vocab: usize,
+            ) -> Result<u32, EngError> {
+                Ok(0)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, _rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows: 0,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        impl PooledDeviceStep for MockTransitionDevice {
+            type Part = MockPart;
+            type PrefixPath = ();
+            const LABEL: &'static str = "mock_transition";
+
+            fn prefix_path(&self) {}
+            fn context_cells(&self) -> usize {
+                16_384
+            }
+            fn ceiling_cells(&self) -> usize {
+                self.st.borrow().ceiling
+            }
+            fn trained_ceiling_cells(&self) -> usize {
+                65_536
+            }
+            fn vocab_rows(&self) -> usize {
+                32
+            }
+            fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
+                Ok(MockPart {
+                    cells,
+                    fed: 0,
+                    failed: false,
+                })
+            }
+            fn swap_part(&mut self, _part: &mut Self::Part) {}
+            fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
+                part.cells = cells;
+                Ok(())
+            }
+            fn part_cells(part: &Self::Part) -> usize {
+                part.cells
+            }
+            fn part_fed(part: &Self::Part) -> usize {
+                part.fed
+            }
+            fn part_cursor_mut(part: &mut Self::Part) -> (&mut usize, &mut bool) {
+                (&mut part.fed, &mut part.failed)
+            }
+            fn part_bytes_at(&self, cells: usize) -> u64 {
+                (cells as u64) * 4096
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                Some(self.st.borrow().free_bytes)
+            }
+            fn total_device_bytes(&self) -> Option<u64> {
+                Some(self.st.borrow().total_bytes)
+            }
+            fn expert_residency_vram(&self) -> (u64, u64, usize) {
+                let s = self.st.borrow();
+                let full = s.promoted_layers.len();
+                ((full as u64 + 1) * (128 << 20), 128 << 20, full)
+            }
+            fn release_transient_workspace(&mut self) -> u64 {
+                let mut s = self.st.borrow_mut();
+                let w = s.workspace_bytes;
+                s.workspace_bytes = 0;
+                if w > 0 {
+                    s.ops.push(format!("workspace:{w}"));
+                    s.free_bytes = s.free_bytes.saturating_add(w);
+                }
+                w
+            }
+            fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
+                let mut s = self.st.borrow_mut();
+                s.ceiling = step.new_physical_tokens;
+                s.ops.push(format!("kv_grow:{}", step.new_physical_tokens));
+                Ok(())
+            }
+            fn run_expert_residency_op(
+                &mut self,
+                op: ExpertResidencyOp<'_>,
+            ) -> Result<ExpertResidencyOpResult, (Vec<u32>, EngError)> {
+                let mut s = self.st.borrow_mut();
+                match op {
+                    ExpertResidencyOp::EvictWholeLayers { deficit_bytes } => {
+                        s.ops.push(format!("evict_whole:{deficit_bytes}"));
+                        s.free_bytes = s.free_bytes.saturating_add(deficit_bytes);
+                        let evicted = s.promoted_layers.pop().into_iter().collect();
+                        Ok(ExpertResidencyOpResult {
+                            layers: evicted,
+                            ..ExpertResidencyOpResult::default()
+                        })
+                    }
+                    ExpertResidencyOp::PromoteWholeLayers { headroom_bytes } => {
+                        s.ops.push(format!("promote_whole:{headroom_bytes}"));
+                        if s.fail_promote {
+                            return Err((
+                                vec![2],
+                                EngError::MemoryPlan("synthetic promotion oom".into()),
+                            ));
+                        }
+                        s.promoted_layers = vec![1, 2];
+                        Ok(ExpertResidencyOpResult {
+                            bytes: 256 << 20,
+                            promotion: WholeLayerPromotionOutcome {
+                                promoted_layers: vec![1, 2],
+                                bytes_migrated: 256 << 20,
+                                min_free_bytes: headroom_bytes,
+                                pinned_dma: true,
+                            },
+                            ..ExpertResidencyOpResult::default()
+                        })
+                    }
+                    ExpertResidencyOp::EvictSpecificLayers { layers } => {
+                        s.ops.push(format!("evict_specific:{layers:?}"));
+                        s.promoted_layers.retain(|l| !layers.contains(l));
+                        Ok(ExpertResidencyOpResult {
+                            bytes: (layers.len() as u64) * (128 << 20),
+                            ..ExpertResidencyOpResult::default()
+                        })
+                    }
+                    ExpertResidencyOp::RefillCache { slack_bytes } => {
+                        s.ops.push(format!("refill:{slack_bytes}"));
+                        Ok(ExpertResidencyOpResult {
+                            bytes: 16 << 20,
+                            restored_slots: 2,
+                            ..ExpertResidencyOpResult::default()
+                        })
+                    }
+                    ExpertResidencyOp::ReclaimDemand { .. }
+                    | ExpertResidencyOp::RestoreSlack { .. } => {
+                        Ok(ExpertResidencyOpResult::default())
+                    }
+                }
+            }
+            fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+                let mut s = self.st.borrow_mut();
+                s.syncs += 1;
+                s.ops.push("sync".into());
+                Ok(())
+            }
+            fn snapshot_shape(&self) -> SnapshotShape {
+                SnapshotShape::for_test(None, None, vec![true], 2, 64, false)
+            }
+            fn snapshot_bytes(&self, _fed: usize) -> Result<usize, EngError> {
+                Ok(0)
+            }
+        }
+
+        let st = Rc::new(RefCell::new(TransitionState {
+            free_bytes: 256 << 20,
+            total_bytes: 24 << 30,
+            workspace_bytes: 64 << 20,
+            ceiling: 16_384,
+            syncs: 0,
+            ops: Vec::new(),
+            fail_promote: false,
+            promoted_layers: Vec::new(),
+        }));
+        let dev = MockTransitionDevice { st: Rc::clone(&st) };
+        let env = StepProgressiveKvEnv {
+            override_enabled: Some(true),
+            phase_override_enabled: Some(true),
+            initial_physical_tokens: 16_384,
+            block_tokens: 128,
+            growth_headroom_tokens: 512,
+            cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
+            phase_residency: PhaseResidencyConfig {
+                enabled: true,
+                min_dwell_turns: 1,
+                ..PhaseResidencyConfig::default()
+            },
+        };
+        let cfg = env
+            .build_kv_config(65_536, 64 << 20, 10_880, 3 << 30)
+            .expect("kv config");
+        let geom =
+            ResidencyGeometry::new(vec![192 << 20; 24], vec![1; 24], 32, 3 << 30).expect("geom");
+        let coord = StepProgressiveKvCoordinator::new(
+            cfg,
+            geom,
+            env.cache_fraction,
+            Some(PhaseResidencySpec {
+                config: env.phase_residency,
+                ..PhaseResidencySpec::default()
+            }),
+        )
+        .expect("coord");
+
+        let mut host = PooledStepHost {
+            stepper: DeviceStepper::over(dev),
+            eos: Arc::from([1u32]),
+            sampler_vocab: 32,
+            prefill_piece: 512,
+            prefix: PrefixStore::with_limits(POOLED_PREFIX_LIMITS),
+            prefix_lookup: PrefixReport::default(),
+            shape: SnapshotShape::for_test(None, None, vec![true], 2, 64, false),
+            disk: None,
+            park: None,
+            prefix_tier: PrefixTier::default(),
+            active_h2d: None,
+            progressive_kv: Some(coord),
+        };
+
+        // 1. Transactional prefill promotion via ResidencyTransitionTarget.
+        let prefill_turn = WorkloadTurn {
+            fresh_prefill_tokens: 8_192,
+            decode_tokens: 0,
+            cold_storage: false,
+        };
+        let dec = host
+            .progressive_kv_mut()
+            .expect("coord")
+            .step_turn(prefill_turn, 2 << 30)
+            .expect("prefill decision");
+        host.apply_phase_residency_mode(&dec)
+            .expect("prefill promotion");
+        assert_eq!(
+            host.progressive_kv()
+                .expect("coord")
+                .current_residency_mode(),
+            Some(ResidencyMode::PrefillWholeLayer)
+        );
+        assert!(
+            st.borrow()
+                .ops
+                .iter()
+                .any(|op| op.starts_with("promote_whole:"))
+        );
+
+        // 2. Transactional decode demotion targets the promoted layers cleanly.
+        let decode_turn = WorkloadTurn {
+            fresh_prefill_tokens: 0,
+            decode_tokens: 4_096,
+            cold_storage: false,
+        };
+        let dec = host
+            .progressive_kv_mut()
+            .expect("coord")
+            .step_turn(decode_turn, 2 << 30)
+            .expect("decode decision");
+        host.apply_phase_residency_mode(&dec)
+            .expect("decode demotion");
+        assert_eq!(
+            host.progressive_kv()
+                .expect("coord")
+                .current_residency_mode(),
+            Some(ResidencyMode::DecodeAdaptiveCache)
+        );
+        assert!(
+            st.borrow()
+                .ops
+                .iter()
+                .any(|op| op == "evict_specific:[1, 2]")
+        );
+
+        // 3. Partial promotion failure triggers evict_specific([2]) rollback and restores mode.
+        st.borrow_mut().ops.clear();
+        st.borrow_mut().fail_promote = true;
+        let dec_fail = host
+            .progressive_kv_mut()
+            .expect("coord")
+            .step_turn(prefill_turn, 2 << 30)
+            .expect("prefill fail decision");
+        let err = host
+            .apply_phase_residency_mode(&dec_fail)
+            .expect_err("failed promotion must propagate error");
+        assert!(format!("{err:?}").contains("synthetic promotion oom"));
+        assert_eq!(
+            host.progressive_kv()
+                .expect("coord")
+                .current_residency_mode(),
+            Some(ResidencyMode::DecodeAdaptiveCache),
+            "controller mode must roll back when GPU promotion fails"
+        );
+        assert!(st.borrow().ops.iter().any(|op| op == "evict_specific:[2]"));
+
+        // 4. Progressive KV growth contracts experts before KV ceiling expands.
+        st.borrow_mut().ops.clear();
+        st.borrow_mut().free_bytes = 64 << 20;
+        let growth = host
+            .progressive_kv_mut()
+            .expect("coord")
+            .reserve_turn(1, 0, 20_000)
+            .expect("reserve")
+            .expect("growth step");
+        host.apply_progressive_kv_growth(&growth)
+            .expect("kv growth");
+        let ops = &st.borrow().ops;
+        let evict_idx = ops
+            .iter()
+            .position(|op| op.starts_with("evict_whole:"))
+            .expect("evict_whole must precede kv_grow under low free VRAM");
+        let grow_idx = ops
+            .iter()
+            .position(|op| op == "kv_grow:32768")
+            .expect("kv_grow must commit 32768");
+        assert!(evict_idx < grow_idx);
+        assert_eq!(st.borrow().ceiling, 32_768);
     }
 }

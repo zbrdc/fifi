@@ -707,25 +707,6 @@ impl PooledDeviceStep for CardDevice {
             .would_restore_on_slack(slack_bytes, prefill_active)
     }
 
-    fn reclaim_experts_for_demand(
-        &mut self,
-        deficit_bytes: u64,
-        pool_free_cells: usize,
-        prefill_active: bool,
-    ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        self.step
-            .reclaim_experts_for_demand(deficit_bytes, pool_free_cells, prefill_active)
-    }
-
-    fn restore_experts_on_slack(
-        &mut self,
-        slack_bytes: u64,
-        prefill_active: bool,
-    ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        self.step
-            .restore_experts_on_slack(slack_bytes, prefill_active)
-    }
-
     fn open_progressive_kv_from_env(
         &self,
     ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
@@ -770,6 +751,22 @@ impl PooledDeviceStep for CardDevice {
 
     fn free_device_bytes(&self) -> Option<u64> {
         self.step.free_device_bytes()
+    }
+
+    fn total_device_bytes(&self) -> Option<u64> {
+        self.step.total_device_bytes()
+    }
+
+    fn expert_residency_vram(&self) -> (u64, u64, usize) {
+        self.step.expert_residency_vram()
+    }
+
+    fn run_expert_residency_op(
+        &mut self,
+        op: crate::family::step::progressive_kv::ExpertResidencyOp<'_>,
+    ) -> Result<crate::family::step::progressive_kv::ExpertResidencyOpResult, (Vec<u32>, EngError)>
+    {
+        self.step.run_expert_residency_op(op)
     }
 
     fn sync_for_reclaim(&mut self) -> Result<(), EngError> {

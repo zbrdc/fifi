@@ -24,6 +24,44 @@ use crate::family::mem::phase_residency::{
     PhaseResidencyController, PhaseThroughput, ProgressiveKvArbitrator, ProgressiveKvConfig,
     ResidencyGeometry, ResidencyMode, TransitionCostModel, WorkloadTurn,
 };
+use crate::family::mem::residency_transition::PhaseTransitionRuntime;
+
+/// Shared expert-residency action dispatched from [`super::pooled_host::PooledStepHost`] to
+/// [`super::pooled_host::PooledDeviceStep`] without exposing CUDA-only types in host traits.
+#[derive(Clone, Debug)]
+pub(crate) enum ExpertResidencyOp<'a> {
+    EvictWholeLayers {
+        deficit_bytes: u64,
+    },
+    PromoteWholeLayers {
+        headroom_bytes: u64,
+    },
+    EvictSpecificLayers {
+        layers: &'a [u32],
+    },
+    RefillCache {
+        slack_bytes: u64,
+    },
+    ReclaimDemand {
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        prefill_active: bool,
+    },
+    RestoreSlack {
+        slack_bytes: u64,
+        prefill_active: bool,
+    },
+}
+
+/// Result returned by [`super::pooled_host::PooledDeviceStep::run_expert_residency_op`].
+#[derive(Debug, Default)]
+pub(crate) struct ExpertResidencyOpResult {
+    pub(crate) layers: Vec<u32>,
+    pub(crate) promotion: crate::family::mem::residency_transition::WholeLayerPromotionOutcome,
+    pub(crate) bytes: u64,
+    pub(crate) restored_slots: usize,
+    pub(crate) partial_err: Option<EngError>,
+}
 
 /// Opt-in environment switch enabling progressive KV arbitration on shared `family::step` hosts.
 pub(crate) const ENV_STEP_PROGRESSIVE_KV: &str = "FIFI_STEP_PROGRESSIVE_KV";
@@ -262,7 +300,7 @@ impl Default for PhaseResidencySpec {
 struct ManagedPhaseController {
     geometry_template: ResidencyGeometry,
     spec: PhaseResidencySpec,
-    controller: PhaseResidencyController,
+    runtime: PhaseTransitionRuntime,
     cumulative_transitions: u64,
     cumulative_migrated_bytes: u64,
 }
@@ -281,33 +319,37 @@ impl ManagedPhaseController {
         Self {
             geometry_template: geometry,
             spec,
-            controller,
+            runtime: PhaseTransitionRuntime::new(controller),
             cumulative_transitions: 0,
             cumulative_migrated_bytes: 0,
         }
     }
 
     fn sync_expert_budget(&mut self, new_expert_budget: u64) {
-        let mode = self.controller.current_mode();
+        let mode = self.runtime.controller.current_mode();
         let decode_perf = self
+            .runtime
             .controller
             .throughput_for(ResidencyMode::DecodeAdaptiveCache);
         let prefill_perf = self
+            .runtime
             .controller
             .throughput_for(ResidencyMode::PrefillWholeLayer);
+        let promoted = std::mem::take(&mut self.runtime.promoted_layers);
         self.geometry_template.expert_budget_bytes = new_expert_budget;
-        self.controller = PhaseResidencyController::new(
+        self.runtime = PhaseTransitionRuntime::new(PhaseResidencyController::new(
             self.geometry_template.clone(),
             self.spec.config,
             self.spec.cost_model,
             decode_perf,
             prefill_perf,
             mode,
-        );
+        ));
+        self.runtime.promoted_layers = promoted;
     }
 
     fn step_turn(&mut self, turn: WorkloadTurn, free_vram_bytes: u64) -> PhaseDecision {
-        let dec = self.controller.step_turn(turn, free_vram_bytes);
+        let dec = self.runtime.controller.step_turn(turn, free_vram_bytes);
         if dec.switched {
             self.cumulative_transitions = self.cumulative_transitions.saturating_add(1);
             self.cumulative_migrated_bytes = self
@@ -398,6 +440,10 @@ impl StepProgressiveKvCoordinator {
         self.arbitrator.physical_tokens()
     }
 
+    pub(crate) fn initial_physical_tokens(&self) -> usize {
+        self.cfg.initial_physical_tokens
+    }
+
     #[cfg(test)]
     pub(crate) fn populated_tokens(&self) -> usize {
         self.populated_tokens
@@ -434,7 +480,10 @@ impl StepProgressiveKvCoordinator {
         if let Some(p) = &self.phase
             && p.spec.config.enabled
         {
-            return p.controller.allocation_for(p.controller.current_mode());
+            return p
+                .runtime
+                .controller
+                .allocation_for(p.runtime.controller.current_mode());
         }
         self.arbitrator.current_allocation()
     }
@@ -727,10 +776,15 @@ impl StepProgressiveKvCoordinator {
         self.cancel_turn(session_id, 0);
     }
 
-    /// Current phase residency mode when a [`PhaseResidencyController`] is attached.
+    /// Current phase residency mode when a [`PhaseTransitionRuntime`] is attached.
     #[cfg(test)]
     pub(crate) fn current_residency_mode(&self) -> Option<ResidencyMode> {
-        self.phase.as_ref().map(|p| p.controller.current_mode())
+        self.phase.as_ref().map(|p| p.runtime.current_mode())
+    }
+
+    /// Mutable handle to the shared [`PhaseTransitionRuntime`], when phase residency is active.
+    pub(crate) fn phase_runtime_mut(&mut self) -> Option<&mut PhaseTransitionRuntime> {
+        self.phase.as_mut().map(|p| &mut p.runtime)
     }
 
     /// Read-only breakeven evaluation for `turn` via [`PhaseResidencyController::evaluate_turn`].
@@ -742,7 +796,7 @@ impl StepProgressiveKvCoordinator {
     ) -> Option<PhaseDecision> {
         self.phase
             .as_ref()
-            .map(|p| p.controller.evaluate_turn(turn, free_vram_bytes))
+            .map(|p| p.runtime.controller.evaluate_turn(turn, free_vram_bytes))
     }
 
     /// Evaluates and commits a turn-boundary residency decision via [`PhaseResidencyController::step_turn`].
@@ -756,6 +810,15 @@ impl StepProgressiveKvCoordinator {
             .map(|p| p.step_turn(turn, free_vram_bytes))
     }
 
+    /// Records observed migration bytes from an executed phase transition when phase residency is active.
+    pub(crate) fn record_phase_transition_bytes(&mut self, bytes: u64) {
+        if let Some(p) = self.phase.as_mut()
+            && bytes > 0
+        {
+            p.cumulative_migrated_bytes = p.cumulative_migrated_bytes.saturating_add(bytes);
+        }
+    }
+
     /// Feeds observed prefill/decode token rates into the phase residency EWMA calibrator.
     #[cfg(test)]
     pub(crate) fn observe_throughput(
@@ -765,7 +828,8 @@ impl StepProgressiveKvCoordinator {
         decode_tok_s: Option<f64>,
     ) {
         if let Some(p) = self.phase.as_mut() {
-            p.controller
+            p.runtime
+                .controller
                 .observe_throughput(mode, prefill_tok_s, decode_tok_s);
         }
     }
@@ -779,7 +843,8 @@ impl StepProgressiveKvCoordinator {
         cold_storage: bool,
     ) {
         if let Some(p) = self.phase.as_mut() {
-            p.controller
+            p.runtime
+                .controller
                 .observe_migration_bandwidth(bytes, elapsed_ms, cold_storage);
         }
     }
@@ -1076,6 +1141,220 @@ pub(crate) fn moe_run_demand(
             family,
         )
     }
+}
+
+/// Summarizes routed expert VRAM across optional [`super::expert_store::CompactedExpertStore`]:
+/// `(total_vram_bytes, compacted_vram_bytes, full_layer_count)`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn moe_expert_residency_snapshot(
+    store: Option<&super::expert_store::CompactedExpertStore>,
+) -> (u64, u64, usize) {
+    store.map_or((0, 0, 0), |s| {
+        (
+            s.total_vram_bytes(),
+            s.compacted_vram_bytes(),
+            s.full_layer_count(),
+        )
+    })
+}
+
+/// Shared CUDA helper compacting whole routed layers for `deficit_bytes` of headroom.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn moe_evict_whole_layers(
+    store: Option<&mut super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    deficit_bytes: u64,
+    invalidate: impl FnOnce(),
+) -> Result<Vec<u32>, EngError> {
+    let (Some(store), Some(heat)) = (store, heat) else {
+        return Ok(Vec::new());
+    };
+    heat.with_epoch_tracker(|tracker| {
+        store.evict_whole_layers_for_headroom(ctx, stream, tracker, deficit_bytes, invalidate)
+    })
+    .transpose()
+    .map(Option::unwrap_or_default)
+}
+
+/// Shared CUDA helper promoting compacted routed layers back to full residency under `headroom_bytes`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn moe_promote_whole_layers(
+    store: Option<&mut super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    headroom_bytes: u64,
+    invalidate: impl FnOnce(),
+) -> Result<
+    crate::family::mem::residency_transition::WholeLayerPromotionOutcome,
+    (Vec<u32>, EngError),
+> {
+    let (Some(store), Some(heat)) = (store, heat) else {
+        return Ok(Default::default());
+    };
+    match heat.with_epoch_tracker(|tracker| {
+        store.promote_whole_layers_for_headroom(ctx, stream, tracker, headroom_bytes, invalidate)
+    }) {
+        Some(res) => res,
+        None => Ok(Default::default()),
+    }
+}
+
+/// Executes an [`ExpertResidencyOp`] against a step device's shared
+/// [`super::expert_store::CompactedExpertStore`] and [`super::moe_heat_gpu::StepMoeHeat`],
+/// preserving atomic invalidation and rollback semantics across families.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cuda_expert_residency_op(
+    store: &mut Option<super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    family: &str,
+    prefill_chunk_tokens: usize,
+    cold_boot_reserved_bytes: u64,
+    prefer_prefill_restore: bool,
+    op: ExpertResidencyOp<'_>,
+    mut invalidate: impl FnMut(),
+) -> Result<ExpertResidencyOpResult, (Vec<u32>, EngError)> {
+    match op {
+        ExpertResidencyOp::EvictWholeLayers { deficit_bytes } => {
+            let layers = moe_evict_whole_layers(
+                store.as_mut(),
+                heat,
+                ctx,
+                stream,
+                deficit_bytes,
+                &mut invalidate,
+            )
+            .map_err(|err| (Vec::new(), err))?;
+            Ok(ExpertResidencyOpResult {
+                layers,
+                ..ExpertResidencyOpResult::default()
+            })
+        }
+        ExpertResidencyOp::PromoteWholeLayers { headroom_bytes } => {
+            let promotion = moe_promote_whole_layers(
+                store.as_mut(),
+                heat,
+                ctx,
+                stream,
+                headroom_bytes.saturating_add(cold_boot_reserved_bytes),
+                invalidate,
+            )?;
+            Ok(ExpertResidencyOpResult {
+                bytes: promotion.bytes_migrated,
+                promotion,
+                ..ExpertResidencyOpResult::default()
+            })
+        }
+        ExpertResidencyOp::EvictSpecificLayers { layers } => {
+            let bytes =
+                moe_evict_specific_layers(store.as_mut(), heat, ctx, stream, layers, invalidate);
+            Ok(ExpertResidencyOpResult {
+                bytes,
+                ..ExpertResidencyOpResult::default()
+            })
+        }
+        ExpertResidencyOp::RefillCache { slack_bytes } => {
+            let usable = slack_bytes.saturating_sub(cold_boot_reserved_bytes);
+            if usable == 0 {
+                return Ok(ExpertResidencyOpResult::default());
+            }
+            let ((slots, bytes), partial_err) = moe_run_demand(
+                store,
+                heat,
+                ctx,
+                stream,
+                family,
+                None,
+                Some((usable, prefer_prefill_restore)),
+                false,
+                prefill_chunk_tokens,
+                invalidate,
+            )
+            .map_err(|err| (Vec::new(), err))?;
+            if let Some(err) = partial_err {
+                return Err((Vec::new(), err));
+            }
+            Ok(ExpertResidencyOpResult {
+                bytes,
+                restored_slots: slots,
+                ..ExpertResidencyOpResult::default()
+            })
+        }
+        ExpertResidencyOp::ReclaimDemand {
+            deficit_bytes,
+            pool_free_cells,
+            prefill_active,
+        } => {
+            let ((slots, bytes), partial_err) = moe_run_demand(
+                store,
+                heat,
+                ctx,
+                stream,
+                family,
+                Some((deficit_bytes, pool_free_cells)),
+                None,
+                prefill_active,
+                prefill_chunk_tokens,
+                invalidate,
+            )
+            .map_err(|err| (Vec::new(), err))?;
+            Ok(ExpertResidencyOpResult {
+                bytes,
+                restored_slots: slots,
+                partial_err,
+                ..ExpertResidencyOpResult::default()
+            })
+        }
+        ExpertResidencyOp::RestoreSlack {
+            slack_bytes,
+            prefill_active,
+        } => {
+            let usable = slack_bytes.saturating_sub(cold_boot_reserved_bytes);
+            let ((slots, bytes), partial_err) = moe_run_demand(
+                store,
+                heat,
+                ctx,
+                stream,
+                family,
+                None,
+                Some((usable, prefer_prefill_restore)),
+                prefill_active,
+                prefill_chunk_tokens,
+                invalidate,
+            )
+            .map_err(|err| (Vec::new(), err))?;
+            Ok(ExpertResidencyOpResult {
+                bytes,
+                restored_slots: slots,
+                partial_err,
+                ..ExpertResidencyOpResult::default()
+            })
+        }
+    }
+}
+
+/// Shared CUDA helper demoting explicit `layers` back toward compacted residency.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn moe_evict_specific_layers(
+    store: Option<&mut super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    layers: &[u32],
+    invalidate: impl FnOnce(),
+) -> u64 {
+    let (Some(store), Some(heat)) = (store, heat) else {
+        return 0;
+    };
+    heat.with_epoch_tracker(|tracker| {
+        store.evict_specific_layers(ctx, stream, tracker, layers, invalidate)
+    })
+    .unwrap_or(0)
 }
 
 #[cfg(test)]

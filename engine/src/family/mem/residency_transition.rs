@@ -20,10 +20,13 @@
 use std::time::Instant;
 
 use crate::EngError;
-use crate::family::mem::phase_residency::{PhaseResidencyController, ResidencyMode, WorkloadTurn};
+use crate::family::mem::phase_residency::{
+    PhaseDecision, PhaseResidencyController, ResidencyMode, WorkloadTurn,
+};
 use crate::family::mem::resource_cost::{
-    CalibrationConfidence, CostProvenance, HardwareClass, MemoryHeadroomInput,
-    OperationCostEstimate, PcieLinkState, ResourceCostEstimator, TransferSource,
+    CalibrationConfidence, CostProvenance, HardwareClass, MemoryAdmissionOutcome,
+    MemoryHeadroomInput, OperationCostEstimate, PcieLinkState, ResourceCostEstimator,
+    TransferSource,
 };
 
 /// Planned progressive KV growth parameters returned by a backend before any mutation.
@@ -58,6 +61,7 @@ pub(crate) struct WholeLayerPromotionOutcome {
 ///
 /// Tracks only the live promoted layer set and wall-clock reference timestamp; all policy and
 /// EWMA state remains inside [`PhaseResidencyController`].
+#[derive(Clone, Debug)]
 pub(crate) struct PhaseTransitionRuntime {
     pub(crate) controller: PhaseResidencyController,
     pub(crate) promoted_layers: Vec<u32>,
@@ -515,6 +519,40 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
         });
     };
 
+    let promotion = run_prefill_promotion(
+        rt,
+        target,
+        free_now,
+        turn,
+        PrefillEvalContext {
+            fresh_prefill_tokens: total_fresh_prefill_tokens,
+            pcie_link,
+            pcie_link_changed,
+            eval: eval.as_ref().map(|(_, e, a)| (*e, *a)),
+            committed_decision: None,
+        },
+    )?;
+    Ok(PrefillTransitionOutcome {
+        kv_growth,
+        promotion,
+    })
+}
+
+struct PrefillEvalContext {
+    fresh_prefill_tokens: usize,
+    pcie_link: Option<PcieLinkState>,
+    pcie_link_changed: bool,
+    eval: Option<(OperationCostEstimate, MemoryAdmissionOutcome)>,
+    committed_decision: Option<PhaseDecision>,
+}
+
+fn run_prefill_promotion<T: ResidencyTransitionTarget>(
+    rt: &mut PhaseTransitionRuntime,
+    target: &mut T,
+    free_now: u64,
+    turn: WorkloadTurn,
+    meta: PrefillEvalContext,
+) -> Result<Option<PrefillPromotionReceipt>, EngError> {
     let t0 = Instant::now();
     let headroom = target.device_headroom_bytes()?;
     target.synchronize_readers("residency_prefill_promote_sync")?;
@@ -549,16 +587,15 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
         }
     };
     if outcome.promoted_layers.is_empty() {
-        return Ok(PrefillTransitionOutcome {
-            kv_growth,
-            promotion: None,
-        });
+        return Ok(None);
     }
 
     // Publish mode and promoted layers only after all transfers and cache refill succeed.
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     let now_secs = rt.elapsed_secs();
-    let decision = rt.controller.step_turn(turn, free_now);
+    let decision = meta
+        .committed_decision
+        .unwrap_or_else(|| rt.controller.step_turn(turn, free_now));
     if outcome.bytes_migrated > 0 {
         rt.controller.observe_migration_bandwidth_at(
             outcome.bytes_migrated,
@@ -578,8 +615,9 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
         est_provenance,
         steady_fits,
         peak_fits,
-    ) = eval
-        .map(|(_, e, a)| {
+    ) = meta
+        .eval
+        .map(|(e, a)| {
             (
                 e.expected_latency_ms,
                 e.conservative_latency_ms,
@@ -592,34 +630,31 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
         })
         .unwrap_or((0.0, 0.0, 0.0, 0.0, CostProvenance::default(), true, true));
 
-    Ok(PrefillTransitionOutcome {
-        kv_growth,
-        promotion: Some(PrefillPromotionReceipt {
-            fresh_prefill_tokens: total_fresh_prefill_tokens,
-            expected_savings_ms: decision.expected_savings_ms,
-            promoted_layers: outcome.promoted_layers,
-            total_whole_layers: target.total_whole_layers(),
-            bytes_migrated: outcome.bytes_migrated,
-            pinned_dma: outcome.pinned_dma,
-            released_workspace_bytes,
-            cleared_cache_bytes,
-            cleared_cache_slots,
-            new_cache_bytes,
-            new_cache_slots,
-            min_free_bytes: outcome.min_free_bytes,
-            free_after_bytes,
-            elapsed_ms,
-            est_latency_ms,
-            est_conservative_ms,
-            est_energy_j,
-            est_confidence,
-            est_provenance,
-            ledger_steady_fits: steady_fits,
-            ledger_peak_fits: peak_fits,
-            pcie_link,
-            pcie_link_changed,
-        }),
-    })
+    Ok(Some(PrefillPromotionReceipt {
+        fresh_prefill_tokens: meta.fresh_prefill_tokens,
+        expected_savings_ms: decision.expected_savings_ms,
+        promoted_layers: outcome.promoted_layers,
+        total_whole_layers: target.total_whole_layers(),
+        bytes_migrated: outcome.bytes_migrated,
+        pinned_dma: outcome.pinned_dma,
+        released_workspace_bytes,
+        cleared_cache_bytes,
+        cleared_cache_slots,
+        new_cache_bytes,
+        new_cache_slots,
+        min_free_bytes: outcome.min_free_bytes,
+        free_after_bytes,
+        elapsed_ms,
+        est_latency_ms,
+        est_conservative_ms,
+        est_energy_j,
+        est_confidence,
+        est_provenance,
+        ledger_steady_fits: steady_fits,
+        ledger_peak_fits: peak_fits,
+        pcie_link: meta.pcie_link,
+        pcie_link_changed: meta.pcie_link_changed,
+    }))
 }
 
 /// Transactionally demotes `PrefillWholeLayer -> DecodeAdaptiveCache`, reclaiming transient
@@ -647,10 +682,38 @@ pub(crate) fn execute_decode_transition<T: ResidencyTransitionTarget>(
         return Ok(None);
     }
 
+    Ok(Some(run_decode_demotion(
+        runtime,
+        target,
+        free_now,
+        turn,
+        expected_decode_tokens,
+        Some((est, adm)),
+        None,
+    )?))
+}
+
+fn run_decode_demotion<T: ResidencyTransitionTarget>(
+    runtime: &mut PhaseTransitionRuntime,
+    target: &mut T,
+    free_now: u64,
+    turn: WorkloadTurn,
+    expected_decode_tokens: usize,
+    eval: Option<(OperationCostEstimate, MemoryAdmissionOutcome)>,
+    committed_decision: Option<PhaseDecision>,
+) -> Result<DecodeDemotionReceipt, EngError> {
     let t0 = Instant::now();
     target.synchronize_readers("residency_decode_demote_sync")?;
-    let evicted_layers = std::mem::take(&mut runtime.promoted_layers);
-    let freed_whole_bytes = target.evict_whole_layers(&evicted_layers);
+    let mut evicted_layers = std::mem::take(&mut runtime.promoted_layers);
+    let mut freed_whole_bytes = target.evict_whole_layers(&evicted_layers);
+    if evicted_layers.is_empty()
+        && let Ok(headroom) = target.device_headroom_bytes()
+        && target.free_device_bytes().is_ok_and(|f| f < headroom)
+        && let Ok(more) = target.evict_whole_layers_for_headroom(headroom)
+    {
+        evicted_layers = more;
+        freed_whole_bytes = freed_whole_bytes.max(1);
+    }
     let released_workspace_bytes = target.release_transient_workspace();
     let (new_cache_bytes, new_cache_slots) = match target.refill_disposable_cache() {
         Ok(pair) => pair,
@@ -689,9 +752,20 @@ pub(crate) fn execute_decode_transition<T: ResidencyTransitionTarget>(
             now_secs,
         );
     }
-    let decision = runtime.controller.step_turn(turn, free_now);
+    let decision =
+        committed_decision.unwrap_or_else(|| runtime.controller.step_turn(turn, free_now));
+    let (est_latency_ms, est_energy_j, ledger_steady_fits, ledger_peak_fits) = eval
+        .map(|(est, adm)| {
+            (
+                est.expected_latency_ms,
+                est.expected_energy_j,
+                adm.steady_state_fits,
+                adm.temporary_peak_fits,
+            )
+        })
+        .unwrap_or((0.0, 0.0, true, true));
     let free_after_bytes = target.free_device_bytes().unwrap_or(0);
-    Ok(Some(DecodeDemotionReceipt {
+    Ok(DecodeDemotionReceipt {
         expected_decode_tokens,
         expected_savings_ms: decision.expected_savings_ms,
         evicted_layers,
@@ -705,11 +779,66 @@ pub(crate) fn execute_decode_transition<T: ResidencyTransitionTarget>(
         preseed_ms,
         free_after_bytes,
         elapsed_ms,
-        est_latency_ms: est.expected_latency_ms,
-        est_energy_j: est.expected_energy_j,
-        ledger_steady_fits: adm.steady_state_fits,
-        ledger_peak_fits: adm.temporary_peak_fits,
-    }))
+        est_latency_ms,
+        est_energy_j,
+        ledger_steady_fits,
+        ledger_peak_fits,
+    })
+}
+
+/// Applies an already-committed turn-boundary [`PhaseDecision`] transactionally across
+/// [`ResidencyTransitionTarget`] and [`PhaseTransitionRuntime`], rolling back controller mode if
+/// promotion fails on device.
+pub(crate) fn execute_phase_decision<T: ResidencyTransitionTarget>(
+    runtime: Option<&mut PhaseTransitionRuntime>,
+    target: &mut T,
+    decision: &PhaseDecision,
+) -> Result<u64, EngError> {
+    if !decision.switched {
+        return Ok(0);
+    }
+    let Some(rt) = runtime else {
+        return Ok(0);
+    };
+    let free_now = target.free_device_bytes()?;
+    match decision.chosen_mode {
+        ResidencyMode::PrefillWholeLayer => {
+            let turn = WorkloadTurn {
+                fresh_prefill_tokens: 1,
+                decode_tokens: 0,
+                cold_storage: false,
+            };
+            match run_prefill_promotion(
+                rt,
+                target,
+                free_now,
+                turn,
+                PrefillEvalContext {
+                    fresh_prefill_tokens: 1,
+                    pcie_link: None,
+                    pcie_link_changed: false,
+                    eval: None,
+                    committed_decision: Some(*decision),
+                },
+            ) {
+                Ok(receipt) => Ok(receipt.map_or(0, |r| r.bytes_migrated)),
+                Err(err) => {
+                    rt.controller.force_mode(ResidencyMode::DecodeAdaptiveCache);
+                    Err(err)
+                }
+            }
+        }
+        ResidencyMode::DecodeAdaptiveCache => {
+            let turn = WorkloadTurn {
+                fresh_prefill_tokens: 0,
+                decode_tokens: 1,
+                cold_storage: false,
+            };
+            let receipt =
+                run_decode_demotion(rt, target, free_now, turn, 1, None, Some(*decision))?;
+            Ok(receipt.freed_whole_bytes)
+        }
+    }
 }
 
 /// Returns Arm J cleanly to `DecodeAdaptiveCache` on session reset/cancellation before

@@ -1159,12 +1159,21 @@ impl<'a> LoopStep<'a> {
         )
     }
 
-    fn run_moe_demand(
+    pub(crate) fn total_device_bytes(&self) -> Option<u64> {
+        self.ctx
+            .memory_info()
+            .ok()
+            .and_then(|i| u64::try_from(i.total).ok())
+    }
+
+    pub(crate) fn expert_residency_vram(&self) -> (u64, u64, usize) {
+        prog_kv::moe_expert_residency_snapshot(self.expert_store.as_ref())
+    }
+
+    pub(crate) fn run_expert_residency_op(
         &mut self,
-        deficit_bytes: Option<(u64, usize)>,
-        slack_restore: Option<(u64, bool)>,
-        prefill_active: bool,
-    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        op: prog_kv::ExpertResidencyOp<'_>,
+    ) -> Result<prog_kv::ExpertResidencyOpResult, (Vec<u32>, EngError)> {
         let piece_rows = self.rows.piece_rows;
         let (r, tr, vs, eg) = (
             &mut self.replay,
@@ -1172,16 +1181,16 @@ impl<'a> LoopStep<'a> {
             &mut self.verify_spec,
             &mut self.expert_generation,
         );
-        prog_kv::moe_run_demand(
+        prog_kv::run_cuda_expert_residency_op(
             &mut self.expert_store,
             self.moe_heat.as_ref(),
             &self.ctx,
             &self.stream,
             self.family,
-            deficit_bytes,
-            slack_restore,
-            prefill_active,
             piece_rows,
+            0,
+            false,
+            op,
             || {
                 *r = Replay::default();
                 *tr = Replay::default();
@@ -1191,25 +1200,6 @@ impl<'a> LoopStep<'a> {
                 *eg = eg.wrapping_add(1);
             },
         )
-    }
-
-    /// Runs cost-bounded, demand-driven physical expert eviction when `deficit_bytes > 0`.
-    pub(crate) fn reclaim_experts_for_demand(
-        &mut self,
-        deficit_bytes: u64,
-        pool_free_cells: usize,
-        prefill_active: bool,
-    ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        self.run_moe_demand(Some((deficit_bytes, pool_free_cells)), None, prefill_active)
-    }
-
-    /// Runs hysteresis-guarded restoration when idle KV slack returns.
-    pub(crate) fn restore_experts_on_slack(
-        &mut self,
-        slack_bytes: u64,
-        prefill_active: bool,
-    ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        self.run_moe_demand(None, Some((slack_bytes, false)), prefill_active)
     }
 
     #[cfg(test)]

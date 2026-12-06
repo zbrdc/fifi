@@ -2130,6 +2130,87 @@ impl MoeEvictController {
         }
     }
 
+    /// Plans eviction of coldest eligible experts specifically within `target_layers` (up to
+    /// `max_evict_per_layer()`), keeping hottest experts resident for transactional rollback and
+    /// phase demotion.
+    pub(crate) fn plan_evict_layers(
+        &self,
+        heat: &MoeHeatEpochTracker,
+        target_layers: &[u32],
+        prefill_chunk_tokens: usize,
+    ) -> EvictPlan {
+        let epoch = heat.epochs_ingested();
+        let heat_geom = heat.geometry();
+        let chunk = prefill_chunk_tokens.max(1);
+        let (cur_dec_us, cur_pre_bytes) = self.current_evicted_totals(heat, chunk);
+        let max_per_layer = self.max_evict_per_layer();
+        let e = self.geom.experts_per_layer;
+        let unique: std::collections::BTreeSet<usize> = target_layers
+            .iter()
+            .filter_map(|&l| usize::try_from(l).ok())
+            .filter(|&l| l < self.geom.layers)
+            .collect();
+
+        let mut to_evict = Vec::new();
+        let mut gross_evict_bytes = 0u64;
+        let mut next_dec_us = cur_dec_us;
+        let mut next_pre_bytes = cur_pre_bytes;
+
+        if self.cfg.enabled
+            && heat_geom.layers == self.geom.layers
+            && heat_geom.experts_per_layer == e
+        {
+            for layer in unique {
+                let slots_left = max_per_layer.saturating_sub(self.layer_evicted_count[layer]);
+                if slots_left == 0 {
+                    continue;
+                }
+                let bytes = self.layer_expert_bytes[layer];
+                let mut candidates: Vec<(usize, f64, u64)> = (0..e)
+                    .filter(|&expert| !self.evicted[layer * e + expert])
+                    .map(|expert| {
+                        let (d, p) = self.expert_costs(heat, layer, expert, chunk);
+                        (expert, d, p)
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    a.1.total_cmp(&b.1)
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                for (expert, d, p) in candidates.into_iter().take(slots_left) {
+                    gross_evict_bytes = gross_evict_bytes.saturating_add(bytes);
+                    next_dec_us += d;
+                    next_pre_bytes = next_pre_bytes.saturating_add(p);
+                    to_evict.push(ExpertMigration {
+                        layer,
+                        expert,
+                        bytes,
+                        marginal_decode_us_per_tok_x1000: (d * 1_000.0).round() as u64,
+                    });
+                }
+            }
+        }
+
+        let next_gross = self.gross_evicted_bytes.saturating_add(gross_evict_bytes);
+        let reason = if to_evict.is_empty() {
+            EvictPlanReason::NoPressure
+        } else {
+            EvictPlanReason::PressureEvict
+        };
+        EvictPlan {
+            reason,
+            epoch,
+            to_evict,
+            to_restore: Vec::new(),
+            gross_evict_bytes,
+            restore_bytes: 0,
+            resulting_net_reclaimed_bytes: self.net_reclaimed_for(next_gross),
+            projected_decode_reload_us_per_tok: next_dec_us,
+            projected_prefill_bytes_per_k_tok: next_pre_bytes,
+        }
+    }
+
     /// Commits a previously planned migration after the physical GPU migration succeeded.
     pub(crate) fn commit_plan(&mut self, plan: &EvictPlan) {
         self.commit_plan_inner(plan, None, 512);
@@ -4847,5 +4928,44 @@ mod tests {
         cfg.apply_low_vram_shrink(Some("0")).unwrap();
         assert!(!cfg.low_vram_shrink);
         assert!(cfg.apply_low_vram_shrink(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn plan_evict_layers_targets_only_requested_layers_within_cap() {
+        let geom = MoeHeatGeometry::with_default_granule(4, 8, 2, 1 << 20, 10_880);
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            max_evict_pct: 50,
+            max_evicted_layers_pct: 100,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![1 << 20; 4],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("ctrl");
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let dec = vec![10u32; 4 * 8];
+        heat.ingest_epoch_deltas(&dec, &[0u32; 4 * 8]);
+
+        let plan = ctrl.plan_evict_layers(&heat, &[1, 3, 99, 1], 512);
+        assert!(!plan.is_noop());
+        assert_eq!(plan.to_evict.len(), 8);
+        assert!(plan.to_evict.iter().all(|m| m.layer == 1 || m.layer == 3));
+        ctrl.commit_plan_with_heat(&plan, &heat, 512);
+        let rep = ctrl.report();
+        assert_eq!(rep.gross_evicted_bytes, 8 << 20);
+        assert_eq!(rep.evicted_experts, 8);
+        assert_eq!(rep.evictions_committed_total, 8);
     }
 }

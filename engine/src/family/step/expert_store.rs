@@ -1568,20 +1568,12 @@ impl CompactedExpertStore {
     }
 
     /// Total physical VRAM currently occupied by routed experts (full + compacted + staging).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
-    )]
     pub(crate) fn total_vram_bytes(&self) -> u64 {
         let resident: u64 = self.layers.iter().map(LayerEntry::current_vram_bytes).sum();
         resident.saturating_add(self.staging_vram_bytes())
     }
 
     /// VRAM occupied by compacted adaptive expert banks and cold staging buffers.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
-    )]
     pub(crate) fn compacted_vram_bytes(&self) -> u64 {
         let banks: u64 = self
             .layers
@@ -1593,10 +1585,6 @@ impl CompactedExpertStore {
     }
 
     /// Number of routed layers currently holding full whole-layer expert residency on device.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
-    )]
     pub(crate) fn full_layer_count(&self) -> usize {
         self.layers
             .iter()
@@ -1606,10 +1594,6 @@ impl CompactedExpertStore {
 
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,
     /// invalidating caller graphs and synchronizing `stream` before mutating residency.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
-    )]
     pub(crate) fn evict_whole_layers_for_headroom(
         &mut self,
         ctx: &CudaContext,
@@ -1656,10 +1640,6 @@ impl CompactedExpertStore {
     /// Promotes compacted routed layers back to full whole-layer residency under `headroom_bytes`.
     /// On partial failure, returns `(promoted_layers_to_roll_back, err)` matching
     /// [`ResidencyTransitionTarget::promote_whole_layers`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
-    )]
     pub(crate) fn promote_whole_layers_for_headroom(
         &mut self,
         ctx: &CudaContext,
@@ -1717,10 +1697,6 @@ impl CompactedExpertStore {
 
     /// Demotes the specified promoted whole layers back toward compacted residency and returns
     /// freed device bytes.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to ResidencyTransitionTarget in Slice 2")
-    )]
     pub(crate) fn evict_specific_layers(
         &mut self,
         ctx: &CudaContext,
@@ -1732,17 +1708,16 @@ impl CompactedExpertStore {
         if layers.is_empty() {
             return 0;
         }
-        let deficit: u64 = layers
-            .iter()
-            .filter_map(|&l| self.layers.get(l as usize))
-            .filter(|entry| matches!(entry.residency, LayerResidency::Full(_)))
-            .map(|entry| entry.current_vram_bytes() / 2)
-            .sum();
-        if deficit == 0 {
+        let plan = self
+            .controller
+            .borrow()
+            .plan_evict_layers(heat, layers, self.max_rows);
+        if plan.is_noop() {
             return 0;
         }
-        let before: u64 = self.total_vram_bytes();
-        let _ = self.evict_whole_layers_for_headroom(ctx, stream, heat, deficit, invalidate);
+        invalidate();
+        let before = self.total_vram_bytes();
+        let _ = self.apply_plan(ctx, stream, heat, &plan);
         before.saturating_sub(self.total_vram_bytes())
     }
 
