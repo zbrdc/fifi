@@ -13,7 +13,6 @@ pub(crate) mod pooled_sessions;
 pub(crate) mod decode_step;
 pub(crate) mod engine_announce;
 pub(crate) mod execution_identity;
-pub(crate) mod hardware_capability;
 #[allow(
     dead_code,
     reason = "the worker and the server jobs run the seam and every family executor implements it; the allow covers the members only tests still reach"
@@ -23,6 +22,7 @@ pub(crate) mod executor;
 pub(in crate::family) mod exl3;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod exl3_pack;
+pub(crate) mod hardware_capability;
 
 pub(crate) mod device_budget;
 #[allow(
