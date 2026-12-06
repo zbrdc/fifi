@@ -382,7 +382,11 @@ mod the_shared_block {
                 for (out, v) in gated[lo..hi].iter_mut().zip(&value) {
                     *out = g * v;
                 }
-                normed[lo..hi].copy_from_slice(&zero_centered_rms_ref(&gated[lo..hi], &norm_conv[lo..hi], eps));
+                normed[lo..hi].copy_from_slice(&zero_centered_rms_ref(
+                    &gated[lo..hi],
+                    &norm_conv[lo..hi],
+                    eps,
+                ));
             }
             let taps = conv_kernel - 1;
             let mut out = vec![0f32; width];
@@ -410,7 +414,8 @@ mod the_shared_block {
         let up = |v: &[f32]| testkit::upload_f32(&ctx, v);
         let raw_d = ctx.upload(&raw).expect("raw");
         let (key_d, value_d) = (up(&key), up(&value_w));
-        let (nk_d, nq_d, nc_d, conv_d) = (up(&norm_key), up(&norm_query), up(&norm_conv), up(&conv));
+        let (nk_d, nq_d, nc_d, conv_d) =
+            (up(&norm_key), up(&norm_query), up(&norm_conv), up(&conv));
         let cur_d = up(&streams);
         let next_d = testkit::upload_filled(&ctx, 0xff, tokens * width * 4);
         let rows_d = testkit::upload_filled(&ctx, 0xff, tokens * embed * 4);

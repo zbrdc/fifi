@@ -14,11 +14,15 @@
 //! What the shared recipe already carries for this checkpoint: forty visits with a QSA layer
 //! every fourth, the gated hyper-connection site over `hc_*`, the fused delta inputs, the routed
 //! feed-forward over `ffn_*`, and the indexer's projections and norms. What it refuses is named
-//! by [`ngram_rows_gap`].
+//! by [`ngram_rows_gap`]. What a step stages to fold those rows in is named by
+//! [`step::qwen4_input_rows`].
 
 #![cfg_attr(
     not(test),
-    allow(dead_code, reason = "the descriptor step of the inheritance migration; no step opens it yet")
+    allow(
+        dead_code,
+        reason = "the descriptor step of the inheritance migration; no step opens it yet"
+    )
 )]
 
 use crate::{
@@ -42,9 +46,12 @@ mod step {
     use super::qwen4_recipe;
     use crate::{
         EngError,
-        family::step::{
-            delta::RuleNames,
-            recipe::{Forward, Layer, Mixer, Scoring, Site},
+        family::{
+            recipe::NgramInput,
+            step::{
+                delta::RuleNames,
+                recipe::{Forward, Layer, Mixer, Scoring, Site},
+            },
         },
     };
 
@@ -53,14 +60,22 @@ mod step {
         qwen4_recipe()?.layers(model.map())
     }
 
+    /// What a step stages to fold Qwen4's n-gram rows in: the six PLE tensors of stored layer 1
+    /// and the table their rows come from, named by the recipe through the file's own map.
+    pub(in super::super::super) fn qwen4_input_rows(
+        model: &GgufModel,
+    ) -> Result<NgramInput, EngError> {
+        qwen4_recipe()?
+            .with_ngram_rows(1)?
+            .input_rows(model.map())?
+            .ok_or_else(|| EngError::Checkpoint("the qwen4 recipe names no input rows".to_owned()))
+    }
+
     /// What the shared path cannot express yet: n-gram rows are described by the recipe
     /// (`InputRows::Ngram`) but `Recipe::layers` refuses them, because no step takes input rows.
     /// Qwen4 needs them at layer 1 (`qwen4exp.ple.layers = [1]`).
     pub(in super::super::super) fn ngram_rows_gap(model: &GgufModel) -> Result<String, EngError> {
-        match qwen4_recipe()?
-            .with_ngram_rows(1)?
-            .layers(model.map())
-        {
+        match qwen4_recipe()?.with_ngram_rows(1)?.layers(model.map()) {
             Ok(_) => Ok("the shared step took n-gram rows".to_owned()),
             // The refusal names what the step cannot take; which error carries it is the
             // recipe's business, not this module's.
@@ -123,7 +138,10 @@ mod tests {
         let recipe = qwen4_recipe().expect("the Qwen4 family spec is a valid recipe");
         assert_eq!(recipe.visits.len(), 40);
         assert_eq!(recipe.count(crate::family::spec::AttentionKind::Qsa), 10);
-        assert_eq!(recipe.count(crate::family::spec::AttentionKind::DeltaNet), 30);
+        assert_eq!(
+            recipe.count(crate::family::spec::AttentionKind::DeltaNet),
+            30
+        );
         assert!(recipe.indexer.is_some(), "the QSA visits need the indexer");
         assert!(
             matches!(recipe.residual, crate::family::recipe::Residual::Hyper(_)),
@@ -150,12 +168,21 @@ mod tests {
         let shape = step::shape_of(&layers);
         eprintln!("qwen4 shared layers: {shape:?}");
         assert_eq!(shape.layers, 40);
-        assert_eq!(shape.gated_sites, 40, "every block is a gated residual of streams");
+        assert_eq!(
+            shape.gated_sites, 40,
+            "every block is a gated residual of streams"
+        );
         assert_eq!(shape.delta_visits, 30);
-        assert_eq!(shape.sparse_visits, 10, "layers 3, 7, .. 39 mix by the indexer");
+        assert_eq!(
+            shape.sparse_visits, 10,
+            "layers 3, 7, .. 39 mix by the indexer"
+        );
         assert_eq!(shape.rotary_visits, 0);
         assert_eq!(shape.routed_forwards, 40);
-        assert_eq!(shape.fused_delta_inputs, 30, "attn_qkv_gate and ssm_beta_alpha are fused");
+        assert_eq!(
+            shape.fused_delta_inputs, 30,
+            "attn_qkv_gate and ssm_beta_alpha are fused"
+        );
         let named: Vec<String> = layers.iter().flat_map(StepLayer::tensors).collect();
         for wanted in [
             "blk.0.hc_attn_down_inject.weight",
@@ -174,6 +201,18 @@ mod tests {
                 "the shared layers do not name {wanted}"
             );
         }
+        // What a step stages to fold the rows in, named by the generic recipe.
+        let rows = step::qwen4_input_rows(&model).expect("the recipe names the input rows");
+        eprintln!("qwen4 input rows: {rows:?}");
+        assert_eq!(rows.layer, 1, "the rows fold in after stored layer 1");
+        assert_eq!(rows.key, "blk.1.ple_key.weight");
+        assert_eq!(rows.value, "blk.1.ple_value.weight");
+        assert_eq!(rows.norm_key, "blk.1.ple_norm_key.weight");
+        assert_eq!(rows.norm_query, "blk.1.ple_norm_query.weight");
+        assert_eq!(rows.norm_conv, "blk.1.ple_norm_conv.weight");
+        assert_eq!(rows.conv, "blk.1.ple_conv1d.weight");
+        assert_eq!(rows.table, "per_layer_token_embd.weight");
+
         let gap = step::ngram_rows_gap(&model).expect("the n-gram refusal is a request error");
         eprintln!("qwen4 n-gram rows: {gap}");
         assert!(

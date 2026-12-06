@@ -19,7 +19,10 @@
 // provider and the gather until then.
 #![cfg_attr(
     not(test),
-    allow(dead_code, reason = "the first step that folds input rows in is still to come")
+    allow(
+        dead_code,
+        reason = "the first step that folds input rows in is still to come"
+    )
 )]
 
 use crate::EngError;
@@ -258,7 +261,9 @@ impl NgramBlock<'_> {
             stream,
             PleRowsCall {
                 out: self.rows.range(0, n * self.embed * F32)?,
-                raw: self.raw.range(0, n * self.rows_per_token * self.row_bytes)?,
+                raw: self
+                    .raw
+                    .range(0, n * self.rows_per_token * self.row_bytes)?,
                 scale: self.scale,
                 rows: n * self.rows_per_token,
                 head_dim: self.row_dim,
@@ -301,7 +306,9 @@ impl NgramBlock<'_> {
                 PleGateCall {
                     keys: self.keys.range(at, width * F32)?,
                     hyper: cur.slice(at, width * F32)?,
-                    value: self.projected.range(token * self.hidden * F32, self.hidden * F32)?,
+                    value: self
+                        .projected
+                        .range(token * self.hidden * F32, self.hidden * F32)?,
                     norm_key: self.norm_key,
                     norm_query: self.norm_query,
                     norm_conv: self.norm_conv,
@@ -398,8 +405,15 @@ mod tests {
         // Token 3 hashes to [3, 0] and token 4 to [0, 1]: row 0 is asked for twice.
         let batch = gather(&table, &[1], &[3, 4]).unwrap();
         assert_eq!(batch.rows_per_token, 2);
-        assert_eq!(batch.row_dim, 4, "the batch carries the row width a block decodes by");
-        assert_eq!(batch.history, vec![1, 3, 4], "the history runs through the chunk");
+        assert_eq!(
+            batch.row_dim, 4,
+            "the batch carries the row width a block decodes by"
+        );
+        assert_eq!(
+            batch.history,
+            vec![1, 3, 4],
+            "the history runs through the chunk"
+        );
         assert_eq!(
             *table.reads.lock().unwrap(),
             vec![0, 1, 3],
