@@ -159,6 +159,7 @@ pub(crate) fn prep_row_on<D: Device>(
 pub(crate) struct Rings<'a, D: Device = DefaultDevice> {
     pub(crate) shape: D::RelativeAttentionShape,
     pub(crate) kv_format: D::RelativeKvFormat,
+    pub(crate) hadamard_sign_seed: Option<u64>,
     pub(crate) table: D::Range<'a>,
     pub(crate) k: D::Range<'a>,
     pub(crate) v: D::Range<'a>,
@@ -236,6 +237,7 @@ pub(crate) fn attend_row_on<D: Device>(
         stream,
         row.rings.shape,
         row.rings.kv_format,
+        row.rings.hadamard_sign_seed,
         [
             row.attended,
             row.rings.k,
@@ -415,6 +417,7 @@ fn attention_call<'a>(rings: Rings<'a>, row: ScoreRow<'a>) -> RelativeAttentionC
     RelativeAttentionCall {
         shape: rings.shape,
         kv_format: rings.kv_format,
+        hadamard_sign_seed: rings.hadamard_sign_seed,
         q,
         k,
         v,

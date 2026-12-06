@@ -23,13 +23,15 @@ struct Args {
     relative_extent: c_int,
     capacity: c_int,
     kv_format: c_int,
+    hadamard_sign_seed: u64,
 }
 
 const _: () = assert!(
-    size_of::<Args>() == 120
+    size_of::<Args>() == 128
         && offset_of!(Args, query_heads) == 96
         && offset_of!(Args, capacity) == 112
         && offset_of!(Args, kv_format) == 116
+        && offset_of!(Args, hadamard_sign_seed) == 120
 );
 
 unsafe extern "C" {
@@ -141,6 +143,7 @@ pub(in crate::kernels::cuda) struct RelativeAttentionRaw<'a> {
     pub(in crate::kernels::cuda) ranges: [RawRange<'a>; RANGES],
     pub(in crate::kernels::cuda) shape: RelativeAttentionShape,
     pub(in crate::kernels::cuda) kv_format: RelativeKvFormat,
+    pub(in crate::kernels::cuda) hadamard_sign_seed: Option<u64>,
     pub(in crate::kernels::cuda) tile: Option<RelativeAttentionTile>,
 }
 
@@ -170,6 +173,7 @@ fn build_args<'a>(
         relative_extent: shape.relative_extent as c_int,
         capacity: shape.capacity as c_int,
         kv_format: call.kv_format as c_int,
+        hadamard_sign_seed: call.hadamard_sign_seed.unwrap_or(u64::MAX),
     };
     Ok((args, spans))
 }

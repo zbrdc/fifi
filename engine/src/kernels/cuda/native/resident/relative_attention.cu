@@ -9,6 +9,7 @@
 #include "device.h"
 #include "mma_f16.cuh"
 #include "resident/attn_split_reduce.cuh"
+#include "resident/hadamard_fwht.cuh"
 #include "resident/log_query_scale.cuh"
 #include "resident/relative_attention.h"
 #include "resident/relative_attention_tile.h"
@@ -164,14 +165,33 @@ __device__ __forceinline__ void load_ring_columns(const void *ring, int capacity
     }
 }
 
-template <int Fmt>
+template <bool Enabled>
+struct Kv0Rot {
+    __align__(16) float buf[2][kHeadDim];
+};
+
+template <>
+struct Kv0Rot<false> {};
+
+__device__ __forceinline__ float fwht_sign(uint64_t seed, int dim) {
+    return (seed == inference::kHadamardSkipSeed) ? 1.0f
+                                                 : inference::hadamard_rademacher_sign(seed, dim);
+}
+
+template <int Fmt, bool HasHadamard = false>
 struct SerialKv {
+    const float (*kv0_rot)[kHeadDim];
     __device__ __forceinline__ void operator()(const Args &a, const Rows &r, int distance,
                                                float (&key)[kColumns],
                                                float (&value)[kColumns]) const {
         if (distance == 0) {
-            load_f32_columns(a.k + r.kv_head * kHeadDim, key);
-            load_f32_columns(a.v + r.kv_head * kHeadDim, value);
+            if constexpr (HasHadamard) {
+                load_f32_columns(kv0_rot[0], key);
+                load_f32_columns(kv0_rot[1], value);
+            } else {
+                load_f32_columns(a.k + r.kv_head * kHeadDim, key);
+                load_f32_columns(a.v + r.kv_head * kHeadDim, value);
+            }
         } else {
             const int row = r.slot - distance;
             const size_t slot = row < 0 ? row + a.capacity : row;
@@ -263,7 +283,7 @@ constexpr int kBatch = 4;
 // K/V head. Each head folds the rows in the order a block of its own would, from its own state,
 // so its result keeps its bits. Only the source addresses vary by reader; the FP32 recurrence and
 // order do not. `biases` holds each head's table, or is null when the warps sum each bias.
-template <int H, class ReadKv>
+template <int H, class ReadKv, bool HasHadamard = false>
 __device__ void partial(const Args &a, const Rows &r, Partials (&p)[H], ReadKv read_kv,
                         const float (*biases)[kBiasRows]) {
     const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
@@ -276,6 +296,9 @@ __device__ void partial(const Args &a, const Rows &r, Partials (&p)[H], ReadKv r
 #pragma unroll
         for (int i = 0; i < kColumns; ++i) {
             query[h][i] = a.q[head * kHeadDim + lane + i * kWarp];
+        }
+        if constexpr (HasHadamard) {
+            inference::fwht_128_warp_strided(query[h], a.hadamard_sign_seed, true);
         }
         rel[h] = lane < a.relative_dims ? a.relative[head * a.relative_dims + lane] : 0.f;
         peak[h] = -INFINITY;
@@ -331,8 +354,10 @@ __device__ void partial(const Args &a, const Rows &r, Partials (&p)[H], ReadKv r
 }
 
 // The caller synchronizes the block between two calls: they share the scratch below.
+template <bool HasHadamard = false>
 __device__ void finish(const Args &a, const Rows &r, const Partials &p) {
     __shared__ float sums[kWarps], masses[kWarps], maxima[kWarps];
+    __shared__ float fwht_smem[HasHadamard ? kHeadDim : 1];
     const int d = threadIdx.x;
     const int active = min(kWarps, r.count);
     const float sink = a.sinks[r.head];
@@ -340,14 +365,22 @@ __device__ void finish(const Args &a, const Rows &r, const Partials &p) {
                                       d, active, p.stats, 2, sums, maxima));
     if (d < active) masses[d] = expf(p.stats[d * 2] - peak);
     __syncthreads();
+    float un_gated = 0.f;
     if (d < kHeadDim) {
         float sum, value;
         inference::attn_split_sum(active, expf(sink - peak), masses, sums, p.values + d,
                                   kHeadDim, sum, value);
+        un_gated = value / sum;
+    }
+    if constexpr (HasHadamard) {
+        un_gated = inference::fwht_block<kHeadDim>(un_gated, fwht_smem) *
+                   fwht_sign(a.hadamard_sign_seed, d);
+    }
+    if (d < kHeadDim) {
         const int out = r.head * kHeadDim + d;
         const float gate_logit = a.gates[out];
         const float gate = 1.f / (1.f + expf(-gate_logit));
-        const float result = (value / sum) * gate;
+        const float result = un_gated * gate;
         // A resident gate can bypass host readback; sigmoid alone masks infinite logits.
         if (!isfinite(result) || !isfinite(gate_logit) || (d == 0 && !isfinite(sink))) {
             atomicOr(a.status, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
@@ -357,11 +390,11 @@ __device__ void finish(const Args &a, const Rows &r, const Partials &p) {
 }
 
 // Finishes the H heads from r.head, one after another.
-template <int H>
+template <int H, bool HasHadamard = false>
 __device__ void finish_heads(const Args &a, const Rows &r, const Partials (&p)[H]) {
 #pragma unroll
     for (int h = 0; h < H; ++h) {
-        finish(a, Rows{r.head + h, r.kv_head, r.slot, r.count}, p[h]);
+        finish<HasHadamard>(a, Rows{r.head + h, r.kv_head, r.slot, r.count}, p[h]);
         if (h + 1 < H) __syncthreads();
     }
 }
@@ -369,10 +402,11 @@ __device__ void finish_heads(const Args &a, const Rows &r, const Partials (&p)[H
 // Block b serves query head b. A decode step scores one row per head, so a block per head keeps
 // the grid as wide as the heads; grouping them (as the prompt tiles do) would leave most of the
 // device idle for the sake of K/V rows that the cache serves to the group's other blocks anyway.
-template <int Fmt>
+template <int Fmt, bool HasHadamard = false>
 __global__ void relative_attention(Args a) {
     __shared__ Partials p[1];
     __shared__ float biases[1][kBiasRows];
+    __shared__ Kv0Rot<HasHadamard> kv0_rot;
     const int pos = *a.pos, head = blockIdx.x, d = threadIdx.x;
     if (pos < 0 || pos >= kWordMax) {
         if (head == 0 && d == 0) atomicOr(a.status, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
@@ -380,28 +414,53 @@ __global__ void relative_attention(Args a) {
     }
     const int group = a.query_heads / a.kv_heads;
     const Rows r{head, head / group, pos % a.capacity, min(pos + 1, a.capacity)};
+    if constexpr (HasHadamard) {
+        const int warp = d / kWarp, lane = d % kWarp;
+        if (warp < 2) {
+            float v4[kColumns];
+            load_f32_columns((warp == 0 ? a.k : a.v) + r.kv_head * kHeadDim, v4);
+            inference::fwht_128_warp_strided(v4, a.hadamard_sign_seed, true);
+#pragma unroll
+            for (int i = 0; i < kColumns; ++i) {
+                kv0_rot.buf[warp][lane + i * kWarp] = v4[i];
+            }
+        }
+        __syncthreads();
+    }
     // Only the first query head in each group writes the current cache row. All
     // blocks read the current K/V directly and read the cache only for older rows.
     if (head % group == 0 && d < kHeadDim) {
-        const int src = r.kv_head * kHeadDim + d;
-        store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
-                             a.k[src]);
-        store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
-                             a.v[src]);
+        if constexpr (HasHadamard) {
+            store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
+                                 kv0_rot.buf[0][d]);
+            store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
+                                 kv0_rot.buf[1][d]);
+        } else {
+            const int src = r.kv_head * kHeadDim + d;
+            store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
+                                 a.k[src]);
+            store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
+                                 a.v[src]);
+        }
     }
     const bool table = bias_table(a, r.count);
     if (table) {
         fill_biases(a, head, r.count, biases[0]);
         __syncthreads();
     }
-    partial<1>(a, r, p, SerialKv<Fmt>{}, table ? biases : nullptr);
+    const float (*rot_ptr)[kHeadDim] = nullptr;
+    if constexpr (HasHadamard) {
+        rot_ptr = kv0_rot.buf;
+    }
+    partial<1, SerialKv<Fmt, HasHadamard>, HasHadamard>(
+        a, r, p, SerialKv<Fmt, HasHadamard>{rot_ptr}, table ? biases : nullptr);
     __syncthreads();
-    finish(a, r, p[0]);
+    finish<HasHadamard>(a, r, p[0]);
 }
 
 __device__ int row_stride(int stride, int width) { return stride == 0 ? width : stride; }
 
-template <int Fmt>
+template <int Fmt, bool HasHadamard = false>
 struct SnapshotKv {
     int query, stride;
     __device__ __forceinline__ void operator()(const Args &a, const Rows &r, int distance,
@@ -412,6 +471,10 @@ struct SnapshotKv {
             const size_t offset = size_t(src.row) * stride + r.kv_head * kHeadDim;
             load_f32_columns(a.k + offset, key);
             load_f32_columns(a.v + offset, value);
+            if constexpr (HasHadamard) {
+                inference::fwht_128_warp_strided(key, a.hadamard_sign_seed, true);
+                inference::fwht_128_warp_strided(value, a.hadamard_sign_seed, true);
+            }
         } else {
             load_ring_columns<Fmt>(a.keys, a.capacity, size_t(src.row), a.kv_heads, r.kv_head, key);
             load_ring_columns<Fmt>(a.values, a.capacity, size_t(src.row), a.kv_heads, r.kv_head,
@@ -421,7 +484,7 @@ struct SnapshotKv {
 };
 
 // Block (b, query) serves the H query heads from b * H.
-template <int H, int Fmt>
+template <int H, int Fmt, bool HasHadamard = false>
 __global__ void snapshot_queries(Args a, int first, int input_stride, int query_stride,
                                  int side_stride) {
     __shared__ Partials p[H];
@@ -453,10 +516,11 @@ __global__ void snapshot_queries(Args a, int first, int input_stride, int query_
         for (int h = 0; h < H; ++h) fill_biases(a, head + h, r.count, biases[h]);
         __syncthreads();
     }
-    partial<H>(a, r, p, SnapshotKv<Fmt>{query, row_stride(input_stride, a.kv_heads * kHeadDim)},
-               table ? biases : nullptr);
+    partial<H, SnapshotKv<Fmt, HasHadamard>, HasHadamard>(
+        a, r, p, SnapshotKv<Fmt, HasHadamard>{query, row_stride(input_stride, a.kv_heads * kHeadDim)},
+        table ? biases : nullptr);
     __syncthreads();
-    finish_heads<H>(a, r, p);
+    finish_heads<H, HasHadamard>(a, r, p);
 }
 
 // The tensor-core form of a snapshot tile: block (head_group, b) serves query rows
@@ -1078,7 +1142,7 @@ __device__ __forceinline__ void softmax_and_pv_fast(const KvStage &kv, float (&s
 }
 #endif
 
-template <int H, int Fmt, bool FastV2 = false>
+template <int H, int Fmt, bool FastV2 = false, bool HasHadamard = false>
 __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
     snapshot_tile(Args a, int first, int count, int input_stride, int query_stride,
                   int side_stride) {
@@ -1112,7 +1176,26 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
             }
             q_row[i] = a.q + size_t(r) * row_stride(query_stride, channels) + head * kHeadDim;
         }
-        load_rows<kHeadDim / 16>(q_row, live, kHeadDim, qf);
+        if constexpr (HasHadamard) {
+#pragma unroll
+            for (int row_i = 0; row_i < 2; ++row_i) {
+                float qx[32];
+#pragma unroll
+                for (int n = 0; n < kHeadDim / 8; ++n) {
+                    const int c = 8 * n + 2 * t;
+                    qx[2 * n + 0] = live[row_i] ? q_row[row_i][c + 0] : 0.f;
+                    qx[2 * n + 1] = live[row_i] ? q_row[row_i][c + 1] : 0.f;
+                }
+                inference::fwht_128_mma_4lane(qx, a.hadamard_sign_seed, true);
+#pragma unroll
+                for (int s = 0; s < kHeadDim / 16; ++s) {
+                    qf[s][row_i] = pack_half2(qx[4 * s + 0], qx[4 * s + 1]);
+                    qf[s][2 + row_i] = pack_half2(qx[4 * s + 2], qx[4 * s + 3]);
+                }
+            }
+        } else {
+            load_rows<kHeadDim / 16>(q_row, live, kHeadDim, qf);
+        }
     }
 
     float peak[2] = {-INFINITY, -INFINITY}, mass[2] = {0.f, 0.f};
@@ -1327,6 +1410,34 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
                         __float2half_rn(on ? a.table[size_t(l) * a.relative_extent + d] : 0.f);
                 }
             }
+            if constexpr (HasHadamard) {
+                if (k0 + kTileKeys - 1 >= first) {
+                    __syncthreads();
+                    const int k_lo = max(0, first - k0);
+                    const int k_hi = min(kTileKeys - 1, last - k0);
+                    const int c = 4 * lane;
+                    for (int key = k_lo + warp; key <= k_hi; key += kTileWarps) {
+                        float kv4[4];
+                        auto rot_smem = [&](__half (&mat)[kTileKeys][kKeyPitch]) {
+                            const __half2 h0 = *reinterpret_cast<const __half2 *>(&mat[key][c]);
+                            const __half2 h1 = *reinterpret_cast<const __half2 *>(&mat[key][c + 2]);
+                            const float2 f0 = __half22float2(h0);
+                            const float2 f1 = __half22float2(h1);
+                            kv4[0] = f0.x;
+                            kv4[1] = f0.y;
+                            kv4[2] = f1.x;
+                            kv4[3] = f1.y;
+                            inference::fwht_128_warp_contig(kv4, a.hadamard_sign_seed, true);
+                            *reinterpret_cast<__half2 *>(&mat[key][c]) =
+                                __floats2half2_rn(kv4[0], kv4[1]);
+                            *reinterpret_cast<__half2 *>(&mat[key][c + 2]) =
+                                __floats2half2_rn(kv4[2], kv4[3]);
+                        };
+                        rot_smem(sm.kv0.k);
+                        rot_smem(sm.kv0.v);
+                    }
+                }
+            }
             __syncthreads();
 
             float s[kTileKeys / 8][4] = {};
@@ -1460,6 +1571,23 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
     }
 
     // The sink joins the denominator once; the gate scales each output.
+    if constexpr (HasHadamard) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float ox[32];
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 8; ++n) {
+                ox[2 * n + 0] = acc[n][2 * i + 0];
+                ox[2 * n + 1] = acc[n][2 * i + 1];
+            }
+            inference::fwht_128_mma_4lane(ox, a.hadamard_sign_seed, false);
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 8; ++n) {
+                acc[n][2 * i + 0] = ox[2 * n + 0];
+                acc[n][2 * i + 1] = ox[2 * n + 1];
+            }
+        }
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int r = row0 + 16 * w_row + g + 8 * i;
@@ -1504,9 +1632,10 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
 #endif
 }
 
-template <int Fmt>
+template <int Fmt, bool HasHadamard = false>
 __global__ void snapshot_commit(Args a, int first, int count, int input_stride) {
     __shared__ int valid;
+    __shared__ float smem_rot[HasHadamard ? kWarps : 1][kHeadDim];
     if (threadIdx.x == 0) {
         valid = 1;
         for (int i = 0; i < count; ++i) valid &= (a.status[i] == 0);
@@ -1516,11 +1645,36 @@ __global__ void snapshot_commit(Args a, int first, int count, int input_stride) 
     const int row = snapshot::first_commit(count, a.capacity) + blockIdx.x;
     const size_t slot = size_t((first + row) % a.capacity);
     const int channels = a.kv_heads * kHeadDim;
-    for (int d = threadIdx.x; d < channels; d += blockDim.x) {
-        const size_t src = size_t(row) * row_stride(input_stride, channels) + d;
-        const int kv_head = d / kHeadDim, dim = d % kHeadDim;
-        store_ring_elem<Fmt>(a.keys, a.capacity, slot, a.kv_heads, kv_head, dim, a.k[src]);
-        store_ring_elem<Fmt>(a.values, a.capacity, slot, a.kv_heads, kv_head, dim, a.v[src]);
+    if constexpr (HasHadamard) {
+        const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
+        const size_t src_base = size_t(row) * row_stride(input_stride, channels);
+        for (int kv_head = warp; kv_head < a.kv_heads; kv_head += kWarps) {
+            auto rot_and_store = [&](const float *in_plane, void *out_ring) {
+                float v4[kColumns];
+                load_f32_columns(in_plane + src_base + kv_head * kHeadDim, v4);
+                inference::fwht_128_warp_strided(v4, a.hadamard_sign_seed, true);
+#pragma unroll
+                for (int i = 0; i < kColumns; ++i) {
+                    smem_rot[warp][lane + i * kWarp] = v4[i];
+                }
+                __syncwarp();
+#pragma unroll
+                for (int g = 0; g < kInt8Groups; ++g) {
+                    const int dim = g * kInt8Group + lane;
+                    store_ring_elem<Fmt>(out_ring, a.capacity, slot, a.kv_heads, kv_head, dim,
+                                         smem_rot[warp][dim]);
+                }
+            };
+            rot_and_store(a.k, a.keys);
+            rot_and_store(a.v, a.values);
+        }
+    } else {
+        for (int d = threadIdx.x; d < channels; d += blockDim.x) {
+            const size_t src = size_t(row) * row_stride(input_stride, channels) + d;
+            const int kv_head = d / kHeadDim, dim = d % kHeadDim;
+            store_ring_elem<Fmt>(a.keys, a.capacity, slot, a.kv_heads, kv_head, dim, a.k[src]);
+            store_ring_elem<Fmt>(a.values, a.capacity, slot, a.kv_heads, kv_head, dim, a.v[src]);
+        }
     }
 }
 
@@ -1567,10 +1721,10 @@ __global__ void clip_prefill_queries(float *side, const float *scales, uint32_t 
 // Whether the loaded code of the tensor-core tile kernel was built for sm_75 or later, the
 // first PTX with the f16 MMA; older devices take the warp kernel. A failed query is cleared so
 // the launch check below does not report it.
-template <int H, int Fmt, bool FastV2 = false>
+template <int H, int Fmt, bool FastV2 = false, bool HasHadamard = false>
 bool tensor_core_tile() {
     cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, snapshot_tile<H, Fmt, FastV2>) != cudaSuccess) {
+    if (cudaFuncGetAttributes(&attr, snapshot_tile<H, Fmt, FastV2, HasHadamard>) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
@@ -1645,17 +1799,23 @@ __device__ __forceinline__ float row_score_vec4(const Args &a, const float (&que
     return kScale * warp_sum(dot) + bias;
 }
 
-template <int H, int Fmt, bool HasBias>
+template <int H, int Fmt, bool HasBias, bool HasHadamard = false>
 __device__ __forceinline__ void partial_split_scan(const Args &a, const Rows &r, int d_begin,
                                                    int d_end, const float (&query)[H][kColumns],
                                                    const float (&rel)[H], float (&acc)[H][kColumns],
-                                                   float (&peak)[H], float (&sum)[H]) {
+                                                   float (&peak)[H], float (&sum)[H],
+                                                   const float (*kv0_rot)[kHeadDim]) {
     const int warp = threadIdx.x / kWarp;
     for (int distance = d_begin + warp; distance < d_end; distance += kSplitWarps) {
         float key[kColumns], val[kColumns];
         if (distance == 0) {
-            load_f32_vec4(a.k + r.kv_head * kHeadDim, key);
-            load_f32_vec4(a.v + r.kv_head * kHeadDim, val);
+            if constexpr (HasHadamard) {
+                load_f32_vec4(kv0_rot[0], key);
+                load_f32_vec4(kv0_rot[1], val);
+            } else {
+                load_f32_vec4(a.k + r.kv_head * kHeadDim, key);
+                load_f32_vec4(a.v + r.kv_head * kHeadDim, val);
+            }
         } else {
             const int row = r.slot - distance;
             const size_t slot = row < 0 ? row + a.capacity : row;
@@ -1688,11 +1848,12 @@ __device__ __forceinline__ void partial_split_scan(const Args &a, const Rows &r,
 
 // Block (head_group, split) serves H query heads sharing one K/V head over one contiguous slice of
 // distances with minimal static shared memory (~2 KiB) and zero local spills for high SM occupancy.
-template <int H, int Fmt>
+template <int H, int Fmt, bool HasHadamard = false>
 __global__ void __launch_bounds__(kSplitThreads, 6)
 relative_attention_split(Args a, float * __restrict__ split_scratch, int splits) {
     __shared__ float smem_vals[kSplitWarps * kHeadDim];
     __shared__ float smem_stats[kSplitWarps * 2];
+    __shared__ Kv0Rot<HasHadamard> kv0_rot;
     const int pos = *a.pos, head0 = blockIdx.x * H, split = blockIdx.y, d = threadIdx.x;
     if (pos < 0 || pos >= kWordMax) {
         if (head0 == 0 && split == 0 && d == 0) {
@@ -1703,7 +1864,27 @@ relative_attention_split(Args a, float * __restrict__ split_scratch, int splits)
     const int group = a.query_heads / a.kv_heads;
     const int kv_head = head0 / group;
     const Rows r{head0, kv_head, pos % a.capacity, min(pos + 1, a.capacity)};
-    if (split == 0 && head0 % group == 0) {
+    const int lane = d % kWarp, warp = d / kWarp;
+    if constexpr (HasHadamard) {
+        if (split == 0) {
+            if (warp < 2) {
+                float v4[kColumns];
+                load_f32_columns((warp == 0 ? a.k : a.v) + kv_head * kHeadDim, v4);
+                inference::fwht_128_warp_strided(v4, a.hadamard_sign_seed, true);
+#pragma unroll
+                for (int i = 0; i < kColumns; ++i) {
+                    kv0_rot.buf[warp][lane + i * kWarp] = v4[i];
+                }
+            }
+            __syncthreads();
+            if (head0 % group == 0) {
+                store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                                     kv0_rot.buf[0][d]);
+                store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                                     kv0_rot.buf[1][d]);
+            }
+        }
+    } else if (split == 0 && head0 % group == 0) {
         const int src = kv_head * kHeadDim + d;
         store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d, a.k[src]);
         store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
@@ -1726,7 +1907,6 @@ relative_attention_split(Args a, float * __restrict__ split_scratch, int splits)
         }
         return;
     }
-    const int lane = d % kWarp, warp = d / kWarp;
     const bool has_bias = d_begin < a.relative_extent;
     float query[H][kColumns];
     float acc[H][kColumns] = {};
@@ -1735,14 +1915,23 @@ relative_attention_split(Args a, float * __restrict__ split_scratch, int splits)
     for (int h = 0; h < H; ++h) {
         const int head = r.head + h;
         load_f32_vec4(a.q + head * kHeadDim, query[h]);
+        if constexpr (HasHadamard) {
+            inference::fwht_128_warp_contig(query[h], a.hadamard_sign_seed, true);
+        }
         rel[h] = (has_bias && lane < a.relative_dims) ? a.relative[head * a.relative_dims + lane] : 0.f;
         peak[h] = -INFINITY;
         sum[h] = 0.f;
     }
+    const float (*rot_ptr)[kHeadDim] = nullptr;
+    if constexpr (HasHadamard) {
+        rot_ptr = kv0_rot.buf;
+    }
     if (has_bias) {
-        partial_split_scan<H, Fmt, true>(a, r, d_begin, d_end, query, rel, acc, peak, sum);
+        partial_split_scan<H, Fmt, true, HasHadamard>(a, r, d_begin, d_end, query, rel, acc, peak,
+                                                      sum, rot_ptr);
     } else {
-        partial_split_scan<H, Fmt, false>(a, r, d_begin, d_end, query, rel, acc, peak, sum);
+        partial_split_scan<H, Fmt, false, HasHadamard>(a, r, d_begin, d_end, query, rel, acc, peak,
+                                                       sum, rot_ptr);
     }
     const int active = min(kSplitWarps, d_end - d_begin);
     const int c = kColumns * lane;
@@ -1781,8 +1970,10 @@ relative_attention_split(Args a, float * __restrict__ split_scratch, int splits)
     }
 }
 
+template <bool HasHadamard = false>
 __global__ void relative_attention_combine(Args a, const float *split_scratch, int splits) {
     __shared__ float sums[kMaxSplits], masses[kMaxSplits], maxima[kHeadDim / kWarp];
+    __shared__ float fwht_smem[HasHadamard ? kHeadDim : 1];
     const int pos = *a.pos;
     if (pos < 0 || pos >= kWordMax) return;
     const int count = min(pos + 1, a.capacity);
@@ -1803,10 +1994,15 @@ __global__ void relative_attention_combine(Args a, const float *split_scratch, i
     float sum, value;
     const float l_init = peak == -INFINITY ? 0.f : expf(sink - peak);
     inference::attn_split_sum(active, l_init, masses, sums, acc + d, kHeadDim, sum, value);
+    float un_gated = value / sum;
+    if constexpr (HasHadamard) {
+        un_gated = inference::fwht_block<kHeadDim>(un_gated, fwht_smem) *
+                   fwht_sign(a.hadamard_sign_seed, d);
+    }
     const int out = head * kHeadDim + d;
     const float gate_logit = a.gates[out];
     const float gate = 1.f / (1.f + expf(-gate_logit));
-    const float result = (value / sum) * gate;
+    const float result = un_gated * gate;
     if (!isfinite(result) || !isfinite(gate_logit) || (d == 0 && !isfinite(sink))) {
         atomicOr(a.status, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
     }
@@ -2008,13 +2204,23 @@ __device__ __forceinline__ void mma_split_ring_loop(
 }
 #endif
 
+template <int H, bool Enabled>
+struct QRot {
+    __align__(16) float buf[H][kHeadDim];
+};
+
+template <int H>
+struct QRot<H, false> {};
+
 // Zero-shared-memory Tensor Core mma.sync.m16n8k16 Int8G32 split-K decode kernel (sm_80+).
 // Each warp owns one split of 16-key MMA steps and writes its partial directly into split_scratch
 // in natural-log domain so relative_attention_combine stays unchanged.
-template <int H>
+template <int H, bool HasHadamard = false>
 __global__ void __launch_bounds__(kSplitThreads, 4)
 relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int splits) {
 #if __CUDA_ARCH__ >= 800
+    __shared__ QRot<H, HasHadamard> q_rot;
+    __shared__ Kv0Rot<HasHadamard> kv0_rot;
     const int pos = *a.pos, head0 = blockIdx.x * H, d = threadIdx.x;
     if (pos < 0 || pos >= kWordMax) {
         if (head0 == 0 && blockIdx.y == 0 && d == 0) {
@@ -2025,7 +2231,34 @@ relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int spl
     const int group = a.query_heads / a.kv_heads;
     const int kv_head = head0 / group;
     const Rows r{head0, kv_head, pos % a.capacity, min(pos + 1, a.capacity)};
-    if (blockIdx.y == 0 && head0 % group == 0) {
+    if constexpr (HasHadamard) {
+        const int w_loc = d >> 5, l_loc = d & 31;
+        if (w_loc < H) {
+            float qv[kColumns];
+            load_f32_columns(a.q + size_t(head0 + w_loc) * kHeadDim, qv);
+            inference::fwht_128_warp_strided(qv, a.hadamard_sign_seed, true);
+#pragma unroll
+            for (int i = 0; i < kColumns; ++i) {
+                q_rot.buf[w_loc][l_loc + i * kWarp] = qv[i];
+            }
+        }
+        if (blockIdx.y == 0 && w_loc < 2) {
+            float kv4[kColumns];
+            load_f32_columns((w_loc == 0 ? a.k : a.v) + kv_head * kHeadDim, kv4);
+            inference::fwht_128_warp_strided(kv4, a.hadamard_sign_seed, true);
+#pragma unroll
+            for (int i = 0; i < kColumns; ++i) {
+                kv0_rot.buf[w_loc][l_loc + i * kWarp] = kv4[i];
+            }
+        }
+        __syncthreads();
+        if (blockIdx.y == 0 && head0 % group == 0) {
+            store_ring_elem<kKvInt8>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                                     kv0_rot.buf[0][d]);
+            store_ring_elem<kKvInt8>(a.values, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                                     kv0_rot.buf[1][d]);
+        }
+    } else if (blockIdx.y == 0 && head0 % group == 0) {
         const int src = kv_head * kHeadDim + d;
         store_ring_elem<kKvInt8>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
                                  a.k[src]);
@@ -2073,7 +2306,12 @@ relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int spl
 
     uint32_t qf[8][2];
     {
-        const float *qr = a.q + size_t(head0 + (q_ok ? gr : 0)) * kHeadDim;
+        const float *qr = nullptr;
+        if constexpr (HasHadamard) {
+            qr = q_rot.buf[q_ok ? gr : 0];
+        } else {
+            qr = a.q + size_t(head0 + (q_ok ? gr : 0)) * kHeadDim;
+        }
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
             uint32_t lo, hi;
@@ -2091,6 +2329,15 @@ relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int spl
     // Step 0 contains distance 0 (staged F32 a.k/a.v), so handle it outside the ring-only hot loop.
     int st_loop = st0;
     if (st0 == 0) {
+        const float *k0_src = nullptr;
+        const float *v0_src = nullptr;
+        if constexpr (HasHadamard) {
+            k0_src = kv0_rot.buf[0];
+            v0_src = kv0_rot.buf[1];
+        } else {
+            k0_src = a.k + kv_head * kHeadDim;
+            v0_src = a.v + kv_head * kHeadDim;
+        }
         const int kmax = r.count - 1;
         const int d0 = min(gr, kmax), d1 = min(gr + 8, kmax);
         const size_t s0 = d0 > 0 ? ring_slot_for(r.slot, d0, a.capacity) : 0;
@@ -2111,14 +2358,14 @@ relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int spl
         for (int kk = 0; kk < 8; ++kk) {
             uint32_t ka[4];
             if (d0 == 0) {
-                load_f32_h2x2(a.k + kv_head * kHeadDim + kk * 16 + tq * 4, ka[0], ka[2]);
+                load_f32_h2x2(k0_src + kk * 16 + tq * 4, ka[0], ka[2]);
             } else {
                 const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t *>(
                     int8_codes_ptr(a.keys, s0, a.kv_heads, kv_head) + kk * 16 + tq * 4));
                 i8x4_to_h2x2(w0, __half2half2(sk0[kk >> 1]), ka[0], ka[2]);
             }
             if (d1 == 0) {
-                load_f32_h2x2(a.k + kv_head * kHeadDim + kk * 16 + tq * 4, ka[1], ka[3]);
+                load_f32_h2x2(k0_src + kk * 16 + tq * 4, ka[1], ka[3]);
             } else {
                 const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t *>(
                     int8_codes_ptr(a.keys, s1, a.kv_heads, kv_head) + kk * 16 + tq * 4));
@@ -2136,7 +2383,7 @@ relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int spl
         const int v_grp = gr >> 1;
         auto load_v_pair = [&](int vd, int off, float &x0, float &x1) {
             if (vd == 0) {
-                const float *vp = a.v + kv_head * kHeadDim + gr * 16 + off;
+                const float *vp = v0_src + gr * 16 + off;
                 x0 = vp[0];
                 x1 = vp[1];
             } else {
@@ -2219,50 +2466,52 @@ relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int spl
 #endif
 }
 
-template <int H>
+template <int H, bool HasHadamard = false>
 bool tensor_core_split_mma() {
     cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, relative_attention_split_mma<H>) != cudaSuccess) {
+    if (cudaFuncGetAttributes(&attr, relative_attention_split_mma<H, HasHadamard>) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
     return attr.ptxVersion >= 80;
 }
 
-template <int Fmt>
+template <int Fmt, bool HasHadamard>
 void launch_split_format(const Args &a, float *split_scratch, int splits, cudaStream_t s,
                          Failure &failure) {
     const int heads = block_heads(a.query_heads / a.kv_heads);
     if constexpr (Fmt == kKvInt8) {
         const bool aligned16 = ((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0;
-        const bool use_mma = aligned16 && (heads == 4   ? tensor_core_split_mma<4>()
-                                           : heads == 3 ? tensor_core_split_mma<3>()
-                                           : heads == 2 ? tensor_core_split_mma<2>()
-                                                        : tensor_core_split_mma<1>());
+        const bool use_mma =
+            aligned16 &&
+            (heads == 4   ? tensor_core_split_mma<4, HasHadamard>()
+             : heads == 3 ? tensor_core_split_mma<3, HasHadamard>()
+             : heads == 2 ? tensor_core_split_mma<2, HasHadamard>()
+                          : tensor_core_split_mma<1, HasHadamard>());
         if (use_mma) {
             const dim3 grid(a.query_heads / heads, (splits + kSplitWarps - 1) / kSplitWarps);
             switch (heads) {
                 case 4:
-                    relative_attention_split_mma<4><<<grid, kSplitThreads, 0, s>>>(
+                    relative_attention_split_mma<4, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
                         a, split_scratch, splits);
                     break;
                 case 3:
-                    relative_attention_split_mma<3><<<grid, kSplitThreads, 0, s>>>(
+                    relative_attention_split_mma<3, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
                         a, split_scratch, splits);
                     break;
                 case 2:
-                    relative_attention_split_mma<2><<<grid, kSplitThreads, 0, s>>>(
+                    relative_attention_split_mma<2, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
                         a, split_scratch, splits);
                     break;
                 default:
-                    relative_attention_split_mma<1><<<grid, kSplitThreads, 0, s>>>(
+                    relative_attention_split_mma<1, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
                         a, split_scratch, splits);
                     break;
             }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (failure.err == cudaSuccess) {
-                relative_attention_combine<<<a.query_heads, kHeadDim, 0, s>>>(a, split_scratch,
-                                                                              splits);
+                relative_attention_combine<HasHadamard><<<a.query_heads, kHeadDim, 0, s>>>(
+                    a, split_scratch, splits);
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
             return;
@@ -2271,21 +2520,26 @@ void launch_split_format(const Args &a, float *split_scratch, int splits, cudaSt
     const dim3 grid(a.query_heads / heads, splits);
     switch (heads) {
         case 4:
-            relative_attention_split<4, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<4, Fmt, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
+                a, split_scratch, splits);
             break;
         case 3:
-            relative_attention_split<3, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<3, Fmt, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
+                a, split_scratch, splits);
             break;
         case 2:
-            relative_attention_split<2, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<2, Fmt, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
+                a, split_scratch, splits);
             break;
         default:
-            relative_attention_split<1, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<1, Fmt, HasHadamard><<<grid, kSplitThreads, 0, s>>>(
+                a, split_scratch, splits);
             break;
     }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.err == cudaSuccess) {
-        relative_attention_combine<<<a.query_heads, kHeadDim, 0, s>>>(a, split_scratch, splits);
+        relative_attention_combine<HasHadamard><<<a.query_heads, kHeadDim, 0, s>>>(
+            a, split_scratch, splits);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
 }
@@ -2298,27 +2552,27 @@ inline bool rel_tile_v2_enabled() {
     return enabled;
 }
 
-template <int Fmt, bool FastV2>
+template <int Fmt, bool FastV2, bool HasHadamard>
 void launch_tile_tc(const Args &a, int first, int count, int input_stride, int query_stride,
                     int side_stride, int tile_heads, cudaStream_t s, Failure &failure) {
     const dim3 grid(a.query_heads / tile_heads, (count + kTileQueries - 1) / kTileQueries);
-    const bool use_tc = tile_heads == 3   ? tensor_core_tile<3, Fmt, FastV2>()
-                        : tile_heads == 2 ? tensor_core_tile<2, Fmt, FastV2>()
-                                          : tensor_core_tile<1, Fmt, FastV2>();
+    const bool use_tc = tile_heads == 3   ? tensor_core_tile<3, Fmt, FastV2, HasHadamard>()
+                        : tile_heads == 2 ? tensor_core_tile<2, Fmt, FastV2, HasHadamard>()
+                                          : tensor_core_tile<1, Fmt, FastV2, HasHadamard>();
     if (use_tc) {
         switch (tile_heads) {
             case 3:
-                snapshot_tile<3, Fmt, FastV2>
+                snapshot_tile<3, Fmt, FastV2, HasHadamard>
                     <<<grid, 3 * kHeadWarps * kWarp, 0, s>>>(
                         a, first, count, input_stride, query_stride, side_stride);
                 break;
             case 2:
-                snapshot_tile<2, Fmt, FastV2>
+                snapshot_tile<2, Fmt, FastV2, HasHadamard>
                     <<<grid, 2 * kHeadWarps * kWarp, 0, s>>>(
                         a, first, count, input_stride, query_stride, side_stride);
                 break;
             default:
-                snapshot_tile<1, Fmt, FastV2>
+                snapshot_tile<1, Fmt, FastV2, HasHadamard>
                     <<<grid, kHeadWarps * kWarp, 0, s>>>(
                         a, first, count, input_stride, query_stride, side_stride);
                 break;
@@ -2327,35 +2581,73 @@ void launch_tile_tc(const Args &a, int first, int count, int input_stride, int q
         const int heads = block_heads(a.query_heads / a.kv_heads);
         const dim3 fgrid(a.query_heads / heads, count);
         switch (heads) {
-            case 4: snapshot_queries<4, Fmt><<<fgrid, kThreads, 0, s>>>(
+            case 4: snapshot_queries<4, Fmt, HasHadamard><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
-            case 3: snapshot_queries<3, Fmt><<<fgrid, kThreads, 0, s>>>(
+            case 3: snapshot_queries<3, Fmt, HasHadamard><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
-            case 2: snapshot_queries<2, Fmt><<<fgrid, kThreads, 0, s>>>(
+            case 2: snapshot_queries<2, Fmt, HasHadamard><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
-            default: snapshot_queries<1, Fmt><<<fgrid, kThreads, 0, s>>>(
+            default: snapshot_queries<1, Fmt, HasHadamard><<<fgrid, kThreads, 0, s>>>(
                         a, first, input_stride, query_stride, side_stride); break;
         }
     }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.err == cudaSuccess) {
         // The stream, not CTA ordering, separates all snapshot reads from writes.
-        snapshot_commit<Fmt><<<min(count, a.capacity), kThreads, 0, s>>>(
+        snapshot_commit<Fmt, HasHadamard><<<min(count, a.capacity), kThreads, 0, s>>>(
             a, first, count, input_stride);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
 }
 
-template <int Fmt>
+template <int Fmt, bool HasHadamard>
 void launch_tile_format(const Args &a, int first, int count, int input_stride, int query_stride,
                         int side_stride, cudaStream_t s, Failure &failure) {
     const int tile_heads = tile_block_heads(a.query_heads / a.kv_heads);
     if (rel_tile_v2_enabled()) {
-        launch_tile_tc<Fmt, true>(a, first, count, input_stride, query_stride, side_stride,
-                                  tile_heads, s, failure);
+        launch_tile_tc<Fmt, true, HasHadamard>(a, first, count, input_stride, query_stride,
+                                               side_stride, tile_heads, s, failure);
     } else {
-        launch_tile_tc<Fmt, false>(a, first, count, input_stride, query_stride, side_stride,
-                                   tile_heads, s, failure);
+        launch_tile_tc<Fmt, false, HasHadamard>(a, first, count, input_stride, query_stride,
+                                                side_stride, tile_heads, s, failure);
+    }
+}
+
+template <bool HasHadamard>
+void dispatch_attention(const Args &a, cudaStream_t s) {
+    switch (a.kv_format) {
+        case kKvF32: relative_attention<kKvF32, HasHadamard><<<a.query_heads, kThreads, 0, s>>>(a); break;
+        case kKvF16: relative_attention<kKvF16, HasHadamard><<<a.query_heads, kThreads, 0, s>>>(a); break;
+        default: relative_attention<kKvInt8, HasHadamard><<<a.query_heads, kThreads, 0, s>>>(a); break;
+    }
+}
+
+template <bool HasHadamard>
+void dispatch_split(const Args &a, float *split_scratch, int splits, cudaStream_t s,
+                    Failure &failure) {
+    switch (a.kv_format) {
+        case kKvF32: launch_split_format<kKvF32, HasHadamard>(a, split_scratch, splits, s, failure); break;
+        case kKvF16: launch_split_format<kKvF16, HasHadamard>(a, split_scratch, splits, s, failure); break;
+        default: launch_split_format<kKvInt8, HasHadamard>(a, split_scratch, splits, s, failure); break;
+    }
+}
+
+template <bool HasHadamard>
+void dispatch_tile(const Args &a, int first, int count, int input_stride, int query_stride,
+                   int side_stride, cudaStream_t s, Failure &failure) {
+    switch (a.kv_format) {
+        case kKvF32:
+            launch_tile_format<kKvF32, HasHadamard>(a, first, count, input_stride, query_stride,
+                                                    side_stride, s, failure);
+            break;
+        case kKvF16:
+            launch_tile_format<kKvF16, HasHadamard>(a, first, count, input_stride, query_stride,
+                                                    side_stride, s, failure);
+            break;
+        default:
+            launch_tile_format<kKvInt8, HasHadamard>(a, first, count, input_stride, query_stride,
+                                                     side_stride, s, failure);
+            break;
     }
 }
 
@@ -2406,10 +2698,10 @@ extern "C" int inference_cuda_relative_attention_launch(
         if (in == nullptr || stream == nullptr || !valid(*in)) return INFERENCE_CUDA_INVALID_ARGUMENT;
         Failure failure;
         const auto s = (cudaStream_t)stream;
-        switch (in->kv_format) {
-            case kKvF32: relative_attention<kKvF32><<<in->query_heads, kThreads, 0, s>>>(*in); break;
-            case kKvF16: relative_attention<kKvF16><<<in->query_heads, kThreads, 0, s>>>(*in); break;
-            default: relative_attention<kKvInt8><<<in->query_heads, kThreads, 0, s>>>(*in); break;
+        if (in->hadamard_sign_seed != inference::kHadamardSkipSeed) {
+            dispatch_attention<true>(*in, s);
+        } else {
+            dispatch_attention<false>(*in, s);
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
@@ -2430,10 +2722,10 @@ extern "C" int inference_cuda_relative_attention_split_launch(
         }
         Failure failure;
         const auto s = (cudaStream_t)stream;
-        switch (in->kv_format) {
-            case kKvF32: launch_split_format<kKvF32>(*in, split_scratch, splits, s, failure); break;
-            case kKvF16: launch_split_format<kKvF16>(*in, split_scratch, splits, s, failure); break;
-            default: launch_split_format<kKvInt8>(*in, split_scratch, splits, s, failure); break;
+        if (in->hadamard_sign_seed != inference::kHadamardSkipSeed) {
+            dispatch_split<true>(*in, split_scratch, splits, s, failure);
+        } else {
+            dispatch_split<false>(*in, split_scratch, splits, s, failure);
         }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
@@ -2461,19 +2753,12 @@ extern "C" int inference_cuda_relative_attention_tile_launch(
         }
         Failure failure;
         const auto s = (cudaStream_t)stream;
-        switch (in->kv_format) {
-            case kKvF32:
-                launch_tile_format<kKvF32>(*in, first, count, input_stride, query_stride,
-                                           side_stride, s, failure);
-                break;
-            case kKvF16:
-                launch_tile_format<kKvF16>(*in, first, count, input_stride, query_stride,
-                                           side_stride, s, failure);
-                break;
-            default:
-                launch_tile_format<kKvInt8>(*in, first, count, input_stride, query_stride,
-                                            side_stride, s, failure);
-                break;
+        if (in->hadamard_sign_seed != inference::kHadamardSkipSeed) {
+            dispatch_tile<true>(*in, first, count, input_stride, query_stride, side_stride, s,
+                                failure);
+        } else {
+            dispatch_tile<false>(*in, first, count, input_stride, query_stride, side_stride, s,
+                                 failure);
         }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

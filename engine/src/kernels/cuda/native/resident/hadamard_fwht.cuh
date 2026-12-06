@@ -61,6 +61,107 @@ __device__ __forceinline__ float fwht_block(float v, float *smem) {
     return v * kNorm;
 }
 
+template <int N>
+__device__ __forceinline__ void fwht_local_pow2(float (&x)[N]) {
+#pragma unroll
+    for (int stride = 1; stride < N; stride <<= 1) {
+#pragma unroll
+        for (int base = 0; base < N; base += (stride << 1)) {
+#pragma unroll
+            for (int j = 0; j < stride; ++j) {
+                const float u = x[base + j];
+                const float w = x[base + j + stride];
+                x[base + j] = u + w;
+                x[base + j + stride] = u - w;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void fwht_128_warp_impl(float (&v)[4], uint64_t sign_seed,
+                                                   bool forward, bool strided) {
+    const int lane = threadIdx.x & 31;
+    auto sign_at = [&](int i) -> float {
+        if (sign_seed == kHadamardSkipSeed) return 1.0f;
+        const int col = strided ? (lane + 32 * i) : (4 * lane + i);
+        return hadamard_rademacher_sign(sign_seed, col);
+    };
+    if (forward) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= sign_at(i);
+    }
+    if (!strided) {
+        fwht_local_pow2<4>(v);
+    }
+#pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[i], stride);
+            v[i] = ((lane & stride) == 0) ? (v[i] + other) : (other - v[i]);
+        }
+    }
+    if (strided) {
+        fwht_local_pow2<4>(v);
+    }
+    constexpr float kNorm128 = 0.08838834764831844f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] *= kNorm128;
+        if (!forward) {
+            v[i] *= sign_at(i);
+        }
+    }
+}
+
+/* Zero-smem warp-level D_l * H_128 when lane l owns contiguous cols `4*l + 0..3`. */
+__device__ __forceinline__ void fwht_128_warp_contig(float (&v)[4], uint64_t sign_seed,
+                                                     bool forward) {
+    fwht_128_warp_impl(v, sign_seed, forward, false);
+}
+
+/* Zero-smem warp-level D_l * H_128 when lane l owns strided cols `l + 32*(0..3)`. */
+__device__ __forceinline__ void fwht_128_warp_strided(float (&v)[4], uint64_t sign_seed,
+                                                      bool forward) {
+    fwht_128_warp_impl(v, sign_seed, forward, true);
+}
+
+/* Zero-smem MMA sub-warp (4 threads `t = lane & 3`) D_l * H_128 for row elements
+ * `x[2*n + e]` at dim `d = 8*n + 2*t + e` (`n = 0..15`, `e = 0..1`). */
+__device__ __forceinline__ void fwht_128_mma_4lane(float (&x)[32], uint64_t sign_seed,
+                                                   bool forward) {
+    const int t = threadIdx.x & 3;
+    auto apply_sign = [&]() {
+        if (sign_seed == kHadamardSkipSeed) return;
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                x[2 * n + e] *= hadamard_rademacher_sign(sign_seed, 8 * n + 2 * t + e);
+            }
+        }
+    };
+    if (forward) {
+        apply_sign();
+    }
+    fwht_local_pow2<32>(x);
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        const float o1 = __shfl_xor_sync(0xffffffffu, x[k], 1);
+        x[k] = ((t & 1) == 0) ? (x[k] + o1) : (o1 - x[k]);
+        const float o2 = __shfl_xor_sync(0xffffffffu, x[k], 2);
+        x[k] = ((t & 2) == 0) ? (x[k] + o2) : (o2 - x[k]);
+    }
+    constexpr float kNorm128 = 0.08838834764831844f;
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        x[k] *= kNorm128;
+    }
+    if (!forward) {
+        apply_sign();
+    }
+}
+
 }  // namespace inference
 
 #endif /* INFERENCE_CUDA_RESIDENT_HADAMARD_FWHT_CUH */

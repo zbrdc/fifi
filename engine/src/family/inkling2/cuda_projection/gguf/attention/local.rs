@@ -379,6 +379,7 @@ impl ResidentAttention {
             RelativeAttentionCall {
                 shape: layout.shape,
                 kv_format: visit.kv_format,
+                hadamard_sign_seed: visit.hadamard_sign_seed,
                 q,
                 k,
                 v,

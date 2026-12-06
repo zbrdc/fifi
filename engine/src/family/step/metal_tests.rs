@@ -1542,6 +1542,7 @@ fn metal_step_relative_prep_and_attend_row_matches_cpu_reference() {
                             format: kv_format,
                         },
                         kv_format,
+                        hadamard_sign_seed: None,
                         table: table_buf.range(0, dims * extent * 4).unwrap(),
                         k: k_cache_buf.range(0, k_cache_buf.bytes()).unwrap(),
                         v: v_cache_buf.range(0, v_cache_buf.bytes()).unwrap(),

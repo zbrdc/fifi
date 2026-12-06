@@ -585,6 +585,7 @@ pub(crate) trait Device: Copy + 'static {
         stream: &Self::Stream,
         shape: Self::RelativeAttentionShape,
         kv_format: Self::RelativeKvFormat,
+        hadamard_sign_seed: Option<u64>,
         ranges: [Self::Range<'a>; 12],
         split: Option<(Self::Range<'a>, usize)>,
     ) -> Result<(), EngError>;
@@ -2077,6 +2078,7 @@ impl Device for Cuda {
         stream: &DeviceStream,
         shape: CudaRelativeAttentionShape,
         kv_format: CudaRelativeKvFormat,
+        hadamard_sign_seed: Option<u64>,
         [
             out,
             k_cache,
@@ -2096,6 +2098,7 @@ impl Device for Cuda {
         let call = CudaRelativeAttentionCall {
             shape,
             kv_format,
+            hadamard_sign_seed,
             q,
             k,
             v,
@@ -3933,6 +3936,7 @@ impl Device for Metal {
         stream: &MetalFrame,
         shape: MetalRelativeAttentionShape,
         kv_format: MetalRelativeKvFormat,
+        _hadamard_sign_seed: Option<u64>,
         [
             out,
             k_cache,

@@ -1931,7 +1931,12 @@ impl CpuForward {
             }
             _ => "off".to_owned(),
         };
-        format_disk_numeric_path(backend, prefill_rows, &self.math, &dspark)
+        let mut path = format_disk_numeric_path(backend, prefill_rows, &self.math, &dspark);
+        crate::family::kv_format::KvTransformMeta::append_inkling_disk_tag(
+            matches!(backend, super::TextBackend::Cuda),
+            &mut path,
+        );
+        path
     }
 
     /// Computes a stable cryptographic identity digest for the loaded Inkling-2 checkpoint

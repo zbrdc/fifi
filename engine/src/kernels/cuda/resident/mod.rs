@@ -134,6 +134,7 @@ pub(crate) mod qsa_attn;
 pub(crate) mod qsa_index;
 pub(crate) mod quantize_q8_1;
 pub(crate) mod relative_attention;
+pub(crate) mod relative_attention_h128;
 pub(crate) mod relative_prep;
 pub(crate) mod rope_gemma;
 pub(crate) mod router;

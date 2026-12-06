@@ -299,6 +299,7 @@ fn run_visit(
     let rings = Rings {
         shape: fix.shape,
         kv_format: RelativeKvFormat::F32,
+        hadamard_sign_seed: None,
         table: table.range(0, table.bytes()).unwrap(),
         k: k_ring.range(0, ring_bytes).unwrap(),
         v: v_ring.range(0, ring_bytes).unwrap(),

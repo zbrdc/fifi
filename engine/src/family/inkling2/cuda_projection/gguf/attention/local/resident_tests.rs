@@ -221,6 +221,7 @@ fn attention(context: &CudaContext, g: Geometry) -> ResidentAttention {
         visits: vec![Visit {
             shape,
             kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat::F32,
+            hadamard_sign_seed: None,
             table_at: 0,
             table_bytes,
             cache_at: table_bytes,
@@ -228,6 +229,7 @@ fn attention(context: &CudaContext, g: Geometry) -> ResidentAttention {
         }],
         global_slots: vec![false],
         logical_context: shape.capacity,
+        kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         progressive: None,
         tables: vec![0; table_bytes],
         scratch_bytes,

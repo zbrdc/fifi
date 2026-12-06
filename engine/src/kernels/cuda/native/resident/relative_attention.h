@@ -38,6 +38,7 @@ typedef struct inference_cuda_relative_attention_args {
     int relative_extent;
     int capacity;
     int kv_format;
+    uint64_t hadamard_sign_seed;
 } inference_cuda_relative_attention_args;
 
 int inference_cuda_relative_attention_launch(
@@ -71,10 +72,11 @@ int inference_cuda_relative_attention_clip_queries(
 
 #ifdef __cplusplus
 }
-static_assert(sizeof(inference_cuda_relative_attention_args) == 120 &&
+static_assert(sizeof(inference_cuda_relative_attention_args) == 128 &&
                   offsetof(inference_cuda_relative_attention_args, query_heads) == 96 &&
                   offsetof(inference_cuda_relative_attention_args, capacity) == 112 &&
-                  offsetof(inference_cuda_relative_attention_args, kv_format) == 116,
+                  offsetof(inference_cuda_relative_attention_args, kv_format) == 116 &&
+                  offsetof(inference_cuda_relative_attention_args, hadamard_sign_seed) == 120,
               "relative attention ABI");
 #endif
 

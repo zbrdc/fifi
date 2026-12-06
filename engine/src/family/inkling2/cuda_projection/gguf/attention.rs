@@ -16,13 +16,15 @@ use crate::{
         Attention, LayerVisit, TextSpec, gguf_weights::GgufTextWeights,
         resident_history::upload_rows,
     },
+    family::kv_format::KvTransformMeta,
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
             relative_attention::{
                 HEAD_DIM, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
-                decode_splits, split_scratch_bytes,
+                admit_inkling_kv_hadamard, decode_splits, inkling_kv_candidates,
+                split_scratch_bytes,
             },
             step_params::POS_MAX,
         },
@@ -50,6 +52,7 @@ pub(in crate::family::inkling2) struct Config {
 struct Visit {
     shape: RelativeAttentionShape,
     kv_format: RelativeKvFormat,
+    hadamard_sign_seed: Option<u64>,
     table_at: usize,
     table_bytes: usize,
     cache_at: usize,
@@ -71,6 +74,7 @@ impl Visit {
         Ok(crate::family::step::attend::relative::Rings {
             shape: self.shape,
             kv_format: self.kv_format,
+            hadamard_sign_seed: self.hadamard_sign_seed,
             table: arena.range(self.table_at, self.table_bytes)?,
             k: kv_buf.range(self.cache_at, self.cache_bytes)?,
             v: kv_buf.range(self.cache_at + self.cache_bytes, self.cache_bytes)?,
@@ -103,6 +107,7 @@ pub(in crate::family::inkling2) struct Plan {
     visits: Vec<Visit>,
     global_slots: Vec<bool>,
     logical_context: usize,
+    kv_transform: KvTransformMeta,
     progressive: Option<ProgressiveKvRuntimePolicy>,
     tables: Vec<u8>,
     scratch_bytes: usize,
@@ -213,6 +218,7 @@ impl Plan {
         let hidden = spec.hidden_size as usize;
         let projected_rows = (Switch::ChainAttentionOutput.on()).then_some(hidden);
         let local_enabled = (1..=4096).contains(&hidden) && Switch::ChainLocalDecode.on();
+        let kv_transform = KvTransformMeta::parse_inkling_override()?;
         let progressive_policy = ProgressiveKvRuntimePolicy::from_env()?;
         let mut local_workspace = None::<(usize, usize)>;
         let mut visits = Vec::new();
@@ -220,7 +226,7 @@ impl Plan {
         let mut cache_at = tables.len();
         let mut scratch_bytes = 0;
         let mut split_bytes = 0;
-        for visit in spec.visits() {
+        for (visit_idx, visit) in spec.visits().into_iter().enumerate() {
             let Some(shape) = shape(spec, config, visit) else {
                 return Ok(None);
             };
@@ -261,6 +267,8 @@ impl Plan {
             visits.push(Visit {
                 shape,
                 kv_format: RelativeKvFormat::F32,
+                hadamard_sign_seed: (!kv_transform.is_none())
+                    .then(|| kv_transform.layer_seed(visit_idx)),
                 table_at: visit.weight_layer * table_bytes,
                 table_bytes,
                 cache_at,
@@ -282,6 +290,7 @@ impl Plan {
             visits,
             global_slots,
             logical_context: config.context,
+            kv_transform,
             progressive,
             tables,
             scratch_bytes,
@@ -390,17 +399,9 @@ impl Plan {
     /// (matching [`select_kv_format`] plus a small alignment margin).
     pub(super) fn min_required_free_bytes(&self, charge_reserve: bool) -> Result<u64, EngError> {
         let align_projected_input = self.projected_rows.is_some() && Switch::DecodeSplit.on();
-        let requested = kv_dtype_override()?;
-        let candidates: &[RelativeKvFormat] = match &requested {
-            Some(fmt) => std::slice::from_ref(fmt),
-            None => &[
-                RelativeKvFormat::F32,
-                RelativeKvFormat::F16,
-                RelativeKvFormat::Int8,
-            ],
-        };
+        let candidates = inkling_kv_candidates(self.kv_transform)?;
         let mut smallest = u64::MAX;
-        for &fmt in candidates {
+        for &fmt in &candidates {
             let b = self.arena_bytes_for(fmt, align_projected_input)? as u64;
             smallest = smallest.min(b);
         }
@@ -461,15 +462,7 @@ impl Plan {
         // Keep status and the returned projection contiguous. Only the internal
         // attention row, consumed by the single-row weight kernel, needs padding.
         let align_projected_input = self.projected_rows.is_some() && Switch::DecodeSplit.on();
-        let requested = kv_dtype_override()?;
-        let candidates: &[RelativeKvFormat] = match &requested {
-            Some(fmt) => std::slice::from_ref(fmt),
-            None => &[
-                RelativeKvFormat::F32,
-                RelativeKvFormat::F16,
-                RelativeKvFormat::Int8,
-            ],
-        };
+        let candidates = inkling_kv_candidates(self.kv_transform)?;
         let sizes: Vec<(RelativeKvFormat, usize)> = candidates
             .iter()
             .map(|&fmt| Ok((fmt, self.arena_bytes_for(fmt, align_projected_input)?)))
@@ -504,6 +497,7 @@ impl Plan {
             );
             return Ok(Err(self));
         };
+        admit_inkling_kv_hadamard(self.kv_transform, chosen_format)?;
         let (scratch_at, arena_bytes, progressive_state, global_bytes) =
             if let Some((init_ctx, policy)) = active_progressive {
                 let scratch_at = self.apply_kv_format_layout(chosen_format, false)?;
@@ -577,10 +571,11 @@ impl Plan {
         }
         let next_position = vec![None; self.visits.len()];
         eprintln!(
-            "Inkling CUDA relative attention admitted {} visits, {} device bytes (kv={})",
+            "Inkling CUDA relative attention admitted {} visits, {} device bytes (kv={}, tx={})",
             self.visits.len(),
             bytes,
             chosen_format.name(),
+            self.kv_transform.tag(),
         );
         if let Some(ref prog) = progressive_state {
             let fixed_bytes = self.arena_bytes_for(chosen_format, align_projected_input)?;
@@ -1081,7 +1076,7 @@ impl ResidentAttention {
         let mut planes = Vec::with_capacity(2);
         for plane in 0..2 {
             let base = visit.cache_at + plane * visit.cache_bytes;
-            planes.push(visit.kv_format.download_ring_plane(
+            planes.push(visit.kv_format.download_ring_plane_transformed(
                 stream,
                 kv_buf,
                 base,
@@ -1089,6 +1084,7 @@ impl ResidentAttention {
                 visit.shape.kv_heads,
                 splits,
                 rows,
+                visit.hadamard_sign_seed,
             )?);
             debug_assert_eq!(planes[plane].len(), rows);
         }
@@ -1141,6 +1137,7 @@ impl ResidentAttention {
         let call = RelativeAttentionCall {
             shape: visit.shape,
             kv_format: visit.kv_format,
+            hadamard_sign_seed: visit.hadamard_sign_seed,
             q: self.arena.range(q, k - q)?,
             k: self.arena.range(k, v - k)?,
             v: self.arena.range(v, relative - v)?,
@@ -1246,7 +1243,7 @@ impl ResidentAttention {
                 return Err(bad("missing host rows for CUDA relative attention restore"));
             }
             let base = visit.cache_at + plane * visit.cache_bytes;
-            visit.kv_format.upload_ring_plane(
+            visit.kv_format.upload_ring_plane_transformed(
                 &self.stream,
                 kv_buf,
                 base,
@@ -1261,6 +1258,7 @@ impl ResidentAttention {
                     .map(|row| row.as_slice()),
                 rewind,
                 bytes,
+                visit.hadamard_sign_seed,
             )?;
         }
         Ok(())
@@ -1383,21 +1381,6 @@ type InputSlots<'a> = ([&'a [f32]; 6], [usize; 6], [bool; 6]);
 /// Minimum free VRAM kept after crediting the 3 GiB state reserve for a long-context ring,
 /// leaving room for 512-row prefill workspaces (~450 MiB).
 const LONG_CONTEXT_WORKSPACE_FLOOR: u64 = 768 * 1024 * 1024;
-
-fn kv_dtype_override() -> Result<Option<RelativeKvFormat>, EngError> {
-    const NAME: &str = "FIFI_INKLING_CUDA_KV_DTYPE";
-    let Some(raw) = std::env::var_os(NAME) else {
-        return Ok(None);
-    };
-    let text = raw
-        .to_str()
-        .ok_or_else(|| bad(format!("{NAME} must be valid UTF-8")))?;
-    RelativeKvFormat::parse_override(text).ok_or_else(|| {
-        bad(format!(
-            "{NAME} must be auto, f32, f16 or q8 (got {text:?})"
-        ))
-    })
-}
 
 /// Picks the first `(format, bytes)` that fits in `before` free VRAM. Pass 1 honors the requested
 /// reserve policy (`VRAM_HEADROOM_BYTES` unless `charge_reserve` is set). If nothing fits and
@@ -1530,6 +1513,7 @@ mod tests {
             visits: vec![Visit {
                 shape,
                 kv_format: RelativeKvFormat::F32,
+                hadamard_sign_seed: None,
                 table_at: 0,
                 table_bytes,
                 cache_at: table_bytes,
@@ -1537,6 +1521,7 @@ mod tests {
             }],
             global_slots: vec![false],
             logical_context: shape.capacity,
+            kv_transform: KvTransformMeta::NONE,
             progressive: None,
             tables: vec![0; table_bytes],
             split_bytes: 0,
@@ -2074,6 +2059,7 @@ mod tests {
             visits: vec![Visit {
                 shape,
                 kv_format: RelativeKvFormat::Int8,
+                hadamard_sign_seed: None,
                 table_at: 0,
                 table_bytes,
                 cache_at: table_bytes,
@@ -2081,6 +2067,7 @@ mod tests {
             }],
             global_slots: vec![false],
             logical_context: shape.capacity,
+            kv_transform: KvTransformMeta::NONE,
             progressive: None,
             tables: vec![0; table_bytes],
             split_bytes: 0,
@@ -2281,6 +2268,7 @@ mod tests {
         let init_visit = Visit {
             shape: init_shape,
             kv_format: RelativeKvFormat::Int8,
+            hadamard_sign_seed: None,
             table_at: 0,
             table_bytes,
             cache_at: 0,
@@ -2297,6 +2285,7 @@ mod tests {
             visits: vec![Visit {
                 shape: logical_shape,
                 kv_format: RelativeKvFormat::Int8,
+                hadamard_sign_seed: None,
                 table_at: 0,
                 table_bytes,
                 cache_at: 0,
@@ -2490,6 +2479,7 @@ mod tests {
             prog_visits.push(Visit {
                 shape: init_shape,
                 kv_format: RelativeKvFormat::Int8,
+                hadamard_sign_seed: None,
                 table_at: 0,
                 table_bytes,
                 cache_at: 0,
@@ -2498,6 +2488,7 @@ mod tests {
             base_visits.push(Visit {
                 shape: logical_shape,
                 kv_format: RelativeKvFormat::Int8,
+                hadamard_sign_seed: None,
                 table_at: 0,
                 table_bytes,
                 cache_at: 0,

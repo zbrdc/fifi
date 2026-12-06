@@ -225,6 +225,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/logit_mask.cu",
     "src/kernels/cuda/native/resident/dflash2_ops.cu",
     "src/kernels/cuda/native/resident/kv8_block_table.cu",
+    "src/kernels/cuda/native/resident/relative_attention_h128.cu",
 ];
 
 /// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
@@ -407,6 +408,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/qsa_attn.h",
     "src/kernels/cuda/native/resident/qsa_index.h",
     "src/kernels/cuda/native/resident/relative_attention.h",
+    "src/kernels/cuda/native/resident/relative_attention_h128.h",
     "src/kernels/cuda/native/resident/relative_attention_tile.h",
     "src/kernels/cuda/native/resident/qsa_select.h",
     "src/kernels/cuda/native/quant_blocks.h",

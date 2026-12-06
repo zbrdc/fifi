@@ -184,6 +184,7 @@ impl Buffers {
         RelativeAttentionCall {
             shape: SHAPE,
             kv_format: RelativeKvFormat::F32,
+            hadamard_sign_seed: None,
             q: whole(&self.q),
             k: whole(&self.k),
             v: whole(&self.v),
@@ -465,6 +466,7 @@ fn query_tile_matches_the_fp64_reference() {
         let call = RelativeAttentionCall {
             shape: SHAPE,
             kv_format: RelativeKvFormat::F32,
+            hadamard_sign_seed: None,
             q: whole(&q_buf),
             k: whole(&k_buf),
             v: whole(&v_buf),
@@ -707,6 +709,7 @@ fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
                 RelativeAttentionCall {
                     shape: SHAPE,
                     kv_format: fmt,
+                    hadamard_sign_seed: None,
                     q: whole(&q_buf),
                     k: whole(&k_buf),
                     v: whole(&v_buf),
@@ -805,6 +808,7 @@ fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
             RelativeAttentionCall {
                 shape: SHAPE,
                 kv_format: fmt,
+                hadamard_sign_seed: None,
                 q: whole(&q_t),
                 k: whole(&k_t),
                 v: whole(&v_t),
@@ -977,6 +981,7 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
         RelativeAttentionCall {
             shape,
             kv_format,
+            hadamard_sign_seed: None,
             q: whole(q),
             k: whole(k),
             v: whole(v),
@@ -1169,6 +1174,7 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
                         RelativeAttentionCall {
                             shape,
                             kv_format: fmt,
+                            hadamard_sign_seed: None,
                             q: whole(&q_buf),
                             k: whole(&k_cur),
                             v: whole(&v_cur),
@@ -1487,6 +1493,7 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
                 RelativeAttentionCall {
                     shape,
                     kv_format: fmt,
+                    hadamard_sign_seed: None,
                     q: whole(&q_b),
                     k: whole(&k_b),
                     v: whole(&v_b),
@@ -1570,6 +1577,7 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
                     RelativeAttentionCall {
                         shape,
                         kv_format: fmt,
+                        hadamard_sign_seed: None,
                         q: whole(&q1_b),
                         k: whole(&k1_b),
                         v: whole(&v1_b),
@@ -1609,4 +1617,590 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
             }
         }
     }
+}
+
+fn reference_shape(
+    shape: RelativeAttentionShape,
+    (q, rel, sinks, gates): (&[f32], &[f32], &[f32], &[f32]),
+    (keys, values): (&[Vec<f32>], &[Vec<f32>]),
+    table: &[f32],
+    pos: usize,
+) -> Vec<f32> {
+    let q_w = shape.query_heads * HEAD_DIM;
+    let group = shape.query_heads / shape.kv_heads;
+    let visible_start = pos.saturating_sub(shape.capacity - 1);
+    let scale = 1.0f64 / (HEAD_DIM as f64).sqrt();
+    let mut out = vec![0.0f32; q_w];
+    for (head, &sink_val) in sinks.iter().enumerate().take(shape.query_heads) {
+        let kv_head = head / group;
+        let q_off = head * HEAD_DIM;
+        let r_off = head * shape.relative_dims;
+        let kv_off = kv_head * HEAD_DIM;
+        let mut scores = Vec::with_capacity(pos - visible_start + 1);
+        for dist in 0..=(pos - visible_start) {
+            let dot: f64 = (0..HEAD_DIM)
+                .map(|d| f64::from(q[q_off + d]) * f64::from(keys[pos - dist][kv_off + d]))
+                .sum();
+            let bias = if dist < shape.relative_extent {
+                (0..shape.relative_dims)
+                    .map(|l| {
+                        f64::from(rel[r_off + l])
+                            * f64::from(table[l * shape.relative_extent + dist])
+                    })
+                    .sum::<f64>()
+            } else {
+                0.0
+            };
+            scores.push(scale * dot + bias);
+        }
+        let sink = f64::from(sink_val);
+        let peak = scores.iter().copied().fold(sink, f64::max);
+        let masses: Vec<f64> = scores.iter().map(|s| (s - peak).exp()).collect();
+        let denom = (sink - peak).exp() + masses.iter().sum::<f64>();
+        for d in 0..HEAD_DIM {
+            let acc: f64 = (visible_start..=pos)
+                .rev()
+                .zip(&masses)
+                .map(|(p, &w)| w * f64::from(values[p][kv_off + d]))
+                .sum();
+            let gate = 1.0 / (1.0 + (-f64::from(gates[q_off + d])).exp());
+            out[q_off + d] = (acc / denom * gate) as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn hadamard_inkling_switch_and_admission_fail_closed() {
+    use crate::family::kv_format::KvTransformMeta;
+
+    assert_eq!(
+        KvTransformMeta::parse_inkling_value(None).unwrap(),
+        KvTransformMeta::NONE
+    );
+    assert_eq!(
+        KvTransformMeta::parse_inkling_value(Some("0")).unwrap(),
+        KvTransformMeta::NONE
+    );
+    assert_eq!(
+        KvTransformMeta::parse_inkling_value(Some("none")).unwrap(),
+        KvTransformMeta::NONE
+    );
+    assert_eq!(
+        KvTransformMeta::parse_inkling_value(Some("1")).unwrap(),
+        KvTransformMeta::INKLING_DH128
+    );
+    assert_eq!(
+        KvTransformMeta::parse_inkling_value(Some("q8_dh128")).unwrap(),
+        KvTransformMeta::INKLING_DH128
+    );
+    assert!(KvTransformMeta::parse_inkling_value(Some("q8_dh256")).is_err());
+    assert!(KvTransformMeta::parse_inkling_value(Some("q4_sym_dh256")).is_err());
+    assert!(KvTransformMeta::parse_inkling_value(Some("bogus")).is_err());
+
+    assert!(admit_inkling_kv_hadamard(KvTransformMeta::NONE, RelativeKvFormat::F32).is_ok());
+    assert!(admit_inkling_kv_hadamard(KvTransformMeta::NONE, RelativeKvFormat::Int8).is_ok());
+    assert!(
+        admit_inkling_kv_hadamard(KvTransformMeta::INKLING_DH128, RelativeKvFormat::Int8).is_ok()
+    );
+    assert!(
+        admit_inkling_kv_hadamard(KvTransformMeta::INKLING_DH128, RelativeKvFormat::F16).is_err()
+    );
+    assert!(
+        admit_inkling_kv_hadamard(KvTransformMeta::INKLING_DH128, RelativeKvFormat::F32).is_err()
+    );
+}
+
+#[test]
+fn hadamard_int8_ring_upload_and_download_round_trips_canonical_rows() {
+    if !device_present("Hadamard Int8 ring upload/download") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let capacity = 6usize;
+    let kv_heads = 2usize;
+    let kv_words = kv_heads * HEAD_DIM;
+    let seed = crate::family::kv_format::KvTransformMeta::INKLING_DH128.layer_seed(3);
+    let cache_bytes = capacity * RelativeKvFormat::Int8.row_bytes(kv_heads);
+    let arena = upload_filled(&ctx, 0xaa, cache_bytes);
+    let rows: Vec<Vec<f32>> = (0..capacity).map(|i| pattern(kv_words, 1200 + i)).collect();
+    let splits = [(4usize, 2usize), (0usize, 4usize)];
+    let mut scratch = Vec::new();
+    RelativeKvFormat::Int8
+        .upload_ring_plane_transformed(
+            &stream,
+            &arena,
+            0,
+            capacity,
+            kv_heads,
+            splits,
+            rows.iter().map(Vec::as_slice),
+            false,
+            &mut scratch,
+            Some(seed),
+        )
+        .unwrap();
+    let got = RelativeKvFormat::Int8
+        .download_ring_plane_transformed(
+            &stream,
+            &arena,
+            0,
+            capacity,
+            kv_heads,
+            splits,
+            capacity,
+            Some(seed),
+        )
+        .unwrap();
+    for (idx, row) in rows.iter().enumerate() {
+        let mut rotated = row.clone();
+        transform_128_row_in_place(&mut rotated, Some(seed), true);
+        let (mut codes, mut scales) = (Vec::new(), Vec::new());
+        RelativeKvFormat::encode_int8_row_split(&rotated, &mut codes, &mut scales);
+        let mut expected = RelativeKvFormat::decode_int8_row_split(&codes, &scales);
+        transform_128_row_in_place(&mut expected, Some(seed), false);
+        assert_eq!(got[idx], expected, "transformed row {idx} parity");
+        let max_err = got[idx]
+            .iter()
+            .zip(row)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 0.05,
+            "transformed int8 error too large: {max_err}"
+        );
+    }
+}
+
+#[test]
+fn hadamard_f32_and_f16_orthogonal_invariance_across_decode_split_and_tiles() {
+    if !device_present("Hadamard F32/F16 orthogonal invariance") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let seed = crate::family::kv_format::KvTransformMeta::INKLING_DH128.layer_seed(7);
+
+    // 1. Exact F32 + F16 decode, split-K decode (incl. group=8 H=4 where head0 % group != 0),
+    //    and prefill snapshot_tile + snapshot_commit across multiple seeds & GQA geometries.
+    for (query_heads, kv_heads, capacity, first, count, splits) in [
+        (24usize, 8usize, 83usize, 50usize, 18usize, 0usize),
+        (16usize, 2usize, 192usize, 150usize, 70usize, 4usize),
+        (12usize, 4usize, 160usize, 140usize, 40usize, 3usize),
+    ] {
+        let shape = RelativeAttentionShape {
+            query_heads,
+            kv_heads,
+            relative_dims: 16,
+            relative_extent: 48,
+            capacity,
+        };
+        let q_w = query_heads * HEAD_DIM;
+        let kv_w = kv_heads * HEAD_DIM;
+        let total = first + count;
+        let table = pattern(
+            shape.relative_dims * shape.relative_extent,
+            211 + query_heads,
+        );
+        let keys: Vec<Vec<f32>> = (0..total).map(|p| pattern(kv_w, 300 + p * 3)).collect();
+        let values: Vec<Vec<f32>> = (0..total).map(|p| pattern(kv_w, 301 + p * 3)).collect();
+        let q_all = pattern(count * q_w, 401 + kv_heads);
+        let rel_all = pattern(count * query_heads * shape.relative_dims, 402 + kv_heads);
+        let sinks_all = pattern(count * query_heads, 403);
+        let gates_all = pattern(count * q_w, 404);
+        let table_b = upload_f32(&ctx, &table);
+
+        for (fmt, tol) in [
+            (RelativeKvFormat::F32, 2e-4f32),
+            (RelativeKvFormat::F16, 4e-3f32),
+        ] {
+            let row_bytes = fmt.row_bytes(kv_heads);
+            let cache_bytes = capacity * row_bytes;
+            let mut init_k = vec![0u8; cache_bytes];
+            let mut init_v = vec![0u8; cache_bytes];
+            for p in 0..first {
+                write_ring_slot(fmt, &mut init_k, capacity, kv_heads, p % capacity, &keys[p]);
+                write_ring_slot(
+                    fmt,
+                    &mut init_v,
+                    capacity,
+                    kv_heads,
+                    p % capacity,
+                    &values[p],
+                );
+            }
+            let k_ring_plain = ctx.upload(&init_k).unwrap();
+            let v_ring_plain = ctx.upload(&init_v).unwrap();
+
+            // Pre-transform pre-tile history into Hadamard ring using host reference.
+            let k_ring_rot = upload_filled(&ctx, 0, cache_bytes);
+            let v_ring_rot = upload_filled(&ctx, 0, cache_bytes);
+            let mut scratch = Vec::new();
+            let pre_rows = first.min(capacity);
+            let pre_start = first - pre_rows;
+            let wraps = [
+                (
+                    pre_start % capacity,
+                    pre_rows.min(capacity - (pre_start % capacity)),
+                ),
+                (
+                    0,
+                    pre_rows.saturating_sub(capacity - (pre_start % capacity)),
+                ),
+            ];
+            fmt.upload_ring_plane_transformed(
+                &stream,
+                &k_ring_rot,
+                0,
+                capacity,
+                kv_heads,
+                wraps,
+                keys[pre_start..first].iter().map(Vec::as_slice),
+                false,
+                &mut scratch,
+                Some(seed),
+            )
+            .unwrap();
+            fmt.upload_ring_plane_transformed(
+                &stream,
+                &v_ring_rot,
+                0,
+                capacity,
+                kv_heads,
+                wraps,
+                values[pre_start..first].iter().map(Vec::as_slice),
+                false,
+                &mut scratch,
+                Some(seed),
+            )
+            .unwrap();
+
+            let q_b = upload_f32(&ctx, &q_all);
+            let k_b = upload_f32(&ctx, &keys[first..total].concat());
+            let v_b = upload_f32(&ctx, &values[first..total].concat());
+            let rel_b = upload_f32(&ctx, &rel_all);
+            let sink_b = upload_f32(&ctx, &sinks_all);
+            let gate_b = upload_f32(&ctx, &gates_all);
+            let pos_b = ctx
+                .upload(
+                    &(first..total)
+                        .flat_map(|p| (p as i32).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+
+            let out_plain = upload_filled(&ctx, 0, count * q_w * 4);
+            let out_rot = upload_filled(&ctx, 0, count * q_w * 4);
+            let st_plain = upload_filled(&ctx, 0, count * 4);
+            let st_rot = upload_filled(&ctx, 0, count * 4);
+            let tile = RelativeAttentionTile {
+                first,
+                count,
+                input_stride: 0,
+                query_stride: 0,
+                side_stride: 0,
+            };
+            for (kc, vc, out, st, hs) in [
+                (&k_ring_plain, &v_ring_plain, &out_plain, &st_plain, None),
+                (&k_ring_rot, &v_ring_rot, &out_rot, &st_rot, Some(seed)),
+            ] {
+                ctx.relative_attention_tile(
+                    &stream,
+                    RelativeAttentionCall {
+                        shape,
+                        kv_format: fmt,
+                        hadamard_sign_seed: hs,
+                        q: whole(&q_b),
+                        k: whole(&k_b),
+                        v: whole(&v_b),
+                        relative: whole(&rel_b),
+                        table: whole(&table_b),
+                        sinks: whole(&sink_b),
+                        gates: whole(&gate_b),
+                        k_cache: whole(kc),
+                        v_cache: whole(vc),
+                        out: whole(out),
+                        pos: whole(&pos_b),
+                        status: whole(st),
+                    },
+                    tile,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert!(read_bytes(&ctx, &st_rot, count * 4).iter().all(|&b| b == 0));
+            let gp = floats(&read_bytes(&ctx, &out_plain, count * q_w * 4));
+            let gr = floats(&read_bytes(&ctx, &out_rot, count * q_w * 4));
+            let worst_tile = gp
+                .iter()
+                .zip(&gr)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            // `relative_attention_split_mma` casts F32 Q/K/V to FP16 for Tensor Core MMA,
+            // matching `snapshot_tile_fast_path_matches_reference_across_gqa_and_formats` (`3e-3`).
+            let tile_tol = if fmt == RelativeKvFormat::F32 {
+                3e-3f32
+            } else {
+                tol
+            };
+            assert!(
+                worst_tile <= tile_tol,
+                "tile orthogonal invariance {fmt:?} (qh={query_heads}, kvh={kv_heads}): {worst_tile} > {tile_tol}"
+            );
+
+            // Check decode + split-K decode at last position (`pos = total - 1`) against FP64 reference!
+            let pos = total - 1;
+            let tail = pos - first;
+            let k_cur = upload_f32(&ctx, &keys[pos]);
+            let v_cur = upload_f32(&ctx, &values[pos]);
+            let pos1 = ctx.upload(&(pos as i32).to_le_bytes()).unwrap();
+            let q1 = upload_f32(&ctx, &q_all[tail * q_w..][..q_w]);
+            let r1 = upload_f32(
+                &ctx,
+                &rel_all[tail * query_heads * shape.relative_dims..]
+                    [..query_heads * shape.relative_dims],
+            );
+            let s1 = upload_f32(&ctx, &sinks_all[tail * query_heads..][..query_heads]);
+            let g1 = upload_f32(&ctx, &gates_all[tail * q_w..][..q_w]);
+            let out_dec = upload_filled(&ctx, 0, q_w * 4);
+            let st_dec = upload_filled(&ctx, 0, 4);
+            // Notice tile above already committed rows up to `pos`, so upload ring up to `pos - 1` cleanly:
+            let hist_n = pos.min(capacity - 1);
+            let hist_start = pos - hist_n;
+            let first_len = hist_n.min(capacity - (hist_start % capacity));
+            let hwraps = [(hist_start % capacity, first_len), (0, hist_n - first_len)];
+            let kr_dec = upload_filled(&ctx, 0, cache_bytes);
+            let vr_dec = upload_filled(&ctx, 0, cache_bytes);
+            fmt.upload_ring_plane_transformed(
+                &stream,
+                &kr_dec,
+                0,
+                capacity,
+                kv_heads,
+                hwraps,
+                keys[hist_start..pos].iter().map(Vec::as_slice),
+                false,
+                &mut scratch,
+                Some(seed),
+            )
+            .unwrap();
+            fmt.upload_ring_plane_transformed(
+                &stream,
+                &vr_dec,
+                0,
+                capacity,
+                kv_heads,
+                hwraps,
+                values[hist_start..pos].iter().map(Vec::as_slice),
+                false,
+                &mut scratch,
+                Some(seed),
+            )
+            .unwrap();
+
+            let dec_call = RelativeAttentionCall {
+                shape,
+                kv_format: fmt,
+                hadamard_sign_seed: Some(seed),
+                q: whole(&q1),
+                k: whole(&k_cur),
+                v: whole(&v_cur),
+                relative: whole(&r1),
+                table: whole(&table_b),
+                sinks: whole(&s1),
+                gates: whole(&g1),
+                k_cache: whole(&kr_dec),
+                v_cache: whole(&vr_dec),
+                out: whole(&out_dec),
+                pos: whole(&pos1),
+                status: whole(&st_dec),
+            };
+            if splits >= 2 {
+                let scratch_b = ctx
+                    .allocate(split_scratch_bytes(query_heads, splits).unwrap())
+                    .unwrap();
+                ctx.relative_attention_split(&stream, dec_call, whole(&scratch_b), splits)
+                    .unwrap();
+            } else {
+                ctx.relative_attention(&stream, dec_call).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(read_bytes(&ctx, &st_dec, 4), [0; 4]);
+            let got_dec = floats(&read_bytes(&ctx, &out_dec, q_w * 4));
+            let want_dec = reference_shape(
+                shape,
+                (
+                    &q_all[tail * q_w..][..q_w],
+                    &rel_all[tail * query_heads * shape.relative_dims..]
+                        [..query_heads * shape.relative_dims],
+                    &sinks_all[tail * query_heads..][..query_heads],
+                    &gates_all[tail * q_w..][..q_w],
+                ),
+                (&keys, &values),
+                &table,
+                pos,
+            );
+            let worst_dec = got_dec
+                .iter()
+                .zip(&want_dec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst_dec <= tol,
+                "decode orthogonal invariance {fmt:?} (splits={splits}, qh={query_heads}, kvh={kv_heads}): {worst_dec} > {tol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hadamard_int8_mma_split_decode_and_outliers_beat_plain_int8() {
+    if !device_present("Hadamard Int8 MMA split decode and outlier reduction") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let seed = crate::family::kv_format::KvTransformMeta::INKLING_DH128.layer_seed(11);
+    let shape = RelativeAttentionShape {
+        query_heads: 16,
+        kv_heads: 2,
+        relative_dims: 16,
+        relative_extent: 48,
+        capacity: 192,
+    };
+    let (total, q_w, kv_w, splits) = (240usize, 16 * HEAD_DIM, 2 * HEAD_DIM, 4usize);
+    let table = pattern(shape.relative_dims * shape.relative_extent, 501);
+    let q = pattern(q_w, 502);
+    let rel = pattern(shape.query_heads * shape.relative_dims, 503);
+    let sinks = vec![-2.0f32; shape.query_heads];
+    let gates = vec![1.5f32; q_w];
+
+    // Construct adversarial channel outliers (mag +/- 48 on dim 0) + signal 0.15 elsewhere:
+    let mut keys: Vec<Vec<f32>> = (0..total)
+        .map(|p| {
+            pattern(kv_w, 600 + p)
+                .into_iter()
+                .map(|x| x * 0.15)
+                .collect()
+        })
+        .collect();
+    let mut values: Vec<Vec<f32>> = (0..total)
+        .map(|p| {
+            pattern(kv_w, 900 + p)
+                .into_iter()
+                .map(|x| x * 0.15)
+                .collect()
+        })
+        .collect();
+    for p in 0..total {
+        for h in 0..shape.kv_heads {
+            keys[p][h * HEAD_DIM] = if p % 2 == 0 { 48.0 } else { -48.0 };
+            values[p][h * HEAD_DIM + 3] = if p % 3 == 0 { 48.0 } else { -48.0 };
+        }
+    }
+    let pos = total - 1;
+    let exact = reference_shape(
+        shape,
+        (&q, &rel, &sinks, &gates),
+        (&keys, &values),
+        &table,
+        pos,
+    );
+
+    let cache_bytes = shape.capacity * RelativeKvFormat::Int8.row_bytes(shape.kv_heads);
+    let hist_n = pos.min(shape.capacity - 1);
+    let hist_start = pos - hist_n;
+    let mut scratch = Vec::new();
+    let first_len = hist_n.min(shape.capacity - (hist_start % shape.capacity));
+    let hwraps = [
+        (hist_start % shape.capacity, first_len),
+        (0, hist_n - first_len),
+    ];
+
+    let mut run_split = |hs: Option<u64>| -> f32 {
+        let kr = upload_filled(&ctx, 0, cache_bytes);
+        let vr = upload_filled(&ctx, 0, cache_bytes);
+        RelativeKvFormat::Int8
+            .upload_ring_plane_transformed(
+                &stream,
+                &kr,
+                0,
+                shape.capacity,
+                shape.kv_heads,
+                hwraps,
+                keys[hist_start..pos].iter().map(Vec::as_slice),
+                false,
+                &mut scratch,
+                hs,
+            )
+            .unwrap();
+        RelativeKvFormat::Int8
+            .upload_ring_plane_transformed(
+                &stream,
+                &vr,
+                0,
+                shape.capacity,
+                shape.kv_heads,
+                hwraps,
+                values[hist_start..pos].iter().map(Vec::as_slice),
+                false,
+                &mut scratch,
+                hs,
+            )
+            .unwrap();
+        let out = upload_filled(&ctx, 0, q_w * 4);
+        let st = upload_filled(&ctx, 0, 4);
+        let scratch_b = ctx
+            .allocate(split_scratch_bytes(shape.query_heads, splits).unwrap())
+            .unwrap();
+        let qb = upload_f32(&ctx, &q);
+        let kb = upload_f32(&ctx, &keys[pos]);
+        let vb = upload_f32(&ctx, &values[pos]);
+        let rb = upload_f32(&ctx, &rel);
+        let tb = upload_f32(&ctx, &table);
+        let sb = upload_f32(&ctx, &sinks);
+        let gb = upload_f32(&ctx, &gates);
+        let pb = ctx.upload(&(pos as i32).to_le_bytes()).unwrap();
+        ctx.relative_attention_split(
+            &stream,
+            RelativeAttentionCall {
+                shape,
+                kv_format: RelativeKvFormat::Int8,
+                hadamard_sign_seed: hs,
+                q: whole(&qb),
+                k: whole(&kb),
+                v: whole(&vb),
+                relative: whole(&rb),
+                table: whole(&tb),
+                sinks: whole(&sb),
+                gates: whole(&gb),
+                k_cache: whole(&kr),
+                v_cache: whole(&vr),
+                out: whole(&out),
+                pos: whole(&pb),
+                status: whole(&st),
+            },
+            whole(&scratch_b),
+            splits,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(read_bytes(&ctx, &st, 4), [0; 4]);
+        let got = floats(&read_bytes(&ctx, &out, q_w * 4));
+        let l1: f32 = got
+            .iter()
+            .zip(&exact)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / q_w as f32;
+        l1
+    };
+
+    let err_plain = run_split(None);
+    let err_hadamard = run_split(Some(seed));
+    assert!(
+        err_hadamard < err_plain * 0.5,
+        "expected Hadamard Int8 to slash outlier error by >2x: plain={err_plain:.6}, hadamard={err_hadamard:.6}"
+    );
 }

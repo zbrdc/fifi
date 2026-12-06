@@ -13,7 +13,8 @@
 
 use crate::EngError;
 #[cfg(test)]
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::KvRowShape;
+use crate::family::kv_format::{KvFormat, KvTransformMeta};
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, require_apart, require_fit,
 };
@@ -58,7 +59,6 @@ impl RelativeKvFormat {
         kv_heads * self.head_bytes()
     }
 
-    #[cfg(test)]
     pub(crate) const fn kv_format(self) -> KvFormat {
         match self {
             Self::F32 => KvFormat::F32,
@@ -206,7 +206,8 @@ impl RelativeKvFormat {
     }
 
     /// Downloads `rows` rows of one K or V ring plane (`capacity` slots) at `base` across up to
-    /// two contiguous ring spans `splits` and decodes them into F32 rows.
+    /// two contiguous ring spans `splits` and decodes them into canonical F32 rows.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn download_ring_plane(
         self,
@@ -218,7 +219,26 @@ impl RelativeKvFormat {
         splits: [(usize, usize); 2],
         rows: usize,
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        if self == Self::Int8 {
+        self.download_ring_plane_transformed(
+            stream, arena, base, capacity, kv_heads, splits, rows, None,
+        )
+    }
+
+    /// Variant of [`Self::download_ring_plane`] that applies inverse `D_l * H_128` after
+    /// dequantization when `hadamard_sign_seed` is present so host snapshots keep canonical rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_ring_plane_transformed(
+        self,
+        stream: &DeviceStream,
+        arena: &DeviceBuffer,
+        base: usize,
+        capacity: usize,
+        kv_heads: usize,
+        splits: [(usize, usize); 2],
+        rows: usize,
+        hadamard_sign_seed: Option<u64>,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let mut out = if self == Self::Int8 {
             let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
             let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
             let scales_base = base + capacity * codes_row;
@@ -242,11 +262,11 @@ impl RelativeKvFormat {
                     read_s += slen;
                 }
             }
-            Ok(codes
+            codes
                 .chunks_exact(codes_row)
                 .zip(scales.chunks_exact(scales_row))
                 .map(|(c, s)| Self::decode_int8_row_split(c, s))
-                .collect())
+                .collect::<Vec<_>>()
         } else {
             let row_bytes = self.row_bytes(kv_heads);
             let mut bytes = vec![0u8; rows * row_bytes];
@@ -261,15 +281,22 @@ impl RelativeKvFormat {
                     read += count * row_bytes;
                 }
             }
-            Ok(bytes
+            bytes
                 .chunks_exact(row_bytes)
                 .map(|row| self.decode_row(row))
-                .collect())
+                .collect::<Vec<_>>()
+        };
+        if hadamard_sign_seed.is_some() {
+            for row in &mut out {
+                transform_128_row_in_place(row, hadamard_sign_seed, false);
+            }
         }
+        Ok(out)
     }
 
     /// Encodes and uploads F32 rows into one K or V ring plane (`capacity` slots) at `base` across
     /// up to two contiguous ring spans `splits`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_ring_plane<'a>(
         self,
@@ -283,6 +310,26 @@ impl RelativeKvFormat {
         rewind: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<(), EngError> {
+        self.upload_ring_plane_transformed(
+            stream, arena, base, capacity, kv_heads, splits, rows, rewind, scratch, None,
+        )
+    }
+
+    /// Variant of [`Self::upload_ring_plane`] applying forward `H_128 * D_l` before quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_ring_plane_transformed<'a>(
+        self,
+        stream: &DeviceStream,
+        arena: &DeviceBuffer,
+        base: usize,
+        capacity: usize,
+        kv_heads: usize,
+        splits: [(usize, usize); 2],
+        rows: impl ExactSizeIterator<Item = &'a [f32]>,
+        rewind: bool,
+        scratch: &mut Vec<u8>,
+        hadamard_sign_seed: Option<u64>,
+    ) -> Result<(), EngError> {
         let row_words = kv_heads * HEAD_DIM;
         let write_slice = |offset: usize, slice: &[u8]| -> Result<(), EngError> {
             if rewind {
@@ -292,6 +339,22 @@ impl RelativeKvFormat {
             }
         };
         scratch.clear();
+        let mut rotated = Vec::new();
+        let mut encode_into = |row: &[f32], scratch: &mut Vec<u8>, scales: &mut Vec<u8>| {
+            let src = if hadamard_sign_seed.is_some() {
+                rotated.clear();
+                rotated.extend_from_slice(row);
+                transform_128_row_in_place(&mut rotated, hadamard_sign_seed, true);
+                rotated.as_slice()
+            } else {
+                row
+            };
+            if self == Self::Int8 {
+                Self::encode_int8_row_split(src, scratch, scales);
+            } else {
+                self.encode_row(src, scratch);
+            }
+        };
         if self == Self::Int8 {
             let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
             let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
@@ -303,7 +366,7 @@ impl RelativeKvFormat {
                         "invalid host row for CUDA relative attention restore".into(),
                     ));
                 }
-                Self::encode_int8_row_split(row, scratch, &mut scales);
+                encode_into(row, scratch, &mut scales);
             }
             let (mut read_c, mut read_s) = (0, 0);
             for (at, count) in splits {
@@ -321,13 +384,14 @@ impl RelativeKvFormat {
             }
         } else {
             let row_bytes = self.row_bytes(kv_heads);
+            let mut unused = Vec::new();
             for row in rows {
                 if row.len() != row_words {
                     return Err(EngError::BadRequest(
                         "invalid host row for CUDA relative attention restore".into(),
                     ));
                 }
-                self.encode_row(row, scratch);
+                encode_into(row, scratch, &mut unused);
             }
             let mut read = 0;
             for (at, count) in splits {
@@ -482,9 +546,117 @@ impl RelativeAttentionTile {
     }
 }
 
+pub(crate) const KV_DTYPE_ENV: &str = "FIFI_INKLING_CUDA_KV_DTYPE";
+pub(crate) const INKLING_KV_HADAMARD_ENV: &str = "FIFI_INKLING_KV_HADAMARD";
+
+pub(crate) fn kv_dtype_override() -> Result<Option<RelativeKvFormat>, EngError> {
+    let Some(raw) = std::env::var_os(KV_DTYPE_ENV) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| EngError::BadRequest(format!("{KV_DTYPE_ENV} must be valid UTF-8")))?;
+    RelativeKvFormat::parse_override(text).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "{KV_DTYPE_ENV} must be auto, f32, f16 or q8 (got {text:?})"
+        ))
+    })
+}
+
+pub(crate) fn admit_inkling_kv_hadamard(
+    tx: KvTransformMeta,
+    kv_format: RelativeKvFormat,
+) -> Result<(), EngError> {
+    if tx.is_none() {
+        return Ok(());
+    }
+    let fmt = kv_format.kv_format();
+    tx.validate_for_formats(fmt, Some(fmt), HEAD_DIM as u64)?;
+    if tx != KvTransformMeta::INKLING_DH128 || kv_format != RelativeKvFormat::Int8 {
+        return Err(EngError::BadRequest(format!(
+            "{INKLING_KV_HADAMARD_ENV}={} requires Int8 KV (got {})",
+            tx.tag(),
+            kv_format.name()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns ordered candidate [`RelativeKvFormat`] values for admission given resolved
+/// [`KvTransformMeta`]. Rejects incompatible explicit `(dtype, transform)` pairs fail-closed.
+pub(crate) fn inkling_kv_candidates(
+    tx: KvTransformMeta,
+) -> Result<Vec<RelativeKvFormat>, EngError> {
+    let requested = kv_dtype_override()?;
+    if tx.uses_hadamard() {
+        if let Some(fmt) = requested {
+            admit_inkling_kv_hadamard(tx, fmt)?;
+        }
+        return Ok(vec![RelativeKvFormat::Int8]);
+    }
+    Ok(match requested {
+        Some(fmt) => vec![fmt],
+        None => vec![
+            RelativeKvFormat::F32,
+            RelativeKvFormat::F16,
+            RelativeKvFormat::Int8,
+        ],
+    })
+}
+
+#[inline]
+fn rademacher_sign(seed: u64, idx: usize) -> f32 {
+    if seed == 0 || seed == u64::MAX {
+        return 1.0;
+    }
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64.wrapping_mul((idx as u64) + 1));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    if (z & 1) != 0 { -1.0 } else { 1.0 }
+}
+
+/// Host reference for `D_l * H_128`, matching `resident/hadamard_fwht.cuh`.
+pub(crate) fn transform_128_row_in_place(row: &mut [f32], sign_seed: Option<u64>, forward: bool) {
+    let Some(seed) = sign_seed else {
+        return;
+    };
+    if seed == u64::MAX {
+        return;
+    }
+    debug_assert_eq!(row.len() % HEAD_DIM, 0);
+    const NORM: f32 = 0.088_388_346;
+    for head in row.as_chunks_mut::<HEAD_DIM>().0 {
+        if forward {
+            for (i, x) in head.iter_mut().enumerate() {
+                *x *= rademacher_sign(seed, i);
+            }
+        }
+        let mut stride = 1;
+        while stride < HEAD_DIM {
+            for base in (0..HEAD_DIM).step_by(stride * 2) {
+                for j in 0..stride {
+                    let a = head[base + j];
+                    let b = head[base + j + stride];
+                    head[base + j] = a + b;
+                    head[base + j + stride] = a - b;
+                }
+            }
+            stride <<= 1;
+        }
+        for (i, x) in head.iter_mut().enumerate() {
+            *x *= NORM;
+            if !forward {
+                *x *= rademacher_sign(seed, i);
+            }
+        }
+    }
+}
+
 pub(crate) struct RelativeAttentionCall<'a> {
     pub(crate) shape: RelativeAttentionShape,
     pub(crate) kv_format: RelativeKvFormat,
+    pub(crate) hadamard_sign_seed: Option<u64>,
     pub(crate) q: DeviceRange<'a>,
     pub(crate) k: DeviceRange<'a>,
     pub(crate) v: DeviceRange<'a>,
@@ -701,6 +873,7 @@ impl CudaContext {
             ranges: raw_ranges,
             shape: call.shape,
             kv_format: call.kv_format,
+            hadamard_sign_seed: call.hadamard_sign_seed,
             tile,
         };
         if let Some((scratch, splits)) = split {
