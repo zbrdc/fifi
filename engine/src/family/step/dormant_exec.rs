@@ -4624,7 +4624,7 @@ mod tests {
             admitted.rows, rows,
             "the admitted rows are the requested rows"
         );
-        // The boundary, not a tautology (`CLOSURE-CHECK-CORRECTIVE.md`, O5), and priced from the
+        // The boundary, not a tautology (the closure review's finding O5), and priced from the
         // charge the planner actually makes. `plan_step_rows_for_free` funds a row against
         // `free - (keep_free + dormant_fixed + session_reserve + indexer_room)`, so the budget that
         // exactly funds `rows` rows is `keep + step_indexer_fixed_bytes + rate * rows`: one byte
