@@ -26,7 +26,7 @@ use super::residency_staging::reclaim_model_file_page_cache;
 use super::residency_staging::{
     ActiveStageJob, PageCacheResidency, PredictiveStageReceipt, VictimPageCacheReceipt,
     WorkerIoReceipt, apply_victim_page_cache_policy, predictive_stage_enabled,
-    probe_model_page_cache, probe_worker_io_and_rss,
+    probe_model_page_cache, probe_worker_io_and_rss, round2,
 };
 use super::supervisor::WorkerView;
 
@@ -327,10 +327,34 @@ struct ResidencyInner {
     slots: Vec<ManagedSlot>,
     use_seq: u64,
     switch_seq: u64,
+    switching_target: Option<String>,
     wasted_stage_jobs: u64,
     wasted_stage_bytes: u64,
     wasted_stage_physical_read_bytes: u64,
     switches: VecDeque<SwitchReceipt>,
+}
+
+struct SwitchTargetGuard<'a> {
+    inner: &'a Mutex<ResidencyInner>,
+}
+
+impl Drop for SwitchTargetGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.lock().unwrap_or_else(poison).switching_target = None;
+    }
+}
+
+struct VictimDrainOutcome {
+    from_engine: Option<String>,
+    wait_inflight_ms: f64,
+    drain_and_unload_ms: f64,
+    vram_verify_ms: f64,
+    vram_before_unload_mib: Option<u64>,
+    vram_after_unload_mib: Option<u64>,
+    vram_released_mib: Option<i64>,
+    vram_within_baseline: Option<bool>,
+    drain_outcome: Option<DrainOutcomeRecord>,
+    victim_page_cache: Option<VictimPageCacheReceipt>,
 }
 
 /// Active RAII lease on a resident worker. Keeps `inflight > 0` until the forwarded HTTP
@@ -450,6 +474,7 @@ impl ResidencyManager {
                 slots,
                 use_seq: 0,
                 switch_seq: 0,
+                switching_target: None,
                 wasted_stage_jobs: 0,
                 wasted_stage_bytes: 0,
                 wasted_stage_physical_read_bytes: 0,
@@ -484,6 +509,9 @@ impl ResidencyManager {
         }
         let target_dir = {
             let inner = self.inner.lock().unwrap_or_else(poison);
+            if inner.switching_target.as_deref() == Some(target_id) {
+                return false;
+            }
             let Some(slot) = inner.slots.iter().find(|s| s.spec.id == target_id) else {
                 return false;
             };
@@ -503,37 +531,42 @@ impl ResidencyManager {
             active.take()
         };
         if let Some(prev_job) = prev {
-            let discarded_target = prev_job.target_id().to_string();
-            let discarded = prev_job.cancel_and_join();
-            self.record_wasted_stage(&discarded_target, &discarded, "superseded_by_new_hint");
+            self.cancel_stage_job(prev_job, "superseded_by_new_hint");
         }
         let job = ActiveStageJob::start(target_id.to_string(), target_dir, "in_process_prewarmed");
         let still_eligible = {
             let inner = self.inner.lock().unwrap_or_else(poison);
-            inner
-                .slots
-                .iter()
-                .find(|s| s.spec.id == target_id)
-                .is_some_and(|slot| {
-                    !matches!(slot.phase, SlotPhase::Resident(_) | SlotPhase::Loading)
-                })
+            inner.switching_target.as_deref() != Some(target_id)
+                && inner
+                    .slots
+                    .iter()
+                    .find(|s| s.spec.id == target_id)
+                    .is_some_and(|slot| {
+                        !matches!(slot.phase, SlotPhase::Resident(_) | SlotPhase::Loading)
+                    })
         };
         if !still_eligible {
-            let discarded = job.cancel_and_join();
-            self.record_wasted_stage(
-                target_id,
-                &discarded,
-                "target_became_active_during_stage_start",
-            );
+            self.cancel_stage_job(job, "target_became_active_during_stage_start");
             return false;
         }
         let displaced = self.active_stage.lock().unwrap_or_else(poison).replace(job);
         if let Some(prev_job) = displaced {
-            let discarded_target = prev_job.target_id().to_string();
-            let discarded = prev_job.cancel_and_join();
-            self.record_wasted_stage(&discarded_target, &discarded, "superseded_by_new_hint");
+            self.cancel_stage_job(prev_job, "superseded_by_new_hint");
         }
         true
+    }
+
+    fn cancel_stage_job(&self, job: ActiveStageJob, reason: &'static str) {
+        let discarded_target = job.target_id().to_string();
+        let discarded = job.cancel_and_join();
+        self.record_wasted_stage(&discarded_target, &discarded, reason);
+    }
+
+    async fn cancel_stage_job_async(&self, job: ActiveStageJob, reason: &'static str) {
+        let discarded_target = job.target_id().to_string();
+        if let Ok(discarded) = tokio::task::spawn_blocking(move || job.cancel_and_join()).await {
+            self.record_wasted_stage(&discarded_target, &discarded, reason);
+        }
     }
 
     fn record_wasted_stage(
@@ -542,6 +575,9 @@ impl ResidencyManager {
         receipt: &PredictiveStageReceipt,
         reason: &'static str,
     ) {
+        if receipt.skip_reason.is_some() {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(poison);
         inner.wasted_stage_jobs = inner.wasted_stage_jobs.saturating_add(1);
         inner.wasted_stage_bytes = inner
@@ -561,9 +597,7 @@ impl ResidencyManager {
     pub(crate) fn cancel_predictive_stage(&self) {
         let job = self.active_stage.lock().unwrap_or_else(poison).take();
         if let Some(job) = job {
-            let discarded_target = job.target_id().to_string();
-            let discarded = job.cancel_and_join();
-            self.record_wasted_stage(&discarded_target, &discarded, "cancelled_before_use");
+            self.cancel_stage_job(job, "cancelled_before_use");
         }
     }
 
@@ -795,7 +829,7 @@ impl ResidencyManager {
         if let Some(failure) = in_cooldown {
             return Err(failure);
         }
-        // 1. Resolve target model directory and identify any resident victim(s) to unload.
+        // 1. Resolve target model directory, mark active switch target, and identify victim(s).
         let (target_model_dir, victim) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             let Some(target_dir) = inner
@@ -806,6 +840,7 @@ impl ResidencyManager {
             else {
                 return Err(format!("unknown managed engine {target_id}"));
             };
+            inner.switching_target = Some(target_id.to_string());
             let victim_idx = inner
                 .slots
                 .iter()
@@ -824,6 +859,7 @@ impl ResidencyManager {
             });
             (target_dir, victim)
         };
+        let _switching_guard = SwitchTargetGuard { inner: &self.inner };
 
         let probe_before_dir = target_model_dir.clone();
         let target_page_cache_before =
@@ -838,16 +874,8 @@ impl ResidencyManager {
         let mut stage_job: Option<ActiveStageJob> = match taken_stage {
             Some(job) if job.target_id() == target_id => Some(job),
             Some(other) => {
-                let discarded_target = other.target_id().to_string();
-                if let Ok(discarded) =
-                    tokio::task::spawn_blocking(move || other.cancel_and_join()).await
-                {
-                    self.record_wasted_stage(
-                        &discarded_target,
-                        &discarded,
-                        "switch_requested_different_model",
-                    );
-                }
+                self.cancel_stage_job_async(other, "switch_requested_different_model")
+                    .await;
                 None
             }
             None => None,
@@ -869,185 +897,35 @@ impl ResidencyManager {
         }
         let overlap_began = Instant::now();
 
-        let mut from_engine = None;
-        let mut wait_inflight_ms = 0.0;
-        let mut drain_and_unload_ms = 0.0;
-        let mut vram_verify_ms = 0.0;
-        let mut vram_before_unload_mib = None;
-        let mut vram_after_unload_mib = None;
-        let mut vram_released_mib = None;
-        let mut vram_within_baseline = None;
-        let mut drain_outcome = None;
-        let mut victim_page_cache = None;
-
-        if let Some((victim_id, victim_model_dir, victim_worker)) = victim {
-            from_engine = Some(victim_id.clone());
-            // Wait for any in-flight proxied requests to finish before stopping the victim.
-            let wait_began = Instant::now();
-            let inflight_budget =
-                Duration::from_secs((self.policy.drain_timeout_secs / 2).clamp(1, 30));
-            let wait_deadline = wait_began + inflight_budget;
-            loop {
-                let remaining = {
-                    let inner = self.inner.lock().unwrap_or_else(poison);
-                    inner
-                        .slots
-                        .iter()
-                        .find(|s| s.spec.id == victim_id)
-                        .map_or(0, |s| s.inflight)
-                };
-                if remaining == 0 {
-                    break;
-                }
-                let Some(left) = wait_deadline.checked_duration_since(Instant::now()) else {
-                    eprintln!(
-                        "residency: victim {victim_id} still had {remaining} in-flight request(s) after {:.1}s; proceeding with graceful drain",
-                        wait_began.elapsed().as_secs_f64()
-                    );
-                    break;
-                };
-                let _ = tokio::time::timeout(left, self.inflight_zero.notified()).await;
-            }
-            wait_inflight_ms = wait_began.elapsed().as_secs_f64() * 1000.0;
-
-            let probe = Arc::clone(&self.vram_probe);
-            vram_before_unload_mib =
-                tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
-                    .await
-                    .ok()
-                    .flatten();
-
-            let drain_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
-            let drain_began = Instant::now();
-            let outcome = match tokio::task::spawn_blocking(move || {
-                victim_worker.graceful_stop(drain_timeout)
-            })
+        let VictimDrainOutcome {
+            from_engine,
+            wait_inflight_ms,
+            drain_and_unload_ms,
+            vram_verify_ms,
+            vram_before_unload_mib,
+            vram_after_unload_mib,
+            vram_released_mib,
+            vram_within_baseline,
+            drain_outcome,
+            victim_page_cache,
+        } = match self
+            .drain_victim_phase(
+                target_id,
+                &target_model_dir,
+                target_page_cache_before.as_ref(),
+                victim,
+            )
             .await
-            {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    if let Some(job) = stage_job.take() {
-                        let discarded_target = job.target_id().to_string();
-                        if let Ok(discarded) =
-                            tokio::task::spawn_blocking(move || job.cancel_and_join()).await
-                        {
-                            self.record_wasted_stage(
-                                &discarded_target,
-                                &discarded,
-                                "victim_drain_failed",
-                            );
-                        }
-                    }
-                    return Err(format!("victim {victim_id} drain task failed: {err}"));
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(job) = stage_job.take() {
+                    self.cancel_stage_job_async(job, "victim_drain_failed")
+                        .await;
                 }
-            };
-            drain_and_unload_ms = drain_began.elapsed().as_secs_f64() * 1000.0;
-
-            // Retain clean immutable victim page cache whenever host and cgroup headroom fit the
-            // incoming model (and always retain when reloading the same model after a crash);
-            // reclaim via `POSIX_FADV_DONTNEED` only under measured pressure.
-            if victim_id == target_id || victim_model_dir == target_model_dir {
-                let bytes = target_page_cache_before
-                    .as_ref()
-                    .map_or(0, |pc| pc.total_bytes);
-                victim_page_cache = Some(VictimPageCacheReceipt {
-                    action: "retained",
-                    reason: "same_model_reload",
-                    advisory_only: true,
-                    cgroup_bounded: false,
-                    files_advised: 0,
-                    victim_weight_bytes: bytes,
-                    target_weight_bytes: bytes,
-                    host_spare_bytes: None,
-                    cgroup_payload_room_bytes: None,
-                });
-            } else {
-                let dir = victim_model_dir.clone();
-                let incoming_dir = target_model_dir.clone();
-                let target_resident = target_page_cache_before
-                    .as_ref()
-                    .and_then(|pc| pc.resident_bytes);
-                let id_for_log = victim_id.clone();
-                if let Ok(pc_receipt) = tokio::task::spawn_blocking(move || {
-                    let receipt =
-                        apply_victim_page_cache_policy(&dir, &incoming_dir, target_resident);
-                    if receipt.action == "reclaimed" && receipt.files_advised > 0 {
-                        eprintln!(
-                            "residency: reclaimed page cache for unloaded {id_for_log} ({} weight file(s), reason={})",
-                            receipt.files_advised, receipt.reason
-                        );
-                    } else if receipt.victim_weight_bytes > 0 {
-                        eprintln!(
-                            "residency: retained warm page cache for unloaded {id_for_log} (reason={}, host_spare={:?}, cgroup_room={:?})",
-                            receipt.reason,
-                            receipt.host_spare_bytes,
-                            receipt.cgroup_payload_room_bytes
-                        );
-                    }
-                    receipt
-                })
-                .await
-                {
-                    victim_page_cache = Some(pc_receipt);
-                }
+                return Err(err);
             }
-
-            if outcome.forced_kill || (outcome.observed && !outcome.complete) {
-                eprintln!(
-                    "residency: WARNING victim {victim_id} incomplete drain: complete={} unwritten={} timed_out={} forced_kill={} exit_code={:?}",
-                    outcome.complete,
-                    outcome.unwritten,
-                    outcome.timed_out,
-                    outcome.forced_kill,
-                    outcome.exit_code
-                );
-            }
-            drain_outcome = Some(outcome);
-
-            // Verify GPU VRAM returned to baseline before launching the next model.
-            let verify_began = Instant::now();
-            let baseline = self.vram_baseline_mib;
-            let tolerance = self.policy.vram_tolerance_mib;
-            let probe = Arc::clone(&self.vram_probe);
-            let (after_mib, within) = tokio::task::spawn_blocking(move || {
-                let deadline = Instant::now() + VRAM_SETTLE_TIMEOUT;
-                let mut last = probe().map(|r| r.used_mib);
-                while let (Some(used), Some(base)) = (last, baseline) {
-                    if used <= base.saturating_add(tolerance) {
-                        return (Some(used), Some(true));
-                    }
-                    if Instant::now() >= deadline {
-                        return (Some(used), Some(false));
-                    }
-                    std::thread::sleep(VRAM_SETTLE_POLL);
-                    last = probe().map(|r| r.used_mib);
-                }
-                let within = match (last, baseline) {
-                    (Some(used), Some(base)) => Some(used <= base.saturating_add(tolerance)),
-                    _ => None,
-                };
-                (last, within)
-            })
-            .await
-            .unwrap_or((None, None));
-            vram_verify_ms = verify_began.elapsed().as_secs_f64() * 1000.0;
-            vram_after_unload_mib = after_mib;
-            vram_within_baseline = within;
-            if let (Some(before), Some(after)) = (vram_before_unload_mib, vram_after_unload_mib) {
-                vram_released_mib = Some(before as i64 - after as i64);
-            }
-            if within == Some(false) {
-                eprintln!(
-                    "residency: WARNING VRAM after unloading {victim_id} is {:?} MiB (baseline {:?} MiB + tolerance {} MiB)",
-                    vram_after_unload_mib, baseline, tolerance
-                );
-            }
-
-            let mut inner = self.inner.lock().unwrap_or_else(poison);
-            if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == victim_id) {
-                slot.phase = SlotPhase::Dormant;
-            }
-        }
+        };
 
         let overlapped_with_drain_ms = if from_engine.is_some() {
             overlap_began.elapsed().as_secs_f64() * 1000.0
@@ -1079,20 +957,21 @@ impl ResidencyManager {
         let binary = self.binary.clone();
         let seq = self.spawn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let load_timeout = Duration::from_secs(self.policy.load_timeout_secs);
-        let spawned = tokio::task::spawn_blocking(move || {
+        let spawn_result = tokio::task::spawn_blocking(move || {
             spawn_and_wait_ready(&spec, binary, seq, load_timeout)
         })
-        .await
-        .map_err(|e| format!("target {target_id} spawn task failed: {e}"))?;
-
-        let (worker, worker_io, load_profile) = match spawned {
-            Ok((worker, worker_io, load_profile)) => (Arc::new(worker), worker_io, load_profile),
-            Err(error) => {
-                let mut inner = self.inner.lock().unwrap_or_else(poison);
-                if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
-                    slot.phase = SlotPhase::Failed(error.clone());
-                    slot.failed_at = Some(Instant::now());
-                }
+        .await;
+        let (worker, worker_io, load_profile) = match spawn_result {
+            Ok(Ok((worker, worker_io, load_profile))) => {
+                (Arc::new(worker), worker_io, load_profile)
+            }
+            Ok(Err(error)) => {
+                self.finish_failed_load(target_id, &error, predictive_stage.as_ref());
+                return Err(error);
+            }
+            Err(join_err) => {
+                let error = format!("target {target_id} spawn task failed: {join_err}");
+                self.finish_failed_load(target_id, &error, predictive_stage.as_ref());
                 return Err(error);
             }
         };
@@ -1172,6 +1051,193 @@ impl ResidencyManager {
         Ok(lease)
     }
 
+    async fn drain_victim_phase(
+        &self,
+        target_id: &str,
+        target_model_dir: &Path,
+        target_page_cache_before: Option<&PageCacheResidency>,
+        victim: Option<(String, PathBuf, Arc<LiveWorker>)>,
+    ) -> Result<VictimDrainOutcome, String> {
+        let mut out = VictimDrainOutcome {
+            from_engine: None,
+            wait_inflight_ms: 0.0,
+            drain_and_unload_ms: 0.0,
+            vram_verify_ms: 0.0,
+            vram_before_unload_mib: None,
+            vram_after_unload_mib: None,
+            vram_released_mib: None,
+            vram_within_baseline: None,
+            drain_outcome: None,
+            victim_page_cache: None,
+        };
+        let Some((victim_id, victim_model_dir, victim_worker)) = victim else {
+            return Ok(out);
+        };
+        out.from_engine = Some(victim_id.clone());
+
+        let wait_began = Instant::now();
+        let inflight_budget =
+            Duration::from_secs((self.policy.drain_timeout_secs / 2).clamp(1, 30));
+        let wait_deadline = wait_began + inflight_budget;
+        loop {
+            let remaining = {
+                let inner = self.inner.lock().unwrap_or_else(poison);
+                inner
+                    .slots
+                    .iter()
+                    .find(|s| s.spec.id == victim_id)
+                    .map_or(0, |s| s.inflight)
+            };
+            if remaining == 0 {
+                break;
+            }
+            let Some(left) = wait_deadline.checked_duration_since(Instant::now()) else {
+                eprintln!(
+                    "residency: victim {victim_id} still had {remaining} in-flight request(s) after {:.1}s; proceeding with graceful drain",
+                    wait_began.elapsed().as_secs_f64()
+                );
+                break;
+            };
+            let _ = tokio::time::timeout(left, self.inflight_zero.notified()).await;
+        }
+        out.wait_inflight_ms = wait_began.elapsed().as_secs_f64() * 1000.0;
+
+        let probe = Arc::clone(&self.vram_probe);
+        out.vram_before_unload_mib =
+            tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
+                .await
+                .ok()
+                .flatten();
+
+        let drain_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
+        let drain_began = Instant::now();
+        let outcome =
+            tokio::task::spawn_blocking(move || victim_worker.graceful_stop(drain_timeout))
+                .await
+                .map_err(|err| format!("victim {victim_id} drain task failed: {err}"))?;
+        out.drain_and_unload_ms = drain_began.elapsed().as_secs_f64() * 1000.0;
+
+        if victim_id == target_id || victim_model_dir == target_model_dir {
+            let bytes = target_page_cache_before.map_or(0, |pc| pc.total_bytes);
+            out.victim_page_cache = Some(VictimPageCacheReceipt {
+                action: "retained",
+                reason: "same_model_reload",
+                advisory_only: true,
+                cgroup_bounded: false,
+                files_advised: 0,
+                victim_weight_bytes: bytes,
+                target_weight_bytes: bytes,
+                host_spare_bytes: None,
+                cgroup_payload_room_bytes: None,
+            });
+        } else {
+            let dir = victim_model_dir;
+            let incoming_dir = target_model_dir.to_path_buf();
+            let target_resident = target_page_cache_before.and_then(|pc| pc.resident_bytes);
+            let id_for_log = victim_id.clone();
+            if let Ok(pc_receipt) = tokio::task::spawn_blocking(move || {
+                let receipt =
+                    apply_victim_page_cache_policy(&dir, &incoming_dir, target_resident);
+                if receipt.action == "reclaimed" {
+                    if receipt.files_advised > 0 {
+                        eprintln!(
+                            "residency: reclaimed page cache for unloaded {id_for_log} ({} weight file(s), reason={})",
+                            receipt.files_advised, receipt.reason
+                        );
+                    } else {
+                        eprintln!(
+                            "residency: requested page-cache reclaim for unloaded {id_for_log} with 0 files advised (reason={})",
+                            receipt.reason
+                        );
+                    }
+                } else if receipt.victim_weight_bytes > 0 {
+                    eprintln!(
+                        "residency: retained warm page cache for unloaded {id_for_log} (reason={}, host_spare={:?}, cgroup_room={:?})",
+                        receipt.reason, receipt.host_spare_bytes, receipt.cgroup_payload_room_bytes
+                    );
+                }
+                receipt
+            })
+            .await
+            {
+                out.victim_page_cache = Some(pc_receipt);
+            }
+        }
+
+        if outcome.forced_kill || (outcome.observed && !outcome.complete) {
+            eprintln!(
+                "residency: WARNING victim {victim_id} incomplete drain: complete={} unwritten={} timed_out={} forced_kill={} exit_code={:?}",
+                outcome.complete,
+                outcome.unwritten,
+                outcome.timed_out,
+                outcome.forced_kill,
+                outcome.exit_code
+            );
+        }
+        out.drain_outcome = Some(outcome);
+
+        let verify_began = Instant::now();
+        let baseline = self.vram_baseline_mib;
+        let tolerance = self.policy.vram_tolerance_mib;
+        let probe = Arc::clone(&self.vram_probe);
+        let (after_mib, within) = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + VRAM_SETTLE_TIMEOUT;
+            let mut last = probe().map(|r| r.used_mib);
+            while let (Some(used), Some(base)) = (last, baseline) {
+                if used <= base.saturating_add(tolerance) {
+                    return (Some(used), Some(true));
+                }
+                if Instant::now() >= deadline {
+                    return (Some(used), Some(false));
+                }
+                std::thread::sleep(VRAM_SETTLE_POLL);
+                last = probe().map(|r| r.used_mib);
+            }
+            let within = match (last, baseline) {
+                (Some(used), Some(base)) => Some(used <= base.saturating_add(tolerance)),
+                _ => None,
+            };
+            (last, within)
+        })
+        .await
+        .unwrap_or((None, None));
+        out.vram_verify_ms = verify_began.elapsed().as_secs_f64() * 1000.0;
+        out.vram_after_unload_mib = after_mib;
+        out.vram_within_baseline = within;
+        if let (Some(before), Some(after)) = (out.vram_before_unload_mib, out.vram_after_unload_mib)
+        {
+            out.vram_released_mib = Some(before as i64 - after as i64);
+        }
+        if within == Some(false) {
+            eprintln!(
+                "residency: WARNING VRAM after unloading {victim_id} is {:?} MiB (baseline {:?} MiB + tolerance {} MiB)",
+                out.vram_after_unload_mib, baseline, tolerance
+            );
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(poison);
+        if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == victim_id) {
+            slot.phase = SlotPhase::Dormant;
+        }
+        Ok(out)
+    }
+
+    fn finish_failed_load(
+        &self,
+        target_id: &str,
+        error: &str,
+        predictive_stage: Option<&PredictiveStageReceipt>,
+    ) {
+        if let Some(stage) = predictive_stage {
+            self.record_wasted_stage(target_id, stage, "target_spawn_failed");
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(poison);
+        if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
+            slot.phase = SlotPhase::Failed(error.to_string());
+            slot.failed_at = Some(Instant::now());
+        }
+    }
+
     /// Gracefully drains and stops every resident worker synchronously on coordinator shutdown.
     pub(crate) fn stop_all(&self) {
         self.cancel_predictive_stage();
@@ -1207,10 +1273,6 @@ impl Drop for ResidencyManager {
     fn drop(&mut self) {
         self.cancel_predictive_stage();
     }
-}
-
-fn round2(ms: f64) -> f64 {
-    (ms * 100.0).round() / 100.0
 }
 
 fn poison<T>(error: PoisonError<T>) -> T {
@@ -2498,8 +2560,62 @@ httpd.serve_forever()
         assert!(enabled_mgr.start_predictive_stage("beta"));
         std::thread::sleep(Duration::from_millis(25));
         enabled_mgr.stop_all();
-        let (_, after_stop) = enabled_mgr.snapshot();
-        assert_eq!(after_stop.wasted_stage_jobs, 1);
+        // Skipped jobs with no warming executed never inflate wasted_stage_jobs; real
+        // unskipped discarded work increments jobs, bytes, and physical reads accurately.
+        let before_skipped = after_stop.wasted_stage_jobs;
+        enabled_mgr.record_wasted_stage(
+            "beta",
+            &PredictiveStageReceipt {
+                enabled: true,
+                advisory_only: true,
+                mode: "skipped_already_warm",
+                target_weight_bytes: 4096,
+                bytes_warmed: 0,
+                files_touched: 0,
+                elapsed_ms: 0.0,
+                overlapped_with_drain_ms: 0.0,
+                aborted_pressure: false,
+                canceled_for_load: false,
+                physical_storage_read_bytes: None,
+                skip_reason: Some("already_warm"),
+            },
+            "skipped_noop",
+        );
+        enabled_mgr.record_wasted_stage(
+            "beta",
+            &PredictiveStageReceipt {
+                enabled: true,
+                advisory_only: true,
+                mode: "in_process_prewarmed",
+                target_weight_bytes: 4096,
+                bytes_warmed: 4096,
+                files_touched: 1,
+                elapsed_ms: 1.0,
+                overlapped_with_drain_ms: 0.0,
+                aborted_pressure: false,
+                canceled_for_load: true,
+                physical_storage_read_bytes: Some(2048),
+                skip_reason: None,
+            },
+            "synthetic_discard",
+        );
+        let (_, final_summary) = enabled_mgr.snapshot();
+        assert_eq!(final_summary.wasted_stage_jobs, before_skipped + 1);
+        assert!(final_summary.wasted_stage_bytes >= 4096);
+        assert!(final_summary.wasted_stage_physical_read_bytes >= 2048);
+
+        // Proactive staging must also refuse a target whose switch is currently active.
+        enabled_mgr
+            .inner
+            .lock()
+            .unwrap_or_else(poison)
+            .switching_target = Some("alpha".to_string());
+        assert!(!enabled_mgr.start_predictive_stage("alpha"));
+        enabled_mgr
+            .inner
+            .lock()
+            .unwrap_or_else(poison)
+            .switching_target = None;
     }
 
     #[test]

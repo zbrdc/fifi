@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::family::mem::{HOST_MARGIN_BYTES, HostFacts};
+use crate::family::mem::{HOST_MARGIN_BYTES, HostFacts, Provenance};
 
 /// Chunk size read per loop iteration during advisory warming (keeps transient buffer RSS <= 4 MiB).
 const STAGE_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -47,9 +47,31 @@ pub(crate) fn parse_switch_word(raw: &str) -> Option<bool> {
     }
 }
 
-/// Operator override from `FIFI_RESIDENCY_PREDICTIVE_STAGE`, or `None` when unset/unrecognized.
+/// Evaluates an optional raw env value for `FIFI_RESIDENCY_PREDICTIVE_STAGE` against
+/// `qualified_default`, failing closed on malformed or non-UTF-8 rollback values.
+pub(crate) fn resolve_predictive_stage_os(
+    env_value: Option<&std::ffi::OsStr>,
+    qualified_default: bool,
+) -> bool {
+    let Some(raw) = env_value else {
+        return qualified_default;
+    };
+    if raw
+        .to_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("yes"))
+    {
+        return true;
+    }
+    crate::env_switch::eval_rollback_default_on("FIFI_RESIDENCY_PREDICTIVE_STAGE", Some(raw)).0
+}
+
+/// Operator override from `FIFI_RESIDENCY_PREDICTIVE_STAGE`, or `None` when unset.
+///
+/// Any explicitly set malformed or non-UTF-8 value resolves to `Some(false)` (fail-closed)
+/// so future default-on promotion can never remain stuck enabled on a mistyped rollback.
 pub(crate) fn predictive_stage_env_override() -> Option<bool> {
-    parse_switch_word(&std::env::var("FIFI_RESIDENCY_PREDICTIVE_STAGE").ok()?)
+    let raw = std::env::var_os("FIFI_RESIDENCY_PREDICTIVE_STAGE")?;
+    Some(resolve_predictive_stage_os(Some(&raw), false))
 }
 
 /// Qualified default for predictive staging: off until qualified on real checkpoint switches.
@@ -64,7 +86,8 @@ pub(crate) fn resolve_predictive_stage(env_override: Option<bool>) -> bool {
 
 /// Effective runtime state of `FIFI_RESIDENCY_PREDICTIVE_STAGE`.
 pub(crate) fn predictive_stage_enabled() -> bool {
-    resolve_predictive_stage(predictive_stage_env_override())
+    let raw = std::env::var_os("FIFI_RESIDENCY_PREDICTIVE_STAGE");
+    resolve_predictive_stage_os(raw.as_deref(), predictive_stage_qualified_default())
 }
 
 /// Advisory OS page-cache residency snapshot for a model's immutable local weight files.
@@ -345,9 +368,9 @@ pub(crate) fn probe_worker_io_and_rss(_pid: u32) -> Option<WorkerIoReceipt> {
 
 #[cfg(target_os = "linux")]
 fn thread_physical_read_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/thread-self/io")
-        .or_else(|_| std::fs::read_to_string("/proc/self/io"))
-        .ok()?;
+    // Strictly read thread-local I/O counters so coordinator or sibling threads never pollute
+    // staging telemetry if per-thread accounting is unavailable.
+    let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
     parse_proc_io(&text).1
 }
 
@@ -425,12 +448,16 @@ pub(crate) fn apply_victim_page_cache_policy(
     };
     let cgroup_room = host.cgroup_payload_room();
     let host_spare = host.payload_spare();
-    let disposition = decide_victim_page_cache(VictimPageCacheInput {
-        victim_weight_bytes,
-        target_weight_bytes: target_uncached_bytes,
-        cgroup_payload_room: cgroup_room,
-        host_spare,
-    });
+    let disposition = if matches!(host.provenance(), Provenance::Bare(_)) {
+        PageCacheDisposition::Reclaim("unverified_cgroup_provenance")
+    } else {
+        decide_victim_page_cache(VictimPageCacheInput {
+            victim_weight_bytes,
+            target_weight_bytes: target_uncached_bytes,
+            cgroup_payload_room: cgroup_room,
+            host_spare,
+        })
+    };
     match disposition {
         PageCacheDisposition::Retain(reason) => VictimPageCacheReceipt {
             action: "retained",
@@ -572,28 +599,21 @@ impl ActiveStageJob {
             already_resident_bytes = probe.resident_bytes.unwrap_or(0);
         }
         let uncached_bytes = target_weight_bytes.saturating_sub(already_resident_bytes);
-        match HostFacts::read("residency predictive stage", "residency") {
-            Ok(host) => {
-                if let Err(reason) = admit_predictive_staging(
-                    uncached_bytes,
-                    host.cgroup_payload_room(),
-                    host.payload_spare(),
-                    HOST_MARGIN_BYTES,
-                ) {
-                    return Self::skipped(target_id, target_weight_bytes, reason);
-                }
-            }
-            Err(_) => {
-                return Self::skipped(target_id, target_weight_bytes, "host_facts_unavailable");
-            }
+        if let Err(reason) = admit_host_predictive_staging(uncached_bytes) {
+            return Self::skipped(target_id, target_weight_bytes, reason);
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
-        let thread_name = format!("residency-stage-{target_id}");
+        let safe_id: String = target_id
+            .chars()
+            .map(|c| if c == '\0' { '_' } else { c })
+            .take(48)
+            .collect();
+        let thread_name = format!("residency-stage-{safe_id}");
         let spawned = std::thread::Builder::new()
             .name(thread_name)
-            .spawn(move || warm_files_advisory(files, target_weight_bytes, cancel_worker));
+            .spawn(move || warm_files_advisory(files, uncached_bytes, cancel_worker));
         match spawned {
             Ok(handle) => Self {
                 target_id,
@@ -646,9 +666,20 @@ impl ActiveStageJob {
     }
 
     /// Signals cancellation, joins the background warmer thread cleanly, and builds its receipt.
-    pub(crate) fn finish_for_load(
+    pub(crate) fn finish_for_load(self, overlapped_with_drain_ms: f64) -> PredictiveStageReceipt {
+        self.finalize(overlapped_with_drain_ms, false)
+    }
+
+    /// Cancels and joins the warmer on shutdown or target replacement, returning its receipt so
+    /// wasted speculative staging bytes and physical reads are accounted explicitly.
+    pub(crate) fn cancel_and_join(self) -> PredictiveStageReceipt {
+        self.finalize(0.0, true)
+    }
+
+    fn finalize(
         mut self,
         overlapped_with_drain_ms: f64,
+        force_canceled: bool,
     ) -> PredictiveStageReceipt {
         if let Some(receipt) = self.immediate_receipt.take() {
             return receipt;
@@ -676,42 +707,7 @@ impl ActiveStageJob {
             elapsed_ms: round2(outcome.elapsed_ms),
             overlapped_with_drain_ms: round2(overlapped_with_drain_ms),
             aborted_pressure: outcome.aborted_pressure,
-            canceled_for_load: outcome.canceled_for_load,
-            physical_storage_read_bytes: outcome.physical_storage_read_bytes,
-            skip_reason: None,
-        }
-    }
-
-    /// Cancels and joins the warmer on shutdown or target replacement, returning its receipt so
-    /// wasted speculative staging bytes and physical reads are accounted explicitly.
-    pub(crate) fn cancel_and_join(mut self) -> PredictiveStageReceipt {
-        if let Some(receipt) = self.immediate_receipt.take() {
-            return receipt;
-        }
-        self.cancel.store(true, Ordering::Release);
-        let outcome = self
-            .handle
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_else(|| StageThreadOutcome {
-                bytes_warmed: 0,
-                files_touched: 0,
-                elapsed_ms: self.started_at.elapsed().as_secs_f64() * 1000.0,
-                aborted_pressure: false,
-                canceled_for_load: true,
-                physical_storage_read_bytes: None,
-            });
-        PredictiveStageReceipt {
-            enabled: true,
-            advisory_only: true,
-            mode: self.mode,
-            target_weight_bytes: self.target_weight_bytes,
-            bytes_warmed: outcome.bytes_warmed,
-            files_touched: outcome.files_touched,
-            elapsed_ms: round2(outcome.elapsed_ms),
-            overlapped_with_drain_ms: 0.0,
-            aborted_pressure: outcome.aborted_pressure,
-            canceled_for_load: true,
+            canceled_for_load: force_canceled || outcome.canceled_for_load,
             physical_storage_read_bytes: outcome.physical_storage_read_bytes,
             skip_reason: None,
         }
@@ -727,34 +723,38 @@ impl Drop for ActiveStageJob {
     }
 }
 
+fn admit_host_predictive_staging(remaining_bytes: u64) -> Result<(), &'static str> {
+    let host = HostFacts::read("residency predictive stage", "residency")
+        .map_err(|_| "host_facts_unavailable")?;
+    if matches!(host.provenance(), Provenance::Bare(_)) {
+        return Err("unverified_cgroup_provenance");
+    }
+    admit_predictive_staging(
+        remaining_bytes,
+        host.cgroup_payload_room(),
+        host.payload_spare(),
+        HOST_MARGIN_BYTES,
+    )
+}
+
 fn warm_files_advisory(
     files: Vec<(PathBuf, u64)>,
-    total_bytes: u64,
+    uncached_target_bytes: u64,
     cancel: Arc<AtomicBool>,
 ) -> StageThreadOutcome {
     warm_files_with_pressure_check(
         files,
-        total_bytes,
+        uncached_target_bytes,
         cancel,
         STAGE_READ_CHUNK_BYTES,
         STAGE_PRESSURE_RECHECK_BYTES,
-        |remaining| {
-            HostFacts::read("residency predictive stage", "residency").is_ok_and(|host| {
-                admit_predictive_staging(
-                    remaining,
-                    host.cgroup_payload_room(),
-                    host.payload_spare(),
-                    HOST_MARGIN_BYTES,
-                )
-                .is_ok()
-            })
-        },
+        |remaining| admit_host_predictive_staging(remaining).is_ok(),
     )
 }
 
 fn warm_files_with_pressure_check(
     files: Vec<(PathBuf, u64)>,
-    total_bytes: u64,
+    uncached_target_bytes: u64,
     cancel: Arc<AtomicBool>,
     chunk_bytes: usize,
     pressure_recheck_bytes: u64,
@@ -827,7 +827,7 @@ fn warm_files_with_pressure_check(
 
                     if since_check >= pressure_recheck_bytes {
                         since_check = 0;
-                        let remaining = total_bytes.saturating_sub(bytes_warmed);
+                        let remaining = uncached_target_bytes.saturating_sub(bytes_warmed);
                         if !pressure_ok_fn(remaining) {
                             aborted_pressure = true;
                             break 'outer;
@@ -859,7 +859,7 @@ fn warm_files_with_pressure_check(
     }
 }
 
-fn round2(val: f64) -> f64 {
+pub(super) fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
@@ -883,6 +883,65 @@ mod tests {
         assert_eq!(parse_switch_word("no"), Some(false));
         assert_eq!(parse_switch_word(""), None);
         assert_eq!(parse_switch_word("maybe"), None);
+
+        // Future default-on rollback safety: non-UTF-8 and malformed set values fail closed.
+        assert!(resolve_predictive_stage_os(None, true));
+        assert!(!resolve_predictive_stage_os(None, false));
+        assert!(resolve_predictive_stage_os(
+            Some(std::ffi::OsStr::new("yes")),
+            false
+        ));
+        assert!(!resolve_predictive_stage_os(
+            Some(std::ffi::OsStr::new("maybe")),
+            true
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(!resolve_predictive_stage_os(
+                Some(std::ffi::OsStr::from_bytes(b"\xff")),
+                true
+            ));
+        }
+
+        // Exercise real process environment resolution (`unset`, `=1`, `=0`) via isolated child.
+        if std::env::var_os("FIFI_TEST_PREDICTIVE_STAGE_CHILD").is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let run_child = |val: Option<&str>, expect_enabled: bool| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("server::residency_staging::tests::predictive_stage_switch_child_probe")
+                .env("FIFI_TEST_PREDICTIVE_STAGE_CHILD", "1")
+                .env(
+                    "FIFI_TEST_PREDICTIVE_STAGE_EXPECT",
+                    if expect_enabled { "1" } else { "0" },
+                );
+            match val {
+                Some(v) => cmd.env("FIFI_RESIDENCY_PREDICTIVE_STAGE", v),
+                None => cmd.env_remove("FIFI_RESIDENCY_PREDICTIVE_STAGE"),
+            };
+            let out = cmd.output().expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child probe failed for {val:?}: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_child(None, false);
+        run_child(Some("1"), true);
+        run_child(Some("0"), false);
+        run_child(Some("invalid"), false);
+    }
+
+    #[test]
+    fn predictive_stage_switch_child_probe() {
+        let Some(expect) = std::env::var_os("FIFI_TEST_PREDICTIVE_STAGE_EXPECT") else {
+            return;
+        };
+        assert_eq!(predictive_stage_enabled(), expect == "1");
     }
 
     #[test]
@@ -1058,6 +1117,7 @@ mod tests {
                 || receipt.skip_reason == Some("cgroup_room_insufficient")
                 || receipt.skip_reason == Some("host_spare_below_margin")
                 || receipt.skip_reason == Some("host_spare_insufficient_for_target")
+                || receipt.skip_reason == Some("unverified_cgroup_provenance")
                 || (!cfg!(target_os = "linux")
                     && receipt.skip_reason == Some("host_facts_unavailable")),
             "{receipt:?}"
@@ -1151,6 +1211,20 @@ mod tests {
         assert!(!outcome.canceled_for_load);
         assert!(checks >= 2);
         assert!(outcome.bytes_warmed < len);
+
+        // Partially warm checkpoint (`uncached_target_bytes = 32 KiB < 64 KiB file_len`)
+        // checks against remaining uncached bytes rather than full checkpoint size.
+        let uncached_half = len / 2;
+        let partial = warm_files_with_pressure_check(
+            vec![(dir.path().join("big.gguf"), len)],
+            uncached_half,
+            Arc::new(AtomicBool::new(false)),
+            8 * 1024,
+            16 * 1024,
+            |remaining| remaining <= uncached_half,
+        );
+        assert!(!partial.aborted_pressure, "{partial:?}");
+        assert_eq!(partial.bytes_warmed, len);
     }
 
     #[test]
@@ -1182,7 +1256,12 @@ mod tests {
         assert!(receipt.advisory_only);
         assert_eq!(receipt.victim_weight_bytes, 4096);
         assert_eq!(receipt.target_weight_bytes, 8192);
-        assert_eq!(receipt.action, "retained");
-        assert_eq!(receipt.files_advised, 0);
+        assert!(
+            receipt.action == "retained" || receipt.reason == "unverified_cgroup_provenance",
+            "{receipt:?}"
+        );
+        if receipt.action == "retained" {
+            assert_eq!(receipt.files_advised, 0);
+        }
     }
 }
