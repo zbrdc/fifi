@@ -28,8 +28,8 @@ use crate::family::qwen::qwen36::{
 };
 use crate::family::qwen::sensenova;
 use crate::server::config::{
-    Config, EngineConfig, RAON1_FAMILY, StartupError, check_sensenova_tokenizer_path,
-    default_tokenizer_dir,
+    Config, EngineConfig, MINICPM5_FAMILY, RAON1_FAMILY, StartupError,
+    check_sensenova_tokenizer_path, default_tokenizer_dir,
 };
 
 /// Families detected from `config.json` model types. GGUF-only families are
@@ -55,7 +55,7 @@ pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
     uses_qwen36_options(family)
         || matches!(
             family,
-            RAON1_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
+            RAON1_FAMILY | MINICPM5_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
         )
 }
 
@@ -732,7 +732,10 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             model: None,
             context_limit: matches!(
                 family,
-                RAON1_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
+                RAON1_FAMILY
+                    | MINICPM5_FAMILY
+                    | sensenova::FAMILY
+                    | crate::family::inkling2::FAMILY
             )
             .then_some(args.context_limit)
             .flatten(),

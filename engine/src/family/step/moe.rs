@@ -57,13 +57,6 @@ pub(crate) enum SigmoidRule {
     Device,
     /// Scores rounded as the Rust host rounds them, ties like `total_cmp`; a weight is `scale`
     /// times its score over the greater of the kept sum and `floor`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed only by MiniCPM5's recipe, which no served profile runs yet, and by its tests"
-        )
-    )]
     Host { floor: f32, scale: f32 },
 }
 

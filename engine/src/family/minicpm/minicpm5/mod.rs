@@ -5,7 +5,8 @@
 //! key. There is no skip mode. This is the CPU host path: it builds the full
 //! 418-tensor inventory of the published Q4_K_M file and reads tensors back as host
 //! F32. On a native CUDA build the loader also opens the file's step in the shared
-//! stepper ([`MiniCPM5Model::device_step`]); no serving path is written yet.
+//! stepper ([`MiniCPM5Model::device_step`]), served by `serve.rs` through the shared
+//! `SerialDecode` executor.
 //!
 //! The stack: 28 pre-norm layers with gated grouped-query attention (a fused
 //! `q_gate_proj` that the converter splits into `attn_q` and `attn_gate`; the
@@ -247,13 +248,6 @@ impl MiniCPM5Model {
     /// the chunks and reads every chunk's status word, the stepper keeps the prefix state, and
     /// the embedding rows come from `token_embd.weight` as read.
     #[cfg(feature = "native-cuda")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the serving starter that calls it is the next slice"
-        )
-    )]
     pub(crate) fn device_step(
         &self,
         ctx: std::rc::Rc<CudaContext>,
@@ -466,5 +460,8 @@ mod recipe;
 pub mod reference;
 #[cfg(feature = "native-cuda")]
 mod step;
+#[cfg(feature = "native-cuda")]
+pub(crate) use step::CHUNK;
+pub(crate) mod serve;
 #[cfg(test)]
 mod tests;

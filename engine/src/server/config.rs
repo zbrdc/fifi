@@ -34,7 +34,7 @@ impl std::fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// The family names that this build recognizes, including staged backends.
-pub(crate) const FAMILIES: [&str; 13] = [
+pub(crate) const FAMILIES: [&str; 14] = [
     FAKE_FAMILY,
     FLASH_FAMILY,
     Q36_FAMILY,
@@ -48,6 +48,7 @@ pub(crate) const FAMILIES: [&str; 13] = [
     RAON1_FAMILY,
     INKLING2_FAMILY,
     MELLUM_FAMILY,
+    MINICPM5_FAMILY,
 ];
 
 const FAKE_FAMILY: &str = super::fake::FAMILY;
@@ -57,6 +58,10 @@ pub(crate) use crate::family::raon::raon1::serve::FAMILY as RAON1_FAMILY;
 
 pub(crate) const RAON1_ARCHITECTURE: &str = "raon1";
 
+/// The serving family and GGUF architecture of the MiniCPM5 lineage.
+pub(crate) use crate::family::minicpm::minicpm5::serve::FAMILY as MINICPM5_FAMILY;
+pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5::ARCHITECTURE;
+
 /// The families that a GGUF `general.architecture` identifies, so a model path that holds only
 /// the weights file starts with no `config.json` and no `--family`. One line per architecture: a
 /// family adds its line once a start from a bare GGUF file serves a chat. The architectures that
@@ -65,6 +70,7 @@ pub(crate) const GGUF_ARCHITECTURE_FAMILIES: &[(&str, &str)] = &[
     ("qwen35moe", crate::family::qwen::qwen36::factory::FAMILY),
     ("gemma4", crate::family::gemma::gemma4::FAMILY),
     (RAON1_ARCHITECTURE, RAON1_FAMILY),
+    (MINICPM5_ARCHITECTURE, MINICPM5_FAMILY),
     ("flint", crate::family::flint::FAMILY),
 ];
 
@@ -383,6 +389,8 @@ impl EngineConfig {
             ))
         } else if self.family == RAON1_FAMILY {
             Some((self.kv_cache.as_ref(), "raon1"))
+        } else if self.family == MINICPM5_FAMILY {
+            Some((self.kv_cache.as_ref(), "minicpm5"))
         } else if self.family == INKLING2_FAMILY {
             Some((self.kv_cache.as_ref(), "inkling2"))
         } else if self.family == INKLING_FAMILY {
@@ -553,6 +561,7 @@ impl Config {
                 }
                 options.kv_cache = Some(cache);
             } else if engine.family == RAON1_FAMILY
+                || engine.family == MINICPM5_FAMILY
                 || engine.family == INKLING2_FAMILY
                 || engine.family == INKLING_FAMILY
             {
@@ -693,6 +702,7 @@ impl Config {
                         | INKLING_FAMILY
                         | INKLING2_FAMILY
                         | RAON1_FAMILY
+                        | MINICPM5_FAMILY
                         | SENSENOVA_FAMILY
                         | MELLUM_FAMILY
                 )

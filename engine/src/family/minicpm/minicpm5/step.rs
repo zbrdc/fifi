@@ -9,16 +9,6 @@
 //! Every chunk runs on the attention that reads its position from the step's device words and
 //! scores in f32, so a chunk takes at most [`CHUNK`] rows.
 
-// The loader's `MiniCPM5Model::device_step` reaches this step through the shared device step; the
-// serving starter that calls it is the next slice.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "reached by the family's loader; the serving starter is the next slice"
-    )
-)]
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -204,6 +194,7 @@ impl MiniCPM5Step {
     }
 
     /// Selects the f32 routes (`exact`) of every projection, or its quantized routes.
+    #[cfg(test)]
     pub(crate) fn set_exact(&self, exact: bool) {
         self.exact.set(exact);
     }
@@ -212,10 +203,12 @@ impl MiniCPM5Step {
     /// read, the mixer's context and output and the feed-forward's output after each branch,
     /// the residual once the mixer rows have landed in it and after the feed-forward's apply,
     /// under the host reference's stage names.
+    #[cfg(test)]
     pub(crate) fn trace_next(&self) {
         self.trace.replace(Some(Vec::new()));
     }
 
+    #[cfg(test)]
     pub(crate) fn take_trace(&self) -> Option<Trace> {
         self.trace.borrow_mut().take()
     }
@@ -339,6 +332,7 @@ impl MiniCPM5Step {
     }
 
     /// [`Self::head_row`], read back; a trace takes the normed row and the logits.
+    #[cfg(test)]
     pub(crate) fn logits_row(&self, row: usize) -> Result<Vec<f32>, EngError> {
         self.head_row(row)?;
         if self.tracing() {

@@ -331,6 +331,11 @@ impl<D> DeviceStepper<D> {
         &mut self.device
     }
 
+    /// The device underneath, for a caller that wraps its own stepper (the serial executor).
+    pub(crate) fn into_device(self) -> D {
+        self.device
+    }
+
     /// Swaps the stepper's logical position and failure latch with an inactive sequence part.
     pub(crate) fn swap_part_cursor(&mut self, fed: &mut usize, failed: &mut bool) {
         std::mem::swap(&mut self.pos, fed);

@@ -62,7 +62,6 @@ impl CudaContext {
     /// Quantize an arbitrary positive number of rows as ordered native-size launches.
     /// The whole input and output are checked for overlap before any launch, including
     /// cross-chunk overlap. The original single-launch interface keeps its native row limit.
-    #[cfg_attr(not(test), allow(dead_code, reason = "staged for GGUF routed decode"))]
     pub(crate) fn quantize_q8_1_rows(
         &self,
         stream: &DeviceStream,

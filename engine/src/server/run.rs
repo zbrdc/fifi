@@ -10,7 +10,9 @@
 
 use std::io::Write as _;
 
-use super::config::{Config, EngineConfig, RAON1_ARCHITECTURE, StartupError, config_path};
+use super::config::{
+    Config, EngineConfig, MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE, StartupError, config_path,
+};
 use super::fake;
 use super::router::router;
 use super::state::{AppState, EngineEntry};
@@ -19,6 +21,7 @@ use crate::EngError;
 use crate::family::flint;
 use crate::family::gemma::gemma4;
 use crate::family::inkling2_mini;
+use crate::family::minicpm::minicpm5;
 use crate::family::nemotron::nemotron35::factory as nemotron_factory;
 use crate::family::qwen::flash_next::factory;
 use crate::family::qwen::qwen36::factory as q36_factory;
@@ -1005,6 +1008,53 @@ fn start_raon1(
     })
 }
 
+/// The MiniCPM5 row. The weights are one GGUF file of architecture `minicpm5_moe`; the
+/// tokenizer bundle and the chat template come from the same file.
+fn start_minicpm5(
+    config: &EngineConfig,
+    prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
+    let files =
+        crate::family::gguf_select::of_architecture(&config.model_dir, MINICPM5_ARCHITECTURE)?;
+    if files.len() > 1 {
+        let others: Vec<String> = files[1..]
+            .iter()
+            .map(|file| file.path.display().to_string())
+            .collect();
+        eprintln!(
+            "engine {}: serving {}, the largest of {} minicpm5 files; name one file as model_dir \
+             to choose another ({})",
+            config.id,
+            files[0].path.display(),
+            files.len(),
+            others.join(", ")
+        );
+    }
+    let file = &files[0].path;
+    let bundle =
+        crate::tokenizer::gguf::bundle_from_gguf_for(file, crate::family::MINICPM5_PROTOCOL)?;
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(|opts| opts.checked().map_err(EngError::BadRequest))
+        .transpose()?;
+    let started = minicpm5::serve::start_minicpm5_engine(
+        file,
+        config.context_limit,
+        bundle,
+        kv_cache,
+        prefix_reuse,
+        ready_note,
+    )?;
+    Ok(StartedEngine {
+        engine: started.engine,
+        bundle: Arc::new(started.bundle),
+        context_limit: started.context_limit,
+        effective: Vec::new(),
+    })
+}
+
 fn start_inkling2(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -1084,6 +1134,7 @@ const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
     (gemma4::FAMILY, start_gemma4, false),
     (sensenova::FAMILY, start_sensenova, false),
     (raon1::serve::FAMILY, start_raon1, false),
+    (minicpm5::serve::FAMILY, start_minicpm5, false),
     (crate::family::inkling2::FAMILY, start_inkling2, false),
     (
         crate::family::step::metal_serve::MELLUM_FAMILY,

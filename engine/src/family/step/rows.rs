@@ -1561,7 +1561,9 @@ impl Device for Cuda {
             },
         )?;
         if q8_rows {
-            io.ctx.quantize_q8_1(
+            // A routed chunk joins `tokens * n_used` rows, which passes the single-launch row
+            // limit on a short tail; the row-splitting entry keeps the launch geometry valid.
+            io.ctx.quantize_q8_1_rows(
                 io.stream,
                 QuantizeCall {
                     x: act_f32.range(0, n * width * 4)?,
