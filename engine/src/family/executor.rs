@@ -231,6 +231,13 @@ pub(crate) trait ExecutorOps {
     }
     /// The committed tokens of the session.
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32];
+    /// The fed position and the pending token of one session, when this executor's session
+    /// exposes them: the token-position kind of the state contract. `None` is the report of a
+    /// session that keeps both inside its executor, and the caller records that kind as dropped
+    /// rather than guessing it.
+    fn state_positions(&self, _st: &Self::Session) -> Option<(usize, Option<u32>)> {
+        None
+    }
     fn reset(&mut self, st: &mut Self::Session) -> Result<()>;
     /// Resets a session for an admitted request before any prefix restore or prefill.
     /// A fresh request with a known generation limit may size its initial buffers here.
@@ -783,6 +790,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
         st.history()
+    }
+
+    fn state_positions(&self, st: &Self::Session) -> Option<(usize, Option<u32>)> {
+        Some((self.step.fed(), st.pending()))
     }
 
     fn reset(&mut self, st: &mut Self::Session) -> Result<()> {

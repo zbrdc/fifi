@@ -828,10 +828,42 @@ impl Sampler {
 
     /// The generator state: one word, so two samplers that drew the same number of times from
     /// the same seed report the same value. Tests of the verify window compare it with the state
-    /// a one-row run leaves, because a window that draws a row too many or too few moves it.
-    #[cfg(test)]
+    /// a one-row run leaves, because a window that draws a row too many or too few moves it. The
+    /// state contract names it outside `cfg(test)` through [`Self::state_digest`].
     pub(crate) fn rng_state(&self) -> u64 {
         self.rng.state
+    }
+
+    /// The digest that names this request's sampler and RNG state: the sampling parameters, the
+    /// seed and generator state, the generated-token counts the penalties read, and the logit
+    /// bias. The grammar controller is a `Sampler` field too, and the state contract names it as
+    /// its own kind through [`Self::grammar_state_digest`]. This is an identity for comparing two
+    /// samplers, not a serialized form: a continuation restores the sampler through its own
+    /// snapshot, never through this digest.
+    pub(crate) fn state_digest(&self) -> String {
+        crate::family::execution_identity::digest_of(
+            "fifi-sampler-v1",
+            &(
+                self.params.temperature.to_bits(),
+                self.params.top_p.to_bits(),
+                self.params.top_k,
+                self.params.presence_penalty.to_bits(),
+                self.params.frequency_penalty.to_bits(),
+                self.seed,
+                self.rng_state(),
+                &self.token_counts,
+                self.logit_bias
+                    .iter()
+                    .map(|&(token, bias)| (token, bias.to_bits()))
+                    .collect::<Vec<_>>(),
+            ),
+        )
+    }
+
+    /// The digest that names the active grammar, its phase and its position, or `None` when this
+    /// request carries no lazy grammar.
+    pub(crate) fn grammar_state_digest(&self) -> Option<String> {
+        self.grammar.as_ref().map(|grammar| grammar.state_digest())
     }
 
     /// The settings in force. The server's end-to-end probe records them for its tests.

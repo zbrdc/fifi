@@ -12,15 +12,17 @@
 //! job stops after its current pass.
 
 use crate::EngError;
+use crate::family::execution_identity::digest_of;
 use crate::family::executor::GenerationState;
 use crate::family::sampler::TokenLogprob;
 use crate::family::session::SaveKind;
 use crate::family::session_park::SessionParkReport;
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
+use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Capacity of the bounded queue in front of one engine (scheduler.md, item 4).
 pub(crate) const QUEUE_CAPACITY: usize = 32;
@@ -383,10 +385,200 @@ pub(crate) enum JobEvent {
     Error(EngError),
 }
 
+/// One state kind of the elastic plan's section 7.2 at a boundary: the digest its owner reported,
+/// or the owner's record that it carries none and why. A dropped kind is a recorded decision,
+/// never an implicit loss.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KindState {
+    /// The owner reported this kind's digest at the boundary.
+    Carried { digest: String },
+    /// The owner named the kind and the reason it carries no digest at the boundary.
+    Dropped { reason: String },
+}
+
+impl KindState {
+    /// The kind as its owner reported it.
+    pub(crate) fn carried(digest: String) -> Self {
+        Self::Carried { digest }
+    }
+
+    /// The kind as the boundary records it when its owner exposes no digest.
+    pub(crate) fn dropped(reason: &str) -> Self {
+        Self::Dropped {
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// The remaining-budget kind: E2's two caps and the digest that names the pair, or the record
+/// that no budget owner reported them at the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BudgetState {
+    /// The cap the request resolved to and the cap the jobs ran with, in E2's own field names.
+    Carried { digest: String, terms: BudgetTerms },
+    /// No budget owner reported these caps at the boundary.
+    Dropped { reason: String },
+}
+
+impl BudgetState {
+    /// The kind from E2's own terms. No second budget vocabulary is defined here: the budget
+    /// receipt and this entry carry the same two field names, so the two records join without a
+    /// translation.
+    pub(crate) fn carried(terms: BudgetTerms) -> Self {
+        Self::Carried {
+            digest: digest_of("fifi-budget-v1", &terms),
+            terms,
+        }
+    }
+
+    /// The kind as the boundary records it when no budget owner reported.
+    pub(crate) fn dropped(reason: &str) -> Self {
+        Self::Dropped {
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// E2's budget terms, named exactly as `server/budget.rs` names them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct BudgetTerms {
+    pub(crate) requested_budget: u32,
+    pub(crate) effective_budget: u32,
+}
+
+/// What the pending-generation kind names at a boundary: the step in flight and the finish
+/// status. No step is in flight at a job's end, and no suspended step exists before E10.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct PendingGeneration {
+    in_flight: Option<String>,
+    finish: String,
+}
+
+/// Why the KV and recurrent kinds carry no digest of their own: the plan gives those two kinds
+/// the shared-execution lane's R2 boundary identity, and this lane defines no second digest.
+const AWAITING_R2: &str = "awaiting_r2_boundary_identity";
+
+/// The mutable state one job carries: one entry per kind of the elastic plan's section 7.2, beside
+/// `Job`. Every entry names its kind, the engine location that owns it, and the digest that names
+/// its state. A kind whose owner exposes no digest at this boundary is recorded as dropped with
+/// the reason, so a dropped kind is never read as a kind that carries nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct JobState {
+    /// KV cache. Owner: `family/parking.rs` `ParkedPayload` and the disk tier of
+    /// `family/kv_disk/mod.rs`. Digest: the shared-execution R2 boundary identity.
+    pub(crate) kv: KindState,
+    /// Recurrent state. Owner: `family/step/snapshot.rs` `StateSnapshot` and the fixed-state
+    /// objects of `family/kv_disk/mod.rs`. Digest: the shared-execution R2 boundary identity.
+    pub(crate) recurrent: KindState,
+    /// Sampler and RNG state. Owner: `family/sampler.rs` `Sampler`. Digest: `fifi-sampler-v1` over
+    /// the sampling parameters, the seed and generator state, `token_counts` and `logit_bias`.
+    pub(crate) sampler: KindState,
+    /// Grammar state. Owner: `tokenizer/lazy_grammar.rs` `LazyGrammarController`, the `Sampler`'s
+    /// `grammar` field. Digest: `fifi-grammar-v1` over the active grammar, its phase and position.
+    pub(crate) grammar: KindState,
+    /// Token positions. Owner: `family/session.rs`, `TokenStepper::fed` and the pending token of
+    /// `DecodeSession`. Digest: `fifi-token-positions-v1` over the committed tokens, the fed
+    /// position and the pending token.
+    pub(crate) positions: KindState,
+    /// Pending generation state. Owner: `tokenizer/output.rs` `DecodeFinish`,
+    /// `family/executor.rs` `GenerationState` and this `Job`. Digest:
+    /// `fifi-pending-generation-v1` over the step in flight and the finish status.
+    pub(crate) pending: KindState,
+    /// Remaining budgets. Owner: `server/budget.rs` `BudgetPlan`, E2's receipt contract. Digest:
+    /// `fifi-budget-v1` over `requested_budget` and `effective_budget`.
+    pub(crate) budget: BudgetState,
+    /// Execution identity. Owner: `family/execution_identity.rs` `ExecutionIdentity`, R1's
+    /// per-request identity as the response header and `server/reqlog.rs` carry it. Digest: R1's
+    /// own receipt identity.
+    pub(crate) identity: KindState,
+}
+
+impl JobState {
+    /// The digest of this job's state, for the tests that compare two reports. Every kind
+    /// contributes: a carried kind by its digest and a dropped kind by the reason it was dropped.
+    #[cfg(test)]
+    pub(crate) fn digest(&self) -> String {
+        digest_of("fifi-job-state-v1", self)
+    }
+
+    /// Every kind recorded as dropped with one reason: a request whose worker reported nothing
+    /// still gets one structure, and the receipt names what it does not carry.
+    pub(crate) fn all_dropped(reason: &str) -> Self {
+        Self {
+            kv: KindState::dropped(reason),
+            recurrent: KindState::dropped(reason),
+            sampler: KindState::dropped(reason),
+            grammar: KindState::dropped(reason),
+            positions: KindState::dropped(reason),
+            pending: KindState::dropped(reason),
+            budget: BudgetState::dropped(reason),
+            identity: KindState::dropped(reason),
+        }
+    }
+
+    /// The digest of the token-position kind, from the owner's three terms.
+    pub(crate) fn positions_digest(committed: &[u32], fed: usize, pending: Option<u32>) -> String {
+        digest_of("fifi-token-positions-v1", &(committed, fed, pending))
+    }
+
+    /// The kinds the worker reports at a job's end, while the sampler that owns two of them is
+    /// still alive: the sampler and RNG state, the grammar when the request carries one, the token
+    /// positions when the session exposes them, and the pending generation state, which at this
+    /// boundary has no step in flight and the last batch's finish status. The KV and recurrent
+    /// kinds wait for R2's boundary identity, and the budget and identity owners report on the
+    /// receipt. Every value is an identity for comparing two boundaries, not a serialized form:
+    /// restoring any of them uses its owner's own snapshot, never these digests.
+    pub(crate) fn at_job_end(
+        sampler: &crate::family::sampler::Sampler,
+        positions: Option<String>,
+        finish: Option<DecodeFinish>,
+    ) -> Self {
+        Self {
+            kv: KindState::dropped(AWAITING_R2),
+            recurrent: KindState::dropped(AWAITING_R2),
+            sampler: KindState::carried(sampler.state_digest()),
+            grammar: match sampler.grammar_state_digest() {
+                Some(digest) => KindState::carried(digest),
+                None => KindState::dropped("no_grammar_on_this_request"),
+            },
+            positions: match positions {
+                Some(digest) => KindState::carried(digest),
+                None => KindState::dropped("the_session_does_not_expose_its_positions"),
+            },
+            pending: match finish {
+                Some(finish) => KindState::carried(digest_of(
+                    "fifi-pending-generation-v1",
+                    &PendingGeneration {
+                        in_flight: None,
+                        finish: finish_name(finish).to_string(),
+                    },
+                )),
+                None => KindState::dropped("no_finish_status_at_this_boundary"),
+            },
+            budget: BudgetState::dropped("the_budget_owner_reports_on_the_receipt"),
+            identity: KindState::dropped("the_identity_owner_reports_on_the_receipt"),
+        }
+    }
+}
+
+/// One stable token per finish status: `Debug` output is a log convenience, not a contract.
+fn finish_name(finish: DecodeFinish) -> &'static str {
+    match finish {
+        DecodeFinish::Stop => "stop",
+        DecodeFinish::Length => "length",
+        DecodeFinish::Cancelled => "cancelled",
+    }
+}
+
 pub(crate) struct Job {
     pub(super) prompt: Vec<u32>,
     pub(super) generation: GenerationState,
     pub(super) events: mpsc::Sender<JobEvent>,
+    /// One-shot report of the state kinds this job's worker could name while their owner was
+    /// alive (log-only). Dropping the sender without sending is the worker's silence.
+    pub(super) state: oneshot::Sender<JobState>,
     /// Arrival timestamp recorded at request ingress so SLO deadlines include queueing.
     pub(super) arrived_at: Instant,
     /// The number of leading prompt tokens that end at the last message boundary. `None` turns
@@ -401,6 +593,7 @@ pub(crate) struct Job {
 
 pub(crate) struct JobHandle {
     pub(crate) events: mpsc::Receiver<JobEvent>,
+    state: oneshot::Receiver<JobState>,
     logprobs: Option<mpsc::UnboundedReceiver<Vec<TokenLogprob>>>,
     cancel: Arc<AtomicBool>,
 }
@@ -414,6 +607,7 @@ impl Job {
             return Err(EngError::BadRequest("prompt has no tokens".to_string()));
         }
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
+        let (state, state_report) = oneshot::channel();
         let logprobs = if generation.sampler.wants_logprobs() {
             let (tx, rx) = mpsc::unbounded_channel();
             generation.set_logprobs_sender(tx);
@@ -427,6 +621,7 @@ impl Job {
                 prompt,
                 generation,
                 events,
+                state,
                 arrived_at: Instant::now(),
                 prefix_boundary: None,
                 root_boundary: None,
@@ -434,6 +629,7 @@ impl Job {
             },
             JobHandle {
                 events: receiver,
+                state: state_report,
                 logprobs,
                 cancel,
             },
@@ -496,6 +692,12 @@ impl JobHandle {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// The state kinds the worker reported for this job, taken once, or `None` when it reported
+    /// none. `None` is the worker's silence, never a claim that the job carries no such state.
+    pub(crate) fn take_state(&mut self) -> Option<JobState> {
+        self.state.try_recv().ok()
     }
 
     /// Drains all buffered per-token logprob entries sent prior to the latest `JobEvent::Batch`.
@@ -784,6 +986,163 @@ mod tests {
         assert!(
             job.generation.cancel.load(Ordering::SeqCst),
             "the generation state does not see the cancel"
+        );
+    }
+}
+
+#[cfg(test)]
+mod state_contract_tests {
+    use super::*;
+
+    /// The eight kinds of the elastic plan's section 7.2: the field, the engine file that owns it,
+    /// and the item in that file the field's own doc comment must name.
+    const KINDS: [(&str, &str, &str); 8] = [
+        ("kv", "family/parking.rs", "ParkedPayload"),
+        ("recurrent", "family/step/snapshot.rs", "StateSnapshot"),
+        ("sampler", "family/sampler.rs", "Sampler"),
+        (
+            "grammar",
+            "tokenizer/lazy_grammar.rs",
+            "LazyGrammarController",
+        ),
+        ("positions", "family/session.rs", "TokenStepper"),
+        ("pending", "tokenizer/output.rs", "DecodeFinish"),
+        ("budget", "server/budget.rs", "BudgetPlan"),
+        (
+            "identity",
+            "family/execution_identity.rs",
+            "ExecutionIdentity",
+        ),
+    ];
+
+    fn source(relative: &str) -> String {
+        std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), relative))
+            .unwrap_or_else(|error| panic!("{relative} is readable: {error}"))
+    }
+
+    /// The doc comment directly above one field of `JobState`.
+    fn field_doc(kind: &str) -> String {
+        let file = source("src/sched/job.rs");
+        let needle = format!("pub(crate) {kind}: ");
+        let at = file
+            .find(&needle)
+            .unwrap_or_else(|| panic!("JobState has a `{kind}` field"));
+        let line_start = file[..at].rfind('\n').map_or(0, |index| index + 1);
+        let mut doc = String::new();
+        for line in file[..line_start].lines().rev() {
+            let line = line.trim();
+            if !line.starts_with("///") {
+                break;
+            }
+            doc.push_str(line);
+            doc.push('\n');
+        }
+        doc
+    }
+
+    #[test]
+    fn every_kind_names_its_owner_in_the_engine() {
+        for (kind, owner_path, owner_item) in KINDS {
+            let doc = field_doc(kind);
+            assert!(
+                doc.contains(owner_path),
+                "the `{kind}` doc comment names {owner_path}: {doc}"
+            );
+            assert!(
+                doc.contains(owner_item),
+                "the `{kind}` doc comment names {owner_item}: {doc}"
+            );
+            assert!(
+                source(&format!("src/{owner_path}")).contains(owner_item),
+                "{owner_path} owns {owner_item}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_report_names_exactly_the_eight_kinds() {
+        let value = serde_json::to_value(JobState::all_dropped("test")).expect("state serializes");
+        let mut names: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        let mut want: Vec<&str> = KINDS.iter().map(|(kind, _, _)| *kind).collect();
+        want.sort_unstable();
+        assert_eq!(names, want);
+    }
+
+    #[test]
+    fn a_kind_recorded_as_dropped_is_not_a_kind_carried() {
+        let dropped = JobState::all_dropped("no_owner_reported");
+        let mut carried = dropped.clone();
+        carried.kv = KindState::carried(String::new());
+        assert_ne!(dropped.digest(), carried.digest());
+        let terms = BudgetTerms {
+            requested_budget: 4,
+            effective_budget: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(BudgetState::carried(terms)).expect("budget serializes"),
+            serde_json::json!({
+                "carried": {
+                    "digest": digest_of("fifi-budget-v1", &terms),
+                    "terms": {"requested_budget": 4, "effective_budget": 2}
+                }
+            })
+        );
+        assert_ne!(
+            JobState::positions_digest(&[1, 2], 2, None),
+            JobState::positions_digest(&[1, 2], 3, None)
+        );
+        assert_ne!(
+            JobState::positions_digest(&[1, 2], 2, None),
+            JobState::positions_digest(&[1, 2], 2, Some(3))
+        );
+    }
+
+    #[test]
+    fn a_job_end_report_carries_what_its_owners_expose() {
+        let sampler = crate::family::sampler::Sampler::new(
+            crate::family::sampler::SamplingParams::greedy(),
+            7,
+        );
+        let state = JobState::at_job_end(&sampler, None, Some(DecodeFinish::Length));
+        assert!(matches!(state.sampler, KindState::Carried { .. }));
+        assert_eq!(
+            state.grammar,
+            KindState::dropped("no_grammar_on_this_request")
+        );
+        assert_eq!(
+            state.positions,
+            KindState::dropped("the_session_does_not_expose_its_positions")
+        );
+        assert!(matches!(state.pending, KindState::Carried { .. }));
+        assert!(matches!(state.budget, BudgetState::Dropped { .. }));
+        assert!(matches!(state.identity, KindState::Dropped { .. }));
+        // Two samplers built the same way name the same sampler kind; another seed names another.
+        let same = crate::family::sampler::Sampler::new(
+            crate::family::sampler::SamplingParams::greedy(),
+            7,
+        );
+        assert_eq!(
+            state.sampler,
+            JobState::at_job_end(&same, None, Some(DecodeFinish::Length)).sampler
+        );
+        let other = crate::family::sampler::Sampler::new(
+            crate::family::sampler::SamplingParams::greedy(),
+            8,
+        );
+        assert_ne!(
+            state.sampler,
+            JobState::at_job_end(&other, None, Some(DecodeFinish::Length)).sampler
+        );
+        // The terminal boundary's pending kind names the finish status, never a suspended step.
+        assert_ne!(
+            state.pending,
+            JobState::at_job_end(&sampler, None, Some(DecodeFinish::Stop)).pending
         );
     }
 }

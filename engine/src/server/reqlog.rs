@@ -10,7 +10,9 @@ use super::wire::{FinishReason, Usage};
 use crate::EngError;
 use crate::family::execution_identity::{self, ExecutionReceipt, PreparedTerms};
 use crate::family::session_park::SessionParkReport;
-use crate::sched::job::{PrefillBankReport, PrefillPieces, PrefixReport};
+use crate::sched::job::{
+    BudgetState, BudgetTerms, JobState, KindState, PrefillBankReport, PrefillPieces, PrefixReport,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -735,6 +737,10 @@ pub(crate) struct RequestLog {
     prefill_pieces: PrefillPieces,
     first_token_margin: Option<f32>,
     session_park: Option<SessionParkReport>,
+    /// The state kinds the worker reported for this request, absent when it reported none. It
+    /// rides on the receipt's existing `state` slot, so a request log and a continuation
+    /// receipt name the same kinds.
+    job_state: Option<JobState>,
     /// The HTTP method and path that produced this request, and the prompt
     /// digests of the rendered prompt. Set by the handlers before any line
     /// is written; a log built by a test may leave them unset.
@@ -794,6 +800,7 @@ impl RequestLog {
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             session_park: None,
+            job_state: None,
             method: Some(method),
             endpoint: Some(endpoint),
             digests: None,
@@ -917,6 +924,11 @@ impl RequestLog {
 
     pub(crate) fn set_session_park(&mut self, report: Option<SessionParkReport>) {
         self.session_park = report;
+    }
+
+    /// Records the mutable state kinds the worker reported while the sampler was alive.
+    pub(crate) fn set_job_state(&mut self, state: Option<JobState>) {
+        self.job_state = state;
     }
 
     /// The report lands in the line's `prefix_*` keys only when the request had a boundary and
@@ -1047,13 +1059,33 @@ impl RequestLog {
             first_token_margin: self.first_token_margin,
             session_park: self.session_park,
             execution: execution_identity::process_identity().map(|identity| {
-                identity.receipt(
+                // One structure per job: the kinds the worker reported, or every kind recorded as
+                // dropped when it reported none. The budget and identity kinds come from their own
+                // owners on this line, in the same terms the receipts beside it use.
+                let mut state = self
+                    .job_state
+                    .clone()
+                    .unwrap_or_else(|| JobState::all_dropped("the_worker_reported_no_state"));
+                state.budget = match &budget {
+                    Some(receipt) => BudgetState::carried(BudgetTerms {
+                        requested_budget: receipt.plan.requested_budget,
+                        effective_budget: receipt.plan.effective_budget,
+                    }),
+                    None => BudgetState::dropped("no_budget_plan_on_this_request"),
+                };
+                let mut receipt = identity.receipt(
                     json!({"request_id": self.request_id}),
                     PreparedTerms {
                         restoration: execution_identity::restoration(prefix.as_ref()),
                         ..Default::default()
                     },
-                )
+                    Some(state),
+                );
+                let identity_digest = receipt.identity.clone();
+                if let Some(state) = receipt.state.as_mut() {
+                    state.identity = KindState::carried(identity_digest);
+                }
+                receipt
             }),
             budget,
         };
@@ -2623,6 +2655,25 @@ mod tests {
                     reply["id"]
                 );
                 assert!(line["fifi_execution"]["prepared"]["restoration"].is_null());
+                // The state names the budget kind in the budget receipt's own terms.
+                assert_eq!(
+                    line["fifi_execution"]["state"]["budget"]["carried"]["terms"]["requested_budget"],
+                    line["fifi_budget"]["requested_budget"]
+                );
+                assert_eq!(
+                    line["fifi_execution"]["state"]["budget"]["carried"]["terms"]["effective_budget"],
+                    line["fifi_budget"]["effective_budget"]
+                );
+                // A worker that reported nothing leaves its kinds dropped by name, never null.
+                assert_eq!(
+                    line["fifi_execution"]["state"]["sampler"]["dropped"]["reason"],
+                    "the_worker_reported_no_state"
+                );
+                // The identity kind is R1's own receipt identity, named beside it.
+                assert_eq!(
+                    line["fifi_execution"]["state"]["identity"]["carried"]["digest"],
+                    line["fifi_execution"]["identity"]
+                );
             }
             None => assert!(line.get("fifi_execution").is_none()),
         }

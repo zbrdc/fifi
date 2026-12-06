@@ -48,6 +48,19 @@ pub enum GrammarPhase {
     Failed(String),
 }
 
+impl GrammarPhase {
+    /// One stable token per phase: `Debug` output is a log convenience, not a contract.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Unconstrained => "unconstrained".to_string(),
+            Self::ForcingTrigger { next_idx } => format!("forcing_trigger:{next_idx}"),
+            Self::Constrained => "constrained".to_string(),
+            Self::Finished => "finished".to_string(),
+            Self::Failed(reason) => format!("failed:{reason}"),
+        }
+    }
+}
+
 /// GPU-ready packed logit bitmask (`ceil(vocab / 32)` `u32` words).
 ///
 /// Bit `i % 32` of `words[i / 32]` is `1` when token `i` is allowed and `0` when disallowed.
@@ -360,6 +373,26 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
     /// Current controller phase.
     pub fn phase(&self) -> &GrammarPhase {
         &self.phase
+    }
+
+    /// The digest that names this controller: the active grammar (its vocabulary size, trigger
+    /// tokens, bound token, re-entry rule and checkpoint budget), its phase and its position in
+    /// the trigger match. The matcher itself is not named here, because a `ConstraintMatcher` has
+    /// no identity to hash. This is an identity for comparing two controllers, not a serialized
+    /// form: the controller's own snapshots keep the restorable state.
+    pub fn state_digest(&self) -> String {
+        crate::family::execution_identity::digest_of(
+            "fifi-grammar-v1",
+            &(
+                self.vocab,
+                &self.trigger_tokens,
+                self.bound_token_id,
+                self.reenter_after_span,
+                self.max_checkpoints,
+                self.phase.name(),
+                self.kmp_state,
+            ),
+        )
     }
 
     /// Whether the next decode step requires logit masking (i.e. not in

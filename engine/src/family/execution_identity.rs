@@ -199,13 +199,20 @@ impl ExecutionIdentity {
     }
 
     /// The receipt of one request under this identity. Telemetry is recorded, never hashed
-    /// into an identity.
-    pub(crate) fn receipt(&self, telemetry: Value, prepared: PreparedTerms) -> ExecutionReceipt {
+    /// into an identity. The mutable state kinds one job reported sit beside it; absent
+    /// leaves the receipt's wire shape unchanged.
+    pub(crate) fn receipt(
+        &self,
+        telemetry: Value,
+        prepared: PreparedTerms,
+        state: Option<crate::sched::job::JobState>,
+    ) -> ExecutionReceipt {
         ExecutionReceipt {
             schema: RECEIPT_SCHEMA,
             identity: self.digest.clone(),
             telemetry,
             prepared,
+            state,
         }
     }
 }
@@ -217,6 +224,10 @@ pub(crate) struct ExecutionReceipt {
     pub(crate) identity: String,
     pub(crate) telemetry: Value,
     pub(crate) prepared: PreparedTerms,
+    /// The state kinds this job reported, absent until one builds a [`crate::sched::job::JobState`]. Absent keeps
+    /// the receipt's wire shape unchanged, so schema 1 still describes it exactly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) state: Option<crate::sched::job::JobState>,
 }
 
 /// The prefix store's restoration term of one job: `None` for a job with no prefix report,
@@ -258,7 +269,7 @@ pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
         .as_ref()
 }
 
-fn digest_of(tag: &str, value: &impl Serialize) -> String {
+pub(crate) fn digest_of(tag: &str, value: &impl Serialize) -> String {
     let mut hasher = sha2::Sha256::new();
     hasher.update(tag.as_bytes());
     hasher.update(b"\n");
@@ -270,7 +281,7 @@ fn digest_of(tag: &str, value: &impl Serialize) -> String {
 mod tests {
     use super::*;
     use crate::family::hardware_capability::{MemoryTopologyClass, StaticCapability};
-    use crate::sched::job::PrefixTier;
+    use crate::sched::job::{BudgetState, BudgetTerms, JobState, KindState, PrefixTier};
     use serde_json::json;
 
     fn hardware() -> StaticCapability {
@@ -433,7 +444,7 @@ mod tests {
     fn a_receipt_names_its_identity_and_keeps_its_telemetry_out_of_the_digest() {
         let profile = ExecutionProfile::new(build(), Vec::new(), hardware());
         let identity = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
-        let one = identity.receipt(json!({"request_id": "a"}), PreparedTerms::default());
+        let one = identity.receipt(json!({"request_id": "a"}), PreparedTerms::default(), None);
         let two = identity.receipt(
             json!({"request_id": "b", "completion_tokens": 12}),
             PreparedTerms {
@@ -445,6 +456,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            None,
         );
         assert_eq!(one.identity, identity.digest);
         assert_eq!(two.identity, identity.digest);
@@ -501,6 +513,94 @@ mod tests {
         assert_eq!(
             restoration(Some(&pinned)).map(|term| term.source),
             Some("prefix")
+        );
+    }
+
+    #[test]
+    fn a_budget_recorded_as_dropped_is_not_a_budget_of_zero() {
+        let dropped = JobState::all_dropped("no_owner_reported");
+        let mut zero = dropped.clone();
+        zero.budget = BudgetState::carried(BudgetTerms::default());
+        assert_ne!(dropped.digest(), zero.digest());
+        let a = serde_json::to_value(dropped).expect("state serializes");
+        let b = serde_json::to_value(zero).expect("state serializes");
+        assert_eq!(
+            a["budget"],
+            serde_json::json!({"dropped": {"reason": "no_owner_reported"}})
+        );
+        assert_eq!(
+            b["budget"]["carried"]["terms"],
+            serde_json::json!({"requested_budget": 0, "effective_budget": 0})
+        );
+    }
+
+    #[test]
+    fn the_budget_terms_are_pairwise_distinct() {
+        let terms = [
+            BudgetTerms {
+                requested_budget: 4_096,
+                effective_budget: 2,
+            },
+            BudgetTerms {
+                requested_budget: 4_096,
+                effective_budget: 4_096,
+            },
+            BudgetTerms {
+                requested_budget: 2,
+                effective_budget: 2,
+            },
+            BudgetTerms {
+                requested_budget: 0,
+                effective_budget: 0,
+            },
+        ];
+        let values: Vec<serde_json::Value> = terms
+            .iter()
+            .map(|terms| {
+                serde_json::to_value(BudgetState::carried(*terms)).expect("budget serializes")
+            })
+            .collect();
+        for (i, a) in values.iter().enumerate() {
+            for b in values.iter().skip(i + 1) {
+                assert_ne!(a, b, "two budget terms name the same state");
+            }
+        }
+        assert_eq!(
+            values[0]["carried"]["terms"],
+            serde_json::json!({"requested_budget": 4_096, "effective_budget": 2})
+        );
+    }
+
+    #[test]
+    fn a_kind_recorded_as_dropped_is_not_a_kind_carried() {
+        let dropped = JobState::all_dropped("no_owner_reported");
+        let mut carried = dropped.clone();
+        carried.kv = KindState::carried(String::new());
+        assert_ne!(dropped.digest(), carried.digest());
+    }
+
+    #[test]
+    fn a_receipt_without_state_keeps_the_schema_one_shape() {
+        let receipt = ExecutionReceipt {
+            schema: RECEIPT_SCHEMA,
+            identity: "id".to_string(),
+            telemetry: Value::Null,
+            prepared: PreparedTerms::default(),
+            state: None,
+        };
+        let value = serde_json::to_value(&receipt).expect("receipt serializes");
+        assert!(
+            value.get("state").is_none(),
+            "an absent state is not a null state"
+        );
+        let with_state = ExecutionReceipt {
+            state: Some(JobState::all_dropped("no_owner_reported")),
+            ..receipt
+        };
+        let value = serde_json::to_value(&with_state).expect("receipt serializes");
+        assert_eq!(
+            value["state"]["budget"],
+            serde_json::json!({"dropped": {"reason": "no_owner_reported"}})
         );
     }
 }

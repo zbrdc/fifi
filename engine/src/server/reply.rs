@@ -181,6 +181,7 @@ impl RunningJob {
                         self.dormant = usage.dormant.map(|d| *d);
                         self.prefill_pieces = usage.prefill_pieces;
                         self.first_token_margin = usage.first_token_margin;
+                        self.log.set_job_state(self.handle.take_state());
                         self.session_park = usage.session_park.as_deref().copied();
                     }
                     if let Some(step) = self.on_batch(&batch)? {

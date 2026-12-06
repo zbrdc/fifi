@@ -2379,7 +2379,7 @@ mod tests {
 
         let identity = ExecutionIdentity::new(&with_row, &[], PreparedTerms::default());
         assert_eq!(identity.profile_digest, with_row.digest);
-        let receipt = identity.receipt(serde_json::json!({}), PreparedTerms::default());
+        let receipt = identity.receipt(serde_json::json!({}), PreparedTerms::default(), None);
         let receipt_json = serde_json::to_value(&receipt).expect("a receipt serializes");
         assert_eq!(
             receipt_json["identity"], identity.digest,

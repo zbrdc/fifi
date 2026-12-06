@@ -24,7 +24,7 @@
 //! other `EngineHandle` clones to drop (`scheduler.md`: a stopped engine cancels its jobs).
 
 use super::job::{
-    Job, JobEvent, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
+    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
     send_terminal,
 };
 use crate::EngError;
@@ -42,7 +42,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[path = "batch_worker.rs"]
 mod batch_worker;
@@ -1212,6 +1212,7 @@ fn work_loaded<E: ExecutorOps>(
             prompt,
             generation,
             events,
+            state,
             arrived_at: _,
             prefix_boundary,
             root_boundary,
@@ -1240,6 +1241,7 @@ fn work_loaded<E: ExecutorOps>(
             &plan,
             generation,
             events,
+            state,
             prefill_chunk,
             shared,
             &mut reserve,
@@ -1494,6 +1496,7 @@ fn run_job<E: ExecutorOps>(
     plan: &PromptPlan<'_>,
     mut generation: GenerationState,
     events: &mpsc::Sender<JobEvent>,
+    state: oneshot::Sender<JobState>,
     prefill_chunk: usize,
     shared: &Shared,
     reserve: &mut crate::sched::slo::PrefillReserve,
@@ -1681,6 +1684,7 @@ fn run_job<E: ExecutorOps>(
         let committed = u32::try_from(batch.tokens.len()).unwrap_or(u32::MAX);
         completion_tokens = completion_tokens.saturating_add(committed);
         let finished = batch.finish.is_some();
+        let finish = batch.finish;
         if !batch.tokens.is_empty() {
             generation.flush_logprobs();
         }
@@ -1698,6 +1702,11 @@ fn run_job<E: ExecutorOps>(
             return fail(executor, session, events, error, shared);
         }
         if finished {
+            // The token positions at the end of the last decode step, read before the idle park
+            // changes the session; `None` when this executor's session keeps them inside itself.
+            let positions = executor.state_positions(session).map(|(fed, pending)| {
+                JobState::positions_digest(executor.history(session), fed, pending)
+            });
             let dormant = executor.dormant_report();
             shared.update_dormant(dormant);
             shared.update_moe_heat(executor.moe_heat_report());
@@ -1721,6 +1730,9 @@ fn run_job<E: ExecutorOps>(
                 } else {
                     None
                 };
+            // The one report of this job's state kinds, sent while the sampler that owns two of
+            // them is still alive. Every other exit drops the sender, which reads as no report.
+            let _ = state.send(JobState::at_job_end(&generation.sampler, positions, finish));
             send_terminal(
                 events,
                 JobEvent::Finished(JobUsage {
