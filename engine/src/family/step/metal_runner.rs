@@ -2395,22 +2395,27 @@ mod tests {
         let build_exec = || {
             let runner = open_runner();
             let vocab = runner.vocab();
-            let tier = open_serial_disk_tier_framed_row_major(
-                label,
-                label,
-                label,
-                "metal.apple-silicon",
-                Some(&kv_cfg),
-                true,
-                runner.weights_hex().to_owned(),
-                &text_id,
-                runner.snapshot_shape(),
-                context,
-                runner.position_encoding(),
-                piece,
-                format!("metal;kv=f16;prefill={piece}"),
-                frame_rows,
-                false,
+            let tier = crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || {
+                    open_serial_disk_tier_framed_row_major(
+                        label,
+                        label,
+                        label,
+                        "metal.apple-silicon",
+                        Some(&kv_cfg),
+                        true,
+                        runner.weights_hex().to_owned(),
+                        &text_id,
+                        runner.snapshot_shape(),
+                        context,
+                        runner.position_encoding(),
+                        piece,
+                        format!("metal;kv=f16;prefill={piece}"),
+                        frame_rows,
+                        false,
+                    )
+                },
             )
             .expect("open disk tier")
             .expect("disk tier active");
@@ -2806,22 +2811,27 @@ mod tests {
             let runner =
                 MetalStepRunner::open_gguf_qwen(&path, context, piece).expect("open_gguf_qwen");
             let vocab = runner.vocab();
-            let tier = open_serial_disk_tier_framed_row_major(
-                "qwen36_lifecycle",
-                "qwen36_lifecycle",
-                "qwen36_lifecycle",
-                "metal.apple-silicon",
-                Some(&kv_cfg),
-                true,
-                runner.weights_hex().to_owned(),
-                &text_id,
-                runner.snapshot_shape(),
-                context,
-                runner.position_encoding(),
-                piece,
-                format!("metal;kv=f16;prefill={piece}"),
-                frame_rows,
-                false,
+            let tier = crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || {
+                    open_serial_disk_tier_framed_row_major(
+                        "qwen36_lifecycle",
+                        "qwen36_lifecycle",
+                        "qwen36_lifecycle",
+                        "metal.apple-silicon",
+                        Some(&kv_cfg),
+                        true,
+                        runner.weights_hex().to_owned(),
+                        &text_id,
+                        runner.snapshot_shape(),
+                        context,
+                        runner.position_encoding(),
+                        piece,
+                        format!("metal;kv=f16;prefill={piece}"),
+                        frame_rows,
+                        false,
+                    )
+                },
             )
             .expect("open disk tier")
             .expect("disk tier active");
