@@ -36,7 +36,6 @@ use crate::{
 
 use crate::family::qwen::flash_next::step::GgufDecodePrecision;
 
-#[cfg(test)]
 use crate::family::expert_bank::BankStats;
 
 fn bad(detail: &str) -> EngError {
@@ -102,6 +101,7 @@ pub(in super::super::super) struct PersistentRouted<'a> {
     state: ExpertBankState<ReplaceOnMissLru>,
     banks: Vec<ExpertDeviceStacks<'a>>,
     refills: Vec<PinnedDiskRefill<'a>>,
+    record: usize,
     slots: DeviceBuffer,
     qx: DeviceBuffer,
     qa: DeviceBuffer,
@@ -189,6 +189,7 @@ impl<'a> PersistentRouted<'a> {
             state,
             banks,
             refills,
+            record,
             slots: ctx.allocate(ids_bytes)?,
             qx: ctx.allocate(qx_bytes)?,
             qa: ctx.allocate(qa_bytes)?,
@@ -269,9 +270,17 @@ impl<'a> PersistentRouted<'a> {
         Ok(copies)
     }
 
-    #[cfg(test)]
+    /// The shared bank's counters after the run: passes, picks, hits, misses, demotions and the
+    /// miss histogram. A receipt quotes them so a run states what the admitted capacity bought.
     pub(in super::super::super) fn stats(&self) -> &BankStats {
         self.state.stats()
+    }
+
+    /// The record width the bank's geometry was built with: the widest layer's encoded expert,
+    /// aligned. Every refill moves one such record, so `misses * record_bytes` bounds the bytes a
+    /// run pulled through the staging ring.
+    pub(in super::super::super) fn record_bytes(&self) -> usize {
+        self.record
     }
 
     #[cfg(test)]

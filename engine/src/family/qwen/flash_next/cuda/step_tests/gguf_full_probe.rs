@@ -78,6 +78,21 @@ fn host_rss_bytes() -> u64 {
     resident * 4096
 }
 
+/// The expert slots per layer this run admits. The default is the smallest bank the router can
+/// serve (`top_k + 1`: the filler rule needs one spare); `FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS`
+/// raises it so a run measures what device capacity buys. `routed_budget` refuses a count outside
+/// `top_k + 1 ..= experts`, and the budget still decides whether the bank fits.
+fn expert_slots(top_k: usize) -> usize {
+    let default = top_k.checked_add(1).expect("slots overflow");
+    match std::env::var("FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .unwrap_or_else(|_| panic!("FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS: not a number")),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(_) => panic!("FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS is not Unicode"),
+    }
+}
+
 #[test]
 #[ignore = "requires verified pinned GGUF and an admitted CUDA device"]
 fn pinned_guarded_one_layer_and_head() {
@@ -87,10 +102,11 @@ fn pinned_guarded_one_layer_and_head() {
         "9d5644b371ffac921427c8021cc7242dab8e3ba37d7b48d1e79fe3770fbf9915",
     );
     let model = GgufModel::open(Path::new(&path)).unwrap().unwrap();
-    ProbeBudget::check_host(&model).unwrap();
+    let slots = expert_slots(model.config().model_shape().unwrap().moe.top_k());
+    ProbeBudget::check_host(&model, slots).unwrap();
     let ctx = CudaContext::new().unwrap();
     let stream = ctx.stream().unwrap();
-    let budget = ProbeBudget::new(&model, &ctx, 3).unwrap();
+    let budget = ProbeBudget::new(&model, &ctx, 3, slots).unwrap();
     let trunk =
         GgufTrunk::upload_with_final_guarded(&model, &ctx, &stream, 0..1, |layer, weights| {
             budget.group_guard(&ctx, layer, weights)
@@ -320,10 +336,11 @@ fn run_full_model(trace_window: Option<TraceWindow>) {
             shape.moe.experts(),
         )
     });
-    ProbeBudget::check_host(&model).expect("probe host admission");
+    let slots = expert_slots(shape.moe.top_k());
+    ProbeBudget::check_host(&model, slots).expect("probe host admission");
     let ctx = CudaContext::new().unwrap();
     let stream = ctx.stream().unwrap();
-    let budget = ProbeBudget::new(&model, &ctx, total).expect("probe preflight");
+    let budget = ProbeBudget::new(&model, &ctx, total, slots).expect("probe preflight");
     let staged = std::time::Instant::now();
     let trunk =
         GgufTrunk::upload_with_final_guarded(&model, &ctx, &stream, 0..end, |layer, weights| {
@@ -350,7 +367,7 @@ fn run_full_model(trace_window: Option<TraceWindow>) {
     let step = bound.step();
     budget.before_bank(&model, &ctx).unwrap();
     let before_bank = (ctx.live_bytes(), ctx.live_owners().pinned);
-    let mut owner = GgufMoeOwner::new(&bound, shape.moe.top_k() + 1).unwrap();
+    let mut owner = GgufMoeOwner::new(&bound, slots).unwrap();
     let (device_bank, pinned_bank) = (
         ctx.live_bytes() - before_bank.0,
         ctx.live_owners().pinned - before_bank.1,
@@ -535,8 +552,24 @@ fn run_full_model(trace_window: Option<TraceWindow>) {
             count as f64 / elapsed.as_secs_f64()
         }
     };
+    // What the admitted capacity bought, from the shared bank's own counters.
+    let stats = owner.stats();
+    let record_bytes = owner.record_bytes();
     let receipt = serde_json::json!({
         "artifact": format!("{artifact:?}"),
+        "expert_slots": slots,
+        "bank": {
+            "passes": stats.passes,
+            "picks": stats.picks,
+            "hits": stats.hits,
+            "misses": stats.misses,
+            "demotions": stats.demotions,
+            "hit_rate": stats.hit_rate(),
+            "layers_with_3_plus_misses": stats.layers_with_3_plus_misses,
+            "miss_histogram": stats.miss_histogram,
+            "record_bytes": record_bytes,
+            "refill_bytes_upper_bound": (stats.misses as usize).saturating_mul(record_bytes),
+        },
         "prompt_tokens": prompt_positions,
         "continuation": input.continuation,
         "open_seconds": open_seconds.as_secs_f64(),

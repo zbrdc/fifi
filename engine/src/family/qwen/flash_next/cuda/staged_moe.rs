@@ -171,6 +171,16 @@ impl<'a> GgufMoeOwner<'a> {
         })
     }
 
+    /// The shared bank's counters, for a receipt: what the admitted capacity actually bought.
+    pub(super) fn stats(&self) -> &crate::family::expert_bank::BankStats {
+        self.routed.stats()
+    }
+
+    /// The record width one refill moves; see `PersistentRouted::record_bytes`.
+    pub(super) fn record_bytes(&self) -> usize {
+        self.routed.record_bytes()
+    }
+
     /// A binding may be recreated per layer or token, allowing step and owner to be moved
     /// together into a future executor. Refusal here does not mutate policy or device state.
     pub(super) fn bind<'s>(

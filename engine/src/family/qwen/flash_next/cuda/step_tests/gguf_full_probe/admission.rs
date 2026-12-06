@@ -101,19 +101,14 @@ pub(super) struct ProbeBudget {
     final_bound: usize,
     final_mapped: usize,
     state_and_step: usize,
+    slots: usize,
     bank: usize,
     pinned: usize,
     scratch: usize,
 }
 
 impl ProbeBudget {
-    pub(super) fn check_host(model: &GgufModel) -> Result<(), EngError> {
-        let shape = model.config().model_shape()?;
-        let slots = shape
-            .moe
-            .top_k()
-            .checked_add(1)
-            .ok_or_else(|| bad("slots overflow"))?;
+    pub(super) fn check_host(model: &GgufModel, slots: usize) -> Result<(), EngError> {
         let routed = routed_budget(model, 0..model.config().layers(), slots)?;
         let required = sum(&[HOST_MARGIN, routed.pinned_records, 2 * CHUNK_LIMIT])?;
         let available = host_available()?;
@@ -130,14 +125,10 @@ impl ProbeBudget {
         model: &GgufModel,
         ctx: &CudaContext,
         positions: usize,
+        slots: usize,
     ) -> Result<Self, EngError> {
         let shape = model.config().model_shape()?;
         let layers = model.config().layers();
-        let slots = shape
-            .moe
-            .top_k()
-            .checked_add(1)
-            .ok_or_else(|| bad("slots overflow"))?;
         let routed = routed_budget(model, 0..layers, slots)?;
         let geometry = FlashGeometry::new(&shape, model.config().kinds())?;
         // The QSA caches as the step this budget admits stores them (`GgufStep::new` reads the
@@ -198,6 +189,7 @@ impl ProbeBudget {
             final_bound,
             final_mapped,
             state_and_step,
+            slots,
             bank: routed.stacks,
             pinned: routed.pinned_records,
             scratch,
@@ -284,7 +276,7 @@ impl ProbeBudget {
         Self::check_free(ctx, self.remaining()?, "before-step")
     }
     pub(super) fn before_bank(&self, model: &GgufModel, ctx: &CudaContext) -> Result<(), EngError> {
-        Self::check_host(model)?;
+        Self::check_host(model, self.slots)?;
         Self::check_free(
             ctx,
             sum(&[self.bank, self.scratch, DEVICE_MARGIN])?,
