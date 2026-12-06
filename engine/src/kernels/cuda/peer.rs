@@ -416,8 +416,8 @@ pub(crate) fn enable_qualified_peer_links(
     select_device(ordinals[0])
 }
 
-/// Enables direct peer access for every ordered pair of distinct devices in
-/// the set.
+/// Test-only helper enabling all-pairs direct peer access cleanly.
+#[cfg(test)]
 pub(crate) fn enable_peer_access(devices: &[usize]) -> Result<(), EngError> {
     let ordinals = check_device_list(devices, super::device_count()?)?;
     let _dispatch = guard::DispatchGuard::enter(&TERMINAL);

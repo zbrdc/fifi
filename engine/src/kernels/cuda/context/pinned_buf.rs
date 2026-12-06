@@ -368,6 +368,53 @@ impl PinnedBuf {
         })
     }
 
+    /// Copies `bytes` directly from `self` at `src_offset` into `dst` at `dst_offset`
+    /// without routing through an intermediate pageable bounce buffer.
+    pub(crate) fn copy_to(
+        &self,
+        src_offset: usize,
+        dst: &mut Self,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a pinned copy")?;
+        if self.pending.is_some() || dst.pending.is_some() {
+            return Err(refuse(
+                "the CUDA pinned buffer has a copy outstanding: wait for an event recorded behind it first",
+            ));
+        }
+        if bytes == 0 {
+            return Err(refuse("the CUDA pinned copy of an empty slice"));
+        }
+        let src_end = src_offset
+            .checked_add(bytes)
+            .filter(|&end| end <= self.bytes)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "the CUDA pinned source read of {bytes} bytes at offset {src_offset} lies outside a pinned buffer of {} bytes",
+                    self.bytes
+                ))
+            })?;
+        let dst_end = dst_offset
+            .checked_add(bytes)
+            .filter(|&end| end <= dst.bytes)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "the CUDA pinned destination write of {bytes} bytes at offset {dst_offset} lies outside a pinned buffer of {} bytes",
+                    dst.bytes
+                ))
+            })?;
+        let src_raw = self.raw()?;
+        let dst_raw = dst
+            .raw
+            .as_mut()
+            .ok_or_else(|| refuse("the CUDA pinned buffer was already freed"))?;
+        resident::pinned_view_mut(dst_raw)[dst_offset..dst_end]
+            .copy_from_slice(&resident::pinned_view(src_raw)[src_offset..src_end]);
+        Ok(())
+    }
+
     pub(in crate::kernels::cuda) fn raw(&self) -> Result<&RawPinned, EngError> {
         self.raw
             .as_ref()

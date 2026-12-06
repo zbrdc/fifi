@@ -482,7 +482,7 @@ impl DeviceBuffer {
     }
 }
 
-/// Two adapter leases need at most 128 MiB of staging, including retained storage.
+/// Each active adapter lease budgets up to `CHUNK_LIMIT` (64 MiB) of transient staging.
 /// Allocation is fallible, and caller-borrowed host pointers never reach CUDA.
 fn pageable_staging(bytes: usize) -> Result<Vec<u8>, EngError> {
     let bytes = bytes.min(CHUNK_LIMIT);

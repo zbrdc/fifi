@@ -141,7 +141,6 @@ pub(crate) struct HostStagingBudget {
     pub(crate) active_edges: usize,
     pub(crate) stage_bytes: usize,
     pub(crate) pinned_bytes: u64,
-    pub(crate) scratch_bytes: u64,
     pub(crate) total_host_bytes: u64,
 }
 
@@ -170,13 +169,12 @@ pub(crate) fn compute_host_staging_budget(
             active_edges: 0,
             stage_bytes,
             pinned_bytes: 0,
-            scratch_bytes: 0,
             total_host_bytes: 0,
         });
     }
     // Each active host-staged source keeps 2 pinned buffers (slot parity 0/1) for D2H,
-    // each active directed (source -> owner) edge keeps 2 pinned buffers for async H2D,
-    // plus 1 shared host scratch buffer of `stage_bytes` for staging handoff peaks.
+    // and each active directed (source -> owner) edge keeps 2 pinned buffers for async H2D;
+    // `PinnedBuf::copy_to` transfers pinned-to-pinned directly without pageable bounce scratch.
     let pinned_slots = active_sources
         .checked_mul(2)
         .and_then(|s| active_edges.checked_mul(2).and_then(|e| s.checked_add(e)))
@@ -187,18 +185,13 @@ pub(crate) fn compute_host_staging_budget(
         .ok()
         .and_then(|n| n.checked_mul(stage_u64))
         .ok_or_else(|| bad("host staging byte total overflows".into()))?;
-    let scratch_bytes = stage_u64;
-    let total_host_bytes = pinned_bytes
-        .checked_add(scratch_bytes)
-        .ok_or_else(|| bad("host staging byte total overflows".into()))?;
     let _ = cards;
     Ok(HostStagingBudget {
         active_sources,
         active_edges,
         stage_bytes,
         pinned_bytes,
-        scratch_bytes,
-        total_host_bytes,
+        total_host_bytes: pinned_bytes,
     })
 }
 
@@ -285,7 +278,6 @@ struct EdgeHostStage {
 struct HostStagingBuffers {
     src_stages: Vec<Option<SourceHostStage>>,
     dst_edges: Vec<Option<EdgeHostStage>>,
-    scratch: Vec<u8>,
 }
 
 struct HostStaging {
@@ -420,16 +412,13 @@ impl PeerRing {
                     }
                 }
             }
-            let scratch = vec![0u8; stage_bytes];
-            // Both CUDA pinned allocations (`LIVE_PINNED`) and zero-faulted `scratch` now
-            // occupy physical RAM; settle the committed total so `PERSISTENT_RESERVED` does
-            // not double-count against OS `MemAvailable`.
-            reservation.settle_materialized(budget.pinned_bytes + budget.scratch_bytes);
+            // All CUDA pinned allocations (`LIVE_PINNED`) now occupy physical RAM;
+            // settle them so `PERSISTENT_RESERVED` does not double-count `MemAvailable`.
+            reservation.settle_materialized(budget.pinned_bytes);
             Some(HostStaging {
                 buffers: RefCell::new(HostStagingBuffers {
                     src_stages,
                     dst_edges,
-                    scratch,
                 }),
                 reservation,
             })
@@ -823,8 +812,8 @@ impl PeerRing {
         if staged_sources.is_empty() {
             return Ok(());
         }
-        // Phase 2: wait per-source D2H event, bounce through scratch, and queue async double-buffered
-        // H2D + publish on each host-staged owner without blocking the owner stream.
+        // Phase 2: wait per-source D2H event, copy pinned-to-pinned directly, and queue async
+        // double-buffered H2D + publish on each host-staged owner without blocking its stream.
         let staging = self
             .host_staging
             .as_ref()
@@ -833,13 +822,10 @@ impl PeerRing {
         let buffers = &mut *buffers;
         for (source, bytes) in staged_sources {
             let count = bytes / VALUE_BYTES;
-            {
-                let src_stage = buffers.src_stages[source]
-                    .as_mut()
-                    .ok_or_else(|| bad("source host staging slot is absent".into()))?;
-                src_stage.pinned[slot].wait(&src_stage.events[slot])?;
-                src_stage.pinned[slot].read(0, &mut buffers.scratch[..bytes])?;
-            }
+            let src_stage = buffers.src_stages[source]
+                .as_mut()
+                .ok_or_else(|| bad("source host staging slot is absent".into()))?;
+            src_stage.pinned[slot].wait(&src_stage.events[slot])?;
             for (owner, owner_ctx) in contexts.iter().enumerate() {
                 if owner == source || self.routes[source][owner] != LinkTransport::HostStaged {
                     continue;
@@ -849,7 +835,7 @@ impl PeerRing {
                     .as_mut()
                     .ok_or_else(|| bad("edge host staging slot is absent".into()))?;
                 Self::wait_if_pending(&mut edge.pinned[slot], &edge.events[slot])?;
-                edge.pinned[slot].write(0, &buffers.scratch[..bytes])?;
+                src_stage.pinned[slot].copy_to(0, &mut edge.pinned[slot], 0, bytes)?;
                 let stage_range = edge.devs[slot].range(0, bytes)?;
                 let queued = owner_ctx.copy_from_pinned(
                     &streams[owner],
@@ -960,7 +946,7 @@ impl PeerRing {
         if staged_sources.is_empty() {
             return Ok(());
         }
-        // Phase 2: wait source D2H events, bounce through scratch, and queue async H2D + publish_pair.
+        // Phase 2: wait source D2H events, copy pinned-to-pinned directly, and queue async H2D + publish_pair.
         let staging = self
             .host_staging
             .as_ref()
@@ -969,13 +955,10 @@ impl PeerRing {
         let buffers = &mut *buffers;
         for (source, count_a, count_b, bytes_a, b_off_bytes, total_bytes) in staged_sources {
             let bytes_b = count_b * VALUE_BYTES;
-            {
-                let src_stage = buffers.src_stages[source]
-                    .as_mut()
-                    .ok_or_else(|| bad("source host staging slot is absent".into()))?;
-                src_stage.pinned[slot].wait(&src_stage.events[slot])?;
-                src_stage.pinned[slot].read(0, &mut buffers.scratch[..total_bytes])?;
-            }
+            let src_stage = buffers.src_stages[source]
+                .as_mut()
+                .ok_or_else(|| bad("source host staging slot is absent".into()))?;
+            src_stage.pinned[slot].wait(&src_stage.events[slot])?;
             for (owner, owner_ctx) in contexts.iter().enumerate() {
                 if owner == source || self.routes[source][owner] != LinkTransport::HostStaged {
                     continue;
@@ -985,7 +968,7 @@ impl PeerRing {
                     .as_mut()
                     .ok_or_else(|| bad("edge host staging slot is absent".into()))?;
                 Self::wait_if_pending(&mut edge.pinned[slot], &edge.events[slot])?;
-                edge.pinned[slot].write(0, &buffers.scratch[..total_bytes])?;
+                src_stage.pinned[slot].copy_to(0, &mut edge.pinned[slot], 0, total_bytes)?;
                 let stage_a = edge.devs[slot].range(0, bytes_a)?;
                 let stage_b = edge.devs[slot].range(b_off_bytes, bytes_b)?;
                 let q1 =
@@ -1210,11 +1193,11 @@ mod tests {
         let staged_routes = uniform_routes(2, RingTransport::HostStaged);
         assert!(compute_host_staging_budget(&staged_routes, usize::MAX).is_err());
         let budget = compute_host_staging_budget(&staged_routes, 1 << 20).expect("2x 1 MiB stage");
-        // 2 active sources * 2 slots + 2 active edges * 2 slots + 1 scratch = 9 MiB total.
-        assert_eq!(budget.total_host_bytes, 9 << 20);
+        // 2 active sources * 2 slots + 2 active edges * 2 slots = 8 MiB pinned, 0 scratch.
+        assert_eq!(budget.total_host_bytes, 8 << 20);
 
         // MemTotal = 16 GiB (os_floor = 4 GiB), MemAvailable = 4 GiB + 12 MiB -> ~12 MiB spare.
-        // First 9 MiB reservation fits; second concurrent 9 MiB reservation fails; Drop restores room.
+        // First 8 MiB reservation fits; second concurrent 8 MiB reservation fails; Drop restores room.
         let tight = crate::family::mem::HostFacts::from_meminfo(
             "test",
             "MemTotal: 16777216 kB\nMemAvailable: 4206592 kB\n",
@@ -1223,21 +1206,21 @@ mod tests {
         .expect("tight meminfo");
         crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(tight));
         let spare_before = crate::family::mem::entry_room_bytes("test").expect("spare before");
-        assert!(((9 << 20)..(18 << 20)).contains(&spare_before));
+        assert!(((8 << 20)..(16 << 20)).contains(&spare_before));
         {
             let guard = crate::family::mem::HostReservation::acquire(
                 budget.total_host_bytes,
                 "peer ring host staging",
             )
-            .expect("first 9 MiB reservation fits");
+            .expect("first 8 MiB reservation fits");
             let spare_while_held =
                 crate::family::mem::entry_room_bytes("test").expect("spare while held");
-            assert_eq!(spare_while_held, spare_before - (9 << 20));
+            assert_eq!(spare_while_held, spare_before - (8 << 20));
             let err = crate::family::mem::HostReservation::acquire(
                 budget.total_host_bytes,
                 "peer ring host staging",
             )
-            .expect_err("second concurrent 9 MiB reservation must refuse");
+            .expect_err("second concurrent 8 MiB reservation must refuse");
             assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
             drop(guard);
         }
@@ -1284,8 +1267,7 @@ mod tests {
         assert_eq!(mixed_budget.active_sources, 3);
         assert_eq!(mixed_budget.active_edges, 4);
         assert_eq!(mixed_budget.pinned_bytes, (3 * 2 + 4 * 2) * 4096);
-        assert_eq!(mixed_budget.scratch_bytes, 4096);
-        assert_eq!(mixed_budget.total_host_bytes, (3 * 2 + 4 * 2 + 1) * 4096);
+        assert_eq!(mixed_budget.total_host_bytes, (3 * 2 + 4 * 2) * 4096);
         assert!(validate_routes(3, &mixed).is_ok());
         let bad_diag = vec![
             vec![LinkTransport::DirectP2P, LinkTransport::HostStaged],
@@ -1306,7 +1288,7 @@ mod tests {
         assert_eq!(asym_budget.active_sources, 1);
         assert_eq!(asym_budget.active_edges, 1);
         assert_eq!(asym_budget.pinned_bytes, 4 * 4096);
-        assert_eq!(asym_budget.total_host_bytes, 5 * 4096);
+        assert_eq!(asym_budget.total_host_bytes, 4 * 4096);
 
         let full_staged = uniform_routes(3, RingTransport::HostStaged);
         let full_budget = compute_host_staging_budget(&full_staged, 4096).expect("full staged");
@@ -2828,5 +2810,88 @@ mod device_tests {
         } else {
             verify_ring_routes_roundtrip(&contexts, &streams, plan.ring_routes(), 6);
         }
+    }
+
+    #[test]
+    fn non_collective_point_to_point_transfer_leaves_ring_sequence_and_third_context_untouched() {
+        if !device_present(
+            "non_collective_point_to_point_transfer_leaves_ring_sequence_and_third_context_untouched",
+        ) {
+            return;
+        }
+        let admission = served_admission();
+        // Three contexts admitted concurrently via capability/resource-gated leases.
+        let contexts = [
+            CudaContext::with_admission_on(0, &admission).expect("c0"),
+            CudaContext::with_admission_on(0, &admission).expect("c1"),
+            CudaContext::with_admission_on(0, &admission).expect("c2"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("s0"),
+            contexts[1].stream().expect("s1"),
+            contexts[2].stream().expect("s2"),
+        ];
+        let routes = vec![
+            vec![
+                LinkTransport::LocalSelf,
+                LinkTransport::HostStaged,
+                LinkTransport::DirectP2P,
+            ],
+            vec![
+                LinkTransport::DirectP2P,
+                LinkTransport::LocalSelf,
+                LinkTransport::DirectP2P,
+            ],
+            vec![
+                LinkTransport::DirectP2P,
+                LinkTransport::DirectP2P,
+                LinkTransport::LocalSelf,
+            ],
+        ];
+        let ring = PeerRing::new_with_routes(&contexts, 256, routes).expect("3-card mixed ring");
+        assert_eq!(ring.next_seq.get(), 1);
+        let payload: Vec<f32> = (0..128).map(|i| (i as f32) * 0.5 + 1.0).collect();
+        let src_buf = upload_f32(&contexts[0], &streams[0], &payload).expect("src0");
+        let dst_p2p = contexts[2].allocate(128 * 4).expect("dst2");
+        let dst_staged = contexts[1].allocate(128 * 4).expect("dst1");
+
+        // DirectP2P point-to-point range migration (0 -> 2) with zero collective barrier or context 1 work.
+        let p2p_done = contexts[0].event().expect("p2p event");
+        contexts[0]
+            .copy_to_peer(&contexts[2], &streams[0], whole(&src_buf), whole(&dst_p2p))
+            .expect("direct p2p range transfer");
+        streams[0].record(&p2p_done).expect("record p2p");
+        streams[2].wait_peer_event(&p2p_done).expect("wait peer");
+
+        // HostStaged point-to-point range migration (0 -> 1) via PinnedBuf::copy_to with zero scratch bounce.
+        let src_pinned_bytes = 128 * 4;
+        let mut p_src = contexts[0].pinned_buf(src_pinned_bytes).expect("p_src");
+        let mut p_dst = contexts[1].pinned_buf(src_pinned_bytes).expect("p_dst");
+        let ev_d2h = contexts[0].host_sync_event().expect("ev_d2h");
+        let ev_h2d = contexts[1].host_sync_event().expect("ev_h2d");
+        contexts[0]
+            .copy_to_pinned(&streams[0], whole(&src_buf), &mut p_src, 0)
+            .expect("d2h");
+        streams[0].record(&ev_d2h).expect("rec d2h");
+        p_src.wait(&ev_d2h).expect("wait d2h");
+        p_src
+            .copy_to(0, &mut p_dst, 0, src_pinned_bytes)
+            .expect("direct pinned-to-pinned copy");
+        contexts[1]
+            .copy_from_pinned(&streams[1], &mut p_dst, 0, whole(&dst_staged))
+            .expect("h2d");
+        streams[1].record(&ev_h2d).expect("rec h2d");
+        p_dst.wait(&ev_h2d).expect("wait h2d");
+
+        streams[2].synchronize().expect("sync 2");
+        assert_eq!(ring.next_seq.get(), 1);
+        assert_eq!(
+            download_f32(&dst_p2p, &streams[2], 128).expect("dl2"),
+            payload
+        );
+        assert_eq!(
+            download_f32(&dst_staged, &streams[1], 128).expect("dl1"),
+            payload
+        );
     }
 }

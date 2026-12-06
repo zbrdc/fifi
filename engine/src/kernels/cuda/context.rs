@@ -69,6 +69,51 @@ pub(crate) struct DeviceFacts {
 /// Adapter leases held in this process.
 static SLOTS: AtomicUsize = AtomicUsize::new(0);
 
+/// Capability-aware process adapter lease ceiling: scales with visible GPU count so
+/// legitimate 3-4+ GPU placement and concurrent execution are never blocked by a fixed
+/// two-slot ceiling when host staging memory and GPU VRAM permit.
+pub(super) fn process_lease_limit(visible_devices: usize) -> usize {
+    visible_devices.max(2).saturating_mul(2)
+}
+
+fn admit_lease_staging_headroom(next_slots: usize) -> Result<(), EngError> {
+    let required = u64::try_from(next_slots)
+        .ok()
+        .and_then(|n| n.checked_mul(u64::try_from(CHUNK_LIMIT).ok()?))
+        .ok_or_else(|| {
+            EngError::MemoryPlan("cuda adapter staging headroom overflows u64".to_owned())
+        })?;
+    crate::family::mem::host_ledger::HostLedger::admission(|| {
+        let spare = if let Some(room) = crate::family::mem::entry_room_bytes("cuda adapter staging")
+        {
+            room
+        } else {
+            crate::family::mem::HostFacts::read("cuda adapter staging", "cuda adapter staging")?
+                .payload_spare()
+        };
+        if required > spare {
+            return Err(EngError::MemoryPlan(format!(
+                "cuda adapter lease {next_slots} needs {required} bytes of host staging headroom, only {spare} spare host bytes remain"
+            )));
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn acquire_adapter_lease_on(
+    ordinal: std::ffi::c_int,
+    visible_devices: usize,
+) -> Result<std::rc::Rc<Lease>, EngError> {
+    let max_slots = process_lease_limit(visible_devices);
+    Lease::acquire_budgeted_on(
+        &SLOTS,
+        &TERMINAL,
+        ordinal,
+        max_slots,
+        admit_lease_staging_headroom,
+    )
+}
+
 /// Test-only companion of [`super::reset_terminal_latch_for_test`]: a lease
 /// dropped while the latch was set stays reserved for the process (its device
 /// memory may still be owned), so an unwound assert leaves `SLOTS` at its cap
@@ -127,7 +172,8 @@ pub(crate) struct OwnerCounts {
 /// The largest buffer of repacked tiles held on the host at once, and so also
 /// the largest chunk of source blocks (a repacked group is never smaller than
 /// its source). Source blocks are read, repacked and uploaded in chunks of
-/// whole 8-row groups, so the host holds at most two such buffers, 128 MiB,
+/// whole 8-row groups (64 MiB per chunk ceiling), so each active adapter lease
+/// budgets up to `CHUNK_LIMIT` of transient staging against `HostFacts`/`HostLedger`,
 /// however large the tensor is. A single group is the floor: one group of the
 /// widest row (`k` = 32768) is under 300 KB. The definition lives in
 /// [`crate::kernels`] because host-side pack planning bounds its staging
@@ -447,7 +493,7 @@ impl CudaContext {
             message: format!("CUDA device {device} does not fit a device ordinal"),
         })?;
         super::ensure_blocking_sync_for_device(ordinal)?;
-        let lease = Lease::acquire_on(&SLOTS, &TERMINAL, ordinal)?;
+        let lease = acquire_adapter_lease_on(ordinal, count)?;
         let _dispatch = enter_on(ordinal)?;
         let workspace = Workspace::allocate(&lease, caps)?;
         Ok(Self::from_workspace(lease, workspace, growth))
@@ -2435,5 +2481,39 @@ mod fixed_projection_contract_tests {
                 Err(EngError::BadRequest(_))
             ));
         }
+    }
+
+    #[test]
+    fn capability_and_host_budget_govern_leases_beyond_two() {
+        let _serialized = crate::family::mem::host_ledger::RESERVATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(process_lease_limit(1), 4);
+        assert_eq!(process_lease_limit(2), 4);
+        assert_eq!(process_lease_limit(3), 6);
+        assert_eq!(process_lease_limit(4), 8);
+
+        // Tight host: MemTotal = 16 GiB (4 GiB floor), MemAvailable = 4 GiB + 150 MiB (< 192 MiB = 3 * 64 MiB).
+        let tight = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 4347904 kB\n",
+            None,
+        )
+        .expect("tight meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(tight));
+        let err = admit_lease_staging_headroom(3).expect_err("3rd lease exceeds 192 MiB spare");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
+
+        // Roomy host: 16 GiB total, 12 GiB available -> 8 GiB spare -> 3 and 4 leases pass.
+        let roomy = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n",
+            None,
+        )
+        .expect("roomy meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(roomy));
+        assert!(admit_lease_staging_headroom(3).is_ok());
+        assert!(admit_lease_staging_headroom(4).is_ok());
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
     }
 }

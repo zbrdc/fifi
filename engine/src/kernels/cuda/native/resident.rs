@@ -933,6 +933,14 @@ pub(in crate::kernels::cuda) fn pinned_read_f32_into(
     Ok(())
 }
 
+/// The whole pinned allocation as a read-only host slice. The owner proves no transfer
+/// is currently writing to it.
+pub(in crate::kernels::cuda) fn pinned_view(pinned: &RawPinned) -> &[u8] {
+    // SAFETY: the allocation is `pinned.bytes` bytes long, live and unfreed while `pinned` is
+    // borrowed; the caller proves no device copy is in flight.
+    unsafe { std::slice::from_raw_parts(pinned.ptr.as_ptr().cast::<u8>(), pinned.bytes) }
+}
+
 /// The whole pinned allocation as a writable host slice. The owner proves no transfer can
 /// access it while the slice lives: no copy is outstanding and no device copy ever wrote it.
 pub(in crate::kernels::cuda) fn pinned_view_mut(pinned: &mut RawPinned) -> &mut [u8] {

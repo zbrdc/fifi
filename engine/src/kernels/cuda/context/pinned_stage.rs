@@ -135,8 +135,9 @@ impl CudaContext {
         }
         let _dispatch = super::enter_on(0)?;
         let caps = admission.caps()?;
-        crate::kernels::cuda::require_device(crate::kernels::cuda::device_count()?)?;
-        let lease = super::Lease::acquire(&super::SLOTS, &TERMINAL)?;
+        let visible = crate::kernels::cuda::device_count()?;
+        crate::kernels::cuda::require_device(visible)?;
+        let lease = super::acquire_adapter_lease_on(0, visible)?;
         let (free, total) = native::memory_info().map_err(|status| {
             crate::kernels::cuda::native_error(
                 &TERMINAL,

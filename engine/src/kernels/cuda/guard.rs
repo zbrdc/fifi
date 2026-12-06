@@ -86,7 +86,8 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    /// Admits one more adapter on device 0 against `slots`.
+    /// Test helper: admits one adapter on device 0 against the default base cap (`2`).
+    #[cfg(test)]
     pub(super) fn acquire(
         slots: &'static AtomicUsize,
         failed: &'static AtomicBool,
@@ -94,25 +95,53 @@ impl Lease {
         Self::acquire_on(slots, failed, 0)
     }
 
-    /// Admits one more adapter on `device` against `slots`, or reports why it
-    /// cannot.
-    ///
-    /// A terminal backend admits nothing, even when a slot is free. The caller
-    /// has already proved `device` is a visible ordinal; this records it.
+    /// Test helper: admits one adapter on `device` against the default base cap (`2`).
+    #[cfg(test)]
     pub(super) fn acquire_on(
         slots: &'static AtomicUsize,
         failed: &'static AtomicBool,
         device: std::ffi::c_int,
     ) -> Result<Rc<Self>, EngError> {
+        Self::acquire_budgeted_on(slots, failed, device, MAX_LEASES, |_| Ok(()))
+    }
+
+    /// Admits one more adapter on `device` against `slots` up to `max_slots`,
+    /// running `admit_extra(next)` under the dispatch lock whenever `next > MAX_LEASES`.
+    pub(super) fn acquire_budgeted_on(
+        slots: &'static AtomicUsize,
+        failed: &'static AtomicBool,
+        device: std::ffi::c_int,
+        max_slots: usize,
+        mut admit_extra: impl FnMut(usize) -> Result<(), EngError>,
+    ) -> Result<Rc<Self>, EngError> {
         let _dispatch = DispatchGuard::enter(failed);
         super::ensure_usable(failed)?;
+        let cap = max_slots.max(MAX_LEASES);
+        let current = slots.load(Ordering::Acquire);
+        let Some(next) = current.checked_add(1).filter(|&next| next <= cap) else {
+            return Err(EngError::Backend {
+                operation: super::INITIALIZE_OPERATION,
+                message: if cap == MAX_LEASES {
+                    "this process already holds two CUDA adapter leases".into()
+                } else {
+                    format!("this process already holds {cap} CUDA adapter leases")
+                },
+            });
+        };
+        if next > MAX_LEASES {
+            admit_extra(next)?;
+        }
         slots
             .fetch_update(Ordering::Acquire, Ordering::Relaxed, |count| {
-                count.checked_add(1).filter(|&next| next <= MAX_LEASES)
+                count.checked_add(1).filter(|&n| n <= cap)
             })
             .map_err(|_| EngError::Backend {
                 operation: super::INITIALIZE_OPERATION,
-                message: "this process already holds two CUDA adapter leases".into(),
+                message: if cap == MAX_LEASES {
+                    "this process already holds two CUDA adapter leases".into()
+                } else {
+                    format!("this process already holds {cap} CUDA adapter leases")
+                },
             })?;
         Ok(Rc::new(Self {
             slots,
@@ -222,5 +251,26 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn budgeted_leases_enforce_extra_admission_and_scalable_cap() {
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        static FAILED: AtomicBool = AtomicBool::new(false);
+        let l1 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| Ok(())).expect("1st");
+        let l2 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 1, 4, |_| Ok(())).expect("2nd");
+        // Admission check refuses 3rd slot without leaking SLOTS.
+        let denied = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 2, 4, |_| {
+            Err(EngError::MemoryPlan("tight host staging".into()))
+        });
+        assert!(matches!(denied, Err(EngError::MemoryPlan(_))));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 2);
+        // When admission passes, 3rd and 4th devices/rings succeed up to cap 4; 5th fails.
+        let l3 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 2, 4, |_| Ok(())).expect("3rd");
+        let l4 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 3, 4, |_| Ok(())).expect("4th");
+        assert_eq!(SLOTS.load(Ordering::Acquire), 4);
+        assert!(Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| Ok(())).is_err());
+        drop((l1, l2, l3, l4));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
     }
 }
