@@ -676,11 +676,7 @@ mod tests {
         let mut other = quiet.statics.clone();
         other.memory_topology = MemoryTopologyClass::Unified;
         let three = ExecutionIdentity::new(
-            &profile_of_record(
-                build,
-                &CapabilityRecord::new(other, busy.observations),
-                &[],
-            ),
+            &profile_of_record(build, &CapabilityRecord::new(other, busy.observations), &[]),
             &[],
             PreparedTerms::default(),
         );
