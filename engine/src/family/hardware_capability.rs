@@ -532,32 +532,32 @@ mod tests {
     /// One change to a copy of the baseline observations.
     type ObservationChange = fn(&mut Observations);
 
-    /// One storage mount of a record's observations; `None` is a figure no owner reports and
-    /// `at` is the sampling instant.
-    fn mount_with(
+    /// One storage mount of a record's observations.
+    fn mount_of(
         root: &str,
-        id: Option<u64>,
-        free: Option<u64>,
-        io: CapabilityState,
-        at: u64,
+        id: Observation<u64>,
+        free: Observation<u64>,
+        io: Capability,
     ) -> StorageMount {
         StorageMount {
             root: root.to_owned(),
-            filesystem_id: id.map_or_else(
-                || Observation::unknown(STAT, "no filesystem id is readable for the path"),
-                |value| Observation::known(value, STAT, at),
-            ),
-            free_bytes: free.map_or_else(
-                || Observation::unknown(STAT, "no owner reports the free bytes"),
-                |bytes| Observation::known(bytes, STAT, at),
-            ),
-            io: Capability::new("storage.io", io, ""),
+            filesystem_id: id,
+            free_bytes: free,
+            io,
         }
     }
 
-    /// A mount sampled at instant 1, the instant every baseline figure carries.
-    fn mount(root: &str, id: u64, free: Option<u64>) -> StorageMount {
-        mount_with(root, Some(id), free, CapabilityState::Unknown, 1)
+    /// The baseline's filesystem id, free bytes and I/O record.
+    fn baseline_id() -> Observation<u64> {
+        Observation::known(11, STAT, 1)
+    }
+
+    fn baseline_free() -> Observation<u64> {
+        Observation::known(1 << 40, STAT, 1)
+    }
+
+    fn baseline_io() -> Capability {
+        Capability::new("storage.io", CapabilityState::Unknown, "")
     }
 
     /// The sorted keys of a serialized object.
@@ -648,115 +648,128 @@ mod tests {
         baseline.host_memory_reclaimable = Observation::known(2 << 30, HOST, 1);
         baseline.device_memory_available = Observation::known(20 << 30, "the device facts", 1);
         baseline.residency = Observation::known(5 << 30, "ResidencyManager", 1);
-        baseline.storage = vec![mount("/baseline", 11, Some(1 << 40))];
+        baseline.storage = vec![mount_of(
+            "/baseline",
+            baseline_id(),
+            baseline_free(),
+            baseline_io(),
+        )];
         let quiet = CapabilityRecord::new(statics(), baseline.clone());
         let one = ExecutionIdentity::new(
             &profile_of_record(build.clone(), &quiet, &[]),
             &[],
             PreparedTerms::default(),
         );
-        // Production's assembly, varied through its own inputs. Each variant changes one thing
-        // about one observation of the baseline: a figure's value, whether an owner reported it,
-        // its sampling instant, or one part of a storage mount. A sampled figure that reached
-        // the profile or the identity would change a digest here.
-        let changes: [(&str, ObservationChange); 28] = [
+        // Production's assembly, varied through its own inputs. Each variant changes every
+        // property of one observation of the baseline — its value, its owner, its sampling
+        // instant, and the reason when no owner reports it — or one part of a storage mount: its
+        // root, its I/O record, or the number of mounts. A profile or an identity that depended
+        // on any property of an observation would therefore change a digest here.
+        let changes: [(&str, ObservationChange); 25] = [
             ("cpu_threads", |o| {
-                o.cpu_threads = Observation::known(2, THREADS, 1)
+                o.cpu_threads = Observation::known(2, "another owner", 2)
             }),
             ("cpu_threads unknown", |o| {
-                o.cpu_threads = Observation::unknown(THREADS, "no owner")
-            }),
-            ("cpu_threads sampling instant", |o| {
-                o.cpu_threads = Observation::known(8, THREADS, 2)
+                o.cpu_threads = Observation::unknown("another owner", "another reason")
             }),
             ("host_memory_total", |o| {
-                o.host_memory_total = Observation::known(1 << 41, HOST, 1)
+                o.host_memory_total = Observation::known(1 << 41, "another owner", 2)
             }),
             ("host_memory_total unknown", |o| {
-                o.host_memory_total = Observation::unknown(HOST, "no owner")
-            }),
-            ("host_memory_total sampling instant", |o| {
-                o.host_memory_total = Observation::known(1 << 40, HOST, 2)
+                o.host_memory_total = Observation::unknown("another owner", "another reason")
             }),
             ("host_memory_available", |o| {
-                o.host_memory_available = Observation::known(2 << 30, HOST, 1)
+                o.host_memory_available = Observation::known(2 << 30, "another owner", 2)
             }),
             ("host_memory_available unknown", |o| {
-                o.host_memory_available = Observation::unknown(HOST, "no owner")
+                o.host_memory_available = Observation::unknown("another owner", "another reason")
             }),
             ("host_memory_reserved", |o| {
-                o.host_memory_reserved = Observation::known(2 << 30, HOST, 1)
+                o.host_memory_reserved = Observation::known(2 << 30, "another owner", 2)
             }),
             ("host_memory_reserved unknown", |o| {
-                o.host_memory_reserved = Observation::unknown(HOST, "no owner")
+                o.host_memory_reserved = Observation::unknown("another owner", "another reason")
             }),
             ("host_memory_reclaimable", |o| {
-                o.host_memory_reclaimable = Observation::known(3 << 30, HOST, 1)
+                o.host_memory_reclaimable = Observation::known(3 << 30, "another owner", 2)
             }),
             ("host_memory_reclaimable unknown", |o| {
-                o.host_memory_reclaimable = Observation::unknown(HOST, "no owner")
+                o.host_memory_reclaimable = Observation::unknown("another owner", "another reason")
             }),
             ("host_commitments", |o| {
-                o.host_commitments = Observation::known(4 << 30, LEDGER, 1)
+                o.host_commitments = Observation::known(4 << 30, "another owner", 2)
             }),
             ("host_commitments unknown", |o| {
-                o.host_commitments = Observation::unknown(LEDGER, "no owner")
+                o.host_commitments = Observation::unknown("another owner", "another reason")
             }),
             ("host_pressure", |o| {
-                o.host_pressure = Observation::known(6 << 30, HOST, 1)
+                o.host_pressure = Observation::known(6 << 30, "another owner", 2)
             }),
             ("host_pressure unknown", |o| {
-                o.host_pressure = Observation::unknown(HOST, "no owner")
+                o.host_pressure = Observation::unknown("another owner", "another reason")
             }),
             ("device_memory_available", |o| {
-                o.device_memory_available = Observation::known(21 << 30, "the device facts", 1)
+                o.device_memory_available = Observation::known(21 << 30, "another owner", 2)
             }),
             ("device_memory_available unknown", |o| {
-                o.device_memory_available = Observation::unknown("the device facts", "no owner")
+                o.device_memory_available = Observation::unknown("another owner", "another reason")
             }),
             ("residency", |o| {
-                o.residency = Observation::known(6 << 30, "ResidencyManager", 1)
+                o.residency = Observation::known(6 << 30, "another owner", 2)
             }),
             ("residency unknown", |o| {
-                o.residency = Observation::unknown("ResidencyManager", "no owner")
+                o.residency = Observation::unknown("another owner", "another reason")
             }),
             ("storage root", |o| {
-                o.storage = vec![mount("/variant", 11, Some(1 << 40))]
+                o.storage = vec![mount_of(
+                    "/variant",
+                    baseline_id(),
+                    baseline_free(),
+                    baseline_io(),
+                )]
             }),
             ("storage filesystem id", |o| {
-                o.storage = vec![mount("/baseline", 22, Some(1 << 40))]
+                o.storage = vec![mount_of(
+                    "/baseline",
+                    Observation::known(22, "another owner", 2),
+                    baseline_free(),
+                    baseline_io(),
+                )]
             }),
             ("storage filesystem id unknown", |o| {
-                o.storage = vec![mount_with(
+                o.storage = vec![mount_of(
                     "/baseline",
-                    None,
-                    Some(1 << 40),
-                    CapabilityState::Unknown,
-                    1,
+                    Observation::unknown("another owner", "another reason"),
+                    baseline_free(),
+                    baseline_io(),
                 )]
             }),
             ("storage free bytes", |o| {
-                o.storage = vec![mount("/baseline", 11, Some(2 << 40))]
-            }),
-            ("storage free bytes unknown", |o| {
-                o.storage = vec![mount("/baseline", 11, None)]
-            }),
-            ("storage io state", |o| {
-                o.storage = vec![mount_with(
+                o.storage = vec![mount_of(
                     "/baseline",
-                    Some(11),
-                    Some(1 << 40),
-                    CapabilityState::Unmeasured,
-                    1,
+                    baseline_id(),
+                    Observation::known(2 << 40, "another owner", 2),
+                    baseline_io(),
                 )]
             }),
-            ("storage sampling instant", |o| {
-                o.storage = vec![mount_with(
+            ("storage free bytes unknown", |o| {
+                o.storage = vec![mount_of(
                     "/baseline",
-                    Some(11),
-                    Some(1 << 40),
-                    CapabilityState::Unknown,
-                    2,
+                    baseline_id(),
+                    Observation::unknown("another owner", "another reason"),
+                    baseline_io(),
+                )]
+            }),
+            ("storage io", |o| {
+                o.storage = vec![mount_of(
+                    "/baseline",
+                    baseline_id(),
+                    baseline_free(),
+                    Capability::new(
+                        "storage.other_io",
+                        CapabilityState::Unmeasured,
+                        "another reason",
+                    ),
                 )]
             }),
             ("storage mount count", |o| {
