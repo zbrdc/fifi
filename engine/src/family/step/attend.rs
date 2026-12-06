@@ -1126,10 +1126,12 @@ mod tests {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn the_metal_device_refuses_an_indexer_scored_visit_by_name() {
-        assert!(
-            !<super::super::rows::Metal as Device>::SPARSE_ATTEND,
-            "the Metal device keeps the capability default"
-        );
+        const {
+            assert!(
+                !<super::super::rows::Metal as Device>::SPARSE_ATTEND,
+                "the Metal device keeps the capability default"
+            );
+        }
         let text = Scoring::check_sparse_device::<super::super::rows::Metal>("qwen")
             .expect_err("a Metal device refuses the sparse read")
             .describe();

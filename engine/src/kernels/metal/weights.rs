@@ -293,7 +293,7 @@ impl MetalWeights {
             EngError::Checkpoint("a query/gate merge needs the mapped GGUF file".into())
         })?;
         for fuse in fuses {
-            let source = |name: &str| {
+            let source = |name: &str| -> Result<(&crate::weights::GgufTensor, &[u8]), EngError> {
                 let tensor = map.header().tensor(name).ok_or_else(|| {
                     EngError::Checkpoint(format!("tensor {name} is fused but not in the file"))
                 })?;

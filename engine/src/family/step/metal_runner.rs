@@ -462,6 +462,7 @@ impl MetalStepRunner {
                     scoring: Scoring::Rotary {
                         stem: stem.clone(),
                         gate: None,
+                        norms: true,
                     },
                     slot: i,
                 },
@@ -1826,11 +1827,8 @@ mod tests {
         assert_eq!(stepper.kept_generation(), 2);
 
         // End-to-end SerialDecode::with_reuse save + restore round-trip on Metal.
-        let mut exec = SerialDecode::new(stepper, vec![], vocab, 15).with_reuse(
-            4,
-            Some(64 << 20),
-            |_| Ok(()),
-        );
+        let mut exec =
+            SerialDecode::new(stepper, vec![], vocab, 15).with_reuse(4, Some(64 << 20), |_| Ok(()));
         let mut session = DecodeSession::default();
         exec.prefill(&mut session, &prefix).expect("prefill prefix");
         assert!(

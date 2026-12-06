@@ -13,10 +13,7 @@
 // The scoring that names an indexer is a seam of the gated step layer (see `recipe`); a host
 // build reaches only the math and its tests.
 #![cfg_attr(
-    not(any(
-        feature = "native-cuda",
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-    )),
+    not(feature = "native-cuda"),
     allow(
         dead_code,
         reason = "the plain build reaches the indexer's math through its tests; a device build \
