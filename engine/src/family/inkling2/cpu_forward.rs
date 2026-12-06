@@ -350,6 +350,7 @@ pub(super) struct InklingSnapshotSpec {
     taps: Vec<usize>,
     local_kv_format: crate::family::kv_format::KvFormat,
     global_kv_format: crate::family::kv_format::KvFormat,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
 }
 
 impl InklingSnapshotSpec {
@@ -372,6 +373,7 @@ impl InklingSnapshotSpec {
             taps: Vec::new(),
             local_kv_format: crate::family::kv_format::KvFormat::F32,
             global_kv_format: crate::family::kv_format::KvFormat::F32,
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         }
     }
 
@@ -428,11 +430,10 @@ impl InklingSnapshotSpec {
                 Attention::Local => self.local_kv_format,
                 Attention::Global => self.global_kv_format,
             };
-            builder = builder.push_attention(AttentionSpec::uniform(
-                format,
-                KvRowShape { heads_kv, head_dim },
-                window,
-            ));
+            builder = builder.push_attention(
+                AttentionSpec::uniform(format, KvRowShape { heads_kv, head_dim }, window)
+                    .with_transform(self.kv_transform),
+            );
         }
         if !self.taps.is_empty() {
             builder = builder.push_attention(AttentionSpec::single_plane(
@@ -1598,9 +1599,48 @@ impl CpuForward {
         self.serve.as_ref().map(|s| &s.snapshot_shape)
     }
 
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn has_native_relative_rings(&self) -> bool {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal_relative_rings() {
+            return true;
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if self.cuda_relative_attention().is_ok() {
+            return true;
+        }
+        false
+    }
+
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn has_metal_relative_rings(&self) -> bool {
         self.metal_relative_ref().is_ok()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn cuda_relative_attention(
+        &self,
+    ) -> Result<
+        &crate::family::inkling2::cuda_projection::gguf::attention::ResidentAttention,
+        EngError,
+    > {
+        if !self.taps.is_empty() {
+            return Err(bad(
+                "Inkling CUDA native persistence requires taps to be empty",
+            ));
+        }
+        let Weights::Gguf(weights) = &self.weights else {
+            return Err(bad("Inkling CUDA native persistence requires GGUF weights"));
+        };
+        weights
+            .resident_attention()
+            .map(|(_, attn)| attn)
+            .ok_or_else(|| {
+                bad("Inkling CUDA native persistence requires active resident attention")
+            })
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -1614,19 +1654,29 @@ impl CpuForward {
             .ok_or_else(|| bad("Inkling Metal native persistence requires active Metal rings"))
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn pack_metal_conv_ring(
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    fn pack_device_conv_ring(
         &mut self,
         positions: usize,
         fixed_cap: usize,
     ) -> Result<Vec<u8>, EngError> {
-        self.sync_metal_resident_convs_to_host()?;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.has_metal_relative_rings() {
+            self.sync_metal_resident_convs_to_host()?;
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if self.cuda_relative_attention().is_ok() {
+            self.materialize_token_rows_with_kv(false)?;
+        }
         let spec = self.snapshot_spec();
         let mut buf = Vec::with_capacity(fixed_cap);
         for (visit_spec, visit_state) in self.visits.iter().zip(&self.state) {
             if visit_state.position() != positions {
                 return Err(bad(format!(
-                    "Inkling Metal visit {} position {} != state position {positions}",
+                    "Inkling device visit {} position {} != state position {positions}",
                     visit_spec.state_slot,
                     visit_state.position(),
                 )));
@@ -1637,8 +1687,16 @@ impl CpuForward {
         Ok(buf)
     }
 
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn commit_metal_restore(&mut self, positions: usize, conv_buf: &[u8]) -> Result<(), EngError> {
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    fn commit_device_restore(
+        &mut self,
+        positions: usize,
+        conv_buf: &[u8],
+        ring_only: bool,
+    ) -> Result<(), EngError> {
         let spec = self.snapshot_spec();
         let mut cursor = 0usize;
         let mut visits = Vec::with_capacity(self.visits.len());
@@ -1651,48 +1709,79 @@ impl CpuForward {
                 kv_width,
                 spec.hidden,
                 &conv_buf[cursor..cursor + conv_len],
+                ring_only,
             )?);
             cursor += conv_len;
         }
-        if let Some((metal, _, _)) = self.weights.metal_ref() {
-            metal.invalidate_resident_decode_convs();
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        {
+            if let Some((metal, _, _)) = self.weights.metal_ref() {
+                metal.invalidate_resident_decode_convs();
+            }
+            self.metal_streaming_restore = None;
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            if let Ok(attn) = self.cuda_relative_attention() {
+                attn.set_restored_cursors(positions);
+            }
+            if let Some(token) = self.resident_token.as_mut() {
+                token.clear_warm();
+            }
         }
         self.window = None;
         self.features.clear();
         self.state = visits;
         self.position = positions;
         self.failed = false;
-        self.metal_streaming_restore = None;
         Ok(())
     }
 
-    /// Packs the active Metal state (fixed conv ring + native F16/Int8 K and V ring bytes)
-    /// directly into one compact [`crate::family::step::snapshot::StateSnapshot`] via shared
+    /// Packs the active Metal or CUDA state (fixed conv ring + native F16/Int8/transformed K
+    /// and V ring bytes) directly into one compact
+    /// [`crate::family::step::snapshot::StateSnapshot`] via shared
     /// [`crate::family::step::state_disk::pack_snapshot_planes`].
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn pack_metal_native(
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn pack_device_native(
         &mut self,
         shape: &crate::family::step::snapshot::SnapshotShape,
     ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
         let positions = self.position;
-        let conv_buf = self.pack_metal_conv_ring(positions, shape.ring.unwrap_or(0))?;
-        let metal = self.metal_relative_ref()?;
+        let conv_buf = self.pack_device_conv_ring(positions, shape.ring.unwrap_or(0))?;
+        let this = &*self;
         crate::family::step::state_disk::pack_snapshot_planes(
             shape,
             positions,
             conv_buf,
             |slot, start, rows, k_dst, v_opt| {
-                let v_dst = v_opt.ok_or_else(|| bad("Inkling Metal visit requires V plane"))?;
-                metal.read_relative_ring_raw_range(slot, positions, start, rows, k_dst, v_dst)
+                let v_dst = v_opt.ok_or_else(|| bad("Inkling native visit requires V plane"))?;
+                #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+                if let Ok(metal) = this.metal_relative_ref() {
+                    return metal
+                        .read_relative_ring_raw_range(slot, positions, start, rows, k_dst, v_dst);
+                }
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                if let Ok(attn) = this.cuda_relative_attention() {
+                    return attn.read_ring_raw_range(slot, positions, start, rows, k_dst, v_dst);
+                }
+                Err(bad(
+                    "Inkling native persistence requires active device rings",
+                ))
             },
         )
     }
 
-    /// Restores a compact native F16/Int8 [`crate::family::step::snapshot::StateSnapshot`] buffer
-    /// directly into Metal rings and host conv tails via shared
+    /// Restores a compact native [`crate::family::step::snapshot::StateSnapshot`] buffer
+    /// directly into Metal/CUDA device rings and host conv tails via shared
     /// [`crate::family::step::state_disk::unpack_snapshot_planes`].
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(super) fn restore_metal_native(
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn restore_device_native(
         &mut self,
         shape: &crate::family::step::snapshot::SnapshotShape,
         fed: usize,
@@ -1700,20 +1789,53 @@ impl CpuForward {
     ) -> Result<(), EngError> {
         if fed > self.context {
             return Err(bad(format!(
-                "Inkling Metal native restore fed {fed} > context {}",
+                "Inkling native restore fed {fed} > context {}",
                 self.context
             )));
         }
-        let metal = self.metal_relative_ref()?;
-        let conv_bytes = crate::family::step::state_disk::unpack_snapshot_planes(
-            shape,
-            fed,
-            data,
-            |slot, first_pos, count, is_value, raw| {
-                metal.write_relative_ring_raw_slice(slot, first_pos, count, is_value, raw)
-            },
-        )?;
-        self.commit_metal_restore(fed, conv_bytes)
+        let (expected_bytes, _, _) =
+            crate::family::step::state_disk::plan_snapshot_slab(shape, fed)?;
+        if data.len() != expected_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "snapshot restore buffer {} B != expected {expected_bytes} B",
+                data.len()
+            )));
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let cuda_ring_only = if self.cuda_relative_attention().is_ok() {
+            self.cuda_relative_attention()?.invalidate();
+            self.ensure_progressive_kv_capacity(fed)?;
+            fed > 0
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let cuda_ring_only = false;
+        let conv_bytes = {
+            let this = &*self;
+            crate::family::step::state_disk::unpack_snapshot_planes(
+                shape,
+                fed,
+                data,
+                |slot, first_pos, count, is_value, raw| {
+                    #[cfg(all(
+                        feature = "native-metal",
+                        target_os = "macos",
+                        target_arch = "aarch64"
+                    ))]
+                    if let Ok(metal) = this.metal_relative_ref() {
+                        return metal
+                            .write_relative_ring_raw_slice(slot, first_pos, count, is_value, raw);
+                    }
+                    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                    if let Ok(attn) = this.cuda_relative_attention() {
+                        return attn.write_ring_raw_slice(slot, first_pos, count, is_value, raw);
+                    }
+                    Err(bad("Inkling native restore requires active device rings"))
+                },
+            )?
+        };
+        self.commit_device_restore(fed, conv_bytes, cuda_ring_only)
     }
 
     /// Exports a sparse [`crate::family::kv_disk::SparseCanonicalSlot`] carrying fixed conv state,
@@ -1732,7 +1854,7 @@ impl CpuForward {
             return Ok(None);
         }
         let positions = self.position;
-        let conv_buf = self.pack_metal_conv_ring(positions, shape.ring.unwrap_or(0))?;
+        let conv_buf = self.pack_device_conv_ring(positions, shape.ring.unwrap_or(0))?;
         let metal = self.metal_relative_ref()?;
         crate::family::step::state_disk::export_sparse_snapshot_slot(
             &shape,
@@ -1816,7 +1938,7 @@ impl CpuForward {
             ));
         };
         let conv_buf = reassembler.finish(positions)?;
-        self.commit_metal_restore(positions, &conv_buf)
+        self.commit_device_restore(positions, &conv_buf, false)
     }
 
     /// Aborts a failed or corrupt streaming restore and resets sequence state cleanly.
@@ -1875,11 +1997,12 @@ impl CpuForward {
         self.failed
     }
 
-    fn metal_kv_formats(
+    fn device_kv_formats_and_transform(
         &self,
     ) -> (
         crate::family::kv_format::KvFormat,
         crate::family::kv_format::KvFormat,
+        crate::family::kv_format::KvTransformMeta,
     ) {
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if let Ok(metal) = self.metal_relative_ref() {
@@ -1893,16 +2016,27 @@ impl CpuForward {
                         crate::family::step::inkling_metal::map_relative_kv_format,
                     )
             };
-            return (find_fmt(Attention::Local), find_fmt(Attention::Global));
+            return (
+                find_fmt(Attention::Local),
+                find_fmt(Attention::Global),
+                crate::family::kv_format::KvTransformMeta::NONE,
+            );
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Ok(attn) = self.cuda_relative_attention() {
+            let (fmt, tx) = attn.snapshot_kv_format();
+            return (fmt, fmt, tx);
         }
         (
             crate::family::kv_format::KvFormat::F32,
             crate::family::kv_format::KvFormat::F32,
+            crate::family::kv_format::KvTransformMeta::NONE,
         )
     }
 
     pub(super) fn snapshot_spec(&self) -> InklingSnapshotSpec {
-        let (local_kv_format, global_kv_format) = self.metal_kv_formats();
+        let (local_kv_format, global_kv_format, kv_transform) =
+            self.device_kv_formats_and_transform();
         InklingSnapshotSpec {
             visits: self.visits.clone(),
             context: self.context,
@@ -1916,6 +2050,7 @@ impl CpuForward {
             taps: self.taps.clone(),
             local_kv_format,
             global_kv_format,
+            kv_transform,
         }
     }
 
@@ -3478,7 +3613,109 @@ mod query_scale_tests {
             taps,
             local_kv_format: crate::family::kv_format::KvFormat::F32,
             global_kv_format: crate::family::kv_format::KvFormat::F32,
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         }
+    }
+
+    #[test]
+    fn inkling_native_hadamard_snapshot_preserves_int8_g32_transform_identity_and_fails_closed() {
+        use crate::family::kv_format::{KvFormat, KvTransformMeta};
+        use crate::family::step::state_disk::{pack_snapshot_planes, unpack_snapshot_planes};
+
+        const INT8_G32: KvFormat = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let mut base = synthetic_spec(Vec::new());
+        base.swa_head_dim = 128;
+        base.global_head_dim = 128;
+        let plain_f32_shape = base.shape().expect("plain f32 shape");
+
+        let mut q8_plain_spec = InklingSnapshotSpec {
+            visits: base.visits.clone(),
+            context: base.context,
+            past: base.past,
+            hidden: base.hidden,
+            swa_kv_heads: base.swa_kv_heads,
+            swa_head_dim: base.swa_head_dim,
+            global_kv_heads: base.global_kv_heads,
+            global_head_dim: base.global_head_dim,
+            window: base.window,
+            taps: Vec::new(),
+            local_kv_format: INT8_G32,
+            global_kv_format: INT8_G32,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let q8_plain_shape = q8_plain_spec.shape().expect("plain q8 shape");
+
+        q8_plain_spec.kv_transform = KvTransformMeta::QWEN36_Q8_DH256;
+        assert!(
+            q8_plain_spec.shape().is_err(),
+            "head_dim=128 Inkling layout must reject d=256 transform"
+        );
+
+        q8_plain_spec.kv_transform = KvTransformMeta::INKLING_DH128;
+        let h128_shape = q8_plain_spec.shape().expect("h128 shape");
+        assert!(h128_shape.has_visit_transforms());
+        for slot in 0..h128_shape.visits.len() {
+            assert_eq!(
+                h128_shape.effective_visit_transform(slot),
+                KvTransformMeta::INKLING_DH128
+            );
+        }
+        assert!(
+            !h128_shape.same_layout(&q8_plain_shape),
+            "transformed shape must reject untagged Int8 snapshot"
+        );
+        assert!(
+            !h128_shape.same_layout(&plain_f32_shape),
+            "transformed Int8 shape must reject F32 snapshot"
+        );
+
+        let positions = 12usize;
+        let conv_bytes = q8_plain_shape.ring.unwrap();
+        let fixed_in: Vec<u8> = (0..conv_bytes).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let plane_pattern = |slot: usize, is_v: bool, first: usize, row: usize, idx: usize| -> u8 {
+            ((slot * 31 + usize::from(is_v) * 17 + (first + row) * 13 + idx * 5) % 241) as u8
+        };
+        let snap = pack_snapshot_planes(
+            &h128_shape,
+            positions,
+            fixed_in.clone(),
+            |slot, first, rows, k_dst, v_opt| {
+                let v_dst = v_opt.expect("V plane");
+                let k_row = k_dst.len() / rows;
+                for r in 0..rows {
+                    for i in 0..k_row {
+                        k_dst[r * k_row + i] = plane_pattern(slot, false, first, r, i);
+                        v_dst[r * k_row + i] = plane_pattern(slot, true, first, r, i);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("pack native Int8 + dh128 slab");
+        assert_eq!(snap.shape(), &h128_shape);
+
+        let mut restored_planes = Vec::new();
+        let fixed_out = unpack_snapshot_planes(
+            &h128_shape,
+            positions,
+            snap.buffer(),
+            |slot, first_pos, rows, is_v, bytes| {
+                let row_bytes = bytes.len() / rows;
+                for r in 0..rows {
+                    for (i, &got) in bytes[r * row_bytes..(r + 1) * row_bytes].iter().enumerate() {
+                        assert_eq!(got, plane_pattern(slot, is_v, first_pos, r, i));
+                    }
+                }
+                restored_planes.push((slot, first_pos, rows, is_v, bytes.len()));
+                Ok(())
+            },
+        )
+        .expect("unpack native Int8 + dh128 slab");
+        assert_eq!(fixed_out, fixed_in.as_slice());
+        assert_eq!(restored_planes.len(), h128_shape.visits.len() * 2);
     }
 
     #[test]

@@ -763,13 +763,14 @@ impl TokenWorkspace {
         }
     }
 
-    /// Reads the K/V rows and the four convolution histories of every resident visit back
-    /// into the host state. Explicit events only: a snapshot, the host-orchestrated path, or a
-    /// prefill after a chain token. `restore` and `reset` replace the sequence instead.
-    pub(in super::super) fn materialize(
+    /// Reads the four convolution histories (and optionally K/V rows when `include_kv` is true)
+    /// of every resident visit back into the host state. Explicit events only: a snapshot, the
+    /// host-orchestrated path, or a prefill after a chain token.
+    pub(in super::super) fn materialize_with_kv(
         &mut self,
         cuda: &GgufCuda,
         cursor: Cursor<'_>,
+        include_kv: bool,
     ) -> Result<(), EngError> {
         let Cursor {
             states,
@@ -797,7 +798,9 @@ impl TokenWorkspace {
             if !states[slot].is_resident() {
                 continue;
             }
-            let (keys, values) = attention.download_ring(&self.stream, slot, position)?;
+            let kv = include_kv
+                .then(|| attention.download_ring(&self.stream, slot, position))
+                .transpose()?;
             let rows = position.min(past);
             let mut histories = Vec::with_capacity(s.w.layout.histories.len());
             for region in s.w.layout.histories {
@@ -818,11 +821,7 @@ impl TokenWorkspace {
                 histories.push(plane);
             }
             let [k, v, attn, mlp] = <[Vec<Vec<f32>>; 4]>::try_from(histories).unwrap();
-            states[slot].adopt_resident(
-                (keys, values),
-                [k, v, attn, mlp],
-                (past, capacities[slot]),
-            );
+            states[slot].adopt_resident(kv, [k, v, attn, mlp], (past, capacities[slot]));
         }
         self.warm.fill(false);
         Ok(())

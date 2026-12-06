@@ -406,6 +406,201 @@ impl RelativeKvFormat {
         Ok(())
     }
 
+    fn raw_ring_spans(first_pos: usize, count: usize, capacity: usize) -> [(usize, usize); 2] {
+        let start = first_pos % capacity;
+        let first = count.min(capacity - start);
+        [(start, first), (0, count - first)]
+    }
+
+    /// Reads `count` raw native rows (`first_pos..first_pos + count`) from a K or V device ring
+    /// into canonical per-row bytes (`[codes(128)|scales(8)]` per head for `Int8`; raw native
+    /// elements for `F16`/`F32`), without dequantization or inverse transform.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_ring_raw_range(
+        self,
+        stream: &DeviceStream,
+        arena: &DeviceBuffer,
+        base: usize,
+        capacity: usize,
+        kv_heads: usize,
+        position: usize,
+        first_pos: usize,
+        count: usize,
+        dst: &mut [u8],
+    ) -> Result<(), EngError> {
+        if capacity == 0 {
+            return Err(EngError::Checkpoint(
+                "relative raw ring read: zero capacity".into(),
+            ));
+        }
+        let row_bytes = self.row_bytes(kv_heads);
+        let need = count
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("relative raw ring read overflows".into()))?;
+        if dst.len() != need {
+            return Err(EngError::Checkpoint(format!(
+                "relative raw ring read len {} != expected {need}",
+                dst.len()
+            )));
+        }
+        let oldest = position.saturating_sub(capacity);
+        let end = first_pos
+            .checked_add(count)
+            .ok_or_else(|| EngError::Checkpoint("relative raw ring range overflows".into()))?;
+        if first_pos < oldest || end > position {
+            return Err(EngError::Checkpoint(format!(
+                "relative raw ring read {first_pos}..{end} outside active {oldest}..{position}"
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let splits = Self::raw_ring_spans(first_pos, count, capacity);
+        if self == Self::Int8 {
+            let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+            let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+            let scales_base = base + capacity * codes_row;
+            let mut codes = vec![0u8; count * codes_row];
+            let mut scales = vec![0u8; count * scales_row];
+            let (mut read_c, mut read_s) = (0usize, 0usize);
+            for (at, n) in splits {
+                if n > 0 {
+                    let (clen, slen) = (n * codes_row, n * scales_row);
+                    arena.read_at(
+                        stream,
+                        base + at * codes_row,
+                        &mut codes[read_c..read_c + clen],
+                    )?;
+                    arena.read_at(
+                        stream,
+                        scales_base + at * scales_row,
+                        &mut scales[read_s..read_s + slen],
+                    )?;
+                    read_c += clen;
+                    read_s += slen;
+                }
+            }
+            for ((dst_row, code_row), scale_row) in dst
+                .chunks_exact_mut(row_bytes)
+                .zip(codes.chunks_exact(codes_row))
+                .zip(scales.chunks_exact(scales_row))
+            {
+                for ((out_h, ch), sh) in dst_row
+                    .as_chunks_mut::<INT8_HEAD_BYTES>()
+                    .0
+                    .iter_mut()
+                    .zip(code_row.as_chunks::<INT8_HEAD_CODES_BYTES>().0.iter())
+                    .zip(scale_row.as_chunks::<INT8_HEAD_SCALES_BYTES>().0.iter())
+                {
+                    out_h[..INT8_HEAD_CODES_BYTES].copy_from_slice(ch);
+                    out_h[INT8_HEAD_CODES_BYTES..].copy_from_slice(sh);
+                }
+            }
+        } else {
+            let mut read = 0usize;
+            for (at, n) in splits {
+                if n > 0 {
+                    let len = n * row_bytes;
+                    arena.read_at(stream, base + at * row_bytes, &mut dst[read..read + len])?;
+                    read += len;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `count` raw canonical rows (`first_pos..first_pos + count`) directly into one K or V
+    /// device ring without forward rotation or re-quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_ring_raw_slice(
+        self,
+        stream: &DeviceStream,
+        arena: &DeviceBuffer,
+        base: usize,
+        capacity: usize,
+        kv_heads: usize,
+        first_pos: usize,
+        count: usize,
+        src: &[u8],
+    ) -> Result<(), EngError> {
+        if capacity == 0 || count > capacity {
+            return Err(EngError::Checkpoint(format!(
+                "relative raw ring write: count {count} invalid for capacity {capacity}"
+            )));
+        }
+        let row_bytes = self.row_bytes(kv_heads);
+        let need = count
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("relative raw ring write overflows".into()))?;
+        if src.len() != need {
+            return Err(EngError::Checkpoint(format!(
+                "relative raw ring write len {} != expected {need}",
+                src.len()
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let splits = Self::raw_ring_spans(first_pos, count, capacity);
+        if self == Self::Int8 {
+            let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+            let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+            let scales_base = base + capacity * codes_row;
+            let mut codes = vec![0u8; count * codes_row];
+            let mut scales = vec![0u8; count * scales_row];
+            for ((src_row, code_row), scale_row) in src
+                .chunks_exact(row_bytes)
+                .zip(codes.chunks_exact_mut(codes_row))
+                .zip(scales.chunks_exact_mut(scales_row))
+            {
+                for ((in_h, ch), sh) in src_row
+                    .as_chunks::<INT8_HEAD_BYTES>()
+                    .0
+                    .iter()
+                    .zip(
+                        code_row
+                            .as_chunks_mut::<INT8_HEAD_CODES_BYTES>()
+                            .0
+                            .iter_mut(),
+                    )
+                    .zip(
+                        scale_row
+                            .as_chunks_mut::<INT8_HEAD_SCALES_BYTES>()
+                            .0
+                            .iter_mut(),
+                    )
+                {
+                    ch.copy_from_slice(&in_h[..INT8_HEAD_CODES_BYTES]);
+                    sh.copy_from_slice(&in_h[INT8_HEAD_CODES_BYTES..]);
+                }
+            }
+            let (mut read_c, mut read_s) = (0usize, 0usize);
+            for (at, n) in splits {
+                if n > 0 {
+                    let (clen, slen) = (n * codes_row, n * scales_row);
+                    arena.write_at(stream, base + at * codes_row, &codes[read_c..read_c + clen])?;
+                    arena.write_at(
+                        stream,
+                        scales_base + at * scales_row,
+                        &scales[read_s..read_s + slen],
+                    )?;
+                    read_c += clen;
+                    read_s += slen;
+                }
+            }
+        } else {
+            let mut read = 0usize;
+            for (at, n) in splits {
+                if n > 0 {
+                    let len = n * row_bytes;
+                    arena.write_at(stream, base + at * row_bytes, &src[read..read + len])?;
+                    read += len;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Copies the leading `populated_rows` of an unwrapped K or V ring plane (`0..populated_rows`)
     /// directly device-to-device from `src` (capacity `old_capacity`) into `dst` (capacity
     /// `new_capacity`), preserving bit-exact `F32`, `F16`, or split-plane `Int8` codes and scales

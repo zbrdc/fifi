@@ -389,6 +389,13 @@ impl CpuForward {
     pub(in crate::family::inkling2::cpu_forward) fn materialize_token_rows(
         &mut self,
     ) -> Result<(), EngError> {
+        self.materialize_token_rows_with_kv(true)
+    }
+
+    pub(in crate::family::inkling2::cpu_forward) fn materialize_token_rows_with_kv(
+        &mut self,
+        include_kv: bool,
+    ) -> Result<(), EngError> {
         if !self.state.iter().any(VisitState::is_resident) {
             return Ok(());
         }
@@ -412,7 +419,7 @@ impl CpuForward {
         let outcome = self.resident_token.as_mut().map_or(
             Err(bad("resident rows without the token arenas")),
             |ws| {
-                ws.materialize(
+                ws.materialize_with_kv(
                     cuda,
                     Cursor {
                         states: &mut states,
@@ -420,6 +427,7 @@ impl CpuForward {
                         past,
                         capacities: &capacities,
                     },
+                    include_kv,
                 )
             },
         );

@@ -1977,11 +1977,12 @@ pub(crate) fn plan_snapshot_slab(
 #[cfg_attr(
     not(any(
         test,
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
     )),
     allow(
         dead_code,
-        reason = "shared canonical slab helper used by native Metal snapshot persistence and tests"
+        reason = "shared canonical slab helper used by native device snapshot persistence and tests"
     )
 )]
 pub(crate) fn pack_snapshot_planes(
@@ -2041,11 +2042,12 @@ pub(crate) fn pack_snapshot_planes(
 #[cfg_attr(
     not(any(
         test,
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
     )),
     allow(
         dead_code,
-        reason = "shared canonical slab helper used by native Metal snapshot restore and tests"
+        reason = "shared canonical slab helper used by native device snapshot restore and tests"
     )
 )]
 pub(crate) fn unpack_snapshot_planes<'a>(

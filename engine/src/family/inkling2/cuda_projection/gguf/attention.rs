@@ -166,6 +166,7 @@ pub(in crate::family::inkling2) struct History<'a> {
 
 pub(in crate::family::inkling2) struct ResidentAttention {
     visits: Vec<Visit>,
+    kv_transform: KvTransformMeta,
     arena: DeviceBuffer,
     /// Present only when opt-in `FIFI_PROGRESSIVE_KV=1` is armed and `logical_context > init`.
     progressive: RefCell<Option<ProgressiveGlobalKv>>,
@@ -611,6 +612,7 @@ impl Plan {
         });
         Ok(Ok(ResidentAttention {
             visits: self.visits,
+            kv_transform: self.kv_transform,
             arena,
             progressive: RefCell::new(progressive_state),
             scratch_at,
@@ -1044,6 +1046,90 @@ impl ResidentAttention {
         if let Some(aux) = self.local_aux.borrow_mut().as_mut() {
             aux.invalidate();
         }
+    }
+
+    pub(in crate::family::inkling2) fn snapshot_kv_format(
+        &self,
+    ) -> (crate::family::kv_format::KvFormat, KvTransformMeta) {
+        let fmt = self
+            .visits
+            .first()
+            .map_or(crate::family::kv_format::KvFormat::F32, |v| {
+                v.kv_format.kv_format()
+            });
+        (fmt, self.kv_transform)
+    }
+
+    pub(in crate::family::inkling2) fn read_ring_raw_range(
+        &self,
+        slot: usize,
+        position: usize,
+        first_pos: usize,
+        count: usize,
+        k_out: &mut [u8],
+        v_out: &mut [u8],
+    ) -> Result<(), EngError> {
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
+        let cap = visit.shape.capacity;
+        let h = visit.shape.kv_heads;
+        visit.kv_format.download_ring_raw_range(
+            &self.stream,
+            kv_buf,
+            visit.cache_at,
+            cap,
+            h,
+            position,
+            first_pos,
+            count,
+            k_out,
+        )?;
+        visit.kv_format.download_ring_raw_range(
+            &self.stream,
+            kv_buf,
+            visit.cache_at + visit.cache_bytes,
+            cap,
+            h,
+            position,
+            first_pos,
+            count,
+            v_out,
+        )
+    }
+
+    pub(in crate::family::inkling2) fn write_ring_raw_slice(
+        &self,
+        slot: usize,
+        first_pos: usize,
+        count: usize,
+        is_value: bool,
+        src: &[u8],
+    ) -> Result<(), EngError> {
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
+        let base = if is_value {
+            visit.cache_at + visit.cache_bytes
+        } else {
+            visit.cache_at
+        };
+        visit.kv_format.upload_ring_raw_slice(
+            &self.stream,
+            kv_buf,
+            base,
+            visit.shape.capacity,
+            visit.shape.kv_heads,
+            first_pos,
+            count,
+            src,
+        )
+    }
+
+    pub(in crate::family::inkling2) fn set_restored_cursors(&self, position: usize) {
+        self.invalidate();
+        self.state
+            .borrow_mut()
+            .next_position
+            .fill((position > 0).then_some(position));
     }
 
     /// [`Self::download_ring`] behind this attention's own stream, which appends the rows of a
@@ -2083,6 +2169,7 @@ mod tests {
         let transfer = ctx.pinned_buf(plan.scratch_bytes).unwrap();
         let attention = ResidentAttention {
             visits: plan.visits,
+            kv_transform: KvTransformMeta::NONE,
             arena,
             progressive: RefCell::new(None),
             scratch_at,
@@ -2291,6 +2378,7 @@ mod tests {
                 cache_at: 0,
                 cache_bytes: 0,
             }],
+            kv_transform: KvTransformMeta::NONE,
             arena,
             progressive: RefCell::new(Some(ProgressiveGlobalKv {
                 logical_context: logical_cap,
@@ -2497,6 +2585,7 @@ mod tests {
         }
         let attention = ResidentAttention {
             visits: base_visits,
+            kv_transform: KvTransformMeta::NONE,
             arena,
             progressive: RefCell::new(Some(ProgressiveGlobalKv {
                 logical_context: logical_cap,
@@ -2578,5 +2667,259 @@ mod tests {
             eprintln!("{line}");
             assert!(drift <= (4 << 20), "{line}");
         }
+    }
+
+    #[test]
+    fn progressive_global_kv_hadamard_growth_rollback_and_contraction() {
+        if !crate::kernels::cuda::device_present("Inkling CUDA Hadamard progressive KV") {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let tx = KvTransformMeta::INKLING_DH128;
+        let seed = tx.layer_seed(0);
+        let init_cap = 8usize;
+        let logical_cap = 32usize;
+        let kv_heads = 2usize;
+        let query_heads = 4usize;
+        let rel_dims = 4usize;
+        let rel_extent = 8usize;
+        let logical_shape = RelativeAttentionShape {
+            query_heads,
+            kv_heads,
+            relative_dims: rel_dims,
+            relative_extent: rel_extent,
+            capacity: logical_cap,
+        };
+        let init_shape = RelativeAttentionShape {
+            capacity: init_cap,
+            ..logical_shape
+        };
+        let [
+            out,
+            _,
+            _,
+            status,
+            q,
+            k,
+            v,
+            rel,
+            table_bytes,
+            sinks,
+            gates,
+            pos,
+        ] = init_shape.region_bytes_for(RelativeKvFormat::Int8).unwrap();
+        let scratch_bytes = q + k + v + rel + sinks + gates + pos + status + out;
+        let make_attn = |progressive: bool| {
+            let cap_shape = if progressive {
+                init_shape
+            } else {
+                logical_shape
+            };
+            let cache_bytes = cap_shape.region_bytes_for(RelativeKvFormat::Int8).unwrap()[1];
+            let scratch_at = table_bytes + if progressive { 0 } else { cache_bytes * 2 };
+            let arena = ctx.allocate(scratch_at + scratch_bytes).unwrap();
+            let stream = ctx.stream().unwrap();
+            arena.write_at(&stream, 0, &vec![0u8; table_bytes]).unwrap();
+            let transfer = ctx.pinned_buf(scratch_bytes).unwrap();
+            let global_buf = progressive.then(|| ctx.allocate(cache_bytes * 2).unwrap());
+            let visit = Visit {
+                shape: cap_shape,
+                kv_format: RelativeKvFormat::Int8,
+                hadamard_sign_seed: Some(seed),
+                table_at: 0,
+                table_bytes,
+                cache_at: if progressive { 0 } else { table_bytes },
+                cache_bytes,
+            };
+            let prog = global_buf.map(|buf| ProgressiveGlobalKv {
+                logical_context: logical_cap,
+                initial_context: init_cap,
+                physical_context: init_cap,
+                policy: ProgressiveKvRuntimePolicy {
+                    env_override: Some(true),
+                    initial_tokens: init_cap,
+                    step_tokens: None,
+                    block_tokens: 4,
+                    contract_on_reset: true,
+                },
+                kv_format: RelativeKvFormat::Int8,
+                buffers: vec![Some(buf)],
+                visits: vec![visit],
+            });
+            ResidentAttention {
+                visits: vec![Visit {
+                    shape: logical_shape,
+                    ..visit
+                }],
+                kv_transform: tx,
+                arena,
+                progressive: RefCell::new(prog),
+                scratch_at,
+                split: None,
+                local_workspace: None,
+                projected_rows: None,
+                align_projected_input: false,
+                projection_headroom: 0,
+                reserve_credit: 0,
+                stream,
+                query_tiles: false,
+                prefill: RefCell::default(),
+                conv_pool: SetPool::new(prefill::CONV_POOL),
+                local_aux: RefCell::default(),
+                resident: RefCell::default(),
+                tensor_core: RefCell::default(),
+                state: RefCell::new(Runtime {
+                    transfer,
+                    encoded: Vec::with_capacity(scratch_bytes),
+                    next_position: vec![None],
+                    chained_projection_used: false,
+                }),
+            }
+        };
+
+        let prog_attn = make_attn(true);
+        let ref_attn = make_attn(false);
+        let q_words = query_heads * HEAD_DIM;
+        let kv_words = kv_heads * HEAD_DIM;
+        let rel_words = query_heads * rel_dims;
+        let mut hkeys: VecDeque<Arc<Vec<f32>>> = VecDeque::new();
+        let mut hvals: VecDeque<Arc<Vec<f32>>> = VecDeque::new();
+        let make_row = |n: usize, t: usize, bias: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 23 + t * 41) % 97) as f32 - 48.0) * 0.03 + bias)
+                .collect()
+        };
+        let mut verify_step = |t: usize, label: &str| {
+            let query = make_row(q_words, t, 0.1);
+            let key = make_row(kv_words, t, -0.05);
+            let value = make_row(kv_words, t, 0.07);
+            let relative = vec![0.02f32; rel_words];
+            let sinks = vec![0.1f32; query_heads];
+            let gates = vec![0.5f32; q_words];
+            let make_row_arg = || Row {
+                query: &query,
+                key: &key,
+                value: &value,
+                relative: &relative,
+                sinks: &sinks,
+                gates: &gates,
+            };
+            let out_p = prog_attn
+                .step(
+                    &ctx,
+                    0,
+                    make_row_arg(),
+                    History {
+                        position: t,
+                        keys: &hkeys,
+                        values: &hvals,
+                    },
+                    None,
+                )
+                .unwrap();
+            let out_r = ref_attn
+                .step(
+                    &ctx,
+                    0,
+                    make_row_arg(),
+                    History {
+                        position: t,
+                        keys: &hkeys,
+                        values: &hvals,
+                    },
+                    None,
+                )
+                .unwrap();
+            let diff = out_p
+                .iter()
+                .zip(&out_r)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff < 1e-6, "{label} step {t} diff {diff}");
+            hkeys.push_front(Arc::new(key));
+            hvals.push_front(Arc::new(value));
+        };
+        for t in 0..8usize {
+            verify_step(t, "pre-grow");
+        }
+
+        // Snapshot raw transformed Int8 codes+scales before grow and verify exact preservation across
+        // atomic headroom rollback AND 8 -> 16 growth AND 4 repeated park/restore cycles.
+        let row_bytes = RelativeKvFormat::Int8.row_bytes(kv_heads);
+        let (mut k_raw0, mut v_raw0) = (vec![0u8; 8 * row_bytes], vec![0u8; 8 * row_bytes]);
+        prog_attn
+            .read_ring_raw_range(0, 8, 0, 8, &mut k_raw0, &mut v_raw0)
+            .unwrap();
+
+        assert!(
+            prog_attn
+                .resize_global_kv(&ctx, 16, 8, u64::MAX / 2)
+                .is_err()
+        );
+        let (mut k_rb, mut v_rb) = (vec![0u8; 8 * row_bytes], vec![0u8; 8 * row_bytes]);
+        prog_attn
+            .read_ring_raw_range(0, 8, 0, 8, &mut k_rb, &mut v_rb)
+            .unwrap();
+        assert_eq!(
+            (&k_rb, &v_rb),
+            (&k_raw0, &v_raw0),
+            "rollback changed raw Hadamard Int8 state"
+        );
+        assert_eq!(
+            prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
+            Some(seed)
+        );
+
+        let grew = prog_attn.resize_global_kv(&ctx, 16, 8, 64 << 20).unwrap();
+        assert_eq!((grew.old_context, grew.new_context), (8, 16));
+        assert_eq!(
+            prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
+            Some(seed)
+        );
+        let (mut k_gr, mut v_gr) = (vec![0u8; 8 * row_bytes], vec![0u8; 8 * row_bytes]);
+        prog_attn
+            .read_ring_raw_range(0, 8, 0, 8, &mut k_gr, &mut v_gr)
+            .unwrap();
+        assert_eq!(
+            (&k_gr, &v_gr),
+            (&k_raw0, &v_raw0),
+            "grow altered raw Hadamard Int8 codes/scales"
+        );
+
+        for cycle in 0..4usize {
+            prog_attn
+                .write_ring_raw_slice(0, 0, 8, false, &vec![0x7f; 8 * row_bytes])
+                .unwrap();
+            prog_attn.invalidate();
+            prog_attn
+                .write_ring_raw_slice(0, 0, 8, false, &k_raw0)
+                .unwrap();
+            prog_attn
+                .write_ring_raw_slice(0, 0, 8, true, &v_raw0)
+                .unwrap();
+            prog_attn.set_restored_cursors(8);
+            let (mut kc, mut vc) = (vec![0u8; 8 * row_bytes], vec![0u8; 8 * row_bytes]);
+            prog_attn
+                .read_ring_raw_range(0, 8, 0, 8, &mut kc, &mut vc)
+                .unwrap();
+            assert_eq!(
+                (&kc, &vc),
+                (&k_raw0, &v_raw0),
+                "park/restore cycle {cycle} drifted"
+            );
+        }
+
+        for t in 8..10usize {
+            verify_step(t, "post-grow+restore");
+        }
+
+        let con = prog_attn
+            .contract_global_kv_to_initial(&ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!((con.old_context, con.new_context), (16, 8));
+        assert_eq!(
+            prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
+            Some(seed)
+        );
     }
 }

@@ -529,13 +529,16 @@ impl TokenStepper for CpuForward {
             .ok_or_else(|| super::bad("prefix keep requires an armed Inkling serve state"))?
             .snapshot_shape
             .clone();
-        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-        if self.has_metal_relative_rings() {
+        #[cfg(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "native-cuda", target_os = "linux")
+        ))]
+        if self.has_native_relative_rings() {
             let t_read = timing_on.then(std::time::Instant::now);
-            let snap = self.pack_metal_native(&shape)?;
+            let snap = self.pack_device_native(&shape)?;
             let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
             let kept = snap.into_single_kept();
-            crate::family::step::inkling_metal::emit_native_prefix_io_log(
+            emit_device_prefix_io_log(
                 "save_native",
                 kept.rows,
                 kept.bytes(),
@@ -585,11 +588,14 @@ impl TokenStepper for CpuForward {
                 kept.parts.len()
             )));
         };
-        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-        if self.has_metal_relative_rings() {
+        #[cfg(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "native-cuda", target_os = "linux")
+        ))]
+        if self.has_native_relative_rings() {
             let t_write = timing_on.then(std::time::Instant::now);
-            self.restore_metal_native(&shape, kept.rows, bytes)?;
-            crate::family::step::inkling_metal::emit_native_prefix_io_log(
+            self.restore_device_native(&shape, kept.rows, bytes)?;
+            emit_device_prefix_io_log(
                 "restore_native",
                 kept.rows,
                 bytes.len() as u64,
@@ -687,9 +693,12 @@ impl TokenStepper for CpuForward {
         let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
             return Ok(None);
         };
-        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-        if self.has_metal_relative_rings() {
-            return self.pack_metal_native(&shape).map(Some);
+        #[cfg(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "native-cuda", target_os = "linux")
+        ))]
+        if self.has_native_relative_rings() {
+            return self.pack_device_native(&shape).map(Some);
         }
         let state = self.snapshot()?;
         self.snapshot_spec()
@@ -703,15 +712,18 @@ impl TokenStepper for CpuForward {
                 "snapshot import requires an armed Inkling serve state",
             ));
         }
-        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-        if self.has_metal_relative_rings() {
+        #[cfg(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            all(feature = "native-cuda", target_os = "linux")
+        ))]
+        if self.has_native_relative_rings() {
             let expected_shape = self.snapshot_spec().shape()?;
             if snap.shape() != &expected_shape {
                 return Err(super::bad(
                     "Inkling snapshot shape does not match active load",
                 ));
             }
-            return self.restore_metal_native(&expected_shape, snap.fed(), snap.buffer());
+            return self.restore_device_native(&expected_shape, snap.fed(), snap.buffer());
         }
         let state = self.snapshot_spec().unpack(snap)?;
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -913,6 +925,42 @@ impl TextSettings {
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let _ = (&mut plan, capacity, grouped_verify_requested);
         Ok(plan)
+    }
+}
+
+#[cfg(any(
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
+fn emit_device_prefix_io_log(
+    op: &str,
+    rows: usize,
+    packed_bytes: u64,
+    io_field: &str,
+    io_us: u64,
+    t_all: Option<std::time::Instant>,
+) {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    crate::family::step::inkling_metal::emit_native_prefix_io_log(
+        op,
+        rows,
+        packed_bytes,
+        io_field,
+        io_us,
+        t_all,
+    );
+    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+    if let Some(t0) = t_all {
+        eprintln!(
+            "inkling_native_prefix_io {}",
+            serde_json::json!({
+                "op": op,
+                "rows": rows,
+                "packed_bytes": packed_bytes,
+                io_field: io_us,
+                "total_us": t0.elapsed().as_micros() as u64,
+            })
+        );
     }
 }
 

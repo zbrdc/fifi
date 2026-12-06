@@ -2204,3 +2204,78 @@ fn hadamard_int8_mma_split_decode_and_outliers_beat_plain_int8() {
         "expected Hadamard Int8 to slash outlier error by >2x: plain={err_plain:.6}, hadamard={err_hadamard:.6}"
     );
 }
+
+#[test]
+fn raw_int8_ring_range_roundtrips_bit_exact_across_wrap_without_requant() {
+    if !crate::kernels::cuda::device_present("raw Int8 ring wrap roundtrip") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let capacity = 8usize;
+    let kv_heads = 2usize;
+    let shape = RelativeAttentionShape {
+        query_heads: 4,
+        kv_heads,
+        relative_dims: 4,
+        relative_extent: 8,
+        capacity,
+    };
+    let [_, cache_bytes, ..] = shape.region_bytes_for(RelativeKvFormat::Int8).unwrap();
+    let src_buf = ctx.allocate(cache_bytes).unwrap();
+    let dst_buf = ctx.allocate(cache_bytes).unwrap();
+    let row_bytes = RelativeKvFormat::Int8.row_bytes(kv_heads);
+    // Construct arbitrary non-canonical raw bytes (`codes` and `FP16 scales`) directly;
+    // any re-quantization or float roundtrip would alter them.
+    let mut raw_expected = vec![0u8; capacity * row_bytes];
+    for (idx, b) in raw_expected.iter_mut().enumerate() {
+        *b = ((idx.wrapping_mul(37)) ^ (idx >> 3)).wrapping_add(11) as u8;
+    }
+    let position = 13usize;
+    let first_pos = position - capacity; // 5..13 wraps across slots 5..8, 0..5
+    RelativeKvFormat::Int8
+        .upload_ring_raw_slice(
+            &stream,
+            &src_buf,
+            0,
+            capacity,
+            kv_heads,
+            first_pos,
+            capacity,
+            &raw_expected,
+        )
+        .unwrap();
+    let mut slab = vec![0u8; capacity * row_bytes];
+    RelativeKvFormat::Int8
+        .download_ring_raw_range(
+            &stream, &src_buf, 0, capacity, kv_heads, position, first_pos, capacity, &mut slab,
+        )
+        .unwrap();
+    assert_eq!(
+        slab, raw_expected,
+        "raw download must preserve wrapped Int8 codes+scales bit-for-bit"
+    );
+    RelativeKvFormat::Int8
+        .upload_ring_raw_slice(
+            &stream, &dst_buf, 0, capacity, kv_heads, first_pos, capacity, &slab,
+        )
+        .unwrap();
+    let mut slab_reloaded = vec![0u8; capacity * row_bytes];
+    RelativeKvFormat::Int8
+        .download_ring_raw_range(
+            &stream,
+            &dst_buf,
+            0,
+            capacity,
+            kv_heads,
+            position,
+            first_pos,
+            capacity,
+            &mut slab_reloaded,
+        )
+        .unwrap();
+    assert_eq!(
+        slab_reloaded, raw_expected,
+        "raw restore must be bit-exact without requantization"
+    );
+}

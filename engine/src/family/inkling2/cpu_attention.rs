@@ -1215,16 +1215,28 @@ impl VisitState {
     }
 
     /// Reconstructs a host [`VisitState`] carrying only convolution tails and `position` (leaving
-    /// host K/V empty when K/V planes live natively in Metal device rings).
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    /// host K/V empty when K/V planes live natively in Metal or CUDA device rings).
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
     pub(super) fn from_snapshot_convs_only(
         position: usize,
         past: usize,
         kv_width: usize,
         hidden: usize,
         conv_bytes: &[u8],
+        ring_only: bool,
     ) -> Result<Self, EngError> {
-        Self::from_snapshot_parts(position, past, kv_width, hidden, 0, conv_bytes, &[], &[])
+        let mut state =
+            Self::from_snapshot_parts(position, past, kv_width, hidden, 0, conv_bytes, &[], &[])?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            state.ring_only = ring_only;
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let _ = ring_only;
+        Ok(state)
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1302,21 +1314,27 @@ impl VisitState {
         self.ring_only = false;
     }
 
-    /// Adopts rows read back from the device. `keys` and `values` run oldest last, as the
-    /// ring yields them; each history plane runs newest first, as its arena holds it (the
-    /// device keeps the raw samples, newest in row 0). The deques are newest first.
+    /// Adopts rows read back from the device. When `kv` is `None`, adopts only the four
+    /// convolution histories and leaves KV rows in device rings (`ring_only = position > 0`),
+    /// avoiding unnecessary KV download/dequantization during native persistence.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[allow(clippy::type_complexity)]
     pub(super) fn adopt_resident(
         &mut self,
-        (keys, values): (Vec<Vec<f32>>, Vec<Vec<f32>>),
+        kv: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
         [k, v, attn, mlp]: [Vec<Vec<f32>>; 4],
         (past, capacity): (usize, usize),
     ) {
         debug_assert!(self.resident && self.keys.is_empty() && self.conv.k.0.is_empty());
-        self.keys = keys.into_iter().rev().map(Arc::new).collect();
-        self.values = values.into_iter().rev().map(Arc::new).collect();
-        self.keys.truncate(capacity);
-        self.values.truncate(capacity);
+        if let Some((keys, values)) = kv {
+            self.keys = keys.into_iter().rev().map(Arc::new).collect();
+            self.values = values.into_iter().rev().map(Arc::new).collect();
+            self.keys.truncate(capacity);
+            self.values.truncate(capacity);
+            self.ring_only = false;
+        } else {
+            self.ring_only = self.position > 0;
+        }
         for (history, rows) in [
             &mut self.conv.k.0,
             &mut self.conv.v.0,
@@ -1330,7 +1348,6 @@ impl VisitState {
             history.truncate(past);
         }
         self.resident = false;
-        self.ring_only = false;
     }
 
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
