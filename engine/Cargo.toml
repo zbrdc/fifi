@@ -23,6 +23,11 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "tok
 http-body-util = "=0.1.5"
 futures = { version = "=0.3.34", default-features = false, features = ["std"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+# Opt-in structured diagnostics (`server/trace.rs`), off unless FIFI_TRACE says on.
+# The feature set is the smallest that formats events: no `json` layer and no
+# `env-filter`, so the line format and the level parse are the engine's own.
+tracing = { version = "=0.1.44", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
 tempfile = "=3.23.0"

@@ -104,6 +104,9 @@ fn purge_kv_caches(_config: &Config) -> Result<(), StartupError> {
 /// leading `serve` is stripped, so `enginesrv serve --config <path>` and
 /// `enginesrv --config <path>` are the same invocation.
 pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
+    // The diagnostic subscriber is installed first, so a start that fails still has levels,
+    // timestamps and spans on its lines. It is off unless FIFI_TRACE says on.
+    super::trace::install_from_env();
     if let Some(path) = super::config::parse_check_config_args(args)? {
         let summary = super::config::preflight_config(&path, |name| std::env::var(name).ok())?;
         println!("{}", summary.format_summary());

@@ -50,6 +50,7 @@ pub(crate) mod supervisor;
 #[cfg(test)]
 mod testkit;
 mod tokenize;
+mod trace;
 mod validate;
 mod web_session;
 mod wire;
