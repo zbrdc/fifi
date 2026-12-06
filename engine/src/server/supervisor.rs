@@ -1533,7 +1533,7 @@ mod tests {
     #[test]
     fn the_front_reports_the_workers_instance_with_the_switch_on() {
         crate::family::engine_identity::run_test_with_the_switch_on(
-            "the_front_reports_the_workers_own_instance_identity",
+            "server::supervisor::tests::the_front_reports_the_workers_own_instance_identity",
         );
     }
 

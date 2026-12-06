@@ -1796,7 +1796,7 @@ httpd.serve_forever()
     #[test]
     fn swaps_supervised_workers_name_their_instances_with_the_switch_on() {
         crate::family::engine_identity::run_test_with_the_switch_on(
-            "swaps_supervised_workers_with_drain_outcome_and_vram_verification",
+            "server::residency::tests::swaps_supervised_workers_with_drain_outcome_and_vram_verification",
         );
     }
 

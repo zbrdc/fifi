@@ -1495,7 +1495,7 @@ mod tests {
     #[test]
     fn the_instance_rows_are_named_with_the_switch_on() {
         crate::family::engine_identity::run_test_with_the_switch_on(
-            "engine_rows_name_distinct_instances_exactly_when_the_switch_is_on",
+            "server::router::tests::engine_rows_name_distinct_instances_exactly_when_the_switch_is_on",
         );
     }
 

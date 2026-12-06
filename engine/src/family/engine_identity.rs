@@ -84,10 +84,11 @@ pub(crate) fn run_test_with_the_switch_on(test: &str) {
         .env("FIFI_ENGINE_IDENTITY", "1")
         .output()
         .expect("run the test binary");
-    let text = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && text.contains("1 passed"),
-        "{test}: {text}"
+        output.status.success() && stdout.contains("1 passed"),
+        "{test}: {stdout}{stderr}"
     );
 }
 
