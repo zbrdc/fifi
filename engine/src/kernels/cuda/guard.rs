@@ -74,6 +74,19 @@ impl Drop for DispatchGuard<'_> {
 }
 
 /// One admitted adapter slot, shared by the adapter and its device buffers.
+struct PendingSlotRollback<'a> {
+    slots: &'a AtomicUsize,
+    armed: bool,
+}
+
+impl Drop for PendingSlotRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slots.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 pub(super) struct Lease {
     slots: &'static AtomicUsize,
     failed: &'static AtomicBool,
@@ -83,6 +96,9 @@ pub(super) struct Lease {
     device: std::ffi::c_int,
     /// Streams the adapter has created. One stream means all device work is ordered by it.
     streams: Cell<usize>,
+    /// Lifetime host-staging reservation charged to `HostLedger` for this lease's transient
+    /// host copy envelope (`CHUNK_LIMIT`), including the first two leases.
+    host_reservation: Option<crate::family::mem::HostReservation>,
 }
 
 impl Lease {
@@ -102,38 +118,28 @@ impl Lease {
         failed: &'static AtomicBool,
         device: std::ffi::c_int,
     ) -> Result<Rc<Self>, EngError> {
-        Self::acquire_budgeted_on(slots, failed, device, MAX_LEASES, |_| Ok(()))
+        Self::acquire_budgeted_on(slots, failed, device, MAX_LEASES, |_| Ok(None))
     }
 
-    /// Admits one more adapter on `device` against `slots` up to `max_slots`,
-    /// running `admit_extra(next)` under the dispatch lock whenever `next > MAX_LEASES`.
+    /// Atomically admits one more adapter on `device` against `slots` up to `max_slots`
+    /// while acquiring its host resource commitment (`reserve_host(next)`) for EVERY lease,
+    /// rolling back `slots` cleanly if reservation or subsequent initialization fails.
     pub(super) fn acquire_budgeted_on(
         slots: &'static AtomicUsize,
         failed: &'static AtomicBool,
         device: std::ffi::c_int,
         max_slots: usize,
-        mut admit_extra: impl FnMut(usize) -> Result<(), EngError>,
+        reserve_host: impl FnOnce(
+            usize,
+        )
+            -> Result<Option<crate::family::mem::HostReservation>, EngError>,
     ) -> Result<Rc<Self>, EngError> {
         let _dispatch = DispatchGuard::enter(failed);
         super::ensure_usable(failed)?;
         let cap = max_slots.max(MAX_LEASES);
-        let current = slots.load(Ordering::Acquire);
-        let Some(next) = current.checked_add(1).filter(|&next| next <= cap) else {
-            return Err(EngError::Backend {
-                operation: super::INITIALIZE_OPERATION,
-                message: if cap == MAX_LEASES {
-                    "this process already holds two CUDA adapter leases".into()
-                } else {
-                    format!("this process already holds {cap} CUDA adapter leases")
-                },
-            });
-        };
-        if next > MAX_LEASES {
-            admit_extra(next)?;
-        }
-        slots
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |count| {
-                count.checked_add(1).filter(|&n| n <= cap)
+        let prev = slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_add(1).filter(|&next| next <= cap)
             })
             .map_err(|_| EngError::Backend {
                 operation: super::INITIALIZE_OPERATION,
@@ -143,11 +149,16 @@ impl Lease {
                     format!("this process already holds {cap} CUDA adapter leases")
                 },
             })?;
+        let next = prev + 1;
+        let mut rollback = PendingSlotRollback { slots, armed: true };
+        let host_reservation = reserve_host(next)?;
+        rollback.armed = false;
         Ok(Rc::new(Self {
             slots,
             failed,
             device,
             streams: Cell::new(0),
+            host_reservation,
         }))
     }
 
@@ -168,8 +179,10 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let _dispatch = DispatchGuard::enter(self.failed);
-        // A terminal backend may still own device memory of this lease, so the
-        // slot stays reserved for the rest of the process.
+        // Release the unsettled transient host staging reservation on destruction even if the
+        // backend latched terminal (no future copy can allocate against this lease), while
+        // keeping `slots` reserved when `TERMINAL` so leaked device memory stays accounted for.
+        drop(self.host_reservation.take());
         if !self.failed.load(Ordering::Acquire) {
             self.slots.fetch_sub(1, Ordering::Release);
         }
@@ -254,23 +267,90 @@ mod tests {
     }
 
     #[test]
-    fn budgeted_leases_enforce_extra_admission_and_scalable_cap() {
+    fn budgeted_leases_enforce_atomic_admission_for_all_slots_and_release_on_drop() {
+        let _serialized = crate::family::mem::host_ledger::RESERVATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         static SLOTS: AtomicUsize = AtomicUsize::new(0);
         static FAILED: AtomicBool = AtomicBool::new(false);
-        let l1 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| Ok(())).expect("1st");
-        let l2 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 1, 4, |_| Ok(())).expect("2nd");
-        // Admission check refuses 3rd slot without leaking SLOTS.
-        let denied = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 2, 4, |_| {
-            Err(EngError::MemoryPlan("tight host staging".into()))
+        // Even slot 1 rolls back atomically when host reservation fails.
+        let denied_first = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| {
+            Err(EngError::MemoryPlan(
+                "tight first lease host staging".into(),
+            ))
         });
-        assert!(matches!(denied, Err(EngError::MemoryPlan(_))));
-        assert_eq!(SLOTS.load(Ordering::Acquire), 2);
-        // When admission passes, 3rd and 4th devices/rings succeed up to cap 4; 5th fails.
-        let l3 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 2, 4, |_| Ok(())).expect("3rd");
-        let l4 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 3, 4, |_| Ok(())).expect("4th");
+        assert!(matches!(denied_first, Err(EngError::MemoryPlan(_))));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+
+        let tight = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 4292608 kB\n",
+            None,
+        )
+        .expect("tight ~100 MiB spare");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(tight));
+        let spare0 = crate::family::mem::entry_room_bytes("test").expect("spare0");
+        // First 64 MiB lease fits; second 64 MiB lease fails cleanly without leaking SLOTS.
+        let l1 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| {
+            crate::family::mem::HostReservation::acquire(64 << 20, "test lease").map(Some)
+        })
+        .expect("1st lease");
+        assert_eq!(SLOTS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            crate::family::mem::entry_room_bytes("test").expect("spare after 1"),
+            spare0 - (64 << 20)
+        );
+        let denied_second = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 1, 4, |_| {
+            crate::family::mem::HostReservation::acquire(64 << 20, "test lease").map(Some)
+        });
+        assert!(matches!(denied_second, Err(EngError::MemoryPlan(_))));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 1);
+        drop(l1);
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        assert_eq!(
+            crate::family::mem::entry_room_bytes("test").expect("spare restored"),
+            spare0
+        );
+
+        // Roomy host permits 1..=4 up to cap=4 and refuses 5th.
+        let roomy = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n",
+            None,
+        )
+        .expect("roomy");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(roomy));
+        let l1 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| {
+            crate::family::mem::HostReservation::acquire(64 << 20, "test lease").map(Some)
+        })
+        .expect("1st");
+        let l2 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 1, 4, |_| {
+            crate::family::mem::HostReservation::acquire(64 << 20, "test lease").map(Some)
+        })
+        .expect("2nd");
+        let l3 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 2, 4, |_| {
+            crate::family::mem::HostReservation::acquire(64 << 20, "test lease").map(Some)
+        })
+        .expect("3rd");
+        let l4 = Lease::acquire_budgeted_on(&SLOTS, &FAILED, 3, 4, |_| {
+            crate::family::mem::HostReservation::acquire(64 << 20, "test lease").map(Some)
+        })
+        .expect("4th");
         assert_eq!(SLOTS.load(Ordering::Acquire), 4);
-        assert!(Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| Ok(())).is_err());
+        assert_eq!(
+            crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
+            4 * (64 << 20)
+        );
+        assert!(
+            Lease::acquire_budgeted_on(&SLOTS, &FAILED, 0, 4, |_| Ok(None)).is_err(),
+            "provisional cap refuses 5th"
+        );
         drop((l1, l2, l3, l4));
         assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        assert_eq!(
+            crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
+            0
+        );
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
     }
 }

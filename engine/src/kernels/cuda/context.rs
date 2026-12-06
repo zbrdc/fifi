@@ -69,35 +69,20 @@ pub(crate) struct DeviceFacts {
 /// Adapter leases held in this process.
 static SLOTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Capability-aware process adapter lease ceiling: scales with visible GPU count so
-/// legitimate 3-4+ GPU placement and concurrent execution are never blocked by a fixed
-/// two-slot ceiling when host staging memory and GPU VRAM permit.
+/// Provisional per-process safety bound scaling with visible GPU count (`visible_devices.max(2) * 2`)
+/// rather than a hard architectural limit; authoritative capacity is governed per lease by
+/// `HostReservation` (`CHUNK_LIMIT` host staging headroom in `HostLedger`) and device `Admission`.
 pub(super) fn process_lease_limit(visible_devices: usize) -> usize {
     visible_devices.max(2).saturating_mul(2)
 }
 
-fn admit_lease_staging_headroom(next_slots: usize) -> Result<(), EngError> {
-    let required = u64::try_from(next_slots)
-        .ok()
-        .and_then(|n| n.checked_mul(u64::try_from(CHUNK_LIMIT).ok()?))
-        .ok_or_else(|| {
-            EngError::MemoryPlan("cuda adapter staging headroom overflows u64".to_owned())
-        })?;
-    crate::family::mem::host_ledger::HostLedger::admission(|| {
-        let spare = if let Some(room) = crate::family::mem::entry_room_bytes("cuda adapter staging")
-        {
-            room
-        } else {
-            crate::family::mem::HostFacts::read("cuda adapter staging", "cuda adapter staging")?
-                .payload_spare()
-        };
-        if required > spare {
-            return Err(EngError::MemoryPlan(format!(
-                "cuda adapter lease {next_slots} needs {required} bytes of host staging headroom, only {spare} spare host bytes remain"
-            )));
-        }
-        Ok(())
-    })
+fn reserve_lease_host_staging(
+    _slot_index: usize,
+) -> Result<Option<crate::family::mem::HostReservation>, EngError> {
+    let each = u64::try_from(CHUNK_LIMIT).map_err(|_| {
+        EngError::MemoryPlan("cuda adapter staging ceiling overflows u64".to_owned())
+    })?;
+    crate::family::mem::HostReservation::acquire(each, "cuda adapter staging").map(Some)
 }
 
 pub(super) fn acquire_adapter_lease_on(
@@ -110,7 +95,7 @@ pub(super) fn acquire_adapter_lease_on(
         &TERMINAL,
         ordinal,
         max_slots,
-        admit_lease_staging_headroom,
+        reserve_lease_host_staging,
     )
 }
 
@@ -2493,7 +2478,7 @@ mod fixed_projection_contract_tests {
         assert_eq!(process_lease_limit(3), 6);
         assert_eq!(process_lease_limit(4), 8);
 
-        // Tight host: MemTotal = 16 GiB (4 GiB floor), MemAvailable = 4 GiB + 150 MiB (< 192 MiB = 3 * 64 MiB).
+        // Tight host (~150 MiB spare): leases 1 and 2 commit 128 MiB; 3rd (64 MiB) exceeds remaining ~22 MiB.
         let tight = crate::family::mem::HostFacts::from_meminfo(
             "test",
             "MemTotal: 16777216 kB\nMemAvailable: 4347904 kB\n",
@@ -2501,10 +2486,13 @@ mod fixed_projection_contract_tests {
         )
         .expect("tight meminfo");
         crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(tight));
-        let err = admit_lease_staging_headroom(3).expect_err("3rd lease exceeds 192 MiB spare");
+        let r1 = reserve_lease_host_staging(1).expect("lease 1 committed");
+        let r2 = reserve_lease_host_staging(2).expect("lease 2 committed");
+        let err = reserve_lease_host_staging(3).expect_err("lease 3 exceeds remaining host spare");
         assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
+        drop((r1, r2));
 
-        // Roomy host: 16 GiB total, 12 GiB available -> 8 GiB spare -> 3 and 4 leases pass.
+        // Roomy host: 1..=4 leases acquire and release cleanly.
         let roomy = crate::family::mem::HostFacts::from_meminfo(
             "test",
             "MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n",
@@ -2512,8 +2500,18 @@ mod fixed_projection_contract_tests {
         )
         .expect("roomy meminfo");
         crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(roomy));
-        assert!(admit_lease_staging_headroom(3).is_ok());
-        assert!(admit_lease_staging_headroom(4).is_ok());
+        let rs: Vec<_> = (1..=4)
+            .map(|i| reserve_lease_host_staging(i).expect("roomy lease fits"))
+            .collect();
+        assert_eq!(
+            crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
+            4 * u64::try_from(CHUNK_LIMIT).unwrap()
+        );
+        drop(rs);
+        assert_eq!(
+            crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
+            0
+        );
         crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
     }
 }

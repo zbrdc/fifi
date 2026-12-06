@@ -2751,10 +2751,78 @@ mod device_tests {
             vec![LinkTransport::DirectP2P, LinkTransport::LocalSelf],
         ];
         verify_ring_routes_roundtrip(&contexts, &streams, routes, 6);
+        // Each active adapter lease holds its own CHUNK_LIMIT staging envelope until dropped;
+        // once contexts/streams drop, persistent host reservations return to zero cleanly.
+        assert_eq!(
+            crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
+            2 * u64::try_from(crate::kernels::CHUNK_LIMIT).expect("chunk limit")
+        );
+        drop((streams, contexts));
         assert_eq!(
             crate::family::mem::host_ledger::HostLedger::persistent_reserved_bytes(),
             0
         );
+    }
+
+    #[test]
+    fn pinned_to_pinned_copy_cost_benchmark_across_payload_sizes() {
+        if !device_present("pinned_to_pinned_copy_cost_benchmark_across_payload_sizes") {
+            return;
+        }
+        let ctx0 = CudaContext::with_admission_on(0, &served_admission()).expect("c0");
+        let ctx1 = CudaContext::with_admission_on(0, &served_admission()).expect("c1");
+        let s0 = ctx0.stream().expect("s0");
+        let s1 = ctx1.stream().expect("s1");
+        let max_bytes = 8usize << 20;
+        let mut p_src = ctx0.pinned_buf(max_bytes).expect("p_src");
+        let mut p_dst = ctx1.pinned_buf(max_bytes).expect("p_dst");
+        let d_src = ctx0.allocate(max_bytes).expect("d_src");
+        let d_dst = ctx1.allocate(max_bytes).expect("d_dst");
+        let ev_d2h = ctx0.host_sync_event().expect("ev_d2h");
+        let ev_h2d = ctx1.host_sync_event().expect("ev_h2d");
+        let sizes = [
+            ("8KiB_decode", 8usize << 10),
+            ("64KiB_moe", 64usize << 10),
+            ("72KiB_combined_moe", 72usize << 10),
+            ("512KiB_chunk", 512usize << 10),
+            ("2MiB_prefill", 2usize << 20),
+            ("8MiB_migrate", 8usize << 20),
+        ];
+        for (label, bytes) in sizes {
+            let iters = if bytes <= (72 << 10) { 200 } else { 30 };
+            p_src
+                .copy_to(0, &mut p_dst, 0, bytes)
+                .expect("warmup cpu copy");
+            let t_cpu_start = std::time::Instant::now();
+            for _ in 0..iters {
+                p_src.copy_to(0, &mut p_dst, 0, bytes).expect("cpu copy");
+            }
+            let cpu_us = t_cpu_start.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+            let r_src = d_src.range(0, bytes).expect("r_src");
+            let r_dst = d_dst.range(0, bytes).expect("r_dst");
+            let t_e2e_start = std::time::Instant::now();
+            for _ in 0..iters {
+                ctx0.copy_to_pinned(&s0, r_src, &mut p_src, 0).expect("d2h");
+                s0.record(&ev_d2h).expect("rec d2h");
+                p_src.wait(&ev_d2h).expect("wait d2h");
+                p_src.copy_to(0, &mut p_dst, 0, bytes).expect("p2p copy");
+                ctx1.copy_from_pinned(&s1, &mut p_dst, 0, r_dst)
+                    .expect("h2d");
+                s1.record(&ev_h2d).expect("rec h2d");
+                p_dst.wait(&ev_h2d).expect("wait h2d");
+            }
+            let e2e_us = t_e2e_start.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            let cpu_pct = if e2e_us > 0.0 {
+                (cpu_us / e2e_us) * 100.0
+            } else {
+                0.0
+            };
+            let cpu_gb_s = (bytes as f64) / (cpu_us * 1e3);
+            eprintln!(
+                "PINNED_COPY_BENCH {label} ({bytes} B, {iters} iters): cpu_copy={cpu_us:.2}us ({cpu_gb_s:.2} GB/s), d2h_cpu_h2d={e2e_us:.2}us, cpu_share={cpu_pct:.1}%"
+            );
+        }
     }
 
     #[test]
