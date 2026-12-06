@@ -855,6 +855,7 @@ pub(crate) fn open_cuda_step_progressive_kv_from_env(
     if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
         return Ok(None);
     }
+    check_cuda_progressive_kv_hardware_eligible()?;
     let (fixed_kv_base_bytes, kv_bytes_per_token) =
         step_state_layout_kv_rates(make_layout, family)?;
     let initial_tokens = env.effective_initial_tokens(logical_max_tokens);
@@ -908,6 +909,27 @@ pub(crate) fn open_cuda_step_progressive_kv_from_env(
     )
 }
 
+/// Fail-closed hardware eligibility guard for explicit `FIFI_STEP_PROGRESSIVE_KV=1` on unified /
+/// integrated-memory CUDA devices until physical-domain accounting spans weights, KV, Honeycomb RAM
+/// parking, and host commitments via shared `ResourceLedger` / `HostLedger` / `TierPlan` contracts.
+pub(crate) fn check_explicit_progressive_kv_hardware_eligibility(
+    integrated: bool,
+) -> Result<(), EngError> {
+    if integrated {
+        return Err(bad_request(
+            "FIFI_STEP_PROGRESSIVE_KV=1 is blocked on integrated/unified-memory CUDA hardware \
+             until unified physical-domain ResourceLedger and HostLedger accounting is qualified; \
+             unset FIFI_STEP_PROGRESSIVE_KV or set =0",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn check_cuda_progressive_kv_hardware_eligible() -> Result<(), EngError> {
+    check_explicit_progressive_kv_hardware_eligibility(crate::kernels::cuda::device_is_integrated()?)
+}
+
 /// Resolves `(prog_active, plan_requested)` for startup physical allocation when progressive KV
 /// is enabled, shrinking the startup physical allocation target to `effective_initial_tokens` while
 /// preserving `logical_max` as the logical ceiling.
@@ -919,6 +941,7 @@ pub(crate) fn initial_request_for_progressive_kv(
     let env = StepProgressiveKvEnv::from_env()?;
     let active = env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV);
     let req = if active {
+        check_cuda_progressive_kv_hardware_eligible()?;
         Some(env.effective_initial_tokens(logical_max))
     } else {
         requested
@@ -933,6 +956,9 @@ pub(crate) fn advertised_context_cells(
     is_pooled: bool,
 ) -> Result<usize, EngError> {
     let prog = StepProgressiveKvEnv::from_env()?.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV);
+    if prog {
+        check_cuda_progressive_kv_hardware_eligible()?;
+    }
     Ok(if is_pooled && prog {
         trained_ceiling
     } else {
@@ -1315,6 +1341,18 @@ mod tests {
         assert!(
             StepProgressiveKvEnv::parse_env(Some("1"), Some("0"), PhaseResidencyConfig::default())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_progressive_kv_fails_closed_on_integrated_hardware_only() {
+        check_explicit_progressive_kv_hardware_eligibility(false)
+            .expect("discrete hardware stays eligible for explicit opt-in");
+        let err = check_explicit_progressive_kv_hardware_eligibility(true)
+            .expect_err("integrated hardware must fail closed until unified ledger qualifies");
+        assert!(
+            matches!(err, EngError::BadRequest(ref msg) if msg.contains("integrated/unified-memory")),
+            "expected BadRequest naming integrated guard, got {err:?}"
         );
     }
 }
