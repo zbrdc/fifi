@@ -143,8 +143,13 @@ mod tests {
                 .env("FIFI_TEST_MINT_CONFIGURED", "chat")
                 .output()
                 .expect("run the test binary");
-            let text = String::from_utf8_lossy(&output.stdout).to_string();
-            assert!(output.status.success(), "{text}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{stderr}"
+            );
+            let text = stdout.to_string();
             // The harness writes "test <name> ... " without a newline before the test's own
             // output, so the marker is not at the start of its line.
             let line = text
