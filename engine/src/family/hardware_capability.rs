@@ -759,7 +759,9 @@ mod tests {
                     2,
                 )]
             }),
-            ("storage mount count", |o| o.storage.push(o.storage[0].clone())),
+            ("storage mount count", |o| {
+                o.storage.push(o.storage[0].clone())
+            }),
         ];
         let mut busy = baseline.clone();
         for (name, change) in changes {
