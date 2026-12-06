@@ -19,10 +19,12 @@ use super::rows::{DefaultDevice, Device, Map, Norm, StepIo, q8};
 use super::scratch::Core;
 use super::site;
 #[cfg(feature = "native-cuda")]
-use super::site::MixWeights;
+use super::site::{GatedWeights, MixWeights};
 use super::state::State;
 use super::walk::{Half, Visits};
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::hyper::HyperDtype;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_scale::RowScaleCall;
 use crate::weights::query_gate::GateFuse;
@@ -788,6 +790,19 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
         unsupported(self.family(), "a mixed residual site")
     }
+    /// The gated site: how many streams a row holds, the low rank of their mix, and the buffers a
+    /// read leaves for the branch and for the matching apply.
+    #[cfg(feature = "native-cuda")]
+    fn gated_site(&self) -> Result<site::Gated<'_>, EngError> {
+        unsupported(self.family(), "a gated residual site")
+    }
+    /// How the weights of a gated site's `half` reached the device. The kernels decode `down` and
+    /// `up` as stored when they are Q8_0 ([`HyperDtype::Q80AndF16`]), so a decoded weight is not
+    /// rounded a second time; a step stages them and answers here.
+    #[cfg(feature = "native-cuda")]
+    fn gated_dtype(&self, _half: Half) -> Result<HyperDtype, EngError> {
+        unsupported(self.family(), "a gated residual site")
+    }
     fn depth_site(&self) -> Result<DepthSite<'_, D>, EngError> {
         unsupported(self.family(), "a depth-attention residual site")
     }
@@ -956,7 +971,20 @@ impl<M: Model> Visits for Walk<'_, M> {
                 mixed.read(&io, weights, cur, n)?;
                 (mixed.input.range(0, n * h * 4)?, None)
             }
-            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
+            Site::Gated { halves } => {
+                let gated = m.gated_site()?;
+                let [norm, down, up, inject] = &halves[half as usize];
+                let weights = GatedWeights {
+                    dtype: m.gated_dtype(half)?,
+                    norm: io.raw(norm)?,
+                    down: io.raw(down)?,
+                    up: io.raw(up)?,
+                    inject: Some(io.raw(inject)?),
+                };
+                // The read writes the normed branch input, so a gated layer carries no norms.
+                gated.read(&io, weights, cur, n)?;
+                (gated.input.range(0, n * h * 4)?, None)
+            }
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
                     return m.tap(visit, half, Stage::Read);
@@ -1131,7 +1159,11 @@ impl<M: Model> Visits for Walk<'_, M> {
                 mixed.apply(&io, &core.resid[cur], &core.resid[next], branch, n)?;
                 core.cur.set(next);
             }
-            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
+            Site::Gated { .. } => {
+                let gated = m.gated_site()?;
+                // The apply adds under the gate in place, so the residual stays in `cur`.
+                gated.apply(&io, &core.resid[cur], branch, n)?;
+            }
             Site::PostNorm { post, scale } => {
                 let len = n * h;
                 let normed = core.normed.range(0, len * 4)?;
@@ -1214,7 +1246,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 };
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
             }
-            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
+            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site on this device"),
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
                     return m.tap(visit, half, Stage::Read);
@@ -1321,7 +1353,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
                 core.cur.set(next);
             }
-            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site"),
+            Site::Gated { .. } => return unsupported(m.family(), "a gated residual site on this device"),
             Site::DepthAttention { seal, .. } => {
                 let site = m.depth_site()?;
                 let at = site_at(&site, visit)?;

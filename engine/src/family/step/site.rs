@@ -16,7 +16,10 @@ use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::hyper::{HyperMixApplyCall, HyperShape};
+use crate::kernels::cuda::resident::hyper::{
+    HyperApplyCall, HyperDtype, HyperMixApplyCall, HyperReadCall, HyperScratch, HyperShape,
+    HyperWeights,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::mhc_route::{MhcAverageCall, MhcMergeCall, MhcRouteCall};
 #[cfg(feature = "native-cuda")]
@@ -290,6 +293,108 @@ impl Mixed<'_> {
                 out: floats(out, 0, n * MIXED * self.hidden)?,
                 mix: floats(self.comb, 0, n * MIXED * MIXED)?,
                 gate: floats(self.post, 0, n * MIXED)?,
+                block: floats(branch, 0, n * self.hidden)?,
+            },
+        )
+    }
+}
+
+/// The gated site of a model: `branches` streams of `hidden` values per row, the residual
+/// itself. The read norms the streams and mixes them through the low rank into the branch input,
+/// and writes the gate of every stream; the apply adds the branch output to each stream under
+/// that gate, in place. Every call takes the row count of the chunk; one row is a decode step.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct Gated<'a> {
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    pub(crate) rank: usize,
+    pub(crate) eps: f32,
+    /// The branch input rows a read writes.
+    pub(crate) input: &'a DeviceBuffer,
+    /// The gate of every stream of every row.
+    pub(crate) gate: &'a DeviceBuffer,
+    /// The f32 scratch of a read: the normed streams, the low rank and the mix.
+    pub(crate) normed: &'a DeviceBuffer,
+    pub(crate) low: &'a DeviceBuffer,
+    pub(crate) mix: &'a DeviceBuffer,
+}
+
+/// The raw tensors of one gated site: `norm` `[width]`, `down` `[rank][width]`, `up`
+/// `[width][rank]` and, for a layer half, `inject` `[branches][width]`.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct GatedWeights<'a> {
+    pub(crate) dtype: HyperDtype,
+    pub(crate) norm: DeviceRange<'a>,
+    pub(crate) down: DeviceRange<'a>,
+    pub(crate) up: DeviceRange<'a>,
+    /// `None` for the final read of a head, which writes no gate.
+    pub(crate) inject: Option<DeviceRange<'a>>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl Gated<'_> {
+    fn shape(&self, n: usize) -> HyperShape {
+        HyperShape {
+            m: n,
+            branches: self.branches,
+            hidden: self.hidden,
+            rank: self.rank,
+        }
+    }
+
+    /// The read of `n` rows of the stream residual `resid`: the branch input and, with an inject
+    /// projection, the gate of every stream.
+    pub(crate) fn read(
+        &self,
+        io: &StepIo<'_>,
+        weights: GatedWeights<'_>,
+        resid: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let width = self.branches * self.hidden;
+        let gated = weights.inject.is_some();
+        io.ctx.hyper_read(
+            io.stream,
+            HyperReadCall {
+                shape: self.shape(n),
+                eps: self.eps,
+                x: floats(resid, 0, n * width)?,
+                weights: HyperWeights {
+                    dtype: weights.dtype,
+                    norm: weights.norm,
+                    down: weights.down,
+                    up: weights.up,
+                    inject: weights.inject,
+                },
+                scratch: HyperScratch {
+                    normed: floats(self.normed, 0, n * width)?,
+                    low: floats(self.low, 0, n * self.rank)?,
+                    mix: floats(self.mix, 0, n * width)?,
+                },
+                mixed: floats(self.input, 0, n * self.hidden)?,
+                gate: if gated {
+                    Some(floats(self.gate, 0, n * self.branches)?)
+                } else {
+                    None
+                },
+            },
+        )
+    }
+
+    /// The stream update after the branch: `stream += gate * branch`, in place.
+    pub(crate) fn apply(
+        &self,
+        io: &StepIo<'_>,
+        resid: &DeviceBuffer,
+        branch: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        io.ctx.hyper_apply(
+            io.stream,
+            HyperApplyCall {
+                shape: self.shape(n),
+                x: floats(resid, 0, n * self.branches * self.hidden)?,
+                gate: floats(self.gate, 0, n * self.branches)?,
                 block: floats(branch, 0, n * self.hidden)?,
             },
         )
