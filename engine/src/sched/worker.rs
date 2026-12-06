@@ -6665,7 +6665,7 @@ mod tests {
         use crate::family::step::state_disk::{StepDiskTier, family_contract, load_identity};
 
         const PIECE: usize = 64;
-        const BLOCK: usize = 512;
+        const BLOCK: u64 = 512;
         const BOUNDARY1: usize = 1_690;
         const ALIGNED_TIP1: usize = (BOUNDARY1 / PIECE) * PIECE;
         const BOUNDARY2: usize = 1_740;
@@ -6865,7 +6865,10 @@ mod tests {
             Some(ALIGNED_TIP1 + 1)
         );
         assert!(
-            usage2.prefix.as_ref().is_some_and(|p| p.disk_bytes > 0),
+            usage2
+                .prefix
+                .as_ref()
+                .is_some_and(|p| p.tier.disk_bytes > 0),
             "prefix report must record disk restore bytes: {:?}",
             usage2.prefix
         );
