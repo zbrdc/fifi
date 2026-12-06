@@ -59,8 +59,7 @@ use crate::{
         session::DecodeSession,
     },
     kernels::cuda::peer::{
-        PeerTopologyPolicy, PeerTransportKind, enable_peer_access, plan_peer_execution,
-        probe_device_set,
+        PeerTopologyPolicy, enable_qualified_peer_links, plan_peer_execution, probe_device_set,
     },
     sched::worker::{Engine, ReadyNote, spawn_engine_noted},
     tokenizer::TokenizerBundle,
@@ -1292,8 +1291,8 @@ fn make_multi(
             settings.cuda_devices
         ))
     })?;
-    if exec_plan.transport == PeerTransportKind::DirectP2P {
-        enable_peer_access(&settings.cuda_devices)?;
+    if exec_plan.has_direct_p2p() {
+        enable_qualified_peer_links(&facts, &exec_plan)?;
     }
     let first = &facts[0];
     eprintln!(
@@ -1424,18 +1423,18 @@ fn make_multi(
             "q36 cuda: Q36_P2P_CHUNK chunked prefill is experimental; its two-card arms are unqualified"
         );
     }
-    let ring_transport = exec_plan.ring_transport();
+    let ring_routes = exec_plan.ring_routes();
     let (stack, states) = match (planned.as_ref(), chunk_payload) {
-        (Some(plan), payload) => CardStack::with_payload_and_transport(
+        (Some(plan), payload) => CardStack::with_payload_and_routes(
             &dims,
             &options,
             &settings.cuda_devices,
             &served_admission(),
             &plan.table,
             payload,
-            ring_transport,
+            ring_routes,
         )?,
-        (None, payload) => CardStack::with_payload_and_transport(
+        (None, payload) => CardStack::with_payload_and_routes(
             &dims,
             &options,
             &settings.cuda_devices,
@@ -1446,12 +1445,15 @@ fn make_multi(
                 weights.column_block,
             )?,
             payload,
-            ring_transport,
+            ring_routes,
         )?,
     };
     eprintln!(
-        "q36 cuda: card stack transport={:?}, combine_moe_sum={}",
-        stack.transport(),
+        "q36 cuda: card stack transport={:?}, routes={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
+        exec_plan.transport,
+        stack.routes(),
+        stack.host_reserved_bytes(),
+        crate::kernels::cuda::CudaContext::live_pinned_bytes(),
         stack.combine_moe_sum()
     );
     crate::family::mem::alloc_sampler::sample("q36_card_stack");

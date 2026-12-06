@@ -76,6 +76,109 @@ static WINDOW_NEED: AtomicU64 = AtomicU64::new(0);
 /// The open window's device figure: the largest plan a unified-memory device admitted. There
 /// the pool is one, so the plan's bytes are a commitment of the same process.
 static WINDOW_DEVICE: AtomicU64 = AtomicU64::new(0);
+/// Persistent process-wide host reservations that outlive a synchronous load window (such as
+/// long-lived peer host-staging buffers and their peak transfer scratch).
+static PERSISTENT_RESERVED: AtomicU64 = AtomicU64::new(0);
+/// Guards concurrent unit tests that inspect persistent host reservations or mock host facts.
+#[cfg(test)]
+pub(crate) static RESERVATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lifetime reservation of host memory registered with [`HostLedger`] / [`HostFacts::payload_spare`].
+/// Dropping the guard releases the reserved bytes atomically.
+#[derive(Debug)]
+pub(crate) struct HostReservation {
+    total_bytes: u64,
+    pending_bytes: u64,
+    what: &'static str,
+}
+
+impl HostReservation {
+    pub(crate) fn acquire(bytes: u64, what: &'static str) -> Result<Self, crate::EngError> {
+        if bytes == 0 {
+            return Ok(Self {
+                total_bytes: 0,
+                pending_bytes: 0,
+                what,
+            });
+        }
+        HostLedger::admission(|| {
+            let spare = if let Some(room) = crate::family::mem::entry_room_bytes(what) {
+                room
+            } else {
+                crate::family::mem::HostFacts::read(what, what)?.payload_spare()
+            };
+            if bytes > spare {
+                return Err(crate::EngError::MemoryPlan(format!(
+                    "{what} needs {bytes} bytes, only {spare} spare host bytes remain"
+                )));
+            }
+            PERSISTENT_RESERVED.fetch_add(bytes, Ordering::SeqCst);
+            if let Some(ledger) = HostLedger::here() {
+                ledger.publish(what);
+            }
+            Ok(Self {
+                total_bytes: bytes,
+                pending_bytes: bytes,
+                what,
+            })
+        })
+    }
+
+    /// Settles `committed_bytes` that are now backed by committed pinned allocations (such as
+    /// `cudaHostAlloc` accounted in `LIVE_PINNED` and reflected in `MemAvailable`), transferring
+    /// them out of `PERSISTENT_RESERVED` so pending reservations, pinned memory, and
+    /// cross-process ledger promises never double-count physical RAM.
+    pub(crate) fn settle_materialized(&mut self, committed_bytes: u64) {
+        let settled = committed_bytes.min(self.pending_bytes);
+        if settled == 0 {
+            return;
+        }
+        let what = self.what;
+        HostLedger::admission(|| {
+            let previous = PERSISTENT_RESERVED.fetch_sub(settled, Ordering::SeqCst);
+            debug_assert!(previous >= settled, "host reservation settle underflow");
+            self.pending_bytes -= settled;
+            if let Some(ledger) = HostLedger::here() {
+                if !HostLedger::window_open() && PERSISTENT_RESERVED.load(Ordering::SeqCst) == 0 {
+                    let _ = std::fs::remove_file(ledger.file_of(ledger.pid));
+                } else {
+                    ledger.publish(what);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_bytes(&self) -> u64 {
+        self.pending_bytes
+    }
+}
+
+impl Drop for HostReservation {
+    fn drop(&mut self) {
+        if self.pending_bytes == 0 {
+            return;
+        }
+        let what = self.what;
+        let bytes = self.pending_bytes;
+        self.pending_bytes = 0;
+        HostLedger::admission(|| {
+            let previous = PERSISTENT_RESERVED.fetch_sub(bytes, Ordering::SeqCst);
+            debug_assert!(previous >= bytes, "host reservation underflow");
+            if let Some(ledger) = HostLedger::here() {
+                if !HostLedger::window_open() && PERSISTENT_RESERVED.load(Ordering::SeqCst) == 0 {
+                    let _ = std::fs::remove_file(ledger.file_of(ledger.pid));
+                } else {
+                    ledger.publish(what);
+                }
+            }
+        });
+    }
+}
 /// The bytes the owner has reported materialized of the window's need by the allocation that
 /// materialized them ([`HostLedger::materialized`]): the largest figure reported inside the
 /// window. Test builds only: no production allocation reports inside a load window yet, so a
@@ -146,6 +249,11 @@ impl HostLedger {
         WINDOW_OPEN.load(Ordering::SeqCst)
     }
 
+    /// Bytes currently held by active long-lived [`HostReservation`] guards in this process.
+    pub(crate) fn persistent_reserved_bytes() -> u64 {
+        PERSISTENT_RESERVED.load(Ordering::SeqCst)
+    }
+
     /// The bytes the other live processes have promised: the figures of every file but this
     /// process's whose pid is alive. A dead pid's file is removed.
     #[cfg_attr(
@@ -209,6 +317,7 @@ impl HostLedger {
         };
         let need = WINDOW_NEED.load(Ordering::SeqCst);
         let device = WINDOW_DEVICE.load(Ordering::SeqCst);
+        let persistent = PERSISTENT_RESERVED.load(Ordering::SeqCst);
         let released = if need == 0 && device == 0 {
             "closed its load window with no promise".to_string()
         } else {
@@ -220,7 +329,15 @@ impl HostLedger {
                 "withdrew its promise of {need} bytes ({materialized} materialized, {device} on the device)"
             )
         };
-        if std::fs::remove_file(&file).is_ok() {
+        if persistent > 0 {
+            if let Some(ledger) = Self::here() {
+                ledger.publish("persistent host reservation");
+            }
+            eprintln!(
+                "host ledger: pid {} {released} ({reason}); {persistent} persistent bytes remain",
+                std::process::id()
+            );
+        } else if std::fs::remove_file(&file).is_ok() {
             eprintln!(
                 "host ledger: pid {} {released} ({reason})",
                 std::process::id()
@@ -305,7 +422,8 @@ impl HostLedger {
     fn publish(&self, what: &str) {
         let outstanding = WINDOW_NEED
             .load(Ordering::SeqCst)
-            .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst));
+            .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst))
+            .saturating_add(PERSISTENT_RESERVED.load(Ordering::SeqCst));
         #[cfg(test)]
         let outstanding = outstanding.saturating_sub(Self::materialized_of_window());
         let _ = std::fs::create_dir_all(&self.directory);
@@ -710,5 +828,46 @@ mod tests {
         );
         drop(engine);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn persistent_reservation_settles_materialized_without_double_counting() {
+        let _serialized = RESERVATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let host = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n",
+            None,
+        )
+        .expect("host meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+        let spare0 = crate::family::mem::entry_room_bytes("test").expect("spare0");
+        let mut guard =
+            HostReservation::acquire(12 << 20, "test staging").expect("initial 12 MiB reservation");
+        assert_eq!(HostLedger::persistent_reserved_bytes(), 12 << 20);
+        assert_eq!(guard.total_bytes(), 12 << 20);
+        assert_eq!(guard.pending_bytes(), 12 << 20);
+        assert_eq!(
+            crate::family::mem::entry_room_bytes("test").expect("spare pending"),
+            spare0 - (12 << 20)
+        );
+        // Settle 8 MiB of committed pinned buffers: pending reservation drops to 4 MiB
+        // so MemAvailable (which reflects committed pinned RAM) is not double-counted.
+        guard.settle_materialized(8 << 20);
+        assert_eq!(HostLedger::persistent_reserved_bytes(), 4 << 20);
+        assert_eq!(guard.pending_bytes(), 4 << 20);
+        assert_eq!(guard.total_bytes(), 12 << 20);
+        assert_eq!(
+            crate::family::mem::entry_room_bytes("test").expect("spare after settle"),
+            spare0 - (4 << 20)
+        );
+        drop(guard);
+        assert_eq!(HostLedger::persistent_reserved_bytes(), 0);
+        assert_eq!(
+            crate::family::mem::entry_room_bytes("test").expect("spare after drop"),
+            spare0
+        );
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
     }
 }

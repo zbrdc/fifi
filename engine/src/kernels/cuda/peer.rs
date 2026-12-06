@@ -147,11 +147,14 @@ impl DeviceExecutionCapability {
     }
 }
 
-/// Communication transport mode qualified across a device set.
+use super::peer_ring::LinkTransport;
+
+/// Summary transport classification across all peer routes in a multi-GPU set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerTransportKind {
     DirectP2P,
     HostStaged,
+    Mixed,
 }
 
 /// Independent qualification policy gating heterogeneous execution and host-staged transport.
@@ -184,20 +187,31 @@ impl PeerTopologyPolicy {
     }
 }
 
-/// Qualified capability and transport verdict for a multi-GPU set.
+/// Qualified capability and directional mixed-transport verdict for a multi-GPU set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PeerExecutionPlan {
     pub(crate) devices: Vec<DeviceExecutionCapability>,
     pub(crate) transport: PeerTransportKind,
+    pub(crate) routes: Vec<Vec<LinkTransport>>,
     pub(crate) homogeneous_cc: bool,
 }
 
 impl PeerExecutionPlan {
-    pub(crate) fn ring_transport(&self) -> super::peer_ring::RingTransport {
-        match self.transport {
-            PeerTransportKind::DirectP2P => super::peer_ring::RingTransport::DirectP2P,
-            PeerTransportKind::HostStaged => super::peer_ring::RingTransport::HostStaged,
-        }
+    pub(crate) fn route(&self, source: usize, owner: usize) -> Option<LinkTransport> {
+        self.routes
+            .get(source)
+            .and_then(|row| row.get(owner).copied())
+    }
+
+    pub(crate) fn has_direct_p2p(&self) -> bool {
+        self.routes
+            .iter()
+            .flatten()
+            .any(|&link| link == LinkTransport::DirectP2P)
+    }
+
+    pub(crate) fn ring_routes(&self) -> Vec<Vec<LinkTransport>> {
+        self.routes.clone()
     }
 }
 
@@ -235,27 +249,38 @@ pub(crate) fn plan_peer_execution(
         }
         devices.push(cap);
     }
-    let mut blocked_pair: Option<(usize, usize)> = None;
-    'outer: for (i, fact) in facts.iter().enumerate() {
+    let mut routes = Vec::with_capacity(facts.len());
+    let mut any_p2p = false;
+    let mut any_host_staged = false;
+    for (i, fact) in facts.iter().enumerate() {
+        let mut row = Vec::with_capacity(facts.len());
         for (j, peer) in facts.iter().enumerate() {
-            if i != j && !fact.can_access.get(j).copied().unwrap_or(false) {
-                blocked_pair = Some((fact.device, peer.device));
-                break 'outer;
+            if i == j {
+                row.push(LinkTransport::LocalSelf);
+            } else if fact.can_access.get(j).copied().unwrap_or(false) {
+                any_p2p = true;
+                row.push(LinkTransport::DirectP2P);
+            } else if policy.allow_host_staged_fallback {
+                any_host_staged = true;
+                row.push(LinkTransport::HostStaged);
+            } else {
+                return Err(format!(
+                    "device {} cannot directly access device {} (peer access off, IOMMU not in pass-through, or BAR1 too small)",
+                    fact.device, peer.device
+                ));
             }
         }
+        routes.push(row);
     }
-    let transport = match blocked_pair {
-        None => PeerTransportKind::DirectP2P,
-        Some(_) if policy.allow_host_staged_fallback => PeerTransportKind::HostStaged,
-        Some((src, dst)) => {
-            return Err(format!(
-                "device {src} cannot directly access device {dst}                  (peer access off, IOMMU not in pass-through, or BAR1 too small)"
-            ));
-        }
+    let transport = match (any_p2p, any_host_staged) {
+        (true, true) => PeerTransportKind::Mixed,
+        (false, true) => PeerTransportKind::HostStaged,
+        (_, false) => PeerTransportKind::DirectP2P,
     };
     Ok(PeerExecutionPlan {
         devices,
         transport,
+        routes,
         homogeneous_cc,
     })
 }
@@ -305,26 +330,55 @@ pub(crate) fn probe_device_set(devices: &[usize]) -> Result<Vec<DeviceFacts>, En
     Ok(facts)
 }
 
+fn enable_peer_pair(device: c_int, peer: c_int) -> Result<(), EngError> {
+    match super::native::peer_probe::peer_enable(device, peer) {
+        Ok(()) | Err(PEER_ACCESS_ALREADY_ENABLED) => {}
+        Err(status) => return Err(probe_error(status)),
+    }
+    // The native enable left `device` current; record exactly that in
+    // the selection cache before anything else selects a device.
+    select_device(device)
+}
+
+/// Enables direct peer access only on the qualified [`LinkTransport::DirectP2P`]
+/// directional edges of `plan`, allowing `DirectP2P` and `HostStaged` edges to
+/// coexist cleanly without failing mixed-topology sets.
+pub(crate) fn enable_qualified_peer_links(
+    facts: &[DeviceFacts],
+    plan: &PeerExecutionPlan,
+) -> Result<(), EngError> {
+    let devices: Vec<usize> = facts.iter().map(|fact| fact.device).collect();
+    let ordinals = check_device_list(&devices, super::device_count()?)?;
+    if plan.routes.len() != ordinals.len() {
+        return Err(EngError::BadRequest(format!(
+            "peer execution plan has {} route rows for {} devices",
+            plan.routes.len(),
+            ordinals.len()
+        )));
+    }
+    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+    ensure_usable(&TERMINAL)?;
+    for (i, &device) in ordinals.iter().enumerate() {
+        for (j, &peer) in ordinals.iter().enumerate() {
+            if i != j && plan.route(i, j) == Some(LinkTransport::DirectP2P) {
+                enable_peer_pair(device, peer)?;
+            }
+        }
+    }
+    select_device(ordinals[0])
+}
+
 /// Enables direct peer access for every ordered pair of distinct devices in
-/// the set. A pair the runtime reports as already enabled counts as enabled.
-/// On return the thread's current device is the first set member, selected
-/// through the context selection cache.
+/// the set.
 pub(crate) fn enable_peer_access(devices: &[usize]) -> Result<(), EngError> {
     let ordinals = check_device_list(devices, super::device_count()?)?;
     let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
     ensure_usable(&TERMINAL)?;
     for &device in &ordinals {
         for &peer in &ordinals {
-            if peer == device {
-                continue;
+            if peer != device {
+                enable_peer_pair(device, peer)?;
             }
-            match super::native::peer_probe::peer_enable(device, peer) {
-                Ok(()) | Err(PEER_ACCESS_ALREADY_ENABLED) => {}
-                Err(status) => return Err(probe_error(status)),
-            }
-            // The native enable left `device` current; record exactly that in
-            // the selection cache before anything else selects a device.
-            select_device(device)?;
         }
     }
     select_device(ordinals[0])
@@ -443,21 +497,48 @@ mod tests {
         assert!(plan.devices[0].supports_turing_plus && !plan.devices[0].supports_ampere_mma);
         assert!(plan.devices[1].supports_turing_plus && plan.devices[1].supports_ampere_mma);
 
-        let turing_ampere_blocked = [
+        let turing_ampere_asymmetric = [
             facts(0, (7, 5), &[true, false]),
             facts(1, (8, 6), &[true, true]),
         ];
-        assert!(plan_peer_execution(&turing_ampere_blocked, mixed_policy).is_err());
+        let refusal = plan_peer_execution(&turing_ampere_asymmetric, mixed_policy)
+            .expect_err("strict directional refusal");
+        assert!(refusal.contains("device 0 cannot directly access device 1"));
         let staged_policy = PeerTopologyPolicy {
             allow_host_staged_fallback: true,
             ..mixed_policy
         };
-        let staged = plan_peer_execution(&turing_ampere_blocked, staged_policy).expect("staged");
-        assert_eq!(staged.transport, PeerTransportKind::HostStaged);
-        assert_eq!(
-            staged.ring_transport(),
-            super::super::peer_ring::RingTransport::HostStaged
-        );
+        let asymmetric_plan =
+            plan_peer_execution(&turing_ampere_asymmetric, staged_policy).expect("asymmetric");
+        assert_eq!(asymmetric_plan.transport, PeerTransportKind::Mixed);
+        assert_eq!(asymmetric_plan.route(0, 0), Some(LinkTransport::LocalSelf));
+        assert_eq!(asymmetric_plan.route(0, 1), Some(LinkTransport::HostStaged));
+        assert_eq!(asymmetric_plan.route(1, 0), Some(LinkTransport::DirectP2P));
+        assert!(asymmetric_plan.has_direct_p2p());
+
+        let fully_blocked = [
+            facts(0, (7, 5), &[true, false]),
+            facts(1, (8, 6), &[false, true]),
+        ];
+        let full_staged =
+            plan_peer_execution(&fully_blocked, staged_policy).expect("full host staged");
+        assert_eq!(full_staged.transport, PeerTransportKind::HostStaged);
+        assert!(!full_staged.has_direct_p2p());
+
+        // Three GPUs: card 1 <-> card 2 have DirectP2P while card 0 uses HostStaged.
+        let three_card_partial = [
+            facts(0, (7, 5), &[true, false, false]),
+            facts(1, (8, 6), &[false, true, true]),
+            facts(2, (8, 6), &[false, true, true]),
+        ];
+        let partial =
+            plan_peer_execution(&three_card_partial, staged_policy).expect("partial mixed");
+        assert_eq!(partial.transport, PeerTransportKind::Mixed);
+        assert_eq!(partial.route(1, 2), Some(LinkTransport::DirectP2P));
+        assert_eq!(partial.route(2, 1), Some(LinkTransport::DirectP2P));
+        assert_eq!(partial.route(0, 1), Some(LinkTransport::HostStaged));
+        assert_eq!(partial.route(1, 0), Some(LinkTransport::HostStaged));
+        assert!(partial.has_direct_p2p());
 
         let pre_volta = [
             facts(0, (6, 1), &[true, true]),

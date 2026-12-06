@@ -596,6 +596,10 @@ impl CudaContext {
         LIVE_BYTES.load(Ordering::Acquire)
     }
 
+    pub(crate) fn live_pinned_bytes() -> usize {
+        LIVE_PINNED.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(crate) fn live_owners(&self) -> OwnerCounts {
         OwnerCounts {

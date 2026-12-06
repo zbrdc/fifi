@@ -317,6 +317,7 @@ impl HostFacts {
     pub(crate) fn payload_spare(&self) -> u64 {
         self.payload_spare_unreserved()
             .saturating_sub(self.others_promised)
+            .saturating_sub(super::HostLedger::persistent_reserved_bytes())
     }
 
     /// [`HostFacts::payload_spare`] before the other processes' promises are subtracted.

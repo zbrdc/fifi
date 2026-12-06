@@ -37,7 +37,9 @@ use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state::ResidentState;
 use crate::family::qwen::qwen36::cuda::dims::{StepDims, StepOptions};
 use crate::family::qwen::qwen36::cuda::step_plan::{KernelScratch, StepPlan};
-use crate::kernels::cuda::peer_ring::{PeerRing, RingMode, RingTransport};
+use crate::kernels::cuda::peer_ring::{
+    LinkTransport, PeerRing, RingMode, RingTransport, uniform_routes,
+};
 use std::cell::Cell;
 
 use crate::kernels::cuda::{
@@ -116,10 +118,18 @@ pub(crate) struct CardStack {
     combine_moe_sum: bool,
 }
 
-fn eager_ring_payload(dims: &StepDims) -> usize {
+pub(crate) fn combine_moe_sum_from_env() -> bool {
+    std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").is_some_and(|v| v == "1")
+}
+
+fn eager_ring_payload(dims: &StepDims, combine_moe_sum: bool) -> usize {
     let expert_down = dims.shape.hidden * dims.shape.moe.top_k.max(1);
-    PeerRing::pair_payload_values(expert_down, dims.shape.hidden)
-        .unwrap_or(expert_down + dims.shape.hidden)
+    if combine_moe_sum {
+        PeerRing::pair_payload_values(expert_down, dims.shape.hidden)
+            .unwrap_or(expert_down + dims.shape.hidden)
+    } else {
+        expert_down
+    }
 }
 
 impl CardStack {
@@ -194,15 +204,30 @@ impl CardStack {
         payload: Option<usize>,
         transport: RingTransport,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
-        let ring_payload = payload.unwrap_or_else(|| eager_ring_payload(dims));
-        Self::with_table_payload_transport(
+        let routes = uniform_routes(devices.len(), transport);
+        Self::with_payload_and_routes(dims, options, devices, admission, table, payload, routes)
+    }
+
+    pub(crate) fn with_payload_and_routes(
+        dims: &StepDims,
+        options: &StepOptions,
+        devices: &[usize],
+        admission: &Admission,
+        table: &ShardTable,
+        payload: Option<usize>,
+        routes: Vec<Vec<LinkTransport>>,
+    ) -> Result<(Self, Vec<ResidentState>), EngError> {
+        let combine_moe_sum = combine_moe_sum_from_env();
+        let ring_payload = payload.unwrap_or_else(|| eager_ring_payload(dims, combine_moe_sum));
+        Self::with_table_payload_routes_and_combine(
             dims,
             options,
             devices,
             admission,
             table,
             ring_payload,
-            transport,
+            routes,
+            combine_moe_sum,
         )
     }
 
@@ -214,6 +239,30 @@ impl CardStack {
         table: &ShardTable,
         ring_payload: usize,
         transport: RingTransport,
+    ) -> Result<(Self, Vec<ResidentState>), EngError> {
+        let routes = uniform_routes(devices.len(), transport);
+        Self::with_table_payload_routes_and_combine(
+            dims,
+            options,
+            devices,
+            admission,
+            table,
+            ring_payload,
+            routes,
+            combine_moe_sum_from_env(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_table_payload_routes_and_combine(
+        dims: &StepDims,
+        options: &StepOptions,
+        devices: &[usize],
+        admission: &Admission,
+        table: &ShardTable,
+        ring_payload: usize,
+        routes: Vec<Vec<LinkTransport>>,
+        combine_moe_sum: bool,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
         if devices.is_empty() {
             return Err(EngError::BadRequest(
@@ -232,7 +281,7 @@ impl CardStack {
         // bare contexts before anything else borrows them. The payload cap
         // covers the MoE all-reduce, which exchanges every `expert_down`
         // pick row (`top_k` hidden rows) in one sequence.
-        let ring = PeerRing::new_with_transport(&contexts, ring_payload, transport)?;
+        let ring = PeerRing::new_with_routes(&contexts, ring_payload, routes)?;
         let async_broadcasts =
             std::env::var_os("Q36_P2P_ASYNC_BROADCAST").is_some_and(|value| value == "1");
         let broadcast_events = if async_broadcasts {
@@ -245,8 +294,6 @@ impl CardStack {
         };
         let sync_broadcasts =
             std::env::var_os("Q36_P2P_SYNC_BROADCAST").is_some_and(|value| value == "1");
-        let combine_moe_sum =
-            std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").is_some_and(|v| v == "1");
         let mut plans = Vec::with_capacity(devices.len());
         let mut shards = Vec::with_capacity(devices.len());
         let mut states = Vec::with_capacity(devices.len());
@@ -392,8 +439,12 @@ impl CardStack {
         self.combine_moe_sum
     }
 
-    pub(crate) fn transport(&self) -> RingTransport {
-        self.ring.transport()
+    pub(crate) fn routes(&self) -> &[Vec<LinkTransport>] {
+        self.ring.routes()
+    }
+
+    pub(crate) fn host_reserved_bytes(&self) -> u64 {
+        self.ring.host_reserved_bytes()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -525,6 +576,22 @@ mod device_tests {
             tiered: None,
             layout: crate::family::project::cuda::WeightLayout::Native,
         }
+    }
+
+    #[test]
+    fn eager_ring_payload_only_adds_moe_headroom_when_enabled() {
+        let d = dims();
+        let baseline_values = eager_ring_payload(&d, false);
+        let combined_values = eager_ring_payload(&d, true);
+        assert_eq!(baseline_values, d.shape.hidden * d.shape.moe.top_k);
+        assert_eq!(combined_values, baseline_values + d.shape.hidden);
+        let base_layout = crate::kernels::cuda::peer_ring::MailboxLayout::new(2, baseline_values)
+            .expect("baseline layout");
+        let pair_layout = crate::kernels::cuda::peer_ring::MailboxLayout::new(2, combined_values)
+            .expect("combined layout");
+        let extra_per_card = pair_layout.total_bytes() - base_layout.total_bytes();
+        assert_eq!(extra_per_card, 4 * d.shape.hidden * 4);
+        assert_eq!(extra_per_card * 2, 8 * d.shape.hidden * 4);
     }
 
     #[test]
