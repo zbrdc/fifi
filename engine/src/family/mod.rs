@@ -107,7 +107,7 @@ pub mod qwen;
 pub mod raon;
 #[allow(
     dead_code,
-    reason = "the pure-data recipe is the staged reference for the Qwen4 and MiniCPM5 lanes; on main only tests reach it until S5.4 opens a model from it"
+    reason = "the recipe types are live in the Flash-Next GGUF loader (qwen4_recipe and the native step module); StepStateLayout::from_recipe is test-only until S5.4 opens a model from the recipe"
 )]
 pub(crate) mod recipe;
 pub(crate) mod session_park;
@@ -115,9 +115,10 @@ pub(crate) mod slot_request;
 pub(crate) mod step;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod step_dims;
+#[cfg(test)]
 #[allow(
     dead_code,
-    reason = "shared multi-sequence step session pool compiled and tested on host builds; family executors adopt it incrementally"
+    reason = "test-only staged step session pool; no family executor adopts it on main"
 )]
 pub(crate) mod step_sessions;
 #[allow(

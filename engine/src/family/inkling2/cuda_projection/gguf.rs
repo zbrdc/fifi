@@ -2098,7 +2098,7 @@ impl GgufCuda {
         Ok(self.context.memory_info()?.free as u64)
     }
 
-    /// Builds a `ResourceLedger`-aligned [`MemoryHeadroomInput`] snapshot from live CUDA memory
+    /// Builds a [`MemoryHeadroomInput`] snapshot from live CUDA memory
     /// facts so `ResourceCostEstimator::check_memory_admission` evaluates admission uniformly.
     fn memory_headroom_input(
         &self,

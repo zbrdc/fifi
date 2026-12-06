@@ -10,8 +10,10 @@ use sha2::{Digest, Sha256};
 use crate::EngError;
 use crate::family::kv_disk::{ObjectRole, Run, SlabLayout};
 use crate::family::kv_format::{KvFormat, KvRowShape};
+#[cfg(test)]
 use crate::family::recipe::Recipe;
 use crate::family::session::Kept;
+#[cfg(test)]
 use crate::family::spec::{AttentionKind, FamilySpec};
 
 /// Default byte alignment for slab regions (matches CUDA device allocation alignment).
@@ -1355,6 +1357,7 @@ impl StepStateLayout {
     /// alias earlier physical caches) to its own [`AttentionSpec`] with per-visit KV head count
     /// and head width (the full layers take `global_heads_kv` and `global_head_dim`), KV
     /// format, and sliding window.
+    #[cfg(test)]
     pub(crate) fn from_recipe(
         rows: usize,
         recipe: &Recipe,

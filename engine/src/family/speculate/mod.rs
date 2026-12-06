@@ -22,6 +22,7 @@ pub(crate) mod driver;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod dspark;
 pub(crate) mod exact_sample;
+#[cfg(test)]
 pub(crate) mod factory;
 pub(crate) mod floodgates;
 pub(crate) mod mtp;

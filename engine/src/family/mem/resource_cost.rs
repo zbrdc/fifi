@@ -5,7 +5,8 @@
 //! - E1/E2 adaptive expert replacement and asynchronous cold staging (`moe_evict`),
 //! - F3/F3d KV restoration breakeven gating (`kv_disk::cost` / storage profiles),
 //! - Arm J phase-dependent residency transitions (`phase_residency`),
-//! - Progressive KV / E3 memory redistribution and `ResourceLedger` admission checks.
+//! - Progressive KV / E3 memory redistribution and `ResourceCostEstimator`/`MemoryHeadroomInput`
+//!   admission checks.
 //!
 //! Consumers keep their own specialized decision policies while reading one consistent economic
 //! contract ([`OperationCostEstimate`]) and auditing predicted-vs-actual latency and counterfactual
@@ -564,7 +565,7 @@ pub(crate) struct StorageCalibrationInput {
     pub(crate) payload_bytes_hint: u64,
 }
 
-/// Physical memory headroom bridge aligned with `ResourceLedgerSnapshot` so cost estimates can
+/// Physical memory headroom bridge aligned with the cost-prediction contracts so cost estimates can
 /// check both steady-state and temporary-peak admission envelopes without duplicating accounting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MemoryHeadroomInput {
@@ -1474,7 +1475,7 @@ impl ResourceCostEstimator {
     }
 
     /// Checks whether both steady-state and total temporary-peak memory requirements of `estimate`
-    /// fit within `headroom` (supplied by `ResourceLedgerSnapshot`).
+    /// fit within `headroom` (supplied as `MemoryHeadroomInput`).
     pub(crate) fn check_memory_admission(
         estimate: &OperationCostEstimate,
         headroom: MemoryHeadroomInput,
@@ -1839,7 +1840,7 @@ mod tests {
         assert_eq!(kv_est.temporary_peak_memory_bytes, 48 << 20);
         assert!(kv_est.is_economically_beneficial(0.0, 10.0, 0.35));
 
-        // ResourceLedger headroom checks combined peak (48 MiB) against free above transient peak.
+        // ResourceCostEstimator headroom checks combined peak (48 MiB) against free above transient peak.
         let tight = MemoryHeadroomInput {
             capacity_bytes: 24 << 30,
             committed_physical_bytes: (24 << 30) - (40 << 20),

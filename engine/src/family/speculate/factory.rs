@@ -1,16 +1,7 @@
 //! Unified drafter factory across N-gram, MTP, DFlash/DSpark v1, and DFlash2.
 //!
-//! Any target model family (CUDA, Metal/Mac, or CPU) constructs its drafter through
-//! [`build_drafter`] or [`UnifiedDrafter::open_dflash`] and runs it through the shared
-//! [`super::driver::Speculator`] and [`Drafter`] interface.
-
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "unified speculative drafter factory staged for cross-family serving integration"
-    )
-)]
+//! Staged: only tests construct a drafter through [`build_drafter`] or
+//! [`UnifiedDrafter::open_dflash`] until a family adopts the factory.
 
 use std::path::Path;
 

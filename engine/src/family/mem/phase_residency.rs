@@ -765,7 +765,7 @@ impl PhaseResidencyController {
     }
 
     /// Evaluates a candidate phase transition alongside the unified 9-field
-    /// [`ResourceCostEstimator`] contract and `ResourceLedger`-aligned [`MemoryHeadroomInput`]
+    /// [`ResourceCostEstimator`] contract and [`MemoryHeadroomInput`]
     /// admission check.
     pub(crate) fn evaluate_with_cost_estimator(
         &self,

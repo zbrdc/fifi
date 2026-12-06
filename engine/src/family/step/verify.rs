@@ -19,7 +19,7 @@
 //! - latches failure on any backend error, clears pending window state, and forces a full backend
 //!   reset with a generation increment on the next `reset`.
 //!
-//! [`StepVerifyCoordinator`] ties [`VerifyCostModel`], [`InFlightPipeline`], and an optional
+//! The test-only [`StepVerifyCoordinator`] ties [`VerifyCostModel`], [`InFlightPipeline`], and an optional
 //! [`CertifiedHeadScreen`] together for callers orchestrating multi-round speculative decode.
 
 use std::time::Instant;
@@ -28,10 +28,15 @@ use crate::EngError;
 use crate::family::sampler::Sampler;
 use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::speculate::driver::{TargetConditioning, WindowModel};
-use crate::family::speculate::planner::{DepthChoice, LaneOffer, VerifyCostModel, VerifyStepKind};
+#[cfg(test)]
+use crate::family::speculate::planner::{DepthChoice, LaneOffer};
+use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec};
 use crate::family::speculate::window::Commit;
-use crate::family::step::async_pipe::{InFlightPipeline, RoundCommit, RoundKey, RoundOutcome};
+#[cfg(test)]
+use crate::family::step::async_pipe::{RoundCommit, RoundKey, RoundOutcome};
+use crate::family::step::async_pipe::InFlightPipeline;
+#[cfg(test)]
 use crate::family::step::cert_head::{CertArgmaxResult, CertifiedHeadScreen};
 
 /// Model-side contract for single-row decode and multi-row speculative verification over a
@@ -736,6 +741,7 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
 
 /// Multi-round speculative decode coordinator tying [`VerifyCostModel`], [`InFlightPipeline`],
 /// and an optional [`CertifiedHeadScreen`] together.
+#[cfg(test)]
 pub(crate) struct StepVerifyCoordinator<M = usize> {
     cost_model: VerifyCostModel,
     pipeline: InFlightPipeline<M>,
@@ -745,6 +751,7 @@ pub(crate) struct StepVerifyCoordinator<M = usize> {
     last_depth: Option<DepthChoice>,
 }
 
+#[cfg(test)]
 impl<M> StepVerifyCoordinator<M> {
     /// Creates a coordinator starting at `initial_pos` with draft ceiling `max_drafts`.
     pub(crate) fn new(initial_pos: usize, max_drafts: usize, cost_model: VerifyCostModel) -> Self {

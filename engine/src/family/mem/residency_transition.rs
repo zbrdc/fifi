@@ -3,7 +3,7 @@
 //! Coordinates physical KV resizing, elastic prefill-workspace reclamation, and Arm J
 //! whole-layer ↔ adaptive-cache rebalancing while preserving existing ownership boundaries:
 //! - [`PhaseResidencyController`] and [`ProgressiveKvPolicy`] own all policy decisions.
-//! - [`ResourceCostEstimator`] and [`MemoryHeadroomInput`] (`ResourceLedger`) own cost prediction
+//! - [`ResourceCostEstimator`] and [`MemoryHeadroomInput`] own cost prediction
 //!   and physical admission checks.
 //! - Family/step backends implement [`ResidencyTransitionTarget`] to perform narrow, atomic device
 //!   operations without duplicating transition orchestration or rollback logic.

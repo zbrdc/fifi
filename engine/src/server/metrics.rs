@@ -1522,6 +1522,14 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         &active_rows,
         |sp| sp.shared_disk.contention_events,
     );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_autowire_failures_total",
+        "Cumulative failures to auto-wire the shared Honeycomb NVMe budget; each failure falls back to unpartitioned quotas.",
+        "counter",
+        &active_rows,
+        |sp| sp.shared_disk_autowire_failures,
+    );
 }
 
 fn gpu_labels(id: &GpuIdentity) -> String {
@@ -2327,6 +2335,7 @@ mod tests {
         tel.set_allocated_cells(64);
         tel.record_anchor_hit(crate::family::session_park::AnchorKind::TurnPreThink);
         tel.record_arbitrage_shadow(crate::family::session_park::ArbitrageShadowDecision::ParkKv);
+        tel.inc_shared_disk_autowire_failures(1);
         tel.set_anchor_gauges(3, 12_288);
         row.snapshot.session_park = Some(tel.snapshot());
 
@@ -2348,6 +2357,7 @@ mod tests {
             "fifi_honeycomb_shared_disk_kv_used_bytes{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_honeycomb_shared_disk_honeycomb_used_bytes{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_honeycomb_shared_disk_contention_total{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_autowire_failures_total{engine=\"e1\",model=\"qwen36\"} 1",
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }

@@ -1279,6 +1279,7 @@ pub(crate) struct SessionParkTelemetry {
     nvme_written_entries: AtomicU64,
     nvme_written_bytes: AtomicU64,
     nvme_evicted_entries: AtomicU64,
+    shared_disk_autowire_failures: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
     shared_disk_budget: OnceLock<Arc<crate::family::kv_disk::SharedDiskBudget>>,
     policy: Mutex<SessionParkPolicy>,
@@ -1573,6 +1574,11 @@ impl SessionParkTelemetry {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn inc_shared_disk_autowire_failures(&self, n: u64) {
+        self.shared_disk_autowire_failures
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> SessionParkSnapshot {
         let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let live_cells = self.cell_pool.get().map_or_else(
@@ -1617,6 +1623,7 @@ impl SessionParkTelemetry {
             arbitrage_shadow_park_kv: r(&self.arbitrage_shadow_park_kv),
             arbitrage_shadow_evict_expert: r(&self.arbitrage_shadow_evict_expert),
             arbitrage_shadow_tie: r(&self.arbitrage_shadow_tie),
+            shared_disk_autowire_failures: r(&self.shared_disk_autowire_failures),
             shared_disk: self
                 .shared_disk_budget
                 .get()
@@ -1684,6 +1691,7 @@ pub(crate) struct SessionParkSnapshot {
     pub(crate) arbitrage_shadow_park_kv: u64,
     pub(crate) arbitrage_shadow_evict_expert: u64,
     pub(crate) arbitrage_shadow_tie: u64,
+    pub(crate) shared_disk_autowire_failures: u64,
     pub(crate) shared_disk: crate::family::kv_disk::SharedDiskBudgetSnapshot,
 }
 
@@ -1716,6 +1724,7 @@ impl SessionParkSnapshot {
             | self.arbitrage_shadow_park_kv
             | self.arbitrage_shadow_evict_expert
             | self.arbitrage_shadow_tie
+            | self.shared_disk_autowire_failures
             | self.shared_disk.total_quota_bytes
             != 0
     }
@@ -4965,7 +4974,12 @@ pub(crate) fn open_shared_host_store_disk(
     let shared = park.and_then(|store| match store.attach_kv_cache_nvme_default(resolved) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("{label}: honeycomb NVMe auto-wiring skipped: {err:?}");
+            store
+                .telemetry_arc()
+                .inc_shared_disk_autowire_failures(1);
+            eprintln!(
+                "{label}: honeycomb NVMe auto-wiring skipped, falling back to unpartitioned quotas: {err:?}"
+            );
             None
         }
     });
@@ -7380,6 +7394,15 @@ fn namespace_for_qwen36(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn shared_disk_autowire_failures_are_counted() {
+        let telemetry = SessionParkTelemetry::default();
+        telemetry.inc_shared_disk_autowire_failures(1);
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.shared_disk_autowire_failures, 1);
+        assert!(snapshot.any_nonzero());
+    }
 
     #[test]
     fn honeycomb_cost_shadow_learns_pipelined_overlap_and_feeds_shared_estimator() {

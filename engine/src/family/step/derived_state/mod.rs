@@ -19,7 +19,8 @@
 //!
 //! Bytes. Every page is charged through the `Quota`/`Charge` pair of the paged KV host
 //! backing, and the charge leaves with the last page owner. [`DerivedStore::charge`] is the
-//! one seam to replace when `ResourceLedger` lands; no second ledger lives here.
+//! one seam to replace when `ResourceCostEstimator`/`MemoryHeadroomInput` own admission;
+//! no second ledger lives here.
 //!
 //! Generality. A page is keyed by tenant scope, state slot and logical visit, so repeated
 //! logical visits over shared weights, pages shared between sequences of equal identity,
@@ -561,8 +562,8 @@ impl DerivedStore {
         self.offered = 0;
     }
 
-    /// The one place derived bytes enter a ledger. Replace this body when `ResourceLedger`
-    /// replaces the paged-KV `Quota`.
+    /// The one place derived bytes enter a ledger. Replace this body when
+    /// `ResourceCostEstimator`/`MemoryHeadroomInput` replace the paged-KV `Quota`.
     fn charge(&self, bytes: usize) -> Result<Charge, DerivedError> {
         Charge::new(&self.quota, bytes).map_err(|_| DerivedError::OverQuota {
             need: bytes,
