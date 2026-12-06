@@ -46,7 +46,7 @@ use crate::family::step::chunk_identity::{
     advance_recurrent_basis, gdn_zero_basis,
 };
 #[cfg(any(feature = "native-cuda", test))]
-use crate::family::step::chunk_identity::RopeAndLayoutSpec;
+use crate::family::step::chunk_identity::{RopeAndLayoutSpec, park_template_digest};
 use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId};
 use crate::family::step::peer_tier::PeerTierConfig;
 
@@ -55,7 +55,7 @@ use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 #[cfg(feature = "native-cuda")]
 use crate::family::session::PrefixIdentity;
 #[cfg(feature = "native-cuda")]
-use crate::family::step::chunk_identity::gguf_model_and_tokenizer_digests;
+use crate::family::step::chunk_identity::{gguf_model_and_tokenizer_digests, step_text_digests};
 #[cfg(feature = "native-cuda")]
 use crate::family::step::dormant_exec::StepPlanSpec;
 #[cfg(feature = "native-cuda")]
@@ -3865,7 +3865,9 @@ impl SessionParkStore {
         self.anchors
             .iter()
             .filter(|a| {
-                a.namespace == self.namespace && a.key.len() <= max_len && prompt.starts_with(&a.key)
+                a.namespace == self.namespace
+                    && a.key.len() <= max_len
+                    && prompt.starts_with(&a.key)
             })
             .map(|a| a.key.len())
             .max()
@@ -5000,9 +5002,9 @@ impl SessionParkStore {
             return Ok(None);
         }
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
-        let shared = self
-            .config
-            .apply_kv_cache_nvme_default(nvme_raw.as_deref(), Some(kv_cache), true)?;
+        let shared =
+            self.config
+                .apply_kv_cache_nvme_default(nvme_raw.as_deref(), Some(kv_cache), true)?;
         if let Some((_, ref budget)) = shared {
             if let Some(nvme) = self.nvme.as_mut() {
                 nvme.cap_max_bytes(budget.honeycomb_quota_bytes())?;
@@ -5013,8 +5015,7 @@ impl SessionParkStore {
                     self.config.nvme_max_bytes,
                 )?);
             }
-            self.telemetry
-                .attach_shared_disk_budget(Arc::clone(budget));
+            self.telemetry.attach_shared_disk_budget(Arc::clone(budget));
             self.sync_tier_gauges();
         }
         Ok(shared)
@@ -5447,8 +5448,14 @@ impl SessionParkStore {
         }
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
-        let store =
-            Self::from_step_state_config(ctx, state, header, text_identity, position_encoding, cfg)?;
+        let store = Self::from_step_state_config(
+            ctx,
+            state,
+            header,
+            text_identity,
+            position_encoding,
+            cfg,
+        )?;
         if let Some((_, ref budget)) = shared {
             store
                 .telemetry
@@ -7216,18 +7223,7 @@ fn namespace_for_step_state(
     };
     let layout_digest = rope_spec.digest_optional_v(!single_plane);
     let (model_digest, gguf_tok_digest) = gguf_model_and_tokenizer_digests(header);
-    let mut tok_h = Sha256::new();
-    tok_h.update(b"fifi-step-state-tok-v1");
-    tok_h.update(gguf_tok_digest);
-    tok_h.update(text_identity.tokenizer_json);
-    tok_h.update(text_identity.tokenizer_config_json);
-    let tokenizer_digest: [u8; 32] = tok_h.finalize().into();
-
-    let mut tmpl_h = Sha256::new();
-    tmpl_h.update(b"fifi-step-state-tmpl-v1");
-    tmpl_h.update(text_identity.chat_template_jinja);
-    tmpl_h.update(text_identity.generation_config_json);
-    let adapter_digest: [u8; 32] = tmpl_h.finalize().into();
+    let (tokenizer_digest, adapter_digest) = step_text_digests(gguf_tok_digest, text_identity);
 
     let mut scope_h = Sha256::new();
     scope_h.update(b"fifi-step-state-tenant-v1");
@@ -7244,7 +7240,7 @@ fn namespace_for_step_state(
     let ns = CausalChunkNamespace::from_spec(&spec);
     let ident = ParkIdentity {
         model: model_digest,
-        template: tokenizer_digest,
+        template: park_template_digest(tokenizer_digest, adapter_digest),
         cache_config: layout_digest,
         format: PARK_FORMAT_VERSION,
         profile: if q8_kv {
@@ -7307,7 +7303,7 @@ fn namespace_for_loop_step(
     let ns = CausalChunkNamespace::from_spec(&ns_spec);
     let ident = ParkIdentity {
         model: spec.model_digest,
-        template: spec.tokenizer_digest,
+        template: park_template_digest(spec.tokenizer_digest, spec.adapter_digest),
         cache_config: layout_digest,
         format: PARK_FORMAT_VERSION,
         profile: if q8_kv {
@@ -7367,7 +7363,7 @@ fn namespace_for_qwen36(
     let ns = CausalChunkNamespace::from_spec(&ns_spec);
     let ident = ParkIdentity {
         model: weights_digest,
-        template: tokenizer_digest,
+        template: park_template_digest(tokenizer_digest, template_digest),
         cache_config: layout_digest,
         format: PARK_FORMAT_VERSION,
         profile: if layout.kv.mode == KvMode::Int8G32 {
@@ -7506,7 +7502,7 @@ mod tests {
         });
         let ident = ParkIdentity {
             model,
-            template: tok,
+            template: park_template_digest(tok, adapter),
             cache_config: layout,
             format: PARK_FORMAT_VERSION,
             profile: ParkProfile::Q8,
@@ -8716,7 +8712,7 @@ mod tests {
         });
         let ident = ParkIdentity {
             model,
-            template: tok,
+            template: park_template_digest(tok, [9u8; 32]),
             cache_config: layout,
             format: PARK_FORMAT_VERSION,
             profile: ParkProfile::F16,
@@ -11487,7 +11483,8 @@ mod tests {
             rope_and_layout_digest: ident.cache_config,
             tenant_scope: [0u8; 32],
         };
-        let ns_alpha = CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("tenant:alpha"));
+        let ns_alpha =
+            CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("tenant:alpha"));
         let ns_beta = CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("tenant:beta"));
         let ns_shared_a =
             CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("shared:team"));
@@ -11610,12 +11607,21 @@ mod tests {
             .mode(0o600)
             .open(&locked_other)
             .unwrap();
-        rustix::fs::flock(&held_file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .expect("lock simulated live sibling slab");
+        rustix::fs::flock(
+            &held_file,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .expect("lock simulated live sibling slab");
 
         let live_1 = FreelistSpillStore::open(&dir, 4_096, None).unwrap();
-        assert!(!orphan.exists(), "unlocked crash orphan .slab must be swept");
-        assert!(locked_other.exists(), "flock-held live sibling .slab must survive");
+        assert!(
+            !orphan.exists(),
+            "unlocked crash orphan .slab must be swept"
+        );
+        assert!(
+            locked_other.exists(),
+            "flock-held live sibling .slab must survive"
+        );
         assert!(kv_meta.exists(), "persistent CACHE.json must survive");
         assert!(kv_lock.exists(), "persistent LOCK must survive");
         assert!(live_1.path().exists());
@@ -11640,7 +11646,11 @@ mod tests {
             .collect();
         let stores: Vec<_> = concurrent.into_iter().map(|h| h.join().unwrap()).collect();
         for s in &stores {
-            assert!(s.path().exists(), "concurrent live slab {} was deleted", s.path().display());
+            assert!(
+                s.path().exists(),
+                "concurrent live slab {} was deleted",
+                s.path().display()
+            );
         }
         drop(stores);
         drop(live_2);
@@ -11653,10 +11663,8 @@ mod tests {
     /// spill activation from `--kv-cache` and shared physical disk quota coordination.
     #[test]
     fn honeycomb_nvme_autowire_six_condition_effective_runtime_regression_gate() {
-        let root = std::env::temp_dir().join(format!(
-            "fifi-hc-autowire-gate-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fifi-hc-autowire-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let kv_dir = root.join("kv-cache");
         std::fs::create_dir_all(&kv_dir).unwrap();
@@ -11883,7 +11891,9 @@ mod tests {
                     true,
                 )
                 .unwrap()
-                .expect("same-filesystem explicit NVMe path must still coordinate SharedDiskBudget");
+                .expect(
+                    "same-filesystem explicit NVMe path must still coordinate SharedDiskBudget",
+                );
             assert_eq!(cfg.nvme_dir, Some(explicit_dir.clone()));
             assert!(
                 adjusted.quota_bytes + budget.honeycomb_quota_bytes() <= kv_resolved.quota_bytes
@@ -12068,10 +12078,8 @@ mod tests {
     /// and crash-recovery cleanup of orphaned `fifi-session-park-<dead-pid>-*.slab` files.
     #[test]
     fn honeycomb_nvme_pinned_quota_exhaustion_and_orphan_slab_recovery() {
-        let root = std::env::temp_dir().join(format!(
-            "fifi-hc-pinned-exhaustion-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fifi-hc-pinned-exhaustion-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let kv_dir = root.join("kv-cache");
         let hc_dir = kv_dir.join(HONEYCOMB_PARK_SUBDIR);
@@ -12161,12 +12169,14 @@ mod tests {
                 AnchorKind::Fork,
                 &cancel,
                 |_, _| Ok(Some(payload3.clone())),
-                || Ok(Some((
-                    Vec::new(),
-                    GdnSnapshot {
-                        buffers: vec![vec![3u8; 64]]
-                    }
-                ))),
+                || {
+                    Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![3u8; 64]],
+                        },
+                    )))
+                },
             )
             .unwrap_err();
         assert!(

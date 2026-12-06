@@ -46,6 +46,9 @@ use crate::family::cell_pool::{CellLease, CellPool, fit_planes, fund_growth};
 use crate::family::gemma::gemma4::gguf::ple_rows_from_merged;
 use crate::family::kv_ring::KvRing;
 use crate::family::spec::{AttentionKind, NEMOTRON_BOLT_E4B};
+use crate::family::step::chunk_identity::{
+    BoltCowLayoutTerms, ScopedCausalNamespace, bolt_cow_scoped_namespace,
+};
 use crate::kernels::cuda::DeviceRange;
 use crate::kernels::cuda::prefill::attn_prefill::{
     WideAttention, WideBlockTable, WideCall, WideGeometry, WideLoad,
@@ -292,36 +295,10 @@ pub(crate) fn gpu_cow_wanted_with_default(qualified_default: bool) -> Result<boo
     )
 }
 
-/// Derives a 32-byte tenant/model namespace digest from Bolt's `weights_identity` hex digest.
-fn namespace_from_identity(identity: &str) -> [u8; 32] {
-    let mut ns = [0u8; 32];
-    let bytes = identity.as_bytes();
-    if bytes.len() == 64 {
-        let mut ok = true;
-        for (i, slot) in ns.iter_mut().enumerate() {
-            let hi = (bytes[2 * i] as char).to_digit(16);
-            let lo = (bytes[2 * i + 1] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                *slot = ((h << 4) | l) as u8;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return ns;
-        }
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        ns[i % 32] ^= b.rotate_left((i % 7) as u32);
-    }
-    ns
-}
-
 /// Shared GPU CoW block pool state owned by [`Bolt`] when `FIFI_HONEYCOMB_GPU_COW=1`.
 struct BoltCow {
     pool: Rc<RefCell<GpuKvBlockPool>>,
-    namespace: [u8; 32],
+    ns: ScopedCausalNamespace,
     /// Split-KV partial accumulator sized for `Bolt::WINDOW_ROWS` (1..=8 decode rows), kept
     /// independent of `FIFI_BOLT_ATTN_SPLIT`.
     part: DeviceBuffer,
@@ -1108,7 +1085,23 @@ fn load_choosing_inner(
         let capped_pool_cells = cow_pool_cells.min(max_useful_cells);
         let total_blocks = (capped_pool_cells / KV8_BT_BLOCK_TOKENS).max(2);
         let usable_blocks = total_blocks - 1;
-        let namespace = namespace_from_identity(&weights_identity);
+        let ns = bolt_cow_scoped_namespace(
+            &weights_identity,
+            None,
+            BoltCowLayoutTerms {
+                global_layers: global_physical_count,
+                kv_heads: KV_HEADS,
+                head_dim: GLOBAL_HEAD,
+                block_tokens: KV8_BT_BLOCK_TOKENS,
+                attn_split,
+                attn_splits,
+                wide_prefill: wide_prefill.is_some(),
+                fp_tc: crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
+                codebook_prefill: crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
+                sub256_prefill: crate::kernels::cuda::prefill::gemm_q::sub256_prefill_enabled(&ctx),
+            },
+            None,
+        );
         let gpu_pool = GpuKvBlockPool::new(
             &ctx,
             global_physical_count,
@@ -1130,7 +1123,7 @@ fn load_choosing_inner(
         (
             Some(BoltCow {
                 pool: Rc::new(RefCell::new(gpu_pool)),
-                namespace,
+                ns,
                 part: cow_part,
             }),
             max_cow_cells,
@@ -1257,13 +1250,29 @@ impl Bolt {
         self.cow.as_ref().map(|cow| cow.pool.borrow().stats())
     }
 
+    /// Binds pinned tokenizer and template digests into the GPU CoW namespace at serve startup.
+    pub(crate) fn bind_cow_text_identity(&mut self, text: &crate::tokenizer::TokenizerIdentity) {
+        if let Some(cow) = &mut self.cow {
+            cow.ns.bind_text(text);
+        }
+    }
+
+    /// Binds the active tenant/namespace scope onto Bolt's GPU CoW namespace.
+    pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        if let Some(cow) = &mut self.cow {
+            cow.ns.set_tenant_scope(scope);
+        }
+    }
+
     /// Releases all physical CoW block pins held by `seq` while keeping its fixed-address device
     /// block table and `seq.id` intact (CUDA Graph safe).
     pub(crate) fn reset_seq_cow(&self, seq: &BoltSeq) -> Result<(), EngError> {
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            let mut handle = seq_cow.handle.borrow_mut();
             cow.pool
                 .borrow_mut()
-                .reset_handle_in_place(&self.stream, &mut seq_cow.handle.borrow_mut())?;
+                .reset_handle_in_place(&self.stream, &mut handle)?;
+            handle.set_namespace(cow.ns.digest())?;
         }
         Ok(())
     }
@@ -1277,6 +1286,9 @@ impl Bolt {
     ) -> Result<usize, EngError> {
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
             let handle = seq_cow.handle.borrow();
+            if *handle.namespace() != cow.ns.digest() {
+                return Ok(0);
+            }
             let len = tokens.len().min(handle.token_len());
             if len >= KV8_BT_BLOCK_TOKENS {
                 return cow
@@ -1297,10 +1309,14 @@ impl Bolt {
         end_pos: usize,
     ) -> Result<(), EngError> {
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
+            let mut handle = seq_cow.handle.borrow_mut();
+            if start_pos == 0 && handle.token_len() == 0 && handle.host_blocks().is_empty() {
+                handle.set_namespace(cow.ns.digest())?;
+            }
             cow.pool.borrow_mut().ensure_writable_range(
                 &self.ctx,
                 &self.stream,
-                &mut seq_cow.handle.borrow_mut(),
+                &mut handle,
                 start_pos,
                 end_pos,
             )?;
@@ -1330,7 +1346,7 @@ impl Bolt {
             let handle = cow.pool.borrow().new_empty_handle(
                 &self.ctx,
                 &self.stream,
-                cow.namespace,
+                cow.ns.digest(),
                 max_blocks,
             )?;
             let row_buf = self.ctx.allocate(KV8_BT_ROW_BYTES)?;
@@ -1749,12 +1765,16 @@ impl Bolt {
             ));
         }
         let gpu_matched = if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
-            cow.pool.borrow_mut().attach_prefix_in_place(
-                &self.stream,
-                &mut seq_cow.handle.borrow_mut(),
-                prompt_probe,
-                snapshot.fed,
-            )?
+            let mut pool = cow.pool.borrow_mut();
+            let mut handle = seq_cow.handle.borrow_mut();
+            let active_ns = cow.ns.digest();
+            if !handle.host_blocks().is_empty() && *handle.namespace() != active_ns {
+                pool.release_handle_blocks(&mut handle)?;
+            }
+            if handle.host_blocks().is_empty() {
+                handle.set_namespace(active_ns)?;
+            }
+            pool.attach_prefix_in_place(&self.stream, &mut handle, prompt_probe, snapshot.fed)?
         } else {
             0
         };
@@ -4983,6 +5003,75 @@ mod tests {
         assert_eq!(
             final_stats.in_use_blocks, final_stats.cached_blocks,
             "zero leaked private blocks after dropping all sequences"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires BOLT_Q8_FILE and a CUDA device; use --release --test-threads=1"]
+    fn bolt_cow_isolates_tenants_and_allows_same_tenant_reuse() {
+        let path = std::env::var("BOLT_Q8_FILE").expect("BOLT_Q8_FILE");
+        let model_path = std::path::Path::new(&path);
+        let mut model = super::load_with_gpu_cow(model_path, true).expect("load cow");
+        assert!(model.gpu_cow_enabled());
+        let prefix: Vec<u32> = (0..260u32).map(|i| 500 + (i % 73)).collect();
+
+        // Tenant alpha publishes a 2-block (256-token) prefix.
+        model.set_tenant_scope(Some("tenant:alpha"));
+        let seq_alpha = model.new_seq_cells(512).expect("alpha seq");
+        let mut pos = 0;
+        for chunk in prefix.chunks(model.rows) {
+            model.prefill_batch(&seq_alpha, chunk, pos, false).unwrap();
+            pos += chunk.len();
+        }
+        assert_eq!(model.publish_seq_prefix(&seq_alpha, &prefix).unwrap(), 2);
+        let snap_alpha = model.snapshot_seq(&seq_alpha, prefix.len()).unwrap();
+
+        // Tenant beta and unscoped requests must NOT pin alpha's GPU blocks.
+        model.set_tenant_scope(Some("tenant:beta"));
+        let seq_beta = model.new_seq_cells(512).expect("beta seq");
+        assert_eq!(
+            model
+                .restore_seq_prefix(&seq_beta, &prefix, &snap_alpha)
+                .unwrap(),
+            0
+        );
+        model.set_tenant_scope(None);
+        let seq_unscoped = model.new_seq_cells(512).expect("unscoped seq");
+        assert_eq!(
+            model
+                .restore_seq_prefix(&seq_unscoped, &prefix, &snap_alpha)
+                .unwrap(),
+            0
+        );
+
+        // Tenant alpha reusing its own prefix still attaches both full blocks on GPU.
+        model.set_tenant_scope(Some("tenant:alpha"));
+        let seq_alpha_2 = model.new_seq_cells(512).expect("alpha follower");
+        assert_eq!(
+            model
+                .restore_seq_prefix(&seq_alpha_2, &prefix, &snap_alpha)
+                .unwrap(),
+            256
+        );
+
+        // Shared namespace across two requests shares cleanly.
+        model.set_tenant_scope(Some("shared:team"));
+        let seq_shared_1 = model.new_seq_cells(512).expect("shared 1");
+        let mut pos = 0;
+        for chunk in prefix.chunks(model.rows) {
+            model
+                .prefill_batch(&seq_shared_1, chunk, pos, false)
+                .unwrap();
+            pos += chunk.len();
+        }
+        assert_eq!(model.publish_seq_prefix(&seq_shared_1, &prefix).unwrap(), 2);
+        let snap_shared = model.snapshot_seq(&seq_shared_1, prefix.len()).unwrap();
+        let seq_shared_2 = model.new_seq_cells(512).expect("shared 2");
+        assert_eq!(
+            model
+                .restore_seq_prefix(&seq_shared_2, &prefix, &snap_shared)
+                .unwrap(),
+            256
         );
     }
 }

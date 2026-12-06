@@ -21,6 +21,11 @@ const GDN_STEP_BASIS_DOMAIN: &[u8] = b"fifi-gdn-step-basis-v1";
 const GGUF_MODEL_DOMAIN: &[u8] = b"fifi-gguf-model-v1";
 const GGUF_TOKENIZER_DOMAIN: &[u8] = b"fifi-gguf-tokenizer-v1";
 const TENANT_SCOPE_DOMAIN: &[u8] = b"fifi-tenant-scope-v1\0";
+const PARK_TEMPLATE_DOMAIN: &[u8] = b"fifi-park-template-v1\0";
+const STEP_TEXT_TOK_DOMAIN: &[u8] = b"fifi-step-state-tok-v1";
+const STEP_TEXT_TMPL_DOMAIN: &[u8] = b"fifi-step-state-tmpl-v1";
+const OPAQUE_MODEL_DOMAIN: &[u8] = b"fifi-opaque-model-v1\0";
+const BOLT_COW_LAYOUT_DOMAIN: &[u8] = b"fifi-bolt-cow-layout-v1\0";
 
 /// Domain-separated 32-byte digest for a canonical tenant or trusted shared-namespace label.
 pub(crate) fn tenant_scope_digest(scope: &str) -> [u8; 32] {
@@ -36,6 +41,149 @@ pub(crate) fn optional_tenant_scope_digest(scope: Option<&str>) -> [u8; 32] {
         .filter(|s| !s.is_empty())
         .map(tenant_scope_digest)
         .unwrap_or([0u8; 32])
+}
+
+/// Domain-separated 32-byte digest binding both tokenizer and chat-template/adapter identities
+/// for [`crate::family::parking::ParkIdentity::template`].
+pub(crate) fn park_template_digest(
+    tokenizer_digest: [u8; 32],
+    adapter_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(PARK_TEMPLATE_DOMAIN);
+    h.update(tokenizer_digest);
+    h.update(adapter_digest);
+    h.finalize().into()
+}
+
+/// Domain-separated `(tokenizer_digest, adapter_digest)` derived from [`crate::tokenizer::TokenizerIdentity`]
+/// and an optional GGUF tokenizer header digest (`[0u8; 32]` when absent).
+pub(crate) fn step_text_digests(
+    gguf_tok_digest: [u8; 32],
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+) -> ([u8; 32], [u8; 32]) {
+    let mut tok_h = Sha256::new();
+    tok_h.update(STEP_TEXT_TOK_DOMAIN);
+    tok_h.update(gguf_tok_digest);
+    tok_h.update(text_identity.tokenizer_json);
+    tok_h.update(text_identity.tokenizer_config_json);
+
+    let mut tmpl_h = Sha256::new();
+    tmpl_h.update(STEP_TEXT_TMPL_DOMAIN);
+    tmpl_h.update(text_identity.chat_template_jinja);
+    tmpl_h.update(text_identity.generation_config_json);
+
+    (tok_h.finalize().into(), tmpl_h.finalize().into())
+}
+
+/// Domain-separated SHA-256 digest of an opaque weights/model identity string (no XOR folding).
+pub(crate) fn opaque_model_digest(family_tag: &str, identity: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(OPAQUE_MODEL_DOMAIN);
+    h.update((family_tag.len() as u64).to_le_bytes());
+    h.update(family_tag.as_bytes());
+    h.update((identity.len() as u64).to_le_bytes());
+    h.update(identity.as_bytes());
+    h.finalize().into()
+}
+
+/// Structural and active-arithmetic inputs defining a Bolt GPU CoW [`CausalNamespaceSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BoltCowLayoutTerms {
+    pub(crate) global_layers: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) block_tokens: usize,
+    pub(crate) attn_split: bool,
+    pub(crate) attn_splits: usize,
+    pub(crate) wide_prefill: bool,
+    pub(crate) fp_tc: bool,
+    pub(crate) codebook_prefill: bool,
+    pub(crate) sub256_prefill: bool,
+}
+
+impl BoltCowLayoutTerms {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(BOLT_COW_LAYOUT_DOMAIN);
+        h.update((self.global_layers as u64).to_le_bytes());
+        h.update((self.kv_heads as u64).to_le_bytes());
+        h.update((self.head_dim as u64).to_le_bytes());
+        h.update((self.block_tokens as u64).to_le_bytes());
+        h.update([u8::from(self.attn_split)]);
+        h.update((self.attn_splits as u64).to_le_bytes());
+        h.update([
+            u8::from(self.wide_prefill),
+            u8::from(self.fp_tc),
+            u8::from(self.codebook_prefill),
+            u8::from(self.sub256_prefill),
+        ]);
+        h.finalize().into()
+    }
+}
+
+/// Builds a cryptographically domain-separated [`ScopedCausalNamespace`] for Bolt's GPU CoW pool.
+pub(crate) fn bolt_cow_scoped_namespace(
+    weights_identity: &str,
+    text: Option<&crate::tokenizer::TokenizerIdentity>,
+    terms: BoltCowLayoutTerms,
+    tenant_scope: Option<&str>,
+) -> ScopedCausalNamespace {
+    ScopedCausalNamespace::new(bolt_cow_namespace_spec(
+        weights_identity,
+        text,
+        terms,
+        tenant_scope,
+    ))
+}
+
+/// Dynamic [`CausalNamespaceSpec`] pairing cached digest with text/tenant rebinding helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScopedCausalNamespace {
+    spec: CausalNamespaceSpec,
+    digest: [u8; 32],
+}
+
+impl ScopedCausalNamespace {
+    pub(crate) fn new(spec: CausalNamespaceSpec) -> Self {
+        let digest = *CausalChunkNamespace::from_spec(&spec).as_bytes();
+        Self { spec, digest }
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(crate) fn bind_text(&mut self, text: &crate::tokenizer::TokenizerIdentity) {
+        let (tok, adapter) = step_text_digests([0u8; 32], text);
+        self.spec.tokenizer_digest = tok;
+        self.spec.adapter_digest = adapter;
+        self.digest = *CausalChunkNamespace::from_spec(&self.spec).as_bytes();
+    }
+
+    pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.spec.tenant_scope = optional_tenant_scope_digest(scope);
+        self.digest = *CausalChunkNamespace::from_spec(&self.spec).as_bytes();
+    }
+}
+
+/// Builds a cryptographically domain-separated [`CausalNamespaceSpec`] for Bolt's GPU CoW pool.
+pub(crate) fn bolt_cow_namespace_spec(
+    weights_identity: &str,
+    text: Option<&crate::tokenizer::TokenizerIdentity>,
+    terms: BoltCowLayoutTerms,
+    tenant_scope: Option<&str>,
+) -> CausalNamespaceSpec {
+    let (tokenizer_digest, adapter_digest) = text
+        .map(|t| step_text_digests([0u8; 32], t))
+        .unwrap_or(([0u8; 32], [0u8; 32]));
+    CausalNamespaceSpec {
+        model_digest: opaque_model_digest("gemma4.bolt", weights_identity),
+        tokenizer_digest,
+        adapter_digest,
+        rope_and_layout_digest: terms.digest(),
+        tenant_scope: optional_tenant_scope_digest(tenant_scope),
+    }
 }
 
 /// One sequence element in [`RollingPrefixChain`]. Real token IDs and raw-embedding digests live
@@ -864,5 +1012,106 @@ mod tests {
         assert_eq!(spec.digest(), spec.digest_optional_v(true));
         assert_eq!(spec.digest_single_plane(), spec.digest_optional_v(false));
         assert_ne!(spec.digest(), spec.digest_single_plane());
+    }
+
+    #[test]
+    fn park_template_digest_binds_both_tokenizer_and_adapter() {
+        let tok_a = [0x11u8; 32];
+        let tok_b = [0x12u8; 32];
+        let tmpl_a = [0x21u8; 32];
+        let tmpl_b = [0x22u8; 32];
+        let d_aa = park_template_digest(tok_a, tmpl_a);
+        assert_eq!(d_aa, park_template_digest(tok_a, tmpl_a));
+        assert_ne!(d_aa, park_template_digest(tok_b, tmpl_a));
+        assert_ne!(d_aa, park_template_digest(tok_a, tmpl_b));
+        assert_ne!(d_aa, tok_a);
+        assert_ne!(d_aa, tmpl_a);
+        assert_ne!(
+            park_template_digest(tok_a, tmpl_b),
+            park_template_digest(tmpl_b, tok_a),
+            "tokenizer and adapter arguments must be ordered"
+        );
+    }
+
+    #[test]
+    fn bolt_cow_namespace_spec_eliminates_xor_and_isolates_tenants_text_and_numerics() {
+        let base_terms = BoltCowLayoutTerms {
+            global_layers: 4,
+            kv_heads: 4,
+            head_dim: 512,
+            block_tokens: 128,
+            attn_split: true,
+            attn_splits: 32,
+            wide_prefill: true,
+            fp_tc: true,
+            codebook_prefill: true,
+            sub256_prefill: false,
+        };
+        let tok_a = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let ns = |w: &str, t: Option<&crate::tokenizer::TokenizerIdentity>, tm, sc| {
+            CausalChunkNamespace::from_spec(&bolt_cow_namespace_spec(w, t, tm, sc))
+        };
+
+        // Arbitrary strings (non-64-hex, XOR-symmetric patterns, length shifts) stay distinct.
+        let ns_a = ns("weights-a", Some(&tok_a), base_terms, None);
+        assert_ne!(
+            ns_a,
+            ns("weights-a\0\0", Some(&tok_a), base_terms, None),
+            "length-prefixed SHA-256 must never collapse NUL-padded identities"
+        );
+        let xor_pair = format!("{}{}", "A".repeat(32), "A".repeat(32));
+        let xor_zero = "\0".repeat(64);
+        assert_ne!(
+            ns(&xor_pair, Some(&tok_a), base_terms, None),
+            ns(&xor_zero, Some(&tok_a), base_terms, None),
+            "no XOR folding collision between repeated bytes and zeros"
+        );
+
+        // Tenant isolation separates None vs alpha vs beta, while matching identical scopes.
+        let ns_alpha = ns("weights-a", Some(&tok_a), base_terms, Some("tenant:alpha"));
+        let ns_beta = ns("weights-a", Some(&tok_a), base_terms, Some("tenant:beta"));
+        let ns_shared_1 = ns("weights-a", Some(&tok_a), base_terms, Some("shared:team"));
+        let ns_shared_2 = ns("weights-a", Some(&tok_a), base_terms, Some("shared:team"));
+        assert_ne!(ns_a, ns_alpha);
+        assert_ne!(ns_alpha, ns_beta);
+        assert_ne!(ns_alpha, ns_shared_1);
+        assert_eq!(ns_shared_1, ns_shared_2);
+        assert_eq!(
+            ns_a,
+            ns("weights-a", Some(&tok_a), base_terms, Some("")),
+            "empty tenant scope normalizes to unscoped"
+        );
+
+        // Tokenizer/template sensitivity.
+        let mut tok_diff_tmpl = tok_a;
+        tok_diff_tmpl.chat_template_jinja = [99u8; 32];
+        assert_ne!(
+            ns_alpha,
+            ns(
+                "weights-a",
+                Some(&tok_diff_tmpl),
+                base_terms,
+                Some("tenant:alpha")
+            )
+        );
+
+        // Arithmetic/layout sensitivity.
+        let mut alt_terms = base_terms;
+        alt_terms.wide_prefill = false;
+        assert_ne!(
+            ns_alpha,
+            ns("weights-a", Some(&tok_a), alt_terms, Some("tenant:alpha"))
+        );
+        alt_terms = base_terms;
+        alt_terms.attn_splits = 16;
+        assert_ne!(
+            ns_alpha,
+            ns("weights-a", Some(&tok_a), alt_terms, Some("tenant:alpha"))
+        );
     }
 }

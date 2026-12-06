@@ -128,6 +128,17 @@ impl GpuKvSequenceHandle {
         &self.namespace
     }
 
+    /// Binds this empty handle to `namespace` before blocks are attached or allocated.
+    pub(crate) fn set_namespace(&mut self, namespace: [u8; 32]) -> Result<(), EngError> {
+        if !self.host_blocks.is_empty() {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: cannot rebind sequence namespace while blocks are pinned".into(),
+            ));
+        }
+        self.namespace = namespace;
+        Ok(())
+    }
+
     pub(crate) fn host_blocks(&self) -> &[u32] {
         &self.host_blocks
     }

@@ -409,6 +409,7 @@ mod device {
                 None,
                 scope,
             );
+            self.model.set_tenant_scope(scope);
         }
 
         fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
@@ -862,6 +863,7 @@ mod device {
                 });
                 announce_failure(&loaded, Some(&announce));
                 let mut model = loaded?;
+                model.bind_cow_text_identity(&text_identity);
                 let first = model.new_seq_cells(INITIAL_CELLS)?;
                 let ask = hybrid_kv::resolve_decode_graph_sessions(
                     "FIFI_BOLT_DECODE_GRAPH=1",

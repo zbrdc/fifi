@@ -50,8 +50,10 @@ pub(crate) struct StagingChunk {
 /// match exactly before token-prefix matching may even look at entries.
 /// `model` is the pack fingerprint (sha256 of the pack's SHA256SUMS
 /// manifest, or of all shards in name order when the pack ships none);
-/// `template` is the chat-template content hash; `cache_config` is a
-/// hash of everything the payload encoding depends on beside the
+/// `template` is the chat-template content hash (for `SessionParkStore`,
+/// `park_template_digest(tokenizer_digest, adapter_digest)` binding both
+/// tokenizer and chat-template/adapter identities so neither can alias);
+/// `cache_config` is a hash of everything the payload encoding depends on beside the
 /// profile (serialized row-block size and layout constants) — a
 /// requantized or relaid-out model can never restore another's park,
 /// the same rule as the upstream tier-3 fingerprint; `format` is the
@@ -507,7 +509,12 @@ impl ParkStore {
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn is_clean_shadow(&self, key: &ParkKey) -> Option<bool> {
         let &idx = self.by_key.get(key)?;
-        Some(self.nodes[idx].as_ref().expect("live park node").clean_shadow)
+        Some(
+            self.nodes[idx]
+                .as_ref()
+                .expect("live park node")
+                .clean_shadow,
+        )
     }
 
     /// Touches an exact key in O(1), moving it to the MRU end without copying its payload.
@@ -778,12 +785,7 @@ mod tests {
         );
         assert_eq!(store.len(), 1);
         assert_eq!(
-            store
-                .nodes
-                .iter()
-                .flatten()
-                .map(|n| n.charge)
-                .sum::<u64>(),
+            store.nodes.iter().flatten().map(|n| n.charge).sum::<u64>(),
             store.used_bytes()
         );
     }
