@@ -309,7 +309,11 @@ impl Fx {
             testkit::upload_bytes(ctx, &words),
         ];
         let off = CANARY_ROWS * row_bytes;
-        let proj = proj_bytes(s.m, s.ld, row_width(s.n_head, s.n_kv_head, s.head_dim));
+        let proj = proj_bytes(
+            s.m,
+            s.ld,
+            row_width_for(s.n_head, s.n_kv_head, s.head_dim, s.has_gate),
+        );
         let slots = [(0, 0, proj), (1, 0, s.head_dim * 4), (2, 0, s.head_dim * 4), (3, 0, q_len), (4, off, cache), (5, off, cache), (PARAMS_BUF, OFFSET_POS, 4), (PARAMS_BUF, OFFSET_STATUS, 4), (8, 0, 0)];
         let rope = RopeParams { eps: EPS, rope_base: BASE };
         Self { rig, bufs, slots, base: slots, shape: s, rope, admit: usize::try_from(cfg.word).unwrap_or(0), data }
@@ -748,7 +752,7 @@ fn shape_rows() -> Vec<Row> {
     for v in [1.0, 0.0, f32::NAN, f32::INFINITY] {
         rows.push(row(&format!("rope_base {v}"), "attn_prep: rope_base:", move |fx| fx.rope.rope_base = v));
     }
-    for r in [0, 9, u32::MAX] {
+    for r in [0, 17, u32::MAX] {
         rows.push(row(&format!("Ring({r})"), "attn_prep: slot_ring:", move |fx| fx.shape.slot = SlotMode::Ring(r)));
     }
     rows.push(row("admit_pos + m > rows", "the step needs positions", |fx| fx.admit = fx.shape.rows - fx.shape.m + 1));
@@ -817,7 +821,7 @@ fn attn_prep_rejects_bad_arguments_before_any_launch() {
     let mut rows = shape_rows();
     rows.extend(fit_rows());
     rows.extend(overlap_rows());
-    assert_eq!(rows.len(), 87);
+    assert_eq!(rows.len(), 84);
     let saved = (fx.slots, fx.shape, fx.rope, fx.admit);
     for (label, text, edit) in &rows {
         edit(&mut fx);
@@ -957,7 +961,7 @@ fn attn_prep_refuses_invalid_configurations_and_runs_ungated_nope_ring_128() {
                 0,
                 128,
             );
-            let off = (CANARY_ROWS * 4 + cell) * ring_shape.n_kv_head * 128 * 2 + j * 128 * 2;
+            let off = (CANARY_ROWS + cell) * ring_shape.n_kv_head * 128 * 2 + j * 128 * 2;
             for d in 0..128 {
                 let bits = u16::from_le_bytes([k_cache[off + d * 2], k_cache[off + d * 2 + 1]]);
                 let got = f16_value(bits);

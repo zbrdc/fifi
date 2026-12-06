@@ -236,7 +236,11 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         n: usize,
     ) -> Result<(), EngError> {
         let step = self.0;
-        if !gated || sinks.is_some() {
+        if !gated
+            || !norms
+            || sinks.is_some()
+            || step.attn_slot_window.get(slot).copied().flatten().is_some()
+        {
             return Err(EngError::BadRequest(format!(
                 "{}: batched multi-sequence decode requires rotary gated attention without sinks",
                 step.family
@@ -348,9 +352,14 @@ impl Visits for WindowWalk<'_, '_, '_> {
                             sinks,
                         },
                     slot,
-                } => {
-                    self.mix_attend_multi(stem, gate.is_some(), *norms, sinks.as_deref(), *slot, n)
-                }
+                } => self.mix_attend_multi(
+                    stem,
+                    self.0.has_gate || gate.is_some(),
+                    *norms,
+                    sinks.as_deref(),
+                    *slot,
+                    n,
+                ),
                 Mixer::Attend {
                     scoring: attend::Scoring::Sparse { .. },
                     ..
@@ -404,6 +413,12 @@ impl LoopStep<'_> {
                     .into(),
             ));
         }
+        if !self.has_gate || self.attn_slot_window.iter().any(Option::is_some) {
+            return Err(EngError::BadRequest(
+                "engine config: max_seqs above 1 requires rotary gated attention and per-head DeltaNet"
+                    .into(),
+            ));
+        }
         for layer in &self.layers {
             if !matches!(layer.site, Site::Plain | Site::Routed { .. }) {
                 return Err(EngError::BadRequest(
@@ -417,7 +432,6 @@ impl LoopStep<'_> {
                 Mixer::Attend {
                     scoring:
                         attend::Scoring::Rotary {
-                            gate: Some(_),
                             norms: true,
                             sinks: None,
                             ..
