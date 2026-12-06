@@ -6247,7 +6247,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         KvTransformMeta::QWEN36_Q8_DH256,
     )
     .expect("open rotated LoopStep");
-    let mut step_plain = LoopStep::open_model_with_kv(
+    let step_plain = LoopStep::open_model_with_kv(
         f.ctx.clone(),
         &f.loaded,
         &f.model,
@@ -6309,19 +6309,96 @@ fn loop_step_q8_hadamard_end_to_end() {
             seq_logits.push(drain_row(&f.ctx, &step_seq));
         }
     }
+    // 3a. Verify At::Row m=4 matches 4 sequential decodes after identical prefill(36) under
+    //     QWEN36_Q8_DH256 at > 0.9999 cosine and bit-identical 4/4 argmax.
+    let mut step_prefill_then_dec = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+        KvTransformMeta::QWEN36_Q8_DH256,
+    )
+    .expect("open post-prefill decode rotated LoopStep");
+    step_prefill_then_dec
+        .prefill(&f.gather(&prompt[..36]), 0)
+        .expect("rotated chunk prefill reference");
+    let mut post_prefill_dec = Vec::with_capacity(4);
+    for (pos, &tok) in prompt.iter().enumerate().take(40).skip(36) {
+        step_prefill_then_dec
+            .decode(&f.gather(&[tok]), pos)
+            .expect("rotated post-prefill sequential decode");
+        post_prefill_dec.push(drain_row(&f.ctx, &step_prefill_then_dec));
+    }
+    for (k, (v_row, d_row)) in verify_logits.iter().zip(&post_prefill_dec).enumerate() {
+        let cos_m4 = SynthG4Fixture::cosine(&v_row[..SYNTH_VOCAB], &d_row[..SYNTH_VOCAB]);
+        assert!(
+            cos_m4 > 0.9999,
+            "At::Row m=4 verify row {k} diverged from sequential decode after prefill: cos={cos_m4:.6}"
+        );
+        assert_eq!(
+            SynthG4Fixture::argmax(v_row),
+            SynthG4Fixture::argmax(d_row),
+            "At::Row m=4 top-1 mismatch after prefill at offset {k}"
+        );
+    }
+
+    // 3b. At::Chunk(36) + At::Row(4) vs 40 sequential decodes matches plain Int8G32's own
+    //     chunk-vs-decode fidelity (`mmq` + FP16 prefill attention vs `matvec` + FP32 decode).
+    let mut plain_cv = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+    )
+    .expect("open plain chunk verify LoopStep");
+    plain_cv
+        .prefill(&f.gather(&prompt[..36]), 0)
+        .expect("plain chunk prefill");
+    let mut plain_taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            plain_cv.visit_count(),
+        )
+        .expect("plain tap spec"),
+    );
+    let plain_verify = plain_cv
+        .verify_rows_tapped(&f.gather(&prompt[36..40]), 36, &mut plain_taps)
+        .expect("plain At::Row m=4 verify");
+    let mut plain_seq_ref = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        true,
+    )
+    .expect("open plain sequential LoopStep");
+    let mut plain_seq_logits = Vec::with_capacity(4);
+    for (pos, &tok) in prompt.iter().take(40).enumerate() {
+        plain_seq_ref
+            .decode(&f.gather(&[tok]), pos)
+            .expect("plain sequential decode");
+        if pos >= 36 {
+            plain_seq_logits.push(drain_row(&f.ctx, &plain_seq_ref));
+        }
+    }
     for k in 0..4usize {
-        let cos = SynthG4Fixture::cosine(
+        let cos_rot = SynthG4Fixture::cosine(
             &verify_logits[k][..SYNTH_VOCAB],
             &seq_logits[k][..SYNTH_VOCAB],
         );
-        assert!(
-            cos > 0.9999,
-            "At::Chunk + At::Row m=4 verify row {k} diverged from sequential decode: cos={cos:.6}"
+        let cos_plain = SynthG4Fixture::cosine(
+            &plain_verify[k][..SYNTH_VOCAB],
+            &plain_seq_logits[k][..SYNTH_VOCAB],
         );
-        assert_eq!(
-            SynthG4Fixture::argmax(&verify_logits[k]),
-            SynthG4Fixture::argmax(&seq_logits[k]),
-            "At::Row m=4 top-1 mismatch at verify offset {k}"
+        assert!(
+            cos_rot > 0.998 && (cos_rot - cos_plain).abs() < 5e-4,
+            "At::Chunk + At::Row m=4 row {k} drifted beyond plain Int8G32 baseline: rot={cos_rot:.6} plain={cos_plain:.6}"
         );
     }
     drop(step_rot);
@@ -6419,38 +6496,52 @@ fn loop_step_q8_hadamard_end_to_end() {
     drop(batched);
     drop(step_seq);
 
-    // 5. Prefix snapshot + StepDiskTier persistence + cross-transform negative isolation + restart
-    //    parity & continued greedy generation.
+    // 5. Prefix snapshot + StepDiskTier persistence (>= MIN_POSITIONS) + cross-transform negative
+    //    isolation + restart parity & continued greedy generation.
+    const PERSIST_POS: usize = crate::family::kv_disk::MIN_POSITIONS + 16;
+    const PERSIST_CELLS: usize = PERSIST_POS + 16;
+    let persist_prompt: Vec<u32> = (0..(PERSIST_POS + 8) as u32)
+        .map(|i| (i * 13 + 7) % (SYNTH_VOCAB as u32))
+        .collect();
+    let mut step_plain_persist = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        PERSIST_CELLS,
+        true,
+    )
+    .expect("open plain LoopStep for persistence isolation");
     let mut step_persist = LoopStep::open_model_with_kv_transform(
         f.ctx.clone(),
         &f.loaded,
         &f.model,
         f.routing,
-        SYNTH_CEILING_ROWS,
+        PERSIST_CELLS,
         true,
         KvTransformMeta::QWEN36_Q8_DH256,
     )
     .expect("open persist rotated LoopStep");
     step_persist
-        .prefill(&f.gather(&prompt[..40]), 0)
+        .prefill(&f.gather(&persist_prompt[..PERSIST_POS]), 0)
         .expect("prefill for persistence");
     let snap_rot = step_persist
-        .export_snapshot(40)
+        .export_snapshot(PERSIST_POS)
         .expect("export rotated snapshot");
     assert_eq!(
         snap_rot.shape().visit_transforms,
         vec![KvTransformMeta::QWEN36_Q8_DH256]
     );
     assert!(
-        step_plain
-            .import_snapshot(&snap_rot, Some(&prompt[..40]))
+        step_plain_persist
+            .import_snapshot(&snap_rot, Some(&persist_prompt[..PERSIST_POS]))
             .is_err(),
         "untransformed LoopStep must reject rotated StateSnapshot"
     );
 
     let mut golden_tokens = Vec::with_capacity(4);
-    let mut tok = prompt[40];
-    for pos in 40..44usize {
+    let mut tok = persist_prompt[PERSIST_POS];
+    for pos in PERSIST_POS..(PERSIST_POS + 4) {
         step_persist
             .decode(&f.gather(&[tok]), pos)
             .expect("golden continued decode");
@@ -6481,13 +6572,15 @@ fn loop_step_q8_hadamard_end_to_end() {
         ],
         None,
     );
+    let tip_key = &persist_prompt[..PERSIST_POS + 1];
+    let promote_probe = &persist_prompt[..PERSIST_POS + 2];
     {
         let mut store = PrefixStore::with_limits(limits);
         assert!(
             store
                 .save_loaded(
-                    &prompt[..41],
-                    prompt[40],
+                    tip_key,
+                    persist_prompt[PERSIST_POS],
                     step_persist.prefix_path(),
                     SaveKind::Tip,
                     snap_rot.clone(),
@@ -6510,41 +6603,41 @@ fn loop_step_q8_hadamard_end_to_end() {
             )
         })
         .expect("open rotated card disk");
-        let family = StateFamily::new(&shape_persist, 1 << 20);
+        let family = StateFamily::new(&shape_persist, PERSIST_CELLS);
         disk.drain_within(&family, &store, &|_, _| std::time::Duration::from_secs(30));
-        assert!(disk.tier.cache.has_exact(&prompt[..41]));
+        assert!(disk.tier.cache.has_exact(tip_key));
     }
     drop(step_persist);
 
     // Reopen under plain NONE -> must never hit or restore rotated disk entry.
     {
         let mut store_plain = PrefixStore::with_limits(limits);
-        let shape_plain = step_plain.snapshot_shape();
+        let shape_plain = step_plain_persist.snapshot_shape();
         let mut disk_plain = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
             open_card_disk(
                 limits,
                 &ident,
-                step_plain.dormant_recall(),
+                step_plain_persist.dormant_recall(),
                 &shape_plain,
                 &resolved,
                 None,
                 "hadamard-plain",
-                &step_plain.numeric_path(),
-                step_plain.can_batch_window(),
+                &step_plain_persist.numeric_path(),
+                step_plain_persist.can_batch_window(),
                 &pos_enc,
             )
         })
         .expect("open plain card disk");
-        let mut family_plain = StateFamily::new(&shape_plain, 1 << 20);
+        let mut family_plain = StateFamily::new(&shape_plain, PERSIST_CELLS);
         disk_plain.promote(
             &mut family_plain,
             &mut store_plain,
-            &step_plain.prefix_path(),
-            &prompt[..42],
+            &step_plain_persist.prefix_path(),
+            promote_probe,
         );
         assert!(
             store_plain
-                .snapshot_for(&prompt[..41], &step_plain.prefix_path())
+                .snapshot_for(tip_key, &step_plain_persist.prefix_path())
                 .is_none(),
             "plain disk reopen must isolate rotated entries"
         );
@@ -6556,7 +6649,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         &f.loaded,
         &f.model,
         f.routing,
-        SYNTH_CEILING_ROWS,
+        PERSIST_CELLS,
         true,
         KvTransformMeta::QWEN36_Q8_DH256,
     )
@@ -6578,22 +6671,22 @@ fn loop_step_q8_hadamard_end_to_end() {
         )
     })
     .expect("reopen rotated card disk");
-    let mut family_reopen = StateFamily::new(&shape_reopen, 1 << 20);
+    let mut family_reopen = StateFamily::new(&shape_reopen, PERSIST_CELLS);
     disk_reopen.promote(
         &mut family_reopen,
         &mut store_reopen,
         &step_reopen.prefix_path(),
-        &prompt[..42],
+        promote_probe,
     );
     let restored_snap = store_reopen
-        .snapshot_for(&prompt[..41], &step_reopen.prefix_path())
+        .snapshot_for(tip_key, &step_reopen.prefix_path())
         .expect("rotated disk entry must promote under matching transform");
     step_reopen
-        .import_snapshot(restored_snap, Some(&prompt[..40]))
+        .import_snapshot(restored_snap, Some(&persist_prompt[..PERSIST_POS]))
         .expect("import restored rotated snapshot");
     let mut reopen_tokens = Vec::with_capacity(4);
-    let mut tok_r = prompt[40];
-    for pos in 40..44usize {
+    let mut tok_r = persist_prompt[PERSIST_POS];
+    for pos in PERSIST_POS..(PERSIST_POS + 4) {
         step_reopen
             .decode(&f.gather(&[tok_r]), pos)
             .expect("reopened continued decode");
