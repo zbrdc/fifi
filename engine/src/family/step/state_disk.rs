@@ -4949,4 +4949,126 @@ mod tests {
             .expect("read dirty global suffix");
         assert_eq!(g_tail_buf, snap.buffer()[g_tail_off..]);
     }
+
+    #[test]
+    fn transformed_step_disk_tier_isolates_foreign_transforms_and_persists_across_restart() {
+        use crate::family::kv_format::{
+            KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr, KvTransformMeta,
+        };
+        use crate::family::step::layout::AttentionSpec;
+
+        let make_layout = |tx: KvTransformMeta| {
+            StepStateLayout::builder(4_096)
+                .recurrent_with_kind(RecurrentKind::DeltaNet, 2, 64, 256)
+                .push_attention(
+                    AttentionSpec::uniform(
+                        KV_INT8_G32,
+                        KvRowShape {
+                            heads_kv: 2,
+                            head_dim: 256,
+                        },
+                        None,
+                    )
+                    .with_transform(tx),
+                )
+                .position_encoding(test_position())
+                .finalize()
+                .unwrap()
+        };
+
+        let tx_q8_rot = KvTransformMeta::QWEN36_Q8_DH256;
+        let layout_rot = make_layout(tx_q8_rot);
+        let plan = CheckpointPlan::for_layout(&layout_rot, 256, 2, None).unwrap();
+        let shape_rot = SnapshotShape::from_layout(&layout_rot, 0).unwrap();
+        assert_eq!(shape_rot.visit_transforms, vec![tx_q8_rot]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let fed = 1_279usize;
+        let k = key(fed + 1, 77);
+        let snap = snapshot(&shape_rot, fed, 99);
+        let expected_bytes = snap.buffer().to_vec();
+
+        // 1. Spill transformed snapshot and drain across "process restart".
+        let load_rot = load_identity(
+            &identity(),
+            &shape_rot,
+            test_contract(&shape_rot),
+            format!("{NUMERIC}; tx={}", tx_q8_rot.tag()),
+        );
+        {
+            let disk = open_with_load(dir.path(), &load_rot).expect("open rot disk");
+            let mut tier = StepDiskTier::new(disk, &layout_rot, plan, Vec::new()).unwrap();
+            assert!(tier.spill_snapshot(&k, SaveKind::Tip, snap));
+            let outcome = tier.drain_pending_with_bound(&PATIENT);
+            assert!(outcome.persisted && !outcome.pending && !outcome.failed_or_timed_out);
+        }
+
+        // 2. Reopen under incompatible plain, different salt, sink policy, or carrier repr -> zero hits.
+        let incompatible = [
+            KvTransformMeta::NONE,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht256,
+                sign: KvSignPolicy::SplitMix64LayerV1 { salt: 0x1234_5678 },
+                sink: KvSinkPolicy::None,
+                repr: KvStoredRepr::Native,
+            },
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256,
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4,
+        ];
+        for foreign_tx in incompatible {
+            let layout_f = make_layout(foreign_tx);
+            let shape_f = SnapshotShape::from_layout(&layout_f, 0).unwrap();
+            let load_f = load_identity(
+                &identity(),
+                &shape_f,
+                test_contract(&shape_f),
+                format!("{NUMERIC}; tx={}", foreign_tx.tag()),
+            );
+            assert_ne!(load_rot.namespace(), load_f.namespace());
+            let disk_f = open_with_load(dir.path(), &load_f).expect("open foreign disk");
+            let mut tier_f = StepDiskTier::new(disk_f, &layout_f, plan, Vec::new()).unwrap();
+            assert!(
+                tier_f.promote_snapshot(&longer(&k), 0).is_none(),
+                "foreign transform {} must never hit {} disk entry",
+                foreign_tx.tag(),
+                tx_q8_rot.tag()
+            );
+        }
+
+        // 3. Reopen under matching transform -> positive restart hit with bitwise parity.
+        {
+            let disk_ok = open_with_load(dir.path(), &load_rot).expect("reopen rot disk");
+            let mut tier_ok = StepDiskTier::new(disk_ok, &layout_rot, plan, Vec::new()).unwrap();
+            let (restored_len, restored) = tier_ok
+                .promote_snapshot(&longer(&k), 0)
+                .expect("matching transformed reopen must restore");
+            assert_eq!(restored_len, k.len());
+            assert_eq!(restored.fed(), fed);
+            assert_eq!(restored.buffer(), expected_bytes.as_slice());
+            assert_eq!(restored.shape().visit_transforms, vec![tx_q8_rot]);
+        }
+
+        // 4. Corrupt one object byte on disk -> rejected fail-closed and counted as corrupt_rejects.
+        let mut flipped = false;
+        for path in object_files(dir.path()) {
+            if path.is_file() {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if let Some(last) = bytes.last_mut() {
+                    *last ^= 0x55;
+                    std::fs::write(&path, &bytes).unwrap();
+                    flipped = true;
+                    break;
+                }
+            }
+        }
+        assert!(flipped, "expected persisted object file in objects_dir");
+
+        let disk_bad = open_with_load(dir.path(), &load_rot).expect("reopen after corruption");
+        let mut tier_bad = StepDiskTier::new(disk_bad, &layout_rot, plan, Vec::new()).unwrap();
+        assert!(tier_bad.promote_snapshot(&longer(&k), 0).is_none());
+        assert!(
+            tier_bad.disk_stats().corrupt_rejects >= 1,
+            "corrupted transformed disk object must increment corrupt_rejects"
+        );
+    }
 }

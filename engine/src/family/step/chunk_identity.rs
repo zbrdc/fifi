@@ -339,6 +339,16 @@ pub(crate) fn encode_kv_format_tag(fmt: KvFormat) -> [u8; 9] {
     out
 }
 
+/// Fixed 16-byte canonical encoding of KV basis, diagonal sign configuration, sink policy, and
+/// stored representation.
+#[allow(
+    dead_code,
+    reason = "used by transformed KV chunk namespace builders and compatibility tests"
+)]
+pub(crate) fn encode_kv_transform_tag(meta: crate::family::kv_format::KvTransformMeta) -> [u8; 16] {
+    meta.encode_bytes()
+}
+
 pub(crate) fn encode_optional_kv_format_tag(fmt: Option<KvFormat>) -> [u8; 9] {
     match fmt {
         Some(f) => encode_kv_format_tag(f),
@@ -374,6 +384,18 @@ impl RopeAndLayoutSpec {
     }
 
     pub(crate) fn digest_optional_v(&self, include_v: bool) -> [u8; 32] {
+        self.digest_with_transform(include_v, crate::family::kv_format::KvTransformMeta::NONE)
+    }
+
+    /// Computes a Honeycomb layout digest incorporating basis, sign configuration, quantization
+    /// format, sink-preservation policy, and stored representation. Identical to
+    /// [`Self::digest_optional_v`] when `transform` is [`KvTransformMeta::NONE`], preserving
+    /// existing unrotated chunk namespaces.
+    pub(crate) fn digest_with_transform(
+        &self,
+        include_v: bool,
+        transform: crate::family::kv_format::KvTransformMeta,
+    ) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(ROPE_LAYOUT_DOMAIN);
         h.update(encode_kv_format_tag(self.k_format));
@@ -392,6 +414,10 @@ impl RopeAndLayoutSpec {
         h.update(self.freq_base.to_bits().to_le_bytes());
         h.update(self.rope_factor.to_bits().to_le_bytes());
         h.update((self.original_context as u64).to_le_bytes());
+        if !transform.is_none() {
+            h.update(b"fifi-kv-transform-v1");
+            h.update(encode_kv_transform_tag(transform));
+        }
         h.finalize().into()
     }
 }

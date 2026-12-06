@@ -20,7 +20,7 @@ pub(crate) use super::snapshot::{
     check_snapshot_plane_format, snapshot_plane_bytes,
 };
 use crate::EngError;
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 
 /// Per-visit KV geometry and scale offsets carried by [`State`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,8 @@ pub(crate) struct VisitStateSpec {
     pub(crate) sliding: Option<SlidingWindow>,
     /// The pooled indexer keys a sparse-attention visit carries, `None` for a dense visit.
     pub(crate) indexer: Option<QsaIndexerSpec>,
+    /// Authoritative KV basis, sign diagonal, sink policy, and stored representation.
+    pub(crate) transform: KvTransformMeta,
 }
 
 pub(crate) struct State<B = DefaultBuffer> {
@@ -120,6 +122,7 @@ impl<B> State<B> {
                 v_scales_offset: visit.v_plane_scales_offset,
                 sliding: visit.sliding,
                 indexer: visit.indexer,
+                transform: visit.transform,
             });
             keys.push(a.zeroed(visit.k_plane_bytes)?);
             let value = if visit.v_format.is_some() {
@@ -479,6 +482,7 @@ impl State<DefaultBuffer> {
                 || src_spec.v_format != dst_spec.v_format
                 || src_spec.sliding != dst_spec.sliding
                 || src_spec.indexer != dst_spec.indexer
+                || src_spec.transform != dst_spec.transform
             {
                 return Err(EngError::BadRequest(format!(
                     "step state grow: attention visit {slot} geometry mismatch"
@@ -625,6 +629,9 @@ impl State<DefaultBuffer> {
                     indexer: spec.indexer,
                 })
                 .collect(),
+            visit_transforms: SnapshotShape::normalize_visit_transforms(
+                self.visit_meta.iter().map(|spec| spec.transform),
+            ),
             position_encoding: self.position_encoding.clone(),
             recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
         }
@@ -809,6 +816,14 @@ impl State<DefaultBuffer> {
             if snap_v.indexer != dst_spec.indexer {
                 return Err(EngError::BadRequest(format!(
                     "step state restore: visit {slot} indexer geometry mismatch"
+                )));
+            }
+            let snap_tx = snap.shape.effective_visit_transform(slot);
+            if snap_tx != dst_spec.transform {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} KV transform mismatch (snapshot={}, session={})",
+                    snap_tx.tag(),
+                    dst_spec.transform.tag(),
                 )));
             }
             match (snap_v.window, dst_spec.sliding) {
@@ -3957,5 +3972,115 @@ mod tests {
             );
         }
         println!("BOLT_WINDOW_32TOK_OVERALL max_logit_diff={global_max_diff:.6e}");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "requires CUDA device via fifi-gpu-run"]
+    fn step_state_snapshot_grow_and_import_preserve_and_enforce_kv_transforms() {
+        use crate::family::kv_format::{
+            KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr, KvTransformMeta,
+        };
+        use crate::family::step::layout::{AttentionSpec, KV_INT8_G32};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::kernels::cuda::device_gate::{device_present, record_device_test_passed};
+
+        const NAME: &str = "step_state_snapshot_grow_and_import_preserve_and_enforce_kv_transforms";
+        if !device_present(NAME) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let row_shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let make_layout = |rows: usize, tx: KvTransformMeta| {
+            StepStateLayout::builder(rows)
+                .recurrent_with_kind(RecurrentKind::DeltaNet, 1, 256, 512)
+                .push_attention(
+                    AttentionSpec::uniform(KV_INT8_G32, row_shape, None).with_transform(tx),
+                )
+                .push_attention(
+                    AttentionSpec::uniform(
+                        KV_INT8_G32,
+                        row_shape,
+                        Some(SlidingWindow::new(8, 4, 12).unwrap()),
+                    )
+                    .with_transform(tx),
+                )
+                .position_encoding(PositionEncoding::Relative)
+                .finalize()
+                .unwrap()
+        };
+
+        let tx_rot = KvTransformMeta::QWEN36_Q8_DH256;
+        let layout_rot = make_layout(16, tx_rot);
+        let state_rot =
+            State::from_layout(&Zeroed(OnDevice(&ctx)), &layout_rot).expect("alloc rot");
+
+        // Verify snapshot_shape and snapshot_shape_with_slack preserve configured visit_transforms.
+        assert_eq!(
+            state_rot.snapshot_shape().visit_transforms,
+            vec![tx_rot, tx_rot]
+        );
+        assert_eq!(
+            state_rot
+                .snapshot_shape_with_slack(3)
+                .expect("slack shape")
+                .visit_transforms,
+            vec![tx_rot, tx_rot]
+        );
+
+        let snap = state_rot.export_cuda_snapshot(&stream, 6).expect("export");
+        assert_eq!(snap.shape().visit_transforms, vec![tx_rot, tx_rot]);
+
+        // Positive grow and import under matching transform.
+        let layout_grown = make_layout(32, tx_rot);
+        let grown = state_rot
+            .grow_cuda(&ctx, &stream, &layout_grown, 6)
+            .expect("matching grow");
+        assert_eq!(
+            grown.snapshot_shape().visit_transforms,
+            vec![tx_rot, tx_rot]
+        );
+
+        let dst_match =
+            State::from_layout(&Zeroed(OnDevice(&ctx)), &layout_rot).expect("dst match");
+        dst_match
+            .import_cuda_snapshot(&stream, &snap)
+            .expect("matching import");
+        assert_eq!(
+            dst_match.export_cuda_snapshot(&stream, 6).unwrap().buffer(),
+            snap.buffer()
+        );
+
+        // Negative grow and negative import across every transform axis.
+        for bad_tx in [
+            KvTransformMeta::NONE,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht256,
+                sign: KvSignPolicy::SplitMix64LayerV1 { salt: 0xfeed },
+                sink: KvSinkPolicy::None,
+                repr: KvStoredRepr::Native,
+            },
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256,
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4,
+        ] {
+            let bad_layout = make_layout(32, bad_tx);
+            assert!(
+                state_rot.grow_cuda(&ctx, &stream, &bad_layout, 6).is_err(),
+                "grow_cuda must refuse transform mismatch for {}",
+                bad_tx.tag()
+            );
+            let bad_small = make_layout(16, bad_tx);
+            let bad_dst = State::from_layout(&Zeroed(OnDevice(&ctx)), &bad_small).unwrap();
+            assert!(
+                bad_dst.import_cuda_snapshot(&stream, &snap).is_err(),
+                "import_cuda_snapshot must refuse transform mismatch for {}",
+                bad_tx.tag()
+            );
+        }
+        record_device_test_passed(NAME);
     }
 }

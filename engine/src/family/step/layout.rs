@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::EngError;
 use crate::family::kv_disk::{ObjectRole, Run, SlabLayout};
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 #[cfg(test)]
 use crate::family::recipe::Recipe;
 use crate::family::session::Kept;
@@ -611,6 +611,8 @@ pub(crate) struct AttentionSpec {
     pub(crate) sliding: Option<SlidingWindow>,
     /// Optional sparse-attention pooled indexer keys and open-block raw-key ring (e.g. QSA).
     pub(crate) indexer: Option<QsaIndexerSpec>,
+    /// Basis, sign-diagonal, sink policy, and stored representation (default [`KvTransformMeta::NONE`]).
+    pub(crate) transform: KvTransformMeta,
 }
 
 impl AttentionSpec {
@@ -626,6 +628,7 @@ impl AttentionSpec {
             row_shape,
             sliding,
             indexer: None,
+            transform: KvTransformMeta::NONE,
         }
     }
 
@@ -642,6 +645,7 @@ impl AttentionSpec {
             row_shape,
             sliding,
             indexer: None,
+            transform: KvTransformMeta::NONE,
         }
     }
 
@@ -657,12 +661,23 @@ impl AttentionSpec {
             row_shape,
             sliding,
             indexer: None,
+            transform: KvTransformMeta::NONE,
         }
     }
 
     /// Attaches sparse-attention pooled indexer geometry to this attention visit.
     pub(crate) const fn with_indexer(mut self, indexer: QsaIndexerSpec) -> Self {
         self.indexer = Some(indexer);
+        self
+    }
+
+    /// Attaches basis, sign-diagonal, sink, and stored-representation metadata for snapshots and Honeycomb.
+    #[allow(
+        dead_code,
+        reason = "used by Hadamard KV layouts, Inkling, and compatibility tests"
+    )]
+    pub(crate) const fn with_transform(mut self, transform: KvTransformMeta) -> Self {
+        self.transform = transform;
         self
     }
 }
@@ -787,6 +802,7 @@ pub(crate) struct AttentionVisitLayout {
     pub(crate) row_shape: KvRowShape,
     pub(crate) sliding: Option<SlidingWindow>,
     pub(crate) indexer: Option<QsaIndexerSpec>,
+    pub(crate) transform: KvTransformMeta,
     /// Physical rows allocated in each plane (`ring_capacity` for sliding visits, else `rows`).
     pub(crate) physical_rows: usize,
     pub(crate) k_payload_bytes_per_row: usize,
@@ -1186,6 +1202,11 @@ impl StepStateLayoutBuilder {
         let mut qsa_raw_rings_bytes = 0usize;
 
         for spec in &self.attention {
+            spec.transform.validate_for_formats(
+                spec.k_format,
+                spec.v_format,
+                spec.row_shape.head_dim,
+            )?;
             if let Some(sliding) = spec.sliding {
                 sliding.validate()?;
             }
@@ -1271,6 +1292,7 @@ impl StepStateLayoutBuilder {
                 row_shape: spec.row_shape,
                 sliding: spec.sliding,
                 indexer: spec.indexer,
+                transform: spec.transform,
                 physical_rows,
                 k_payload_bytes_per_row: k_metrics.payload_bytes_per_row,
                 k_scale_bytes_per_row: k_metrics.scale_bytes_per_row,

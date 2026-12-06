@@ -144,8 +144,11 @@ pub(crate) struct PreparedTerms {
     pub(crate) adapter: Option<Value>,
     /// `{ mode, drafter, max_rows, window_rows, verify_numerics }`.
     pub(crate) speculation: Option<Value>,
-    /// `{ codec, version }` of a KV quantizer.
+    /// `{ codec, version }` of a secondary KV quantizer (KVQ).
     pub(crate) kvq: Option<Value>,
+    /// Canonical KV transform metadata (`basis`, `sign`, `sink`, `repr`, `tag`), kept distinct
+    /// from secondary `kvq` derived state.
+    pub(crate) kv_transform: Option<Value>,
     /// `{ peer_engine, peer_identity_digest, protocol }` of a mid-generation handoff.
     pub(crate) handoff: Option<Value>,
     /// What this request restored.
@@ -275,6 +278,38 @@ pub(crate) fn digest_of(tag: &str, value: &impl Serialize) -> String {
     hasher.update(b"\n");
     hasher.update(serde_json::to_vec(value).expect("identity fields are plain data"));
     format!("{:x}", hasher.finalize())
+}
+
+/// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].
+/// Returns `None` when [`KvTransformMeta::is_none`] so stock loads emit no extra term.
+#[allow(
+    dead_code,
+    reason = "used by CUDA and Inkling execution receipts when KV transform is active"
+)]
+pub(crate) fn kv_transform_term(tx: crate::family::kv_format::KvTransformMeta) -> Option<Value> {
+    if tx.is_none() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "basis": tx.basis.label(),
+        "sign": match tx.sign {
+            crate::family::kv_format::KvSignPolicy::None => Value::String("none".to_owned()),
+            crate::family::kv_format::KvSignPolicy::SplitMix64LayerV1 { salt } => {
+                Value::String(format!("sm64v1:{salt:016x}"))
+            }
+        },
+        "sink": match tx.sink {
+            crate::family::kv_format::KvSinkPolicy::None => Value::String("none".to_owned()),
+            crate::family::kv_format::KvSinkPolicy::PreserveInt8 { tokens } => {
+                serde_json::json!({ "policy": "int8", "tokens": tokens })
+            }
+            crate::family::kv_format::KvSinkPolicy::PreserveF16 { tokens } => {
+                serde_json::json!({ "policy": "f16", "tokens": tokens })
+            }
+        },
+        "repr": tx.repr.tag(),
+        "tag": tx.tag(),
+    }))
 }
 
 #[cfg(test)]
@@ -602,5 +637,47 @@ mod tests {
             value["state"]["budget"],
             serde_json::json!({"dropped": {"reason": "no_owner_reported"}})
         );
+    }
+
+    #[test]
+    fn canonical_kv_transform_term_stays_distinct_from_derived_kvq() {
+        use crate::family::kv_format::KvTransformMeta;
+
+        assert_eq!(kv_transform_term(KvTransformMeta::NONE), None);
+        let q8_tx = kv_transform_term(KvTransformMeta::QWEN36_Q8_DH256).expect("active term");
+        let q4_tx = kv_transform_term(KvTransformMeta::RESEARCH_Q4_SYM_DH256).expect("q4 term");
+        assert_ne!(q8_tx, q4_tx);
+
+        let profile = ExecutionProfile::new(build(), Vec::new(), hardware());
+        let plain = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
+        let with_tx = ExecutionIdentity::new(
+            &profile,
+            &["kv_transform=fwht256/sm64v1:517cc1b727220a95/sink0".to_owned()],
+            PreparedTerms {
+                kv_transform: Some(q8_tx.clone()),
+                ..Default::default()
+            },
+        );
+        let with_derived_kvq = ExecutionIdentity::new(
+            &profile,
+            &["kvq=k2v1".to_owned()],
+            PreparedTerms {
+                kvq: Some(json!({ "codec": "k2v1", "version": 1 })),
+                ..Default::default()
+            },
+        );
+        assert_ne!(plain.digest, with_tx.digest);
+        assert_ne!(with_tx.digest, with_derived_kvq.digest);
+        let receipt_json = serde_json::to_value(with_tx.receipt(
+            json!({"request_id": "tx"}),
+            PreparedTerms {
+                kv_transform: Some(q8_tx),
+                ..Default::default()
+            },
+            None,
+        ))
+        .unwrap();
+        assert_eq!(receipt_json["prepared"]["kv_transform"]["basis"], "fwht256");
+        assert!(receipt_json["prepared"]["kvq"].is_null());
     }
 }

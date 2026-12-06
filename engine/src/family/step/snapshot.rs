@@ -15,7 +15,7 @@ use super::layout::KV_INT8_G32;
 use super::layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use crate::EngError;
 use crate::family::kv_disk::RecurrenceDescriptor;
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::family::session::Kept;
 
 /// Canonical sliding-window policy carried inside [`VisitSnapshotShape`], independent of any
@@ -66,6 +66,9 @@ pub(crate) struct SnapshotShape {
     pub(crate) record: Option<usize>,
     pub(crate) extra_fixed: Option<usize>,
     pub(crate) visits: Vec<VisitSnapshotShape>,
+    /// Per-visit KV transform and stored representation metadata. Normalized to empty when every
+    /// visit uses [`KvTransformMeta::NONE`] so legacy unrotated shapes remain bit-equal.
+    pub(crate) visit_transforms: Vec<KvTransformMeta>,
     pub(crate) position_encoding: Option<PositionEncoding>,
     /// The looped-depth walk the shape's visits list realizes (stock for a plain list). The
     /// per-visit list already names every visit; the descriptor adds the passes, the core and
@@ -131,10 +134,18 @@ pub(crate) fn check_snapshot_plane_format(
         KvFormat::Int8 {
             group: 32,
             scale_bytes: 2,
+        }
+        | KvFormat::Int4 {
+            group: 32,
+            scale_bytes: 2,
+        }
+        | KvFormat::Int4Asym {
+            group: 32,
+            param_bytes: 2,
         } => {
             if !row_shape.head_dim.is_multiple_of(32) {
                 return Err(EngError::BadRequest(format!(
-                    "step state snapshot: q8 head_dim {} must be a multiple of 32",
+                    "step state snapshot: g32 head_dim {} must be a multiple of 32",
                     row_shape.head_dim
                 )));
             }
@@ -232,15 +243,66 @@ impl SnapshotShape {
                 indexer: visit.indexer,
             });
         }
+        let visit_transforms = Self::normalize_visit_transforms(
+            layout.attention().iter().map(|visit| visit.transform),
+        );
         Ok(Self {
             recurrent_kind,
             ring,
             record,
             extra_fixed,
             visits,
+            visit_transforms,
             position_encoding: layout.position_encoding().cloned(),
             recurrence: RecurrenceDescriptor::stock(),
         })
+    }
+
+    /// Normalizes per-visit transform metadata: returns an empty vector when all visits use
+    /// [`KvTransformMeta::NONE`], preserving bit-equality with legacy unrotated shapes.
+    pub(crate) fn normalize_visit_transforms(
+        transforms: impl IntoIterator<Item = KvTransformMeta>,
+    ) -> Vec<KvTransformMeta> {
+        let collected: Vec<KvTransformMeta> = transforms.into_iter().collect();
+        if collected.iter().any(|tx| !tx.is_none()) {
+            collected
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns the effective [`KvTransformMeta`] for attention visit `slot`.
+    pub(crate) fn effective_visit_transform(&self, slot: usize) -> KvTransformMeta {
+        self.visit_transforms
+            .get(slot)
+            .copied()
+            .unwrap_or(KvTransformMeta::NONE)
+    }
+
+    /// True if any attention visit carries a non-identity transform or carrier representation.
+    #[cfg(test)]
+    pub(crate) fn has_visit_transforms(&self) -> bool {
+        self.visit_transforms.iter().any(|tx| !tx.is_none())
+    }
+
+    /// Attaches validated per-visit transforms (or clears when all are [`KvTransformMeta::NONE`]).
+    #[cfg(test)]
+    pub(crate) fn with_visit_transforms(
+        mut self,
+        transforms: Vec<KvTransformMeta>,
+    ) -> Result<Self, EngError> {
+        if !transforms.is_empty() && transforms.len() != self.visits.len() {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: visit_transforms count {} does not match visits {}",
+                transforms.len(),
+                self.visits.len()
+            )));
+        }
+        for (visit, &tx) in self.visits.iter().zip(&transforms) {
+            tx.validate_for_formats(visit.k_format, visit.v_format, visit.row_shape.head_dim)?;
+        }
+        self.visit_transforms = Self::normalize_visit_transforms(transforms);
+        Ok(self)
     }
 
     /// The same shape realized by `recurrence` (the stock walk unless set by the family).
@@ -253,15 +315,22 @@ impl SnapshotShape {
         self
     }
 
-    /// Whether both shapes describe the same buffer: every field but the looped-depth walk's
-    /// descriptor. A device export stamps the stock descriptor whatever the load, so the walk a
-    /// snapshot was built under is the family's own, never the snapshot's.
+    /// Whether both shapes describe the same buffer: every field including canonical visit
+    /// transforms, except the looped-depth walk's descriptor. A device export stamps the stock
+    /// descriptor whatever the load, so the walk a snapshot was built under is the family's own,
+    /// never the snapshot's.
     pub(crate) fn same_layout(&self, other: &SnapshotShape) -> bool {
         self.recurrent_kind == other.recurrent_kind
             && self.ring == other.ring
             && self.record == other.record
             && self.extra_fixed == other.extra_fixed
             && self.visits == other.visits
+            && (self.visit_transforms.is_empty()
+                || self.visit_transforms.len() == self.visits.len())
+            && (other.visit_transforms.is_empty()
+                || other.visit_transforms.len() == other.visits.len())
+            && (0..self.visits.len())
+                .all(|i| self.effective_visit_transform(i) == other.effective_visit_transform(i))
             && self.position_encoding == other.position_encoding
     }
 
@@ -295,6 +364,7 @@ impl SnapshotShape {
                     indexer: None,
                 })
                 .collect(),
+            visit_transforms: Vec::new(),
             position_encoding: None,
             recurrence: RecurrenceDescriptor::stock(),
         }
@@ -313,6 +383,7 @@ impl SnapshotShape {
             record,
             extra_fixed: None,
             visits,
+            visit_transforms: Vec::new(),
             position_encoding: None,
             recurrence: RecurrenceDescriptor::stock(),
         }
@@ -495,8 +566,13 @@ impl SnapshotShape {
                     Some(q) => format!(",qsa(r={},d={})", q.ratio, q.idx_dim),
                     None => String::new(),
                 };
+                let tx = self
+                    .effective_visit_transform(idx)
+                    .canonical_tag()
+                    .map(|tag| format!(",tx={tag}"))
+                    .unwrap_or_default();
                 format!(
-                    "{idx}:{}x{}(k={k},v={vf},{sw}{qsa})",
+                    "{idx}:{}x{}(k={k},v={vf},{sw}{qsa}{tx})",
                     v.row_shape.heads_kv, v.row_shape.head_dim
                 )
             })
@@ -514,6 +590,7 @@ impl SnapshotShape {
     pub(crate) fn describe(&self) -> String {
         if self.position_encoding.is_none()
             && self.extra_fixed.is_none()
+            && !self.has_visit_transforms()
             && self
                 .recurrent_kind
                 .is_none_or(|kind| kind == RecurrentKind::DeltaNet)
@@ -782,7 +859,7 @@ impl StateSnapshot {
         )
     )]
     pub(crate) fn check_shape(&self, expected: &SnapshotShape) -> Result<(), EngError> {
-        if &self.shape != expected {
+        if !self.shape.same_layout(expected) {
             return Err(EngError::BadRequest(format!(
                 "step state snapshot: shape mismatch (snapshot='{}', expected='{}')",
                 self.shape.describe_canonical(),
@@ -1116,5 +1193,196 @@ mod tests {
             mlx_qsa_snap.check_shape(&bad_pos),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn honeycomb_snapshot_and_chunk_identity_fail_closed_across_kv_transforms() {
+        use crate::family::kv_format::{KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr};
+        use crate::family::step::chunk_identity::RopeAndLayoutSpec;
+
+        let ink_row = KvRowShape {
+            heads_kv: 8,
+            head_dim: 128,
+        };
+        let int4_sym = KvFormat::Int4 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let int4_asym = KvFormat::Int4Asym {
+            group: 32,
+            param_bytes: 2,
+        };
+
+        let build = |fmt: KvFormat, row_shape: KvRowShape, tx: KvTransformMeta| {
+            let layout = StepStateLayout::builder(64)
+                .position_encoding(PositionEncoding::Relative)
+                .push_attention(AttentionSpec::uniform(fmt, row_shape, None).with_transform(tx))
+                .finalize()
+                .unwrap();
+            SnapshotShape::from_layout(&layout, 0).unwrap()
+        };
+
+        let s_plain_q8 = build(KV_INT8_G32, ink_row, KvTransformMeta::NONE);
+        let s_dh128_q8 = s_plain_q8
+            .clone()
+            .with_visit_transforms(vec![KvTransformMeta::INKLING_DH128])
+            .expect("attach dh128 to plain q8 snapshot");
+        assert!(
+            s_plain_q8
+                .clone()
+                .with_visit_transforms(vec![
+                    KvTransformMeta::INKLING_DH128,
+                    KvTransformMeta::INKLING_DH128,
+                ])
+                .is_err(),
+            "mismatched visit_transforms count must fail closed"
+        );
+        assert!(
+            s_plain_q8
+                .clone()
+                .with_visit_transforms(vec![KvTransformMeta::QWEN36_Q8_DH256])
+                .is_err(),
+            "head_dim=128 snapshot must reject d=256 transform"
+        );
+        let s_plain_q4 = build(int4_sym, ink_row, KvTransformMeta::NONE);
+        let s_h128_q4 = build(
+            int4_sym,
+            ink_row,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht128,
+                sign: KvSignPolicy::None,
+                sink: KvSinkPolicy::None,
+                repr: KvStoredRepr::Native,
+            },
+        );
+        let s_dh128_q4 = build(int4_sym, ink_row, KvTransformMeta::INKLING_DH128);
+        let s_dh128_alt_salt = build(
+            int4_sym,
+            ink_row,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht128,
+                sign: KvSignPolicy::SplitMix64LayerV1 { salt: 0xdead_beef },
+                sink: KvSinkPolicy::None,
+                repr: KvStoredRepr::Native,
+            },
+        );
+        let s_dh128_sink4_f16 = build(int4_sym, ink_row, KvTransformMeta::INKLING_DH128_SINK4_F16);
+        let s_dh128_sink4_q8 = build(
+            int4_sym,
+            ink_row,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht128,
+                sign: KvSignPolicy::SplitMix64LayerV1 {
+                    salt: KvSignPolicy::DEFAULT_SALT,
+                },
+                sink: KvSinkPolicy::PreserveInt8 { tokens: 4 },
+                repr: KvStoredRepr::Native,
+            },
+        );
+        let s_asym_h128_q4 = build(
+            int4_asym,
+            ink_row,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht128,
+                sign: KvSignPolicy::None,
+                sink: KvSinkPolicy::None,
+                repr: KvStoredRepr::Native,
+            },
+        );
+        let s_q4sym_carrier = build(
+            KV_INT8_G32,
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            },
+            KvTransformMeta::RESEARCH_Q4_SYM_PLAIN,
+        );
+        let s_q8_256_plain = build(
+            KV_INT8_G32,
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            },
+            KvTransformMeta::NONE,
+        );
+
+        // Legacy NONE description carries no `,tx=` suffix.
+        assert!(!s_plain_q8.describe_canonical().contains(",tx="));
+        assert!(s_dh128_q4.describe_canonical().contains(",tx=fwht128/"));
+        assert!(
+            s_q4sym_carrier
+                .describe_canonical()
+                .contains("q4sym-carrier")
+        );
+
+        let all = [
+            &s_plain_q8,
+            &s_dh128_q8,
+            &s_plain_q4,
+            &s_h128_q4,
+            &s_dh128_q4,
+            &s_dh128_alt_salt,
+            &s_dh128_sink4_f16,
+            &s_dh128_sink4_q8,
+            &s_asym_h128_q4,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            let snap =
+                StateSnapshot::from_parts((*a).clone(), 8, vec![0u8; a.bytes(8).unwrap()]).unwrap();
+            assert!(snap.check_shape(a).is_ok());
+            for (j, b) in all.iter().enumerate() {
+                if i != j {
+                    assert_ne!(
+                        a.describe_canonical(),
+                        b.describe_canonical(),
+                        "canonical description collision between {i} and {j}"
+                    );
+                    assert!(
+                        snap.check_shape(b).is_err(),
+                        "snapshot {i} unexpectedly accepted incompatible shape {j}"
+                    );
+                }
+            }
+        }
+        // Carrier encoding vs native plain Int8-G32 must never share even when basis=None.
+        let carrier_snap = StateSnapshot::from_parts(
+            s_q4sym_carrier.clone(),
+            8,
+            vec![0u8; s_q4sym_carrier.bytes(8).unwrap()],
+        )
+        .unwrap();
+        assert!(carrier_snap.check_shape(&s_q8_256_plain).is_err());
+
+        // Honeycomb CausalChunkNamespace digest preserves NONE byte-for-byte and separates every field.
+        let spec_q4 = RopeAndLayoutSpec {
+            k_format: int4_sym,
+            v_format: int4_sym,
+            heads_kv: 8,
+            head_dim: 128,
+            block_tokens: 64,
+            attend_slots: 8,
+            delta_slots: 0,
+            rot_dims: 0,
+            rope_sections: [0; 4],
+            freq_base: 0.0,
+            rope_factor: 1.0,
+            original_context: 1_048_576,
+        };
+        assert_eq!(
+            spec_q4.digest(),
+            spec_q4.digest_with_transform(true, KvTransformMeta::NONE)
+        );
+        let d_none = spec_q4.digest_with_transform(true, KvTransformMeta::NONE);
+        let d_dh = spec_q4.digest_with_transform(true, KvTransformMeta::INKLING_DH128);
+        let d_sink = spec_q4.digest_with_transform(true, KvTransformMeta::INKLING_DH128_SINK4_F16);
+        let d_carrier = spec_q4.digest_with_transform(true, KvTransformMeta::RESEARCH_Q4_SYM_PLAIN);
+        let mut spec_asym = spec_q4;
+        spec_asym.k_format = int4_asym;
+        spec_asym.v_format = int4_asym;
+        let d_asym = spec_asym.digest_with_transform(true, KvTransformMeta::INKLING_DH128);
+        assert_ne!(d_none, d_dh);
+        assert_ne!(d_dh, d_sink);
+        assert_ne!(d_dh, d_asym);
+        assert_ne!(d_none, d_carrier);
     }
 }

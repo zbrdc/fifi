@@ -208,6 +208,12 @@ impl HostStepState {
                 EngError::MemoryPlan("host step state: cannot allocate visit table".into())
             })?;
         for (idx, visit) in layout.attention().iter().enumerate() {
+            if !visit.transform.is_none() {
+                return Err(EngError::BadRequest(format!(
+                    "host step state: visit {idx} transform {} is not supported on F32 host state",
+                    visit.transform.tag()
+                )));
+            }
             if visit.k_format != KvFormat::F32
                 || visit.v_format.is_some_and(|vf| vf != KvFormat::F32)
                 || visit.indexer.is_some()

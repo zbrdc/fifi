@@ -27,7 +27,7 @@ use super::{
     state_layout::{DeltaPool, Plane, StateLayout},
 };
 use crate::family::{
-    kv_format::KvTransform,
+    kv_format::KvTransformMeta,
     mem::paging_plan::PagingPlan,
     state_words::Word,
     step_dims::{KvMode, StepDims, StepOptions},
@@ -94,7 +94,7 @@ impl StepField {
 pub(crate) struct StateIdentity {
     pub(crate) layout: &'static str,
     pub(crate) kv_mode: KvMode,
-    pub(crate) kv_transform: KvTransform,
+    pub(crate) kv_transform: KvTransformMeta,
     delta_layers: usize,
     attn_layers: usize,
     value_heads: usize,
@@ -131,7 +131,7 @@ impl StateIdentity {
         Self {
             layout: layout_tag,
             kv_mode,
-            kv_transform: KvTransform::None,
+            kv_transform: KvTransformMeta::NONE,
             delta_layers: dims.layers_of(AttentionKind::DeltaNet),
             attn_layers: dims.layers_of(AttentionKind::Full),
             value_heads: d.value_heads,
@@ -385,30 +385,29 @@ impl ResidentState {
         &self.identity
     }
 
-    pub(crate) fn kv_transform(&self) -> KvTransform {
+    pub(crate) fn kv_transform(&self) -> KvTransformMeta {
         self.identity.kv_transform
     }
 
     /// Arms an opt-in KV basis/quantization transform on an empty resident state.
-    /// Fails closed if tokens are already committed or the transform disagrees with `kv_mode`.
+    /// Fails closed if tokens are already committed or the transform disagrees with `kv_mode` or `head_dim`.
     #[allow(
         dead_code,
         reason = "armed by qualification harnesses and device tests before serving promotion"
     )]
-    pub(crate) fn set_kv_transform(&mut self, tx: KvTransform) -> Result<(), EngError> {
+    pub(crate) fn set_kv_transform(&mut self, tx: KvTransformMeta) -> Result<(), EngError> {
         if self.book.tokens() != 0 {
             return Err(EngError::BadRequest(
                 "kv transform: cannot change transform after tokens are committed".to_owned(),
             ));
         }
-        let ok = match self.identity.kv_mode {
-            KvMode::Fp16 => matches!(tx, KvTransform::None | KvTransform::Int4AsymH256),
-            KvMode::Int8G32 => !tx.is_int4_asym(),
-        };
-        if !ok {
+        let fmt = self.identity.kv_mode.format();
+        tx.validate_for_formats(fmt, Some(fmt), self.layout.kv.head_dim as u64)?;
+        if tx.repr.is_native() && !tx.is_none() && self.identity.kv_mode != KvMode::Int8G32 {
             return Err(EngError::BadRequest(format!(
-                "kv transform: {:?} is incompatible with kv_mode {:?}",
-                tx, self.identity.kv_mode
+                "kv transform: native {:?} transform requires Int8G32 kv_mode (got {:?})",
+                tx.tag(),
+                self.identity.kv_mode
             )));
         }
         self.identity.kv_transform = tx;
@@ -416,7 +415,7 @@ impl ResidentState {
         Ok(())
     }
 
-    pub(crate) fn health(&self) -> Health {
+    pub(in crate::family) fn health(&self) -> Health {
         self.book.health()
     }
 
@@ -474,7 +473,7 @@ impl ResidentState {
     /// and returns the host mirror of the device `pos` word at its start, for `attn_prep`'s
     /// `admit_pos`. Per-row order in stage 1: `write_step_params`, `enqueue_rows`, `run_block`,
     /// `commit_step`. Any `Err` from `run_block` means `poison`.
-    pub(crate) fn enqueue_rows(&mut self, advance: usize) -> Result<Admitted, EngError> {
+    pub(in crate::family) fn enqueue_rows(&mut self, advance: usize) -> Result<Admitted, EngError> {
         let admitted = self.book.enqueue(advance)?;
         self.invalidate_tip_before_write();
         Ok(admitted)

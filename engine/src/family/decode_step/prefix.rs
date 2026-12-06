@@ -11,6 +11,8 @@ use super::{
 };
 use crate::EngError;
 use crate::family::graph_state::book::Health;
+use crate::family::kv_disk::{FamilyContract, LoadIdentity};
+use crate::family::kv_format::KvTransformMeta;
 use crate::family::session::{
     DecodeSession, PrefixIdentity, PrefixSlot, SaveKind, StoreLimits, shadow_block_lcp_enabled,
 };
@@ -88,9 +90,56 @@ pub(crate) struct PendingPrefix {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CudaPrefillPath {
     Steps(KvMode),
+    /// Non-identity KV basis/sign/sink/carrier transform over [`Self::Steps`].
+    StepsTransformed(KvMode, crate::family::kv_format::KvTransformMeta),
     /// Diagnostic identity only. The production chunk path still disables reuse.
     #[cfg(test)]
     ChunkedForTest(KvMode, usize),
+}
+
+impl CudaPrefillPath {
+    pub(crate) fn for_kv(mode: KvMode, tx: KvTransformMeta) -> Self {
+        if tx.is_none() {
+            Self::Steps(mode)
+        } else {
+            Self::StepsTransformed(mode, tx)
+        }
+    }
+}
+
+pub(crate) fn qwen36_load_identity(
+    layout_tag: &'static str,
+    contract: FamilyContract,
+    identity: &PrefixIdentity,
+    layout: &StateLayout,
+    kv_transform: KvTransformMeta,
+) -> LoadIdentity {
+    let per_token: usize = layout
+        .kv
+        .prefix_ranges(0, 1)
+        .map_or(0, |ranges| ranges.iter().map(|range| range.bytes).sum());
+    let path = CudaPrefillPath::for_kv(layout.kv.mode, kv_transform);
+    let tx_suffix = kv_transform
+        .canonical_tag()
+        .map(|tag| format!("; tx={tag}"))
+        .unwrap_or_default();
+    LoadIdentity::from_prefix(
+        identity,
+        format!(
+            "{:?}; {}{tx_suffix}",
+            path,
+            crate::kernels::cuda::numeric_switches()
+        ),
+        format!(
+            "{layout_tag}; delta {} layers rec {} conv {}; kv {} layers {:?} {per_token} B/token/layer{tx_suffix}",
+            layout.delta.layers,
+            layout.delta.rec_values,
+            layout.delta.conv_values,
+            layout.kv.layers,
+            layout.kv.mode,
+        ),
+        contract,
+    )
 }
 
 pub(crate) type SpecialistPrefixSlot =

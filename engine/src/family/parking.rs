@@ -1322,4 +1322,66 @@ mod tests {
         assert!(store.restore_exact(&k1).is_some());
         assert!(store.restore_exact(&k4).is_none());
     }
+
+    #[test]
+    fn park_store_never_restores_across_kv_transform_cache_config() {
+        use crate::family::kv_format::{
+            KvBasis, KvSignPolicy, KvSinkPolicy, KvStoredRepr, KvTransformMeta,
+        };
+        use crate::family::step::chunk_identity::RopeAndLayoutSpec;
+
+        let spec = RopeAndLayoutSpec {
+            k_format: crate::family::kv_format::KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            v_format: crate::family::kv_format::KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            heads_kv: 2,
+            head_dim: 256,
+            block_tokens: 64,
+            attend_slots: 10,
+            delta_slots: 30,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000_000.0,
+            rope_factor: 1.0,
+            original_context: 262_144,
+        };
+        let mut plain = ident(ParkProfile::Q8);
+        plain.cache_config = spec.digest_with_transform(true, KvTransformMeta::NONE);
+
+        let mut rotated = ident(ParkProfile::Q8);
+        rotated.cache_config = spec.digest_with_transform(true, KvTransformMeta::QWEN36_Q8_DH256);
+
+        let mut alt_salt = ident(ParkProfile::Q8);
+        alt_salt.cache_config = spec.digest_with_transform(
+            true,
+            KvTransformMeta {
+                basis: KvBasis::SylvesterFwht256,
+                sign: KvSignPolicy::SplitMix64LayerV1 { salt: 42 },
+                sink: KvSinkPolicy::None,
+                repr: KvStoredRepr::Native,
+            },
+        );
+
+        let mut q4_carrier = ident(ParkProfile::Q8);
+        q4_carrier.cache_config =
+            spec.digest_with_transform(true, KvTransformMeta::RESEARCH_Q4_SYM_DH256);
+
+        let mut store = ParkStore::new(1024);
+        assert!(store.park(
+            ParkKey {
+                identity: rotated.clone(),
+                tokens: vec![11, 22, 33, 44],
+            },
+            payload(32, 64),
+        ));
+        assert!(store.restore(&[11, 22, 33, 44], &rotated).is_some());
+        assert!(store.restore(&[11, 22, 33, 44], &plain).is_none());
+        assert!(store.restore(&[11, 22, 33, 44], &alt_salt).is_none());
+        assert!(store.restore(&[11, 22, 33, 44], &q4_carrier).is_none());
+    }
 }

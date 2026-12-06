@@ -22,109 +22,537 @@
 
 use crate::EngError;
 
-/// Opt-in basis transform and sub-byte quantization mode applied to cached K/V planes.
-///
-/// Defaults to [`Self::None`] everywhere until live hardware quality, memory safety,
-/// persistence, and serving performance gates pass. Part of `StateIdentity` so
-/// snapshots from incompatible transform bases fail closed on import.
+/// Orthogonal head-dimension basis applied to cached K/V planes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[allow(
     dead_code,
-    reason = "shared KV transform contract across CUDA qualification, Inkling, and persistence"
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and host persistence"
 )]
-pub(crate) enum KvTransform {
-    /// Identity basis (standard unrotated Fp16 / Int8G32 KV cache).
+pub(crate) enum KvBasis {
+    /// Standard unrotated head basis.
     #[default]
     None,
-    /// Post-RoPE / relative-attention randomized Sylvester Walsh-Hadamard (`D*H_d`) over Int8G32.
-    Int8DH256,
-    /// Unrotated symmetric Int4G32 (`[-7..7]`) ablation over Int8G32 carrier planes.
-    Int4SymPlain,
-    /// Randomized Walsh-Hadamard (`D*H_d`) + symmetric Int4G32 (`[-7..7]`).
-    Int4SymDH256,
-    /// Same as [`Self::Int4SymDH256`] with attention sinks (`pos < 4`) kept at Int8G32.
-    Int4SymDH256Sink4,
-    /// Walsh-Hadamard (`H_d`) + asymmetric Int4G32 (`[0..15]`, fp16 scale + min).
-    Int4AsymH256,
+    /// Normalized Sylvester Walsh-Hadamard transform of order 128 (`H_128`, e.g. Inkling 2).
+    SylvesterFwht128,
+    /// Normalized Sylvester Walsh-Hadamard transform of order 256 (`H_256`, e.g. Qwen3.6 / Raon-1).
+    SylvesterFwht256,
 }
 
 #[allow(
     dead_code,
-    reason = "shared KV transform contract across CUDA qualification, Inkling, and persistence"
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and host persistence"
 )]
-impl KvTransform {
-    /// Strict parser for explicit opt-in qualification switches; unknown names fail closed.
-    pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "none" | "off" | "0" => Ok(Self::None),
-            "1" | "dh256" | "q8_dh256" | "int8_dh256" => Ok(Self::Int8DH256),
-            "q4_sym_plain" | "int4_sym_plain" => Ok(Self::Int4SymPlain),
-            "q4_sym_dh256" | "int4_sym_dh256" => Ok(Self::Int4SymDH256),
-            "q4_sym_dh256_sink4" | "int4_sym_dh256_sink4" => Ok(Self::Int4SymDH256Sink4),
-            "q4_asym_h256" | "int4_asym_h256" => Ok(Self::Int4AsymH256),
-            other => Err(EngError::BadRequest(format!(
-                "kv transform: unknown mode {other:?}; expected none, q8_dh256, q4_sym_plain, \
-                 q4_sym_dh256, q4_sym_dh256_sink4, or q4_asym_h256"
+impl KvBasis {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::SylvesterFwht128 => 1,
+            Self::SylvesterFwht256 => 2,
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Result<Self, EngError> {
+        match code {
+            0 => Ok(Self::None),
+            1 => Ok(Self::SylvesterFwht128),
+            2 => Ok(Self::SylvesterFwht256),
+            _ => Err(EngError::Checkpoint(format!(
+                "kv transform: unknown basis code {code}"
             ))),
         }
     }
 
-    /// Stable persistence / state-identity tag.
-    pub(crate) const fn tag(self) -> &'static str {
+    pub(crate) const fn required_head_dim(self) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::SylvesterFwht128 => Some(128),
+            Self::SylvesterFwht256 => Some(256),
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Int8DH256 => "q8-dh256-v1",
-            Self::Int4SymPlain => "q4-sym-plain-v1",
-            Self::Int4SymDH256 => "q4-sym-dh256-v1",
-            Self::Int4SymDH256Sink4 => "q4-sym-dh256-sink4-v1",
-            Self::Int4AsymH256 => "q4-asym-h256-v1",
+            Self::SylvesterFwht128 => "fwht128",
+            Self::SylvesterFwht256 => "fwht256",
         }
     }
+}
 
-    /// True when Q, K, V are rotated into the Walsh-Hadamard basis and O must be inverted before gating.
-    pub(crate) const fn uses_hadamard(self) -> bool {
-        !matches!(self, Self::None | Self::Int4SymPlain)
-    }
+/// Rademacher diagonal sign policy `D_l = diag(±1)` paired with [`KvBasis`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and host persistence"
+)]
+pub(crate) enum KvSignPolicy {
+    /// Identity diagonal `D = I` (plain `H_d` or unrotated basis).
+    #[default]
+    None,
+    /// Deterministic per-layer SplitMix64 Rademacher diagonal derived from `(salt, layer_ordinal)`.
+    SplitMix64LayerV1 { salt: u64 },
+}
 
-    /// True when the fused zero-extra-launch KV8 (`kv8_append_hadamard` + `attn_decode_q8_hadamard`)
-    /// execution path serves this transform.
-    pub(crate) const fn uses_fused_kv8(self) -> bool {
-        matches!(self, Self::Int8DH256)
-    }
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and host persistence"
+)]
+impl KvSignPolicy {
+    /// Default salt used by fifi's randomized Walsh-Hadamard KV paths.
+    pub(crate) const DEFAULT_SALT: u64 = 0x517c_c1b7_2722_0a95;
 
-    /// True when K and V use symmetric Int4 quantization over Int8G32 carrier planes.
-    pub(crate) const fn is_int4_sym(self) -> bool {
-        matches!(
-            self,
-            Self::Int4SymPlain | Self::Int4SymDH256 | Self::Int4SymDH256Sink4
-        )
-    }
-
-    /// True when K and V use asymmetric Int4 (`[0..15]`, fp16 scale + min) over Fp16 planes.
-    pub(crate) const fn is_int4_asym(self) -> bool {
-        matches!(self, Self::Int4AsymH256)
-    }
-
-    /// Number of leading sink positions preserved at full Int8G32 precision (`0` when disabled).
-    pub(crate) const fn sink_tokens(self) -> usize {
+    pub(crate) const fn code(self) -> u8 {
         match self {
-            Self::Int4SymDH256Sink4 => 4,
-            _ => 0,
+            Self::None => 0,
+            Self::SplitMix64LayerV1 { .. } => 1,
         }
     }
 
-    /// Deterministic SplitMix64 seed for layer `layer_ordinal`'s Rademacher diagonal `D_l`.
-    /// Returns `0` (`D = I`, plain `H_d`) for [`Self::Int4AsymH256`] and unrotated modes.
+    pub(crate) const fn salt(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::SplitMix64LayerV1 { salt } => salt,
+        }
+    }
+
+    /// Deterministic non-zero layer seed for `layer_ordinal` (`0` when `Self::None`).
     pub(crate) const fn layer_seed(self, layer_ordinal: usize) -> u64 {
         match self {
-            Self::Int8DH256 | Self::Int4SymDH256 | Self::Int4SymDH256Sink4 => {
+            Self::None => 0,
+            Self::SplitMix64LayerV1 { salt } => {
                 let mix = (layer_ordinal as u64)
                     .wrapping_add(1)
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                (0x517c_c1b7_2722_0a95 ^ mix) | 1
+                (salt ^ mix) | 1
             }
-            Self::None | Self::Int4SymPlain | Self::Int4AsymH256 => 0,
         }
+    }
+}
+
+/// High-precision leading attention-sink preservation policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and host persistence"
+)]
+pub(crate) enum KvSinkPolicy {
+    /// All token positions share the primary KV representation.
+    #[default]
+    None,
+    /// Leading `tokens` positions (`pos < tokens`) are preserved at full `Int8G32` precision.
+    PreserveInt8 { tokens: u16 },
+    /// Leading `tokens` positions (`pos < tokens`) are preserved in an `F16` sidecar buffer.
+    PreserveF16 { tokens: u16 },
+}
+
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and host persistence"
+)]
+impl KvSinkPolicy {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::PreserveInt8 { .. } => 1,
+            Self::PreserveF16 { .. } => 2,
+        }
+    }
+
+    pub(crate) const fn tokens(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::PreserveInt8 { tokens } | Self::PreserveF16 { tokens } => tokens,
+        }
+    }
+}
+
+/// Stored representation inside each physical plane relative to its declared [`KvFormat`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "distinguishes native KV storage from sub-byte research carrier encodings"
+)]
+pub(crate) enum KvStoredRepr {
+    /// Values are stored directly in the plane's declared [`KvFormat`].
+    #[default]
+    Native,
+    /// Experimental symmetric Int4 (`[-7..7]`) packed in `Int8 { group: 32, scale_bytes: 2 }` planes.
+    Int4SymCarrier,
+    /// Experimental asymmetric affine Int4 round-tripped in `F16` planes.
+    Int4AsymCarrier,
+}
+
+#[allow(
+    dead_code,
+    reason = "distinguishes native KV storage from sub-byte research carrier encodings"
+)]
+impl KvStoredRepr {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Native => 0,
+            Self::Int4SymCarrier => 1,
+            Self::Int4AsymCarrier => 2,
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Result<Self, EngError> {
+        match code {
+            0 => Ok(Self::Native),
+            1 => Ok(Self::Int4SymCarrier),
+            2 => Ok(Self::Int4AsymCarrier),
+            _ => Err(EngError::Checkpoint(format!(
+                "kv transform: unknown stored representation code {code}"
+            ))),
+        }
+    }
+
+    pub(crate) const fn tag(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Int4SymCarrier => "q4sym-carrier",
+            Self::Int4AsymCarrier => "q4asym-carrier",
+        }
+    }
+
+    pub(crate) const fn is_native(self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
+/// Authoritative snapshot-compatibility metadata for a transformed or carrier-encoded KV plane:
+/// orthogonal basis, diagonal sign configuration, sink preservation policy, and stored
+/// representation.
+///
+/// Defaults to [`Self::NONE`] everywhere until qualification passes for a given hardware and
+/// model scope. Paired with [`KvFormat`] across `StepStateLayout`, `State`, `SnapshotShape`,
+/// `StateIdentity`, `LoopStep`, Honeycomb `CausalChunkNamespace`, `ParkIdentity`, and disk
+/// `LoadIdentity`, kept separate from secondary `derived_state` caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and persistence"
+)]
+pub(crate) struct KvTransformMeta {
+    pub(crate) basis: KvBasis,
+    pub(crate) sign: KvSignPolicy,
+    pub(crate) sink: KvSinkPolicy,
+    pub(crate) repr: KvStoredRepr,
+}
+
+#[allow(
+    dead_code,
+    reason = "shared KV transform contract across CUDA, Inkling, Honeycomb, and persistence"
+)]
+impl KvTransformMeta {
+    pub(crate) const NONE: Self = Self {
+        basis: KvBasis::None,
+        sign: KvSignPolicy::None,
+        sink: KvSinkPolicy::None,
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Qwen3.6 / `head_dim = 256` randomized `D*H_256` stored directly in native planes (`Int8G32`).
+    pub(crate) const QWEN36_Q8_DH256: Self = Self {
+        basis: KvBasis::SylvesterFwht256,
+        sign: KvSignPolicy::SplitMix64LayerV1 {
+            salt: KvSignPolicy::DEFAULT_SALT,
+        },
+        sink: KvSinkPolicy::None,
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Inkling 2 (`head_dim = 128`) randomized `D*H_128` without sink preservation.
+    pub(crate) const INKLING_DH128: Self = Self {
+        basis: KvBasis::SylvesterFwht128,
+        sign: KvSignPolicy::SplitMix64LayerV1 {
+            salt: KvSignPolicy::DEFAULT_SALT,
+        },
+        sink: KvSinkPolicy::None,
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Inkling 2 (`head_dim = 128`) randomized `D*H_128` with 4-token F16 sink sidecar.
+    pub(crate) const INKLING_DH128_SINK4_F16: Self = Self {
+        basis: KvBasis::SylvesterFwht128,
+        sign: KvSignPolicy::SplitMix64LayerV1 {
+            salt: KvSignPolicy::DEFAULT_SALT,
+        },
+        sink: KvSinkPolicy::PreserveF16 { tokens: 4 },
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Research-only unrotated symmetric Int4 (`[-7..7]`) over Int8G32 carrier planes.
+    pub(crate) const RESEARCH_Q4_SYM_PLAIN: Self = Self {
+        basis: KvBasis::None,
+        sign: KvSignPolicy::None,
+        sink: KvSinkPolicy::None,
+        repr: KvStoredRepr::Int4SymCarrier,
+    };
+
+    /// Research-only `D*H_256` symmetric Int4 (`[-7..7]`) over Int8G32 carrier planes.
+    pub(crate) const RESEARCH_Q4_SYM_DH256: Self = Self {
+        basis: KvBasis::SylvesterFwht256,
+        sign: KvSignPolicy::SplitMix64LayerV1 {
+            salt: KvSignPolicy::DEFAULT_SALT,
+        },
+        sink: KvSinkPolicy::None,
+        repr: KvStoredRepr::Int4SymCarrier,
+    };
+
+    /// Research-only `D*H_256` symmetric Int4 with first 4 positions kept at Int8G32.
+    pub(crate) const RESEARCH_Q4_SYM_DH256_SINK4: Self = Self {
+        basis: KvBasis::SylvesterFwht256,
+        sign: KvSignPolicy::SplitMix64LayerV1 {
+            salt: KvSignPolicy::DEFAULT_SALT,
+        },
+        sink: KvSinkPolicy::PreserveInt8 { tokens: 4 },
+        repr: KvStoredRepr::Int4SymCarrier,
+    };
+
+    /// Research-only plain `H_256` asymmetric Int4 round-tripped in F16 carrier planes.
+    pub(crate) const RESEARCH_Q4_ASYM_H256: Self = Self {
+        basis: KvBasis::SylvesterFwht256,
+        sign: KvSignPolicy::None,
+        sink: KvSinkPolicy::None,
+        repr: KvStoredRepr::Int4AsymCarrier,
+    };
+
+    /// Strict parser for explicit opt-in switches; unknown names fail closed.
+    pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" | "0" => Ok(Self::NONE),
+            "1" | "dh256" | "q8_dh256" | "int8_dh256" => Ok(Self::QWEN36_Q8_DH256),
+            "dh128" | "q8_dh128" | "int8_dh128" => Ok(Self::INKLING_DH128),
+            "q4_sym_plain" | "int4_sym_plain" => Ok(Self::RESEARCH_Q4_SYM_PLAIN),
+            "q4_sym_dh256" | "int4_sym_dh256" => Ok(Self::RESEARCH_Q4_SYM_DH256),
+            "q4_sym_dh256_sink4" | "int4_sym_dh256_sink4" => Ok(Self::RESEARCH_Q4_SYM_DH256_SINK4),
+            "q4_asym_h256" | "int4_asym_h256" => Ok(Self::RESEARCH_Q4_ASYM_H256),
+            other => Err(EngError::BadRequest(format!(
+                "kv transform: unknown mode {other:?}; expected none, q8_dh256, q8_dh128, \
+                 q4_sym_plain, q4_sym_dh256, q4_sym_dh256_sink4, or q4_asym_h256"
+            ))),
+        }
+    }
+
+    pub(crate) const fn is_none(self) -> bool {
+        matches!(
+            (self.basis, self.sign, self.sink, self.repr),
+            (
+                KvBasis::None,
+                KvSignPolicy::None,
+                KvSinkPolicy::None,
+                KvStoredRepr::Native
+            )
+        )
+    }
+
+    pub(crate) const fn uses_hadamard(self) -> bool {
+        !matches!(self.basis, KvBasis::None)
+    }
+
+    pub(crate) const fn uses_fused_kv8(self) -> bool {
+        self.uses_hadamard() && self.repr.is_native() && matches!(self.sink, KvSinkPolicy::None)
+    }
+
+    pub(crate) const fn is_int4_sym(self) -> bool {
+        matches!(self.repr, KvStoredRepr::Int4SymCarrier)
+    }
+
+    pub(crate) const fn is_int4_asym(self) -> bool {
+        matches!(self.repr, KvStoredRepr::Int4AsymCarrier)
+    }
+
+    pub(crate) const fn sink_tokens(self) -> usize {
+        self.sink.tokens() as usize
+    }
+
+    pub(crate) const fn layer_seed(self, layer_ordinal: usize) -> u64 {
+        self.sign.layer_seed(layer_ordinal)
+    }
+
+    /// Validates internal consistency of `basis`, `sign`, `sink`, and `repr` for `head_dim`.
+    pub(crate) fn validate(self, head_dim: u64) -> Result<(), EngError> {
+        if let Some(need) = self.basis.required_head_dim()
+            && head_dim != need
+        {
+            return Err(EngError::BadRequest(format!(
+                "kv transform: basis {} requires head_dim {need}, got {head_dim}",
+                self.basis.label()
+            )));
+        }
+        if matches!(self.basis, KvBasis::None) && !matches!(self.sign, KvSignPolicy::None) {
+            return Err(EngError::BadRequest(
+                "kv transform: sign policy requires a non-identity basis".to_owned(),
+            ));
+        }
+        if matches!(
+            self.sink,
+            KvSinkPolicy::PreserveInt8 { tokens: 0 } | KvSinkPolicy::PreserveF16 { tokens: 0 }
+        ) {
+            return Err(EngError::BadRequest(
+                "kv transform: sink preservation policy requires tokens > 0".to_owned(),
+            ));
+        }
+        if self.is_int4_sym() && matches!(self.sink, KvSinkPolicy::PreserveF16 { .. }) {
+            return Err(EngError::BadRequest(
+                "kv transform: Int4SymCarrier requires PreserveInt8 sink policy, not PreserveF16"
+                    .to_owned(),
+            ));
+        }
+        if self.is_int4_asym() && matches!(self.sink, KvSinkPolicy::PreserveInt8 { .. }) {
+            return Err(EngError::BadRequest(
+                "kv transform: Int4AsymCarrier requires PreserveF16 sink policy, not PreserveInt8"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates both internal consistency and compatibility with physical K/V plane formats.
+    pub(crate) fn validate_for_formats(
+        self,
+        k_format: KvFormat,
+        v_format: Option<KvFormat>,
+        head_dim: u64,
+    ) -> Result<(), EngError> {
+        self.validate(head_dim)?;
+        if self.is_none() {
+            return Ok(());
+        }
+        let int8_g32 = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let is_f16_pair =
+            k_format == KvFormat::F16 && v_format.is_none_or(|vf| vf == KvFormat::F16);
+        let is_int8_g32_pair = k_format == int8_g32 && v_format.is_none_or(|vf| vf == int8_g32);
+        match self.repr {
+            KvStoredRepr::Int4SymCarrier => {
+                if !is_int8_g32_pair {
+                    return Err(EngError::BadRequest(format!(
+                        "kv transform: Int4SymCarrier requires native int8-g32 planes (got k={k_format:?}, v={v_format:?})"
+                    )));
+                }
+            }
+            KvStoredRepr::Int4AsymCarrier => {
+                if !is_f16_pair {
+                    return Err(EngError::BadRequest(format!(
+                        "kv transform: Int4AsymCarrier requires native F16 planes (got k={k_format:?}, v={v_format:?})"
+                    )));
+                }
+            }
+            KvStoredRepr::Native => {
+                if matches!(k_format, KvFormat::F32 | KvFormat::Bf16)
+                    || matches!(v_format, Some(KvFormat::F32 | KvFormat::Bf16))
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "kv transform: unsupported format for native transform (k={k_format:?}, v={v_format:?})"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fixed 16-byte little-endian canonical encoding for chunk namespaces and snapshot checks.
+    pub(crate) fn encode_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0] = self.basis.code();
+        out[1] = self.sign.code();
+        out[2] = self.sink.code();
+        out[3] = self.repr.code();
+        out[4..6].copy_from_slice(&self.sink.tokens().to_le_bytes());
+        out[8..16].copy_from_slice(&self.sign.salt().to_le_bytes());
+        out
+    }
+
+    /// Decodes a 16-byte canonical encoding, refusing unknown codes, dirty padding, or
+    /// internally contradictory fields fail-closed.
+    pub(crate) fn decode_bytes(bytes: &[u8; 16], head_dim: u64) -> Result<Self, EngError> {
+        if bytes[6..8] != [0, 0] {
+            return Err(EngError::Checkpoint(
+                "kv transform: non-zero reserved header bytes".to_owned(),
+            ));
+        }
+        let basis = KvBasis::from_code(bytes[0])?;
+        let sink_tokens = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let salt = u64::from_le_bytes(bytes[8..16].try_into().expect("8-byte salt slice"));
+        let sign = match bytes[1] {
+            0 => {
+                if salt != 0 {
+                    return Err(EngError::Checkpoint(
+                        "kv transform: non-zero salt for identity sign policy".to_owned(),
+                    ));
+                }
+                KvSignPolicy::None
+            }
+            1 => KvSignPolicy::SplitMix64LayerV1 { salt },
+            other => {
+                return Err(EngError::Checkpoint(format!(
+                    "kv transform: unknown sign policy code {other}"
+                )));
+            }
+        };
+        let sink = match bytes[2] {
+            0 => {
+                if sink_tokens != 0 {
+                    return Err(EngError::Checkpoint(
+                        "kv transform: non-zero sink count for SinkPolicy::None".to_owned(),
+                    ));
+                }
+                KvSinkPolicy::None
+            }
+            1 => KvSinkPolicy::PreserveInt8 {
+                tokens: sink_tokens,
+            },
+            2 => KvSinkPolicy::PreserveF16 {
+                tokens: sink_tokens,
+            },
+            other => {
+                return Err(EngError::Checkpoint(format!(
+                    "kv transform: unknown sink policy code {other}"
+                )));
+            }
+        };
+        let repr = KvStoredRepr::from_code(bytes[3])?;
+        let meta = Self {
+            basis,
+            sign,
+            sink,
+            repr,
+        };
+        meta.validate(head_dim)?;
+        Ok(meta)
+    }
+
+    /// Canonical snapshot label fragment (`None` when [`Self::NONE`] so legacy descriptors stay unchanged).
+    pub(crate) fn canonical_tag(self) -> Option<String> {
+        if self.is_none() {
+            return None;
+        }
+        let sign = match self.sign {
+            KvSignPolicy::None => "id".to_owned(),
+            KvSignPolicy::SplitMix64LayerV1 { salt } => format!("sm64v1:{salt:016x}"),
+        };
+        let sink = match self.sink {
+            KvSinkPolicy::None => "sink0".to_owned(),
+            KvSinkPolicy::PreserveInt8 { tokens } => format!("sink{tokens}:q8"),
+            KvSinkPolicy::PreserveF16 { tokens } => format!("sink{tokens}:f16"),
+        };
+        if self.repr.is_native() {
+            Some(format!("{}/{sign}/{sink}", self.basis.label()))
+        } else {
+            Some(format!(
+                "{}/{sign}/{sink}/{}",
+                self.basis.label(),
+                self.repr.tag()
+            ))
+        }
+    }
+
+    /// Stable non-empty identity label (`"none"` for [`Self::NONE`]).
+    pub(crate) fn tag(self) -> String {
+        self.canonical_tag().unwrap_or_else(|| "none".to_owned())
     }
 }
 
@@ -330,39 +758,132 @@ mod tests {
     }
 
     #[test]
-    fn kv_transform_defaults_parsing_and_layer_seeds() {
-        assert_eq!(KvTransform::default(), KvTransform::None);
-        assert!(!KvTransform::None.uses_hadamard());
-        assert_eq!(KvTransform::parse("none").unwrap(), KvTransform::None);
+    fn kv_transform_meta_defaults_parsing_validation_encoding_and_corruption() {
+        assert_eq!(KvTransformMeta::default(), KvTransformMeta::NONE);
+        assert!(KvTransformMeta::NONE.is_none());
+        assert!(!KvTransformMeta::NONE.uses_hadamard());
         assert_eq!(
-            KvTransform::parse("q8_dh256").unwrap(),
-            KvTransform::Int8DH256
+            KvTransformMeta::parse("none").unwrap(),
+            KvTransformMeta::NONE
         );
         assert_eq!(
-            KvTransform::parse("q4_sym_plain").unwrap(),
-            KvTransform::Int4SymPlain
+            KvTransformMeta::parse("q8_dh256").unwrap(),
+            KvTransformMeta::QWEN36_Q8_DH256
         );
         assert_eq!(
-            KvTransform::parse("q4_sym_dh256").unwrap(),
-            KvTransform::Int4SymDH256
+            KvTransformMeta::parse("q8_dh128").unwrap(),
+            KvTransformMeta::INKLING_DH128
         );
         assert_eq!(
-            KvTransform::parse("q4_sym_dh256_sink4").unwrap(),
-            KvTransform::Int4SymDH256Sink4
+            KvTransformMeta::parse("q4_sym_plain").unwrap(),
+            KvTransformMeta::RESEARCH_Q4_SYM_PLAIN
         );
         assert_eq!(
-            KvTransform::parse("q4_asym_h256").unwrap(),
-            KvTransform::Int4AsymH256
+            KvTransformMeta::parse("q4_sym_dh256").unwrap(),
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256
         );
-        assert!(KvTransform::parse("bogus").is_err());
+        assert_eq!(
+            KvTransformMeta::parse("q4_sym_dh256_sink4").unwrap(),
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4
+        );
+        assert_eq!(
+            KvTransformMeta::parse("q4_asym_h256").unwrap(),
+            KvTransformMeta::RESEARCH_Q4_ASYM_H256
+        );
+        assert!(KvTransformMeta::parse("bogus").is_err());
 
-        assert_eq!(KvTransform::Int4SymDH256Sink4.sink_tokens(), 4);
-        assert_eq!(KvTransform::Int4SymDH256.sink_tokens(), 0);
-        assert_eq!(KvTransform::Int4AsymH256.layer_seed(0), 0);
-        assert_ne!(KvTransform::Int4SymDH256.layer_seed(0), 0);
+        // Plain Int4 carrier is distinct from NONE even with identity basis.
+        assert!(!KvTransformMeta::RESEARCH_Q4_SYM_PLAIN.is_none());
+        assert!(!KvTransformMeta::RESEARCH_Q4_SYM_PLAIN.uses_hadamard());
         assert_ne!(
-            KvTransform::Int4SymDH256.layer_seed(0),
-            KvTransform::Int4SymDH256.layer_seed(1)
+            KvTransformMeta::NONE.encode_bytes(),
+            KvTransformMeta::RESEARCH_Q4_SYM_PLAIN.encode_bytes()
         );
+        assert_eq!(KvTransformMeta::NONE.canonical_tag(), None);
+        assert!(
+            KvTransformMeta::RESEARCH_Q4_SYM_PLAIN
+                .canonical_tag()
+                .is_some()
+        );
+
+        assert_eq!(
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4.sink_tokens(),
+            4
+        );
+        assert_eq!(KvTransformMeta::RESEARCH_Q4_SYM_DH256.sink_tokens(), 0);
+        assert_eq!(KvTransformMeta::RESEARCH_Q4_ASYM_H256.layer_seed(0), 0);
+        assert_ne!(KvTransformMeta::RESEARCH_Q4_SYM_DH256.layer_seed(0), 0);
+        assert_ne!(
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256.layer_seed(0),
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256.layer_seed(1)
+        );
+        assert!(KvTransformMeta::QWEN36_Q8_DH256.uses_fused_kv8());
+        assert!(KvTransformMeta::INKLING_DH128.uses_fused_kv8());
+        assert!(!KvTransformMeta::INKLING_DH128_SINK4_F16.uses_fused_kv8());
+        assert!(!KvTransformMeta::RESEARCH_Q4_SYM_DH256.uses_fused_kv8());
+
+        // Format + head_dim validation rejects mismatched configurations.
+        let int8_g32 = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        assert!(
+            KvTransformMeta::QWEN36_Q8_DH256
+                .validate_for_formats(int8_g32, Some(int8_g32), 256)
+                .is_ok()
+        );
+        assert!(
+            KvTransformMeta::QWEN36_Q8_DH256
+                .validate_for_formats(int8_g32, Some(int8_g32), 128)
+                .is_err()
+        );
+        assert!(
+            KvTransformMeta::RESEARCH_Q4_SYM_DH256
+                .validate_for_formats(KvFormat::F16, Some(KvFormat::F16), 256)
+                .is_err()
+        );
+        assert!(
+            KvTransformMeta::RESEARCH_Q4_ASYM_H256
+                .validate_for_formats(int8_g32, Some(int8_g32), 256)
+                .is_err()
+        );
+        assert!(
+            KvTransformMeta::RESEARCH_Q4_ASYM_H256
+                .validate_for_formats(KvFormat::F16, Some(KvFormat::F16), 256)
+                .is_ok()
+        );
+
+        // Round-trip encode/decode and corruption rejection.
+        for (tx, hd) in [
+            (KvTransformMeta::NONE, 256u64),
+            (KvTransformMeta::QWEN36_Q8_DH256, 256),
+            (KvTransformMeta::INKLING_DH128, 128),
+            (KvTransformMeta::INKLING_DH128_SINK4_F16, 128),
+            (KvTransformMeta::RESEARCH_Q4_SYM_PLAIN, 256),
+            (KvTransformMeta::RESEARCH_Q4_SYM_DH256_SINK4, 256),
+            (KvTransformMeta::RESEARCH_Q4_ASYM_H256, 256),
+        ] {
+            let bytes = tx.encode_bytes();
+            assert_eq!(KvTransformMeta::decode_bytes(&bytes, hd).unwrap(), tx);
+        }
+        let mut corrupt = KvTransformMeta::QWEN36_Q8_DH256.encode_bytes();
+        corrupt[0] = 99;
+        assert!(KvTransformMeta::decode_bytes(&corrupt, 256).is_err());
+
+        let mut corrupt_repr = KvTransformMeta::QWEN36_Q8_DH256.encode_bytes();
+        corrupt_repr[3] = 77;
+        assert!(KvTransformMeta::decode_bytes(&corrupt_repr, 256).is_err());
+
+        let mut corrupt_pad = KvTransformMeta::QWEN36_Q8_DH256.encode_bytes();
+        corrupt_pad[6] = 1;
+        assert!(KvTransformMeta::decode_bytes(&corrupt_pad, 256).is_err());
+
+        let mut corrupt_salt = KvTransformMeta::NONE.encode_bytes();
+        corrupt_salt[8] = 1;
+        assert!(KvTransformMeta::decode_bytes(&corrupt_salt, 256).is_err());
+
+        let mut corrupt_sink = KvTransformMeta::NONE.encode_bytes();
+        corrupt_sink[2] = 1;
+        assert!(KvTransformMeta::decode_bytes(&corrupt_sink, 256).is_err());
     }
 }

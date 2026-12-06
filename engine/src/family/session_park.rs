@@ -5595,6 +5595,7 @@ impl SessionParkStore {
             identity,
             cfg.block_tokens,
             instance_id,
+            crate::family::kv_format::KvTransformMeta::NONE,
         );
         let mut store = Self::new_cuda(
             ctx,
@@ -5612,12 +5613,13 @@ impl SessionParkStore {
         Ok(store)
     }
 
-    pub(crate) fn set_qwen36_identity(
+    pub(crate) fn set_qwen36_identity_with_transform(
         &mut self,
         layout: &StateLayout,
         rotary_dim: usize,
         theta: f32,
         identity: &PrefixIdentity,
+        kv_transform: crate::family::kv_format::KvTransformMeta,
     ) {
         let (ns_spec, ns, ident) = namespace_for_qwen36(
             layout,
@@ -5626,6 +5628,7 @@ impl SessionParkStore {
             identity,
             self.config.block_tokens,
             self.instance_id,
+            kv_transform,
         );
         self.base_spec = Some(ns_spec);
         self.set_identity(ns, ident);
@@ -7306,7 +7309,7 @@ fn namespace_for_loop_step(
         rope_factor,
         original_context,
     }
-    .digest();
+    .digest_with_transform(true, spec.kv_transform);
     let ns_spec = CausalNamespaceSpec {
         model_digest: spec.model_digest,
         tokenizer_digest: spec.tokenizer_digest,
@@ -7338,6 +7341,7 @@ fn namespace_for_qwen36(
     identity: &PrefixIdentity,
     block_tokens: usize,
     instance_id: u64,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
 ) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
     let fmt = layout.kv.mode.format();
     let layout_digest = RopeAndLayoutSpec {
@@ -7354,7 +7358,7 @@ fn namespace_for_qwen36(
         rope_factor: 1.0,
         original_context: 0,
     }
-    .digest();
+    .digest_with_transform(true, kv_transform);
     let tenant_scope: [u8; 32] = if identity.tenant.is_empty() {
         let mut scope_hasher = Sha256::new();
         scope_hasher.update(b"fifi-qwen36-tenant-v1");

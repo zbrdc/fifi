@@ -30,7 +30,7 @@ use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
 use super::state::State;
 use crate::EngError;
 use crate::family::engine_announce::{ContextBudget, plan_context};
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_q8::{
@@ -3453,6 +3453,8 @@ pub(crate) struct StepPlanSpec {
     pub(crate) heads_kv: usize,
     pub(crate) head_dim: usize,
     pub(crate) q8_default_on: bool,
+    /// Canonical KV transform / stored-representation metadata for attention visits.
+    pub(crate) kv_transform: KvTransformMeta,
     /// Sparse-attention indexer geometry, when the model's visits are indexer-scored: without it
     /// the layout gives the attention visits no pooled key plane and the walk refuses the read.
     pub(crate) indexer: Option<QsaIndexerSpec>,
@@ -3527,7 +3529,7 @@ impl StepPlanSpec {
             rope_factor,
             original_context,
         }
-        .digest();
+        .digest_with_transform(true, KvTransformMeta::NONE);
 
         Self {
             family,
@@ -3539,6 +3541,7 @@ impl StepPlanSpec {
             heads_kv,
             head_dim,
             q8_default_on,
+            kv_transform: KvTransformMeta::NONE,
             indexer: None,
             rope_params,
             model_digest,
@@ -3547,6 +3550,12 @@ impl StepPlanSpec {
             rope_digest,
             tenant_scope: Sha256::digest(b"fifi-default-tenant-v1").into(),
         }
+    }
+
+    /// Attaches canonical KV transform / stored-representation metadata to this plan spec.
+    pub(crate) const fn with_kv_transform(mut self, kv_transform: KvTransformMeta) -> Self {
+        self.kv_transform = kv_transform;
+        self
     }
 
     /// Declares the sparse-attention indexer of this plan's attention visits.
@@ -3687,7 +3696,7 @@ impl StepPlanSpec {
             rope_factor,
             original_context,
         }
-        .digest();
+        .digest_with_transform(true, KvTransformMeta::NONE);
         let mut rope_h = Sha256::new();
         rope_h.update(self.rope_digest);
         rope_h.update(layout_digest);
@@ -3731,10 +3740,16 @@ impl StepPlanSpec {
             };
             builder = match self.indexer {
                 Some(indexer) => {
-                    let spec = AttentionSpec::uniform(fmt, shape, None).with_indexer(indexer);
+                    let spec = AttentionSpec::uniform(fmt, shape, None)
+                        .with_indexer(indexer)
+                        .with_transform(self.kv_transform);
                     (0..self.attend_slots).fold(builder, |b, _| b.push_attention(spec))
                 }
-                None => builder.attention_uniform(self.attend_slots, fmt, shape, None),
+                None => (0..self.attend_slots).fold(builder, |b, _| {
+                    b.push_attention(
+                        AttentionSpec::uniform(fmt, shape, None).with_transform(self.kv_transform),
+                    )
+                }),
             };
         }
         builder.finalize()
