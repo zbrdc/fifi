@@ -81,10 +81,12 @@ impl<T> Observation<T> {
 pub(crate) enum CapabilityState {
     /// No owner says whether it exists here.
     Unknown,
-    /// It exists in principle and cannot be had right now: no device, a switch off.
+    /// It exists in principle and cannot be had right now: no device, a switch off. Reserved:
+    /// nothing at this tip states it. HX-7's adapters write it once a probed device can
+    /// establish it.
     #[allow(
         dead_code,
-        reason = "a probed device states it; HX-7's adapters write it"
+        reason = "reserved for a probed device and for HX-7's adapters; nothing constructs it yet"
     )]
     Unavailable,
     /// It exists and nobody has measured what it costs.
@@ -309,6 +311,10 @@ pub(crate) struct Observations {
     /// out of the static part.
     pub(crate) cpu_threads: Observation<u32>,
     pub(crate) host_memory_total: Observation<u64>,
+    /// The available host memory. On Linux this is the planning budget
+    /// ([`HostFacts::budget`]): the available bytes less what a plan keeps back. Off Linux no
+    /// owner measures available memory; [`HostFacts::from_unified`] fills that figure with the
+    /// physical total, so there the observation is unknown.
     pub(crate) host_memory_available: Observation<u64>,
     /// The bytes of the host budget a plan keeps back: the OS floor, or the cgroup's clamp.
     pub(crate) host_memory_reserved: Observation<u64>,
@@ -340,7 +346,14 @@ impl Observations {
                 Err(refusal) => Observation::unknown(THREADS, &refusal.to_string()),
             },
             host_memory_total: figure(HostFacts::total),
-            host_memory_available: figure(HostFacts::budget),
+            host_memory_available: if cfg!(target_os = "linux") {
+                figure(HostFacts::budget)
+            } else {
+                Observation::unknown(
+                    HOST,
+                    "no owner reports available host memory off Linux; the budget is the physical total",
+                )
+            },
             host_memory_reserved: figure(HostFacts::kept_back),
             host_memory_reclaimable: Observation::unknown(
                 HOST,
@@ -423,7 +436,18 @@ pub(crate) fn record() -> &'static CapabilityRecord {
 /// shortcut: an identity already built keeps its digest, so a refusal named after that question
 /// is in the live list and in no emitted digest, upgrade when HX-6 makes an identity rebuildable.
 pub(crate) fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile {
-    ExecutionProfile::new(build, recorded_refusals(), record().statics.clone())
+    profile_of_record(build, record(), &recorded_refusals())
+}
+
+/// The one assembly of a profile from a capability record and the refusals named so far.
+/// Production calls it with this process's record; a test varies the record's observations
+/// through it, so a figure that reached the profile would change the test's digests.
+fn profile_of_record(
+    build: BuildIdentity,
+    record: &CapabilityRecord,
+    refusals: &[PlanDecision],
+) -> ExecutionProfile {
+    ExecutionProfile::new(build, refusals.to_vec(), record.statics.clone())
 }
 
 static REFUSALS: Mutex<Vec<PlanDecision>> = Mutex::new(Vec::new());
@@ -503,6 +527,52 @@ mod tests {
         StaticCapability::of_this_process()
     }
 
+    /// The sorted keys of a serialized object.
+    fn object_keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Every observation-shaped key in a serialized value, at any depth.
+    fn observation_keys(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if matches!(key.as_str(), "sampled_at_unix_s" | "unknown_because") {
+                        found.push(key.clone());
+                    }
+                    observation_keys(child, found);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    observation_keys(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The keys a device descriptor carries, in the order `object_keys` returns them.
+    const DEVICE_REF_KEYS: [&str; 10] = [
+        "compute_capability",
+        "cuda_runtime",
+        "driver",
+        "managed_memory",
+        "name",
+        "pcie_link",
+        "sm_count",
+        "unified_addressing",
+        "uuid",
+        "vram_total_bytes",
+    ];
+
     #[test]
     fn an_unknown_figure_is_null_and_never_zero() {
         let unknown = Observation::<u64>::unknown(HOST, "no owner reports it");
@@ -543,31 +613,26 @@ mod tests {
             statics(),
             observations(2, 1 << 40, 2 << 30, 6 << 30, 4 << 30),
         );
+        assert_ne!(quiet.observations, busy.observations);
+        // Production's assembly, varied through its own inputs: a figure sampled from the
+        // observations that reached the profile would change one of these two digests.
         let one = ExecutionIdentity::new(
-            &ExecutionProfile::new(build.clone(), Vec::new(), quiet.statics.clone()),
+            &profile_of_record(build.clone(), &quiet, &[]),
             &[],
             PreparedTerms::default(),
         );
         let two = ExecutionIdentity::new(
-            &ExecutionProfile::new(build.clone(), Vec::new(), busy.statics.clone()),
+            &profile_of_record(build.clone(), &busy, &[]),
             &[],
             PreparedTerms::default(),
         );
         assert_eq!(one.profile_digest, two.profile_digest);
         assert_eq!(one.digest, two.digest);
-        assert_ne!(quiet.observations, busy.observations);
-        // The static part is the whole input of a profile: a sampled figure added to it breaks
-        // this key set.
-        let mut keys: Vec<String> = serde_json::to_value(&quiet.statics)
-            .expect("json")
-            .as_object()
-            .expect("an object")
-            .keys()
-            .cloned()
-            .collect();
-        keys.sort();
+        // A sampled figure added anywhere in the static part breaks this: every descriptor keeps
+        // its own keys, and an observation's keys appear at no depth.
+        let statics_json = serde_json::to_value(&quiet.statics).expect("json");
         assert_eq!(
-            keys,
+            object_keys(&statics_json),
             [
                 "capabilities",
                 "cpu_arch",
@@ -576,11 +641,46 @@ mod tests {
                 "memory_topology"
             ]
         );
+        for capability in statics_json["capabilities"].as_array().expect("an array") {
+            assert_eq!(object_keys(capability), ["because", "name", "state"]);
+        }
+        let mut observation_shaped = Vec::new();
+        observation_keys(&statics_json, &mut observation_shaped);
+        assert!(
+            observation_shaped.is_empty(),
+            "an observation is inside the static part: {observation_shaped:?}"
+        );
+        // The same guard on a static part that names a device.
+        let mut with_device = statics();
+        with_device.devices.push(DeviceRef {
+            name: None,
+            uuid: None,
+            compute_capability: Some("8.6".into()),
+            sm_count: Some(82),
+            vram_total_bytes: Some(24 << 30),
+            driver: None,
+            cuda_runtime: None,
+            unified_addressing: None,
+            managed_memory: None,
+            pcie_link: None,
+        });
+        let device_json = serde_json::to_value(&with_device).expect("json");
+        assert_eq!(object_keys(&device_json["devices"][0]), DEVICE_REF_KEYS);
+        let mut observation_shaped = Vec::new();
+        observation_keys(&device_json, &mut observation_shaped);
+        assert!(
+            observation_shaped.is_empty(),
+            "an observation is inside a device descriptor: {observation_shaped:?}"
+        );
 
         let mut other = quiet.statics.clone();
         other.memory_topology = MemoryTopologyClass::Unified;
         let three = ExecutionIdentity::new(
-            &ExecutionProfile::new(build, Vec::new(), other),
+            &profile_of_record(
+                build,
+                &CapabilityRecord::new(other, busy.observations),
+                &[],
+            ),
             &[],
             PreparedTerms::default(),
         );

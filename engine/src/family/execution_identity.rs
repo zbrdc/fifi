@@ -24,7 +24,9 @@ switch_table! {
     }
 }
 
-const PROFILE_SCHEMA: u32 = 1;
+// The serialized profile and the tuple it hashes replaced the device field with the hardware
+// capability record, so the format is version 2 and no version 1 profile has two shapes.
+const PROFILE_SCHEMA: u32 = 2;
 const IDENTITY_SCHEMA: u32 = 1;
 const RECEIPT_SCHEMA: u32 = 1;
 
@@ -107,7 +109,7 @@ impl ExecutionProfile {
         hardware: StaticCapability,
     ) -> Self {
         let digest = digest_of(
-            "fifi-execution-profile-v1",
+            "fifi-execution-profile-v2",
             &(PROFILE_SCHEMA, &build, &decisions, &hardware),
         );
         Self {
@@ -316,6 +318,26 @@ mod tests {
             assert_eq!(identity.schema, IDENTITY_SCHEMA);
             assert_eq!(identity.numerical_digest, None);
         }
+    }
+
+    /// The profile's format is version 2: a version 1 digest cannot be read as this format and
+    /// this format produces none.
+    #[test]
+    fn the_profile_format_is_version_two() {
+        let profile = ExecutionProfile::new(build(), Vec::new(), hardware());
+        assert_eq!(profile.schema, 2);
+        let json = serde_json::to_value(&profile).expect("json");
+        assert_eq!(json["schema"], 2);
+        let expected = digest_of(
+            "fifi-execution-profile-v2",
+            &(2_u32, &build(), &Vec::<PlanDecision>::new(), &hardware()),
+        );
+        assert_eq!(profile.digest, expected);
+        let first_format = digest_of(
+            "fifi-execution-profile-v1",
+            &(2_u32, &build(), &Vec::<PlanDecision>::new(), &hardware()),
+        );
+        assert_ne!(profile.digest, first_format);
     }
 
     #[test]

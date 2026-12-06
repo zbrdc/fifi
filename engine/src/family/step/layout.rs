@@ -2348,7 +2348,7 @@ mod tests {
     /// show is a production reporter: `process_identity()` (`family/execution_identity.rs:242`)
     /// builds its identity once from the hardware capability record with the refusals named by
     /// then, and no code fills the decisions in afterwards, so a served `/v1/system` block
-    /// carries only those refusals today. The contract carries the row; the reporting of a
+    /// carries only a profile digest that reflects those refusals today. The contract carries the row; the reporting of a
     /// loaded executor is the missing piece, and it belongs to the execution-identity owner.
     #[test]
     fn the_sparse_decision_travels_the_execution_profile_identity_and_receipt() {
