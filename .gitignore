@@ -15,6 +15,12 @@ target/
 .ruff_cache/
 .mypy_cache/
 .venv/
+.agents/
+.claude/
+9
+battery-c10.txt
+bench-repo/
+skills-lock.json
 
 # Keep shared Claude settings and commands visible; ignore local runtime state.
 .claude/settings.local.json
