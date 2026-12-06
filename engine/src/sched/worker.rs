@@ -6756,31 +6756,38 @@ mod tests {
             .expect("layout");
         let shape = SnapshotShape::from_layout(&layout, 0).expect("shape");
 
-        let open_tier = || {
+        fn open_tier(
+            kv_dir: &std::path::Path,
+            layout: &StepStateLayout,
+            shape: &SnapshotShape,
+        ) -> StepDiskTier {
             let resolved = Resolved {
-                dir: dir.path().join("kv"),
+                dir: kv_dir.to_path_buf(),
                 quota_bytes: 1 << 30,
                 host_bytes: None,
             };
-            let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).expect("plan");
+            let plan = CheckpointPlan::for_layout(layout, 256, 2, None).expect("plan");
             let pos = PositionEncoding::None;
-            let contract = family_contract("step.worker-eop", "host", &shape, &pos, "chat");
+            let contract = family_contract("step.worker-eop", "host", shape, &pos, "chat");
             let prefix_id = PrefixIdentity::pinned("w-eop".into(), "t-eop".into(), "c-eop".into());
-            let identity = load_identity(&prefix_id, &shape, contract, "step-worker-eop".into());
+            let identity = load_identity(&prefix_id, shape, contract, "step-worker-eop".into());
             let mut disk = crate::family::kv_disk::with_test_probe_rate(
                 crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
                 || HostStoreDisk::open("worker-eop-test", &resolved, "test", &identity, 4),
             )
             .expect("disk tier opens");
             disk.tier.cache.set_min_free(0);
-            StepDiskTier::new(disk, &layout, plan, Vec::new()).expect("step disk tier")
-        };
+            StepDiskTier::new(disk, layout, plan, Vec::new()).expect("step disk tier")
+        }
 
+        let kv_dir = dir.path().join("kv");
         let spawn_persistent =
             |put_backs: Arc<Mutex<Vec<usize>>>, prefill_positions: Arc<Mutex<Vec<usize>>>| {
-                let tier = open_tier();
+                let kv_dir = kv_dir.clone();
+                let layout = layout.clone();
                 let shape = shape.clone();
                 spawn_engine(PIECE, move |_| {
+                    let tier = open_tier(&kv_dir, &layout, &shape);
                     let stepper = WorkerDiskStepper {
                         shape,
                         tokens: Vec::new(),
@@ -6829,7 +6836,7 @@ mod tests {
 
         // Verify on-disk catalog before restarting: 1_664 is durable, unaligned 1_690 is absent.
         {
-            let inspect = open_tier();
+            let inspect = open_tier(&kv_dir, &layout, &shape);
             assert!(
                 inspect.has_exact(&prompt1[..ALIGNED_TIP1]),
                 "aligned tip {ALIGNED_TIP1} must be committed to disk"
