@@ -2345,7 +2345,7 @@ mod tests {
 
     /// d3, item 7: the row travels the shared contract end to end — into the profile, into the
     /// profile's digest, into the identity and into the per-request receipt. What this does *not*
-    /// show is a production reporter: `process_identity()` (`family/execution_identity.rs:242`)
+    /// show is a production reporter: `process_identity()` (`family/execution_identity.rs`)
     /// builds its identity once from the hardware capability record with the refusals named by
     /// then, and no code fills the decisions in afterwards, so a served `/v1/system` block
     /// carries only a profile digest that reflects those refusals today. The contract carries the row; the reporting of a

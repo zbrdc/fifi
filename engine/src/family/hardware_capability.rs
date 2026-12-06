@@ -311,10 +311,11 @@ pub(crate) struct Observations {
     /// out of the static part.
     pub(crate) cpu_threads: Observation<u32>,
     pub(crate) host_memory_total: Observation<u64>,
-    /// The available host memory. On Linux this is the planning budget
-    /// ([`HostFacts::budget`]): the available bytes less what a plan keeps back. Off Linux no
-    /// owner measures available memory; [`HostFacts::from_unified`] fills that figure with the
-    /// physical total, so there the observation is unknown.
+    /// The available host memory. On Linux this is [`HostFacts::budget`]: `MemAvailable` clamped
+    /// by every enclosing cgroup's remaining bytes, before a plan's own reserve (which
+    /// `host_memory_reserved` reports). Off Linux no owner measures available memory;
+    /// [`HostFacts::from_unified`] fills that figure with the physical total, so there the
+    /// observation is unknown.
     pub(crate) host_memory_available: Observation<u64>,
     /// The bytes of the host budget a plan keeps back: the OS floor, or the cgroup's clamp.
     pub(crate) host_memory_reserved: Observation<u64>,
@@ -527,6 +528,19 @@ mod tests {
         StaticCapability::of_this_process()
     }
 
+    /// One storage mount of a record's observations; `free` is `None` when no owner reports it.
+    fn mount(root: &str, id: u64, free: Option<u64>) -> StorageMount {
+        StorageMount {
+            root: root.to_owned(),
+            filesystem_id: Observation::known(id, STAT, 1),
+            free_bytes: free.map_or_else(
+                || Observation::unknown(STAT, "no owner reports the free bytes"),
+                |bytes| Observation::known(bytes, STAT, 1),
+            ),
+            io: Capability::new("storage.io", CapabilityState::Unknown, ""),
+        }
+    }
+
     /// The sorted keys of a serialized object.
     fn object_keys(value: &serde_json::Value) -> Vec<&str> {
         let mut keys: Vec<&str> = value
@@ -608,26 +622,112 @@ mod tests {
     #[test]
     fn volatile_observations_leave_the_fingerprints_unchanged() {
         let build = BuildIdentity::of_this_build();
-        let quiet = CapabilityRecord::new(statics(), observations(8, 1 << 40, 30 << 30, 0, 0));
-        let busy = CapabilityRecord::new(
-            statics(),
-            observations(2, 1 << 40, 2 << 30, 6 << 30, 4 << 30),
-        );
-        assert_ne!(quiet.observations, busy.observations);
-        // Production's assembly, varied through its own inputs: a figure sampled from the
-        // observations that reached the profile would change one of these two digests.
+        // The baseline knows every figure, so each field can be varied on its own and no variant
+        // is equal to it by accident.
+        let mut baseline = observations(8, 1 << 40, 30 << 30, 0, 0);
+        baseline.host_memory_reserved = Observation::known(1 << 30, HOST, 1);
+        baseline.host_memory_reclaimable = Observation::known(2 << 30, HOST, 1);
+        baseline.device_memory_available = Observation::known(20 << 30, "the device facts", 1);
+        baseline.residency = Observation::known(5 << 30, "ResidencyManager", 1);
+        baseline.storage = vec![mount("/baseline", 11, Some(1 << 40))];
+        let quiet = CapabilityRecord::new(statics(), baseline.clone());
         let one = ExecutionIdentity::new(
             &profile_of_record(build.clone(), &quiet, &[]),
             &[],
             PreparedTerms::default(),
         );
-        let two = ExecutionIdentity::new(
-            &profile_of_record(build.clone(), &busy, &[]),
+        // Production's assembly, varied through its own inputs, one observation at a time: a
+        // figure sampled from any of them that reached the profile or the identity would change
+        // a digest here.
+        let changes: [(&str, fn(&mut Observations)); 20] = [
+            ("cpu_threads", |o| {
+                o.cpu_threads = Observation::known(2, THREADS, 1)
+            }),
+            ("cpu_threads unknown", |o| {
+                o.cpu_threads = Observation::unknown(THREADS, "no owner")
+            }),
+            ("host_memory_total", |o| {
+                o.host_memory_total = Observation::known(1 << 41, HOST, 1)
+            }),
+            ("host_memory_total unknown", |o| {
+                o.host_memory_total = Observation::unknown(HOST, "no owner")
+            }),
+            ("host_memory_available", |o| {
+                o.host_memory_available = Observation::known(2 << 30, HOST, 1)
+            }),
+            ("host_memory_available unknown", |o| {
+                o.host_memory_available = Observation::unknown(HOST, "no owner")
+            }),
+            ("host_memory_reserved", |o| {
+                o.host_memory_reserved = Observation::known(2 << 30, HOST, 1)
+            }),
+            ("host_memory_reserved unknown", |o| {
+                o.host_memory_reserved = Observation::unknown(HOST, "no owner")
+            }),
+            ("host_memory_reclaimable", |o| {
+                o.host_memory_reclaimable = Observation::known(3 << 30, HOST, 1)
+            }),
+            ("host_memory_reclaimable unknown", |o| {
+                o.host_memory_reclaimable = Observation::unknown(HOST, "no owner")
+            }),
+            ("host_commitments", |o| {
+                o.host_commitments = Observation::known(4 << 30, LEDGER, 1)
+            }),
+            ("host_commitments unknown", |o| {
+                o.host_commitments = Observation::unknown(LEDGER, "no owner")
+            }),
+            ("host_pressure", |o| {
+                o.host_pressure = Observation::known(6 << 30, HOST, 1)
+            }),
+            ("host_pressure unknown", |o| {
+                o.host_pressure = Observation::unknown(HOST, "no owner")
+            }),
+            ("device_memory_available", |o| {
+                o.device_memory_available = Observation::known(21 << 30, "the device facts", 1)
+            }),
+            ("device_memory_available unknown", |o| {
+                o.device_memory_available = Observation::unknown("the device facts", "no owner")
+            }),
+            ("residency", |o| {
+                o.residency = Observation::known(6 << 30, "ResidencyManager", 1)
+            }),
+            ("residency unknown", |o| {
+                o.residency = Observation::unknown("ResidencyManager", "no owner")
+            }),
+            ("storage", |o| {
+                o.storage = vec![mount("/variant", 22, Some(2 << 40))]
+            }),
+            ("storage unknown", |o| {
+                o.storage = vec![mount("/variant", 22, None)]
+            }),
+        ];
+        let mut busy = baseline.clone();
+        for (name, change) in changes {
+            let mut next = baseline.clone();
+            change(&mut next);
+            assert_ne!(next, baseline, "{name} did not change the observations");
+            change(&mut busy);
+            let record = CapabilityRecord::new(statics(), next);
+            let two = ExecutionIdentity::new(
+                &profile_of_record(build.clone(), &record, &[]),
+                &[],
+                PreparedTerms::default(),
+            );
+            assert_eq!(
+                one.profile_digest, two.profile_digest,
+                "{name} reached the profile"
+            );
+            assert_eq!(one.digest, two.digest, "{name} reached the identity");
+        }
+        // Every observation at once.
+        assert_ne!(busy, baseline);
+        let every = ExecutionIdentity::new(
+            &profile_of_record(build.clone(), &CapabilityRecord::new(statics(), busy), &[]),
             &[],
             PreparedTerms::default(),
         );
-        assert_eq!(one.profile_digest, two.profile_digest);
-        assert_eq!(one.digest, two.digest);
+        assert_eq!(one.profile_digest, every.profile_digest);
+        assert_eq!(one.digest, every.digest);
         // A sampled figure added anywhere in the static part breaks this: every descriptor keeps
         // its own keys, and an observation's keys appear at no depth.
         let statics_json = serde_json::to_value(&quiet.statics).expect("json");
@@ -676,7 +776,7 @@ mod tests {
         let mut other = quiet.statics.clone();
         other.memory_topology = MemoryTopologyClass::Unified;
         let three = ExecutionIdentity::new(
-            &profile_of_record(build, &CapabilityRecord::new(other, busy.observations), &[]),
+            &profile_of_record(build, &CapabilityRecord::new(other, baseline.clone()), &[]),
             &[],
             PreparedTerms::default(),
         );
