@@ -31,6 +31,53 @@ fn greedy(values: &[f32]) -> usize {
     best
 }
 
+/// The checkpoint a run is bound to. `FIFI_QWEN4_GGUF` selects the published Qwen4 shards, every
+/// file of which is verified; without it the run is the Flash-Next pin exactly as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Artifact {
+    FlashNext,
+    Qwen4,
+}
+
+fn pinned_artifact() -> (Artifact, std::ffi::OsString) {
+    match std::env::var_os("FIFI_QWEN4_GGUF") {
+        Some(path) => (Artifact::Qwen4, path),
+        None => (
+            Artifact::FlashNext,
+            std::env::var_os("FIFI_FLASH_GGUF").expect("pinned first shard"),
+        ),
+    }
+}
+
+/// Opens the pinned checkpoint, refusing any file that is not the verified artifact. The
+/// Flash-Next file is verified before it is opened; the Qwen4 set can only be verified once the
+/// model names the shards it opened, so every one of those is checked afterwards.
+fn open_pinned_model(artifact: Artifact, path: &std::ffi::OsStr) -> GgufModel {
+    if artifact == Artifact::FlashNext {
+        assert_pinned_file(
+            path,
+            "9d5644b371ffac921427c8021cc7242dab8e3ba37d7b48d1e79fe3770fbf9915",
+        );
+    }
+    let model = GgufModel::open(Path::new(path)).unwrap().unwrap();
+    if artifact == Artifact::Qwen4 {
+        crate::family::qwen::flash_next::load::gguf::qwen4_artifact::assert_published(model.weights.paths(), Path::new(path));
+    }
+    model
+}
+
+/// Resident host bytes of this process, read from `/proc` so a receipt states what the run
+/// actually held rather than what it planned to.
+fn host_rss_bytes() -> u64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let resident: u64 = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|pages| pages.parse().ok())
+        .unwrap_or(0);
+    resident * 4096
+}
+
 #[test]
 #[ignore = "requires verified pinned GGUF and an admitted CUDA device"]
 fn pinned_guarded_one_layer_and_head() {
@@ -120,11 +167,18 @@ impl ProbeInput {
     /// The pinned oracle keeps its content hash. Any other oracle must be paired with its own
     /// prompt by construction (the prompt is read from it), so it is accepted by shape only;
     /// `FIFI_FLASH_GGUF_HOST_ORACLE_SHA256` may pin it explicitly.
-    fn open() -> Self {
+    fn open(artifact: Artifact) -> Self {
         let oracle_path = std::env::var_os("FIFI_FLASH_GGUF_HOST_ORACLE").expect("host oracle");
         if let Some(expected) = std::env::var_os("FIFI_FLASH_GGUF_HOST_ORACLE_SHA256") {
             assert_pinned_file(&oracle_path, &expected.to_string_lossy());
         } else {
+            // The Flash-Next oracle keeps its default pin. A second artifact's oracle has none,
+            // so it must name its own digest rather than borrow this one.
+            assert_eq!(
+                artifact,
+                Artifact::FlashNext,
+                "the oracle of {artifact:?} must be pinned with FIFI_FLASH_GGUF_HOST_ORACLE_SHA256"
+            );
             assert_pinned_file(
                 &oracle_path,
                 "2c2133dccb289ad6f3e244d304f655189c04497bf19cd3b609779eb5af235ffa",
@@ -225,15 +279,13 @@ impl ProbeInput {
 }
 
 fn run_full_model(trace_window: Option<TraceWindow>) {
-    let path = std::env::var_os("FIFI_FLASH_GGUF").expect("pinned first shard");
-    assert_pinned_file(
-        &path,
-        "9d5644b371ffac921427c8021cc7242dab8e3ba37d7b48d1e79fe3770fbf9915",
-    );
-    let input = ProbeInput::open();
+    let (artifact, path) = pinned_artifact();
+    let input = ProbeInput::open(artifact);
     let (prompt, expected) = (&input.prompt, &input.expected);
     let total = prompt.len() + input.continuation;
-    let model = GgufModel::open(Path::new(&path)).unwrap().unwrap();
+    let opened = std::time::Instant::now();
+    let model = open_pinned_model(artifact, &path);
+    let open_seconds = opened.elapsed();
     let shape = model.config().model_shape().unwrap();
     let layers = model.config().layers();
     let end = match trace_window {
@@ -272,6 +324,7 @@ fn run_full_model(trace_window: Option<TraceWindow>) {
     let ctx = CudaContext::new().unwrap();
     let stream = ctx.stream().unwrap();
     let budget = ProbeBudget::new(&model, &ctx, total).expect("probe preflight");
+    let staged = std::time::Instant::now();
     let trunk =
         GgufTrunk::upload_with_final_guarded(&model, &ctx, &stream, 0..end, |layer, weights| {
             budget.group_guard(&ctx, layer, weights)
@@ -318,14 +371,17 @@ fn run_full_model(trace_window: Option<TraceWindow>) {
             device_bank < budget.bank_payload().unwrap() && pinned_bank < budget.pinned_bytes()
         );
     }
+    let stage_seconds = staged.elapsed();
     budget.before_execution(&ctx).unwrap();
     assert!(
         input.continuation == 0 || (trace_window.is_none() && end == layers),
         "continuation requires the untraced full model"
     );
     let mut generated: Vec<u32> = Vec::with_capacity(input.continuation);
+    let mut positions: Vec<std::time::Duration> = Vec::with_capacity(total);
     let (mut diverged, mut comparable_steps) = (false, 0usize);
     for position in 0..total {
+        let position_start = std::time::Instant::now();
         let token = ProbeInput::fed_token(prompt, &generated, position);
         let start = feed.begin(token).unwrap();
         step.begin_token().unwrap();
@@ -452,12 +508,56 @@ fn run_full_model(trace_window: Option<TraceWindow>) {
             }
         }
         step.finish_token().unwrap();
+        positions.push(position_start.elapsed());
     }
     if input.continuation > 0 {
         eprintln!(
             "greedy continuation: {} steps measured, {comparable_steps} comparable; each fed the device's own token; set FIFI_FLASH_GGUF_LOGITS_BOUND to assert",
             input.continuation
         );
+    }
+    // What the run actually cost, stated once so a receipt can quote it.
+    let prompt_positions = prompt.len();
+    let (prefill, decode) = positions.iter().enumerate().fold(
+        (std::time::Duration::ZERO, std::time::Duration::ZERO),
+        |(prefill, decode), (index, elapsed)| {
+            if index < prompt_positions {
+                (prefill + *elapsed, decode)
+            } else {
+                (prefill, decode + *elapsed)
+            }
+        },
+    );
+    let per_second = |count: usize, elapsed: std::time::Duration| {
+        if elapsed.is_zero() {
+            0.0
+        } else {
+            count as f64 / elapsed.as_secs_f64()
+        }
+    };
+    let receipt = serde_json::json!({
+        "artifact": format!("{artifact:?}"),
+        "prompt_tokens": prompt_positions,
+        "continuation": input.continuation,
+        "open_seconds": open_seconds.as_secs_f64(),
+        "stage_seconds": stage_seconds.as_secs_f64(),
+        "prefill_seconds": prefill.as_secs_f64(),
+        "decode_seconds": decode.as_secs_f64(),
+        "prefill_tokens_per_second": per_second(prompt_positions, prefill),
+        "decode_tokens_per_second": per_second(input.continuation, decode),
+        "device_bytes": ctx.live_bytes(),
+        "pinned_bytes": ctx.live_owners().pinned,
+        "host_rss_bytes": host_rss_bytes(),
+        "comparable_steps": comparable_steps,
+    });
+    eprintln!("probe receipt: {receipt}");
+    if let Some(path) = std::env::var_os("FIFI_FLASH_GGUF_FULL_PROBE_RECEIPT_OUT") {
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(output, &receipt).unwrap();
     }
     if let Some(trace) = stateful {
         trace.finish(prompt.len());

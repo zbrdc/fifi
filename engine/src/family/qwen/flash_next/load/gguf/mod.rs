@@ -892,3 +892,5 @@ fn names_this_architecture(path: &Path) -> bool {
 
 #[cfg(test)]
 pub(in super::super) mod tests;
+#[cfg(test)]
+pub(in super::super) mod qwen4_artifact;
