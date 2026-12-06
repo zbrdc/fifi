@@ -3817,10 +3817,53 @@ mod query_scale_tests {
         assert_eq!(sparse_pos, positions);
         assert_eq!(sparse_total as usize, snap.buffer().len());
 
-        let mut raw_full = vec![0u8; snap.buffer().len()];
-        crate::family::kv_disk::SlotBytes::read(sparse_slot.as_ref(), 0, &mut raw_full)
-            .expect("read sparse slot");
-        // Verify tail rows (6..positions) + fixed conv match canonical snap bitwise while chunking into RowStreamingReassembler.
+        let (planned_total, fixed_len, spans) =
+            crate::family::step::state_disk::plan_snapshot_slab(&h128_shape, positions)
+                .expect("plan h128 slab");
+        assert_eq!(planned_total, snap.buffer().len());
+        assert_eq!(fixed_len, conv_bytes);
+        let mut raw_fixed = vec![0u8; fixed_len];
+        crate::family::kv_disk::SlotBytes::read(sparse_slot.as_ref(), 0, &mut raw_fixed)
+            .expect("read sparse fixed prefix");
+        assert_eq!(raw_fixed, &snap.buffer()[..fixed_len]);
+
+        let skip_prefix = 6usize;
+        let mut skipped_probe = vec![0u8; 16];
+        assert!(
+            spans
+                .iter()
+                .any(|sp| h128_shape.visits[sp.visit_slot].window.is_none()),
+            "test fixture must include at least one non-windowed global visit"
+        );
+        for span in &spans {
+            let vshape = &h128_shape.visits[span.visit_slot];
+            let rows = (span.slab_end - span.slab_start) / span.row_bytes;
+            let skipped = if vshape.window.is_none() {
+                skip_prefix.min(rows)
+            } else {
+                0
+            };
+            if skipped > 0 {
+                assert!(
+                    crate::family::kv_disk::SlotBytes::read(
+                        sparse_slot.as_ref(),
+                        span.slab_start,
+                        &mut skipped_probe,
+                    )
+                    .is_err(),
+                    "reading skipped prefix bytes at slot {} must fail closed",
+                    span.visit_slot
+                );
+            }
+            let tail_off = span.slab_start + skipped * span.row_bytes;
+            if tail_off < span.slab_end {
+                let mut seg = vec![0u8; span.slab_end - tail_off];
+                crate::family::kv_disk::SlotBytes::read(sparse_slot.as_ref(), tail_off, &mut seg)
+                    .expect("read sparse segment tail");
+                assert_eq!(seg, &snap.buffer()[tail_off..span.slab_end]);
+            }
+        }
+        // Stream canonical slab across uneven chunks through RowStreamingReassembler.
         let mut reasm =
             crate::family::step::state_disk::RowStreamingReassembler::from_snapshot_shape(
                 &h128_shape,
@@ -3876,8 +3919,6 @@ mod query_scale_tests {
         }
         assert_eq!(reasm.finish(positions).unwrap(), fixed_in);
         assert!(!restored_stream.is_empty());
-        // Prefix rows skipped in global attention stay zeroed in sparse export; tail + fixed match snap.
-        assert_eq!(&raw_full[..conv_bytes], fixed_in.as_slice());
     }
 
     #[test]
