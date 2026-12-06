@@ -1449,9 +1449,10 @@ fn make_multi(
         )?,
     };
     eprintln!(
-        "q36 cuda: card stack transport={:?}, routes={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
+        "q36 cuda: card stack transport={:?}, routes={:?}, links={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
         exec_plan.transport,
         stack.routes(),
+        stack.link_profiles(),
         stack.host_reserved_bytes(),
         crate::kernels::cuda::CudaContext::live_pinned_bytes(),
         stack.combine_moe_sum()

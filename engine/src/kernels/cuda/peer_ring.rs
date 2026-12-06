@@ -1298,6 +1298,16 @@ mod tests {
         ];
         assert!(validate_routes(2, &bad_off_diag).is_err());
 
+        let asymmetric = vec![
+            vec![LinkTransport::LocalSelf, LinkTransport::HostStaged],
+            vec![LinkTransport::DirectP2P, LinkTransport::LocalSelf],
+        ];
+        let asym_budget = compute_host_staging_budget(&asymmetric, 4096).expect("asymmetric");
+        assert_eq!(asym_budget.active_sources, 1);
+        assert_eq!(asym_budget.active_edges, 1);
+        assert_eq!(asym_budget.pinned_bytes, 4 * 4096);
+        assert_eq!(asym_budget.total_host_bytes, 5 * 4096);
+
         let full_staged = uniform_routes(3, RingTransport::HostStaged);
         let full_budget = compute_host_staging_budget(&full_staged, 4096).expect("full staged");
         assert_eq!(full_budget.active_edges, 6);

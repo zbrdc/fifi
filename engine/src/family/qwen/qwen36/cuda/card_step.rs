@@ -116,6 +116,11 @@ pub(crate) struct CardStack {
     async_broadcasts: Cell<bool>,
     /// Opt-in combined `expert_down + shared_out` exchange under one ring sequence.
     combine_moe_sum: bool,
+    /// Per-card authoritative topology + negotiated PCIe link from `resource_cost`.
+    link_profiles: Vec<(
+        crate::family::mem::resource_cost::HardwareClass,
+        Option<crate::family::mem::resource_cost::PcieLinkState>,
+    )>,
 }
 
 pub(crate) fn combine_moe_sum_from_env() -> bool {
@@ -272,8 +277,18 @@ impl CardStack {
         let scratch = KernelScratch::for_dims(dims, 1, options.kv_mode)?;
         let mut contexts = Vec::with_capacity(devices.len());
         let mut streams = Vec::with_capacity(devices.len());
+        let mut link_profiles = Vec::with_capacity(devices.len());
         for &device in devices {
             let context = CudaContext::with_admission_on(device, admission)?;
+            #[cfg(target_os = "linux")]
+            let (hw_class, _bus_id, pcie_link) =
+                crate::family::mem::resource_cost::resolve_cuda_context_link(&context);
+            #[cfg(not(target_os = "linux"))]
+            let (hw_class, pcie_link) = (
+                crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
+                None::<crate::family::mem::resource_cost::PcieLinkState>,
+            );
+            link_profiles.push((hw_class, pcie_link));
             streams.push(context.stream()?);
             contexts.push(context);
         }
@@ -326,6 +341,7 @@ impl CardStack {
                 sync_broadcasts,
                 async_broadcasts: Cell::new(async_broadcasts),
                 combine_moe_sum,
+                link_profiles,
             },
             states,
         ))
@@ -445,6 +461,15 @@ impl CardStack {
 
     pub(crate) fn host_reserved_bytes(&self) -> u64 {
         self.ring.host_reserved_bytes()
+    }
+
+    pub(crate) fn link_profiles(
+        &self,
+    ) -> &[(
+        crate::family::mem::resource_cost::HardwareClass,
+        Option<crate::family::mem::resource_cost::PcieLinkState>,
+    )] {
+        &self.link_profiles
     }
 
     #[allow(clippy::too_many_arguments)]

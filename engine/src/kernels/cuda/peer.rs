@@ -187,10 +187,22 @@ impl PeerTopologyPolicy {
     }
 }
 
+use crate::family::hardware_capability::MemoryTopologyClass;
+use crate::family::mem::resource_cost::PcieLinkState;
+
+/// Authoritative per-device topology and negotiated PCIe link metadata imported from
+/// [`MemoryTopologyClass`] and [`PcieLinkState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerLinkProfile {
+    pub(crate) topology: MemoryTopologyClass,
+    pub(crate) pcie_link: Option<PcieLinkState>,
+}
+
 /// Qualified capability and directional mixed-transport verdict for a multi-GPU set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PeerExecutionPlan {
     pub(crate) devices: Vec<DeviceExecutionCapability>,
+    pub(crate) link_profiles: Vec<PeerLinkProfile>,
     pub(crate) transport: PeerTransportKind,
     pub(crate) routes: Vec<Vec<LinkTransport>>,
     pub(crate) homogeneous_cc: bool,
@@ -213,12 +225,39 @@ impl PeerExecutionPlan {
     pub(crate) fn ring_routes(&self) -> Vec<Vec<LinkTransport>> {
         self.routes.clone()
     }
+
+    /// Conservative effective host-staged DMA throughput (`GB/s`) along `source -> owner`
+    /// derived from the endpoints' upstream [`PcieLinkState`]s, or `None` when the route is
+    /// not `HostStaged` or either endpoint has no PCIe link state (e.g., unified memory).
+    #[cfg(test)]
+    pub(crate) fn staged_link_effective_gb_s(&self, source: usize, owner: usize) -> Option<f64> {
+        if self.route(source, owner) != Some(LinkTransport::HostStaged) {
+            return None;
+        }
+        let src_link = self.link_profiles.get(source)?.pcie_link?;
+        let dst_link = self.link_profiles.get(owner)?.pcie_link?;
+        Some(
+            src_link
+                .estimated_effective_gb_s()
+                .min(dst_link.estimated_effective_gb_s()),
+        )
+    }
 }
 
 /// Validates device execution capabilities independently of peer communication transport.
 pub(crate) fn plan_peer_execution(
     facts: &[DeviceFacts],
     policy: PeerTopologyPolicy,
+) -> Result<PeerExecutionPlan, String> {
+    plan_peer_execution_with_links(facts, policy, &[])
+}
+
+/// Validates device execution capabilities and directional peer transport while consuming
+/// upstream [`PeerLinkProfile`] metadata (`MemoryTopologyClass` + `PcieLinkState`).
+pub(crate) fn plan_peer_execution_with_links(
+    facts: &[DeviceFacts],
+    policy: PeerTopologyPolicy,
+    profiles: &[PeerLinkProfile],
 ) -> Result<PeerExecutionPlan, String> {
     let Some(first) = facts.first() else {
         return Err("the device set is empty".to_owned());
@@ -277,8 +316,17 @@ pub(crate) fn plan_peer_execution(
         (false, true) => PeerTransportKind::HostStaged,
         (_, false) => PeerTransportKind::DirectP2P,
     };
+    let link_profiles: Vec<PeerLinkProfile> = (0..facts.len())
+        .map(|i| {
+            profiles.get(i).copied().unwrap_or(PeerLinkProfile {
+                topology: MemoryTopologyClass::Unknown,
+                pcie_link: None,
+            })
+        })
+        .collect();
     Ok(PeerExecutionPlan {
         devices,
+        link_profiles,
         transport,
         routes,
         homogeneous_cc,
@@ -539,6 +587,46 @@ mod tests {
         assert_eq!(partial.route(0, 1), Some(LinkTransport::HostStaged));
         assert_eq!(partial.route(1, 0), Some(LinkTransport::HostStaged));
         assert!(partial.has_direct_p2p());
+
+        let link_profiles = [
+            PeerLinkProfile {
+                topology: MemoryTopologyClass::Discrete,
+                pcie_link: Some(PcieLinkState {
+                    generation: 3,
+                    width: 8,
+                }),
+            },
+            PeerLinkProfile {
+                topology: MemoryTopologyClass::Discrete,
+                pcie_link: Some(PcieLinkState {
+                    generation: 4,
+                    width: 16,
+                }),
+            },
+            PeerLinkProfile {
+                topology: MemoryTopologyClass::Discrete,
+                pcie_link: Some(PcieLinkState {
+                    generation: 4,
+                    width: 16,
+                }),
+            },
+        ];
+        let profiled =
+            plan_peer_execution_with_links(&three_card_partial, staged_policy, &link_profiles)
+                .expect("profiled mixed plan");
+        assert_eq!(profiled.staged_link_effective_gb_s(1, 2), None);
+        let staged_gb_s = profiled
+            .staged_link_effective_gb_s(0, 1)
+            .expect("host-staged edge carries PCIe bottleneck prior");
+        assert!(
+            (staged_gb_s
+                - link_profiles[0]
+                    .pcie_link
+                    .unwrap()
+                    .estimated_effective_gb_s())
+            .abs()
+                < 1e-9
+        );
 
         let pre_volta = [
             facts(0, (6, 1), &[true, true]),
