@@ -17,6 +17,7 @@ use std::{
 use super::{config::NgramHash, tensors::Mapped};
 use crate::{
     EngError,
+    family::qwen::flash_next::ple::{self, PleDims},
     weights::{GgufType, GgufWeights, dequantize_into},
 };
 
@@ -37,7 +38,20 @@ pub(in crate::family::qwen::flash_next) struct GgufNgramRows {
     hash: NgramHash,
 }
 
+/// The GGUF n-gram table as the shared step's row source: the rows the host path reads, handed
+/// over as the bytes the card decodes. The storage stays here; the arithmetic is the shared
+/// block's (`family::step::input_rows`).
+pub(in crate::family::qwen::flash_next) struct GgufNgramSource {
+    table: GgufNgramRows,
+    dims: PleDims,
+}
+
 impl GgufNgramRows {
+    /// The table as a row source for the shared block, under the model's PLE geometry.
+    pub(in crate::family::qwen::flash_next) fn source(self, dims: PleDims) -> GgufNgramSource {
+        GgufNgramSource { table: self, dims }
+    }
+
     /// Opens the shard file that holds the table (through the local-storage guard) and checks
     /// the tensor's range against the file length. `table` is the mapped
     /// `per_layer_token_embd.weight`.
@@ -193,10 +207,65 @@ impl crate::family::qwen::flash_next::cuda::ple_feed::NgramRowSource for GgufNgr
     }
 }
 
+impl crate::family::step::input_rows::NgramRowSource for GgufNgramSource {
+    fn row_dim(&self) -> usize {
+        self.table.row_dim
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.table.row_bytes
+    }
+
+    fn plan(
+        &self,
+        history: &[u32],
+        token: u32,
+    ) -> Result<crate::family::step::input_rows::RowPlan, EngError> {
+        let rows = ple::hash_rows(
+            &self.dims,
+            &self.table.hash.vocab,
+            &self.table.hash.offsets,
+            &self.table.hash.multipliers,
+            self.table.rows,
+            history,
+            token,
+        )?;
+        Ok(crate::family::step::input_rows::RowPlan {
+            rows,
+            history: ple::next_history(self.dims.eos, history, token),
+        })
+    }
+
+    /// One positioned read per row, in the order asked; the caller hands the rows over sorted and
+    /// distinct, so a file reads them in address order.
+    fn read_rows(&self, rows: &[u64], out: &mut Vec<u8>) -> Result<(), EngError> {
+        let mut packed = vec![0u8; self.table.row_bytes];
+        for &row in rows {
+            if row >= self.table.rows {
+                return Err(refuse(format!(
+                    "row {row} is outside the {} rows",
+                    self.table.rows
+                )));
+            }
+            self.table
+                .file
+                .read_exact_at(
+                    &mut packed,
+                    self.table.base + row * self.table.row_bytes as u64,
+                )
+                .map_err(|error| refuse(format!("row {row}: {error}")))?;
+            out.extend_from_slice(&packed);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::family::qwen::flash_next::load::gguf::testkit::tiny_table;
+    use crate::family::qwen::flash_next::ple::PleDims;
+    use crate::family::step::input_rows::{NgramRowSource, gather};
 
     /// One IQ4_NL block: scale 0.5, element `j` takes the low nibble of byte `j`, element
     /// `j + 16` the high nibble.
@@ -237,6 +306,54 @@ mod tests {
         for r in (0..rows as usize).rev() {
             let got = table.row(r as u64).expect("row");
             assert_eq!(got, want[r * 160..(r + 1) * 160], "row {r}");
+        }
+    }
+
+    #[test]
+    fn the_source_hands_over_the_rows_the_card_decodes() {
+        let rows = 7u64;
+        let mut payload = Vec::new();
+        for r in 0..rows as usize {
+            for b in 0..5usize {
+                let nibbles: [u8; 32] = std::array::from_fn(|e| ((r + b + e) % 16) as u8);
+                payload.extend_from_slice(&block(nibbles));
+            }
+        }
+        let fixture = tiny_table(GgufType::Iq4Nl, rows, payload);
+        let table = GgufNgramRows::open(&fixture.weights, &fixture.table, fixture.hash.clone())
+            .expect("open");
+        let dims = PleDims {
+            branches: 4,
+            hidden: 2048,
+            ngram: 3,
+            heads_per_ngram: 1,
+            head_dim: 160,
+            conv_kernel: 4,
+            eos: 2,
+            eps: 1e-6,
+        };
+        let source = table.source(dims);
+        let batch = gather(&source, &[1], &[3, 4]).expect("gather");
+        assert_eq!(batch.rows_per_token, 1, "the fixture's table has one head");
+        assert_eq!(batch.row_dim, 160);
+        assert_eq!(batch.history, vec![3, 4], "the history keeps the last two");
+        assert_eq!(batch.bytes.len(), 2 * 90);
+
+        let mut ids = Vec::new();
+        let mut history = vec![1u32];
+        for token in [3u32, 4] {
+            let plan = source.plan(&history, token).expect("plan");
+            ids.extend(plan.rows.iter().copied());
+            history = plan.history;
+        }
+        for (stored, id) in batch.bytes.chunks(90).zip(&ids) {
+            let mut values = vec![0f32; 160];
+            dequantize_into(GgufType::Iq4Nl, stored, &mut values).expect("decode");
+            assert_eq!(
+                values,
+                source.table.row(*id).expect("host row"),
+                "row {id} decodes as the host path reads it"
+            );
         }
     }
 

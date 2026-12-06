@@ -153,8 +153,9 @@ impl PleState {
     }
 }
 
-fn hash_rows(
-    shape: &PleShape,
+/// The rows `token` hashes to under `history`, one per head, in head order.
+pub(crate) fn hash_rows(
+    dims: &PleDims,
     weights_vocab: &[i64],
     offsets: &[i64],
     multipliers: &[i64],
@@ -162,8 +163,8 @@ fn hash_rows(
     history: &[u32],
     token: u32,
 ) -> Result<Vec<u64>, EngError> {
-    let eos = shape.dims.eos;
-    let hp = shape.dims.heads_per_ngram as usize;
+    let eos = dims.eos;
+    let hp = dims.heads_per_ngram as usize;
     let p1 = history.last().copied().unwrap_or(eos);
     let p2 = match history {
         [first, _] => *first,
@@ -195,6 +196,18 @@ fn hash_rows(
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// The history after `token`: empty after the end-of-sequence token, otherwise the last two
+/// tokens. The hash reads `p1` from the last and `p2` from the first.
+pub(crate) fn next_history(eos: u32, history: &[u32], token: u32) -> Vec<u32> {
+    if token == eos {
+        return Vec::new();
+    }
+    let mut next = history.to_vec();
+    next.push(token);
+    let keep_from = next.len().saturating_sub(2);
+    next.split_off(keep_from)
 }
 
 fn locate_row(shard_rows: &[u64], row: u64) -> Option<(usize, u64)> {
@@ -241,7 +254,7 @@ pub(crate) fn plan_rows<W>(
         .try_fold(0u64, |sum, &rows| sum.checked_add(rows))
         .ok_or_else(|| EngError::Checkpoint("ple table rows overflow".to_owned()))?;
     let global = hash_rows(
-        shape,
+        &dims,
         weights.vocab,
         weights.offsets,
         weights.multipliers,
@@ -257,14 +270,7 @@ pub(crate) fn plan_rows<W>(
             .map_err(|_| EngError::BadRequest("ple local row exceeds u32".to_owned()))?;
         rows.push((table, local));
     }
-    let history = if token == dims.eos {
-        Vec::new()
-    } else {
-        let mut next = history.to_vec();
-        next.push(token);
-        let keep_from = next.len().saturating_sub(2);
-        next.split_off(keep_from)
-    };
+    let history = next_history(dims.eos, history, token);
     Ok(RowPlan { rows, history })
 }
 
@@ -555,7 +561,7 @@ mod tests {
     fn hash_rows_follow_history_and_eos() {
         let shape = PleShape::new(dims()).unwrap();
         let rows = |history: &[u32], token: u32| {
-            hash_rows(&shape, &VOCAB, &OFFSETS, &MULTIPLIERS, 12, history, token).unwrap()
+            hash_rows(&shape.dims, &VOCAB, &OFFSETS, &MULTIPLIERS, 12, history, token).unwrap()
         };
         assert_eq!(rows(&[], 1), [4, 11]);
         assert_eq!(rows(&[1], 2), [2, 9]);
