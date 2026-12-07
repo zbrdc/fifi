@@ -57,8 +57,19 @@ use std::{
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// Qualified default for dynamic recurrent-state admission reserve (`false` until hardware-qualified).
+/// Qualified host/generic fallback default for dynamic recurrent-state admission reserve (`false`;
+/// discrete CUDA pooled hosts resolve automatically via
+/// [`qualified_default_dynamic_recurrent_reserve_for_cuda`]).
 pub(crate) const QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE: bool = false;
+
+/// Capability-driven qualified default for `FIFI_DYNAMIC_RECURRENT_RESERVE` on CUDA.
+///
+/// Discrete CUDA pooled hosts (`!integrated`) automatically replace upfront all-session recurrent
+/// reservations with workload-aware admission credits (`min_active_sessions` startup-backed slots
+/// plus `CellPool` slack credits); integrated / unified-memory CUDA remains default-off.
+pub(crate) const fn qualified_default_dynamic_recurrent_reserve_for_cuda(integrated: bool) -> bool {
+    !integrated
+}
 
 /// Default minimum concurrently backed active recurrent sessions when dynamic reserve is enabled.
 /// Startup reserves physical floor for `min_active_sessions` active slots plus `1` warm/staging
@@ -129,6 +140,25 @@ impl DynamicRecurrentReserveConfig {
     #[must_use]
     pub(crate) fn is_enabled(&self, qualified_default: bool) -> bool {
         self.override_enabled.unwrap_or(qualified_default)
+    }
+
+    /// Returns `"explicit-env"` when `FIFI_DYNAMIC_RECURRENT_RESERVE` was explicitly set,
+    /// otherwise `"qualified-default"`.
+    #[must_use]
+    pub(crate) const fn activation_label(&self) -> &'static str {
+        if self.override_enabled.is_some() {
+            "explicit-env"
+        } else {
+            "qualified-default"
+        }
+    }
+
+    /// Resolves the capability-driven qualified default on CUDA (`!device_is_integrated()`).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn qualified_default_cuda() -> Result<bool> {
+        Ok(qualified_default_dynamic_recurrent_reserve_for_cuda(
+            crate::kernels::cuda::device_is_integrated()?,
+        ))
     }
 
     /// Parses raw environment strings without reading process globals (deterministic in unit tests).

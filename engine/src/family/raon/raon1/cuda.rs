@@ -582,12 +582,12 @@ impl Raon1Device {
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
         let max_context = planned_max_context()?;
         let logical_max = context_limit.map_or(max_context, |req| req.min(max_context));
-        let (prog_active, prog_req) =
-            prog_kv::initial_request_for_progressive_kv(context_limit, logical_max)?;
-        let plan_requested = if mode != RaonLoadMode::ForceSerial {
-            prog_req
+        let (prog_active, prog_trained, prog_req) =
+            prog_kv::initial_budget_for_progressive_kv(context_limit, max_context)?;
+        let (plan_trained, plan_requested) = if mode != RaonLoadMode::ForceSerial {
+            (prog_trained, prog_req)
         } else {
-            context_limit
+            (max_context, context_limit)
         };
         let cells = crate::family::engine_announce::plan_context(
             "raon1",
@@ -595,7 +595,7 @@ impl Raon1Device {
                 free,
                 fixed,
                 per_position: kv_per_position,
-                trained: max_context,
+                trained: plan_trained,
                 requested: plan_requested,
                 floor: MIN_CONTEXT,
                 align: 256,

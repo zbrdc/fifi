@@ -74,10 +74,36 @@ pub(crate) const DEFAULT_INITIAL_PHYSICAL_TOKENS: usize = 16_384;
 pub(crate) const DEFAULT_PROGRESSIVE_BLOCK_TOKENS: usize = 128;
 /// Default free-token headroom before triggering the next power-of-two KV rung.
 pub(crate) const DEFAULT_GROWTH_HEADROOM_TOKENS: usize = 512;
-/// Qualified hardware/path default for progressive KV arbitration (starts `false` until qualified).
+/// Qualified host/generic fallback default for progressive KV arbitration (`false`; discrete CUDA
+/// resolves automatically via [`qualified_default_step_progressive_kv_for_cuda`]).
 pub(crate) const QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV: bool = false;
-/// Qualified hardware/path default for phase residency transitions (starts `false` until qualified).
+/// Qualified host/generic fallback default for phase residency transitions (`false`; discrete CUDA
+/// with non-full-fit compacted experts resolves automatically via
+/// [`qualified_default_phase_residency_for_cuda`]).
 pub(crate) const QUALIFIED_DEFAULT_PHASE_RESIDENCY: bool = false;
+
+/// Capability-driven qualified default for shared `FIFI_STEP_PROGRESSIVE_KV` on CUDA.
+///
+/// Discrete CUDA devices (`!integrated`) enable progressive KV automatically; integrated /
+/// unified-memory CUDA remains default-off (and explicit `=1` stays fail-closed until unified
+/// physical-domain `ResourceLedger` + `HostLedger` accounting is qualified).
+pub(crate) const fn qualified_default_step_progressive_kv_for_cuda(integrated: bool) -> bool {
+    !integrated
+}
+
+/// Capability-driven qualified default for shared `FIFI_PHASE_RESIDENCY` on CUDA.
+///
+/// Discrete CUDA pooled hosts with a compacted routed-expert store whose experts do not all fit
+/// simultaneously (`!full_expert_fit`) enable phase-aware residency automatically. Full-fit models
+/// retain direct resident execution with zero migration overhead, and integrated / unified-memory
+/// CUDA remains default-off.
+pub(crate) const fn qualified_default_phase_residency_for_cuda(
+    integrated: bool,
+    has_expert_store: bool,
+    full_expert_fit: bool,
+) -> bool {
+    !integrated && has_expert_store && !full_expert_fit
+}
 
 fn bad_request(msg: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("step_progressive_kv: {}", msg.into()))
@@ -191,7 +217,7 @@ impl StepProgressiveKvEnv {
             read(ENV_STEP_PROGRESSIVE_INITIAL_TOKENS)?.as_deref(),
             phase_residency,
         )?;
-        out.phase_override_enabled = phase_override;
+        out.phase_override_enabled = phase_override.or(phase_residency.env_override);
         Ok(out)
     }
 
@@ -201,7 +227,9 @@ impl StepProgressiveKvEnv {
         phase_residency: PhaseResidencyConfig,
     ) -> Result<Self, EngError> {
         let override_enabled = parse_tristate_switch(ENV_STEP_PROGRESSIVE_KV, enable)?;
-        let phase_override_enabled = phase_residency.enabled.then_some(true);
+        let phase_override_enabled = phase_residency
+            .env_override
+            .or_else(|| phase_residency.enabled.then_some(true));
         let mut out = Self {
             override_enabled,
             phase_override_enabled,
@@ -870,17 +898,21 @@ pub(crate) fn step_state_layout_kv_rates(
     Ok((fixed, per_tok))
 }
 
-/// Builds a [`StepProgressiveKvCoordinator`] from layout-derived byte rates and MoE geometry.
-pub(crate) fn build_step_progressive_kv_from_rates(
+/// Builds a [`StepProgressiveKvCoordinator`] from layout-derived byte rates, MoE geometry, and
+/// explicit capability-derived defaults for progressive KV and phase residency.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_step_progressive_kv_from_rates_with_defaults(
     fixed_kv_base_bytes: u64,
     kv_bytes_per_token: u64,
     logical_max_tokens: usize,
     total_arbitrable_bytes: u64,
     geometry: ResidencyGeometry,
     env: &StepProgressiveKvEnv,
+    qualified_default_kv: bool,
+    qualified_default_phase: bool,
     phase_spec: Option<PhaseResidencySpec>,
 ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
-    if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
+    if !env.is_enabled(qualified_default_kv) {
         return Ok(None);
     }
     let cfg = env.build_kv_config(
@@ -889,7 +921,7 @@ pub(crate) fn build_step_progressive_kv_from_rates(
         kv_bytes_per_token,
         total_arbitrable_bytes,
     )?;
-    let phase_cfg = env.resolved_phase_config(QUALIFIED_DEFAULT_PHASE_RESIDENCY);
+    let phase_cfg = env.resolved_phase_config(qualified_default_phase);
     let resolved_phase = phase_spec.or_else(|| {
         phase_cfg.enabled.then(|| PhaseResidencySpec {
             config: phase_cfg,
@@ -899,6 +931,30 @@ pub(crate) fn build_step_progressive_kv_from_rates(
     let coord =
         StepProgressiveKvCoordinator::new(cfg, geometry, env.cache_fraction, resolved_phase)?;
     Ok(Some(coord))
+}
+
+/// Builds a [`StepProgressiveKvCoordinator`] from layout-derived byte rates and MoE geometry
+/// using the host/generic fallback defaults.
+pub(crate) fn build_step_progressive_kv_from_rates(
+    fixed_kv_base_bytes: u64,
+    kv_bytes_per_token: u64,
+    logical_max_tokens: usize,
+    total_arbitrable_bytes: u64,
+    geometry: ResidencyGeometry,
+    env: &StepProgressiveKvEnv,
+    phase_spec: Option<PhaseResidencySpec>,
+) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+    build_step_progressive_kv_from_rates_with_defaults(
+        fixed_kv_base_bytes,
+        kv_bytes_per_token,
+        logical_max_tokens,
+        total_arbitrable_bytes,
+        geometry,
+        env,
+        QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV,
+        QUALIFIED_DEFAULT_PHASE_RESIDENCY,
+        phase_spec,
+    )
 }
 
 /// Builds a shared progressive KV coordinator directly from a CUDA step device's shared state
@@ -917,10 +973,21 @@ pub(crate) fn open_cuda_step_progressive_kv_from_env(
     runtime_floor_bytes: u64,
 ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
     let env = StepProgressiveKvEnv::from_env()?;
-    if !env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV) {
+    let integrated = crate::kernels::cuda::device_is_integrated()?;
+    let kv_default = qualified_default_step_progressive_kv_for_cuda(integrated);
+    let kv_activation = if env.override_enabled.is_some() {
+        "explicit-env"
+    } else {
+        "qualified-default"
+    };
+    if !env.is_enabled(kv_default) {
+        eprintln!(
+            "{family}: progressive_kv active=false activation={kv_activation} discrete_cuda={} logical_max={logical_max_tokens}",
+            !integrated,
+        );
         return Ok(None);
     }
-    check_cuda_progressive_kv_hardware_eligible()?;
+    check_explicit_progressive_kv_hardware_eligibility(integrated)?;
     let (fixed_kv_base_bytes, kv_bytes_per_token) =
         step_state_layout_kv_rates(make_layout, family)?;
     let initial_tokens = env.effective_initial_tokens(logical_max_tokens);
@@ -960,18 +1027,39 @@ pub(crate) fn open_cuda_step_progressive_kv_from_env(
     } else {
         ResidencyGeometry::uniform(1, 1, 0, free_headroom)?
     };
+    let full_expert_fit = geometry.full_expert_fit();
+    let phase_default = qualified_default_phase_residency_for_cuda(
+        integrated,
+        expert_store.is_some(),
+        full_expert_fit,
+    );
+    let phase_cfg = env.resolved_phase_config(phase_default);
+    let phase_activation = if env.phase_override_enabled.is_some() {
+        "explicit-env"
+    } else {
+        "qualified-default"
+    };
     let total_arbitrable_bytes = initial_kv_bytes
         .saturating_add(geometry.expert_budget_bytes)
         .max(initial_kv_bytes);
-    build_step_progressive_kv_from_rates(
+    let coord = build_step_progressive_kv_from_rates_with_defaults(
         fixed_kv_base_bytes,
         kv_bytes_per_token,
         logical_max_tokens,
         total_arbitrable_bytes,
         geometry,
         &env,
+        kv_default,
+        phase_default,
         None,
-    )
+    )?;
+    eprintln!(
+        "{family}: progressive_kv active=true activation={kv_activation} discrete_cuda={} initial_tokens={initial_tokens} logical_max={logical_max_tokens}; phase_residency active={} activation={phase_activation} expert_store={} full_expert_fit={full_expert_fit}",
+        !integrated,
+        phase_cfg.enabled,
+        expert_store.is_some(),
+    );
+    Ok(coord)
 }
 
 /// Fail-closed hardware eligibility guard for explicit `FIFI_STEP_PROGRESSIVE_KV=1` on unified /
@@ -990,28 +1078,53 @@ pub(crate) fn check_explicit_progressive_kv_hardware_eligibility(
     Ok(())
 }
 
-#[cfg(feature = "native-cuda")]
-fn check_cuda_progressive_kv_hardware_eligible() -> Result<(), EngError> {
-    check_explicit_progressive_kv_hardware_eligibility(crate::kernels::cuda::device_is_integrated()?)
+/// Pure policy resolver returning `(prog_active, plan_trained, plan_requested)` for startup
+/// physical KV planning.
+///
+/// When progressive KV is active and `requested` is unset or larger than `effective_initial_tokens`,
+/// caps `plan_trained` at the initial physical rung and leaves `plan_requested = None` so tight-VRAM
+/// GPUs still admit `min(initial_rung, affordable)` cells cleanly instead of failing `MemoryPlan`,
+/// while preserving invalid `requested` (`0` or `> trained`) for `plan_context`'s `BadRequest` check.
+pub(crate) fn initial_budget_for_progressive_kv_policy(
+    requested: Option<usize>,
+    trained: usize,
+    env: &StepProgressiveKvEnv,
+    integrated: bool,
+) -> Result<(bool, usize, Option<usize>), EngError> {
+    let kv_default = qualified_default_step_progressive_kv_for_cuda(integrated);
+    let active = env.is_enabled(kv_default);
+    if !active {
+        return Ok((false, trained, requested));
+    }
+    check_explicit_progressive_kv_hardware_eligibility(integrated)?;
+    match requested {
+        Some(0) => Ok((true, trained, requested)),
+        Some(req) if req > trained => Ok((true, trained, requested)),
+        Some(req) => {
+            let initial = env.effective_initial_tokens(req);
+            if req <= initial {
+                Ok((true, trained, Some(req)))
+            } else {
+                Ok((true, initial, None))
+            }
+        }
+        None => {
+            let initial = env.effective_initial_tokens(trained);
+            Ok((true, initial, None))
+        }
+    }
 }
 
-/// Resolves `(prog_active, plan_requested)` for startup physical allocation when progressive KV
-/// is enabled, shrinking the startup physical allocation target to `effective_initial_tokens` while
-/// preserving `logical_max` as the logical ceiling.
+/// Resolves `(prog_active, plan_trained, plan_requested)` for startup physical allocation on CUDA
+/// using capability-driven discrete-CUDA automatic enablement (`!device_is_integrated()`).
 #[cfg(feature = "native-cuda")]
-pub(crate) fn initial_request_for_progressive_kv(
+pub(crate) fn initial_budget_for_progressive_kv(
     requested: Option<usize>,
-    logical_max: usize,
-) -> Result<(bool, Option<usize>), EngError> {
+    trained: usize,
+) -> Result<(bool, usize, Option<usize>), EngError> {
     let env = StepProgressiveKvEnv::from_env()?;
-    let active = env.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV);
-    let req = if active {
-        check_cuda_progressive_kv_hardware_eligible()?;
-        Some(env.effective_initial_tokens(logical_max))
-    } else {
-        requested
-    };
-    Ok((active, req))
+    let integrated = crate::kernels::cuda::device_is_integrated()?;
+    initial_budget_for_progressive_kv_policy(requested, trained, &env, integrated)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1020,9 +1133,11 @@ pub(crate) fn advertised_context_cells(
     trained_ceiling: usize,
     is_pooled: bool,
 ) -> Result<usize, EngError> {
-    let prog = StepProgressiveKvEnv::from_env()?.is_enabled(QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV);
+    let env = StepProgressiveKvEnv::from_env()?;
+    let integrated = crate::kernels::cuda::device_is_integrated()?;
+    let prog = env.is_enabled(qualified_default_step_progressive_kv_for_cuda(integrated));
     if prog {
-        check_cuda_progressive_kv_hardware_eligible()?;
+        check_explicit_progressive_kv_hardware_eligibility(integrated)?;
     }
     Ok(if is_pooled && prog {
         trained_ceiling
@@ -1634,6 +1749,115 @@ mod tests {
         assert!(
             matches!(err, EngError::BadRequest(ref msg) if msg.contains("integrated/unified-memory")),
             "expected BadRequest naming integrated guard, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn discrete_cuda_auto_enables_progressive_kv_and_phase_residency_with_rollback() {
+        assert!(qualified_default_step_progressive_kv_for_cuda(false));
+        assert!(!qualified_default_step_progressive_kv_for_cuda(true));
+        assert!(qualified_default_phase_residency_for_cuda(
+            false, true, false
+        ));
+        assert!(
+            !qualified_default_phase_residency_for_cuda(false, true, true),
+            "full-fit models must retain direct resident execution"
+        );
+        assert!(!qualified_default_phase_residency_for_cuda(
+            false, false, false
+        ));
+        assert!(!qualified_default_phase_residency_for_cuda(
+            true, true, false
+        ));
+
+        // Unset env automatically activates progressive KV on discrete CUDA and gracefully caps
+        // plan_trained to initial_physical_tokens while leaving plan_requested = None.
+        let unset = StepProgressiveKvEnv::default();
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(None, 131_072, &unset, false).unwrap(),
+            (true, DEFAULT_INITIAL_PHYSICAL_TOKENS, None)
+        );
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(Some(65_536), 131_072, &unset, false).unwrap(),
+            (true, DEFAULT_INITIAL_PHYSICAL_TOKENS, None)
+        );
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(Some(8_192), 131_072, &unset, false).unwrap(),
+            (true, 131_072, Some(8_192))
+        );
+        // Invalid requests remain untouched so plan_context returns BadRequest.
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(Some(0), 131_072, &unset, false).unwrap(),
+            (true, 131_072, Some(0))
+        );
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(Some(200_000), 131_072, &unset, false)
+                .unwrap(),
+            (true, 131_072, Some(200_000))
+        );
+        // Integrated CUDA stays silently off when unset, and fails closed on explicit =1.
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(None, 131_072, &unset, true).unwrap(),
+            (false, 131_072, None)
+        );
+        let forced_on =
+            StepProgressiveKvEnv::parse_env(Some("1"), None, PhaseResidencyConfig::default())
+                .unwrap();
+        assert!(initial_budget_for_progressive_kv_policy(None, 131_072, &forced_on, true).is_err());
+
+        // Explicit =0 rollback disables progressive KV even on discrete CUDA.
+        let forced_off =
+            StepProgressiveKvEnv::parse_env(Some("0"), None, PhaseResidencyConfig::default())
+                .unwrap();
+        assert_eq!(
+            initial_budget_for_progressive_kv_policy(None, 131_072, &forced_off, false).unwrap(),
+            (false, 131_072, None)
+        );
+
+        // Non-full-fit discrete CUDA activates BOTH progressive KV and phase residency with env unset.
+        let geom = sample_moe_geometry();
+        assert!(!geom.full_expert_fit());
+        let coord = build_step_progressive_kv_from_rates_with_defaults(
+            0,
+            1024,
+            131_072,
+            geom.expert_budget_bytes + 32 * 1024 * 1024,
+            geom.clone(),
+            &unset,
+            qualified_default_step_progressive_kv_for_cuda(false),
+            qualified_default_phase_residency_for_cuda(false, true, geom.full_expert_fit()),
+            None,
+        )
+        .unwrap()
+        .expect("discrete CUDA auto-enables progressive KV with env unset");
+        assert!(
+            coord.current_residency_mode().is_some(),
+            "discrete CUDA non-full-fit compacted store must auto-enable phase residency with env unset"
+        );
+
+        // Explicit FIFI_PHASE_RESIDENCY=0 rolls back phase residency while progressive KV stays on.
+        let phase_off = StepProgressiveKvEnv::parse_env(
+            None,
+            None,
+            PhaseResidencyConfig::parse_env(Some("0"), None, None, None).unwrap(),
+        )
+        .unwrap();
+        let coord_phase_off = build_step_progressive_kv_from_rates_with_defaults(
+            0,
+            1024,
+            131_072,
+            geom.expert_budget_bytes + 32 * 1024 * 1024,
+            geom.clone(),
+            &phase_off,
+            qualified_default_step_progressive_kv_for_cuda(false),
+            qualified_default_phase_residency_for_cuda(false, true, geom.full_expert_fit()),
+            None,
+        )
+        .unwrap()
+        .expect("progressive KV stays active when only phase residency is rolled back");
+        assert!(
+            coord_phase_off.current_residency_mode().is_none(),
+            "FIFI_PHASE_RESIDENCY=0 must roll back automatic phase residency"
         );
     }
 }
