@@ -11,7 +11,7 @@ The server listens on `127.0.0.1:18791` by default and reads the API key from `E
 
 Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before sending requests; see [Connect a client](clients.md).
 
-Note that `enginesrv serve` sets `prefix_reuse: false` in its synthesized configuration. To run with conversation prefix reuse or multi-engine settings, print the generated configuration with `--print-config`, set `"prefix_reuse": true`, and launch with `--config`.
+`enginesrv serve` leaves `prefix_reuse` unset in its synthesized configuration so each family's qualified default applies automatically (see [How conversation reuse works](../explanation/prefix-reuse.md)). To disable reuse explicitly or configure multiple engines, print the generated configuration with `--print-config`, set `"prefix_reuse": false` (or adjust entries), and launch with `--config`.
 
 ## What `--model` accepts
 

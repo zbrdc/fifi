@@ -762,18 +762,12 @@ impl Default for SessionParkConfig {
 }
 
 pub(crate) fn auto_park_qualified_geometry(
-    family: &str,
     slots: (usize, usize),
     heads: (usize, usize, usize),
 ) -> bool {
     let (delta_slots, attend_slots) = slots;
     let (heads_q, heads_kv, head_dim) = heads;
-    family == "qwen"
-        && delta_slots > 0
-        && attend_slots > 0
-        && heads_q == 16
-        && heads_kv == 2
-        && head_dim == 256
+    delta_slots > 0 && attend_slots > 0 && heads_q == 16 && heads_kv == 2 && head_dim == 256
 }
 
 /// Environment variable that controls Honeycomb GPU Copy-on-Write physical KV8 block sharing on
@@ -6831,7 +6825,6 @@ impl SessionParkStore {
         let host_budget = honeycomb_host_budget_bytes();
         let admission = AutoParkAdmissionInput {
             geometry_qualified: auto_park_qualified_geometry(
-                spec.family,
                 (spec.delta_slots, spec.attend_slots),
                 (spec.heads_q, spec.heads_kv, spec.head_dim),
             ),
@@ -11131,18 +11124,11 @@ mod tests {
 
     #[test]
     fn qualified_qwen36_defaults_to_auto_and_preserves_explicit_off_rollback() {
-        assert!(auto_park_qualified_geometry("qwen", (30, 10), (16, 2, 256)));
-        assert!(!auto_park_qualified_geometry("qwen", (0, 40), (16, 2, 256)));
-        assert!(!auto_park_qualified_geometry(
-            "gemma4",
-            (0, 34),
-            (16, 2, 256)
-        ));
-        assert!(!auto_park_qualified_geometry(
-            "sensenova",
-            (30, 10),
-            (16, 4, 256)
-        ));
+        // Structural hybrid geometry check (no family-name gating): hybrid DeltaNet + GQA(16/2, d=256).
+        assert!(auto_park_qualified_geometry((30, 10), (16, 2, 256)));
+        assert!(!auto_park_qualified_geometry((0, 40), (16, 2, 256)));
+        assert!(!auto_park_qualified_geometry((0, 34), (16, 2, 256)));
+        assert!(!auto_park_qualified_geometry((30, 10), (16, 4, 256)));
         assert_eq!(auto_park_default_mode(true, true), SessionParkMode::Auto);
         assert_eq!(auto_park_default_mode(true, false), SessionParkMode::Off);
         assert_eq!(auto_park_default_mode(false, true), SessionParkMode::Off);
@@ -11420,12 +11406,8 @@ mod tests {
 
     #[test]
     fn raon_single_plane_mla_byte_accounting_rollback_cancel_no_orphans_and_default_off() {
-        // 1. Raon parking remains strictly default-off.
-        assert!(!auto_park_qualified_geometry(
-            "raon1",
-            (18, 7),
-            (16, 1, 576)
-        ));
+        // 1. Raon single-plane MLA geometry does not match the hybrid DeltaNet+GQA(16/2,256) predicate.
+        assert!(!auto_park_qualified_geometry((18, 7), (16, 1, 576)));
         let default_cfg =
             SessionParkConfig::from_raw(None, None, None, None, None, None, None, None)
                 .expect("default off");

@@ -1406,18 +1406,14 @@ fn entry_prefix_reuse_with(
         && (engine.family != flint::FAMILY || flint_opt_in)
 }
 
-/// The unset-key default: on only where reuse is qualified - the Flash-Next
-/// CUDA resume, the Qwen3.6 CUDA serve (the 2026-11-13 qualification) and the Bolt
-/// serve (its host-copy store, funded from the host memory at start) -
-/// and only on the CUDA build; every other family and every other build
-/// keeps the stock full prefill, because the boundary marking alone splits
-/// the prefill and changes greedy text (measured on Flash-Next: same prompt,
-/// same token counts, divergence from about token 175 of 200; the Qwen3.6
-/// CUDA effect is unmeasured). Two Qwen3.6 CUDA modes also resolve OFF when
-/// the key is omitted - the tiered experts and the P2P store
-/// (Q36_P2P_PREFIX=1) - because they mark a boundary nothing restores:
-/// PrefixMemory stays Disabled for them, so the worker would split the
-/// prefill and save a tip it can never reuse.
+/// The unset-key default: on only where reuse is qualified - Flash-Next CUDA,
+/// Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, Inkling 2 Loop (`inkling2_loop`) CUDA,
+/// Raon-1 (`raon1`) CUDA, and Qwen3.6 Apple Silicon MLX when host memory fits -
+/// and off everywhere else. Two Qwen3.6 CUDA modes also resolve OFF when the
+/// key is omitted - the tiered experts and the P2P store (Q36_P2P_PREFIX=1) -
+/// because they mark a boundary nothing restores: PrefixMemory stays Disabled
+/// for them, so the worker would split the prefill and save a tip it can never
+/// reuse.
 pub(crate) fn default_prefix_reuse(engine: &EngineConfig) -> bool {
     default_prefix_reuse_with(engine, std::env::var_os("Q36_P2P_PREFIX").as_deref())
 }
@@ -1443,6 +1439,11 @@ pub(crate) fn default_prefix_reuse_with(
         // Bolt's store is host memory sized by the start: a host that cannot fund one entry
         // keeps the store on, and its saves wait until the host can fund one.
         gemma4::FAMILY => true,
+        // Inkling 2 Loop CUDA pairs prefix reuse with shared Honeycomb direct-park admission on
+        // qualified discrete Ampere+ GPUs (>= 20 GiB VRAM) and host-admitted fallback elsewhere.
+        crate::family::inkling2::FAMILY => true,
+        // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
+        raon1::serve::FAMILY => true,
         q36_factory::FAMILY => {
             let tiered = engine.qwen36.as_ref().is_some_and(|o| o.tiered.is_some());
             !(tiered || p2p_env == Some(std::ffi::OsStr::new("1")))
@@ -1955,7 +1956,10 @@ mod tests {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             match family {
-                factory::FAMILY | crate::family::gemma::gemma4::FAMILY => true,
+                factory::FAMILY
+                | crate::family::gemma::gemma4::FAMILY
+                | crate::family::inkling2::FAMILY
+                | crate::family::raon::raon1::serve::FAMILY => true,
                 q36_factory::FAMILY => {
                     let tiered = q36.as_ref().is_some_and(|o| o.tiered.is_some());
                     !tiered && !p2p

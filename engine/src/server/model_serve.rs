@@ -716,7 +716,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         tenant_keys_env: Default::default(),
         tenant_namespaces: Default::default(),
-        prefix_reuse: Some(false),
+        prefix_reuse: None,
         sample_trace: false,
         supervised_engines: false,
         residency: None,
@@ -818,9 +818,11 @@ pub(crate) fn config_json(config: &Config) -> String {
         let mut document = json!({
             "listen": config.listen,
             "api_key_env": config.api_key_env,
-            "prefix_reuse": config.prefix_reuse,
             "engines": [entry],
         });
+        if let Some(prefix_reuse) = config.prefix_reuse {
+            document["prefix_reuse"] = json!(prefix_reuse);
+        }
         if let Some(web_dir) = &config.web_dir {
             document["web_dir"] = json!(web_dir.display().to_string());
         }
@@ -853,9 +855,11 @@ pub(crate) fn config_json(config: &Config) -> String {
     let mut document = json!({
         "listen": config.listen,
         "api_key_env": config.api_key_env,
-        "prefix_reuse": config.prefix_reuse,
         "engines": [entry],
     });
+    if let Some(prefix_reuse) = config.prefix_reuse {
+        document["prefix_reuse"] = json!(prefix_reuse);
+    }
     if let Some(web_dir) = &config.web_dir {
         document["web_dir"] = json!(web_dir.display().to_string());
     }
@@ -1523,7 +1527,7 @@ mod tests {
         let reread = Config::from_file(&file).expect("the printed config is a valid file");
         assert_eq!(reread.listen, "127.0.0.1:9100");
         assert_eq!(reread.api_key_env, "ENGINESRV_API_KEY");
-        assert_eq!(reread.prefix_reuse, Some(false));
+        assert_eq!(reread.prefix_reuse, None);
         assert_eq!(reread.engines.len(), 1);
         let engine = &reread.engines[0];
         assert_eq!(engine.family, "qwen3_6_35b_a3b");
