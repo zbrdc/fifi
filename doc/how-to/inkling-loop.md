@@ -56,7 +56,7 @@ For `enginesrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 | `FIFI_INKLING_CPU_REFERENCE` | off | `1` forces CPU execution (`1` on both CPU and CUDA flags fails startup). |
 | `FIFI_INKLING_CUDA_REFERENCE` | off | `1` forces CUDA execution. |
 | `FIFI_INKLING_CUDA_RESIDENT_EXPERT_MIB` | unlimited | Caps VRAM budget for resident packed expert banks (`0` streams all experts). |
-| `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | unset | `auto` or positive MiB warms mapped expert pages in host RAM (`0` uses demand paging). |
+| `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | auto | Unset or `auto` sizes host-RAM warming via authoritative host headroom when cold layers exist (`0` forces demand paging; positive MiB caps warming). |
 | `FIFI_INKLING_CUDA_PREFILL_ROWS` | auto (`512`–`2048`) | Prompt tokens grouped per prefill chunk (`1` runs single-token prefill). |
 | `FIFI_INKLING_DSPARK_GGUF` | unset | Path to the Inkling 2 Mini DSpark sidecar GGUF for speculative decoding. |
 

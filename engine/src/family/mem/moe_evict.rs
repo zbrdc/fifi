@@ -124,6 +124,86 @@ impl MoeEvictPolicy {
     }
 }
 
+/// Calibrated policy parameters governing noise floors, hysteresis, and contention cutoffs in
+/// [`MoeEvictController`]. Seeded from measured [`HardwareClass`] and negotiated [`PcieLinkState`]
+/// rather than permanent universal constants, while retaining deterministic defaults for debugging
+/// and numerical qualification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CalibratedPolicyParams {
+    /// Minimum host backing read size (`bytes`) accepted as a non-noise timing sample.
+    pub(crate) backing_read_min_bytes: u64,
+    /// Minimum host backing read duration (`us`) accepted as a non-noise timing sample.
+    pub(crate) backing_read_min_elapsed_us: u64,
+    /// Bandwidth threshold (`GB/s`) below which consecutive host reads indicate cold NVMe backing.
+    pub(crate) nvme_detect_below_gb_s: f64,
+    /// Bandwidth threshold (`GB/s`) at or above which consecutive host reads indicate warm host RAM.
+    pub(crate) ram_recover_above_gb_s: f64,
+    /// Consecutive samples required across a threshold before flipping backing classification.
+    pub(crate) backing_hysteresis_streak: u8,
+    /// Active-session threshold classifying the server as heavily contended.
+    pub(crate) contended_sessions_threshold: usize,
+    /// Active-session threshold classifying the server as moderately loaded.
+    pub(crate) moderate_sessions_threshold: usize,
+    /// KV pool utilization fraction classifying the server as heavily contended.
+    pub(crate) contended_kv_pressure: f64,
+    /// KV pool utilization fraction classifying the server as moderately loaded.
+    pub(crate) moderate_kv_pressure: f64,
+    /// Evicted-expert fraction above which rebalance caps tighten conservatively.
+    pub(crate) high_eviction_ratio_threshold: f64,
+    /// Effective PCIe H2D throughput (`GB/s`) below which warm-RAM traffic prefers `PhaseAware`
+    /// PCIe byte reduction over standard `CostAware`.
+    pub(crate) narrow_pcie_gb_s_threshold: f64,
+}
+
+impl Default for CalibratedPolicyParams {
+    fn default() -> Self {
+        Self {
+            backing_read_min_bytes: 64 << 10,
+            backing_read_min_elapsed_us: 10,
+            nvme_detect_below_gb_s: 8.0,
+            ram_recover_above_gb_s: 12.0,
+            backing_hysteresis_streak: 2,
+            contended_sessions_threshold: 8,
+            moderate_sessions_threshold: 2,
+            contended_kv_pressure: 0.85,
+            moderate_kv_pressure: 0.55,
+            high_eviction_ratio_threshold: 0.10,
+            narrow_pcie_gb_s_threshold: 8.0,
+        }
+    }
+}
+
+impl CalibratedPolicyParams {
+    /// Derives calibrated noise floors and thresholds from hardware class and negotiated PCIe link.
+    pub(crate) fn for_hardware(hardware: HardwareClass, link: Option<PcieLinkState>) -> Self {
+        let mut params = Self::default();
+        match hardware {
+            HardwareClass::IntegratedCuda => {
+                // Integrated/shared-DRAM paths have lower nominal memcpy ceilings than workstation DDR5.
+                params.nvme_detect_below_gb_s = 4.0;
+                params.ram_recover_above_gb_s = 7.0;
+                params.contended_sessions_threshold = 4;
+            }
+            HardwareClass::UnifiedMlx => {
+                params.nvme_detect_below_gb_s = 6.0;
+                params.ram_recover_above_gb_s = 10.0;
+            }
+            HardwareClass::DiscreteCuda => {
+                if let Some(l) = link {
+                    let eff = l.estimated_effective_gb_s();
+                    if eff.is_finite() && eff > 0.0 && eff < params.narrow_pcie_gb_s_threshold {
+                        // Narrow PCIe link (e.g., laptop Gen1/Gen2/x4): widen hysteresis slightly
+                        // to avoid flapping on bursty transfers.
+                        params.backing_hysteresis_streak = 3;
+                    }
+                }
+            }
+            HardwareClass::CpuHost | HardwareClass::Custom(_) => {}
+        }
+        params
+    }
+}
+
 /// Live runtime execution context passed into [`MoeEvictController`] rebalance planning.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RebalanceContext {
@@ -145,6 +225,26 @@ impl RebalanceContext {
         storage_degraded: bool,
         kv_pressure_ratio: f64,
     ) -> Self {
+        Self::from_runtime_with_params(
+            is_prefill,
+            active_sessions,
+            async_cold_staging_active,
+            backing_is_nvme,
+            storage_degraded,
+            kv_pressure_ratio,
+            CalibratedPolicyParams::default(),
+        )
+    }
+
+    pub(crate) fn from_runtime_with_params(
+        is_prefill: bool,
+        active_sessions: usize,
+        async_cold_staging_active: bool,
+        backing_is_nvme: bool,
+        storage_degraded: bool,
+        kv_pressure_ratio: f64,
+        params: CalibratedPolicyParams,
+    ) -> Self {
         let sessions = active_sessions.max(1);
         let pressure = if kv_pressure_ratio.is_finite() {
             kv_pressure_ratio.clamp(0.0, 1.0)
@@ -153,9 +253,13 @@ impl RebalanceContext {
         };
         let contention = if storage_degraded {
             ContentionState::Degraded
-        } else if sessions >= 8 || pressure >= 0.85 {
+        } else if sessions >= params.contended_sessions_threshold
+            || pressure >= params.contended_kv_pressure
+        {
             ContentionState::Contended
-        } else if sessions >= 2 || pressure >= 0.55 {
+        } else if sessions >= params.moderate_sessions_threshold
+            || pressure >= params.moderate_kv_pressure
+        {
             ContentionState::Moderate
         } else {
             ContentionState::Idle
@@ -851,6 +955,10 @@ pub(crate) struct MoeEvictController {
     effective_policy: MoeEvictPolicy,
     /// Last active-session count observed during rebalance evaluation.
     observed_active_sessions: usize,
+    /// Topology-calibrated noise floor, hysteresis, and contention cutoffs.
+    policy_params: CalibratedPolicyParams,
+    /// True when `set_policy_params` explicitly locked parameters for debugging/qualification.
+    policy_params_overridden: bool,
     /// Monotonic origin for computing calibration measurement ages without system clock drift.
     clock_origin: Instant,
 }
@@ -946,6 +1054,8 @@ impl MoeEvictController {
             warm_backing_streak: 0,
             effective_policy: cfg.policy,
             observed_active_sessions: 1,
+            policy_params: CalibratedPolicyParams::for_hardware(hardware, None),
+            policy_params_overridden: false,
             clock_origin: Instant::now(),
         };
         if ctrl.cfg.async_cold_staging {
@@ -1030,7 +1140,11 @@ impl MoeEvictController {
         }
         let old_effective = self.effective_transfer_gb_s();
         let changed = self.cost_estimator.observe_pcie_link(link);
+        let first_link = self.pcie_link.is_none();
         self.pcie_link = Some(link);
+        if !self.policy_params_overridden && (changed || first_link) {
+            self.policy_params = CalibratedPolicyParams::for_hardware(self.hardware, Some(link));
+        }
         let link_gb_s = link
             .estimated_effective_gb_s()
             .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
@@ -1081,17 +1195,20 @@ impl MoeEvictController {
         active_sessions: usize,
         async_cold_staging_active: bool,
     ) -> Option<RebalancePlan> {
-        self.plan_rebalance_if_due_with_host_link_and_context(
-            heat,
-            RebalanceContext::from_runtime(
-                is_prefill,
-                active_sessions,
-                async_cold_staging_active,
-                self.observed_backing_is_nvme,
-                self.cost_estimator.is_storage_degraded(),
-                0.0,
-            ),
-        )
+        if !self.is_rebalance_epoch_due(heat) {
+            return None;
+        }
+        let _ = self.observe_host_pcie_link();
+        let ctx = RebalanceContext::from_runtime_with_params(
+            is_prefill,
+            active_sessions,
+            async_cold_staging_active,
+            self.observed_backing_is_nvme,
+            self.cost_estimator.is_storage_degraded(),
+            0.0,
+            self.policy_params,
+        );
+        self.plan_rebalance_if_due_for_context(heat, ctx)
     }
 
     pub(crate) fn plan_rebalance_if_due_with_host_link_and_context(
@@ -1120,20 +1237,33 @@ impl MoeEvictController {
         if !self.is_rebalance_epoch_due(heat) {
             return None;
         }
+        let _ = self.observe_host_pcie_link();
         let backing_is_nvme = self.observed_backing_is_nvme
             || (backing_is_nvme_default
                 && self.swaps_committed_total == 0
                 && self.physical_reloads_total == 0);
-        let ctx = RebalanceContext::from_runtime(
+        let ctx = RebalanceContext::from_runtime_with_params(
             is_prefill,
             1,
             false,
             backing_is_nvme,
             self.cost_estimator.is_storage_degraded(),
             kv_pressure_ratio(),
+            self.policy_params,
         );
-        let _ = self.observe_host_pcie_link();
         self.plan_rebalance_if_due_for_context(heat, ctx)
+    }
+
+    /// Returns the controller's active topology-calibrated policy parameters.
+    pub(crate) const fn policy_params(&self) -> CalibratedPolicyParams {
+        self.policy_params
+    }
+
+    /// Overrides calibrated policy parameters (for controlled qualification or debugging).
+    #[cfg(test)]
+    pub(crate) fn set_policy_params(&mut self, params: CalibratedPolicyParams) {
+        self.policy_params = params;
+        self.policy_params_overridden = true;
     }
 
     /// True when host backing reads recently exhibited physical NVMe bandwidth rather than DRAM.
@@ -1145,8 +1275,7 @@ impl MoeEvictController {
     /// into [`ResourceCostEstimator`] as [`TransferChannel::NvmeRead`] whenever bandwidth is
     /// consistently in the physical-storage regime rather than warm DRAM memcpy.
     ///
-    /// Ignores tiny/sub-10us reads to avoid timer noise and requires two consecutive samples
-    /// across the hysteresis band (`< 8.0 GB/s` vs `>= 12.0 GB/s`) before flipping
+    /// Applies calibrated noise floors and hysteresis from [`Self::policy_params`] before flipping
     /// `observed_backing_is_nvme` or updating `NvmeRead` calibration.
     pub(crate) fn record_host_backing_read(
         &mut self,
@@ -1154,14 +1283,17 @@ impl MoeEvictController {
         elapsed_us: u64,
         contention: ContentionState,
     ) {
-        if bytes < (64 << 10) || elapsed_us < 10 {
+        let params = self.policy_params;
+        if bytes < params.backing_read_min_bytes || elapsed_us < params.backing_read_min_elapsed_us
+        {
             return;
         }
+        let streak_needed = params.backing_hysteresis_streak.max(1);
         let gb_s = bytes as f64 / (elapsed_us as f64 * 1_000.0);
-        if gb_s < 8.0 {
+        if gb_s < params.nvme_detect_below_gb_s {
             self.nvme_backing_streak = self.nvme_backing_streak.saturating_add(1);
             self.warm_backing_streak = 0;
-            if self.nvme_backing_streak >= 2 {
+            if self.nvme_backing_streak >= streak_needed {
                 let elapsed_ms = (elapsed_us as f64) / 1_000.0;
                 let now_secs = self.clock_origin.elapsed().as_secs_f64();
                 self.cost_estimator.record_transfer(
@@ -1173,10 +1305,12 @@ impl MoeEvictController {
                 );
                 self.observed_backing_is_nvme = true;
             }
-        } else if gb_s >= 12.0 {
+        } else if gb_s >= params.ram_recover_above_gb_s {
             self.warm_backing_streak = self.warm_backing_streak.saturating_add(1);
             self.nvme_backing_streak = 0;
-            if self.warm_backing_streak >= 2 && !self.cost_estimator.is_storage_degraded() {
+            if self.warm_backing_streak >= streak_needed
+                && !self.cost_estimator.is_storage_degraded()
+            {
                 self.observed_backing_is_nvme = false;
             }
         } else {
@@ -2117,13 +2251,19 @@ impl MoeEvictController {
             .max(1);
         let evicted_ratio = (self.gross_evicted_bytes as f64) / (total_expert_bytes as f64);
 
+        let params = self.policy_params;
+        // Never auto-promote the unified cost gate without measured benefit (RTX 3090 cold-cache
+        // campaign measured E1.2-G unified at 295.8s / 178 swaps vs E1.2-F cost_aware at 289.7s /
+        // 2121 swaps); honor only explicit operator opt-in (`FIFI_MOE_EVICT_UNIFIED_COST=1`).
+        let use_unified_cost_gate = self.cfg.unified_cost_gate;
+
         if matches!(
             self.hardware,
             HardwareClass::IntegratedCuda | HardwareClass::UnifiedMlx
         ) {
             return EffectiveRebalanceDecision {
                 policy: MoeEvictPolicy::CostAware,
-                use_unified_cost_gate: true,
+                use_unified_cost_gate,
                 min_epoch_interval: base_interval.max(2),
                 max_swaps_per_layer: base_cap.min(2),
                 backing_is_nvme,
@@ -2131,33 +2271,46 @@ impl MoeEvictController {
         }
 
         if backing_is_nvme || degraded {
+            // Cold NVMe or degraded storage: select CostAware (measured end-to-end winner on
+            // cold NVMe without PhaseAware's extra swap-induced NVMe read amplification).
             return EffectiveRebalanceDecision {
                 policy: MoeEvictPolicy::CostAware,
-                use_unified_cost_gate: true,
+                use_unified_cost_gate,
                 min_epoch_interval: base_interval.max(2),
                 max_swaps_per_layer: base_cap.min(if degraded { 1 } else { 2 }),
                 backing_is_nvme: true,
             };
         }
 
-        if ctx.active_sessions >= 8 || ctx.kv_pressure_ratio >= 0.85 || evicted_ratio >= 0.10 {
+        let contended = ctx.contention == ContentionState::Contended
+            || ctx.active_sessions >= params.contended_sessions_threshold
+            || ctx.kv_pressure_ratio >= params.contended_kv_pressure
+            || evicted_ratio >= params.high_eviction_ratio_threshold;
+        if contended {
             return EffectiveRebalanceDecision {
                 policy: MoeEvictPolicy::CostAware,
-                use_unified_cost_gate: false,
+                use_unified_cost_gate,
                 min_epoch_interval: base_interval.max(2),
                 max_swaps_per_layer: base_cap.min(2),
                 backing_is_nvme,
             };
         }
 
-        let policy = if ctx.is_prefill && ctx.active_sessions <= 2 {
+        // Warm host-RAM backing: leverage PhaseAware's measured PCIe byte reduction (-14.6% to
+        // -15.9%) during low-concurrency prefill or on narrow/degraded PCIe links, and CostAware
+        // during steady decode.
+        let narrow_pcie = self.effective_transfer_gb_s() < params.narrow_pcie_gb_s_threshold;
+        let policy = if (ctx.is_prefill
+            && ctx.active_sessions <= params.moderate_sessions_threshold)
+            || narrow_pcie
+        {
             MoeEvictPolicy::PhaseAware
         } else {
             MoeEvictPolicy::CostAware
         };
         EffectiveRebalanceDecision {
             policy,
-            use_unified_cost_gate: false,
+            use_unified_cost_gate: use_unified_cost_gate && policy == MoeEvictPolicy::CostAware,
             min_epoch_interval: base_interval,
             max_swaps_per_layer: base_cap,
             backing_is_nvme,
@@ -2510,13 +2663,14 @@ impl MoeEvictController {
     ) -> RebalancePlan {
         self.plan_rebalance_for_context(
             heat,
-            RebalanceContext::from_runtime(
+            RebalanceContext::from_runtime_with_params(
                 is_prefill,
                 active_sessions,
                 async_cold_staging_active,
                 self.observed_backing_is_nvme,
                 self.cost_estimator.is_storage_degraded(),
                 0.0,
+                self.policy_params,
             ),
         )
     }
@@ -2727,13 +2881,14 @@ impl MoeEvictController {
     ) -> Option<RebalancePlan> {
         self.plan_rebalance_if_due_for_context(
             heat,
-            RebalanceContext::from_runtime(
+            RebalanceContext::from_runtime_with_params(
                 is_prefill,
                 active_sessions,
                 async_cold_staging_active,
                 self.observed_backing_is_nvme,
                 self.cost_estimator.is_storage_degraded(),
                 0.0,
+                self.policy_params,
             ),
         )
     }
@@ -4467,7 +4622,7 @@ mod tests {
         assert!(heavy.max_swaps_per_layer <= 2);
 
         // Tiny or sub-10us reads are ignored as timer noise; two consecutive slow reads (~2 GB/s)
-        // confirm NVMe classification and enable the unified cost gate.
+        // confirm NVMe classification and select CostAware WITHOUT auto-promoting the unified gate.
         disc.record_host_backing_read(4_096, 100, ContentionState::Contended);
         disc.record_host_backing_read(2_000_000, 5, ContentionState::Contended);
         disc.record_host_backing_read(2_000_000, 1_000, ContentionState::Contended);
@@ -4481,7 +4636,10 @@ mod tests {
             false, 8, true, false, false, 0.70,
         ));
         assert_eq!(cold_nvme.policy, MoeEvictPolicy::CostAware);
-        assert!(cold_nvme.use_unified_cost_gate);
+        assert!(
+            !cold_nvme.use_unified_cost_gate,
+            "Auto must not auto-promote unified cost gate without measured benefit"
+        );
         assert!(cold_nvme.backing_is_nvme);
 
         // Two consecutive fast host backing reads (~20.0 GB/s) clear NVMe flag unless degraded.
@@ -4493,7 +4651,29 @@ mod tests {
         disc.record_host_backing_read(20_000_000, 1_000, ContentionState::Idle);
         assert!(!disc.report().observed_backing_is_nvme);
 
-        // Integrated CUDA selects CostAware + unified cost gate regardless of NVMe hint.
+        // Narrow PCIe link (Gen3 x4 -> ~2.88 GB/s) with warm host RAM prefers PhaseAware to reduce
+        // PCIe transfer bytes, and widens backing hysteresis streak via CalibratedPolicyParams.
+        let mut narrow = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![2 << 20; 8],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("narrow pcie auto ctrl");
+        narrow.commit_plan_with_heat(&evict_plan, &heat, 512);
+        narrow.observe_pcie_link(PcieLinkState {
+            generation: 3,
+            width: 4,
+        });
+        assert_eq!(narrow.policy_params().backing_hysteresis_streak, 3);
+        let narrow_dec = narrow.resolve_effective_rebalance(RebalanceContext::from_runtime(
+            false, 2, true, false, false, 0.25,
+        ));
+        assert_eq!(narrow_dec.policy, MoeEvictPolicy::PhaseAware);
+        assert!(!narrow_dec.use_unified_cost_gate);
+
+        // Integrated CUDA selects CostAware without auto-promoting unified cost gate, and calibrates
+        // lower host-RAM backing thresholds for shared-memory ceilings.
         let mut integ = MoeEvictController::with_hardware_and_layer_bytes(
             geom,
             cfg,
@@ -4502,11 +4682,30 @@ mod tests {
         )
         .expect("integrated auto ctrl");
         integ.commit_plan_with_heat(&evict_plan, &heat, 512);
+        assert!(integ.policy_params().nvme_detect_below_gb_s < 8.0);
         let int_dec = integ.resolve_effective_rebalance(RebalanceContext::from_runtime(
             true, 1, true, false, false, 0.10,
         ));
         assert_eq!(int_dec.policy, MoeEvictPolicy::CostAware);
-        assert!(int_dec.use_unified_cost_gate);
+        assert!(!int_dec.use_unified_cost_gate);
+
+        // Explicit `FIFI_MOE_EVICT_UNIFIED_COST=1` opt-in still enables unified gate under Auto.
+        let mut explicit_unified = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            MoeEvictConfig {
+                unified_cost_gate: true,
+                ..cfg
+            },
+            vec![2 << 20; 8],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("explicit unified ctrl");
+        explicit_unified.commit_plan_with_heat(&evict_plan, &heat, 512);
+        let exp_dec = explicit_unified.resolve_effective_rebalance(RebalanceContext::from_runtime(
+            false, 8, true, true, false, 0.70,
+        ));
+        assert_eq!(exp_dec.policy, MoeEvictPolicy::CostAware);
+        assert!(exp_dec.use_unified_cost_gate);
 
         // `plan_rebalance_for_context` records resolved effective policy and session count in report.
         let _ = disc.plan_rebalance_for_context(

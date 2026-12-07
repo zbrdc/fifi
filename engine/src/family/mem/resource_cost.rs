@@ -1844,6 +1844,18 @@ pub(crate) struct RamTierBudget {
     pub(crate) top_k: usize,
 }
 
+impl RamTierBudget {
+    /// Tri-state resolution for host-RAM expert warming: explicit `Some(0)` disables warming for
+    /// rollback, explicit `Some(n)` caps at `n` bytes, and `None` delegates automatically to
+    /// [`plan_host_ram_tier`] bounded by authoritative host spare headroom and ledger admission.
+    pub(crate) const fn resolve_requested_limit(requested: Option<u64>) -> u64 {
+        match requested {
+            Some(limit) => limit,
+            None => u64::MAX,
+        }
+    }
+}
+
 /// Plans host-side layer warming versus bounded predictive prefetch under `payload_spare` and
 /// calibrated `estimator` costs.
 pub(crate) fn plan_host_ram_tier(
@@ -2678,5 +2690,15 @@ mod tests {
         ));
         assert!(!should_issue_predictive_prefetch(32, 0, 0, 32, 0.50, true));
         assert!(should_issue_predictive_prefetch(32, 0, 0, 32, 0.50, false));
+    }
+
+    #[test]
+    fn ram_tier_requested_limit_resolves_tristate_auto_and_rollback() {
+        assert_eq!(RamTierBudget::resolve_requested_limit(None), u64::MAX);
+        assert_eq!(RamTierBudget::resolve_requested_limit(Some(0)), 0);
+        assert_eq!(
+            RamTierBudget::resolve_requested_limit(Some(4 << 30)),
+            4 << 30
+        );
     }
 }

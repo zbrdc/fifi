@@ -49,7 +49,10 @@ pub use plan::{
     vram_headroom_for_total,
 };
 pub use report::{TierReport, TokenSplit};
-pub use residency::{Coverage, Placement, Residency};
+pub use residency::{
+    BlockBacking, BlockDescriptor, BlockSlotState, Coverage, LayerBlockMode, LayerBlockTable,
+    LogicalBlockId, LogicalBlockKind, Placement, Residency,
+};
 pub use stream::StreamBankPlan;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use stream_cuda::{CudaBankLease, CudaStreamBanks};

@@ -324,6 +324,17 @@ pub(crate) struct TransitionCost {
     pub(crate) temp_headroom_bytes: u64,
 }
 
+/// Grouped transition parameters for [`TransitionCostModel::estimate_with_estimator`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PhaseEstimateInput<'a> {
+    pub(crate) geometry: &'a ResidencyGeometry,
+    pub(crate) from: ResidencyMode,
+    pub(crate) to: ResidencyMode,
+    pub(crate) from_alloc: &'a ResidencyAllocation,
+    pub(crate) to_alloc: &'a ResidencyAllocation,
+    pub(crate) cold_storage: bool,
+}
+
 impl TransitionCostModel {
     /// Estimates the exact physical cost to switch between `from_alloc` and `to_alloc`.
     pub(crate) fn estimate(
@@ -385,6 +396,50 @@ impl TransitionCostModel {
             structural_ms,
             total_ms: transfer_ms + structural_ms,
             temp_headroom_bytes: self.temp_headroom_bytes,
+        }
+    }
+
+    /// Estimates the physical cost to switch between `from_alloc` and `to_alloc`, delegating
+    /// transfer latency to the shared [`ResourceCostEstimator`] (single topology-calibrated
+    /// bandwidth authority) while retaining structural transition overheads.
+    pub(crate) fn estimate_with_estimator(
+        &self,
+        input: PhaseEstimateInput<'_>,
+        estimator: &ResourceCostEstimator,
+        now_secs: f64,
+    ) -> TransitionCost {
+        let base = self.estimate(
+            input.geometry,
+            input.from,
+            input.to,
+            input.from_alloc,
+            input.to_alloc,
+            input.cold_storage,
+        );
+        if base.bytes_migrated == 0 {
+            return base;
+        }
+        let (est, _) = estimator.estimate_phase_transition(
+            PhaseTransitionRequest {
+                migrated_bytes: base.bytes_migrated,
+                backing_is_nvme: input.cold_storage,
+                physical_memory_delta_bytes: 0,
+                temporary_peak_memory_bytes: base.temp_headroom_bytes,
+                expected_turn_savings_ms: 0.0,
+                structural_penalty_ms: base.structural_ms,
+                contention: ContentionState::Idle,
+            },
+            now_secs,
+        );
+        let transfer_ms = if est.expected_latency_ms.is_finite() && est.expected_latency_ms >= 0.0 {
+            est.expected_latency_ms
+        } else {
+            base.transfer_ms
+        };
+        TransitionCost {
+            transfer_ms,
+            total_ms: transfer_ms + base.structural_ms,
+            ..base
         }
     }
 }
@@ -799,7 +854,7 @@ impl PhaseResidencyController {
         let free_vram = headroom
             .capacity_bytes
             .saturating_sub(headroom.committed_physical_bytes);
-        let decision = self.evaluate_turn(turn, free_vram);
+        let decision = self.evaluate_turn_at(turn, free_vram, now_secs);
         let req = PhaseTransitionRequest {
             migrated_bytes: decision.transition_cost.bytes_migrated,
             backing_is_nvme: turn.cold_storage,
@@ -817,6 +872,15 @@ impl PhaseResidencyController {
     /// Evaluates whether to stay in `current_mode` or transition to the alternate mode for `turn`,
     /// gated by full-fit check, headroom check, dwell hysteresis, and breakeven margin.
     pub(crate) fn evaluate_turn(&self, turn: WorkloadTurn, free_vram_bytes: u64) -> PhaseDecision {
+        self.evaluate_turn_at(turn, free_vram_bytes, 0.0)
+    }
+
+    fn evaluate_turn_at(
+        &self,
+        turn: WorkloadTurn,
+        free_vram_bytes: u64,
+        now_secs: f64,
+    ) -> PhaseDecision {
         let current = self.current_mode;
         let alternate = match current {
             ResidencyMode::DecodeAdaptiveCache => ResidencyMode::PrefillWholeLayer,
@@ -874,14 +938,34 @@ impl PhaseResidencyController {
             .turn_ms(turn.fresh_prefill_tokens, turn.decode_tokens);
         let savings_ms = current_ms - alt_ms;
 
-        let cost = self.cost_model.estimate(
-            &self.geometry,
-            current,
-            alternate,
-            self.allocation_for(current),
-            self.allocation_for(alternate),
-            turn.cold_storage,
-        );
+        let use_shared_estimator = if turn.cold_storage {
+            self.cold_bw_calibrated || self.cost_estimator.is_storage_degraded()
+        } else {
+            self.warm_bw_calibrated || self.cost_estimator.observed_pcie_link().is_some()
+        };
+        let cost = if use_shared_estimator {
+            self.cost_model.estimate_with_estimator(
+                PhaseEstimateInput {
+                    geometry: &self.geometry,
+                    from: current,
+                    to: alternate,
+                    from_alloc: self.allocation_for(current),
+                    to_alloc: self.allocation_for(alternate),
+                    cold_storage: turn.cold_storage,
+                },
+                &self.cost_estimator,
+                now_secs,
+            )
+        } else {
+            self.cost_model.estimate(
+                &self.geometry,
+                current,
+                alternate,
+                self.allocation_for(current),
+                self.allocation_for(alternate),
+                turn.cold_storage,
+            )
+        };
         let net_gain_ms = savings_ms - cost.total_ms;
 
         if free_vram_bytes < cost.temp_headroom_bytes {
@@ -2199,5 +2283,57 @@ mod tests {
         }));
         assert!(int_ctrl.cost_model.warm_pcie_gb_s < 1.0);
         assert_eq!(int_ctrl.cost_estimator().observed_pcie_link(), None);
+    }
+
+    #[test]
+    fn evaluate_turn_delegates_transfer_timing_to_shared_cost_estimator() {
+        let geom = ResidencyGeometry::uniform(4, 64, 1 << 30, 2 << 30).unwrap();
+        let mut ctrl = PhaseResidencyController::new(
+            geom,
+            PhaseResidencyConfig {
+                enabled: true,
+                min_dwell_turns: 0,
+                breakeven_margin: 1.0,
+                min_net_gain_ms: 0.0,
+                ..Default::default()
+            },
+            TransitionCostModel::default(),
+            PhaseThroughput {
+                prefill_tok_s: 100.0,
+                decode_tok_s: 20.0,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 200.0,
+                decode_tok_s: 10.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        );
+        let turn = WorkloadTurn {
+            fresh_prefill_tokens: 4096,
+            decode_tokens: 16,
+            cold_storage: false,
+        };
+        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+            generation: 4,
+            width: 16,
+        }));
+        let fast = ctrl.evaluate_turn(turn, u64::MAX);
+        assert!(fast.transition_cost.bytes_migrated > 0);
+
+        assert!(ctrl.observe_pcie_link(PcieLinkState {
+            generation: 3,
+            width: 4,
+        }));
+        let slow = ctrl.evaluate_turn(turn, u64::MAX);
+        assert_eq!(
+            slow.transition_cost.bytes_migrated,
+            fast.transition_cost.bytes_migrated
+        );
+        assert!(
+            slow.transition_cost.transfer_ms > fast.transition_cost.transfer_ms * 4.0,
+            "narrow PCIe link should scale transfer_ms via shared ResourceCostEstimator: fast={}, slow={}",
+            fast.transition_cost.transfer_ms,
+            slow.transition_cost.transfer_ms
+        );
     }
 }

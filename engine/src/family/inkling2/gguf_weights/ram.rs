@@ -158,10 +158,15 @@ impl RamExperts {
         cuda: &GgufCuda,
         spec: &TextSpec,
         eps: f32,
-        limit: u64,
+        requested_limit: Option<u64>,
         host_reserve: u64,
     ) -> Result<(Option<Self>, bool), EngError> {
+        let limit = RamTierBudget::resolve_requested_limit(requested_limit);
         if limit == 0 {
+            return Ok((None, true));
+        }
+        let stacks = cold_stacks(weights, cuda, spec)?;
+        if stacks.is_empty() {
             return Ok((None, true));
         }
         let admission = match HostFacts::read("Inkling expert RAM", "Inkling") {
@@ -172,7 +177,6 @@ impl RamExperts {
             }
         };
         let estimator = cuda.resolved_cost_estimator();
-        let stacks = cold_stacks(weights, cuda, spec)?;
         let stack_bytes: Vec<u64> = stacks.iter().map(Stack::bytes).collect();
         let total: u64 = stack_bytes.iter().sum();
         let hidden = spec.hidden_size as usize;

@@ -776,7 +776,7 @@ impl GgufTextWeights {
             cuda.enable_cache(layout, spec, budget)?;
         }
         (self.ram, self.cold_nvme_backing) =
-            ram::RamExperts::plan(self, &cuda, spec, eps, ram_limit.unwrap_or(0), host_reserve)?;
+            ram::RamExperts::plan(self, &cuda, spec, eps, ram_limit, host_reserve)?;
         self.cuda = Some(cuda);
         Ok(())
     }
