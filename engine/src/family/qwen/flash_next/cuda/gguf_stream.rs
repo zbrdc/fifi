@@ -21,8 +21,15 @@ use super::super::load::gguf::{
 };
 use crate::{
     EngError,
-    expert_tier::{LayerBlockTable, copy_coalesced_pinned_slots},
-    family::expert_bank::{layer_stream::Home, pinned_region::PinnedMissStager, policy::LayerLru},
+    expert_tier::{
+        LayerBlockTable, LayerOccupancySnapshot, copy_coalesced_pinned_slots,
+        sum_occupancy_snapshots,
+    },
+    family::expert_bank::{
+        layer_stream::Home,
+        pinned_region::{PinnedMissStager, open_local_shard},
+        policy::LayerLru,
+    },
     kernels::cuda::{
         CudaContext, DeviceEvent, DeviceStream, NativeWeight, PinnedBuf,
         resident::matvec_q::QuantType,
@@ -147,7 +154,12 @@ impl ExpertCache {
                         }
                     }
                     _ => Source::File {
-                        file: open_shard(weights.paths(), stack.shard, &mut files)?,
+                        file: open_local_shard(
+                            "Flash-Next GGUF expert cache",
+                            weights.paths(),
+                            stack.shard,
+                            &mut files,
+                        )?,
                         offset: slice.file_range.start,
                     },
                 };
@@ -327,9 +339,16 @@ impl ExpertCache {
             .collect()
     }
 
-    /// What the cache has done so far.
     pub(in crate::family::qwen::flash_next) fn totals(&self) -> StreamTotals {
         self.totals
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::qwen::flash_next) fn occupancy_summary(&self) -> LayerOccupancySnapshot {
+        sum_occupancy_snapshots(self.layers.iter().map(|c| &c.table))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::family::qwen::flash_next) fn pinned_host_bytes(&self) -> u64 {
+        self.stager.pinned_host_bytes_with(&self.store)
     }
 }
 
@@ -340,27 +359,6 @@ impl Drop for ExpertCache {
         let _ = self.copy.synchronize();
         let _ = self.stager.finish();
     }
-}
-
-/// The shard's file, opened once through the local-storage guard.
-fn open_shard(
-    paths: &[std::path::PathBuf],
-    shard: usize,
-    files: &mut [Option<Arc<File>>],
-) -> Result<Arc<File>, EngError> {
-    if let Some(Some(open)) = files.get(shard) {
-        return Ok(Arc::clone(open));
-    }
-    let path = paths
-        .get(shard)
-        .ok_or_else(|| refuse(format!("shard {shard} is not open")))?;
-    crate::storage_guard::require_local(path, "expert stacks")?;
-    let file = Arc::new(
-        File::open(path)
-            .map_err(|error| refuse(format!("cannot open {}: {error}", path.display())))?,
-    );
-    files[shard] = Some(Arc::clone(&file));
-    Ok(file)
 }
 
 #[cfg(test)]

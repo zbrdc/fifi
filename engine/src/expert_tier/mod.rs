@@ -55,7 +55,8 @@ pub use residency::{
     BlockBacking, BlockDescriptor, BlockGranularity, BlockReaderKind, BlockSlotState,
     CoalesceSummary, CoalescedTransfer, Coverage, LayerBlockMode, LayerBlockTable,
     LayerOccupancySnapshot, LogicalBlockId, LogicalBlockKind, Placement, Residency, TransferSpan,
-    plan_coalesced_slot_copies, plan_coalesced_transfers,
+    plan_coalesced_slot_copies, plan_coalesced_transfers, sum_indexed_occupancy_snapshots,
+    sum_occupancy_snapshots,
 };
 pub use stream::StreamBankPlan;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

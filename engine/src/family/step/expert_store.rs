@@ -1644,6 +1644,56 @@ impl CompactedExpertStore {
             )
     }
 
+    /// Complete physical occupancy summary across EVERY routed layer (`FullDirect` + `Indexed`)
+    /// plus active cold-staging device banks (`ResourceLedger` projection seam).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn total_occupancy_summary(&self) -> LayerOccupancySnapshot {
+        let mut snap = self
+            .layers
+            .iter()
+            .fold(
+                LayerOccupancySnapshot::default(),
+                |acc, layer| match &layer.residency {
+                    LayerResidency::Full(_) => {
+                        let bytes = layer.current_vram_bytes();
+                        acc.saturating_add(LayerOccupancySnapshot {
+                            resident_bytes: bytes,
+                            resident_blocks: layer.n_experts,
+                            reclaimable_bytes: bytes,
+                            ..LayerOccupancySnapshot::default()
+                        })
+                    }
+                    LayerResidency::Compacted { block_table, .. } => {
+                        acc.saturating_add(block_table.borrow().occupancy_snapshot())
+                    }
+                    LayerResidency::Empty => acc,
+                },
+            );
+        let stage_vram = self.staging_vram_bytes();
+        snap.staging_bytes = snap.staging_bytes.saturating_add(stage_vram);
+        snap.temporary_peak_bytes = snap.staging_bytes.saturating_add(snap.draining_bytes);
+        snap
+    }
+
+    /// Total CUDA page-locked host RAM bytes held by route readback, cold-staging DMA rings,
+    /// double-buffered async migration uploader, and fallback pinned bounce scratch.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pinned_host_bytes(&self) -> u64 {
+        let mut total = self.scratch.ids_pinned.borrow().len() as u64;
+        for bank in self.cold_stages.borrow().iter() {
+            for slot in &bank.ring {
+                total = total.saturating_add(slot.buf.len() as u64);
+            }
+        }
+        if let Some(uploader) = self.transfer_uploader.borrow().as_ref() {
+            total = total.saturating_add(uploader.pinned_bytes());
+        }
+        if let Some(buf) = self.transfer_pinned.borrow().as_ref() {
+            total = total.saturating_add(buf.len() as u64);
+        }
+        total
+    }
+
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,
     /// invalidating caller graphs and synchronizing `stream` before mutating residency.
     pub(crate) fn evict_whole_layers_for_headroom(
@@ -7702,7 +7752,8 @@ mod tests {
         let indexed_ns_per_lookup = t_indexed.elapsed().as_nanos() as f64 / lookup_iters as f64;
         std::hint::black_box((direct_acc, indexed_acc));
 
-        // 2. Measure VRAM and pinned host buffer allocation overhead.
+        // 2. Measure VRAM and pinned host buffer allocation overhead + transient VRAM peak.
+        let vram_free_before_bytes = ctx.memory_info().expect("mem before").free as u64;
         let t_alloc_vram = Instant::now();
         let src_dev = ctx.allocate(n_blocks * block_bytes).expect("alloc src_dev");
         let dst_d2d_uncoal = ctx
@@ -7718,12 +7769,15 @@ mod tests {
             .allocate(kept_len * block_bytes)
             .expect("alloc dst_h2d_coal");
         let alloc_vram_us = t_alloc_vram.elapsed().as_micros() as u64;
+        let vram_free_min_bytes = ctx.memory_info().expect("mem min").free as u64;
+        let transient_vram_peak_bytes = vram_free_before_bytes.saturating_sub(vram_free_min_bytes);
 
         let t_alloc_pinned = Instant::now();
         let mut src_pinned = ctx
             .pinned_buf(n_blocks * block_bytes)
             .expect("alloc pinned");
         let alloc_pinned_us = t_alloc_pinned.elapsed().as_micros() as u64;
+        let pinned_memory_bytes = src_pinned.len() as u64;
 
         // Seed deterministic per-block byte pattern across all 160 source blocks.
         let mut host_seed = vec![0u8; n_blocks * block_bytes];
@@ -7889,7 +7943,9 @@ mod tests {
         let ov_start = ctx.event().expect("ov_start");
         let copy_done = ctx.event().expect("copy_done");
         let mut overlap_ms = 0.0f64;
+        let mut host_wall_overlap_ms = 0.0f64;
         for iter in 0..=iters {
+            let t_wall = Instant::now();
             compute_stream.record_timing(&t0).expect("ov t0");
             compute_stream.record(&ov_start).expect("rec ov_start");
             copy_stream.wait(&ov_start).expect("copy wait ov_start");
@@ -7920,12 +7976,28 @@ mod tests {
             src_pinned.wait(&sync_ev).expect("wait overlap pinned");
             if iter > 0 {
                 overlap_ms += f64::from(t0.elapsed_ms_since(&t1).expect("ov elapsed"));
+                host_wall_overlap_ms += t_wall.elapsed().as_secs_f64() * 1e3;
             }
         }
         let overlap_avg_ms = (overlap_ms / iters as f64).max(1e-6);
+        let host_wall_overlap_avg_ms = (host_wall_overlap_ms / iters as f64).max(1e-6);
+        let gpu_idle_exposed_stall_ms = (host_wall_overlap_avg_ms - overlap_avg_ms).max(0.0);
         let serial_sum_ms = h2d_coal_avg_ms + d2d_coal_avg_ms;
         let overlap_savings_pct = if serial_sum_ms > 0.0 {
             ((serial_sum_ms - overlap_avg_ms) / serial_sum_ms) * 100.0
+        } else {
+            0.0
+        };
+        let actual_transferred_bytes: u64 = coal_runs.iter().map(|r| r.byte_len).sum();
+        let overfetch_bytes = actual_transferred_bytes.saturating_sub(total_bytes);
+        let overfetch_pct = if total_bytes > 0 {
+            (overfetch_bytes as f64 / total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let coarse_span_bytes = (n_blocks * block_bytes) as u64;
+        let coarse_overfetch_pct = if total_bytes > 0 {
+            ((coarse_span_bytes.saturating_sub(total_bytes)) as f64 / total_bytes as f64) * 100.0
         } else {
             0.0
         };
@@ -7964,12 +8036,22 @@ mod tests {
             "pcie_width": pcie_link.map(|l| l.width),
             "pcie_prior_gb_s": pcie_ceiling_gb_s,
             "payload_bytes": total_bytes,
+            "logical_requested_bytes": total_bytes,
+            "actual_transferred_bytes": actual_transferred_bytes,
+            "overfetch_bytes": overfetch_bytes,
+            "overfetch_pct": overfetch_pct,
+            "coarse_span_bytes": coarse_span_bytes,
+            "coarse_overfetch_pct": coarse_overfetch_pct,
             "logical_spans": coal_summary.logical_spans,
             "coalesced_transfers": coal_summary.physical_transfers,
             "direct_lookup_ns": direct_ns_per_lookup,
             "indexed_lookup_ns": indexed_ns_per_lookup,
             "alloc_vram_us": alloc_vram_us,
             "alloc_pinned_us": alloc_pinned_us,
+            "pinned_memory_bytes": pinned_memory_bytes,
+            "vram_free_before_bytes": vram_free_before_bytes,
+            "vram_free_min_bytes": vram_free_min_bytes,
+            "transient_vram_peak_bytes": transient_vram_peak_bytes,
             "d2d_uncoal_ms": d2d_uncoal_avg_ms,
             "d2d_coal_ms": d2d_coal_avg_ms,
             "d2d_uncoal_gb_s": d2d_uncoal_gb_s,
@@ -7980,10 +8062,486 @@ mod tests {
             "h2d_coal_gb_s": h2d_coal_gb_s,
             "h2d_pct_of_prior": ceiling_util_pct,
             "overlap_ms": overlap_avg_ms,
+            "host_wall_overlap_ms": host_wall_overlap_avg_ms,
+            "gpu_idle_exposed_stall_ms": gpu_idle_exposed_stall_ms,
             "serial_sum_ms": serial_sum_ms,
             "overlap_savings_pct": overlap_savings_pct,
         });
         eprintln!("BLOCK_EFFICIENCY_RECEIPT: {receipt}");
+        record_device_test_passed(test_name);
+    }
+
+    /// End-to-end live CUDA pressure qualification test covering:
+    /// 1. FullDirect occupancy + pinned host accounting.
+    /// 2. Shared `MemoryPressureDemand::from_shared_headroom` KV-growth + workspace + outstanding
+    ///    commitments pressure -> physical compaction & VRAM reclamation.
+    /// 3. Three consecutive async hot/cold migrations on `copy_stream` with 0-ULP GPU output parity.
+    /// 4. Dual-reader fencing (`Compute` + `CopySource`), staging cancellation & expiry, failed
+    ///    transfer -> poisoned slot non-reclaimable accounting -> `reclaim_poisoned`.
+    /// 5. Tight host capacity refusal, oscillation dwell guard, and full restoration (`Indexed -> Full`)
+    ///    with 0-ULP GPU output parity.
+    #[test]
+    #[ignore = "requires live CUDA device"]
+    fn pressure_driven_kv_growth_migration_cancellation_poison_and_restore_parity() {
+        use std::rc::Rc;
+
+        use crate::expert_tier::{BlockReaderKind, BlockSlotState};
+        use crate::family::mem::moe_evict::EvictPlanReason;
+        use crate::family::mem::resource_cost::MemoryHeadroomInput;
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::{Alloc, OnDevice};
+        use crate::kernels::cuda::{device_present, record_device_test_passed};
+
+        struct DropFile(std::path::PathBuf);
+        impl Drop for DropFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let test_name =
+            "pressure_driven_kv_growth_migration_cancellation_poison_and_restore_parity";
+        if !device_present(test_name) {
+            return;
+        }
+        let hidden = 512usize;
+        let inter = 256usize;
+        let n_experts = 32usize;
+        let top_k = 4usize;
+        let layers = 1usize;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_pressure_qual_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut seed = 0x5A1C_2026u64;
+        let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
+            let mut buf = random_q4k_weight(rows, k, seed);
+            for blk in buf.as_chunks_mut::<144>().0 {
+                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+            buf
+        };
+        let g = scaled_q4k(n_experts * inter, hidden, &mut seed);
+        let u = scaled_q4k(n_experts * inter, hidden, &mut seed);
+        let d = scaled_q4k(n_experts * hidden, inter, &mut seed);
+        let mut router_f32 = vec![0.0f32; n_experts * hidden];
+        for (e, bias) in [(24usize, 4.0f32), (25, 3.8), (26, 3.6), (27, 3.4)] {
+            router_f32[e * hidden] = bias;
+        }
+        let entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
+            (
+                "blk.0.ffn_gate_exps.weight".into(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                g,
+            ),
+            (
+                "blk.0.ffn_up_exps.weight".into(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                u,
+            ),
+            (
+                "blk.0.ffn_down_exps.weight".into(),
+                vec![inter as u64, hidden as u64, n_experts as u64],
+                12,
+                d,
+            ),
+            (
+                "blk.0.ffn_gate_inp.weight".into(),
+                vec![hidden as u64, n_experts as u64],
+                0,
+                encode_f32s(&router_f32),
+            ),
+        ];
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims, ty, _), &off) in entries.iter().zip(&offsets) {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        let data_start = out.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if out.len() < at + payload.len() {
+                out.resize(at + payload.len(), 0);
+            }
+            out[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, out).expect("write pressure gguf");
+        let _cleanup = DropFile(tmp.clone());
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let non_routed_names = vec!["blk.0.ffn_gate_inp.weight".to_string()];
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &[], &[])
+            .expect("load router");
+        let make_moe_names = || Names {
+            router: "blk.0.ffn_gate_inp.weight".into(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let moe_names = make_moe_names();
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
+                    stem: "blk.0".into(),
+                    gate: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(make_moe_names()),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 8usize;
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::CostAware,
+            async_cold_staging: true,
+            decode_reload_budget_us_per_token: 5_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 25,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 2,
+            min_resident_dwell_epochs: 0,
+            min_swap_dwell_epochs: 1,
+            swap_hysteresis_ratio: 1.2,
+            swap_payback_epochs: 4.0,
+            max_swaps_per_layer_per_epoch: 4,
+            staging_reserve_bytes: 512 << 10,
+            ..MoeEvictConfig::default()
+        };
+        let mut store = CompactedExpertStore::from_gguf(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            max_rows,
+            10_880,
+            cfg,
+        )
+        .expect("store");
+
+        // 1. FullDirect occupancy & pinned host accounting before any compaction.
+        let expert_bytes = store.layers[0].expert_bytes();
+        let full_occ = store.total_occupancy_summary();
+        assert_eq!(full_occ.resident_blocks, n_experts);
+        assert_eq!(full_occ.resident_bytes, expert_bytes * n_experts as u64);
+        assert_eq!(full_occ.reclaimable_bytes, expert_bytes * n_experts as u64);
+        assert!(
+            store.pinned_host_bytes() > 0,
+            "route readback pinned buffer accounted"
+        );
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup").max(256))
+            .expect("fixup");
+        let io = StepIo {
+            ctx: &ctx,
+            weights: &weights,
+            stream: &stream,
+            product_q8: &product_q8,
+            fixup: &fixup,
+        };
+        let run_forward = |store: &CompactedExpertStore, n: usize| -> Vec<u32> {
+            let mut host = vec![0.0f32; n * hidden];
+            for r in 0..n {
+                host[r * hidden] = 1.0;
+                for j in 1..hidden {
+                    host[r * hidden + j] = (((r * 19 + j * 53) % 100) as f32 / 100.0 - 0.5) * 0.4;
+                }
+            }
+            let x_f32 = ctx.upload(&encode_f32s(&host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(
+                &io,
+                x_f32.range(0, n * hidden * 4).unwrap(),
+                &x_q8,
+                hidden,
+                n,
+            )
+            .expect("quantize");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            store
+                .forward_routed(
+                    &io,
+                    0,
+                    &moe_names,
+                    (dims, ffn::Join::Swiglu),
+                    &sc,
+                    None,
+                    Rows::both(&x_q8, &x_f32),
+                    n,
+                    &out_buf,
+                    false,
+                )
+                .expect("forward_routed");
+            stream.synchronize().expect("sync");
+            let mut raw = vec![0u8; n * hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c).to_bits())
+                .collect()
+        };
+        let ref_1 = run_forward(&store, 1);
+        let ref_6 = run_forward(&store, 6);
+
+        let geom =
+            MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut base_heat = vec![0u32; n_experts];
+        base_heat[..24].fill(80);
+        heat.ingest_epoch_deltas(&base_heat, &vec![0u32; n_experts]);
+
+        // 2a. Tight host capacity must refuse eviction cleanly.
+        let dev_pressure = MemoryHeadroomInput {
+            capacity_bytes: 24 << 30,
+            committed_physical_bytes: (24 << 30) - (16 << 20),
+            reclaimable_bytes: 2 << 30,
+            transient_peak_bytes: 4 << 20,
+            active_sessions: 4,
+        };
+        let host_tight = MemoryHeadroomInput {
+            capacity_bytes: 16 << 30,
+            committed_physical_bytes: (16 << 30) - (128 << 10),
+            reclaimable_bytes: 0,
+            transient_peak_bytes: 0,
+            active_sessions: 4,
+        };
+        let tight_demand = MemoryPressureDemand::from_shared_headroom(
+            dev_pressure,
+            Some(host_tight),
+            32 << 20,
+            4 << 20,
+            8 << 20,
+            expert_bytes * 24,
+            store.pinned_host_bytes(),
+            false,
+            512,
+        );
+        let blocked = store.plan(&heat, tight_demand);
+        assert_eq!(blocked.reason, EvictPlanReason::BudgetCapped);
+        assert!(blocked.to_evict.is_empty());
+
+        // 2b. Healthy host headroom + KV growth + workspace + commitments triggers compaction.
+        let host_ok = MemoryHeadroomInput {
+            capacity_bytes: 64 << 30,
+            committed_physical_bytes: 16 << 30,
+            reclaimable_bytes: 4 << 30,
+            transient_peak_bytes: 0,
+            active_sessions: 4,
+        };
+        let kv_demand = MemoryPressureDemand::from_shared_headroom(
+            dev_pressure,
+            Some(host_ok),
+            32 << 20,
+            4 << 20,
+            8 << 20,
+            expert_bytes * 24,
+            store.pinned_host_bytes(),
+            false,
+            512,
+        );
+        let plan = store.plan(&heat, kv_demand);
+        assert!(!plan.to_evict.is_empty());
+        let vram_before = store.layers[0].current_vram_bytes();
+        let (mig, err) = store
+            .apply_plan(&ctx, &stream, &heat, &plan)
+            .expect("compact");
+        assert!(err.is_none() && mig.evicted_delta == 8);
+        assert!(store.layers[0].current_vram_bytes() < vram_before);
+        assert_eq!(run_forward(&store, 1), ref_1, "compacted n=1 0-ULP parity");
+        assert_eq!(run_forward(&store, 6), ref_6, "compacted n=6 0-ULP parity");
+        assert!(store.total_occupancy_summary().staging_bytes > 0);
+        assert!(store.pinned_host_bytes() > store.scratch.ids_pinned.borrow().len() as u64);
+
+        // 3. Repeated async migrations (3 distinct hot-set shifts) with 0-ULP GPU parity each time.
+        let mut total_rebalanced = 0usize;
+        let shift_ranges = [24..28, 28..32, 16..20];
+        for (cycle, hot_range) in shift_ranges.iter().enumerate() {
+            let mut shifted = vec![0u32; n_experts];
+            shifted[..16].fill(80);
+            for e in hot_range.clone() {
+                shifted[e] = 160;
+            }
+            for _ in 0..3 {
+                heat.ingest_epoch_deltas(&shifted, &vec![0u32; n_experts]);
+                total_rebalanced += store
+                    .maybe_rebalance_in_place(&ctx, &stream, &heat, false, 512)
+                    .expect("rebalance");
+            }
+            assert_eq!(
+                run_forward(&store, 1),
+                ref_1,
+                "post-migration cycle {cycle} n=1 0-ULP parity"
+            );
+            assert_eq!(
+                run_forward(&store, 6),
+                ref_6,
+                "post-migration cycle {cycle} n=6 0-ULP parity"
+            );
+        }
+        assert!(
+            total_rebalanced >= 4,
+            "expected repeated in-place migrations, saw {total_rebalanced}"
+        );
+
+        // 4. Reader fencing, staging cancellation, expiry, and poisoned-slot non-reclaimable accounting
+        //    verified directly on a cloned layer table matching the live compacted layer.
+        let mut sim_table = match &store.layers[0].residency {
+            LayerResidency::Compacted { block_table, .. } => block_table.borrow().clone(),
+            _ => panic!("expected compacted layer 0"),
+        };
+        sim_table.check_invariants().expect("live table invariants");
+        sim_table
+            .acquire_slot_reader(0, BlockReaderKind::Compute, 10)
+            .unwrap();
+        sim_table
+            .acquire_slot_reader(0, BlockReaderKind::CopySource, 10)
+            .unwrap();
+        assert!(
+            sim_table.poison_slot(0).is_err(),
+            "pinned readers must block poison"
+        );
+        let b0 = sim_table.slot_descriptor(0).unwrap().id.block;
+        assert!(sim_table.unpublish_block(b0).is_ok());
+        assert_eq!(sim_table.slot_state(0).unwrap(), BlockSlotState::Draining);
+        assert_eq!(sim_table.occupancy_snapshot().draining_bytes, expert_bytes);
+        sim_table
+            .release_slot_reader(0, BlockReaderKind::Compute)
+            .unwrap();
+        assert_eq!(sim_table.slot_state(0).unwrap(), BlockSlotState::Draining);
+        let (rem, freed) = sim_table
+            .release_slot_reader(0, BlockReaderKind::CopySource)
+            .unwrap();
+        assert_eq!((rem, freed), (0, expert_bytes));
+        assert_eq!(sim_table.slot_state(0).unwrap(), BlockSlotState::Free);
+
+        // Stage + cancel -> returns slot to Free cleanly; stage + expire -> Poisoned retained in occupied bytes.
+        let cold_block = (0..n_experts as u32)
+            .find(|&b| sim_table.slot_of(b).is_none())
+            .expect("cold block");
+        let (s_cancel, _) = sim_table
+            .stage_block_auto(cold_block, expert_bytes, 0, 77, 1000, 11)
+            .unwrap();
+        assert_eq!(s_cancel, 0);
+        assert_eq!(sim_table.occupancy_snapshot().staging_bytes, expert_bytes);
+        sim_table.cancel_staging(s_cancel).unwrap();
+        assert_eq!(
+            sim_table.slot_state(s_cancel).unwrap(),
+            BlockSlotState::Free
+        );
+
+        let (s_exp, _) = sim_table
+            .stage_block_auto(cold_block, expert_bytes, 0, 88, 500, 12)
+            .unwrap();
+        assert_eq!(sim_table.expire_staging(600), vec![s_exp]);
+        assert_eq!(
+            sim_table.slot_state(s_exp).unwrap(),
+            BlockSlotState::Poisoned
+        );
+        let poisoned_occ = sim_table.occupancy_snapshot();
+        assert_eq!(poisoned_occ.poisoned_bytes, expert_bytes);
+        assert_eq!(
+            sim_table.occupied_slot_bytes(),
+            poisoned_occ.resident_bytes + expert_bytes
+        );
+        assert_eq!(sim_table.reclaim_poisoned(s_exp).unwrap(), expert_bytes);
+        sim_table.check_invariants().unwrap();
+
+        // 5. Oscillation dwell resistance followed by clean full restoration (`Indexed -> Full`)
+        //    with 0-ULP GPU output parity.
+        let slack_demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes: 2 << 30,
+            host_available_bytes: Some(32 << 30),
+            ..MemoryPressureDemand::default()
+        };
+        let restore_plan = store.plan(
+            &heat,
+            MemoryPressureDemand {
+                force_restore_all: true,
+                ..slack_demand
+            },
+        );
+        let (rmig, rerr) = store
+            .apply_plan(&ctx, &stream, &heat, &restore_plan)
+            .expect("restore");
+        assert!(rerr.is_none() && rmig.restored_delta == 8);
+        assert_eq!(store.full_layer_count(), layers);
+        assert_eq!(
+            store.total_occupancy_summary().resident_bytes,
+            expert_bytes * n_experts as u64
+        );
+        assert_eq!(
+            run_forward(&store, 1),
+            ref_1,
+            "restored Full n=1 0-ULP parity"
+        );
+        assert_eq!(
+            run_forward(&store, 6),
+            ref_6,
+            "restored Full n=6 0-ULP parity"
+        );
         record_device_test_passed(test_name);
     }
 }

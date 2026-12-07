@@ -8,7 +8,10 @@
 //! plain ids and time arrives as a parameter. Driven by `TieredHost`.
 
 use super::TieredConfig;
-use crate::expert_tier::{BlockReaderKind, BlockSlotState, LayerBlockTable, LogicalBlockKind};
+use crate::expert_tier::{
+    BlockReaderKind, BlockSlotState, LayerBlockTable, LayerOccupancySnapshot, LogicalBlockKind,
+    sum_occupancy_snapshots,
+};
 
 /// The id of one asynchronous fill event; the caller assigns them (a device
 /// stream id or a plain counter) and completes them in `event_complete`.
@@ -107,12 +110,19 @@ pub enum ResidencyError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidencyTable {
     cfg: TieredConfig,
+    expert_bytes: u64,
     tables: Vec<LayerBlockTable>,
 }
 
 impl ResidencyTable {
     /// `cfg` should have passed `check`.
     pub fn new(cfg: &TieredConfig) -> Self {
+        Self::new_with_expert_bytes(cfg, 0)
+    }
+
+    /// Constructs a residency ledger carrying real `expert_bytes` per staged/published slot for
+    /// authoritative [`LayerOccupancySnapshot`] accounting.
+    pub fn new_with_expert_bytes(cfg: &TieredConfig, expert_bytes: u64) -> Self {
         let tables = (0..cfg.layers)
             .map(|layer| {
                 LayerBlockTable::new_indexed(
@@ -126,8 +136,15 @@ impl ResidencyTable {
             .collect();
         Self {
             cfg: cfg.clone(),
+            expert_bytes,
             tables,
         }
+    }
+
+    /// Aggregate occupancy snapshot across all layer banks (resident, staging, draining, poisoned,
+    /// pinned live, reclaimable, and transient peak bytes).
+    pub fn occupancy_summary(&self) -> LayerOccupancySnapshot {
+        sum_occupancy_snapshots(&self.tables)
     }
 
     /// Takes the lowest Free slot of `layer` for `expert` and starts a fill under
@@ -153,7 +170,14 @@ impl ResidencyTable {
             return Err(ResidencyError::NoFreeSlot { layer });
         }
         let (slot, _) = table
-            .stage_block_auto(u32::from(expert), 0, 0, event, deadline_ns, 0)
+            .stage_block_auto(
+                u32::from(expert),
+                self.expert_bytes,
+                0,
+                event,
+                deadline_ns,
+                0,
+            )
             .map_err(|_| ResidencyError::NoFreeSlot { layer })?;
         Ok(slot)
     }
@@ -526,5 +550,58 @@ mod tests {
             }
             table.check_partition().unwrap();
         }
+    }
+
+    #[test]
+    fn occupancy_summary_tracks_real_expert_bytes_across_lifecycle() {
+        let cfg = TieredConfig {
+            layers: 2,
+            experts: 8,
+            top_k: 2,
+            bank_slots_per_layer: 3,
+            mode: super::super::PolicyMode::Lru,
+            swaps_per_token: 1.0,
+            decay: 0.99,
+        };
+        let expert_bytes = 1_769_472u64;
+        let mut table = ResidencyTable::new_with_expert_bytes(&cfg, expert_bytes);
+        assert_eq!(table.occupancy_summary(), LayerOccupancySnapshot::default());
+
+        let s0 = table.begin_fill(0, 2, 10, 100).unwrap();
+        let s1 = table.begin_fill(1, 5, 11, 50).unwrap();
+        let stag = table.occupancy_summary();
+        assert_eq!(stag.staging_blocks, 2);
+        assert_eq!(stag.staging_bytes, 2 * expert_bytes);
+        assert_eq!(stag.temporary_peak_bytes, 2 * expert_bytes);
+
+        table.event_complete(10).unwrap();
+        let published = table.publish_ready();
+        assert_eq!(published.len(), 1);
+        let pub_snap = table.occupancy_summary();
+        assert_eq!(pub_snap.resident_bytes, expert_bytes);
+        assert_eq!(pub_snap.reclaimable_bytes, expert_bytes);
+        assert_eq!(pub_snap.staging_bytes, expert_bytes);
+
+        table.acquire(0, s0, ReaderKind::CpuJob).unwrap();
+        let pinned = table.occupancy_summary();
+        assert_eq!(pinned.pinned_live_bytes, expert_bytes);
+        assert_eq!(pinned.reclaimable_bytes, 0);
+
+        table.unpublish(0, 2).unwrap();
+        let draining = table.occupancy_summary();
+        assert_eq!(draining.draining_bytes, expert_bytes);
+        assert_eq!(draining.pinned_live_bytes, expert_bytes);
+
+        let expired = table.expire(60);
+        assert_eq!(expired, vec![(1, s1)]);
+        let poisoned = table.occupancy_summary();
+        assert_eq!(poisoned.poisoned_bytes, expert_bytes);
+        assert_eq!(poisoned.staging_bytes, 0);
+
+        table.release(0, s0, ReaderKind::CpuJob).unwrap();
+        let after_drain = table.occupancy_summary();
+        assert_eq!(after_drain.draining_bytes, 0);
+        assert_eq!(after_drain.pinned_live_bytes, 0);
+        assert_eq!(after_drain.poisoned_bytes, expert_bytes);
     }
 }

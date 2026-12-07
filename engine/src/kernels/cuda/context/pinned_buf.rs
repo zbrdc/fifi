@@ -439,6 +439,13 @@ impl PinnedUploader {
         self.chunk_bytes
     }
 
+    /// Total CUDA page-locked host RAM bytes held by both staging buffers (`ResourceLedger`
+    /// software `pinned_bytes`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        (self.bufs[0].len() as u64).saturating_add(self.bufs[1].len() as u64)
+    }
+
     /// Streams `bytes` into `dst` starting at byte `offset` through the double-buffered pinned
     /// pipeline. Returns as soon as the final chunk is enqueued; call [`Self::finish`] before
     /// reading `dst` from another stream or the default stream.

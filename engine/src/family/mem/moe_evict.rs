@@ -25,7 +25,8 @@ use crate::EngError;
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::resource_cost::{
     ColdReloadRequest, ContentionState, CostShadowAuditor, ExpertReplacementRequest, HardwareClass,
-    PcieLinkState, ResourceCostEstimator, TransferChannel, cost_model_shadow_enabled_from_env,
+    MemoryHeadroomInput, PcieLinkState, ResourceCostEstimator, TransferChannel,
+    cost_model_shadow_enabled_from_env,
 };
 
 const ENV_EVICT_ENABLE: &str = "FIFI_MOE_EVICT";
@@ -332,14 +333,19 @@ pub(crate) struct MoeEvictCapability {
     pub(crate) discrete_cuda: bool,
     /// CUDA compute capability `(major, minor)`; automatic promotion requires Ampere+ (`sm_80+`).
     pub(crate) compute_capability: (u32, u32),
-    /// True when the loaded checkpoint carries routed MoE experts supported by adaptive residency.
+    /// True when the loaded checkpoint carries routed MoE experts supported by the shared
+    /// adaptive residency implementation.
     pub(crate) routed_moe_supported: bool,
+    /// True when this family has empirical live-serving and pressure-eviction qualification
+    /// evidence authorizing automatic default promotion (kept separate from implementation scope
+    /// so unqualified families stay safely opt-in without introducing family-specific policies).
+    pub(crate) family_qualified: bool,
     /// True when the startup VRAM envelope fits full-residency boot without forcing eviction or
     /// host spillover (so `CompactedExpertStore` boots in zero-overhead `FullDirect` mode and
     /// compacts only under live memory pressure).
     pub(crate) fits_full_residency_boot: bool,
     /// True when an incompatible execution path or explicit host-spillover override is active
-    /// (e.g. `dflash2` or explicit `FIFI_HOST_EXPERT_BYTES > 0`).
+    /// (e.g. `dflash2`, explicit `FIFI_HOST_EXPERT_BYTES > 0`, or non-GPU `FIFI_MOE_HEAT_TELEMETRY`).
     pub(crate) incompatible_path: bool,
 }
 
@@ -350,6 +356,7 @@ impl MoeEvictCapability {
         self.discrete_cuda
             && self.compute_capability.0 >= 8
             && self.routed_moe_supported
+            && self.family_qualified
             && self.fits_full_residency_boot
             && !self.incompatible_path
     }
@@ -360,6 +367,7 @@ impl MoeEvictCapability {
         self.discrete_cuda
             && self.compute_capability.0 >= 8
             && self.routed_moe_supported
+            && self.family_qualified
             && !self.incompatible_path
     }
 }
@@ -542,6 +550,7 @@ impl MoeEvictConfig {
         self,
         ctx: &crate::kernels::cuda::CudaContext,
         routed_moe_supported: bool,
+        family_qualified: bool,
         fits_full_residency_boot: bool,
         incompatible_path: bool,
     ) -> Result<Self, EngError> {
@@ -551,6 +560,7 @@ impl MoeEvictConfig {
             discrete_cuda,
             compute_capability,
             routed_moe_supported,
+            family_qualified,
             fits_full_residency_boot,
             incompatible_path,
         }))
@@ -562,6 +572,7 @@ impl MoeEvictConfig {
         self,
         ctx: &crate::kernels::cuda::CudaContext,
         routed_moe_supported: bool,
+        family_qualified: bool,
         incompatible_path: bool,
     ) -> Result<Self, EngError> {
         let discrete_cuda = !ctx.is_integrated()?;
@@ -570,6 +581,7 @@ impl MoeEvictConfig {
             discrete_cuda,
             compute_capability,
             routed_moe_supported,
+            family_qualified,
             fits_full_residency_boot: true,
             incompatible_path,
         }))
@@ -910,6 +922,83 @@ pub(crate) struct MemoryPressureDemand {
     pub(crate) allow_cold_boot: bool,
     /// Emergency / rollback trigger: restore every evicted expert immediately.
     pub(crate) force_restore_all: bool,
+    /// Optional structured telemetry: KV pool growth bytes contributing to this pressure evaluation.
+    pub(crate) kv_growth_bytes: u64,
+    /// Optional structured telemetry: execution workspace peak bytes required alongside KV growth.
+    pub(crate) workspace_peak_bytes: u64,
+    /// Optional structured telemetry: outstanding committed/reserved bytes (e.g. `ResourceLedger`
+    /// `outstanding_credits` + peer `HostLedger` promises) subtracted before measuring usable slack.
+    pub(crate) outstanding_commitment_bytes: u64,
+    /// Optional structured telemetry: transient source+destination overlap bytes needed during
+    /// safe non-destructive migration (`fast_d2d` replacement bank alongside source bank).
+    pub(crate) transient_migration_overlap_bytes: u64,
+    /// Optional host-RAM admission headroom (`HostFacts` / `ResourceLedger` `HostRam` domain).
+    /// When `Some(avail)` falls below `staging_reserve_bytes`, pressure eviction refuses new
+    /// evictions to prevent host OOM / blind NVMe thrashing unless `allow_cold_boot` is set.
+    pub(crate) host_available_bytes: Option<u64>,
+    /// Optional CUDA page-locked host bytes currently committed to expert/staging buffers.
+    pub(crate) host_pinned_bytes: u64,
+}
+
+impl MemoryPressureDemand {
+    /// Derives [`MemoryPressureDemand`] directly from shared [`MemoryHeadroomInput`] contracts
+    /// (device + optional host domain) without introducing a separate global pressure controller.
+    ///
+    /// Subtracts `dev.transient_peak_bytes` and `outstanding_commitment_bytes` from physical free
+    /// memory before computing `deficit_bytes` and `slack_bytes`, and includes KV growth,
+    /// workspace peak, and transient source/destination migration overlap in the demand envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_shared_headroom(
+        dev: MemoryHeadroomInput,
+        host: Option<MemoryHeadroomInput>,
+        kv_growth_bytes: u64,
+        workspace_peak_bytes: u64,
+        outstanding_commitment_bytes: u64,
+        transient_migration_overlap_bytes: u64,
+        host_pinned_bytes: u64,
+        prefill_active: bool,
+        prefill_chunk_tokens: usize,
+    ) -> Self {
+        let usable_free = dev
+            .free_physical_bytes()
+            .saturating_sub(dev.transient_peak_bytes)
+            .saturating_sub(outstanding_commitment_bytes);
+        let total_needed = kv_growth_bytes
+            .saturating_add(workspace_peak_bytes)
+            .saturating_add(transient_migration_overlap_bytes);
+        let deficit_bytes = total_needed.saturating_sub(usable_free);
+        let slack_bytes = if deficit_bytes == 0 {
+            usable_free.saturating_sub(total_needed)
+        } else {
+            0
+        };
+        let host_available_bytes = host.map(|h| {
+            h.available_with_reclaim_bytes()
+                .saturating_sub(h.transient_peak_bytes)
+        });
+        Self {
+            deficit_bytes,
+            slack_bytes,
+            prefill_active,
+            prefill_chunk_tokens,
+            allow_cold_boot: false,
+            force_restore_all: false,
+            kv_growth_bytes,
+            workspace_peak_bytes,
+            outstanding_commitment_bytes,
+            transient_migration_overlap_bytes,
+            host_available_bytes,
+            host_pinned_bytes,
+        }
+    }
+
+    /// True when host-RAM admission headroom is below `min_host_headroom_bytes`.
+    pub(crate) const fn has_tight_host_capacity(&self, min_host_headroom_bytes: u64) -> bool {
+        match self.host_available_bytes {
+            Some(avail) => avail < min_host_headroom_bytes,
+            None => false,
+        }
+    }
 }
 
 /// Reason attached to an [`EvictPlan`].
@@ -2060,6 +2149,23 @@ impl MoeEvictController {
         if epoch < self.cfg.min_epochs_before_evict && !demand.allow_cold_boot {
             return EvictPlan {
                 reason: EvictPlanReason::WarmupHold,
+                epoch,
+                to_evict: Vec::new(),
+                to_restore: Vec::new(),
+                gross_evict_bytes: 0,
+                restore_bytes: 0,
+                resulting_net_reclaimed_bytes: self.net_reclaimed_for(self.gross_evicted_bytes),
+                projected_decode_reload_us_per_tok: cur_dec_us,
+                projected_prefill_bytes_per_k_tok: cur_pre_bytes,
+            };
+        }
+        // When shared host-RAM admission telemetry reports headroom below the staging reserve,
+        // refuse additional pressure eviction (except explicit cold-boot startup fit) so we do
+        // not amplify cold NVMe thrashing or push host RAM toward OOM.
+        if !demand.allow_cold_boot && demand.has_tight_host_capacity(self.cfg.staging_reserve_bytes)
+        {
+            return EvictPlan {
+                reason: EvictPlanReason::BudgetCapped,
                 epoch,
                 to_evict: Vec::new(),
                 to_restore: Vec::new(),
@@ -5155,13 +5261,19 @@ mod tests {
             discrete_cuda: true,
             compute_capability: (8, 6),
             routed_moe_supported: true,
+            family_qualified: true,
             fits_full_residency_boot: true,
             incompatible_path: false,
+        };
+        let sm86_unqualified_family = MoeEvictCapability {
+            family_qualified: false,
+            ..sm86_fit
         };
         let sm89_small_vram = MoeEvictCapability {
             discrete_cuda: true,
             compute_capability: (8, 9),
             routed_moe_supported: true,
+            family_qualified: true,
             fits_full_residency_boot: false,
             incompatible_path: false,
         };
@@ -5169,6 +5281,7 @@ mod tests {
             discrete_cuda: false,
             compute_capability: (7, 2),
             routed_moe_supported: true,
+            family_qualified: true,
             fits_full_residency_boot: true,
             incompatible_path: false,
         };
@@ -5196,9 +5309,14 @@ mod tests {
             assert_eq!(resolved.policy_resolution_source(), "qualified-default");
         }
 
-        // 2. Small-VRAM partial-fit cards yield cleanly to host spillover (`enabled = false`);
-        //    unqualified integrated Xavier and incompatible `dflash2` stay disabled.
-        for cap in [sm89_small_vram, xavier_sm72, dflash2] {
+        // 2. Unqualified families (e.g. Raon-1, Inkling-2 before independent qualification),
+        //    small-VRAM partial-fit cards, integrated Xavier, and incompatible `dflash2` stay off.
+        for cap in [
+            sm86_unqualified_family,
+            sm89_small_vram,
+            xavier_sm72,
+            dflash2,
+        ] {
             let resolved = MoeEvictConfig::parse_env_full(
                 None, None, None, None, None, None, None, None, None, None,
             )
@@ -5207,6 +5325,24 @@ mod tests {
             assert!(!resolved.enabled);
             assert_eq!(resolved.policy, MoeEvictPolicy::Static);
         }
+        // Explicit `FIFI_MOE_EVICT=1` on an unqualified family stays conservative `Static` unless
+        // policy is also explicitly overridden.
+        let raon_explicit = MoeEvictConfig::parse_env_full(
+            Some("1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .resolve_with_capability(sm86_unqualified_family);
+        assert!(raon_explicit.enabled);
+        assert_eq!(raon_explicit.policy, MoeEvictPolicy::Static);
 
         // 3. Explicit rollback (`FIFI_MOE_EVICT=0`) overrides qualified discrete SM86+.
         let rolled_back = MoeEvictConfig::parse_env_full(
@@ -5297,5 +5433,148 @@ mod tests {
             let bad_utf8 = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
             assert!(parse_host_expert_spill_override(Some(bad_utf8)).is_err());
         }
+    }
+
+    #[test]
+    fn shared_headroom_demand_accounts_commitments_overlap_tight_host_and_oscillation() {
+        let dev = MemoryHeadroomInput {
+            capacity_bytes: 24 << 30,
+            committed_physical_bytes: 22 << 30,
+            reclaimable_bytes: 2 << 30,
+            transient_peak_bytes: 256 << 20,
+            active_sessions: 4,
+        };
+        let host_healthy = MemoryHeadroomInput {
+            capacity_bytes: 64 << 30,
+            committed_physical_bytes: 20 << 30,
+            reclaimable_bytes: 4 << 30,
+            transient_peak_bytes: 128 << 20,
+            active_sessions: 4,
+        };
+        // Free physical = 2 GiB; subtract 256 MiB transient + 512 MiB outstanding = 1280 MiB usable.
+        // Needed = 1024 MiB KV growth + 256 MiB workspace + 512 MiB migration overlap = 1792 MiB.
+        // Deficit must be 512 MiB and slack must be 0.
+        let demand = MemoryPressureDemand::from_shared_headroom(
+            dev,
+            Some(host_healthy),
+            1024 << 20,
+            256 << 20,
+            512 << 20,
+            512 << 20,
+            64 << 20,
+            true,
+            1024,
+        );
+        assert_eq!(demand.deficit_bytes, 512 << 20);
+        assert_eq!(demand.slack_bytes, 0);
+        assert_eq!(demand.kv_growth_bytes, 1024 << 20);
+        assert_eq!(demand.workspace_peak_bytes, 256 << 20);
+        assert_eq!(demand.outstanding_commitment_bytes, 512 << 20);
+        assert_eq!(demand.transient_migration_overlap_bytes, 512 << 20);
+        assert!(!demand.has_tight_host_capacity(64 << 20));
+
+        // When no KV growth is requested, outstanding commitments & workspace still cap slack so
+        // restoration never steals promised VRAM.
+        let slack_demand = MemoryPressureDemand::from_shared_headroom(
+            dev,
+            Some(host_healthy),
+            0,
+            256 << 20,
+            512 << 20,
+            0,
+            0,
+            false,
+            0,
+        );
+        assert_eq!(slack_demand.deficit_bytes, 0);
+        assert_eq!(slack_demand.slack_bytes, 1024 << 20);
+
+        // Tight host RAM (< staging_reserve_bytes) refuses new pressure eviction cleanly.
+        let host_tight = MemoryHeadroomInput {
+            capacity_bytes: 16 << 30,
+            committed_physical_bytes: (16 << 30) - (16 << 20),
+            reclaimable_bytes: 0,
+            transient_peak_bytes: 0,
+            active_sessions: 4,
+        };
+        let tight_demand = MemoryPressureDemand::from_shared_headroom(
+            dev,
+            Some(host_tight),
+            1024 << 20,
+            256 << 20,
+            512 << 20,
+            0,
+            64 << 20,
+            false,
+            512,
+        );
+        assert!(tight_demand.deficit_bytes > 0);
+        assert!(tight_demand.has_tight_host_capacity(64 << 20));
+
+        let geom = MoeHeatGeometry::with_default_granule(2, 8, 2, 1 << 20, 10_880);
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 3,
+            min_resident_dwell_epochs: 3,
+            max_evict_pct: 50,
+            max_evicted_layers_pct: 100,
+            staging_reserve_bytes: 64 << 20,
+            decode_reload_budget_us_per_token: 10_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl =
+            MoeEvictController::new(geom, cfg, vec![1 << 20; 2], HardwareClass::DiscreteCuda)
+                .unwrap();
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .unwrap();
+        let mut dec = vec![0u32; 16];
+        for l in 0..2 {
+            for e in 0..4 {
+                dec[l * 8 + e] = 50;
+            }
+        }
+        heat.ingest_epoch_deltas(&dec, &[0u32; 16]);
+
+        let blocked = ctrl.plan(&heat, tight_demand);
+        assert_eq!(blocked.reason, EvictPlanReason::BudgetCapped);
+        assert!(blocked.to_evict.is_empty());
+
+        // Under healthy host headroom, pressure evicts cold experts; immediate oscillation back
+        // to slack within `min_evict_dwell_epochs` is resisted (zero thrash).
+        let healthy_evict = MemoryPressureDemand {
+            deficit_bytes: 2 << 20,
+            host_available_bytes: Some(1 << 30),
+            ..MemoryPressureDemand::default()
+        };
+        let p_evict = ctrl.plan(&heat, healthy_evict);
+        assert!(!p_evict.to_evict.is_empty());
+        ctrl.commit_plan_with_heat(&p_evict, &heat, 512);
+
+        let osc_slack = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes: 1 << 30,
+            host_available_bytes: Some(1 << 30),
+            ..MemoryPressureDemand::default()
+        };
+        let p_hold = ctrl.plan(&heat, osc_slack);
+        assert!(
+            p_hold.to_restore.is_empty(),
+            "hysteresis dwell must resist immediate pressure oscillation"
+        );
+        // Once dwell epochs elapse, slack restores evicted experts cleanly.
+        for _ in 0..3 {
+            heat.ingest_epoch_deltas(&dec, &[0u32; 16]);
+        }
+        let p_restore = ctrl.plan(&heat, osc_slack);
+        assert!(!p_restore.to_restore.is_empty());
     }
 }

@@ -331,8 +331,9 @@ impl TieredHost {
             )));
         }
         let policy = ExpertPolicy::new(&cfg, None).map_err(HostError::Config)?;
+        let expert_bytes = locator.expert_bytes();
         Ok(Self {
-            table: ResidencyTable::new(&cfg),
+            table: ResidencyTable::new_with_expert_bytes(&cfg, expert_bytes),
             routes: vec![Vec::new(); cfg.layers],
             policy,
             cfg,

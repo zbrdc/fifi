@@ -155,6 +155,7 @@ fn load_card_step(
         let evict_cfg = evict_cfg.resolve_for_cuda_context(
             &ctx,
             true,
+            true,
             fits_boot,
             dflash2 || env_incompatible,
         )?;

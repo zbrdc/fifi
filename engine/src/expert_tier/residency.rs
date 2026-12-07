@@ -449,6 +449,7 @@ pub struct LayerBlockTable {
     layer: u32,
     mode: LayerBlockMode,
     granularity: Option<BlockGranularity>,
+    full_direct_bytes: u64,
     next_generation: u64,
 }
 
@@ -469,6 +470,7 @@ impl LayerBlockTable {
                 device_id,
             },
             granularity: None,
+            full_direct_bytes: 0,
             next_generation: 1,
         }
     }
@@ -490,6 +492,7 @@ impl LayerBlockTable {
                 slot_generations: vec![0; slot_capacity],
             },
             granularity: None,
+            full_direct_bytes: 0,
             next_generation: 1,
         }
     }
@@ -565,6 +568,17 @@ impl LayerBlockTable {
 
     pub fn set_granularity(&mut self, granularity: BlockGranularity) {
         self.granularity = Some(granularity);
+    }
+
+    /// Sets the exact physical device byte footprint for a `FullDirect` layer (used when mixed
+    /// quantization or uneven padding makes `block_count * logical_block_bytes` approximate).
+    pub const fn with_full_direct_bytes(mut self, bytes: u64) -> Self {
+        self.full_direct_bytes = bytes;
+        self
+    }
+
+    pub fn set_full_direct_bytes(&mut self, bytes: u64) {
+        self.full_direct_bytes = bytes;
     }
 
     pub const fn granularity(&self) -> Option<BlockGranularity> {
@@ -1481,9 +1495,28 @@ impl LayerBlockTable {
 
     /// Pure read-only occupancy summary breaking out resident, staging/ready, draining, poisoned,
     /// pinned-live, reclaimable, and transient peak bytes for authoritative accounting.
+    ///
+    /// For `FullDirect` layers, reports exact `full_direct_bytes` (or derives physical backing
+    /// bytes from `block_count * aligned_backing_bytes` when `granularity` is set).
     pub fn occupancy_snapshot(&self) -> LayerOccupancySnapshot {
         let LayerBlockMode::Indexed { slots, .. } = &self.mode else {
-            return LayerOccupancySnapshot::default();
+            let LayerBlockMode::FullDirect { block_count, .. } = self.mode else {
+                unreachable!()
+            };
+            let resident_bytes = if self.full_direct_bytes > 0 {
+                self.full_direct_bytes
+            } else {
+                self.granularity.map_or(0, |g| {
+                    u64::from(block_count)
+                        .saturating_mul(g.aligned_backing_bytes(g.logical_block_bytes))
+                })
+            };
+            return LayerOccupancySnapshot {
+                resident_bytes,
+                resident_blocks: block_count as usize,
+                reclaimable_bytes: resident_bytes,
+                ..LayerOccupancySnapshot::default()
+            };
         };
         let mut snap = LayerOccupancySnapshot::default();
         for desc in slots.iter().flatten() {
@@ -1745,6 +1778,29 @@ impl Residency {
     ) -> Result<(), EngError> {
         self.set_placement(id, experts, backing.to_placement())
     }
+}
+
+/// Sums occupancy snapshots across a collection of per-layer block tables (`FullDirect` + `Indexed`).
+pub fn sum_occupancy_snapshots<'a>(
+    tables: impl IntoIterator<Item = &'a LayerBlockTable>,
+) -> LayerOccupancySnapshot {
+    tables
+        .into_iter()
+        .fold(LayerOccupancySnapshot::default(), |acc, t| {
+            acc.saturating_add(t.occupancy_snapshot())
+        })
+}
+
+/// Sums occupancy snapshots across only `Indexed` (compacted/cached) layer block tables.
+pub fn sum_indexed_occupancy_snapshots<'a>(
+    tables: impl IntoIterator<Item = &'a LayerBlockTable>,
+) -> LayerOccupancySnapshot {
+    tables
+        .into_iter()
+        .filter(|t| !t.is_full_direct())
+        .fold(LayerOccupancySnapshot::default(), |acc, t| {
+            acc.saturating_add(t.occupancy_snapshot())
+        })
 }
 
 #[cfg(test)]
@@ -2128,5 +2184,36 @@ mod tests {
             occupied_before_poison - block_bytes
         );
         table.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn full_direct_occupancy_snapshot_accounts_exact_and_granularity_bytes() {
+        // 1. Granularity-derived FullDirect backing bytes (aligned to 256B).
+        let gran = BlockGranularity::new(1000, 256, 1 << 20, 256).unwrap();
+        let gran_table =
+            LayerBlockTable::new_full_direct([0; 8], LogicalBlockKind::RoutedExpert, 0, 16, 0)
+                .with_granularity(gran);
+        let snap_gran = gran_table.occupancy_snapshot();
+        assert_eq!(snap_gran.resident_blocks, 16);
+        assert_eq!(snap_gran.resident_bytes, 16 * 1024);
+        assert_eq!(snap_gran.reclaimable_bytes, 16 * 1024);
+        assert_eq!(gran_table.occupied_slot_bytes(), 16 * 1024);
+
+        // 2. Explicit exact mixed-quant FullDirect backing bytes override granularity approximation.
+        let exact_bytes = 256 * 1_769_472;
+        let full_table =
+            LayerBlockTable::new_full_direct([0; 8], LogicalBlockKind::RoutedExpert, 1, 256, 0)
+                .with_full_direct_bytes(exact_bytes);
+        let indexed_table =
+            LayerBlockTable::new_identity_indexed(2, 16, 4, 512 * 1024, 0, None).unwrap();
+
+        let total = sum_occupancy_snapshots([&full_table, &indexed_table]);
+        assert_eq!(total.resident_blocks, 260);
+        assert_eq!(total.resident_bytes, exact_bytes + 4 * 512 * 1024);
+        assert_eq!(total.reclaimable_bytes, exact_bytes + 4 * 512 * 1024);
+
+        let indexed_only = sum_indexed_occupancy_snapshots([&full_table, &indexed_table]);
+        assert_eq!(indexed_only.resident_blocks, 4);
+        assert_eq!(indexed_only.resident_bytes, 4 * 512 * 1024);
     }
 }

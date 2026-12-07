@@ -103,6 +103,24 @@ impl PinnedMissStager {
         self.cursor = 0;
     }
 
+    /// Physical CUDA page-locked host bytes held by the double-buffered async uploader (zero when
+    /// created via [`Self::empty`]). Accounted as software `pinned_bytes` in `ResourceLedger`.
+    pub(crate) fn pinned_host_bytes(&self) -> u64 {
+        if self.uploader.is_some() {
+            (self.chunk_bytes as u64).saturating_mul(2)
+        } else {
+            0
+        }
+    }
+
+    /// Total CUDA page-locked host RAM bytes held by `store` plus this miss stager.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pinned_host_bytes_with(&self, store: &[crate::kernels::cuda::PinnedBuf]) -> u64 {
+        store.iter().fold(self.pinned_host_bytes(), |acc, buf| {
+            acc.saturating_add(buf.len() as u64)
+        })
+    }
+
     /// Reads `len` bytes from `file` at `file_offset` into reusable host scratch before any
     /// device copy is queued, leaving device state untouched on read failure.
     pub(crate) fn stage_file_at(
@@ -163,6 +181,28 @@ impl Drop for PinnedMissStager {
             let _ = uploader.finish();
         }
     }
+}
+
+/// Opens shard `shard` once through the local-storage guard and caches its handle in `files`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn open_local_shard(
+    label: &str,
+    paths: &[std::path::PathBuf],
+    shard: usize,
+    files: &mut [Option<std::sync::Arc<std::fs::File>>],
+) -> Result<std::sync::Arc<std::fs::File>, EngError> {
+    if let Some(Some(open)) = files.get(shard) {
+        return Ok(std::sync::Arc::clone(open));
+    }
+    let path = paths
+        .get(shard)
+        .ok_or_else(|| EngError::MemoryPlan(format!("{label}: shard {shard} is not open")))?;
+    crate::storage_guard::require_local(path, "expert stacks")?;
+    let file = std::sync::Arc::new(std::fs::File::open(path).map_err(|error| {
+        EngError::MemoryPlan(format!("{label}: cannot open {}: {error}", path.display()))
+    })?);
+    files[shard] = Some(std::sync::Arc::clone(&file));
+    Ok(file)
 }
 
 #[cfg(test)]

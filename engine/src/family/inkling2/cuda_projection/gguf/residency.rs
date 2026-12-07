@@ -10,7 +10,7 @@ use crate::{
         ExpertPayloadSource, GpuExpertStore, GpuLayerPlan, LayerBlockTable, LayerOccupancySnapshot,
         LogicalBlockKind, Placement, Residency, auto_fit_gpu_layers_with_headroom,
         expert_cache_reserve, place_gpu_layers, plan_coalesced_slot_copies,
-        vram_headroom_for_total,
+        sum_indexed_occupancy_snapshots, sum_occupancy_snapshots, vram_headroom_for_total,
     },
     family::inkling2::switches::Switch,
     family::mapped_file::MappedFile,
@@ -196,7 +196,8 @@ impl ResidentExperts {
             layer,
             experts,
             0,
-        );
+        )
+        .with_full_direct_bytes(layer_total_bytes);
         if experts > 0
             && let Some(gran) = BlockGranularity::for_transfer_chunk(
                 layer_total_bytes / u64::from(experts),
@@ -681,11 +682,12 @@ impl ResidentExperts {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn indexed_occupancy_summary(&self) -> LayerOccupancySnapshot {
-        self.layer_tables
-            .values()
-            .fold(LayerOccupancySnapshot::default(), |acc, t| {
-                acc.saturating_add(t.occupancy_snapshot())
-            })
+        sum_indexed_occupancy_snapshots(self.layer_tables.values())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn total_occupancy_summary(&self) -> LayerOccupancySnapshot {
+        sum_occupancy_snapshots(self.layer_tables.values())
     }
 
     pub(super) fn can_swap_compacted_slot(
