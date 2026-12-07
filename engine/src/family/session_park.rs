@@ -16223,6 +16223,7 @@ mod tests {
                 q8_default_on: false,
                 kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
                 indexer: None,
+                sliding_per_slot: None,
                 rope_params: (64, [0; 4], 10_000.0, 1.0, 0),
                 model_digest: [0x01; 32],
                 tokenizer_digest: tok_a,
