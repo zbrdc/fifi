@@ -110,29 +110,17 @@ fn load_card_step(
     let (model, routing) = model_of(&gguf)?;
     geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
-    let dev_mem = crate::family::mem::DEVICE;
-    let table = (!dflash2)
-        .then(|| gguf.header().tensor("token_embd.weight"))
-        .flatten()
-        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
-        .map_or(0, |t| t.byte_len());
-    let base_free = dev_mem
-        .runtime_overhead_floor
-        .max(dev_mem.embedding_table_reserve)
+    let (keep_base, table) = embed_table_keep_free(&gguf, !dflash2);
+    let keep_with_table = keep_base
         .checked_add(if dflash2 { 2 << 30 } else { 0 })
-        .ok_or_else(|| EngError::MemoryPlan(format!("{}: base reserve overflow", model.family)))?;
-    let keep_with_table = base_free.checked_add(table).ok_or_else(|| {
-        EngError::MemoryPlan(format!(
-            "{}: startup reserve overflow ({base_free} + {table})",
-            model.family
-        ))
-    })?;
+        .ok_or_else(|| {
+            EngError::MemoryPlan(format!("{}: startup reserve overflow", model.family))
+        })?;
     let t_weights = Instant::now();
     let (loaded, mut expert_store) = if let Some((experts, used)) = model.experts {
         let (model_layers, _) = layers(&model.visits, model.blocks);
         let all_names = tensors(&model_layers);
-        let dense =
-            crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
         let target_kv = requested.unwrap_or_else(|| geometry.piece_rows.max(2048));
         let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
         let reserve = crate::family::step::expert_store::kv_device_reserve(
@@ -199,8 +187,7 @@ fn load_card_step(
             );
             (loaded, Some(store))
         } else {
-            let fuses =
-                crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
+            let fuses = gate_fuses(&model_layers, model.shape.head_dim);
             let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
                 "qwen cuda",
                 &ctx,
@@ -244,7 +231,7 @@ fn load_card_step(
             routing,
             trained,
             requested,
-            dev_mem.runtime_overhead_floor,
+            crate::family::mem::DEVICE.runtime_overhead_floor,
             sessions,
             exact_sessions,
             &mut expert_store,
@@ -574,6 +561,8 @@ pub(crate) fn start_flint(
         let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
         let model_layers = flint.layers();
         let all_names = tensors(&model_layers);
+        let dev_mem = crate::family::mem::DEVICE;
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
         let (loaded, mut expert_store) = if evict_cfg.enabled {
             let moe_dims = crate::family::step::moe::Dims {
                 hidden: flint.hidden,
@@ -601,13 +590,14 @@ pub(crate) fn start_flint(
             let fuses = gate_fuses(&model_layers, flint.head_dim);
             let target_kv = requested.unwrap_or_else(|| flint.context.min(32_768));
             let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
-            let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count() as u64;
-            let swa_row_bytes = (2 * flint.heads_kv * flint.head_dim * 2) as u64;
-            let base = crate::family::mem::DEVICE.runtime_overhead_floor
-                + (768 << 20)
-                + swa_layers
-                    .saturating_mul((flint.sliding_window + slack) as u64)
-                    .saturating_mul(swa_row_bytes);
+            let swa_bytes = (flint.is_swa.iter().filter(|&&swa| swa).count() as u64)
+                .saturating_mul((flint.sliding_window + slack) as u64)
+                .saturating_mul((2 * flint.heads_kv * flint.head_dim * 2) as u64);
+            let base = keep_free
+                + dev_mem.load_headroom
+                + dev_mem.load_unplanned
+                + dev_mem.uncertainty_band
+                + swa_bytes;
             let reserve_bytes = crate::family::step::expert_store::kv_device_reserve(
                 "flint",
                 base,
@@ -629,14 +619,13 @@ pub(crate) fn start_flint(
         };
         guard.commit();
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let dev_mem = crate::family::mem::DEVICE;
         let mut step = LoopStep::open_flint_planned_with_experts(
             Rc::clone(&ctx),
             loaded,
             &flint,
             flint.context,
             requested,
-            dev_mem.runtime_overhead_floor,
+            keep_free,
             1,
             true,
             &mut expert_store,
@@ -672,6 +661,21 @@ pub(crate) fn start_flint(
         );
         Ok((plain, session))
     })
+}
+
+fn embed_table_keep_free(gguf: &GgufWeights, include_table: bool) -> (u64, u64) {
+    let dev = crate::family::mem::DEVICE;
+    let table = include_table
+        .then(|| gguf.header().tensor("token_embd.weight"))
+        .flatten()
+        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
+        .map_or(0, |t| t.byte_len());
+    (
+        dev.runtime_overhead_floor
+            .max(dev.embedding_table_reserve)
+            .saturating_add(table),
+        table,
+    )
 }
 
 fn open_card_disk(
