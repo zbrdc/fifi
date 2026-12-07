@@ -635,15 +635,26 @@ impl SharedHostWeightBacking {
         transient_pinned_bytes: u64,
         active_sessions: usize,
     ) -> crate::family::mem::resource_cost::MemoryHeadroomInput {
-        let capacity_bytes = host.unreserved_budget();
-        let spare_bytes = host.payload_spare();
-        let committed_physical_bytes = capacity_bytes.saturating_sub(spare_bytes);
-        let reclaimable_bytes =
+        let usable_host_cap = host
+            .total()
+            .saturating_sub(host.os_floor())
+            .saturating_sub(host.others_promised());
+        let spare_bytes = host.payload_spare().min(usable_host_cap);
+        let backing_active =
             if !self.is_reclaimed() && self.class == HostBackingClass::ReclaimableFileBacked {
-                self.total_bytes.min(committed_physical_bytes)
+                self.total_bytes
             } else {
                 0
             };
+        let capacity_bytes = if host.cgroup_payload_room().is_some() {
+            usable_host_cap
+                .min(spare_bytes.saturating_add(backing_active))
+                .max(spare_bytes)
+        } else {
+            usable_host_cap
+        };
+        let committed_physical_bytes = capacity_bytes.saturating_sub(spare_bytes);
+        let reclaimable_bytes = backing_active.min(committed_physical_bytes);
         crate::family::mem::resource_cost::MemoryHeadroomInput {
             capacity_bytes,
             committed_physical_bytes,
@@ -1175,12 +1186,32 @@ mod tests {
         assert_eq!(backing.regions_staged(), 1);
 
         // Shared headroom bridge projects active reclaimable file-backed bytes cleanly into
-        // `MemoryHeadroomInput` without introducing a second memory authority.
+        // `MemoryHeadroomInput` across both uncapped hosts and bounded cgroups without breaching
+        // `os_floor` or introducing a second memory authority.
         let sample_host = sample_facts(64, 48, None);
+        let usable_uncapped = sample_host
+            .total()
+            .saturating_sub(sample_host.os_floor())
+            .saturating_sub(sample_host.others_promised());
         let active_headroom = backing.headroom_input(&sample_host, 64 << 20, 2);
+        assert_eq!(active_headroom.capacity_bytes, usable_uncapped);
+        assert_eq!(
+            active_headroom.free_physical_bytes(),
+            sample_host.payload_spare()
+        );
         assert_eq!(active_headroom.reclaimable_bytes, backing.total_bytes());
+        assert!(active_headroom.available_with_reclaim_bytes() <= usable_uncapped);
         assert_eq!(active_headroom.transient_peak_bytes, 64 << 20);
         assert_eq!(active_headroom.active_sessions, 2);
+
+        let bounded_host = sample_facts(64, 48, Some(16));
+        let bounded_headroom = backing.headroom_input(&bounded_host, 32 << 20, 1);
+        assert_eq!(
+            bounded_headroom.free_physical_bytes(),
+            bounded_host.payload_spare()
+        );
+        assert_eq!(bounded_headroom.reclaimable_bytes, backing.total_bytes());
+        assert!(bounded_headroom.available_with_reclaim_bytes() <= usable_uncapped);
 
         // Pressure reclamation waits for active readers to finish before unmapping/evicting.
         let (tx, rx) = std::sync::mpsc::channel();
