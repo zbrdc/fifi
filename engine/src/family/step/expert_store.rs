@@ -1023,6 +1023,32 @@ pub(crate) fn kv_device_reserve(
     })
 }
 
+/// Startup device reserve for mixed full+SWA step families (keep_free + device headroom + SWA rings + full-KV).
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code)
+)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swa_kv_device_reserve(
+    label: &str,
+    keep_free: u64,
+    swa_layers: usize,
+    sliding_window: usize,
+    slack: usize,
+    heads_kv: usize,
+    head_dim: usize,
+    kv_per_cell: u64,
+    target_cells: u64,
+) -> Result<u64, EngError> {
+    let dev = crate::family::mem::DEVICE;
+    let swa_bytes = (swa_layers as u64)
+        .saturating_mul(sliding_window.saturating_add(slack) as u64)
+        .saturating_mul((2 * heads_kv * head_dim * 2) as u64);
+    let base =
+        keep_free + dev.load_headroom + dev.load_unplanned + dev.uncertainty_band + swa_bytes;
+    kv_device_reserve(label, base, kv_per_cell, target_cells)
+}
+
 /// Filters routed stack names out of `names` for [`CompactedExpertStore`] eviction mode
 /// and returns `(filtered_non_routed_names, routed_bytes)`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

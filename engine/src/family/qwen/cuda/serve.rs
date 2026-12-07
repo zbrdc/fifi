@@ -561,8 +561,8 @@ pub(crate) fn start_flint(
         let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
         let model_layers = flint.layers();
         let all_names = tensors(&model_layers);
-        let dev_mem = crate::family::mem::DEVICE;
         let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
         let (loaded, mut expert_store) = if evict_cfg.enabled {
             let moe_dims = crate::family::step::moe::Dims {
                 hidden: flint.hidden,
@@ -571,7 +571,6 @@ pub(crate) fn start_flint(
                 used: flint.experts_used,
                 gated_shared: false,
             };
-            let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
             let (loaded, store) =
                 crate::family::step::expert_store::open_evict_store_without_routed(
                     &ctx,
@@ -589,18 +588,15 @@ pub(crate) fn start_flint(
             let dense = dense_tensors(&model_layers, Some("output.weight"));
             let fuses = gate_fuses(&model_layers, flint.head_dim);
             let target_kv = requested.unwrap_or_else(|| flint.context.min(32_768));
-            let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
-            let swa_bytes = (flint.is_swa.iter().filter(|&&swa| swa).count() as u64)
-                .saturating_mul((flint.sliding_window + slack) as u64)
-                .saturating_mul((2 * flint.heads_kv * flint.head_dim * 2) as u64);
-            let base = keep_free
-                + dev_mem.load_headroom
-                + dev_mem.load_unplanned
-                + dev_mem.uncertainty_band
-                + swa_bytes;
-            let reserve_bytes = crate::family::step::expert_store::kv_device_reserve(
+            let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count();
+            let reserve_bytes = crate::family::step::expert_store::swa_kv_device_reserve(
                 "flint",
-                base,
+                keep_free,
+                swa_layers,
+                flint.sliding_window,
+                slack,
+                flint.heads_kv,
+                flint.head_dim,
                 kv_per_cell,
                 u64::try_from(target_kv).unwrap_or(u64::MAX),
             )?;
