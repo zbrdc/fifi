@@ -35,15 +35,38 @@ fn emit_build_identity() {
             String::from_utf8_lossy(&output.stdout).trim()
         );
     }
-    // A new commit or a changed index rebuilds the facts.
+    // A new commit, branch ref move, or changed index rebuilds the facts.
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
         println!("cargo:rerun-if-changed={dir}/HEAD");
         println!("cargo:rerun-if-changed={dir}/index");
+        if let Some(symref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+            let common = git(&["rev-parse", "--git-common-dir"]).unwrap_or_else(|| dir.clone());
+            let ref_path = std::path::Path::new(&common).join(&symref);
+            if ref_path.is_file() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+            let packed = std::path::Path::new(&common).join("packed-refs");
+            if packed.is_file() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
     }
 }
 
 fn main() {
     emit_build_identity();
+    println!("cargo:rerun-if-env-changed=FIFI_BUILD_FORCE_NATIVE_REBUILD");
+    println!("cargo:rerun-if-env-changed=FIFI_BUILD_NATIVE_FINGERPRINT");
+    println!("cargo:rerun-if-env-changed=CXXSTDLIB");
+    println!("cargo:rerun-if-env-changed=NVCC_PREPEND_FLAGS");
+    println!("cargo:rerun-if-env-changed=NVCC_APPEND_FLAGS");
+    println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    println!("cargo:rerun-if-env-changed=CXXFLAGS");
+    println!("cargo:rerun-if-env-changed=NVCCFLAGS");
+    println!("cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rustc-check-cfg=cfg(fifi_gdn_partition_qualification)");
     println!("cargo:rerun-if-env-changed=FIFI_GDN_PARTITION_QUALIFY");
     if std::env::var("FIFI_GDN_PARTITION_QUALIFY").as_deref() == Ok("1") {
@@ -64,34 +87,71 @@ fn main() {
         (Ok("macos"), Ok("aarch64"))
     );
     if macos_arm && std::env::var("CARGO_FEATURE_NATIVE_ANE").is_ok() {
-        let mut ane = cc::Build::new();
-        ane.cpp(true)
-            .std("c++17")
-            .compiler("/usr/bin/clang++")
-            .file("src/kernels/decision/anebridge.mm")
-            .file("src/kernels/ane/native/ane_runtime.mm")
-            .flag("-fobjc-arc")
-            .flag("-Wno-deprecated-declarations")
-            .warnings_into_errors(true);
-        if std::env::var("INFERENCE_NATIVE_COVERAGE").as_deref() == Ok("1") {
-            ane.flag("-fprofile-instr-generate")
-                .flag("-fcoverage-mapping");
+        let fp = macos_native_fingerprint(
+            "ane",
+            &[
+                "src/kernels/decision/anebridge.mm",
+                "src/kernels/ane/native/ane_runtime.mm",
+            ],
+            &[],
+            &["INFERENCE_NATIVE_COVERAGE"],
+        );
+        if let Some(ref fp) = fp
+            && try_reuse_native_archives("fifi_ane_bridge", &["inference_ane_bridge"], fp, "c++")
+        {
+            write_native_mode("fifi_ane_bridge", "skipped");
+        } else {
+            clear_native_manifest("fifi_ane_bridge");
+            let mut ane = cc::Build::new();
+            ane.cpp(true)
+                .std("c++17")
+                .compiler("/usr/bin/clang++")
+                .file("src/kernels/decision/anebridge.mm")
+                .file("src/kernels/ane/native/ane_runtime.mm")
+                .flag("-fobjc-arc")
+                .flag("-Wno-deprecated-declarations")
+                .warnings_into_errors(true);
+            if std::env::var("INFERENCE_NATIVE_COVERAGE").as_deref() == Ok("1") {
+                ane.flag("-fprofile-instr-generate")
+                    .flag("-fcoverage-mapping");
+            }
+            ane.compile("inference_ane_bridge");
+            if let Some(ref fp) = fp {
+                record_native_archives("fifi_ane_bridge", &["inference_ane_bridge"], fp);
+            }
+            write_native_mode("fifi_ane_bridge", "compiled");
         }
-        ane.compile("inference_ane_bridge");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=IOSurface");
     }
     if macos_arm && std::env::var("CARGO_FEATURE_NATIVE_METAL").is_ok() {
-        let mut metal = cc::Build::new();
-        metal
-            .cpp(true)
-            .std("c++17")
-            .compiler("/usr/bin/clang++")
-            .file("src/kernels/metal/bridge.mm")
-            .flag("-fobjc-arc")
-            .flag("-Wno-deprecated-declarations")
-            .warnings_into_errors(true);
-        metal.compile("inference_metal_bridge");
+        let fp = macos_native_fingerprint("metal", &["src/kernels/metal/bridge.mm"], &[], &[]);
+        if let Some(ref fp) = fp
+            && try_reuse_native_archives(
+                "fifi_metal_bridge",
+                &["inference_metal_bridge"],
+                fp,
+                "c++",
+            )
+        {
+            write_native_mode("fifi_metal_bridge", "skipped");
+        } else {
+            clear_native_manifest("fifi_metal_bridge");
+            let mut metal = cc::Build::new();
+            metal
+                .cpp(true)
+                .std("c++17")
+                .compiler("/usr/bin/clang++")
+                .file("src/kernels/metal/bridge.mm")
+                .flag("-fobjc-arc")
+                .flag("-Wno-deprecated-declarations")
+                .warnings_into_errors(true);
+            metal.compile("inference_metal_bridge");
+            if let Some(ref fp) = fp {
+                record_native_archives("fifi_metal_bridge", &["inference_metal_bridge"], fp);
+            }
+            write_native_mode("fifi_metal_bridge", "compiled");
+        }
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=IOSurface");
@@ -99,25 +159,51 @@ fn main() {
     if !macos_arm || std::env::var_os("CARGO_FEATURE_NATIVE_MLX").is_none() {
         return;
     }
-    let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++17")
-        .compiler("/usr/bin/clang++")
-        .include("vendor/mlx-sys/src/mlx-c")
-        .file("src/kernels/mlx/native/guard.cpp")
-        .file("src/kernels/mlx/native/device_caps.mm")
-        .warnings_into_errors(true);
-    if std::env::var_os("CARGO_FEATURE_NATIVE_FAULT_QUALIFICATION").is_some() {
-        build.define("INFERENCE_NATIVE_FAULT_QUALIFICATION", None);
-    }
-    if std::env::var("INFERENCE_NATIVE_COVERAGE").as_deref() == Ok("1") {
+    let fp = macos_native_fingerprint(
+        "mlx",
+        &[
+            "src/kernels/mlx/native/guard.cpp",
+            "src/kernels/mlx/native/device_caps.mm",
+        ],
+        &["vendor/mlx-sys/src/mlx-c"],
+        &[
+            "CARGO_FEATURE_NATIVE_FAULT_QUALIFICATION",
+            "INFERENCE_NATIVE_COVERAGE",
+        ],
+    );
+    if let Some(ref fp) = fp
+        && try_reuse_native_archives("fifi_mlx_guard", &["inference_mlx_guard"], fp, "c++")
+    {
+        if std::env::var("INFERENCE_NATIVE_COVERAGE").as_deref() == Ok("1") {
+            println!("cargo:rustc-link-arg=-fprofile-instr-generate");
+        }
+        write_native_mode("fifi_mlx_guard", "skipped");
+    } else {
+        clear_native_manifest("fifi_mlx_guard");
+        let mut build = cc::Build::new();
         build
-            .flag("-fprofile-instr-generate")
-            .flag("-fcoverage-mapping");
-        println!("cargo:rustc-link-arg=-fprofile-instr-generate");
+            .cpp(true)
+            .std("c++17")
+            .compiler("/usr/bin/clang++")
+            .include("vendor/mlx-sys/src/mlx-c")
+            .file("src/kernels/mlx/native/guard.cpp")
+            .file("src/kernels/mlx/native/device_caps.mm")
+            .warnings_into_errors(true);
+        if std::env::var_os("CARGO_FEATURE_NATIVE_FAULT_QUALIFICATION").is_some() {
+            build.define("INFERENCE_NATIVE_FAULT_QUALIFICATION", None);
+        }
+        if std::env::var("INFERENCE_NATIVE_COVERAGE").as_deref() == Ok("1") {
+            build
+                .flag("-fprofile-instr-generate")
+                .flag("-fcoverage-mapping");
+            println!("cargo:rustc-link-arg=-fprofile-instr-generate");
+        }
+        build.compile("inference_mlx_guard");
+        if let Some(ref fp) = fp {
+            record_native_archives("fifi_mlx_guard", &["inference_mlx_guard"], fp);
+        }
+        write_native_mode("fifi_mlx_guard", "compiled");
     }
-    build.compile("inference_mlx_guard");
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=objc");
 }
@@ -499,6 +585,18 @@ fn build_cuda() {
         build.define("INFERENCE_CUDA_GDN_MUTANTS", None);
     }
     let archs = cuda_archs();
+    let cuda_archives = ["inference_cuda_sparse_fast_math", "inference_cuda_native"];
+    let cuda_fp = cuda_native_fingerprint(&toolkit, &archs);
+    if let Some(ref fp) = cuda_fp
+        && try_reuse_native_archives("fifi_cuda_native", &cuda_archives, fp, "stdc++")
+    {
+        write_native_mode("fifi_cuda_native", "skipped");
+        toolkit.link_static_cudart();
+        return;
+    }
+    // Invalidate any stale manifest BEFORE invoking cc::Build so an interrupted
+    // compile can never leave an old manifest paired with partially written archives.
+    clear_native_manifest("fifi_cuda_native");
     gencode(&mut build, &archs);
     // Static archives resolve left to right, and each compile() emits its archive's link line, so
     // the call order is the link order: the sparse fast-math archive, the main native archive,
@@ -506,6 +604,10 @@ fn build_cuda() {
     // runtime came first.
     build_sparse_fast_math(&archs);
     build.compile("inference_cuda_native");
+    if let Some(ref fp) = cuda_fp {
+        record_native_archives("fifi_cuda_native", &cuda_archives, fp);
+    }
+    write_native_mode("fifi_cuda_native", "compiled");
     toolkit.link_static_cudart();
 }
 
@@ -766,4 +868,479 @@ fn path_nvcc() -> Option<std::path::PathBuf> {
 
 fn canonical(path: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Content-addressed reuse of compiled native static archives inside `OUT_DIR`.
+///
+/// `emit_build_identity()` watches Git `HEAD`, its symbolic ref, and `index` so every binary
+/// records accurate commit provenance. Without a native-input fingerprint, Cargo re-running
+/// `build.rs` on an unrelated commit or rebase forces `cc::Build` to recompile all 104+ `.cu`
+/// sources even though zero native sources, headers, toolkits, or flags changed.
+///
+/// The fingerprint hashes every declared source/header, every file under the native include roots
+/// (protecting against unlisted transitive headers), the compiler/toolkit version strings, target
+/// architectures, feature flags, and compilation environment. Before skipping `cc::Build`, the
+/// existing static archives in `OUT_DIR` are verified by SHA-256 against the stored manifest.
+/// Set `FIFI_BUILD_FORCE_NATIVE_REBUILD=1` or `FIFI_BUILD_NATIVE_FINGERPRINT=0` to force full
+/// native recompilation.
+fn native_fingerprint_skip_enabled() -> bool {
+    let forced = matches!(
+        std::env::var("FIFI_BUILD_FORCE_NATIVE_REBUILD").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let disabled = matches!(
+        std::env::var("FIFI_BUILD_NATIVE_FINGERPRINT").as_deref(),
+        Ok("0" | "false" | "off")
+    );
+    !forced && !disabled
+}
+
+fn out_dir_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("OUT_DIR").map(std::path::PathBuf::from)
+}
+
+fn write_native_mode(tag: &str, mode: &str) {
+    if let Some(out_dir) = out_dir_path() {
+        let _ = std::fs::write(
+            out_dir.join(format!("{tag}.last_mode")),
+            format!("{mode}\n"),
+        );
+    }
+}
+
+fn cpp_stdlib_name(default_stdlib: &str) -> String {
+    match std::env::var("CXXSTDLIB") {
+        Ok(val) if !val.is_empty() => val,
+        _ => default_stdlib.to_owned(),
+    }
+}
+
+fn try_reuse_native_archives(
+    tag: &str,
+    archive_names: &[&str],
+    expected_input_sha: &str,
+    default_cpp_stdlib: &str,
+) -> bool {
+    if !native_fingerprint_skip_enabled() {
+        return false;
+    }
+    let Some(out_dir) = out_dir_path() else {
+        return false;
+    };
+    let manifest_path = out_dir.join(format!("{tag}.fingerprint.v1"));
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let mut stored_input: Option<String> = None;
+    let mut stored_archives: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "schema" => {
+                    if v != "1" {
+                        return false;
+                    }
+                }
+                "input_sha256" => stored_input = Some(v.to_owned()),
+                _ if k.starts_with("archive:") => {
+                    stored_archives.insert(k["archive:".len()..].to_owned(), v.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    if stored_input.as_deref() != Some(expected_input_sha) {
+        return false;
+    }
+    if stored_archives.len() != archive_names.len() {
+        return false;
+    }
+    for name in archive_names {
+        let Some(expected_arc_sha) = stored_archives.get(*name) else {
+            return false;
+        };
+        let arc_path = out_dir.join(format!("lib{name}.a"));
+        let Ok(meta) = std::fs::metadata(&arc_path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        let Some(actual_sha) = sha256_file(&arc_path) else {
+            return false;
+        };
+        if actual_sha != *expected_arc_sha {
+            return false;
+        }
+    }
+    // Emit the exact linker directives `cc::Build::compile` emits for each static archive.
+    let stdlib = cpp_stdlib_name(default_cpp_stdlib);
+    for name in archive_names {
+        println!("cargo:rustc-link-lib=static={name}");
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib={stdlib}");
+    }
+    true
+}
+
+fn clear_native_manifest(tag: &str) {
+    if let Some(out_dir) = out_dir_path() {
+        let _ = std::fs::remove_file(out_dir.join(format!("{tag}.fingerprint.v1")));
+    }
+}
+
+fn record_native_archives(tag: &str, archive_names: &[&str], input_sha: &str) {
+    let Some(out_dir) = out_dir_path() else {
+        return;
+    };
+    let mut body = format!("schema=1\ninput_sha256={input_sha}\n");
+    for name in archive_names {
+        let arc_path = out_dir.join(format!("lib{name}.a"));
+        let Some(arc_sha) = sha256_file(&arc_path) else {
+            return;
+        };
+        body.push_str(&format!("archive:{name}={arc_sha}\n"));
+    }
+    let tmp = out_dir.join(format!("{tag}.fingerprint.v1.tmp.{}", std::process::id()));
+    let dst = out_dir.join(format!("{tag}.fingerprint.v1"));
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst);
+    }
+}
+
+fn cuda_native_fingerprint(toolkit: &CudaToolkit, archs: &[String]) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update_tagged("schema", b"fifi-cuda-native-v1");
+    h.update_tagged("toolkit_root", toolkit.root.to_string_lossy().as_bytes());
+    let real_nvcc = std::env::var_os("FIFI_NVCC_REAL")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| canonical(&toolkit.nvcc));
+    h.update_tagged("nvcc_real", real_nvcc.to_string_lossy().as_bytes());
+    let nvcc_ver = std::process::Command::new(&toolkit.nvcc)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    h.update_tagged("nvcc_version", &nvcc_ver.stdout);
+    let cxx_cmd = std::env::var("CXX").unwrap_or_else(|_| "c++".to_owned());
+    h.update_tagged("cxx_cmd", cxx_cmd.as_bytes());
+    if let Ok(cxx_ver) = std::process::Command::new(&cxx_cmd)
+        .arg("--version")
+        .output()
+        && cxx_ver.status.success()
+    {
+        h.update_tagged("cxx_version", &cxx_ver.stdout);
+    }
+    for arch in archs {
+        h.update_tagged("arch", arch.as_bytes());
+    }
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_u = target.replace(['-', '.'], "_");
+    let env_keys = [
+        "TARGET",
+        "HOST",
+        "OPT_LEVEL",
+        "DEBUG",
+        "PROFILE",
+        "CARGO_CFG_TARGET_OS",
+        "CARGO_CFG_TARGET_ARCH",
+        "CARGO_CFG_TARGET_ENV",
+        "CARGO_CFG_TARGET_ABI",
+        "CARGO_CFG_TARGET_FEATURE",
+        "CUDA_PATH",
+        "CXX",
+        "CXXSTDLIB",
+        "CC",
+        "AR",
+        "CFLAGS",
+        "CXXFLAGS",
+        "NVCCFLAGS",
+        "CUDA_NVCC_FLAGS",
+        "NVCC_PREPEND_FLAGS",
+        "NVCC_APPEND_FLAGS",
+        "NVCC_CCBIN",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CRATE_CC_NO_DEFAULTS",
+        "FIFI_CUDA_DEVICE_DEBUG",
+        "FIFI_CUDA_LINEINFO",
+        "INFERENCE_NATIVE_COVERAGE",
+        "CARGO_FEATURE_CUDA_FAULT_QUALIFICATION",
+        "CARGO_FEATURE_CUDA_Q8_REFERENCE",
+        "CARGO_FEATURE_CUDA_ARMS_QUALIFICATION",
+        "CARGO_FEATURE_CUDA_EXL3_ROTATE_MUTANTS",
+        "CARGO_FEATURE_CUDA_GDN_MUTANTS",
+    ];
+    for key in env_keys {
+        hash_env(&mut h, key);
+    }
+    for prefix in ["CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "NVCCFLAGS"] {
+        hash_env(&mut h, &format!("{prefix}_{target}"));
+        hash_env(&mut h, &format!("{prefix}_{target_u}"));
+        hash_env(&mut h, &format!("TARGET_{prefix}"));
+    }
+    // Hash build.rs itself so any change to compilation flags or build script logic invalidates.
+    hash_file_tagged(&mut h, "build_rs", std::path::Path::new("build.rs"))?;
+    // Hash declared sources/headers in exact archive order.
+    for path in CUDA_SOURCES
+        .iter()
+        .chain(SPARSE_FAST_MATH_SOURCES.iter())
+        .chain(CUDA_HEADERS.iter())
+    {
+        hash_file_tagged(&mut h, "declared", std::path::Path::new(path))?;
+    }
+    // Walk native include roots lexicographically to catch any unlisted transitive header.
+    for root in ["src/kernels/cuda/native", "vendor/xavier-qwen/src"] {
+        let mut files = Vec::new();
+        collect_native_files(std::path::Path::new(root), &mut files);
+        files.sort();
+        for path in files {
+            println!("cargo:rerun-if-changed={}", path.display());
+            hash_file_tagged(&mut h, "tree", &path)?;
+        }
+    }
+    Some(h.finish_hex())
+}
+
+fn macos_native_fingerprint(
+    tag: &str,
+    sources: &[&str],
+    include_roots: &[&str],
+    extra_env: &[&str],
+) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update_tagged("schema", b"fifi-macos-native-v1");
+    h.update_tagged("tag", tag.as_bytes());
+    let ver = std::process::Command::new("/usr/bin/clang++")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    h.update_tagged("clang_version", &ver.stdout);
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_u = target.replace(['-', '.'], "_");
+    for key in [
+        "TARGET",
+        "HOST",
+        "OPT_LEVEL",
+        "DEBUG",
+        "PROFILE",
+        "CARGO_CFG_TARGET_OS",
+        "CARGO_CFG_TARGET_ARCH",
+        "CARGO_CFG_TARGET_ENV",
+        "CARGO_CFG_TARGET_ABI",
+        "CARGO_CFG_TARGET_FEATURE",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "AR",
+        "CXXSTDLIB",
+        "CXXFLAGS",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CRATE_CC_NO_DEFAULTS",
+    ]
+    .iter()
+    .chain(extra_env.iter())
+    {
+        hash_env(&mut h, key);
+    }
+    for prefix in ["CXX", "CXXFLAGS", "AR"] {
+        hash_env(&mut h, &format!("{prefix}_{target}"));
+        hash_env(&mut h, &format!("{prefix}_{target_u}"));
+        hash_env(&mut h, &format!("TARGET_{prefix}"));
+    }
+    hash_file_tagged(&mut h, "build_rs", std::path::Path::new("build.rs"))?;
+    for src in sources {
+        hash_file_tagged(&mut h, "src", std::path::Path::new(src))?;
+    }
+    for root in include_roots {
+        let mut files = Vec::new();
+        collect_native_files(std::path::Path::new(root), &mut files);
+        files.sort();
+        for path in files {
+            println!("cargo:rerun-if-changed={}", path.display());
+            hash_file_tagged(&mut h, "tree", &path)?;
+        }
+    }
+    Some(h.finish_hex())
+}
+
+fn hash_env(h: &mut Sha256, key: &str) {
+    h.update_tagged("env_key", key.as_bytes());
+    match std::env::var_os(key) {
+        Some(v) => {
+            h.update_tagged("env_set", v.to_string_lossy().as_bytes());
+        }
+        None => {
+            h.update_tagged("env_unset", b"");
+        }
+    }
+}
+
+fn hash_file_tagged(h: &mut Sha256, kind: &str, path: &std::path::Path) -> Option<()> {
+    let bytes = std::fs::read(path).ok()?;
+    h.update_tagged(kind, path.to_string_lossy().as_bytes());
+    h.update_tagged("content", &bytes);
+    Some(())
+}
+
+fn collect_native_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_native_files(&path, out);
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn sha256_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(h.finish_hex())
+}
+
+/// Minimal FIPS 180-4 SHA-256 for build-script native-input fingerprinting (zero crate deps).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn update_tagged(&mut self, tag: &str, data: &[u8]) {
+        self.update(&(tag.len() as u64).to_le_bytes());
+        self.update(tag.as_bytes());
+        self.update(&(data.len() as u64).to_le_bytes());
+        self.update(data);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+            *slot = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k, &word) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        let delta = [a, b, c, d, e, f, g, h];
+        for (s, d) in self.state.iter_mut().zip(delta) {
+            *s = s.wrapping_add(d);
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let total_bits = self.total_bits;
+        self.update(&[0x80]);
+        let zero = [0u8; 64];
+        if self.buf_len > 56 {
+            let pad = 64 - self.buf_len;
+            self.update(&zero[..pad]);
+        }
+        let pad = 56 - self.buf_len;
+        if pad > 0 {
+            self.update(&zero[..pad]);
+        }
+        self.update(&total_bits.to_be_bytes());
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
 }
