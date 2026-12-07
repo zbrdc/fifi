@@ -7842,6 +7842,10 @@ mod tests {
                 h2d_coal_ms += f64::from(t0.elapsed_ms_since(&t1).expect("elapsed"));
             }
         }
+        let zeros = vec![0u8; kept_len * block_bytes];
+        ctx.upload_at(&dst_h2d_coal, 0, &zeros)
+            .expect("zero dst_h2d_coal before helper parity");
+        compute_stream.synchronize().expect("sync zero");
         let helper_summary = copy_coalesced_pinned_slots(
             &ctx,
             &copy_stream,
@@ -7856,6 +7860,23 @@ mod tests {
         copy_stream.record(&sync_ev).expect("rec helper sync");
         sync_ev.synchronize().expect("sync helper h2d");
         src_pinned.wait(&sync_ev).expect("wait helper pinned");
+        let mut buf_h2d_helper = vec![0u8; kept_len * block_bytes];
+        ctx.download(&dst_h2d_coal, &mut buf_h2d_helper)
+            .expect("dl h2d_helper");
+        for (dst_slot, &src_block) in kept_blocks.iter().enumerate() {
+            let src_slice = &host_seed
+                [src_block as usize * block_bytes..(src_block as usize + 1) * block_bytes];
+            let dst_slice = &buf_h2d_helper[dst_slot * block_bytes..(dst_slot + 1) * block_bytes];
+            assert_eq!(
+                dst_slice, src_slice,
+                "copy_coalesced_pinned_slots block {src_block} -> slot {dst_slot} parity"
+            );
+        }
+        ctx.upload_at(&dst_h2d_coal, 0, &zeros)
+            .expect("zero dst_h2d_coal before overlap loop");
+        compute_stream
+            .synchronize()
+            .expect("sync zero before overlap");
 
         let h2d_uncoal_avg_ms = (h2d_uncoal_ms / iters as f64).max(1e-6);
         let h2d_coal_avg_ms = (h2d_coal_ms / iters as f64).max(1e-6);

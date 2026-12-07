@@ -324,7 +324,8 @@ fn bad_request(msg: impl Into<String>) -> EngError {
 }
 
 /// Hardware and workload capability inputs governing automatic adaptive expert residency
-/// enablement when `FIFI_MOE_EVICT` / `FIFI_MOE_EVICT_POLICY` are unset or `auto`.
+/// enablement when `FIFI_MOE_EVICT` is unset/`auto` and `FIFI_MOE_EVICT_POLICY` is unset (an
+/// explicit `FIFI_MOE_EVICT_POLICY=auto` sets `policy_override = Some(Auto)` as `explicit-env`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MoeEvictCapability {
     /// True on discrete NVIDIA CUDA GPUs (`!ctx.is_integrated()`).
@@ -363,16 +364,33 @@ impl MoeEvictCapability {
     }
 }
 
-/// Returns `true` when `FIFI_HOST_EXPERT_BYTES` is explicitly set to a non-empty, non-zero value
-/// requesting manual host-mapped expert spillover instead of full-residency `CompactedExpertStore`.
+/// Parses a `FIFI_HOST_EXPERT_BYTES` override via
+/// [`crate::family::step::expert_placement::parse_host_expert_bytes_override`] and returns
+/// `Ok(true)` when a positive byte count is requested. Non-UTF-8 or invalid integer values fail
+/// closed with `EngError::BadRequest`.
+pub(crate) fn parse_host_expert_spill_override(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<bool, EngError> {
+    Ok(
+        crate::family::step::expert_placement::parse_host_expert_bytes_override(
+            "FIFI_HOST_EXPERT_BYTES",
+            value,
+        )?
+        .is_some_and(|bytes| bytes > 0),
+    )
+}
+
+/// Returns `Ok(true)` when environment overrides request a path incompatible with automatic
+/// `FIFI_MOE_EVICT` enablement: an explicit positive `FIFI_HOST_EXPERT_BYTES` spillover cap or a
+/// non-GPU diagnostic `FIFI_MOE_HEAT_TELEMETRY` mode (`exact` or `compare`). Invalid override
+/// spellings fail closed.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(crate) fn host_expert_spill_override_active() -> bool {
-    std::env::var_os("FIFI_HOST_EXPERT_BYTES")
-        .and_then(|v| v.into_string().ok())
-        .is_some_and(|raw| {
-            let trimmed = raw.trim();
-            !trimmed.is_empty() && trimmed != "0"
-        })
+pub(crate) fn auto_evict_env_incompatible() -> Result<bool, EngError> {
+    let host_spill =
+        parse_host_expert_spill_override(std::env::var_os("FIFI_HOST_EXPERT_BYTES").as_deref())?;
+    let non_gpu_heat = crate::family::mem::moe_heat::MoeHeatConfig::from_env()?
+        .is_some_and(|cfg| cfg.mode != crate::family::mem::moe_heat::MoeHeatMode::Gpu);
+    Ok(host_spill || non_gpu_heat)
 }
 
 /// Configuration for [`MoeEvictController`].
@@ -5262,5 +5280,22 @@ mod tests {
         .resolve_policy_with_capability(sm86_fit);
         assert!(inkling_auto.enabled);
         assert_eq!(inkling_auto.policy, MoeEvictPolicy::Auto);
+
+        // 7. Host spillover parser unifies with `parse_host_expert_bytes_override`: canonical and
+        //    non-canonical zero spellings stay `false`, positive bytes return `true`, and invalid
+        //    or non-UTF-8 values fail closed.
+        assert!(!parse_host_expert_spill_override(None).unwrap());
+        assert!(!parse_host_expert_spill_override(Some(std::ffi::OsStr::new(""))).unwrap());
+        assert!(!parse_host_expert_spill_override(Some(std::ffi::OsStr::new("0"))).unwrap());
+        assert!(!parse_host_expert_spill_override(Some(std::ffi::OsStr::new("00"))).unwrap());
+        assert!(!parse_host_expert_spill_override(Some(std::ffi::OsStr::new("+0"))).unwrap());
+        assert!(parse_host_expert_spill_override(Some(std::ffi::OsStr::new("1048576"))).unwrap());
+        assert!(parse_host_expert_spill_override(Some(std::ffi::OsStr::new("nope"))).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad_utf8 = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+            assert!(parse_host_expert_spill_override(Some(bad_utf8)).is_err());
+        }
     }
 }

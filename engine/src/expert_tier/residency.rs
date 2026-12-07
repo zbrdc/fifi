@@ -1331,8 +1331,6 @@ impl LayerBlockTable {
         }
         let slot_i32 = i32::try_from(slot)
             .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds i32")))?;
-        let slot_i32 = i32::try_from(slot)
-            .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds i32")))?;
         let slot_u32 = slot_i32 as u32;
         let old = slots[slot]
             .as_ref()

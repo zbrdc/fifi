@@ -2905,7 +2905,7 @@ impl GgufCuda {
                     .collect();
                 let active_cfg = evict_cfg
                     .enabled_for_eviction()
-                    .resolve_policy_for_cuda_context(&context, true, false)?;
+                    .resolve_policy_for_cuda_context(&context, packed, !evict_cfg.enabled)?;
                 let mut ctrl =
                     MoeEvictController::with_cuda_context(&context, geom, active_cfg, per_layer)?;
                 if !evicted_layers.is_empty() {

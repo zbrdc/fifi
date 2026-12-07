@@ -235,20 +235,20 @@ impl ExpertCache {
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))?;
         let (order, plan, next) = cache.lru.plan_pass(picks).map_err(refuse)?;
         let record_bytes: usize = cache.record.iter().sum();
-        let mut next_table = cache.table.clone();
-        let move_iter = plan.moves.iter().map(|m| {
-            (
-                usize::from(m.slot),
-                u32::from(m.outgoing),
-                u32::from(m.incoming),
-            )
-        });
-        next_table.apply_slot_moves_iter(
-            move_iter,
-            record_bytes as u64,
-            0,
-            self.totals.visits + 1,
-        )?;
+        let next_table = if plan.moves.is_empty() {
+            None
+        } else {
+            let mut tbl = cache.table.clone();
+            let move_iter = plan.moves.iter().map(|m| {
+                (
+                    usize::from(m.slot),
+                    u32::from(m.outgoing),
+                    u32::from(m.incoming),
+                )
+            });
+            tbl.apply_slot_moves_iter(move_iter, record_bytes as u64, 0, self.totals.visits + 1)?;
+            Some(tbl)
+        };
         self.stager.reset();
         let mut file_jobs = Vec::new();
         let mut pinned_pairs: [Vec<(usize, usize)>; 3] = Default::default();
@@ -305,7 +305,9 @@ impl ExpertCache {
             self.poisoned = Some(format!("{error:?}"));
             return Err(error);
         }
-        cache.table = next_table;
+        if let Some(tbl) = next_table {
+            cache.table = tbl;
+        }
         cache.lru = next;
         self.totals.visits += 1;
         self.totals.hits += plan.hits as u64;

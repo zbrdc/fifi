@@ -111,29 +111,34 @@ fn load_card_step(
     // The row-projector capacity needs the model's hidden size; checked before any weight loads.
     geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    let dev_mem = crate::family::mem::DEVICE;
+    let table = (!dflash2)
+        .then(|| gguf.header().tensor("token_embd.weight"))
+        .flatten()
+        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
+        .map_or(0, |t| t.byte_len());
+    let base_free = dev_mem
+        .runtime_overhead_floor
+        .max(dev_mem.embedding_table_reserve)
+        .checked_add(if dflash2 { 2 << 30 } else { 0 })
+        .ok_or_else(|| EngError::MemoryPlan(format!("{}: base reserve overflow", model.family)))?;
+    let keep_with_table = base_free.checked_add(table).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{}: startup reserve overflow ({base_free} + {table})",
+            model.family
+        ))
+    })?;
     let t_weights = Instant::now();
     let (loaded, mut expert_store) = if let Some((experts, used)) = model.experts {
         let (model_layers, _) = layers(&model.visits, model.blocks);
         let all_names = tensors(&model_layers);
         let dense =
             crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
-        let dev_mem = crate::family::mem::DEVICE;
-        let table = (!dflash2)
-            .then(|| gguf.header().tensor("token_embd.weight"))
-            .flatten()
-            .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
-            .map_or(0, |t| t.byte_len());
-        let base_free = dev_mem
-            .runtime_overhead_floor
-            .max(dev_mem.embedding_table_reserve)
-            .checked_add(if dflash2 { 2 << 30 } else { 0 })
-            .and_then(|v| v.checked_add(table))
-            .ok_or_else(|| EngError::MemoryPlan(format!("{}: reserve overflow", model.family)))?;
         let target_kv = requested.unwrap_or_else(|| geometry.piece_rows.max(2048));
         let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
         let reserve = crate::family::step::expert_store::kv_device_reserve(
             model.family,
-            base_free,
+            keep_with_table,
             kv_per_cell,
             u64::try_from(target_kv).unwrap_or(u64::MAX),
         )?;
@@ -146,11 +151,12 @@ fn load_card_step(
         )?;
         let free_vram = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let fits_boot = total_weight_bytes.saturating_add(reserve) <= free_vram;
+        let env_incompatible = crate::family::mem::moe_evict::auto_evict_env_incompatible()?;
         let evict_cfg = evict_cfg.resolve_for_cuda_context(
             &ctx,
             true,
             fits_boot,
-            dflash2 || crate::family::mem::moe_evict::host_expert_spill_override_active(),
+            dflash2 || env_incompatible,
         )?;
         if evict_cfg.enabled && !dflash2 {
             let moe_dims = crate::family::step::moe::Dims {
@@ -210,23 +216,6 @@ fn load_card_step(
     crate::family::mem::alloc_sampler::sample("q36_weights");
     let t_step = Instant::now();
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-    let table = (!dflash2)
-        .then(|| gguf.header().tensor("token_embd.weight"))
-        .flatten()
-        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
-        .map_or(0, |t| t.byte_len());
-    let dev_mem = crate::family::mem::DEVICE;
-    let base_free = dev_mem
-        .runtime_overhead_floor
-        .max(dev_mem.embedding_table_reserve)
-        .checked_add(if dflash2 { 2 << 30 } else { 0 })
-        .ok_or_else(|| EngError::MemoryPlan(format!("{}: base reserve overflow", model.family)))?;
-    let keep_with_table = base_free.checked_add(table).ok_or_else(|| {
-        EngError::MemoryPlan(format!(
-            "{}: startup reserve overflow ({base_free} + {table})",
-            model.family
-        ))
-    })?;
     let trained = (effective_trained as usize).min(model.shape.context);
     let mut step = match LoopStep::open_planned_with_experts(
         Rc::clone(&ctx),
