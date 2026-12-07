@@ -3285,14 +3285,20 @@ mod tests {
                 Ok(())
             }
         }
+        // Both arms of the wrapper in one named type, as the neighbouring test's closure does:
+        // without it the speculative arm's type is not known where the plain arm is bound.
+        type Arms = EitherExecutor<
+            SerialDecode<StepWindowModel<CyclicBackend>>,
+            SpeculativeDecode<StepWindowModel<CyclicBackend>, RepeatDrafter>,
+        >;
         let prompt = [0u32, 1, 2, 3, 0, 1, 2];
-        let mut plain = EitherExecutor::Plain(SerialDecode::new(
+        let mut plain: Arms = EitherExecutor::Plain(SerialDecode::new(
             StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
             vec![],
             4,
             128,
         ));
-        let spec = EitherExecutor::Spec(SpeculativeDecode::new(
+        let spec: Arms = EitherExecutor::Spec(SpeculativeDecode::new(
             StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
             Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 4),
             vec![],
