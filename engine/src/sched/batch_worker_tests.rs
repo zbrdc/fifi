@@ -5177,6 +5177,47 @@ fn inflight_coalescing_saves_block_checkpoint_when_semantic_anchors_armed_withou
         "only coalesced waiter checkpoint saved"
     );
     engine.shutdown();
+
+#[test]
+fn a_batch_job_reports_its_transitions_under_its_request_id() {
+    let path = std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()));
+    let id = format!("req-adoption-batch-{}", std::process::id());
+    assert!(crate::server::trace::install_for_test(
+        &path,
+        "inference_engine::sched::worker"
+    ));
+    let log = Log::default();
+    let (engine, release) = start(WindowFake::new(&log));
+    let (mut first, first_events) = job(&[0, 0], 1);
+    first.set_request_id(&id);
+    engine.handle().try_submit(first).expect("first");
+    release.send(()).expect("load");
+    let seen = collect(first_events);
+    assert!(
+        matches!(seen.last(), Some(JobEvent::Finished(_))),
+        "{seen:?}"
+    );
+    assert_eq!(engine.shutdown().state, EngineState::Stopped);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| line["spans"][0]["fields"]["request_id"] == id.as_str())
+        .collect();
+    let messages: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| line["fields"]["message"].as_str())
+        .collect();
+    for expected in ["job queued", "job started", "job finished"] {
+        assert!(
+            messages.contains(&expected),
+            "{expected} is missing from {messages:?}"
+        );
+    }
+    for line in &lines {
+        assert!(line.get("request_id").is_none(), "{line}");
+        assert_eq!(line["spans"][0]["name"], "job", "{line}");
+    }
 }
 
 #[test]

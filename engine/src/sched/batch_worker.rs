@@ -414,10 +414,30 @@ const CONCURRENT_H2D_CHUNKS_PER_TICK: usize = 2;
 /// async H2D transfer is in flight, keeping solo TTFT within `<= 1 ms` of completion.
 const ASYNC_RESTORE_IDLE_POLL: Duration = Duration::from_millis(1);
 
+/// Reports one job's failure under the job's span. The event names no prompt, reply or token
+/// id, and a disabled span costs one callsite check.
+fn job_failed(span: &tracing::Span, stage: &'static str) {
+    let _guard = span.enter();
+    tracing::warn!(target: crate::sched::worker::JOB_TARGET, stage = stage, "job failed");
+}
+
+/// Reports one job's cancellation under the job's span.
+fn job_cancelled(span: &tracing::Span, stage: &'static str) {
+    let _guard = span.enter();
+    tracing::info!(target: crate::sched::worker::JOB_TARGET, stage = stage, "job cancelled");
+}
+
+/// Reports one job's finish under the job's span.
+fn job_finished(span: &tracing::Span, outcome: &str) {
+    let _guard = span.enter();
+    tracing::info!(target: crate::sched::worker::JOB_TARGET, outcome = outcome, "job finished");
+}
+
 fn register(shared: &Shared, job: &Job) {
     lock(&shared.active).push(ActiveJob {
         cancel: Arc::clone(&job.generation.cancel),
         events: job.events.clone(),
+        span: job.span.clone(),
     });
     // Register first, then read stop, matching shutdown's store-then-scan order.
     if shared.stop.load(Ordering::SeqCst) {
@@ -461,6 +481,7 @@ fn native_failed(shared: &Shared, jobs: &Receiver<Message>, error: &EngError) {
     for job in lock(&shared.active).drain(..) {
         job.cancel.store(true, Ordering::SeqCst);
         send_terminal(&job.events, JobEvent::Error(copy_error(error)));
+        job_failed(&job.span, "native");
     }
     drain(jobs, reject);
 }
@@ -479,9 +500,13 @@ fn cancelled<S>(slot: &mut Slot<S>) {
                 }),
             ) {
                 send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
+                job_finished(&slot.job.span, "cancelled");
             }
         }
-        Err(error) => send_terminal(&slot.job.events, JobEvent::Error(error)),
+        Err(error) => {
+            send_terminal(&slot.job.events, JobEvent::Error(error));
+            job_failed(&slot.job.span, "shutdown");
+        }
     }
 }
 
@@ -996,6 +1021,7 @@ fn window_failed<S>(slots: &mut Vec<Slot<S>>, shared: &Shared, error: &EngError)
         if slot.ready {
             if !slot.slow {
                 send_terminal(&slot.job.events, JobEvent::Error(copy_error(error)));
+                job_failed(&slot.job.span, "window");
             }
             unregister(shared, &slot.job);
             false
@@ -1146,6 +1172,7 @@ fn work_loop<E: ExecutorOps>(
                                     return;
                                 }
                                 send_terminal(&h2d.slot.job.events, JobEvent::Error(error));
+                                job_failed(&h2d.slot.job.span, "restore");
                                 unregister(shared, &h2d.slot.job);
                                 drop(h2d.slot.session);
                                 drop(h2d.ticket);
@@ -1162,6 +1189,7 @@ fn work_loop<E: ExecutorOps>(
                             return;
                         }
                         send_terminal(&h2d.slot.job.events, JobEvent::Error(error));
+                        job_failed(&h2d.slot.job.span, "restore");
                         unregister(shared, &h2d.slot.job);
                         drop(h2d.slot.session);
                         drop(h2d.ticket);
@@ -1626,6 +1654,14 @@ fn work_loop<E: ExecutorOps>(
                     unregister(shared, &job);
                 }
                 shared.admission.record_rejected();
+                {
+                    let _guard = job.span.enter();
+                    tracing::warn!(
+                        target: crate::sched::worker::JOB_TARGET,
+                        retry_after_secs = reject.retry_after_secs(),
+                        "job shed"
+                    );
+                }
                 send_terminal(
                     &job.events,
                     JobEvent::Overloaded {
@@ -1636,6 +1672,13 @@ fn work_loop<E: ExecutorOps>(
                 drop(ticket);
                 drop(reserve);
                 continue;
+            }
+            // Every job the worker takes past the queue deadline reports one start, so a
+            // job's span reads queued, started, then its outcome. `JobEvent::Started` stays
+            // where it is: only the job that wakes the engine gets that stream event.
+            {
+                let _guard = job.span.enter();
+                tracing::info!(target: crate::sched::worker::JOB_TARGET, "job started");
             }
             if fresh {
                 shared.set_state(EngineState::Busy);
@@ -1740,6 +1783,7 @@ fn work_loop<E: ExecutorOps>(
             if let Some(error) = injected_fault() {
                 job.generation.cancel.store(true, Ordering::SeqCst);
                 send_terminal(&job.events, JobEvent::Error(copy_error(&error)));
+                job_failed(&job.span, "fault");
                 drop(ticket);
                 drop(reserve);
                 native_failed(shared, jobs, &error);
@@ -1747,6 +1791,7 @@ fn work_loop<E: ExecutorOps>(
             }
             // Keep portable handles registered even if session allocation or restore panics.
             let events = job.events.clone();
+            let span = job.span.clone();
             let cancel = Arc::clone(&job.generation.cancel);
             let prompt_len = prompt_tokens(&job.prompt);
             let allow_async_h2d = h2d_restoring.is_none();
@@ -1847,6 +1892,7 @@ fn work_loop<E: ExecutorOps>(
                                         return;
                                     }
                                     send_terminal(&events, JobEvent::Error(error));
+                                    job_failed(&span, "restore");
                                     unregister(shared, &slot.job);
                                     drop(slot.session);
                                     drop(ticket);
@@ -1871,6 +1917,7 @@ fn work_loop<E: ExecutorOps>(
                                 return;
                             }
                             send_terminal(&events, JobEvent::Error(error));
+                            job_failed(&span, "restore");
                             unregister(shared, &slot.job);
                             drop(slot.session);
                             drop(ticket);
@@ -1908,6 +1955,7 @@ fn work_loop<E: ExecutorOps>(
                     }
                     if matches!(error, EngError::MemoryPlan(_)) && cancel.load(Ordering::SeqCst) {
                         send_cancelled(&events, prompt_len);
+                        job_cancelled(&span, "admission");
                     } else {
                         if matches!(
                             error,
@@ -1918,6 +1966,7 @@ fn work_loop<E: ExecutorOps>(
                             shared.admission.record_rejected();
                         }
                         send_terminal(&events, JobEvent::Error(error));
+                        job_failed(&span, "admission");
                     }
                     drop(reserve);
                     lock(&shared.active).retain(|entry| !Arc::ptr_eq(&entry.cancel, &cancel));
@@ -2082,6 +2131,7 @@ fn work_loop<E: ExecutorOps>(
                         }
                         let slot = slots.remove(save_idx);
                         send_terminal(&slot.job.events, JobEvent::Error(error));
+                        job_failed(&slot.job.span, "save");
                         unregister(shared, &slot.job);
                         park_and_give(
                             executor,
@@ -2306,6 +2356,7 @@ fn work_loop<E: ExecutorOps>(
                                     error,
                                 );
                                 send_terminal(&slot.job.events, JobEvent::Error(error));
+                                job_failed(&slot.job.span, "prefill");
                                 unregister(shared, &slot.job);
                                 park_and_give(
                                     executor,
@@ -2366,6 +2417,7 @@ fn work_loop<E: ExecutorOps>(
                                     EngError::MemoryPlan(message),
                                 );
                                 send_terminal(&slot.job.events, JobEvent::Error(error));
+                                job_failed(&slot.job.span, "prefill");
                                 unregister(shared, &slot.job);
                                 park_and_give(
                                     executor,
@@ -2380,6 +2432,7 @@ fn work_loop<E: ExecutorOps>(
                             Err(other) => {
                                 let slot = slots.remove(index);
                                 send_terminal(&slot.job.events, JobEvent::Error(other));
+                                job_failed(&slot.job.span, "prefill");
                                 unregister(shared, &slot.job);
                                 park_and_give(
                                     executor,
@@ -2399,6 +2452,7 @@ fn work_loop<E: ExecutorOps>(
                     } else {
                         let slot = slots.remove(index);
                         send_terminal(&slot.job.events, JobEvent::Error(error));
+                        job_failed(&slot.job.span, "prefill");
                         unregister(shared, &slot.job);
                         park_and_give(
                             executor,
@@ -2527,6 +2581,7 @@ fn work_loop<E: ExecutorOps>(
                     Err(error) => {
                         if !slot.slow {
                             send_terminal(&slot.job.events, JobEvent::Error(error));
+                            job_failed(&slot.job.span, "decode");
                         }
                         unregister(shared, &slot.job);
                         return true;
@@ -2620,6 +2675,15 @@ fn work_loop<E: ExecutorOps>(
                     slot.finish,
                 ));
                 send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
+                {
+                    let outcome = match slot.finish {
+                        Some(crate::tokenizer::DecodeFinish::Stop) => "stop",
+                        Some(crate::tokenizer::DecodeFinish::Length) => "length",
+                        Some(crate::tokenizer::DecodeFinish::Cancelled) => "cancelled",
+                        None => "unfinished",
+                    };
+                    job_finished(&slot.job.span, outcome);
+                }
                 unregister(shared, &slot.job);
             } else {
                 let _ = executor.park_idle_session(

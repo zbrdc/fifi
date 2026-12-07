@@ -122,6 +122,7 @@ const FIELD_ALLOWLIST: &[&str] = &[
     "slots",
     "cells",
     "count",
+    "queued",
     "pieces",
     // Timings.
     "elapsed_ms",
@@ -132,6 +133,7 @@ const FIELD_ALLOWLIST: &[&str] = &[
     "ms",
     "ns",
     "secs",
+    "retry_after_secs",
 ];
 
 /// The polarity of the switch: absent is off, an explicit enable word is on, and every other
@@ -784,6 +786,28 @@ fn unix_millis() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// Installs the process subscriber one test process needs: the same formatter, field
+/// allowlist and byte bound as the environment path, a file destination and one target.
+/// It is global, so the first caller owns it and a later caller reads what the first one
+/// wrote. The target keeps every other module's events disabled.
+#[cfg(test)]
+pub(crate) fn install_for_test(path: &std::path::Path, target: &str) -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        let env = |name: &str| match name {
+            TRACE => Some(OsString::from("1")),
+            TRACE_LEVEL => Some(OsString::from("trace")),
+            TRACE_FILE => Some(OsString::from(path)),
+            TRACE_TARGET => Some(OsString::from(target)),
+            _ => None,
+        };
+        match subscriber_from(env) {
+            Ok(Some(subscriber)) => tracing::subscriber::set_global_default(subscriber).is_ok(),
+            _ => false,
+        }
+    })
 }
 
 #[cfg(test)]

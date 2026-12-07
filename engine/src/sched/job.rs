@@ -589,6 +589,10 @@ pub(crate) struct Job {
     pub(super) root_boundary: Option<usize>,
     /// Canonical tenant or trusted shared-namespace cache scope resolved at request auth.
     pub(super) tenant_scope: Option<Arc<str>>,
+    /// The job's tracing span. It carries `request_id` under `spans` once a caller names
+    /// the request with `set_request_id`; until then, and whenever tracing is off, it is a
+    /// disabled span whose `enter` is a no-op.
+    pub(super) span: tracing::Span,
 }
 
 pub(crate) struct JobHandle {
@@ -626,6 +630,7 @@ impl Job {
                 prefix_boundary: None,
                 root_boundary: None,
                 tenant_scope: None,
+                span: tracing::Span::none(),
             },
             JobHandle {
                 events: receiver,
@@ -643,6 +648,13 @@ impl Job {
     pub(super) fn take_state_sender(&mut self) -> oneshot::Sender<JobState> {
         let (idle, _never_read) = oneshot::channel();
         std::mem::replace(&mut self.state, idle)
+    }
+
+    /// Names this job's request, so every transition the worker reports for it nests under a
+    /// span that carries `request_id`. A disabled span costs one callsite check and no
+    /// allocation, so a job without a name, and every job while tracing is off, pays nothing.
+    pub(crate) fn set_request_id(&mut self, id: &str) {
+        self.span = crate::sched::worker::job_span(id);
     }
 
     /// Marks the first `boundary` prompt tokens as the reusable prefix. The engine restores a

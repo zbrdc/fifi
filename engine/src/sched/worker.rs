@@ -208,6 +208,8 @@ struct Shared {
 struct ActiveJob {
     cancel: Arc<AtomicBool>,
     events: mpsc::Sender<JobEvent>,
+    /// The job's tracing span, so a fan-out failure is reported under the job's request id.
+    span: tracing::Span,
 }
 
 impl Shared {
@@ -593,13 +595,27 @@ impl EngineHandle {
         job: Job,
         publish: impl FnOnce(&SyncSender<Message>, Message) -> Result<(), SubmitError>,
     ) -> Result<(), SubmitError> {
+        // The job moves into the queue message below, so the guard borrows a clone: a
+        // disabled span clones without allocating.
+        let submit_span = job.span.clone();
+        let _submit_span = submit_span.enter();
         if self.shared.stop.load(Ordering::SeqCst) {
+            tracing::info!(reason = "unavailable", "job rejected");
             return Err(SubmitError::Unavailable);
         }
         match self.state() {
-            EngineState::NativeFailed => return Err(SubmitError::NativeFailed),
-            EngineState::Error => return Err(SubmitError::LoadFailed),
-            EngineState::Stopped => return Err(SubmitError::Unavailable),
+            EngineState::NativeFailed => {
+                tracing::info!(reason = "engine_failed", "job rejected");
+                return Err(SubmitError::NativeFailed);
+            }
+            EngineState::Error => {
+                tracing::info!(reason = "load_failed", "job rejected");
+                return Err(SubmitError::LoadFailed);
+            }
+            EngineState::Stopped => {
+                tracing::info!(reason = "unavailable", "job rejected");
+                return Err(SubmitError::Unavailable);
+            }
             EngineState::Loading | EngineState::Ready | EngineState::Busy => {}
         }
         // Reserve the queue ticket before `try_admit` so `queued > 0` is visible
@@ -618,6 +634,11 @@ impl EngineHandle {
                 && least > max_cells
             {
                 self.shared.admission.record_rejected();
+                tracing::info!(
+                    reason = "insufficient_capacity",
+                    retry_after_secs = 1_u64,
+                    "job rejected"
+                );
                 return Err(SubmitError::InsufficientCapacity {
                     message: format!(
                         "insufficient KV capacity for {} prompt tokens (need at least {least} cells; \
@@ -639,9 +660,15 @@ impl EngineHandle {
             )
             .map_err(|reject| {
                 self.shared.admission.record_rejected();
+                tracing::info!(reason = "slo_overloaded", "job rejected");
                 SubmitError::SloOverloaded(reject)
             })?;
-        publish(&self.queue, Message::Job(job, ticket, reserve))
+        let published = publish(&self.queue, Message::Job(job, ticket, reserve));
+        match &published {
+            Ok(()) => tracing::info!(queued = self.queued(), "job queued"),
+            Err(_) => tracing::info!(reason = "queue_closed", "job rejected"),
+        }
+        published
     }
 
     /// Jobs waiting to be dequeued or currently attempting submission.
@@ -950,7 +977,21 @@ fn engine_error(message: impl Into<String>) -> EngError {
     }
 }
 
+/// The span a job's transitions nest under. It is created here, in the module that emits
+/// them, so its target is the worker's: a target filter that selects the worker selects the
+/// span as well, and one that does not disables both.
+/// The target every job transition is reported under, whichever worker path served the job:
+/// one `FIFI_TRACE_TARGET` selects the whole stream together with the job spans that carry
+/// the request ids, so a narrower per-path target can never drop the span from its events.
+pub(crate) const JOB_TARGET: &str = "inference_engine::sched::worker";
+
+pub(crate) fn job_span(request_id: &str) -> tracing::Span {
+    tracing::info_span!(target: JOB_TARGET, "job", request_id = %request_id)
+}
+
 fn reject(job: Job) {
+    let _span = job.span.enter();
+    tracing::warn!(stage = "engine_failed", "job failed");
     send_terminal(
         &job.events,
         JobEvent::Error(engine_error("engine is not available")),
@@ -958,6 +999,8 @@ fn reject(job: Job) {
 }
 
 fn cancel_unstarted(job: Job) {
+    let _span = job.span.enter();
+    tracing::info!(stage = "before_start", "job cancelled");
     job.generation.cancel.store(true, Ordering::SeqCst);
     send_cancelled(&job.events, prompt_tokens(&job.prompt));
 }
@@ -1069,6 +1112,7 @@ fn run_guarded(
                 &events,
                 JobEvent::Error(engine_error(format!("engine panicked: {message}"))),
             );
+            tracing::error!(stage = "panic", "job failed");
         }
         *lock(&shared.running) = None;
         for job in lock(&shared.active).drain(..) {
@@ -1077,6 +1121,10 @@ fn run_guarded(
                 &job.events,
                 JobEvent::Error(engine_error(format!("engine panicked: {message}"))),
             );
+            {
+                let _guard = job.span.enter();
+                tracing::error!(stage = "panic", "job failed");
+            }
         }
         drain(jobs, reject);
         // Last: dropping a payload can itself panic, and `shutdown` then reports that panic.
@@ -1282,6 +1330,10 @@ fn work_loaded<E: ExecutorOps>(
         ) {
             drop(ticket);
             shared.admission.record_rejected();
+            {
+                let _span = job.span.enter();
+                tracing::warn!(retry_after_secs = reject.retry_after_secs(), "job shed");
+            }
             send_terminal(
                 &job.events,
                 JobEvent::Overloaded {
@@ -1300,7 +1352,11 @@ fn work_loaded<E: ExecutorOps>(
             prefix_boundary,
             root_boundary,
             tenant_scope,
+            span,
         } = job;
+        // Every transition this iteration reports nests under the job's span, on this
+        // thread, until the iteration ends; a panic unwinds through the guard.
+        let _job_span = span.enter();
         // Register the cancel flag first and read `stop` second. `shutdown` sets `stop` first
         // and reads the flag second, so one of the two sees the other.
         *lock(&shared.running) = Some(Arc::clone(&generation.cancel));
@@ -1311,6 +1367,7 @@ fn work_loaded<E: ExecutorOps>(
         shared.set_state(EngineState::Busy);
         shared.admission.record_admitted();
         send_data(&events, JobEvent::Started);
+        tracing::info!("job started");
         let events = current.insert(events);
         executor.set_tenant_scope(tenant_scope.as_deref());
         let plan = PromptPlan {
@@ -1629,6 +1686,7 @@ fn run_job<E: ExecutorOps>(
     let _scope = crate::family::mem::alloc_sampler::request_scope();
     if generation.cancel.load(Ordering::SeqCst) {
         // A queued cancellation: nothing ran, so the session is untouched.
+        tracing::info!(stage = "queued", "job cancelled");
         send_cancelled(events, prompt_tokens);
         return EngineState::Ready;
     }
@@ -1636,6 +1694,7 @@ fn run_job<E: ExecutorOps>(
     // change: the executor refuses a prompt that cannot fit here, so the job costs the next job
     // nothing (no reset, no restore, no prefill, and its saved prefix survives).
     if let Err(error) = executor.check_prompt(plan.tokens.len()) {
+        tracing::warn!(stage = "prompt_check", "job failed");
         send_terminal(events, JobEvent::Error(error));
         return EngineState::Ready;
     }
@@ -1696,6 +1755,7 @@ fn run_job<E: ExecutorOps>(
             loop {
                 if !evict_for_retry(executor, Some(session), plan.tokens, &generation.cancel) {
                     if generation.cancel.load(Ordering::SeqCst) {
+                        tracing::info!(stage = "admission", "job cancelled");
                         send_cancelled(events, prompt_tokens);
                         return reset_state(executor, session, shared);
                     }
@@ -1717,6 +1777,7 @@ fn run_job<E: ExecutorOps>(
                     .pool_prompt_ceiling(&*session)
                     .is_some_and(|ceiling| ceiling < u64::from(prompt_tokens));
                 if fits_not {
+                    tracing::warn!(stage = "admission", "job failed");
                     let error = classified(
                         executor,
                         &*session,
@@ -1742,6 +1803,7 @@ fn run_job<E: ExecutorOps>(
             while let Err(EngError::MemoryPlan(_)) = retried {
                 if !evict_for_retry(executor, Some(session), plan.tokens, &generation.cancel) {
                     if generation.cancel.load(Ordering::SeqCst) {
+                        tracing::info!(stage = "prefill", "job cancelled");
                         send_cancelled(events, prompt_tokens);
                         return reset_state(executor, session, shared);
                     }
@@ -1782,6 +1844,7 @@ fn run_job<E: ExecutorOps>(
         Err(error) => return fail(executor, session, events, error, shared),
     };
     let ControlFlow::Continue(reused) = prefill else {
+        tracing::info!(stage = "prefill", "job cancelled");
         send_cancelled(events, prompt_tokens);
         return reset_state(executor, session, shared);
     };
@@ -1865,6 +1928,13 @@ fn run_job<E: ExecutorOps>(
             // The one report of this job's state kinds, sent while the sampler that owns two of
             // them is still alive. Every other exit drops the sender, which reads as no report.
             let _ = state.send(JobState::at_job_end(&generation.sampler, positions, finish));
+            let outcome = match finish {
+                Some(crate::tokenizer::DecodeFinish::Stop) => "stop",
+                Some(crate::tokenizer::DecodeFinish::Length) => "length",
+                Some(crate::tokenizer::DecodeFinish::Cancelled) => "cancelled",
+                None => "unfinished",
+            };
+            tracing::info!(outcome = outcome, "job finished");
             send_terminal(
                 events,
                 JobEvent::Finished(JobUsage {
@@ -2236,6 +2306,10 @@ fn fail<E: ExecutorOps>(
             format!("native failure: {}", error.describe()),
         ));
     }
+    tracing::warn!(
+        stage = if native { "native" } else { "runtime" },
+        "job failed"
+    );
     send_terminal(events, JobEvent::Error(error));
     if native {
         EngineState::NativeFailed
@@ -7836,5 +7910,119 @@ mod tests {
     fn the_engine_handle_can_be_shared_between_threads() {
         fn assert_shareable<T: Clone + Send + Sync + 'static>() {}
         assert_shareable::<EngineHandle>();
+    }
+    // ---- tracing adoption: the shared worker reports a job's transitions under its request id ----
+
+    fn worker_trace_file() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()))
+    }
+
+    fn lines_of(request_id: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(worker_trace_file())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["spans"][0]["fields"]["request_id"] == request_id)
+            .collect()
+    }
+
+    fn messages_of(request_id: &str) -> Vec<String> {
+        lines_of(request_id)
+            .iter()
+            .filter_map(|line| line["fields"]["message"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn a_job_reports_its_transitions_under_its_request_id() {
+        let path = worker_trace_file();
+        let id = format!("req-adoption-transitions-{}", std::process::id());
+        assert!(
+            crate::server::trace::install_for_test(&path, "inference_engine::sched::worker"),
+            "the worker tracing tests need the process subscriber"
+        );
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let engine = start_spy(2, Spy::new(vec![vec![0], vec![EOS]], &log));
+        let handle = engine.handle();
+        let (mut job, events) = job(&[7]);
+        job.set_request_id(&id);
+        let seen = run_one(&handle, job, events);
+        assert!(
+            matches!(seen.last(), Some(JobEvent::Finished(_))),
+            "{seen:?}"
+        );
+        drop(engine);
+        let messages = messages_of(&id);
+        for expected in ["job queued", "job started", "job finished"] {
+            assert!(
+                messages.iter().any(|message| message == expected),
+                "{expected} is missing from {messages:?}"
+            );
+        }
+        for line in lines_of(&id) {
+            assert!(line.get("request_id").is_none(), "{line}");
+            assert_eq!(line["spans"][0]["name"], "job", "{line}");
+        }
+    }
+
+    #[test]
+    fn a_job_cancelled_before_it_starts_reports_one_cancellation() {
+        let path = worker_trace_file();
+        let id = format!("req-adoption-cancelled-{}", std::process::id());
+        assert!(crate::server::trace::install_for_test(
+            &path,
+            "inference_engine::sched::worker"
+        ));
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let engine = start_spy(2, Spy::new(vec![vec![0]], &log));
+        let handle = engine.handle();
+        let (mut job, events) = job(&[7]);
+        job.set_request_id(&id);
+        job.generation.cancel.store(true, Ordering::SeqCst);
+        let seen = run_one(&handle, job, events);
+        // A cancellation is reported as an empty cancelled batch and a terminal Finished:
+        // nothing was generated.
+        assert!(
+            matches!(seen.last(), Some(JobEvent::Finished(usage)) if usage.completion_tokens == 0),
+            "a job cancelled before it starts generates nothing: {seen:?}"
+        );
+        drop(engine);
+        let lines = lines_of(&id);
+        let cancelled: Vec<_> = lines
+            .iter()
+            .filter(|line| line["fields"]["message"] == "job cancelled")
+            .collect();
+        assert_eq!(cancelled.len(), 1, "{lines:?}");
+        assert_eq!(cancelled[0]["fields"]["stage"], "before_start", "{lines:?}");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line["fields"]["message"] == "job started"),
+            "a job cancelled before it starts never reports a start: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_submit_the_queue_refuses_reports_its_reason() {
+        let path = worker_trace_file();
+        let id = format!("req-adoption-refused-{}", std::process::id());
+        assert!(crate::server::trace::install_for_test(
+            &path,
+            "inference_engine::sched::worker"
+        ));
+        let (handle, receiver) = queue_for_test(1);
+        drop(receiver);
+        let (mut job, _events) = job(&[7]);
+        job.set_request_id(&id);
+        let error = handle.try_submit(job).expect_err("a closed queue refuses");
+        assert!(matches!(error, SubmitError::Unavailable), "{error:?}");
+        let lines = lines_of(&id);
+        assert!(
+            lines.iter().any(|line| {
+                line["fields"]["message"] == "job rejected"
+                    && line["fields"]["reason"] == "queue_closed"
+            }),
+            "{lines:?}"
+        );
     }
 }

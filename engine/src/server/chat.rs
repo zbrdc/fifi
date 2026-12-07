@@ -608,6 +608,9 @@ pub(super) fn admit_many_for_tenant(
                 return Err(error.into());
             }
         };
+        // The worker reports this job's transitions under a span that carries the request
+        // id the request log's row carries; nothing else about the request crosses.
+        job.set_request_id(&head.id);
         job = job
             .with_arrived_at(arrived_at)
             .with_tenant_scope(state.resolve_tenant_scope(tenant));
