@@ -447,13 +447,35 @@ impl CapabilityRecord {
 
 static RECORD: OnceLock<CapabilityRecord> = OnceLock::new();
 
-/// This process's record: read once at engine start and printed there, on every host.
+/// This process's record: read once at engine start, on every host. It is computed silently;
+/// `print_record` writes the line an operator asked for.
 pub(crate) fn record() -> &'static CapabilityRecord {
-    RECORD.get_or_init(|| {
-        let record = CapabilityRecord::observe();
-        eprintln!("hardware capability: {}", record.line());
-        record
+    RECORD.get_or_init(CapabilityRecord::observe)
+}
+
+/// Whether the record was explicitly asked for. One implementation for every entry point, so
+/// `enginesrv serve` and `enginesrv doctor` agree on what turns it on.
+pub(crate) fn record_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let value = raw.trim();
+        value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("on")
     })
+}
+
+/// Print the record when `FIFI_CAPABILITY_RECORD` asks for it. Ordinary output stays quiet.
+pub(crate) fn print_record_if_requested() {
+    if record_requested(std::env::var("FIFI_CAPABILITY_RECORD").ok().as_deref()) {
+        print_record();
+    }
+}
+
+/// Writes this process's capability record as one line on standard error. The server calls it
+/// only when `FIFI_CAPABILITY_RECORD` asks for it: the record is a diagnostic, and ordinary
+/// startup output stays the banner.
+pub(crate) fn print_record() {
+    eprintln!("hardware capability: {}", record().line());
 }
 
 /// This process's execution profile as of now: the static part of the record and every refusal

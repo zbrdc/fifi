@@ -204,6 +204,14 @@ pub(super) async fn submit_many_for_tenant(
         input.engine.as_deref(),
         input.model.as_deref(),
     )?;
+    // A constraint this engine's executor does not enforce is refused here, before the request is
+    // queued and before any stream header is written. The workers repeat the check for a job that
+    // reaches them another way; both answer with the same sentence.
+    if input.constraint.is_some() && !entry.handle.enforces_output_constraints() {
+        return Err(ServerError::Eng(EngError::BadRequest(
+            crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
+        )));
+    }
     let mut sampling = SamplingParams::from_request(
         input.sampling.temperature,
         input.sampling.top_p,
@@ -815,6 +823,22 @@ mod tests {
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let entry = testkit::entry("e1", "model-a", engine, context_limit);
         router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
+    }
+
+    #[tokio::test]
+    async fn a_streaming_constrained_request_is_refused_before_any_stream_header() {
+        let refusing = constraint_probe_engine(Vec::new());
+        let router = app(&refusing, 4_096);
+        let (status, body) = post(
+            &router,
+            &request(json!({"stream": true, "response_format": {"type": "json_object"}})),
+        )
+        .await;
+        // A JSON refusal, not an SSE stream: nothing was written before the decision, and the
+        // engine never saw the job.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_request", "{body}");
+        assert_eq!(refusing.handle().state(), EngineState::Ready);
     }
 
     fn app_with_defaults(engine: &Engine, defaults: SamplingDefaults) -> Router {
@@ -2061,6 +2085,65 @@ mod tests {
         let bad_bias = request(json!({"logit_bias": {"258": 5.0}}));
         let (sb, _) = post(&router, &bad_bias).await;
         assert_eq!(sb, StatusCode::BAD_REQUEST);
+    }
+
+    /// An engine whose executor does not draw through the sampler (the `fake` family) refuses a
+    /// constrained request with 400 instead of answering it with unconstrained text. The
+    /// `enginesrv` reply of the fake engine is a fixed sentence, which is not JSON.
+    /// One engine per request, so no request can borrow another request's executor state.
+    fn constraint_probe_engine(script: Vec<Vec<u32>>) -> crate::sched::worker::Engine {
+        use crate::exec_fake::FakeExecutor;
+        use crate::sched::worker::spawn_engine;
+        spawn_engine(16, move |_| {
+            let fake = FakeExecutor::new(script, &[testkit::EOS], 32);
+            Ok((fake, Default::default()))
+        })
+        .expect("engine")
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_enforce_constraints_refuses_the_request() {
+        // Unconstrained: the engine answers.
+        let answering = constraint_probe_engine(vec![vec![testkit::EOS]]);
+        let (plain_status, plain) = post(&app(&answering, 4_096), &request(json!({}))).await;
+        assert_eq!(plain_status, StatusCode::OK, "{plain}");
+
+        // A constrained request is refused before the engine sees it. This executor's script is
+        // empty, so an admitted job would fail with `script exhausted` and leave the state moved.
+        let refusing = constraint_probe_engine(Vec::new());
+        assert!(!refusing.handle().enforces_output_constraints());
+        let router = app(&refusing, 4_096);
+        for constrained in [
+            json!({"response_format": {"type": "json_object"}}),
+            json!({
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "add", "parameters": {"type": "object"}}
+                }],
+                "tool_choice": "required"
+            }),
+        ] {
+            let (status, body) = post(&router, &request(constrained)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["code"], "bad_request", "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("does not enforce output constraints")),
+                "{body}"
+            );
+            // The refusal mutated nothing: no job ran, and the engine is still ready.
+            assert_eq!(refusing.handle().state(), EngineState::Ready);
+        }
+
+        // `text` is not a constraint: it still answers.
+        let text_engine = constraint_probe_engine(vec![vec![testkit::EOS]]);
+        let (text_status, text_body) = post(
+            &app(&text_engine, 4_096),
+            &request(json!({"response_format": {"type": "text"}})),
+        )
+        .await;
+        assert_eq!(text_status, StatusCode::OK, "{text_body}");
     }
 
     #[tokio::test]

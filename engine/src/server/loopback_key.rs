@@ -16,6 +16,10 @@ use super::config::{Config, StartupError};
 
 const FILE_NAME: &str = "loopback-key";
 const KEY_BYTES: usize = 32;
+/// The variable the getting-started configuration names. A simplified start reads it when its
+/// own variable (`ENGINESRV_API_KEY`) is unset, so a user who followed the tutorial and then ran
+/// `enginesrv serve` is not asked to export a second name.
+const COMPATIBILITY_KEY_ENV: &str = "FIFI_API_KEY";
 
 /// The file the key is kept in: `$XDG_CONFIG_HOME/fifi` or `~/.config/fifi`.
 pub(crate) fn key_path(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
@@ -47,6 +51,12 @@ pub(crate) fn listen_and_key(
         Ok(key) => key,
         Err(_) if simplified && address.ip().is_loopback() => {
             let variable = &config.api_key_env;
+            if let Some(key) = (host.env)(COMPATIBILITY_KEY_ENV).filter(|key| !key.is_empty()) {
+                say(&format!(
+                    "api key: {variable} is not set; using {COMPATIBILITY_KEY_ENV}"
+                ));
+                return Ok((address, key));
+            }
             let path = host.key_file.as_deref().ok_or_else(|| {
                 StartupError(format!(
                     "no home directory to keep a generated API key in; set {variable} to name one"
@@ -240,6 +250,46 @@ mod tests {
             &mut |line| said.push(line.to_string()),
         );
         (result, said)
+    }
+
+    #[test]
+    fn a_simplified_start_accepts_the_tutorial_key_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("loopback-key");
+        let lookup = |name: &str| match name {
+            "FIFI_API_KEY" => Some("tutorial-key".to_string()),
+            _ => None,
+        };
+        let mut said = Vec::new();
+        let (_, key) = listen_and_key(
+            &config("127.0.0.1:8080"),
+            true,
+            &Host {
+                env: &lookup,
+                key_file: Some(file.clone()),
+                terminal: false,
+            },
+            &mut |line| said.push(line.to_string()),
+        )
+        .expect("the compatibility variable is accepted");
+        assert_eq!(key, "tutorial-key");
+        assert!(
+            said.iter().any(|line| line.contains("using FIFI_API_KEY")),
+            "{said:?}"
+        );
+        // The read writes no key file, and a configured start still requires its own variable.
+        assert!(!file.exists());
+        let configured = listen_and_key(
+            &config("127.0.0.1:8080"),
+            false,
+            &Host {
+                env: &lookup,
+                key_file: Some(file),
+                terminal: false,
+            },
+            &mut |_| {},
+        );
+        assert!(configured.is_err());
     }
 
     #[test]

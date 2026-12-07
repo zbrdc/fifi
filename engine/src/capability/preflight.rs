@@ -148,6 +148,11 @@ pub struct Estimate {
     /// The largest context whose estimate fits the budget, when that is
     /// smaller than the requested one. A proposal, never applied.
     pub largest_fitting_context: Option<u32>,
+    /// How many sequences at the requested context the budget could hold once the weights, the
+    /// fixed state and the admission charges are paid, when that is known. A proposal in the
+    /// same terms as `largest_fitting_context`, never applied: the family's own session
+    /// capacity and load-time admission decide.
+    pub largest_fitting_sequences: Option<u32>,
     /// The runtime admission demand charged after the weights on the CUDA
     /// path: cache, fixed state, prefix device tip, staged KV8 rows, part
     /// charge, spare minimum, admission margin, and the measured runtime
@@ -557,6 +562,7 @@ fn rows_arm(
                 budget_limit_bytes: None,
                 budget_limit_is_policy_share: false,
                 largest_fitting_context: Some(largest),
+                largest_fitting_sequences: None,
                 admission_charges_bytes: 0,
                 admission_charge_terms: Vec::new(),
                 fit: ResourceFit::DoesNotFit,
@@ -1840,6 +1846,18 @@ fn estimate_q36(
         let positions = for_kv / per_position;
         (positions >= 2).then_some(u32::try_from(positions).unwrap_or(u32::MAX))
     };
+    // The same budget asked the other way: how many full-context sequences it could hold once
+    // the weights, the fixed state and the admission charges are paid.
+    let per_sequence = per_position.saturating_mul(u64::from(settings.context_limit));
+    let largest_fitting_sequences = match limit_bytes {
+        Some(limit) if per_sequence > 0 => {
+            let left = limit
+                .saturating_sub(weights.saturating_add(state_bytes).saturating_add(charges));
+            let sequences = left / per_sequence;
+            (sequences >= 1).then_some(u32::try_from(sequences).unwrap_or(u32::MAX))
+        }
+        _ => None,
+    };
     Ok(Estimate {
         weight_bytes: weights,
         kv_bytes_per_position: per_position,
@@ -1855,6 +1873,7 @@ fn estimate_q36(
         budget_limit_bytes: limit_bytes,
         budget_limit_is_policy_share: limit_is_policy_share,
         largest_fitting_context: largest_fitting,
+        largest_fitting_sequences,
         admission_charges_bytes: charges,
         admission_charge_terms: charge_terms,
         fit,
@@ -1889,6 +1908,7 @@ mod tests {
             budget_limit_bytes: limit,
             budget_limit_is_policy_share: true,
             largest_fitting_context: fitting,
+            largest_fitting_sequences: None,
             admission_charges_bytes: 0,
             admission_charge_terms: Vec::new(),
             fit,

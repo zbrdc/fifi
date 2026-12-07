@@ -22,14 +22,39 @@ The repository pins the exact Rust version it needs. `cargo` downloads it on fir
 
 ## 2. Get the source and build
 
+fifi is distributed as source. There is no published binary, install script, container image or
+service unit yet, so a checkout is the installation.
+
 ```sh
-git clone https://github.com/zbrdc/fifi.git
+git clone https://github.com/zbrdc/fifi.git   # or use the checkout you already have
 cd fifi/engine
-cargo build --release --bin enginesrv
+cargo build --locked --release --bin enginesrv
 ```
 
-This builds without a GPU backend, which is all the `fake` engine needs. For real models later, rebuild with `--features native-cuda` on Linux or `--features native-metal,native-mlx` on Apple Silicon.
+`--locked` builds the exact dependency versions the repository pins, so two builds of the same
+commit agree. The repository also pins the Rust toolchain (1.98.1); `cargo` downloads it on first
+use.
+
+This builds without a GPU backend, which is all the `fake` engine needs. For real models, rebuild
+with a backend:
+
+| Backend | Build command | Prerequisites |
+| --- | --- | --- |
+| NVIDIA GPU (Linux) | `cargo build --locked --release --bin enginesrv --features native-cuda` | NVIDIA driver and the CUDA 12 toolkit (`nvcc` 12.1 or newer; 12.8 or newer for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series) |
+| Apple Silicon | `cargo build --locked --release --bin enginesrv --features native-metal,native-mlx` | Xcode command line tools (`xcode-select --install`) |
+
 When it finishes, the server is at `target/release/enginesrv`.
+
+To put `enginesrv` on your `PATH` (in `~/.cargo/bin`), install it from the checkout with the same
+features you built:
+
+```sh
+cargo install --locked --path . --bin enginesrv                          # no backend
+cargo install --locked --path . --bin enginesrv --features native-cuda   # NVIDIA GPU
+```
+
+The optional web UI is a separate build that needs Node.js 20+ (`npm ci` and `npm run build` in
+`web/`); see [Use the web UI](how-to/web-ui.md).
 
 ## 3. Write a config file
 

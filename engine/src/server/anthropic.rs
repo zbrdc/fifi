@@ -1591,6 +1591,32 @@ mod tests {
         (status, body)
     }
 
+    #[tokio::test]
+    async fn a_forced_tool_choice_is_refused_when_the_engine_does_not_enforce_constraints() {
+        let engine = testkit::engine(testkit::script("ok"));
+        let app = app(&engine, 4_096);
+        let (status, body) = post(
+            &app,
+            &request(json!({
+                "tools": [{
+                    "name": "add",
+                    "input_schema": {"type": "object", "properties": {}}
+                }],
+                "tool_choice": {"type": "tool", "name": "add"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.to_string().contains("does not enforce output constraints"),
+            "{body}"
+        );
+        assert_eq!(
+            engine.handle().state(),
+            crate::sched::worker::EngineState::Ready
+        );
+    }
+
     async fn post_with_api_key(app: &Router, body: &Value) -> (StatusCode, Value) {
         let request = axum::http::Request::builder()
             .method("POST")

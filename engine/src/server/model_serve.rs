@@ -277,11 +277,39 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
         opts.try_to_slo_config()
             .map_err(|reason| StartupError(format!("serve --model: {reason}")))?;
     }
+    // Flag values that need no model are refused here, before anything is resolved and long
+    // before a hub name could download: a bad `--kv`, `--listen` or `--context` is the user's
+    // typo, not a property of the model.
+    validate_flag_values(&parsed)?;
     // No `--model` is the default start: `resolve_model_dir` chooses a local model.
     Ok(parsed)
 }
 
-const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce|auto] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
+/// The argument values whose validity does not depend on the model: the KV format, the listen
+/// address (the configuration path's own rule) and a positive context. Family-specific support
+/// (`--kv` on a family that has no KV option) is refused later, once the family is known.
+fn validate_flag_values(args: &ModelServeArgs) -> Result<(), StartupError> {
+    if let Some(kv) = args.kv_dtype.as_deref()
+        && !matches!(kv, "f32" | "bf16" | "q8")
+    {
+        return Err(StartupError(format!(
+            "serve --model: --kv needs one of f32, bf16, q8, got {kv:?}"
+        )));
+    }
+    if let Some(listen) = args.listen.as_deref() {
+        super::config::listen_address_of(listen)?;
+    }
+    if let Some(context) = args.context_limit
+        && context == 0
+    {
+        return Err(StartupError(
+            "serve --model: --context needs a positive token count, got 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce|auto] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
 
 /// Locates a built `web/dist` directory relative to cwd or the running binary when `--web` is passed.
 fn discover_web_dir() -> Result<PathBuf, StartupError> {
@@ -430,6 +458,7 @@ fn resolve_model_dir(args: &ModelServeArgs) -> Result<ModelServeArgs, StartupErr
     if let Some(wanted) = super::fetch_name::parse_wanted(&text) {
         return resolve_hub_name(args, &wanted);
     }
+
     if let Some(snapshot) = super::hf::cached_main_snapshot(&text) {
         eprintln!(
             "model: {text} resolved to the hub cache at {}",
@@ -529,14 +558,26 @@ fn resolve_hub_name(
     // The planner reads the machine once, and only when a choice needs it.
     let facts = std::cell::OnceCell::new();
     let measured = || facts.get_or_init(crate::capability::probe::probe);
+    // The planner asks this of a stub that holds the real GGUF header before it downloads
+    // anything: discovery (is the family one this build serves?) and the non-probing preflight
+    // (does this build have a backend for it, and do the checkpoint's own checks pass?). A
+    // refusal here costs one ranged header read, not a whole quantization.
     let accepts = |stub: &Path| {
         let mut stub_args = args_for_path(stub);
         if args.family.as_deref() == Some(sensenova::FAMILY) {
             stub_args.family.clone_from(&args.family);
         }
-        discover(&stub_args).map(|_| ())
+        let discovered = discover(&stub_args)?;
+        let report = preflight_report(
+            stub,
+            &discovered.tokenizer_dir,
+            &stub_args,
+            &discovered.family,
+        )?;
+        refuse_unsupported(stub, &report)
     };
-    let mut fit = |stub: &Path| planned_fit(stub, measured());
+    let mut capacity_note = |line: &str| eprintln!("{line}");
+    let mut fit = |stub: &Path| planned_fit(stub, measured(), &mut capacity_note);
     resolved.model_dir = super::fetch_name::resolve(
         &hub,
         wanted,
@@ -544,6 +585,9 @@ fn resolve_hub_name(
             accepts: &accepts,
             fit: &mut fit,
         },
+        // `--print-config` prints a configuration; it never retrieves a model artifact. The
+        // planner still reads the repo listing and the GGUF header, which is metadata.
+        !args.print_config,
         &mut |line| eprintln!("{line}"),
     )?;
     Ok(resolved)
@@ -559,10 +603,32 @@ fn args_for_path(path: &Path) -> ModelServeArgs {
 /// Whether the shared planner plans the stub's weights fully resident on this host's card at the
 /// default context: the preflight estimate's own fit. A plan with no estimate is not resident; a
 /// preflight that cannot run is an error.
-fn planned_fit(stub: &Path, facts: &HardwareFacts) -> Result<super::fetch_name::Fit, StartupError> {
+fn planned_fit(
+    stub: &Path,
+    facts: &HardwareFacts,
+    note: &mut dyn FnMut(&str),
+) -> Result<super::fetch_name::Fit, StartupError> {
     use super::fetch_name::Fit;
     let report = preflight::preflight(stub, stub, &preflight::Candidate::default(), facts)
         .map_err(|error| StartupError(describe_error(&error)))?;
+    // One line per candidate the planner weighs, from the same estimate the fit call reads: what
+    // fits, at which context, and how many sequences that context could hold. The sequences are
+    // a proposal; load-time admission decides.
+    if let Some(estimate) = &report.estimate {
+        note(&format!(
+            "capacity: {} at context {}; about {} sequence(s) at that context (a proposal; load-time admission decides)",
+            match estimate.fit {
+                preflight::ResourceFit::Fits => "fits",
+                preflight::ResourceFit::DoesNotFit => "does not fit",
+                preflight::ResourceFit::Unknown => "fit unknown",
+            },
+            estimate.context_limit,
+            estimate
+                .largest_fitting_sequences
+                .map(|sequences| sequences.to_string())
+                .unwrap_or_else(|| "an unknown number of".to_string()),
+        ));
+    }
     Ok(match report.estimate {
         Some(estimate) if estimate.fit == preflight::ResourceFit::Fits => Fit::Resident,
         _ => Fit::NotResident,
@@ -582,19 +648,46 @@ struct Vetted {
 /// Discovery and the preflight of a serving process: every check that needs no device. CUDA
 /// facts stay deliberately unavailable (the module docs); host facts are a /proc read the
 /// system endpoint already does per request. An unsupported verdict is the error.
-fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
-    let discovered = discover(args)?;
+/// The non-probing preflight of one model path: the same report `enginesrv check` prints, with
+/// the family the discovery named. `vet` runs it after resolution and the hub planner runs it on
+/// a header stub before any download, so both refuse a model this build cannot serve with the
+/// same text.
+fn preflight_report(
+    model_path: &Path,
+    tokenizer_path: &Path,
+    args: &ModelServeArgs,
+    family: &str,
+) -> Result<preflight::PreflightReport, StartupError> {
     let facts = HardwareFacts {
         backends: CompiledBackends::of_this_build(),
         cuda: no_cuda_facts(),
         host: crate::capability::probe::probe_host(),
     };
     let candidate = preflight::Candidate {
-        family: Some(discovered.family.clone()),
+        family: Some(family.to_string()),
         context_limit: args.context_limit,
         kv_dtype: args.kv_dtype.clone(),
         prefill_rows: None,
     };
+    preflight::preflight(model_path, tokenizer_path, &candidate, &facts)
+        .map_err(|error| StartupError(describe_error(&error)))
+}
+
+/// The refusal for a report this build cannot serve, in the `serve --model` voice.
+fn refuse_unsupported(path: &Path, report: &preflight::PreflightReport) -> Result<(), StartupError> {
+    if report.verdict == preflight::Verdict::Unsupported {
+        return Err(StartupError(format!(
+            "serve --model: this build cannot serve {}:\n{}next: {}",
+            path.display(),
+            failed_checks(report),
+            report.next_step
+        )));
+    }
+    Ok(())
+}
+
+fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
+    let discovered = discover(args)?;
     // SenseNova uses the selected GGUF for both weights and tokenizer, even for directory
     // input with external tokenizer files or other GGUF families beside it.
     let embedded = if discovered.family == sensenova::FAMILY {
@@ -607,16 +700,8 @@ fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
     };
     let model_path = embedded.as_deref().unwrap_or(&args.model_dir);
     let tokenizer_path = embedded.as_deref().unwrap_or(&discovered.tokenizer_dir);
-    let report = preflight::preflight(model_path, tokenizer_path, &candidate, &facts)
-        .map_err(|error| StartupError(describe_error(&error)))?;
-    if report.verdict == preflight::Verdict::Unsupported {
-        return Err(StartupError(format!(
-            "serve --model: this build cannot serve {}:\n{}next: {}",
-            args.model_dir.display(),
-            failed_checks(&report),
-            report.next_step
-        )));
-    }
+    let report = preflight_report(model_path, tokenizer_path, args, &discovered.family)?;
+    refuse_unsupported(&args.model_dir, &report)?;
     Ok(Vetted {
         args: args.clone(),
         discovered,
@@ -720,6 +805,10 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         tenant_keys_env: Default::default(),
         tenant_namespaces: Default::default(),
+        // Unset, so the family default decides (`run::default_prefix_reuse`): the qualified
+        // paths - Qwen3.6 and Bolt on CUDA, Qwen3.6 on Apple Silicon MLX when host memory fits -
+        // come on by themselves, and every other family stays off. An explicit `false` in a
+        // printed configuration is the rollback.
         prefix_reuse: None,
         sample_trace: false,
         supervised_engines: false,
@@ -825,6 +914,8 @@ pub(crate) fn config_json(config: &Config) -> String {
             "api_key_env": config.api_key_env,
             "engines": [entry],
         });
+        // Unset is omitted rather than printed as null: the file then takes the family's qualified
+        // default, and a reader does not have to know that `null` means "not specified".
         if let Some(prefix_reuse) = config.prefix_reuse {
             document["prefix_reuse"] = json!(prefix_reuse);
         }
@@ -862,6 +953,8 @@ pub(crate) fn config_json(config: &Config) -> String {
         "api_key_env": config.api_key_env,
         "engines": [entry],
     });
+    // Unset is omitted rather than printed as null: the file then takes the family's qualified
+    // default, and a reader does not have to know that `null` means "not specified".
     if let Some(prefix_reuse) = config.prefix_reuse {
         document["prefix_reuse"] = json!(prefix_reuse);
     }
@@ -1301,6 +1394,60 @@ mod tests {
         assert_eq!(flash_next_family(Path::new("/nonexistent")), None);
     }
 
+    /// The flag values that need no model are refused while parsing, before anything is resolved
+    /// and long before a hub name could download.
+    #[test]
+    fn flag_values_that_need_no_model_are_refused_while_parsing() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["--model".to_string(), "/m".to_string()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            super::parse_args(&argv)
+        };
+        for (flag, value, wanted) in [
+            ("--kv", "int4", "one of f32, bf16, q8"),
+            ("--listen", "0.0.0.0:18791", "loopback"),
+            ("--listen", "127.0.0.1:8788", "8788"),
+            ("--listen", "not-an-address", "not an address"),
+            ("--context", "0", "positive token count"),
+        ] {
+            let error = parse(&[flag, value]).expect_err("refused");
+            assert!(error.0.contains(wanted), "{flag} {value}: {}", error.0);
+        }
+        // The accepted values still parse.
+        for kv in ["f32", "bf16", "q8"] {
+            assert!(parse(&["--kv", kv]).is_ok(), "{kv}");
+        }
+        assert!(parse(&["--listen", "127.0.0.1:18791"]).is_ok());
+        assert!(parse(&["--listen", "[::1]:18791"]).is_ok());
+        assert!(parse(&["--context", "1"]).is_ok());
+    }
+
+    /// The gate the hub planner runs on a header stub before any download is the same one `vet`
+    /// runs after resolution: on a build with no backend, a real model directory is refused with
+    /// the preflight's own checks and next step.
+    #[test]
+    fn the_pre_download_gate_refuses_what_this_build_cannot_serve() {
+        let dir = model_dir(Some("qwen3_5_moe"), true, false);
+        let args = args_for(dir.path());
+        let discovered = super::discover(&args).expect("discovery names the family");
+        let report = super::preflight_report(
+            dir.path(),
+            &discovered.tokenizer_dir,
+            &args,
+            &discovered.family,
+        )
+        .expect("the preflight runs");
+        if cfg!(all(feature = "native-cuda", target_os = "linux"))
+            || cfg!(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))
+        {
+            // A build with a backend serves the fixture, so there is nothing to refuse here.
+            return;
+        }
+        let error = super::refuse_unsupported(dir.path(), &report).expect_err("refused");
+        assert!(error.0.contains("this build cannot serve"), "{}", error.0);
+        assert!(error.0.contains("next:"), "{}", error.0);
+    }
+
     #[test]
     fn a_sensenova_name_refuses_foreign_flags_before_any_download() {
         let args = ModelServeArgs {
@@ -1555,7 +1702,10 @@ mod tests {
         let reread = Config::from_file(&file).expect("the printed config is a valid file");
         assert_eq!(reread.listen, "127.0.0.1:9100");
         assert_eq!(reread.api_key_env, "ENGINESRV_API_KEY");
+        // Unset: the printed configuration carries no `prefix_reuse` key, so the family's
+        // qualified default applies when the file is started.
         assert_eq!(reread.prefix_reuse, None);
+        assert!(!printed.contains("prefix_reuse"), "{printed}");
         assert_eq!(reread.engines.len(), 1);
         let engine = &reread.engines[0];
         assert_eq!(engine.family, "qwen3_6_35b_a3b");

@@ -106,6 +106,26 @@ pub(crate) fn known_gguf_architectures() -> String {
 /// The port of another service on the same Mac. The server never binds it.
 const REFUSED_PORT: u16 = 8788;
 
+/// The one listen rule: a parseable loopback address on a port this host does not owe to another
+/// service. The configuration path and the early `serve --model` argument check both call it, so
+/// a `--listen` value is refused for the same reason a configuration file's `listen` is.
+pub(crate) fn listen_address_of(text: &str) -> Result<SocketAddr, StartupError> {
+    let address: SocketAddr = text
+        .parse()
+        .map_err(|error| StartupError(format!("listen {text} is not an address: {error}")))?;
+    if !address.ip().is_loopback() {
+        return Err(StartupError(format!(
+            "listen {text} must be a loopback address (127.0.0.1 or ::1)"
+        )));
+    }
+    if address.port() == REFUSED_PORT {
+        return Err(StartupError(format!(
+            "listen {text} uses port {REFUSED_PORT}, which belongs to another service"
+        )));
+    }
+    Ok(address)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -786,22 +806,7 @@ impl Config {
     }
 
     pub(crate) fn listen_address(&self) -> Result<SocketAddr, StartupError> {
-        let address: SocketAddr = self.listen.parse().map_err(|error| {
-            StartupError(format!("listen {} is not an address: {error}", self.listen))
-        })?;
-        if !address.ip().is_loopback() {
-            return Err(StartupError(format!(
-                "listen {} must be a loopback address (127.0.0.1 or ::1)",
-                self.listen
-            )));
-        }
-        if address.port() == REFUSED_PORT {
-            return Err(StartupError(format!(
-                "listen {} uses port {REFUSED_PORT}, which belongs to another service",
-                self.listen
-            )));
-        }
-        Ok(address)
+        listen_address_of(&self.listen)
     }
 
     /// The error never shows the value.
@@ -1034,18 +1039,54 @@ pub fn parse_check_config_args(args: &[String]) -> Result<Option<PathBuf>, Start
 }
 
 pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
+    const HELP: &str = "run `enginesrv --help` for every command and flag";
     match args {
         [flag, path] if flag == "--config" => Ok(PathBuf::from(path)),
-        _ => Err(StartupError(
-            "usage: enginesrv --config <path> (or the simplified enginesrv serve --model <dir>)"
-                .to_string(),
-        )),
+        [flag] if flag == "--config" => Err(StartupError(format!(
+            "--config needs a path: enginesrv --config <path>\n{HELP}"
+        ))),
+        [flag, _path, extra, ..] if flag == "--config" => Err(StartupError(format!(
+            "unknown argument {extra:?} beside --config (the configuration file carries the settings; \
+             `enginesrv serve --help` lists the flags of a simplified start)\n{HELP}"
+        ))),
+        [flag, ..] if flag.starts_with('-') => Err(StartupError(format!(
+            "unknown argument {flag:?}\n{HELP}"
+        ))),
+        [word, ..] => Err(StartupError(format!(
+            "unknown command {word:?}\n{HELP}"
+        ))),
+        _ => Err(StartupError(format!(
+            "no command given: enginesrv --config <path> serves a configuration file, \
+             enginesrv serve --model <path> serves one model\n{HELP}"
+        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Config, FakeOptions, StartupError, config_path};
+
+    /// A wrong invocation names what was wrong and points at `--help`.
+    #[test]
+    fn a_wrong_invocation_names_the_argument() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let missing = config_path(&args(&["--config"])).expect_err("needs a path");
+        assert!(missing.0.contains("--config needs a path"), "{}", missing.0);
+        assert!(missing.0.contains("--help"), "{}", missing.0);
+        let extra = config_path(&args(&["--config", "f.json", "--verbose"])).expect_err("unknown");
+        assert!(extra.0.contains("\"--verbose\""), "{}", extra.0);
+        let flag = config_path(&args(&["--verbose"])).expect_err("unknown");
+        assert!(flag.0.contains("unknown argument \"--verbose\""), "{}", flag.0);
+        let word = config_path(&args(&["frobnicate"])).expect_err("unknown");
+        assert!(word.0.contains("unknown command \"frobnicate\""), "{}", word.0);
+        let none = config_path(&[]).expect_err("no command");
+        assert!(none.0.contains("no command given"), "{}", none.0);
+        assert_eq!(
+            config_path(&args(&["--config", "f.json"])).expect("ok"),
+            std::path::PathBuf::from("f.json")
+        );
+    }
+
     use std::path::{Path, PathBuf};
 
     fn write(dir: &Path, text: &str) -> PathBuf {
@@ -1723,8 +1764,21 @@ mod tests {
             args(&["--conf", "a"]),
         ] {
             let error = config_path(&bad).expect_err("usage error");
-            assert!(error.to_string().contains("usage"), "{error}");
+            // The printed line is `enginesrv: {error}`, so the message itself carries no prefix.
+            let text = error.to_string();
+            assert!(!text.starts_with("enginesrv:"), "{text}");
+            assert!(text.contains("enginesrv --help"), "{text}");
+            assert!(text.contains("enginesrv"), "{text}");
         }
+        // Each refusal names its own problem, not one generic usage line.
+        let refusal = |items: &[&str]| config_path(&args(items)).expect_err("refused").0;
+        assert!(refusal(&["--config"]).contains("--config needs a path"));
+        assert!(
+            refusal(&["--config", "a", "b"]).contains("unknown argument \"b\" beside --config")
+        );
+        assert!(refusal(&["--conf", "a"]).contains("unknown argument \"--conf\""));
+        assert!(refusal(&["a.json"]).contains("unknown command \"a.json\""));
+        assert!(refusal(&[]).contains("no command given"));
     }
 
     const NEMOTRON: &str = r#""family": "nemotron35""#;

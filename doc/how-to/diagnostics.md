@@ -7,31 +7,49 @@ None loads model weights, starts a server, or touches the network.
 enginesrv doctor [--config <path>] [--json | --bundle <file>]
 enginesrv check <model_dir-or-gguf> [--tokenizer-dir <dir>] [--family <name>]
                  [--context <tokens>] [--kv <f32|bf16|q8>] [--json]
-enginesrv config validate <path>
+enginesrv config validate <path> [--json]
 enginesrv config effective <path> [--json]
 enginesrv --check-config [--config] <path>
 ```
+
+## Which surface answers which question
+
+| Question | Surface |
+| --- | --- |
+| Would this configuration file start? | `enginesrv config validate <path> [--json]` — the same preflight `--check-config` runs |
+| What would `enginesrv serve --model` start? | `enginesrv serve --model <path> --print-config` (never downloads a model) |
+| Can this build and this machine serve it? | `enginesrv doctor [--json]` and `enginesrv check <model_dir-or-gguf>` |
+| What is a running server doing now? | `GET /v1/system` (facts, settings and capabilities), `GET /metrics` (counters and gauges), `GET /v1/logs` (the lifecycle ring) |
+| What happened at startup? | the banner on standard error, and the same lifecycle lines in `GET /v1/logs` |
+| What should I attach to an issue? | `enginesrv doctor --bundle <file>` |
+
+`GET /v1/logs` holds lifecycle lines only — listening, engine registration, hub download progress
+and failures — with counts, names and clocks; it never holds a key, a prompt or a reply. The
+hardware capability record is a diagnostic: it is computed on every engine start and printed only
+when `FIFI_CAPABILITY_RECORD` is `1`, `true` or `on`.
 
 - `doctor` — what this build can serve on this machine: compiled backends,
   CUDA device and free VRAM, host RAM and threads. With `--config`, it also
   checks that file (`--json` and `--bundle` are mutually exclusive).
 - `check` — a model directory or one `.gguf` file: compatibility verdict,
-  the checks behind it, and a memory estimate where supported. An explicit
+  the checks behind it, and a memory estimate where supported. The estimate
+  also proposes the largest context that fits and how many sequences that
+  context could hold; both are proposals, and load-time admission decides. An explicit
   file excludes other weight files in the directory. It takes its tokenizer
   and geometry from its own header. A directory reads side files only
   when `--tokenizer-dir` names it. For Qwen3.6 CUDA, the weight check names the
   selected GGUF and the estimate uses its byte count. Exit 0 when servable.
-- `config validate` — parses a JSON configuration file and checks that its
-  engine directories exist (without requiring the API key environment variable
-  to be set in the current shell).
+- `config validate <path> [--json]` — the same startup preflight as
+  `--check-config`, run against a file: JSON syntax, schema bounds, loopback
+  listen address, `api_key_env` and `tenant_keys_env` presence, `web_dir/index.html`,
+  and the model and tokenizer directories. It does not touch GPUs or bind a port.
+  Exit 0 when the configuration would start.
 - `config effective` — the resolved configuration with the origin of every
   value (`config file`, `environment`, `derived`, `default`, or
   `ignored on this backend`).
-- `--check-config` — full startup preflight check: validates JSON syntax,
-  schema bounds, loopback listen address, `api_key_env` and `tenant_keys_env`
-  presence in the environment, `web_dir/index.html`, and filesystem paths,
-  printing a `PreflightSummary` JSON object and exiting `0` without touching
-  GPUs or binding a port.
+- `--check-config` — the same preflight at startup, printing a
+  `PreflightSummary` JSON object and exiting `0` without touching GPUs or
+  binding a port. `enginesrv doctor --config <path>` reports the same facts.
 
 ## The support bundle
 

@@ -1591,6 +1591,24 @@ fn work_loop<E: ExecutorOps>(
                 drop(reserve);
                 continue;
             }
+            // A constraint this executor does not enforce is refused before the job takes a slot:
+            // the alternative is a reply that silently ignores the client's `response_format`.
+            if job.generation.sampler.is_constrained()
+                && !executor.enforces_output_constraints()
+            {
+                if !fresh {
+                    unregister(shared, &job);
+                }
+                send_terminal(
+                    &job.events,
+                    JobEvent::Error(EngError::BadRequest(
+                        crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
+                    )),
+                );
+                drop(ticket);
+                drop(reserve);
+                continue;
+            }
             // Bind dequeued job to the worker's live reservation set (upgrading
             // any retained queued entry or refreshing stale pre-reload reserves).
             shared.slo.bind_dequeued_reserve(

@@ -16,7 +16,9 @@ The endpoints are `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
 and `/v1/messages`.
 
 Read the [getting-started guide](doc/getting-started.md) to build `enginesrv`
-and send a first request. Then run `enginesrv serve --model <path or org/repo>`
+and send a first request. fifi is distributed as source: there is no published
+binary or install script yet, and the guide lists the prerequisites for each
+backend, the exact build commands, and how to put `enginesrv` on your `PATH`. Then run `enginesrv serve --model <path or org/repo>`
 to start a model without a configuration file. See
 [Serve a model without a config file](doc/how-to/serve-a-model.md) and
 [Connect a client](doc/how-to/clients.md).

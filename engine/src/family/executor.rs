@@ -194,6 +194,19 @@ pub(crate) trait ExecutorOps {
             "this executor does not support decode windows".into(),
         ))
     }
+    /// Whether every token this executor commits is drawn through the job's `Sampler`, or through
+    /// a device shortcut that stands down while a constraint is attached
+    /// (`Sampler::blocks_device_draw`). When this is `true`, a request's output constraint
+    /// (`response_format`, `text.format`, or a forced `tool_choice`) is enforced. An executor that
+    /// emits tokens without consulting the sampler says `false`: the workers then refuse a
+    /// constrained request instead of answering it with unconstrained text.
+    ///
+    /// The default is `true` because the production executors share that contract: they either
+    /// call `Sampler::sample` or gate their device pick on the sampler's own stand-down. The one
+    /// executor that scripts its tokens - the `fake` test engine - overrides it.
+    fn enforces_output_constraints(&self) -> bool {
+        true
+    }
     /// Whether a new session can be allocated now. The batch worker asks before a timed retry of a
     /// job that the executor refused for lack of memory, so a retry that cannot fit does not pay an
     /// allocation, a zero fill and a stream drain while other streams decode. The default says yes.
@@ -1852,6 +1865,15 @@ where
     B: ExecutorOps<Session = DecodeSession>,
 {
     type Session = DecodeSession;
+
+    /// The wrapper answers for the side that is actually running: a side that cannot enforce an
+    /// output constraint must not be reported as enforcing it.
+    fn enforces_output_constraints(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.enforces_output_constraints(),
+            Self::Spec(b) => b.enforces_output_constraints(),
+        }
+    }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         match self {

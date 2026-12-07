@@ -49,6 +49,9 @@ pub(crate) struct EngineEntry {
     /// True when the chat handler sends the prompt boundary of each job to the engine
     /// (`prefix_reuse` in the configuration file).
     pub(crate) prefix_reuse: bool,
+    /// Why prefix reuse is on or off for this engine: the family default's reason when neither
+    /// key is set, or the configuration key that decided it. `GET /v1/system` reports it.
+    pub(crate) prefix_reuse_reason: String,
     /// The warm tokenizer keeps the active conversation's rendered head and IDs.
     /// A proven turn can serve an exact retry when its inputs and tokenizer match.
     /// With seeded retries and an extra byte budget, one displaced turn may also

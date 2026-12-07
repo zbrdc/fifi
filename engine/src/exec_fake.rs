@@ -346,6 +346,13 @@ impl ExecutorOps for FakeExecutor {
 
     type Session = FakeSession;
 
+    /// The fake replays a scripted token list and never consults the sampler, so it cannot honour
+    /// `response_format`, `text.format` or a forced `tool_choice`. The workers refuse such a
+    /// request against this engine rather than returning text that ignores the constraint.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn max_seqs(&self) -> usize {
         self.max_seqs
     }

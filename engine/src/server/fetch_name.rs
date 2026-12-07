@@ -329,6 +329,7 @@ pub(crate) fn resolve(
     hub: &Arc<HfHub>,
     wanted: &Wanted,
     planner: Planner<'_>,
+    allow_download: bool,
     say: &mut dyn FnMut(&str),
 ) -> Result<PathBuf, StartupError> {
     let repo = wanted.repo.as_str();
@@ -359,6 +360,18 @@ pub(crate) fn resolve(
             say(&announce("cache", repo, &held, &picked, &why));
             return Ok(snapshot.join(&picked.first().path));
         }
+    }
+    if !allow_download {
+        // The caller asked for a configuration, not a model: say what the cache lacks and how to
+        // fetch it, without contacting the hub for an artifact.
+        let wanted_quant = wanted
+            .quant
+            .as_deref()
+            .map(|label| format!("{label} quantization of"))
+            .unwrap_or_else(|| "complete quantization of".to_string());
+        return Err(StartupError(format!(
+            "serve --model {repo}: --print-config never downloads a model, and the hub cache holds no {wanted_quant} this repo; fetch it first (`hf download {repo}` or `enginesrv serve --model {repo}` once), or pass a local path"
+        )));
     }
     fetch(hub, wanted, planner, say)
 }

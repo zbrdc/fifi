@@ -7,11 +7,11 @@ export ENGINESRV_API_KEY=my-secret-key
 enginesrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
 
-The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. When `ENGINESRV_API_KEY` is unset or empty on `enginesrv serve`, the server creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error (`--config` starts still require the configured environment variable to be set).
+The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. When `ENGINESRV_API_KEY` is unset or empty on `enginesrv serve`, the server creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error (`--config` starts still require the configured environment variable to be set). When `ENGINESRV_API_KEY` is unset, a simplified start also accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
 
 Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before sending requests; see [Connect a client](clients.md).
 
-`enginesrv serve` leaves `prefix_reuse` unset in its synthesized configuration so each family's qualified default applies automatically (see [How conversation reuse works](../explanation/prefix-reuse.md)). To disable reuse explicitly or configure multiple engines, print the generated configuration with `--print-config`, set `"prefix_reuse": false` (or adjust entries), and launch with `--config`.
+`enginesrv serve` leaves `prefix_reuse` unset in its synthesized configuration so each family's qualified default applies automatically (see [How conversation reuse works](../explanation/prefix-reuse.md)): conversation reuse is enabled where it is qualified for the model and backend, and disabled otherwise. To disable reuse explicitly or configure multiple engines, print the generated configuration with `--print-config`, set `"prefix_reuse": false` (or adjust entries), and launch with `--config`.
 
 ## What `--model` accepts
 
@@ -43,7 +43,7 @@ GGUF auto-detection maps `qwen35moe` to `qwen3_6_35b_a3b`, `gemma4` to `gemma4` 
 | `--slo-prefill-chunk <tokens>` | Bound prefill chunk size in tokens (`>= 1`) for SLO interleaving. |
 | `--slo-adaptive-chunk` | Adjust prefill chunk size dynamically from observed decode inter-token latency. |
 | `--slo-itl-target-ms <ms>` | Target inter-token latency in milliseconds (`> 0`) for adaptive chunking. |
-| `--print-config` | Print the equivalent JSON configuration file to standard output and exit `0`. |
+| `--print-config` | Print the equivalent JSON configuration file to standard output and exit `0`. It never downloads a model: for a hub repository that is not in the cache it refuses and names the next step. |
 
 See the [configuration reference](../reference/configuration.md) for all JSON keys.
 

@@ -1353,6 +1353,28 @@ mod tests {
         router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
     }
 
+    #[tokio::test]
+    async fn a_text_format_constraint_is_refused_when_the_engine_does_not_enforce_constraints() {
+        let engine = testkit::engine(testkit::script("ok"));
+        let app = app(&engine, 4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "input": "hi",
+                "store": false,
+                "text": {"format": {"type": "json_object"}}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.to_string().contains("does not enforce output constraints"),
+            "{body}"
+        );
+        assert_eq!(engine.handle().state(), EngineState::Ready);
+    }
+
     async fn post(app: &Router, body: &Value) -> (StatusCode, Value) {
         let (status, _headers, bytes) =
             testkit::send(app, testkit::post_json("/v1/responses", body)).await;

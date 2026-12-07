@@ -13,21 +13,34 @@ use super::{
     preflight::{Candidate, PreflightReport, Verdict},
     probe::HardwareFacts,
 };
+use crate::server::config::PreflightSummary;
 
 pub const USAGE: &str = "\
 usage:
   enginesrv --config <path>            serve (same as `serve --config <path>`)
-  enginesrv serve --model <path>        simplified startup: discover the model,
+  enginesrv serve [--model <path>]      simplified startup: discover the model,
                     preflight it, and serve the qualified defaults
-                    ([--tokenizer-dir <dir>] [--family <name>]
-                    [--context <tokens>] [--kv <f32|bf16|q8>] [--listen <addr>]
-                    [--print-config])
-  enginesrv doctor [--config <path>] [--json] [--bundle <file>]
+  enginesrv doctor [--config <path>] [--json | --bundle <file>]
   enginesrv check <model_path> [--tokenizer-dir <dir>] [--family <name>]
                     [--context <tokens>] [--kv <f32|bf16|q8>] [--json]
-  enginesrv config validate <path>
+  enginesrv config validate <path> [--json]
   enginesrv config effective <path> [--json]
+  enginesrv --check-config <path>      same check as `config validate`, JSON output
   enginesrv --help | --version
+
+serve options (all optional; `enginesrv serve --help` lists them):
+  --model <dir|file.gguf|name|org/repo[:QUANT]>   what to serve; omitted picks the
+                    most recent local model this build can serve
+  --tokenizer-dir <dir>   read tokenizer files from <dir>
+  --family <name>         override family detection
+  --context <tokens>      context limit
+  --kv <f32|bf16|q8>      KV cache format (Qwen3.6 families)
+  --listen <addr>         loopback listen address (default 127.0.0.1:18791)
+  --web | --web-dir <dir> serve the built web UI from web/dist or <dir>
+  --print-config          print the equivalent JSON configuration and exit; never downloads
+  --purge-kv-cache        empty the on-disk prefix cache directories before starting
+  --slo-mode <off|observe|enforce|auto> --slo-ttft-ms <ms> --slo-tpot-ms <ms>
+  --slo-prefill-chunk <tokens> --slo-adaptive-chunk --slo-itl-target-ms <ms>
 
 doctor  Report what this build can serve on this machine: compiled
         backends, CUDA device and free VRAM, host RAM and threads.
@@ -42,9 +55,12 @@ check   Preflight one model directory or GGUF file: compatibility verdict, the
         checks behind it, and a memory estimate against the probed
         free memory. Exit 0 when servable, 1 otherwise.
 config validate
-        Parse and validate a configuration file, including that the
-        environment variable named by api_key_env is set (its value is
-        never printed).
+        The startup preflight of a configuration file: JSON syntax and
+        schema, the loopback listen address, the key environment
+        variables named by api_key_env and tenant_keys_env (their values
+        are never printed), web_dir/index.html, and that every model_dir
+        and tokenizer_dir exists. `--json` prints the machine-readable
+        summary. Exit 0 when the file would start.
 config effective
         Print the resolved configuration with the origin of every
         principal setting (config file, environment, derived,
@@ -68,7 +84,7 @@ pub enum Action {
         candidate: Candidate,
         json: bool,
     },
-    ConfigValidate(PathBuf),
+    ConfigValidate(PathBuf, bool),
     ConfigEffective(PathBuf, bool),
 }
 
@@ -82,9 +98,12 @@ pub fn parse(args: &[String]) -> Option<Result<Action, String>> {
         Some("doctor") => Some(parse_doctor(&args[1..])),
         Some("check") => Some(parse_check(&args[1..])),
         Some("config") => Some(match args.get(1).map(String::as_str) {
-            Some("validate") => match args.get(2) {
-                Some(path) if args.len() == 3 => Ok(Action::ConfigValidate(PathBuf::from(path))),
-                _ => Err("usage: enginesrv config validate <path>".to_string()),
+            Some("validate") => match (args.get(2), args.get(3)) {
+                (Some(path), None) => Ok(Action::ConfigValidate(PathBuf::from(path), false)),
+                (Some(path), Some(flag)) if flag == "--json" && args.len() == 4 => {
+                    Ok(Action::ConfigValidate(PathBuf::from(path), true))
+                }
+                _ => Err("usage: enginesrv config validate <path> [--json]".to_string()),
             },
             Some("effective") => match (args.get(2), args.get(3)) {
                 (Some(path), None) => Ok(Action::ConfigEffective(PathBuf::from(path), false)),
@@ -207,6 +226,9 @@ pub fn run(action: &Action) -> Result<(), String> {
             json,
             bundle,
         } => {
+            // The same explicit switch the server honours: `doctor` is the diagnostics command,
+            // so this is where an operator asks for the record.
+            crate::family::hardware_capability::print_record_if_requested();
             if let Some(destination) = bundle {
                 println!(
                     "{}\ninspect the bundle before sharing it: it is one JSON file with a summary",
@@ -217,10 +239,18 @@ pub fn run(action: &Action) -> Result<(), String> {
             let facts = super::probe::probe();
             let validation = config.as_deref().map(validate_config);
             if *json {
+                // `to_value` rather than `json!`: a serialization failure is an error line and
+                // exit 1, never a panic.
+                let hardware =
+                    serde_json::to_value(&facts).map_err(|error| format!("doctor: {error}"))?;
                 let value = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
-                    "hardware": facts,
-                    "config": validation.as_ref().map(|lines| {
+                    "hardware": hardware,
+                    "config": validation.as_ref().map(|result| {
+                        let lines = match result {
+                            Ok(summary) => summary_lines(summary),
+                            Err(error) => vec![format!("INVALID: {error}")],
+                        };
                         serde_json::json!({"path": config, "result": lines})
                     }),
                 });
@@ -233,7 +263,9 @@ pub fn run(action: &Action) -> Result<(), String> {
                 if let (Some(path), Some(result)) = (config, &validation) {
                     println!("config {}:", path.display());
                     match result {
-                        Ok(lines) => lines.iter().for_each(|line| println!("  {line}")),
+                        Ok(summary) => {
+                            summary_lines(summary).iter().for_each(|line| println!("  {line}"))
+                        }
                         Err(error) => println!("  INVALID: {error}"),
                     }
                 }
@@ -273,41 +305,77 @@ pub fn run(action: &Action) -> Result<(), String> {
             }
         }
         Action::ConfigEffective(path, json) => run_config_effective(path, *json),
-        Action::ConfigValidate(path) => match validate_config(path) {
-            Ok(lines) => {
-                println!("config {} is valid:", path.display());
-                lines.iter().for_each(|line| println!("  {line}"));
+        Action::ConfigValidate(path, json) => match validate_config(path) {
+            Ok(summary) => {
+                if *json {
+                    println!("{}", summary.format_summary());
+                } else {
+                    println!("config {} is valid:", path.display());
+                    for line in summary_lines(&summary) {
+                        println!("  {line}");
+                    }
+                }
                 Ok(())
             }
-            Err(error) => Err(format!("config {} is invalid: {error}", path.display())),
+            Err(error) => {
+                if *json {
+                    // A machine consumer gets JSON on failure as well: the reasons, in one
+                    // document, on standard output; the human line still goes to standard error.
+                    let value = serde_json::json!({
+                        "path": path.display().to_string(),
+                        "valid": false,
+                        "errors": error.split("; ").collect::<Vec<_>>(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+                    );
+                }
+                Err(format!("config {} is invalid: {error}", path.display()))
+            }
         },
     }
 }
 
-/// The server's own validation (`Config::from_file` runs the full check),
-/// plus the startup key presence rule. The key value is read exactly as
-/// startup reads it and never returned or printed.
-pub fn validate_config(path: &std::path::Path) -> Result<Vec<String>, String> {
-    use crate::server::config::Config;
-    let config = Config::from_file(path).map_err(|error| error.to_string())?;
-    config
-        .api_key(|name| std::env::var(name).ok())
-        .map_err(|error| error.to_string())?;
+/// The startup preflight of one configuration file: the same implementation
+/// `enginesrv --check-config` runs, so `config validate`, `doctor --config` and
+/// `--check-config` cannot disagree about whether a file would start. It reads no device, binds
+/// no port, and never returns or prints a key value.
+pub fn validate_config(path: &std::path::Path) -> Result<PreflightSummary, String> {
+    validate_config_with(path, |name| std::env::var(name).ok())
+}
+
+/// The same check with the environment passed in, so a test can name a key variable without
+/// touching the process environment.
+pub fn validate_config_with(
+    path: &std::path::Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PreflightSummary, String> {
+    crate::server::config::preflight_config_errors(path, lookup)
+        .map_err(|errors| errors.join("; "))
+}
+
+/// The human-readable lines of a preflight summary.
+pub fn summary_lines(summary: &PreflightSummary) -> Vec<String> {
     let mut lines = vec![format!(
-        "listen {}, {} engine(s), api key variable is set",
-        config.listen_address().map_err(|e| e.to_string())?,
-        config.engines.len()
+        "listen {}, {} engine(s), api key variable {} is set",
+        summary.listen,
+        summary.engines.len(),
+        summary.api_key_env
     )];
-    for engine in &config.engines {
+    if summary.tenant_count > 0 {
+        lines.push(format!("{} tenant key variable(s)", summary.tenant_count));
+    }
+    for engine in &summary.engines {
         lines.push(format!(
             "engine {}: family {}, model {}, model_dir {}",
             engine.id,
             engine.family,
-            engine.model_name(),
+            engine.model,
             engine.model_dir.display()
         ));
     }
-    Ok(lines)
+    lines
 }
 
 /// The resolved configuration of one file, with origins. Resolution is
@@ -694,6 +762,11 @@ pub fn render_preflight(report: &PreflightReport) -> String {
             }
         };
         out.push_str(fit_line);
+        if let Some(sequences) = estimate.largest_fitting_sequences {
+            out.push_str(&format!(
+                "concurrent sequences at this context (a proposal; admission decides): {sequences}\n"
+            ));
+        }
         if let Some(fitting) = estimate.largest_fitting_context {
             out.push_str(&format!(
                 "largest fitting context (proposal only): {fitting}\n"
@@ -717,8 +790,149 @@ fn verdict_label(verdict: Verdict) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, parse};
+    use super::{Action, USAGE, parse, render_doctor, validate_config_with};
+    use crate::capability::Probe;
+    use crate::capability::probe::{CompiledBackends, CudaFacts, HardwareFacts, HostFacts};
     use std::path::PathBuf;
+
+    /// The facts of a build with no GPU backend: every CUDA value is `Unavailable`, which is the
+    /// case every diagnostic output mode has to render.
+    fn no_backend_facts() -> HardwareFacts {
+        let reason = "the CUDA backend is not compiled into this build".to_string();
+        HardwareFacts {
+            backends: CompiledBackends {
+                cuda: false,
+                mlx: false,
+            },
+            cuda: CudaFacts {
+                device_count: Probe::Unavailable(reason.clone()),
+                first_device_integrated: Probe::Unavailable(reason.clone()),
+                first_device_free_bytes: Probe::Unavailable(reason.clone()),
+                first_device_total_bytes: Probe::Unavailable(reason),
+            },
+            host: HostFacts {
+                mem_total_bytes: Probe::Measured(64 << 30),
+                mem_available_bytes: Probe::Measured(32 << 30),
+                mem_floor_bytes: None,
+                mem_provenance: None,
+                cpu_threads: 16,
+            },
+        }
+    }
+
+    /// Every flag a user can type appears in `--help`: the ones the old text left out were the
+    /// ones a first-time operator had to find in the documentation.
+    #[test]
+    fn the_usage_text_names_every_flag() {
+        for flag in [
+            "--config",
+            "--model",
+            "--tokenizer-dir",
+            "--family",
+            "--context",
+            "--kv",
+            "--listen",
+            "--web",
+            "--web-dir",
+            "--print-config",
+            "--purge-kv-cache",
+            "--slo-mode",
+            "--slo-ttft-ms",
+            "--slo-tpot-ms",
+            "--slo-prefill-chunk",
+            "--slo-adaptive-chunk",
+            "--slo-itl-target-ms",
+            "--check-config",
+            "--bundle",
+            "--json",
+            "doctor",
+            "check",
+            "config validate",
+            "config effective",
+        ] {
+            assert!(USAGE.contains(flag), "the usage text omits {flag}");
+        }
+    }
+
+    /// `config validate`, `doctor --config` and `--check-config` share one implementation, so a
+    /// file whose model directory is missing is invalid in all three. The old `config validate`
+    /// passed it.
+    #[test]
+    fn one_validation_refuses_a_missing_model_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fifi.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "listen": "127.0.0.1:18791",
+                "api_key_env": "FIFI_TEST_VALIDATE_KEY",
+                "engines": [{
+                    "id": "a",
+                    "family": "fake",
+                    "model_dir": "/no/such/dir",
+                    "tokenizer_dir": "/no/such/dir"
+                }]
+            }"#,
+        )
+        .expect("write");
+        let lookup = |name: &str| (name == "FIFI_TEST_VALIDATE_KEY").then(|| "k".to_string());
+        let error = validate_config_with(&path, lookup).expect_err("the missing directory is invalid");
+        assert!(error.contains("does not exist"), "{error}");
+        // The same file with the directories present is valid.
+        let good = dir.path().join("good.json");
+        std::fs::write(
+            &good,
+            r#"{
+                "listen": "127.0.0.1:18791",
+                "api_key_env": "FIFI_TEST_VALIDATE_KEY",
+                "engines": [{
+                    "id": "a",
+                    "family": "fake",
+                    "model_dir": ".",
+                    "tokenizer_dir": "."
+                }]
+            }"#,
+        )
+        .expect("write");
+        let summary = validate_config_with(&good, lookup).expect("valid");
+        assert_eq!(summary.engines.len(), 1);
+        assert_eq!(summary.api_key_env, "FIFI_TEST_VALIDATE_KEY");
+    }
+
+    #[test]
+    fn doctor_json_renders_unavailable_facts_instead_of_panicking() {
+        // `doctor --json` builds this document; with a tagged enum it panicked here on every
+        // build. The facts of a no-backend build are the case that has no measured CUDA value.
+        let facts = no_backend_facts();
+        let hardware = serde_json::to_value(&facts).expect("the facts serialize");
+        let value = serde_json::json!({
+            "version": "0.1.0",
+            "hardware": hardware,
+            "config": serde_json::Value::Null,
+        });
+        let text = serde_json::to_string_pretty(&value).expect("the document serializes");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(
+            parsed["hardware"]["cuda"]["device_count"],
+            serde_json::json!({
+                "evidence": "unavailable",
+                "reason": "the CUDA backend is not compiled into this build",
+            })
+        );
+        assert_eq!(
+            parsed["hardware"]["host"]["mem_total_bytes"],
+            serde_json::json!({"evidence": "measured", "value": 64u64 << 30})
+        );
+        assert_eq!(parsed["hardware"]["backends"]["cuda"], false);
+    }
+
+    #[test]
+    fn doctor_text_renders_unavailable_facts() {
+        let text = render_doctor(&no_backend_facts());
+        assert!(text.contains("backends compiled in: none (fake family only)"), "{text}");
+        assert!(text.contains("unavailable (the CUDA backend is not compiled into this build)"), "{text}");
+        assert!(text.contains("host RAM total: 64.00 GiB"), "{text}");
+    }
 
     fn args(text: &[&str]) -> Vec<String> {
         text.iter().map(|s| s.to_string()).collect()
@@ -814,7 +1028,7 @@ mod tests {
         );
         assert!(matches!(
             parse(&args(&["config", "validate", "f.json"])),
-            Some(Ok(Action::ConfigValidate(_)))
+            Some(Ok(Action::ConfigValidate(_, _)))
         ));
         assert!(matches!(
             parse(&args(&["config", "effective", "f.json"])),

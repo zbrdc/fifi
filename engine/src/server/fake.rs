@@ -38,6 +38,13 @@ pub(crate) struct ReplyExecutor {
 impl ExecutorOps for ReplyExecutor {
     type Session = ReplySession;
 
+    /// This executor replays a fixed reply and never consults the sampler, so it cannot honour
+    /// `response_format`, `text.format` or a forced `tool_choice`. The workers refuse such a
+    /// request against this engine rather than returning text that ignores the constraint.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn history<'s>(&self, st: &'s ReplySession) -> &'s [u32] {
         &st.history
     }
@@ -169,6 +176,18 @@ pub(crate) fn start(config: &EngineConfig, ready_note: ReadyNote) -> Result<Fake
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_reply_executor_declares_that_it_does_not_enforce_constraints() {
+        let executor = super::ReplyExecutor {
+            reply: vec![1],
+            eos: 2,
+            delay: std::time::Duration::ZERO,
+        };
+        assert!(!crate::family::executor::ExecutorOps::enforces_output_constraints(
+            &executor
+        ));
+    }
+
     use super::{DEFAULT_REPLY, FakeEngine, ReplyExecutor, ReplySession, load_bundle, start};
     use crate::EngError;
     use crate::family::executor::{ExecutorOps, GenerationState};

@@ -833,6 +833,18 @@ fn fetch_with(
     fit: &mut dyn FnMut(&Path) -> Result<super::fetch_name::Fit, super::config::StartupError>,
     accepts: &dyn Fn(&Path) -> Result<(), super::config::StartupError>,
 ) -> Result<PathBuf, super::config::StartupError> {
+    fetch_with_mode(hub, quant, fit, accepts, true)
+}
+
+/// `allow_download` is what `--print-config` turns off: the planner may read the listing and the
+/// header, never an artifact.
+fn fetch_with_mode(
+    hub: &Arc<HfHub>,
+    quant: Option<&str>,
+    fit: &mut dyn FnMut(&Path) -> Result<super::fetch_name::Fit, super::config::StartupError>,
+    accepts: &dyn Fn(&Path) -> Result<(), super::config::StartupError>,
+    allow_download: bool,
+) -> Result<PathBuf, super::config::StartupError> {
     super::fetch_name::resolve(
         hub,
         &super::fetch_name::Wanted {
@@ -840,8 +852,62 @@ fn fetch_with(
             quant: quant.map(str::to_string),
         },
         super::fetch_name::Planner { accepts, fit },
+        allow_download,
         &mut |_| {},
     )
+}
+
+/// `--print-config` on a repo the cache does not hold is refused without retrieving a model: no
+/// blob is written and no planner closure runs.
+#[test]
+fn print_config_refuses_an_uncached_repo_without_downloading() {
+    let mock = MockHub::start(vec![
+        file("README.md", b"readme"),
+        file("model-Q4_K_M.gguf", &gguf_file(300, 4)),
+    ]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = hub_with(&mock, dir.path(), 64, Duration::from_secs(5), None);
+    let error = fetch_with_mode(
+        &hub,
+        None,
+        &mut |_| panic!("the planner must not plan a download"),
+        &|_| panic!("the family check must not run without an artifact"),
+        false,
+    )
+    .expect_err("refused");
+    let text = error.to_string();
+    assert!(text.contains("--print-config never downloads a model"), "{text}");
+    assert!(text.contains("org/m"), "{text}");
+    assert!(
+        !repo_cache_dir(dir.path(), "org/m").join("blobs").exists(),
+        "no artifact may be retrieved"
+    );
+}
+
+/// A repo already in the cache needs no download, so `--print-config` resolves it from the cache.
+#[test]
+fn print_config_serves_a_cached_repo_from_the_cache() {
+    let q4 = gguf_file(300, 4);
+    let mock = MockHub::start(vec![file("model-Q4_K_M.gguf", &q4)]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = hub_with(&mock, dir.path(), 64, Duration::from_secs(5), None);
+    let fetched = fetch_with(
+        &hub,
+        None,
+        &mut |_| Ok(super::fetch_name::Fit::Resident),
+        &|_| Ok(()),
+    )
+    .expect("fetched once");
+    assert!(fetched.is_file());
+    let resolved = fetch_with_mode(
+        &hub,
+        None,
+        &mut |_| Ok(super::fetch_name::Fit::Resident),
+        &|_| Ok(()),
+        false,
+    )
+    .expect("resolved from the cache");
+    assert_eq!(resolved, fetched);
 }
 
 #[test]

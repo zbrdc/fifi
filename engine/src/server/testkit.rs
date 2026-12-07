@@ -206,6 +206,7 @@ fn entry_with(
         warm: std::sync::Arc::new(std::sync::Mutex::new(None)),
         context_limit,
         prefix_reuse: false,
+        prefix_reuse_reason: "test entry: prefix reuse is off".to_string(),
         defaults,
         effective,
         model_dir: std::path::PathBuf::new(),

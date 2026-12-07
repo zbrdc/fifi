@@ -210,16 +210,35 @@ fn peer_addr(request: &Request) -> Option<std::net::SocketAddr> {
         .map(|info| info.0)
 }
 
+/// A refusal that is not a `ServerError` variant, in the error shape every other route uses, so
+/// a client never has to parse an empty body to learn why it was refused.
+fn json_refusal(status: StatusCode, code: &'static str, message: &str) -> Response {
+    (
+        status,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"error": {"message": message, "code": code}})),
+    )
+        .into_response()
+}
+
 async fn create_web_session(State(state): State<Arc<AppState>>, request: Request) -> Response {
     use super::web_session::{is_loopback_peer, set_cookie_header, validate_same_origin};
     if !state.web_sessions_enabled() {
         return unknown_route().await.into_response();
     }
     if !is_loopback_peer(peer_addr(&request)) {
-        return StatusCode::FORBIDDEN.into_response();
+        return json_refusal(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the web session is available on loopback connections only",
+        );
     }
     if let Err(status) = validate_same_origin(request.method(), request.headers()) {
-        return status.into_response();
+        return json_refusal(
+            status,
+            "forbidden",
+            "the request must come from the same origin as the server",
+        );
     }
     if request
         .headers()
@@ -239,11 +258,21 @@ async fn create_web_session(State(state): State<Arc<AppState>>, request: Request
         .create(tenant, std::time::Instant::now())
     {
         Ok(token) => token,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => {
+            return json_refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the web session could not be created",
+            );
+        }
     };
     let cookie = set_cookie_header(&token);
     let Ok(cookie_val) = axum::http::HeaderValue::from_str(&cookie) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return json_refusal(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the web session cookie could not be written",
+        );
     };
     (
         StatusCode::NO_CONTENT,
@@ -266,10 +295,18 @@ async fn delete_web_session(State(state): State<Arc<AppState>>, request: Request
         return unknown_route().await.into_response();
     }
     if !is_loopback_peer(peer_addr(&request)) {
-        return StatusCode::FORBIDDEN.into_response();
+        return json_refusal(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the web session is available on loopback connections only",
+        );
     }
     if let Err(status) = validate_same_origin(request.method(), request.headers()) {
-        return status.into_response();
+        return json_refusal(
+            status,
+            "forbidden",
+            "the request must come from the same origin as the server",
+        );
     }
     if let Some(token) = extract_session_cookie(request.headers()) {
         state.web_sessions().revoke(token);
@@ -407,6 +444,12 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             }),
         );
     }
+    // True only when every engine enforces a request's output constraint; a loading engine or an
+    // executor that does not draw through the sampler makes the process-level answer false.
+    let grammar_constrained = state
+        .entries()
+        .iter()
+        .all(|entry| entry.handle.enforces_output_constraints());
     let engines: Vec<serde_json::Value> = state
         .entries()
         .iter()
@@ -436,7 +479,9 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                 },
                 "capabilities": {
                     "prefix_reuse": prefix_reuse,
+                    "prefix_reuse_reason": entry.prefix_reuse_reason,
                     "route_trace": engine_route_trace,
+                    "grammar_constrained": entry.handle.enforces_output_constraints(),
                     "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),
                     "kv_dtypes": super::model_serve::supported_runtime_kv_dtypes(&entry.family),
                     "thinking": entry.bundle.protocol().capability(),
@@ -479,7 +524,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             "sample_trace": state.sample_trace_enabled(),
             "supervised_engines": state.supervised_engines(),
             "route_trace": route_trace_enabled,
-            "grammar_constrained": true,
+            "grammar_constrained": grammar_constrained,
             "launch_families": launch_families,
         },
         "host": {
@@ -807,7 +852,10 @@ mod tests {
         assert_eq!(body["engines"][0]["context_limit"], 4_096);
         assert_eq!(body["capabilities"]["sample_trace"], false);
         assert_eq!(body["capabilities"]["supervised_engines"], false);
-        assert_eq!(body["capabilities"]["grammar_constrained"], true);
+        // The engine under test is the `fake` family, which scripts its tokens and therefore
+        // refuses a constrained request: the capability is reported as absent, not as present.
+        assert_eq!(body["capabilities"]["grammar_constrained"], false);
+        assert_eq!(body["engines"][0]["capabilities"]["grammar_constrained"], false);
         assert_eq!(
             body["capabilities"]["launch_families"]["qwen3_6_35b_a3b"]["kv_dtypes"],
             serde_json::json!(["f32", "bf16", "q8"])
@@ -840,6 +888,40 @@ mod tests {
         // The fake engine publishes no device facts.
         let text = body.to_string();
         assert!(!text.contains("vram") && !text.contains("device"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn system_reports_grammar_constrained_per_engine_and_for_the_process() {
+        // One executor that draws through the sampler (it enforces) beside one that scripts
+        // tokens (it does not).
+        let enforcing = testkit::logit_engine(258, |_pos, _hist| vec![0.0f32; 258]);
+        let scripted = testkit::engine(testkit::script("ok"));
+        testkit::wait_for_state(&enforcing.handle(), EngineState::Ready);
+        testkit::wait_for_state(&scripted.handle(), EngineState::Ready);
+        let app = router(Arc::new(AppState::new(
+            testkit::API_KEY,
+            vec![
+                testkit::entry("e1", "model-a", &enforcing, 4_096),
+                testkit::entry("e2", "model-b", &scripted, 4_096),
+            ],
+        )));
+        let (status, _headers, body) =
+            testkit::send(&app, testkit::get("/v1/system", Some(testkit::API_KEY))).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = testkit::json_of(&body);
+        assert_eq!(
+            body["engines"][0]["capabilities"]["grammar_constrained"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            body["engines"][1]["capabilities"]["grammar_constrained"],
+            serde_json::json!(false)
+        );
+        // The process is constrained only when every engine enforces.
+        assert_eq!(
+            body["capabilities"]["grammar_constrained"],
+            serde_json::json!(false)
+        );
     }
 
     #[tokio::test]

@@ -173,6 +173,12 @@ struct Shared {
     /// Set once the built executor reports a prefix store of no roots and no entries: a prompt
     /// boundary sent to such an engine can neither be saved nor restored.
     no_prefix_store: AtomicBool,
+    /// Set once the built executor has reported whether it enforces output constraints. Until
+    /// then the answer is the conservative one: a constrained request is refused.
+    constraints_published: AtomicBool,
+    /// Whether the built executor enforces output constraints
+    /// (`ExecutorOps::enforces_output_constraints`); read only after `constraints_published`.
+    enforces_constraints: AtomicBool,
     /// What the batch worker's ticks and session pool did, as counters a reader snapshots.
     ticks: batch_worker::TickCounters,
     /// Admission and preemption counters for metrics exposition.
@@ -222,6 +228,8 @@ impl Shared {
             active: Mutex::new(Vec::new()),
             queued: AtomicUsize::new(0),
             no_prefix_store: AtomicBool::new(false),
+            constraints_published: AtomicBool::new(false),
+            enforces_constraints: AtomicBool::new(false),
             ticks: batch_worker::TickCounters::default(),
             admission: crate::sched::admission::AdmissionCounters::default(),
             slo: crate::sched::slo::SloTracker::default(),
@@ -399,6 +407,11 @@ fn publish_job(queue: &SyncSender<Message>, message: Message) -> Result<(), Subm
     })
 }
 
+
+/// The refusal for a request whose output constraint this engine's executor does not enforce.
+/// One text for both workers, so a client sees the same sentence wherever the job was admitted.
+pub(crate) const UNENFORCED_CONSTRAINT: &str = "this engine does not enforce output constraints: response_format, text.format, and a forced tool_choice are refused here rather than answered without the constraint";
+
 /// The portable, shareable front of one engine thread.
 #[derive(Clone)]
 pub(crate) struct EngineHandle {
@@ -416,6 +429,14 @@ impl EngineHandle {
     /// the chat handler then marks no boundary, exactly as when the config turns the flag off.
     pub(crate) fn keeps_prefix_store(&self) -> bool {
         !self.shared.no_prefix_store.load(Ordering::SeqCst)
+    }
+
+    /// Whether this engine enforces a request's output constraint. `false` while the engine
+    /// loads, and for an executor that does not draw through the sampler: a constrained request
+    /// is refused there rather than answered without the constraint.
+    pub(crate) fn enforces_output_constraints(&self) -> bool {
+        self.shared.constraints_published.load(Ordering::SeqCst)
+            && self.shared.enforces_constraints.load(Ordering::SeqCst)
     }
 
     /// The phase the engine's start code last announced, present only
@@ -1122,6 +1143,12 @@ fn work_loaded<E: ExecutorOps>(
     shared
         .no_prefix_store
         .store(limits.roots == 0 && limits.entries == 0, Ordering::SeqCst);
+    shared
+        .enforces_constraints
+        .store(executor.enforces_output_constraints(), Ordering::SeqCst);
+    shared
+        .constraints_published
+        .store(true, Ordering::SeqCst);
     *lock(&shared.degradation) = executor.residency_degradation();
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {
@@ -1602,6 +1629,15 @@ fn run_job<E: ExecutorOps>(
     // nothing (no reset, no restore, no prefill, and its saved prefix survives).
     if let Err(error) = executor.check_prompt(plan.tokens.len()) {
         send_terminal(events, JobEvent::Error(error));
+        return EngineState::Ready;
+    }
+    // A constraint this executor does not enforce is refused before any state change: the
+    // alternative is a reply that silently ignores the client's `response_format`.
+    if generation.sampler.is_constrained() && !executor.enforces_output_constraints() {
+        send_terminal(
+            events,
+            JobEvent::Error(EngError::BadRequest(UNENFORCED_CONSTRAINT.to_owned())),
+        );
         return EngineState::Ready;
     }
     if let Some(error) = injected_fault() {

@@ -38,13 +38,39 @@ use serde::Serialize;
 
 /// One probed value, or why it could not be probed. Unavailable is a
 /// first-class answer: a report states it instead of guessing.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "evidence", rename_all = "snake_case")]
+///
+/// The JSON shape is written by hand (`evidence` plus `value` or `reason`).
+/// A derived internally tagged enum cannot serialize either variant here:
+/// serde refuses a tagged newtype variant whose payload is a scalar, so
+/// `doctor --json` panicked on every build, and on a build with no backend
+/// every CUDA fact is `Unavailable`. The hand-written form is uniform for
+/// every `T`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Probe<T> {
     /// Read from the machine during this probe.
     Measured(T),
     /// The probe could not produce a value; the string says why.
     Unavailable(String),
+}
+
+impl<T: Serialize> Serialize for Probe<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        match self {
+            Probe::Measured(value) => {
+                let mut state = serializer.serialize_struct("Probe", 2)?;
+                state.serialize_field("evidence", "measured")?;
+                state.serialize_field("value", value)?;
+                state.end()
+            }
+            Probe::Unavailable(reason) => {
+                let mut state = serializer.serialize_struct("Probe", 2)?;
+                state.serialize_field("evidence", "unavailable")?;
+                state.serialize_field("reason", reason)?;
+                state.end()
+            }
+        }
+    }
 }
 
 impl<T> Probe<T> {
@@ -129,6 +155,33 @@ mod tests {
         let missing: Probe<u64> = Probe::Unavailable("no device".into());
         assert_eq!(missing.as_ref(), None);
         assert_eq!(missing.reason(), Some("no device"));
+    }
+
+    #[test]
+    fn probe_serializes_both_variants_for_scalar_and_struct_payloads() {
+        // The shape every diagnostic surface prints: `evidence` names the class, and exactly
+        // one of `value` and `reason` follows it.
+        let measured =
+            serde_json::to_value(Probe::<u64>::Measured(7)).expect("measured serializes");
+        assert_eq!(measured, serde_json::json!({"evidence": "measured", "value": 7}));
+        let missing = serde_json::to_value(Probe::<u64>::Unavailable("no device".to_string()))
+            .expect("unavailable serializes");
+        assert_eq!(
+            missing,
+            serde_json::json!({"evidence": "unavailable", "reason": "no device"})
+        );
+        // A payload that is itself a map keeps its own fields beside `evidence`.
+        let nested =
+            serde_json::to_value(Probe::<serde_json::Value>::Measured(serde_json::json!({"rows": 2})))
+                .expect("a map payload serializes");
+        assert_eq!(
+            nested,
+            serde_json::json!({"evidence": "measured", "value": {"rows": 2}})
+        );
+        // A bool payload: the scalar case a tagged enum also refused.
+        let flag =
+            serde_json::to_value(Probe::<bool>::Measured(false)).expect("a bool serializes");
+        assert_eq!(flag, serde_json::json!({"evidence": "measured", "value": false}));
     }
 
     #[test]

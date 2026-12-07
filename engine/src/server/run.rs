@@ -117,8 +117,6 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             .and_then(|action| crate::capability::cli::run(&action))
             .map_err(StartupError);
     }
-    // One hardware capability record per engine start; it prints itself on every host.
-    crate::family::hardware_capability::record();
     // Validate opt-in NVML telemetry flag early before model loading or port binding.
     let _ =
         super::nvml::read_nvml_telemetry_env().map_err(|error| StartupError(error.describe()))?;
@@ -147,6 +145,12 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     let simplified = !args.iter().any(|arg| arg == "--config")
         && (served || args.first().map(String::as_str) == Some("--model"));
     let config = if simplified {
+        // `serve --help` (and `--model <path> --help`) prints the serve flags and stops, before
+        // any resolution: asking what a flag means must never start a download.
+        if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            print!("{}", crate::server::model_serve::USAGE);
+            return Ok(());
+        }
         let parsed = crate::server::model_serve::parse_args(args)?;
         let config = crate::server::model_serve::build_config(&parsed)?;
         if parsed.print_config {
@@ -157,6 +161,11 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     } else {
         Config::from_file(&config_path(args)?)?
     };
+    // One hardware capability record per engine start, computed here - after the arguments and
+    // the configuration are known good, so a failed invocation prints no record. It is written
+    // only when `FIFI_CAPABILITY_RECORD` asks for it.
+    crate::family::hardware_capability::record();
+    crate::family::hardware_capability::print_record_if_requested();
     let (address, key) = super::loopback_key::listen_and_key(
         &config,
         simplified,
@@ -235,6 +244,18 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // After every builder: the hub's download events land in the
     // monitor's ring from the first job on.
     state.wire_hub_events();
+    // The lifecycle facts the banner prints also belong in the ring `GET /v1/logs` serves, so a
+    // client can read what happened without scraping standard error. No key, prompt or request
+    // body is recorded here.
+    state.record_event(&format!("listening on {bound}"));
+    if config.residency.is_none() {
+        for engine in &config.engines {
+            state.record_event(&format!(
+                "engine {} ({}) registered",
+                engine.id, engine.family
+            ));
+        }
+    }
     let state = Arc::new(state);
     {
         let weak = Arc::downgrade(&state);
@@ -618,22 +639,33 @@ pub(crate) fn start_one(
         flint_opt_in,
         inkling_metal_prefix_allowed,
     );
-    if file_prefix_reuse.is_none()
-        && config.prefix_reuse.is_none()
-        && config.family == q36_factory::FAMILY
-        && cfg!(all(
-            feature = "native-mlx",
-            target_os = "macos",
-            target_arch = "aarch64"
-        ))
-    {
-        let (_, reason) = auto_mlx_prefix_reuse(config);
+    // One structured note when neither key is set: what was decided, why, and how to roll it
+    // back. A key that is set is the operator's own decision and is not explained here.
+    let prefix_reuse_reason = if file_prefix_reuse.is_none() && config.prefix_reuse.is_none() {
+        let (_, mut reason) =
+            default_prefix_reuse_reason(config, std::env::var_os("Q36_P2P_PREFIX").as_deref());
+        if config.family == flint::FAMILY && !flint_opt_in {
+            reason =
+                "Flint keeps prefix reuse opt-in: set FIFI_FLINT_PREFIX_REUSE=1 to enable it"
+                    .to_string();
+        } else if config.family == inkling2_mini::FAMILY && !inkling_metal_prefix_allowed {
+            reason =
+                "the Inkling Metal prefix envelope is not qualified for this model".to_string();
+        }
         eprintln!(
-            "engine {}: prefix reuse {} automatically: {reason}",
+            "engine {}: prefix reuse {}: {reason} (set prefix_reuse in the configuration to override)",
             config.id,
             if prefix_reuse { "on" } else { "off" }
         );
-    }
+        reason
+    } else {
+        let source = if config.prefix_reuse.is_some() {
+            "this engine's prefix_reuse"
+        } else {
+            "the file's prefix_reuse"
+        };
+        format!("set by the configuration ({source})")
+    };
     // The block prefix-match state is process-wide (the env parse) but only
     // matters for engines whose store can cut a rolling Block entry. The
     // engine thread fires this note with the BUILT executor's own
@@ -752,6 +784,7 @@ pub(crate) fn start_one(
         bundle,
         context_limit,
         prefix_reuse,
+        prefix_reuse_reason,
         warm: std::sync::Arc::new(std::sync::Mutex::new(None)),
         defaults: loaded.values,
         effective,
@@ -1438,6 +1471,15 @@ pub(crate) fn default_prefix_reuse_with(
     engine: &EngineConfig,
     p2p_env: Option<&std::ffi::OsStr>,
 ) -> bool {
+    default_prefix_reuse_reason(engine, p2p_env).0
+}
+
+/// The default and the reason for it, in one place: the decision, the startup note and the
+/// `GET /v1/system` reason all read this, so they cannot disagree.
+pub(crate) fn default_prefix_reuse_reason(
+    engine: &EngineConfig,
+    p2p_env: Option<&std::ffi::OsStr>,
+) -> (bool, String) {
     if cfg!(all(
         feature = "native-metal",
         target_os = "macos",
@@ -1452,28 +1494,64 @@ pub(crate) fn default_prefix_reuse_with(
         target_os = "macos",
         target_arch = "aarch64"
     )) {
-        return engine.family == q36_factory::FAMILY && auto_mlx_prefix_reuse(engine).0;
+        if engine.family == q36_factory::FAMILY {
+            return auto_mlx_prefix_reuse(engine);
+        }
+        return (
+            false,
+            format!("{} is not qualified for prefix reuse on this build", engine.family),
+        );
     }
     if !cfg!(all(feature = "native-cuda", target_os = "linux")) {
-        return false;
+        return (
+            false,
+            "this build has no CUDA backend, so reuse stays off".to_string(),
+        );
     }
     match engine.family.as_str() {
-        factory::FAMILY => true,
+        factory::FAMILY => (true, "the Flash-Next CUDA resume is qualified".to_string()),
         // Bolt's store is host memory sized by the start: a host that cannot fund one entry
         // keeps the store on, and its saves wait until the host can fund one.
-        gemma4::FAMILY => true,
+        gemma4::FAMILY => (
+            true,
+            "the Bolt serve keeps its store in host memory".to_string(),
+        ),
         // Inkling 2 Loop CUDA pairs prefix reuse with shared Honeycomb direct-park admission on
         // qualified discrete Ampere+ GPUs (>= 20 GiB VRAM) and host-admitted fallback elsewhere.
-        crate::family::inkling2::FAMILY => true,
+        crate::family::inkling2::FAMILY => (
+            true,
+            "the Inkling 2 Loop CUDA serve is qualified".to_string(),
+        ),
         // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
-        raon1::serve::FAMILY => true,
+        raon1::serve::FAMILY => (
+            true,
+            "the Raon-1 CUDA serve is qualified".to_string(),
+        ),
         // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
-        flint::FAMILY => flint_is_gguf_checkpoint(&engine.model_dir),
+        flint::FAMILY => {
+            if flint_is_gguf_checkpoint(&engine.model_dir) {
+                (
+                    true,
+                    "the Flint GGUF serve is qualified for prefix reuse".to_string(),
+                )
+            } else {
+                (
+                    false,
+                    "the Flint checkpoint is not a GGUF file, so reuse stays off".to_string(),
+                )
+            }
+        }
         q36_factory::FAMILY => {
             let tiered = engine.qwen36.as_ref().is_some_and(|o| o.tiered.is_some());
-            !(tiered || p2p_env == Some(std::ffi::OsStr::new("1")))
+            if tiered {
+                (false, "the tiered expert mode resolves reuse off".to_string())
+            } else if p2p_env == Some(std::ffi::OsStr::new("1")) {
+                (false, "Q36_P2P_PREFIX=1 resolves reuse off".to_string())
+            } else {
+                (true, "the Qwen3.6 CUDA serve is qualified".to_string())
+            }
         }
-        _ => false,
+        other => (false, format!("{other} is not qualified for prefix reuse")),
     }
 }
 
@@ -1714,6 +1792,33 @@ fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
 
 #[cfg(test)]
 mod tests {
+    use crate::family::hardware_capability::record_requested;
+
+    #[test]
+    fn the_capability_record_switch_is_on_only_for_the_enable_words() {
+        for value in ["1", "true", "on", " ON ", "True"] {
+            assert!(record_requested(Some(value)), "{value:?}");
+        }
+        for value in ["0", "false", "off", "yes", "", "2"] {
+            assert!(!record_requested(Some(value)), "{value:?}");
+        }
+        assert!(!record_requested(None), "an absent variable keeps ordinary output");
+    }
+
+    #[test]
+    fn serve_help_prints_the_flags_and_starts_nothing() {
+        // `serve --help` resolves no model, so it cannot download one and cannot fail on a
+        // missing one.
+        super::run_cli(&["serve".to_string(), "--help".to_string()]).expect("help exits cleanly");
+        super::run_cli(&[
+            "--model".to_string(),
+            "/no/such/model".to_string(),
+            "-h".to_string(),
+        ])
+        .expect("help exits cleanly");
+    }
+
+
     use super::{
         apply_replay_overrides, block_match_line, block_match_note, defaults_line,
         entry_prefix_reuse, outcome, serve, shutdown_failure, start_engines,
