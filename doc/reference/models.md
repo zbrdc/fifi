@@ -8,7 +8,7 @@
 | `raon1` | Raon-1-mini-preview, 28.8B total, 4.3B active (MLA + DeltaNet) | no | **yes** (qualified on Ampere+) | `raon-1-mini-preview-Q4_K_M.gguf` from `KRAFTON/Raon-1-mini-preview-gguf`. Reads embedded tokenizer and chat template from the GGUF header. |
 | `gemma4` | Nemotron Bolt E4B | no | **yes** (Bolt E4B only) | Bolt E4B `Q8_0` GGUF or a K-quant conversion of it (`general.architecture` = `gemma4`). Other Gemma 4 checkpoints do not serve yet. |
 | `mellum2_1` | JetBrains Mellum 2.1, 12B total, 2.5B active | **yes** (native Metal GGUF default-on on M4 Max `<= 32K`) | no | `Mellum-2.1-12B-A2.5B-Thinking-Q8_0.gguf` (`general.architecture` = `mellum`) via `--config` on `--features native-metal`. |
-| `flint` | Flint, 39.8B total, 2.5B active | **yes** (MLX) | no | `RecursiveSI/flint-int4` (revision `3b93f905`). |
+| `flint` | Flint, 39.8B total, 2.5B active | **yes** (MLX; native Metal GGUF opt-in via `FIFI_FLINT_METAL=1`) | **yes** (GGUF via shared `LoopStep` + automatic spillover) | MLX: `RecursiveSI/flint-int4` (revision `3b93f905`). GGUF (`general.architecture` = `flint`): e.g. `flint-v1.1-UD-Q4_K_XL.gguf` on CUDA or `--features native-metal`. |
 | `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | CPU reference | **yes, greedy only** | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (revision `8a115b9d`). |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (EXL3; GGUF opt-in) | EXL3 pack (`cuda_decode: true` default on Linux CUDA) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
 | `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
@@ -38,7 +38,7 @@ Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text
 
 | Format | Used by |
 | --- | --- |
-| GGUF (`F16`, `BF16`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1`–`IQ4`) | Qwen3.6 (CUDA & Apple Silicon Metal), Raon-1 (CUDA), Mellum 2.1 (Metal), SenseNova-Loop (CPU & CUDA), Inkling 2 Mini (CUDA, CPU, & MLX), Bolt E4B (`Q8_0` & K-quants on CUDA) |
+| GGUF (`F16`, `BF16`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1`–`IQ4`) | Qwen3.6 (CUDA & Apple Silicon Metal), Flint v1.1 (CUDA & Apple Silicon Metal), Raon-1 (CUDA), Mellum 2.1 (Metal), SenseNova-Loop (CPU & CUDA), Inkling 2 Mini (CUDA, CPU, & MLX), Bolt E4B (`Q8_0` & K-quants on CUDA) |
 | MLX affine-quantized safetensors (`config.json` quantization) | Qwen3.6, Qwen3.8-27B, Qwen3.8-Flash-Next, and Flint on Apple Silicon MLX |
 | EXL3 safetensors | Qwen3.8-Flash-Next on CUDA |
 | NVFP4 safetensors | Nemotron 3.5 Super (CUDA & CPU) |
@@ -56,7 +56,8 @@ Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text
 | Raon-1-mini, CUDA | Auto-sized from free VRAM | `262,144` (`524,288` opt-in via `FIFI_RAON_MAX_CONTEXT`) |
 | Bolt E4B (`gemma4`), CUDA | Auto-sized from free VRAM | `131,072` (`65,536` typical on 24 GB) |
 | Mellum 2.1 (`mellum2_1`), Apple Silicon (Metal) | `32,768` | `32,768` default-on on M4 Max (`131,072` max with `FIFI_MELLUM_METAL=1`) |
-| Flint, Apple Silicon (MLX) | `32,768` | `32,768` (`8,192` via `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192`) |
+| Flint, Apple Silicon (MLX / Metal GGUF) | `32,768` | `32,768` on MLX (`8,192` via `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192`); `32,768` default (`262,144` max) on Metal GGUF |
+| Flint, CUDA (GGUF) | Auto-sized from free VRAM | `262,144` (automatic routed-expert spillover or `FIFI_MOE_EVICT=1`) |
 | Qwen3.8-Flash-Next, CUDA / MLX | Auto-planned on CUDA (`>= 4,096`); `262,144` on MLX | `262,144` |
 | Nemotron 3.5 Super, CUDA / CPU | Required in `nemotron.context_limit` | `262,144` trained |
 | SenseNova-Loop, CPU / CUDA | `4,096` (CPU); auto-sized from VRAM (CUDA) | `4,096` (CPU); `262,144` trained (CUDA) |

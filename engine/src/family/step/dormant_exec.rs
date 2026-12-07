@@ -3784,7 +3784,8 @@ impl StepPlanSpec {
                     }
                     windows.iter().fold(builder, |b, &sw| {
                         b.push_attention(
-                            AttentionSpec::uniform(fmt, shape, sw).with_transform(self.kv_transform),
+                            AttentionSpec::uniform(fmt, shape, sw)
+                                .with_transform(self.kv_transform),
                         )
                     })
                 }
