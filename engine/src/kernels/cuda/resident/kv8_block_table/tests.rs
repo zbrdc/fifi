@@ -1571,12 +1571,14 @@ fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
                     Kv8BtPrefillCall {
                         slab: slab.as_slab().unwrap(),
                         n_head,
+                        ld: 0,
                         pos0: prefix_len,
                         rows: chunk_m,
                         max_blocks,
                         window: 0,
                         scale,
                         q: q_dev.range(0, chunk_m * n_head * head_dim * 4).unwrap(),
+                        proj: None,
                         block_table: bt.range(0, max_blocks * 4).unwrap(),
                         out: out.range(0, chunk_m * n_head * head_dim * 4).unwrap(),
                     },
@@ -1637,6 +1639,74 @@ fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
         assert!(
             max_abs < 1e-4,
             "kv8_bt_prefill vs decode_multi max_abs={max_abs} (H={n_head}, D={head_dim})"
+        );
+        // Also verify gated sigmoid prefill (`proj: Some(...)`) matches gated `kv8_bt_decode_multi`.
+        let ld = n_head * 2 * head_dim + 2 * n_kv_head * head_dim;
+        let proj_host = rng.f32s(chunk_m * ld, 1.5);
+        let proj_dev = rig.up_f32(&proj_host);
+        let out_g = rig.ctx.allocate(chunk_m * n_head * head_dim * 4).unwrap();
+        rig.ctx
+            .kv8_bt_prefill(
+                &rig.stream,
+                Kv8BtPrefillCall {
+                    slab: slab_b.as_slab().unwrap(),
+                    n_head,
+                    ld,
+                    pos0: prefix_len,
+                    rows: chunk_m,
+                    max_blocks,
+                    window: 0,
+                    scale,
+                    q: q_dev.range(0, chunk_m * n_head * head_dim * 4).unwrap(),
+                    proj: Some(proj_dev.range(0, chunk_m * ld * 4).unwrap()),
+                    block_table: bt_scr.range(0, max_blocks * 4).unwrap(),
+                    out: out_g.range(0, chunk_m * n_head * head_dim * 4).unwrap(),
+                },
+            )
+            .unwrap();
+        let got_g = rig.read_f32(&out_g, chunk_m * n_head * head_dim);
+        let mut max_g_abs = 0.0f32;
+        for r in [0usize, 1, chunk_m - 1] {
+            let pos = prefix_len + r;
+            let step = rig.up_step(pos as i32, (pos + 1) as i32);
+            let rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: bt_scr.range(0, max_blocks * 4).unwrap(),
+                    step: step.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: slab_b.as_slab().unwrap(),
+                        n_head,
+                        ld,
+                        split,
+                        window: 0,
+                        scale,
+                        q: q_dev
+                            .range(r * n_head * head_dim * 4, n_head * head_dim * 4)
+                            .unwrap(),
+                        proj: Some(proj_dev.range(r * ld * 4, ld * 4).unwrap()),
+                        rows: &rows,
+                        part: part_buf.range(0, part_bytes).unwrap(),
+                        out: dec_out.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let ref_row = rig.read_f32(&dec_out, n_head * head_dim);
+            let pre_row = &got_g[r * n_head * head_dim..(r + 1) * n_head * head_dim];
+            for (&a, &b) in pre_row.iter().zip(ref_row.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                max_g_abs = max_g_abs.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_g_abs < 1e-4,
+            "gated kv8_bt_prefill vs decode_multi max_abs={max_g_abs} (H={n_head}, D={head_dim})"
         );
     }
 }

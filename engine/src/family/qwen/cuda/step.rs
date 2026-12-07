@@ -55,9 +55,12 @@ use crate::family::qwen::recipe::{Blocks, Model};
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
+use crate::family::step::cow_kv::{
+    StepCowAttend, StepCowPart, StepCowPool, cow_cap_ceiling, open_step_state_cow_or_dormant,
+};
 use crate::family::step::dormant_exec::{
     self, DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
-    open_step_moe_gated, open_step_state_and_dormant, plan_step_rows,
+    open_step_moe_gated, plan_step_rows,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -150,10 +153,10 @@ pub(crate) struct LoopStep<'a> {
     /// Bounded double-buffered pinned host stage, dedicated copy stream, and handoff fence for
     /// async snapshot DMA (`FIFI_STEP_PINNED_STAGE`, default ON).
     stage_owner: AsyncStageOwner,
-    /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
     dormant: Option<Rc<StepDormantExecutor>>,
-    /// RAII session handle for whichever sequence is currently loaded in `self.state`.
     active_dormant_session: Option<DormantSessionGuard>,
+    cow_pool: Option<StepCowPool>,
+    active_cow: Option<StepCowPart>,
     /// Opt-in routed-MoE working-set heat observer (`FIFI_MOE_HEAT_TELEMETRY=exact|gpu|compare`).
     moe_heat: Option<StepMoeHeat>,
     /// Opt-in physical compacted-expert store (`FIFI_MOE_EVICT=1`). Declared after `replay`,
@@ -493,8 +496,37 @@ impl<'a> LoopStep<'a> {
         h: &crate::weights::GgufHeader,
         card: bool,
     ) -> Result<(), EngError> {
+        if let Some(cow) = &self.cow_pool {
+            cow.bind_gguf_identity(
+                self.shape.hidden,
+                self.shape.vocab,
+                h,
+                self.attn_dims.row_splits,
+                self.dq,
+                self.exact_chunks,
+            );
+        }
         self.spec
             .sync_gguf_identity(self.dormant.as_deref(), h, card)
+    }
+
+    pub(crate) fn set_cow_tenant_scope(&self, scope: Option<&str>) {
+        if let Some(cow) = &self.cow_pool {
+            cow.set_tenant_scope(scope);
+        }
+    }
+
+    pub(crate) fn publish_cow_prefix(&self, tokens: &[u32]) {
+        if let Some(cow) = &self.active_cow {
+            let _ = cow.publish_full_blocks(tokens);
+        }
+    }
+
+    pub(super) fn ensure_cow_writable(&mut self, start: usize, end: usize) -> Result<(), EngError> {
+        if let (Some(pool), Some(cow)) = (&self.cow_pool, &mut self.active_cow) {
+            cow.ensure_writable(&self.ctx, &self.stream, start, end, pool.active_namespace())?;
+        }
+        Ok(())
     }
 
     /// The device bytes each cached position of `model` takes: the key and value planes of its
@@ -643,6 +675,7 @@ impl<'a> LoopStep<'a> {
                     max_ceiling,
                     prefill_rows,
                     None,
+                    (1, 0),
                 )?;
                 let supports_sessions = probe.check_sessions().is_ok();
                 Ok((probe, supports_sessions))
@@ -661,6 +694,7 @@ impl<'a> LoopStep<'a> {
             max_ceiling,
             prefill_rows,
             None,
+            (funded_sessions, keep_free),
         )?;
         step.funded_sessions = Some(planned.funded_sessions);
         Ok(step)
@@ -731,6 +765,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
             None,
+            (1, 0),
         )
     }
 
@@ -764,6 +799,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
             Some(crate::family::kv_format::KvTransformMeta::NONE),
+            (1, 0),
         )
     }
 
@@ -791,6 +827,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
             Some(kv_transform),
+            (1, 0),
         )
     }
 
@@ -818,6 +855,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
             None,
+            (1, 0),
         )
     }
 
@@ -836,6 +874,7 @@ impl<'a> LoopStep<'a> {
         trained_ceiling_cells: usize,
         prefill_rows: usize,
         explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
+        (cow_sessions, cow_keep_free): (usize, u64),
     ) -> Result<Self, EngError> {
         let desc = StepSpec::from_qwen(model, routing, q8_kv)?;
         Self::open_spec_with(
@@ -850,6 +889,7 @@ impl<'a> LoopStep<'a> {
             trained_ceiling_cells,
             prefill_rows,
             explicit_kv_transform,
+            (cow_sessions, cow_keep_free),
         )
     }
 
@@ -866,6 +906,7 @@ impl<'a> LoopStep<'a> {
         trained_ceiling_cells: usize,
         prefill_rows: usize,
         explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
+        (cow_sessions, cow_keep_free): (usize, u64),
     ) -> Result<Self, EngError> {
         let StepSpec {
             family,
@@ -911,10 +952,25 @@ impl<'a> LoopStep<'a> {
         if !kv_transform.is_none() {
             spec = spec.with_kv_transform(kv_transform);
         }
+        let stream = ctx.stream()?;
+        let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let (d, a, ff) = (delta_dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
-        let (state, dormant) =
-            open_step_state_and_dormant(&ctx, &spec, dg, cache_rows, q8_kv, dormant_cfg)?;
+        let cow_eligible =
+            cache_rows > 1 && has_gate && !attn_slot_window.iter().any(Option::is_some);
+        let (state, dormant, cow_pool, active_cow) = open_step_state_cow_or_dormant(
+            &ctx,
+            &stream,
+            &params,
+            &spec,
+            dg,
+            (cache_rows, trained_ceiling_cells),
+            q8_kv,
+            dormant_cfg,
+            (cow_sessions, cow_keep_free),
+            cow_eligible,
+        )?;
+        let cache_rows = state.rows();
         let dormant = dormant.map(Rc::new);
         let active_dormant_session = dormant
             .as_ref()
@@ -968,10 +1024,8 @@ impl<'a> LoopStep<'a> {
         };
         // Take `expert_store` ONLY after every fallible allocation above succeeded so callers
         // (such as `serve.rs`'s `table > 0` fallback retry) retain it across `MemoryPlan` retries.
-        let stream = ctx.stream()?;
         let head = native(weights, family, "output.weight")?;
         let output_norm = side(weights, family, "output_norm.weight")?;
-        let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = ctx.upload(&le_f32(&inv_freq_host))?;
         let rows = prefill::open_rows(
@@ -1027,6 +1081,8 @@ impl<'a> LoopStep<'a> {
             stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),
             dormant,
             active_dormant_session,
+            cow_pool,
+            active_cow,
             moe_heat,
             expert_store: expert_store.take(),
             visit_to_routed,
@@ -1179,6 +1235,7 @@ impl<'a> LoopStep<'a> {
             ));
         }
         ensure_rows(pos, 1, self.cache_rows)?;
+        self.ensure_cow_writable(pos, pos + 1)?;
         self.record_tok(pos, None, embed_row)?;
         if trace.is_some() {
             self.walk(&le_f32(embed_row), 1, pos, trace)?;
@@ -1259,6 +1316,7 @@ impl<'a> LoopStep<'a> {
             )));
         }
         ensure_rows(pos, 1, self.cache_rows)?;
+        self.ensure_cow_writable(pos, pos + 1)?;
         if self.tail.is_none() {
             return Err(EngError::BadRequest(format!(
                 "{}: the step has no embedding table on the device",
@@ -1388,6 +1446,7 @@ impl<'a> LoopStep<'a> {
         header: &crate::weights::GgufHeader,
     ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
         let experts_per_layer = self.moe.as_ref().map_or(0, |(dims, _)| dims.experts);
+        let cap = cow_cap_ceiling(self.cow_pool.as_ref(), self.trained_ceiling_cells);
         prog_kv::open_cuda_step_progressive_kv_from_env(
             self.family,
             |cells| self.state_layout_for(cells),
@@ -1395,7 +1454,7 @@ impl<'a> LoopStep<'a> {
             experts_per_layer,
             |name| Ok(header.tensor(name).map_or(0, |t| t.byte_len())),
             self.expert_store.as_ref(),
-            self.trained_ceiling_cells,
+            cap,
             self.free_device_bytes(),
             crate::family::mem::DEVICE.runtime_overhead_floor,
         )
@@ -1500,6 +1559,9 @@ impl<'a> LoopStep<'a> {
             d.reset(&self.ctx, &self.stream, &mut self.state)?;
             self.forget_records();
         }
+        if let (Some(pool), Some(cow)) = (&self.cow_pool, &mut self.active_cow) {
+            cow.reset_in_place(&self.stream, pool.active_namespace())?;
+        }
         self.state.reset(&self.stream)?;
         self.rows.core.cur.set(0);
         Ok(())
@@ -1514,6 +1576,9 @@ impl<'a> LoopStep<'a> {
         if let Some(d) = &self.dormant {
             d.reset_running()?;
             self.forget_records();
+        }
+        if let (Some(pool), Some(cow)) = (&self.cow_pool, &mut self.active_cow) {
+            cow.reset_in_place(&self.stream, pool.active_namespace())?;
         }
         keep::reset_running(&self.state, &self.stream)?;
         self.rows.core.cur.set(0);

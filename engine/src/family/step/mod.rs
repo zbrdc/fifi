@@ -73,6 +73,8 @@ pub(crate) mod chunk_identity;
     )
 )]
 pub(crate) mod conv;
+#[cfg(any(feature = "native-cuda", test))]
+pub(crate) mod cow_kv;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

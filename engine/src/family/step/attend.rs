@@ -911,6 +911,8 @@ pub(crate) struct Q8Attend<'a, D: Device = DefaultDevice> {
     pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
     #[cfg(feature = "native-cuda")]
     pub(crate) dormant: Option<(&'a super::dormant_exec::StepDormantExecutor, usize)>,
+    #[cfg(feature = "native-cuda")]
+    pub(crate) cow: Option<super::cow_kv::StepCowAttend<'a>>,
 }
 
 impl<D: Device> Clone for Q8Attend<'_, D> {
@@ -1756,6 +1758,7 @@ mod tests {
                         scales_offset: plane_scales_offset(CACHE_ROWS, HKV, HD),
                         kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
                         dormant: None,
+                        cow: None,
                     }),
                 }
             }

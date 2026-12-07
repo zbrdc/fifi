@@ -2417,6 +2417,12 @@ impl Device for Cuda {
                             status,
                         );
                     }
+                    if let Some(cow) = q8_cfg.cow {
+                        return cow.rotary_row(
+                            io, dims, cache.slot, cache_rows, q8_cfg, ld, n, proj, norms, inv_freq,
+                            query, part, attended, pos, status,
+                        );
+                    }
                     let code_bytes = cache_rows * hkv * hd;
                     let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
                     let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
@@ -2638,6 +2644,12 @@ impl Device for Cuda {
             attend::At::Chunk { p0, sm_count } => {
                 let (storage, kv_views, k_cache, v_cache) = match q8 {
                     Some(q8_cfg) => {
+                        if let Some(cow) = q8_cfg.cow {
+                            return cow.rotary_chunk(
+                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, proj, norms,
+                                inv_freq, query, attended,
+                            );
+                        }
                         if let Some((exec, _)) = q8_cfg.dormant {
                             exec.prepare_chunk(
                                 io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows, p0, n,

@@ -299,6 +299,7 @@ impl LoopStep<'_> {
         p0: usize,
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
+        self.ensure_cow_writable(p0, p0 + m)?;
         self.feed(embed, m, p0)?;
         self.visits(m, p0, trace.take())
     }
@@ -548,6 +549,13 @@ impl Model for LoopStep<'_> {
                     scales_offset,
                     kv_transform: self.kv_transform,
                     dormant: self.dormant.as_deref().map(|exec| (exec, p0)),
+                    cow: self.active_cow.as_ref().map(|c| StepCowAttend {
+                        pool: c.pool(),
+                        handle: c.handle(),
+                        row_buf: c.row_buf(),
+                        params: &self.params,
+                        p0,
+                    }),
                 }),
         };
         Ok((dims, attend_rows, at))

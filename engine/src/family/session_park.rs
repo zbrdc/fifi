@@ -8277,6 +8277,329 @@ impl SessionParkStore {
         Ok(restored_len)
     }
 
+    /// Saves a semantic GDN anchor from a GPU-CoW-backed [`LoopStep`]: publishes all full
+    /// 128-token prefix blocks directly into `GpuKvBlockPool`'s radix trie for zero-copy VRAM
+    /// sharing across concurrent sessions, and backs up blocks + DeltaNet state into host/NVMe
+    /// `SessionParkStore` using the exact same canonical `BlockPlaneLayout` format.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_loop_step_cow_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
+        cow_handle: &crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
+        {
+            let _ = self.telemetry.take_save_hint();
+            return Ok(false);
+        }
+        let fed = key.len() - 1;
+        if fed > state.rows() {
+            let _ = self.telemetry.take_save_hint();
+            return Err(bad_request(format!(
+                "loop step cow anchor fed {fed} exceeds state capacity {}",
+                state.rows()
+            )));
+        }
+        if state.attention_slots() != self.attend_slots
+            || cow_pool.num_layers() != self.attend_slots
+        {
+            let _ = self.telemetry.take_save_hint();
+            return Err(bad_request("loop step cow anchor attention slot mismatch"));
+        }
+        if !self.q8_kv || self.single_plane {
+            let _ = self.telemetry.take_save_hint();
+            return Err(bad_request(
+                "loop step cow anchor requires symmetric Int8G32 park store",
+            ));
+        }
+        if let Err(err) = self.ensure_loop_step_transform(state) {
+            let _ = self.telemetry.take_save_hint();
+            return Err(err);
+        }
+        let block_tokens = self.config.block_tokens;
+        let full_blocks = fed / block_tokens;
+        let tail_rows = fed % block_tokens;
+        if full_blocks > 0 && cow_handle.token_len() >= full_blocks * block_tokens {
+            let _ = cow_pool.publish_full_blocks(cow_handle, &key[..full_blocks * block_tokens]);
+        }
+        let slab_cells = cow_pool.shape().cells();
+        let slab_layout = q8_block_layout_with_planes(
+            self.heads_kv,
+            self.head_dim,
+            slab_cells,
+            block_tokens,
+            false,
+        )
+        .inspect_err(|_| {
+            let _ = self.telemetry.take_save_hint();
+        })?;
+        let staging = std::cell::RefCell::new(self.staging.take().ok_or_else(|| {
+            let _ = self.telemetry.take_save_hint();
+            bad_request("ping-pong staging uninitialized")
+        })?);
+        let copy_stream = self.copy_stream.take();
+        let copy_fence = self.copy_fence.take();
+        let d2h_stream = if let (Some(cs), Some(fence)) = (&copy_stream, &copy_fence) {
+            if let Err(err) = stream.record(fence).and_then(|()| cs.wait(fence)) {
+                self.staging = Some(staging.into_inner());
+                self.copy_stream = copy_stream;
+                self.copy_fence = copy_fence;
+                let _ = self.telemetry.take_save_hint();
+                return Err(err);
+            }
+            cs
+        } else {
+            stream
+        };
+        let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
+        let attend_slots = self.attend_slots;
+        let host_blocks = cow_handle.host_blocks();
+        let res = self.save_anchor_with_blocks(
+            key,
+            kind,
+            cancel,
+            |b, slot| {
+                let phys = *host_blocks
+                    .get(b)
+                    .ok_or_else(|| bad_request("loop step cow anchor block out of range"))?
+                    as usize;
+                let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
+                let mut stg = staging.borrow_mut();
+                read_q8_slices_chunked(
+                    ctx,
+                    d2h_stream,
+                    &mut stg,
+                    &slab_layout,
+                    &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                    phys,
+                    block_tokens,
+                    cancel,
+                )
+            },
+            || {
+                let mut stg = staging.borrow_mut();
+                let mut tail_kv = Vec::with_capacity(attend_slots);
+                if tail_rows > 0 {
+                    let phys = *host_blocks
+                        .get(full_blocks)
+                        .ok_or_else(|| bad_request("loop step cow tail block out of range"))?
+                        as usize;
+                    for slot in 0..attend_slots {
+                        let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
+                        let Some(bytes) = read_q8_slices_chunked(
+                            ctx,
+                            d2h_stream,
+                            &mut stg,
+                            &slab_layout,
+                            &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                            phys,
+                            tail_rows,
+                            cancel,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        tail_kv.push(bytes);
+                    }
+                }
+                let mut buffers = Vec::new();
+                if let Some((ring, record)) = state.delta_buffers_opt() {
+                    let mut ring_bytes =
+                        take_recycled_buf(&mut buf_pool.borrow_mut(), ring.bytes())?;
+                    if !stg.read_into_chunked(ctx, d2h_stream, ring, 0, &mut ring_bytes, cancel)? {
+                        recycle_gdn_snapshot(
+                            &mut buf_pool.borrow_mut(),
+                            GdnSnapshot {
+                                buffers: vec![ring_bytes],
+                            },
+                        );
+                        return Ok(None);
+                    }
+                    let mut rec_bytes =
+                        take_recycled_buf(&mut buf_pool.borrow_mut(), record.bytes())?;
+                    if !stg.read_into_chunked(ctx, d2h_stream, record, 0, &mut rec_bytes, cancel)? {
+                        recycle_gdn_snapshot(
+                            &mut buf_pool.borrow_mut(),
+                            GdnSnapshot {
+                                buffers: vec![ring_bytes, rec_bytes],
+                            },
+                        );
+                        return Ok(None);
+                    }
+                    buffers.push(ring_bytes);
+                    buffers.push(rec_bytes);
+                }
+                Ok(Some((tail_kv, GdnSnapshot { buffers })))
+            },
+        );
+        for buf in buf_pool.into_inner() {
+            if self.gdn_buf_pool.len() < MAX_RECYCLED_GDN_BUFFERS {
+                self.gdn_buf_pool.push(buf);
+            }
+        }
+        if !matches!(res, Ok(true))
+            && let Some(cs) = &copy_stream
+        {
+            let _ = cs.synchronize();
+        }
+        self.staging = Some(staging.into_inner());
+        self.copy_stream = copy_stream;
+        self.copy_fence = copy_fence;
+        res
+    }
+
+    /// Restores the longest valid [`SemanticGdnAnchor`] into a GPU-CoW-backed [`LoopStep`]:
+    /// pins matching full 128-token prefix blocks directly in `GpuKvBlockPool` (zero H2D transfer
+    /// and zero duplicate physical VRAM), uploads ONLY DeltaNet recurrent state plus any uncached
+    /// full/tail KV blocks, and publishes newly restored full blocks for subsequent followers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_loop_step_cow_anchor(
+        &mut self,
+        stream: &DeviceStream,
+        state: &State,
+        cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
+        cow_handle: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
+        active_ns: [u8; 32],
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let total_t0 = Instant::now();
+        let _ = self.telemetry.take_restore_skip_blocks();
+        if !self.config.any_armed() || prompt.len() < 2 {
+            self.record_restore_miss();
+            return Ok(0);
+        }
+        if state.attention_slots() != self.attend_slots
+            || cow_pool.num_layers() != self.attend_slots
+        {
+            return Err(bad_request("loop step cow restore attention slot mismatch"));
+        }
+        self.ensure_loop_step_transform(state)?;
+        let capacity = state.rows();
+        let max_len = limit.min(capacity).min(prompt.len().saturating_sub(1));
+        let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, max_len)? else {
+            return Ok(0);
+        };
+        let fed = anchor.key.len() - 1;
+        if fed > capacity {
+            return Err(bad_request("anchor exceeds session capacity"));
+        }
+        let attend_slots = self.attend_slots;
+        let block_tokens = self.config.block_tokens;
+        if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
+            return Err(EngError::Checkpoint(
+                "LoopStep cow tail_kv slot count mismatch".into(),
+            ));
+        }
+        if let Some((ring, record)) = state.delta_buffers_opt()
+            && (anchor.gdn.buffers.len() != 2
+                || anchor.gdn.buffers[0].len() != ring.bytes()
+                || anchor.gdn.buffers[1].len() != record.bytes())
+        {
+            return Err(EngError::Checkpoint(
+                "LoopStep cow GDN buffer byte length mismatch".into(),
+            ));
+        }
+        if !cow_handle.host_blocks().is_empty() && *cow_handle.namespace() != active_ns {
+            cow_pool.release_handle_blocks(cow_handle)?;
+        }
+        if cow_handle.host_blocks().is_empty() {
+            cow_handle.set_namespace(active_ns)?;
+        }
+        let gpu_matched = cow_pool.attach_prefix_in_place(stream, cow_handle, prompt, fed)?;
+        let gpu_matched_blocks = gpu_matched / block_tokens;
+
+        state.reset(stream)?;
+        let gdn_t0 = Instant::now();
+        if let Some((ring, record)) = state.delta_buffers_opt() {
+            ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
+            record.write_at(stream, 0, &anchor.gdn.buffers[1])?;
+        }
+        let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let kv_t0 = Instant::now();
+        let slab_layout = q8_block_layout_with_planes(
+            self.heads_kv,
+            self.head_dim,
+            cow_pool.shape().cells(),
+            block_tokens,
+            false,
+        )?;
+        let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
+        let mut blocks_restored = 0u64;
+        for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
+            let b = chunk_idx / attend_slots;
+            let slot = chunk_idx % attend_slots;
+            if b < gpu_matched_blocks {
+                continue;
+            }
+            if !bytes.is_empty() {
+                let phys = *cow_handle
+                    .host_blocks()
+                    .get(b)
+                    .ok_or_else(|| bad_request("loop step cow restore block out of range"))?
+                    as usize;
+                let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
+                write_q8_slices_sync(
+                    stream,
+                    &slab_layout,
+                    &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                    phys,
+                    block_tokens,
+                    bytes,
+                )?;
+                blocks_restored = blocks_restored.saturating_add(1);
+                timings.push((*tier, bytes.len() as u64, *ns));
+            }
+        }
+        if anchor.tail_rows > 0 {
+            let phys = *cow_handle
+                .host_blocks()
+                .get(anchor.full_blocks)
+                .ok_or_else(|| bad_request("loop step cow restore tail block out of range"))?
+                as usize;
+            for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
+                write_q8_slices_sync(
+                    stream,
+                    &slab_layout,
+                    &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                    phys,
+                    anchor.tail_rows,
+                    tail_bytes,
+                )?;
+            }
+        }
+        stream.synchronize()?;
+        if gpu_matched_blocks < anchor.full_blocks && anchor.full_blocks > 0 {
+            let _ = cow_pool
+                .publish_full_blocks(cow_handle, &anchor.key[..anchor.full_blocks * block_tokens]);
+        }
+        let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.telemetry
+            .set_last_restore_stages(RestoreStageBreakdown {
+                plan_ns: 0,
+                io_verify_ns: 0,
+                gdn_h2d_ns,
+                kv_h2d_ns,
+                drain_ns: 0,
+                total_ns,
+                waves: 0,
+                coalesced_reads: 0,
+                blocks_restored,
+            });
+        let restored_len = anchor.key.len();
+        self.commit_loaded_restore(idx, &anchor, timings);
+        Ok(restored_len)
+    }
+
     /// Saves a semantic GDN anchor from a [`QwenResidentStep`] `ResidentState`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_qwen36_anchor(

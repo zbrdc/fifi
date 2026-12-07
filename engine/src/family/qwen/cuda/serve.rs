@@ -983,6 +983,37 @@ impl PooledDeviceStep for CardDevice {
         self.step.can_batch_window()
     }
 
+    fn has_hot_resident_state(&self) -> bool {
+        self.step.has_hot_resident_state()
+    }
+
+    fn publish_prefix_tokens(&mut self, tokens: &[u32]) {
+        self.step.publish_cow_prefix(tokens);
+    }
+
+    fn set_cow_tenant_scope(&mut self, scope: Option<&str>) {
+        self.step.set_cow_tenant_scope(scope);
+    }
+
+    fn save_mixed_semantic_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        self.step.save_cow_park_anchor(park, key, kind, cancel)
+    }
+
+    fn restore_mixed_semantic_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        self.step.restore_cow_park_anchor(park, prompt, limit)
+    }
+
     fn step_parts_drawn(
         &mut self,
         parts: &mut [&mut LoopPart],

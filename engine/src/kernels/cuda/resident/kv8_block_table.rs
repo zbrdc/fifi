@@ -222,12 +222,14 @@ pub(crate) struct Kv8BtCopyBlockCall<'b> {
 pub(crate) struct Kv8BtPrefillCall<'b> {
     pub(crate) slab: Kv8BtSlab<'b>,
     pub(crate) n_head: usize,
+    pub(crate) ld: usize,
     pub(crate) pos0: usize,
     pub(crate) rows: usize,
     pub(crate) max_blocks: usize,
     pub(crate) window: usize,
     pub(crate) scale: f32,
     pub(crate) q: DeviceRange<'b>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
     pub(crate) block_table: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
 }
@@ -608,12 +610,30 @@ impl CudaContext {
             Claim::of("q", &call.q, q_bytes),
             Claim::of("block_table", &call.block_table, call.max_blocks * 4),
         ];
+        if let Some(proj) = &call.proj {
+            let min_ld = call
+                .n_head
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(shape.head_dim))
+                .ok_or_else(|| rule("prefill", "ld overflow"))?;
+            if call.ld < min_ld {
+                return Err(rule("prefill", "ld < 2 * n_head * head_dim"));
+            }
+            let proj_bytes = call
+                .rows
+                .checked_mul(call.ld)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| rule("prefill", "proj byte size overflow"))?;
+            require_fit("proj", proj, proj_bytes, 4)?;
+            reads.push(Claim::of("proj", proj, proj_bytes));
+        }
         reads.extend(call.slab.claims());
         for r in &reads {
             require_apart(&out_claim, r)?;
         }
         let raw = Kv8BtPrefillRaw {
             q: self.raw_range(&call.q)?,
+            proj: call.proj.as_ref().map(|p| self.raw_range(p)).transpose()?,
             k_codes: self.raw_range(&call.slab.k_codes)?,
             k_scales: self.raw_range(&call.slab.k_scales)?,
             v_codes: self.raw_range(&call.slab.v_codes)?,
@@ -622,6 +642,7 @@ impl CudaContext {
             out: self.raw_range(&call.out)?,
             pos0: call.pos0,
             m: call.rows,
+            ld: call.ld,
             n_head: call.n_head,
             n_kv_head: shape.n_kv_head,
             head_dim: shape.head_dim,

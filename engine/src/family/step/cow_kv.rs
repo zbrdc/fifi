@@ -1,0 +1,1903 @@
+//! Shared GPU Copy-on-Write (`CoW`) KV8 physical block-pool adapter for `family::step` (`LoopStep`).
+//!
+//! Extends [`crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool`] beyond Gemma-4 Bolt
+//! onto `LoopStep` global attention layers (starting with Qwen3.6 `10` global layers:
+//! `n_head=16, n_kv_head=2, G=8, D=256, Int8G32`, plus SenseNova `G=4, D=256, Int8G32`),
+//! preserving:
+//! - Independent opt-in selection (`FIFI_HONEYCOMB_GPU_COW=1`) separated from P1 compute
+//!   coalescing (`FIFI_HONEYCOMB_COALESCE`) and session parking (`FIFI_HONEYCOMB_SESSION_PARK`).
+//! - Exact Walsh-Hadamard KV invariance (`KvTransformMeta::FWHT_Q8_D256`) alongside untransformed
+//!   `Int8G32` KV (`KvTransformMeta::NONE`).
+//! - Fixed-address per-sequence block tables and 24-byte `Kv8BtRow` descriptors so captured
+//!   single-token decode CUDA Graphs remain valid across block allocations, attaches, and forks.
+//! - Explicit separation between logical sequence commitments and physical GPU block allocation,
+//!   with pre-mutation CoW reservation and transient peak accounting.
+
+use crate::family::kv_format::KvTransformMeta;
+
+/// Fixed tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
+pub(crate) const COW_KV_BLOCK_TOKENS: usize = 128;
+
+/// Structural attention geometry checked before arming `StepCowPool` on a `LoopStep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CowKvGeometry {
+    pub(crate) attend_slots: usize,
+    pub(crate) heads_q: usize,
+    pub(crate) heads_kv: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) q8_kv: bool,
+    pub(crate) kv_transform: KvTransformMeta,
+}
+
+impl CowKvGeometry {
+    /// Returns `true` iff this geometry maps directly onto `kv8_block_table.cu`
+    /// (`G in {4, 8}, D = 256, Int8G32`, untransformed or `FWHT_Q8_D256`).
+    pub(crate) fn is_supported(&self) -> bool {
+        self.q8_kv
+            && self.attend_slots > 0
+            && self.heads_kv > 0
+            && self.head_dim == 256
+            && (self.heads_q == 8 * self.heads_kv || self.heads_q == 4 * self.heads_kv)
+            && matches!(
+                self.kv_transform,
+                KvTransformMeta::NONE | KvTransformMeta::FWHT_Q8_D256
+            )
+    }
+
+    /// Physical VRAM bytes of one 128-token block across all attention visits and all 4 KV8 planes.
+    pub(crate) fn bytes_per_block(&self) -> usize {
+        let per_pos = self.heads_kv * 2 * (self.head_dim + (self.head_dim / 32) * 2);
+        per_pos
+            .saturating_mul(COW_KV_BLOCK_TOKENS)
+            .saturating_mul(self.attend_slots)
+    }
+}
+
+/// Separate logical-commitment and physical-allocation accounting receipt for a shared GPU CoW
+/// KV8 block pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CowBlockAccounting {
+    /// Total physical slab blocks (including reserved `NULL_BLOCK = 0`).
+    pub(crate) total_blocks: usize,
+    /// Usable physical blocks (`total_blocks - 1`).
+    pub(crate) usable_blocks: usize,
+    /// Sum of logical blocks across active sequences (shared prefixes counted once per sequence).
+    pub(crate) logical_committed_blocks: usize,
+    /// Unique physical blocks currently pinned by active sequences or prefix cache.
+    pub(crate) physical_in_use_blocks: usize,
+    /// Private blocks reserved for live sequences' unshared suffix growth.
+    pub(crate) reserved_private_blocks: usize,
+    /// Transient blocks required during CoW partial-tail copy (`1` block per concurrent CoW copy).
+    pub(crate) cow_transient_peak_blocks: usize,
+    /// Physical VRAM bytes per 128-token block across all attention visits.
+    pub(crate) bytes_per_block: usize,
+}
+
+impl CowBlockAccounting {
+    /// Logical blocks avoided in physical VRAM via CoW prefix sharing.
+    pub(crate) fn deduplicated_blocks(&self) -> usize {
+        self.logical_committed_blocks
+            .saturating_sub(self.physical_in_use_blocks)
+    }
+
+    /// Physical VRAM bytes saved relative to allocating private KV blocks per logical sequence.
+    pub(crate) fn physical_vram_saved_bytes(&self) -> u64 {
+        (self.deduplicated_blocks() as u64).saturating_mul(self.bytes_per_block as u64)
+    }
+
+    /// Returns `true` iff `extra_private_blocks` plus the CoW transient peak fits inside
+    /// `usable_blocks` without over-committing the shared slab.
+    pub(crate) fn can_admit_cow_mutation(&self, extra_private_blocks: usize) -> bool {
+        self.physical_in_use_blocks
+            .saturating_add(extra_private_blocks)
+            .saturating_add(self.cow_transient_peak_blocks)
+            <= self.usable_blocks
+    }
+}
+
+/// Sizes the shared `GpuKvBlockPool` (`total_blocks`, including reserved block `0`) from
+/// post-weight free VRAM while reserving `keep_free` and `sessions * delta_per_session` for
+/// per-session recurrent state and capping at `sessions * max_blocks_per_seq + 1` so we never
+/// over-allocate beyond the logical ceiling.
+pub(crate) fn plan_cow_pool_blocks(
+    free_bytes: u64,
+    keep_free: u64,
+    delta_per_session: u64,
+    sessions: usize,
+    ceiling_cells: usize,
+    bytes_per_block: usize,
+) -> usize {
+    if ceiling_cells == 0 {
+        return 0;
+    }
+    let sessions = sessions.max(1);
+    let max_blocks_per_seq = ceiling_cells.div_ceil(COW_KV_BLOCK_TOKENS).max(1);
+    let logical_cap_blocks = sessions
+        .saturating_mul(max_blocks_per_seq)
+        .saturating_add(1);
+    let delta_reserve = delta_per_session.saturating_mul(sessions as u64);
+    let avail = free_bytes.saturating_sub(keep_free.saturating_add(delta_reserve));
+    let Some(quot) = avail.checked_div(bytes_per_block as u64) else {
+        return 0;
+    };
+    let affordable = usize::try_from(quot).unwrap_or(usize::MAX);
+    let total = affordable.min(logical_cap_blocks);
+    if total < 2 { 0 } else { total }
+}
+
+#[cfg(feature = "native-cuda")]
+mod cuda {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::{COW_KV_BLOCK_TOKENS, CowBlockAccounting, CowKvGeometry, plan_cow_pool_blocks};
+    use crate::EngError;
+    use crate::family::decode_step::hadamard;
+    use crate::family::decode_step::window::WindowScratch;
+    use crate::family::kv_format::KvTransformMeta;
+    use crate::family::session_park::{
+        AnchorKind, GPU_COW_VAR, SessionParkStore, gpu_cow_plan_decision,
+        gpu_cow_wanted_with_default,
+    };
+    use crate::family::step::attend;
+    use crate::family::step::chunk_identity::{
+        GpuCowLayoutTerms, ScopedCausalNamespace, gpu_cow_scoped_namespace,
+    };
+    use crate::family::step::dormant_exec::{
+        DormantExecConfig, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
+        open_step_state_and_dormant,
+    };
+    use crate::family::step::layout::StepStateLayout;
+    use crate::family::step::rows::{Cuda, StepIo};
+    use crate::family::step::scratch::{OnDevice, Zeroed};
+    use crate::family::step::snapshot::StateSnapshot;
+    use crate::family::step::state::{AsyncStageOwner, State};
+    use crate::kernels::cuda::prefill::attn_prep_chunk::{
+        AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
+    };
+    use crate::kernels::cuda::resident::attn_decode::AttnSplit;
+    use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
+    use crate::kernels::cuda::resident::attn_prep::{
+        AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
+    };
+    use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceHandle};
+    use crate::kernels::cuda::resident::kv8_append::Kv8CodeScale;
+    use crate::kernels::cuda::resident::kv8_block_table::{
+        KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES, Kv8BtAppendMultiCall, Kv8BtChunkCall,
+        Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows,
+    };
+    use crate::kernels::cuda::resident::multi_row::{KvRow, KvRows, StateRows};
+    use crate::kernels::cuda::resident::step_params::{
+        OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams,
+    };
+    use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+    use crate::tokenizer::TokenizerIdentity;
+    use crate::weights::GgufHeader;
+
+    const _: () = assert!(COW_KV_BLOCK_TOKENS == KV8_BT_BLOCK_TOKENS);
+
+    /// Shared GPU CoW KV8 block pool state owned by a [`crate::family::qwen::cuda::step::LoopStep`].
+    pub(crate) struct StepCowPool {
+        pool: Rc<RefCell<GpuKvBlockPool>>,
+        ns: RefCell<ScopedCausalNamespace>,
+        geom: CowKvGeometry,
+        family: &'static str,
+        max_blocks_per_seq: usize,
+        window_rows_buf: RefCell<Option<DeviceBuffer>>,
+    }
+
+    impl StepCowPool {
+        /// Opens a shared GPU CoW KV8 block pool when `FIFI_HONEYCOMB_GPU_COW=1` is opted in.
+        /// Fails closed if explicitly requested on an unsupported geometry or alongside dormant KV.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn open(
+            ctx: &CudaContext,
+            family: &'static str,
+            geom: CowKvGeometry,
+            ceiling_cells: usize,
+            trained_ceiling_cells: usize,
+            sessions: usize,
+            keep_free: u64,
+            delta_per_session: u64,
+            dormant_on: bool,
+        ) -> Result<Option<Self>, EngError> {
+            let env_set = std::env::var_os(GPU_COW_VAR).is_some();
+            let wanted = gpu_cow_wanted_with_default(false)?;
+            if !wanted {
+                return Ok(None);
+            }
+            if dormant_on {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: {GPU_COW_VAR}=1 cannot be combined with FIFI_KV_DORMANT_RECALL=1"
+                )));
+            }
+            if !geom.is_supported() {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8}}, D=256, \
+                     and transform NONE or FWHT_Q8_D256 (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
+                    geom.q8_kv,
+                    geom.attend_slots,
+                    geom.heads_q,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    geom.kv_transform.tag()
+                )));
+            }
+            let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+            let bytes_per_block = geom.bytes_per_block();
+            let total_blocks = plan_cow_pool_blocks(
+                free,
+                keep_free,
+                delta_per_session,
+                sessions,
+                ceiling_cells,
+                bytes_per_block,
+            );
+            if total_blocks < 2 {
+                return Err(EngError::MemoryPlan(format!(
+                    "{family}: {GPU_COW_VAR}=1 insufficient post-weight VRAM ({:.1} MiB free, \
+                     need >= {:.1} MiB for 2 blocks beside {:.1} MiB keep_free + {:.1} MiB recurrent)",
+                    free as f64 / (1024.0 * 1024.0),
+                    (bytes_per_block * 2) as f64 / (1024.0 * 1024.0),
+                    keep_free as f64 / (1024.0 * 1024.0),
+                    (delta_per_session.saturating_mul(sessions.max(1) as u64)) as f64
+                        / (1024.0 * 1024.0),
+                )));
+            }
+            let gpu_pool = GpuKvBlockPool::new(
+                ctx,
+                geom.attend_slots,
+                geom.heads_kv,
+                geom.head_dim,
+                total_blocks,
+            )?;
+            let cc = ctx.compute_capability().unwrap_or((0, 0));
+            let vram_bytes = gpu_pool.total_vram_bytes() as u64;
+            let decision =
+                gpu_cow_plan_decision(cc, env_set.then_some(true), false, Some(vram_bytes));
+            eprintln!(
+                "{family} cuda: {} = {} (layers={}, usable_blocks={}/{}, block_tokens={}, slab={:.1} MiB, tx={})",
+                decision.name,
+                decision.chosen,
+                geom.attend_slots,
+                gpu_pool.usable_blocks(),
+                total_blocks,
+                KV8_BT_BLOCK_TOKENS,
+                vram_bytes as f64 / (1024.0 * 1024.0),
+                geom.kv_transform.tag(),
+            );
+            let max_blocks_per_seq = trained_ceiling_cells
+                .max(ceiling_cells)
+                .div_ceil(KV8_BT_BLOCK_TOKENS)
+                .min(gpu_pool.usable_blocks())
+                .max(1);
+            let domain = format!("{family}.loop_step:{}", geom.kv_transform.tag());
+            let ns = gpu_cow_scoped_namespace(
+                &domain,
+                "unbound",
+                None,
+                GpuCowLayoutTerms {
+                    global_layers: geom.attend_slots,
+                    kv_heads: geom.heads_kv,
+                    head_dim: geom.head_dim,
+                    block_tokens: KV8_BT_BLOCK_TOKENS,
+                    attn_split: true,
+                    attn_splits: 0,
+                    wide_prefill: false,
+                    fp_tc: false,
+                    codebook_prefill: false,
+                    sub256_prefill: false,
+                },
+                None,
+            );
+            Ok(Some(Self {
+                pool: Rc::new(RefCell::new(gpu_pool)),
+                ns: RefCell::new(ns),
+                geom,
+                family,
+                max_blocks_per_seq,
+                window_rows_buf: RefCell::new(None),
+            }))
+        }
+
+        pub(crate) fn pool_rc(&self) -> Rc<RefCell<GpuKvBlockPool>> {
+            Rc::clone(&self.pool)
+        }
+
+        pub(crate) fn delta_bytes(&self, state: &State) -> u64 {
+            state
+                .delta_buffers_opt()
+                .map_or(0, |(r, rec)| (r.bytes() + rec.bytes()) as u64)
+        }
+
+        /// Builds a batched [`Kv8BtRows`] table for `parts` into the pool's reusable device buffer.
+        pub(crate) fn build_window_bt_rows<'a>(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            table_buf: &'a DeviceBuffer,
+            items: &[(&'a StepCowPart, &'a DeviceBuffer)],
+        ) -> Result<Kv8BtRows<'a>, EngError> {
+            let mut rows = Vec::with_capacity(items.len());
+            for &(cow, params) in items {
+                rows.push(Kv8BtRow {
+                    block_table: cow.handle.device_table_range()?,
+                    step: params.range(0, STEP_PARAMS_BYTES)?,
+                    max_blocks: cow.handle.max_blocks(),
+                });
+            }
+            ctx.kv8_bt_rows_in(stream, table_buf, &rows)
+        }
+
+        pub(crate) fn active_namespace(&self) -> [u8; 32] {
+            self.ns.borrow().digest()
+        }
+
+        pub(crate) fn usable_cells(&self) -> usize {
+            self.pool
+                .borrow()
+                .usable_blocks()
+                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+        }
+
+        pub(crate) fn per_part_overhead_bytes(&self) -> u64 {
+            (self.max_blocks_per_seq.saturating_mul(4) + KV8_BT_ROW_BYTES) as u64
+        }
+
+        pub(crate) fn bind_identity(
+            &self,
+            weights_identity: &str,
+            text: Option<&TokenizerIdentity>,
+            tenant_scope: Option<&str>,
+            row_splits: usize,
+            dq: bool,
+            exact_chunks: bool,
+        ) {
+            let domain = format!("{}.loop_step:{}", self.family, self.geom.kv_transform.tag());
+            let ns = gpu_cow_scoped_namespace(
+                &domain,
+                weights_identity,
+                text,
+                GpuCowLayoutTerms {
+                    global_layers: self.geom.attend_slots,
+                    kv_heads: self.geom.heads_kv,
+                    head_dim: self.geom.head_dim,
+                    block_tokens: KV8_BT_BLOCK_TOKENS,
+                    attn_split: true,
+                    attn_splits: row_splits,
+                    wide_prefill: false,
+                    fp_tc: !dq,
+                    codebook_prefill: !exact_chunks,
+                    sub256_prefill: false,
+                },
+                tenant_scope,
+            );
+            *self.ns.borrow_mut() = ns;
+        }
+
+        pub(crate) fn bind_gguf_identity(
+            &self,
+            hidden: usize,
+            vocab: usize,
+            h: &GgufHeader,
+            row_splits: usize,
+            dq: bool,
+            exact_chunks: bool,
+        ) {
+            let id = format!("{}:{hidden}:{vocab}:{}", self.family, h.tensors().len());
+            self.bind_identity(&id, None, None, row_splits, dq, exact_chunks);
+        }
+
+        pub(crate) fn set_tenant_scope(&self, scope: Option<&str>) {
+            self.ns.borrow_mut().set_tenant_scope(scope);
+        }
+
+        pub(crate) fn new_part(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            params: &DeviceBuffer,
+        ) -> Result<StepCowPart, EngError> {
+            let ns = self.active_namespace();
+            let handle =
+                self.pool
+                    .borrow()
+                    .new_empty_handle(ctx, stream, ns, self.max_blocks_per_seq)?;
+            let row_buf = ctx.allocate(KV8_BT_ROW_BYTES)?;
+            let bt_range = handle.device_table_range()?;
+            let step_range = params.range(0, STEP_PARAMS_BYTES)?;
+            let _ = ctx.kv8_bt_rows_in(
+                stream,
+                &row_buf,
+                &[Kv8BtRow {
+                    block_table: bt_range,
+                    step: step_range,
+                    max_blocks: handle.max_blocks(),
+                }],
+            )?;
+            Ok(StepCowPart {
+                pool: Rc::clone(&self.pool),
+                handle,
+                row_buf,
+            })
+        }
+
+        /// Builds a batched [`Kv8BtRows`] device descriptor table for `m` concurrent parts into
+        /// a reusable device buffer (zero per-step allocations).
+        pub(crate) fn ensure_window_rows_buf(
+            &self,
+            ctx: &CudaContext,
+            m: usize,
+        ) -> Result<(), EngError> {
+            let need = m.saturating_mul(KV8_BT_ROW_BYTES).max(KV8_BT_ROW_BYTES);
+            let mut guard = self.window_rows_buf.borrow_mut();
+            if guard.as_ref().is_none_or(|b| b.bytes() < need) {
+                *guard = Some(ctx.allocate(need)?);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn window_rows_buf(&self) -> &RefCell<Option<DeviceBuffer>> {
+            &self.window_rows_buf
+        }
+
+        pub(crate) fn accounting(&self, logical_tokens_total: usize) -> CowBlockAccounting {
+            let st = self.pool.borrow().stats();
+            let bytes_per_block = self.pool.borrow().bytes_per_block();
+            CowBlockAccounting {
+                total_blocks: st.total_blocks,
+                usable_blocks: st.usable_blocks,
+                logical_committed_blocks: logical_tokens_total.div_ceil(KV8_BT_BLOCK_TOKENS),
+                physical_in_use_blocks: st.in_use_blocks,
+                reserved_private_blocks: 0,
+                cow_transient_peak_blocks: 1,
+                bytes_per_block,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn open_for_test(
+            ctx: &CudaContext,
+            geom: CowKvGeometry,
+            total_blocks: usize,
+            max_blocks_per_seq: usize,
+        ) -> Result<Self, EngError> {
+            let gpu_pool = GpuKvBlockPool::new(
+                ctx,
+                geom.attend_slots,
+                geom.heads_kv,
+                geom.head_dim,
+                total_blocks,
+            )?;
+            let ns = gpu_cow_scoped_namespace(
+                "test.loop_step:none",
+                "unit-weights-v1",
+                None,
+                GpuCowLayoutTerms {
+                    global_layers: geom.attend_slots,
+                    kv_heads: geom.heads_kv,
+                    head_dim: geom.head_dim,
+                    block_tokens: KV8_BT_BLOCK_TOKENS,
+                    attn_split: true,
+                    attn_splits: 1,
+                    wide_prefill: false,
+                    fp_tc: true,
+                    codebook_prefill: true,
+                    sub256_prefill: false,
+                },
+                None,
+            );
+            Ok(Self {
+                pool: Rc::new(RefCell::new(gpu_pool)),
+                ns: RefCell::new(ns),
+                geom,
+                family: "qwen36-test",
+                max_blocks_per_seq,
+                window_rows_buf: RefCell::new(None),
+            })
+        }
+    }
+
+    /// Per-sequence GPU CoW handle paired with its fixed-address 24-byte `Kv8BtRow` descriptor.
+    pub(crate) struct StepCowPart {
+        pool: Rc<RefCell<GpuKvBlockPool>>,
+        handle: GpuKvSequenceHandle,
+        row_buf: DeviceBuffer,
+    }
+
+    impl Drop for StepCowPart {
+        fn drop(&mut self) {
+            let _ = self
+                .pool
+                .borrow_mut()
+                .release_handle_blocks(&mut self.handle);
+        }
+    }
+
+    impl StepCowPart {
+        pub(crate) fn handle(&self) -> &GpuKvSequenceHandle {
+            &self.handle
+        }
+
+        pub(crate) fn pool(&self) -> &RefCell<GpuKvBlockPool> {
+            &self.pool
+        }
+
+        pub(crate) fn row_buf(&self) -> &DeviceBuffer {
+            &self.row_buf
+        }
+
+        pub(crate) fn ensure_writable(
+            &mut self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            start_pos: usize,
+            end_pos: usize,
+            active_ns: [u8; 32],
+        ) -> Result<(), EngError> {
+            let mut pool = self.pool.borrow_mut();
+            if self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
+                self.handle.set_namespace(active_ns)?;
+            }
+            pool.ensure_writable_range(ctx, stream, &mut self.handle, start_pos, end_pos)
+        }
+
+        pub(crate) fn reset_in_place(
+            &mut self,
+            stream: &DeviceStream,
+            active_ns: [u8; 32],
+        ) -> Result<(), EngError> {
+            let mut pool = self.pool.borrow_mut();
+            pool.reset_handle_in_place(stream, &mut self.handle)?;
+            if *self.handle.namespace() != active_ns {
+                self.handle.set_namespace(active_ns)?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn publish_full_blocks(&self, tokens: &[u32]) -> Result<usize, EngError> {
+            let usable_len = tokens.len().min(self.handle.token_len());
+            if usable_len < KV8_BT_BLOCK_TOKENS {
+                return Ok(0);
+            }
+            self.pool
+                .borrow_mut()
+                .publish_full_blocks(&self.handle, &tokens[..usable_len])
+        }
+
+        /// Exports DeltaNet recurrent+conv state from `state` plus `0..fed` KV8 planes directly
+        /// from `GpuKvBlockPool` into the canonical [`StateSnapshot`] format (bit-identical to
+        /// contiguous `LoopStep` snapshots).
+        pub(crate) fn save_park_anchor(
+            &self,
+            park: &mut crate::family::session_park::SessionParkStore,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            state: &State,
+            key: &[u32],
+            kind: crate::family::session_park::AnchorKind,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<bool, EngError> {
+            let mut pool = self.pool.borrow_mut();
+            park.save_loop_step_cow_anchor(
+                ctx,
+                stream,
+                state,
+                &mut pool,
+                &self.handle,
+                key,
+                kind,
+                cancel,
+            )
+        }
+
+        pub(crate) fn restore_park_anchor(
+            &mut self,
+            park: &mut crate::family::session_park::SessionParkStore,
+            stream: &DeviceStream,
+            state: &State,
+            active_ns: [u8; 32],
+            prompt: &[u32],
+            limit: usize,
+        ) -> Result<usize, EngError> {
+            let mut pool = self.pool.borrow_mut();
+            park.restore_loop_step_cow_anchor(
+                stream,
+                state,
+                &mut pool,
+                &mut self.handle,
+                active_ns,
+                prompt,
+                limit,
+            )
+        }
+
+        pub(crate) fn export_snapshot(
+            &self,
+            stream: &DeviceStream,
+            state: &State,
+            fed: usize,
+        ) -> Result<StateSnapshot, EngError> {
+            let shape = state.snapshot_shape();
+            let total_bytes = shape.bytes(fed)?;
+            let mut data = vec![0u8; total_bytes];
+            let mut at = state.export_cuda_fixed_into(stream, &mut data)?;
+            let pool = self.pool.borrow();
+            for slot in 0..state.attention_slots() {
+                let consumed =
+                    pool.read_layer_snapshot(stream, slot, &self.handle, fed, &mut data[at..])?;
+                at += consumed;
+            }
+            if at != total_bytes {
+                return Err(EngError::Checkpoint(format!(
+                    "step cow snapshot export byte mismatch: wrote {at} B, expected {total_bytes} B"
+                )));
+            }
+            StateSnapshot::from_parts(shape, fed, data)
+        }
+
+        /// Restores a canonical [`StateSnapshot`] into DeltaNet `state` and `GpuKvBlockPool`:
+        /// pins matching full 128-token prefix blocks directly in GPU VRAM (zero H2D transfer,
+        /// zero duplicate physical VRAM), uploads ONLY DeltaNet + uncached KV suffix blocks, and
+        /// publishes newly restored full blocks for subsequent followers.
+        pub(crate) fn import_snapshot(
+            &mut self,
+            stream: &DeviceStream,
+            state: &State,
+            snap: &StateSnapshot,
+            prompt_tokens: Option<&[u32]>,
+            active_ns: [u8; 32],
+        ) -> Result<usize, EngError> {
+            let fed = snap.fed();
+            if fed > state.rows() {
+                return Err(EngError::ContextLimit(format!(
+                    "step cow restore fed {fed} exceeds sequence capacity {}",
+                    state.rows()
+                )));
+            }
+            if snap.shape() != &state.snapshot_shape() {
+                return Err(EngError::Checkpoint(
+                    "step cow restore snapshot shape mismatch".into(),
+                ));
+            }
+            let gpu_matched = {
+                let mut pool = self.pool.borrow_mut();
+                if !self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
+                    pool.release_handle_blocks(&mut self.handle)?;
+                }
+                if self.handle.host_blocks().is_empty() {
+                    self.handle.set_namespace(active_ns)?;
+                }
+                let probe = prompt_tokens.unwrap_or(&[]);
+                pool.attach_prefix_in_place(stream, &mut self.handle, probe, fed)?
+            };
+            let mut at = state.import_cuda_fixed_from(stream, snap.buffer())?;
+            {
+                let pool = self.pool.borrow();
+                for slot in 0..state.attention_slots() {
+                    let consumed = pool.write_layer_snapshot(
+                        stream,
+                        slot,
+                        &self.handle,
+                        fed,
+                        gpu_matched,
+                        &snap.buffer()[at..],
+                    )?;
+                    at += consumed;
+                }
+            }
+            if at != snap.buffer().len() {
+                return Err(EngError::Checkpoint(format!(
+                    "step cow snapshot import byte mismatch: read {at} B, snapshot {} B",
+                    snap.buffer().len()
+                )));
+            }
+            let full_fed = (fed / KV8_BT_BLOCK_TOKENS) * KV8_BT_BLOCK_TOKENS;
+            if gpu_matched < full_fed
+                && let Some(tokens) = prompt_tokens
+                && tokens.len() >= fed
+            {
+                let _ = self
+                    .pool
+                    .borrow_mut()
+                    .publish_full_blocks(&self.handle, &tokens[..fed]);
+            }
+            Ok(gpu_matched)
+        }
+    }
+
+    /// Borrowed per-visit GPU CoW dispatch view carried inside [`attend::Q8Attend`].
+    #[derive(Clone, Copy)]
+    pub(crate) struct StepCowAttend<'a> {
+        pub(crate) pool: &'a RefCell<GpuKvBlockPool>,
+        pub(crate) handle: &'a GpuKvSequenceHandle,
+        pub(crate) row_buf: &'a DeviceBuffer,
+        pub(crate) params: &'a DeviceBuffer,
+        pub(crate) p0: usize,
+    }
+
+    impl StepCowAttend<'_> {
+        /// Single-row (graph-safe) or small-row rotary attention over `GpuKvBlockPool`.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn rotary_row(
+            self,
+            io: &StepIo<'_, Cuda>,
+            dims: attend::Dims,
+            cache_slot: usize,
+            cache_rows: usize,
+            q8_cfg: attend::Q8Attend<'_, Cuda>,
+            ld: usize,
+            n: usize,
+            proj: DeviceRange<'_>,
+            norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+            inv_freq: Option<DeviceRange<'_>>,
+            query: DeviceRange<'_>,
+            part: &DeviceBuffer,
+            attended: DeviceRange<'_>,
+            pos: DeviceRange<'_>,
+            status: DeviceRange<'_>,
+        ) -> Result<(), EngError> {
+            let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+            let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+            let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+            io.ctx.attn_prep_rows(
+                io.stream,
+                AttnPrepRowsCall {
+                    shape: AttnPrepShape {
+                        m: n,
+                        n_head: hq,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        n_rot: dims.rot_dims,
+                        has_gate: true,
+                        slot: SlotMode::Position,
+                        rows: cache_rows,
+                        ld,
+                    },
+                    rope: RopeParams {
+                        eps: dims.eps,
+                        rope_base: dims.freq_base,
+                    },
+                    admit_pos: 0,
+                    proj,
+                    norms,
+                    k_rows,
+                    v_rows,
+                    q: query,
+                    pos,
+                    status,
+                    inv_freq,
+                },
+            )?;
+            let tx = q8_cfg.kv_transform;
+            hadamard::rotate_qkv_rows(
+                io.ctx, io.stream, tx, cache_slot, n, hq, hkv, hd, query, k_rows, v_rows,
+            )?;
+            let pool = self.pool.borrow();
+            let slab = pool.layer_slab(cache_slot)?;
+            let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+            if n == 1 {
+                let bt_rows = io.ctx.kv8_bt_rows_prepopulated(
+                    self.row_buf.range(0, KV8_BT_ROW_BYTES)?,
+                    &[Kv8BtRow {
+                        block_table: self.handle.device_table_range()?,
+                        step: self.params.range(0, STEP_PARAMS_BYTES)?,
+                        max_blocks: self.handle.max_blocks(),
+                    }],
+                )?;
+                io.ctx.kv8_bt_append_multi(
+                    io.stream,
+                    Kv8BtAppendMultiCall {
+                        slab,
+                        k: k_rows,
+                        v: v_rows,
+                        rows: &bt_rows,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )?;
+                let split = AttnSplit {
+                    max_splits: dims.row_splits,
+                    min_keys: AttnSplit::Q8.min_keys,
+                };
+                io.ctx.kv8_bt_decode_multi(
+                    io.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab,
+                        n_head: hq,
+                        ld: if gated_proj.is_some() { ld } else { 0 },
+                        split,
+                        window: 0,
+                        scale: dims.scale,
+                        q: query,
+                        proj: gated_proj,
+                        rows: &bt_rows,
+                        part: part.range(0, attn_q8_part_bytes_for(1, hq, hd, dims.row_splits)?)?,
+                        out: attended,
+                    },
+                )?;
+            } else {
+                let bt = self.handle.device_table_range()?;
+                io.ctx.kv8_bt_chunk(
+                    io.stream,
+                    Kv8BtChunkCall {
+                        slab,
+                        k: k_rows,
+                        v: v_rows,
+                        block_table: bt,
+                        status,
+                        pos0: self.p0,
+                        rows: n,
+                        max_blocks: self.handle.max_blocks(),
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )?;
+                io.ctx.kv8_bt_prefill(
+                    io.stream,
+                    Kv8BtPrefillCall {
+                        slab,
+                        n_head: hq,
+                        ld: if gated_proj.is_some() { ld } else { 0 },
+                        pos0: self.p0,
+                        rows: n,
+                        max_blocks: self.handle.max_blocks(),
+                        window: 0,
+                        scale: dims.scale,
+                        q: query,
+                        proj: gated_proj,
+                        block_table: bt,
+                        out: attended,
+                    },
+                )?;
+            }
+            hadamard::finish_attn_out(
+                io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
+            )
+        }
+
+        /// Multi-row causal prefill attention over `GpuKvBlockPool`.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn rotary_chunk(
+            self,
+            io: &StepIo<'_, Cuda>,
+            dims: attend::Dims,
+            cache_slot: usize,
+            cache_rows: usize,
+            q8_cfg: attend::Q8Attend<'_, Cuda>,
+            ld: usize,
+            n: usize,
+            p0: usize,
+            proj: DeviceRange<'_>,
+            norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+            inv_freq: Option<DeviceRange<'_>>,
+            query: DeviceRange<'_>,
+            attended: DeviceRange<'_>,
+        ) -> Result<(), EngError> {
+            let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+            let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+            let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+            io.ctx.attn_prep_chunk(
+                io.stream,
+                AttnPrepChunkCall {
+                    shape: AttnPrepChunkShape {
+                        m: n,
+                        n_head: hq,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        n_rot: dims.rot_dims,
+                        has_gate: true,
+                        slot: SlotMode::Position,
+                        rows: cache_rows,
+                        ld,
+                        p0: p0 as i64,
+                    },
+                    rope: RopeParams {
+                        eps: dims.eps,
+                        rope_base: dims.freq_base,
+                    },
+                    proj,
+                    norms,
+                    q: query,
+                    mode: PrepChunkMode::RowsOut { k_rows, v_rows },
+                    status: None,
+                    inv_freq,
+                },
+            )?;
+            let tx = q8_cfg.kv_transform;
+            hadamard::rotate_qkv_rows(
+                io.ctx, io.stream, tx, cache_slot, n, hq, hkv, hd, query, k_rows, v_rows,
+            )?;
+            let pool = self.pool.borrow();
+            let slab = pool.layer_slab(cache_slot)?;
+            let bt = self.handle.device_table_range()?;
+            let status = self.params.range(OFFSET_STATUS, 4)?;
+            io.ctx.kv8_bt_chunk(
+                io.stream,
+                Kv8BtChunkCall {
+                    slab,
+                    k: k_rows,
+                    v: v_rows,
+                    block_table: bt,
+                    status,
+                    pos0: p0,
+                    rows: n,
+                    max_blocks: self.handle.max_blocks(),
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )?;
+            let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+            io.ctx.kv8_bt_prefill(
+                io.stream,
+                Kv8BtPrefillCall {
+                    slab,
+                    n_head: hq,
+                    ld: if gated_proj.is_some() { ld } else { 0 },
+                    pos0: p0,
+                    rows: n,
+                    max_blocks: self.handle.max_blocks(),
+                    window: 0,
+                    scale: dims.scale,
+                    q: query,
+                    proj: gated_proj,
+                    block_table: bt,
+                    out: attended,
+                },
+            )?;
+            hadamard::finish_attn_out(
+                io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
+            )
+        }
+    }
+
+    /// Dispatches batched multi-row decode append + attention over a shared [`GpuKvBlockPool`]
+    /// slab for `n` concurrent `LoopPart`s, preserving exact Hadamard KV invariance.
+    #[allow(clippy::too_many_arguments)]
+    fn multi_row_attend_cow(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        pool: &RefCell<GpuKvBlockPool>,
+        tx: KvTransformMeta,
+        slot: usize,
+        n: usize,
+        row_splits: usize,
+        scale: f32,
+        [hq, hkv, hd, ld]: [usize; 4],
+        [query, k_rows, v_rows, proj, attended]: [DeviceRange<'_>; 5],
+        part: &DeviceBuffer,
+        bt_rows: &Kv8BtRows<'_>,
+    ) -> Result<(), EngError> {
+        hadamard::rotate_qkv_rows(ctx, stream, tx, slot, n, hq, hkv, hd, query, k_rows, v_rows)?;
+        let pool_guard = pool.borrow();
+        let slab = pool_guard.layer_slab(slot)?;
+        ctx.kv8_bt_append_multi(
+            stream,
+            Kv8BtAppendMultiCall {
+                slab,
+                k: k_rows,
+                v: v_rows,
+                rows: bt_rows,
+                code_scale: Kv8CodeScale::StoredHalf,
+            },
+        )?;
+        let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+        ctx.kv8_bt_decode_multi(
+            stream,
+            Kv8BtDecodeMultiCall {
+                slab,
+                n_head: hq,
+                ld: if gated_proj.is_some() { ld } else { 0 },
+                split: AttnSplit {
+                    max_splits: row_splits,
+                    min_keys: AttnSplit::Q8.min_keys,
+                },
+                window: 0,
+                scale,
+                q: query,
+                proj: gated_proj,
+                rows: bt_rows,
+                part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, row_splits)?)?,
+                out: attended,
+            },
+        )?;
+        hadamard::finish_attn_out(ctx, stream, tx, slot, n, hq, hd, ld, attended, proj)
+    }
+
+    /// Dispatches batched multi-row decode append + attention over either the shared GPU CoW
+    /// [`GpuKvBlockPool`] slab or contiguous per-part KV tables.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn multi_row_attend_dispatch(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        q8_kv: bool,
+        cow_pool: Option<&StepCowPool>,
+        bt_rows: Option<&Kv8BtRows<'_>>,
+        tx: KvTransformMeta,
+        slot: usize,
+        n: usize,
+        row_splits: usize,
+        scale: f32,
+        dims: [usize; 4],
+        bufs: [DeviceRange<'_>; 5],
+        part: &DeviceBuffer,
+        kv_table: &KvRows<'_>,
+    ) -> Result<(), EngError> {
+        if let (Some(pool), Some(bt)) = (cow_pool, bt_rows) {
+            multi_row_attend_cow(
+                ctx,
+                stream,
+                &pool.pool_rc(),
+                tx,
+                slot,
+                n,
+                row_splits,
+                scale,
+                dims,
+                bufs,
+                part,
+                bt,
+            )
+        } else {
+            hadamard::multi_row_attend(
+                ctx, stream, q8_kv, tx, slot, n, row_splits, scale, dims, bufs, part, kv_table,
+            )
+        }
+    }
+
+    /// Allocates one sequence part's [`State`] (external-KV when `cow_pool` is active, owned
+    /// planes otherwise) paired with its optional [`StepCowPart`].
+    pub(crate) fn alloc_step_part_state(
+        cow_pool: Option<&StepCowPool>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layout: &StepStateLayout,
+        params: &DeviceBuffer,
+    ) -> Result<(State, Option<StepCowPart>), EngError> {
+        if let Some(pool) = cow_pool {
+            Ok((
+                State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), layout)?,
+                Some(pool.new_part(ctx, stream, params)?),
+            ))
+        } else {
+            Ok((State::from_layout(&Zeroed(OnDevice(ctx)), layout)?, None))
+        }
+    }
+
+    /// Exports one `LoopStep` sequence's snapshot via GPU CoW, dormant-aware staged DMA, or direct
+    /// synchronous DMA.
+    pub(crate) fn export_step_snapshot(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        dormant: Option<&StepDormantExecutor>,
+        active_cow: Option<&StepCowPart>,
+        stage_owner: &AsyncStageOwner,
+        fed: usize,
+    ) -> Result<StateSnapshot, EngError> {
+        if let Some(cow) = active_cow {
+            return cow.export_snapshot(stream, state, fed);
+        }
+        if let Some(d) = dormant {
+            if d.is_compacted() {
+                return Err(EngError::BadRequest(
+                    "prefix snapshot export is not supported while dormant KV pool is compacted"
+                        .into(),
+                ));
+            }
+            if fed > 0 {
+                d.ensure_hot_through_state(ctx, stream, state, fed)?;
+            }
+        }
+        if let Some(res) = stage_owner.with_stage(ctx, |stage| {
+            state.export_cuda_snapshot_staged(ctx, stream, stage, fed)
+        }) {
+            return res;
+        }
+        state.export_cuda_snapshot(stream, fed)
+    }
+
+    /// Restores one `LoopStep` sequence's snapshot via GPU CoW, dormant-aware staged DMA, or direct
+    /// synchronous DMA. Returns `true` when dormant causal records must be forgotten by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_step_snapshot(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        dormant: Option<&StepDormantExecutor>,
+        cow_pool: Option<&StepCowPool>,
+        active_cow: Option<&mut StepCowPart>,
+        stage_owner: &AsyncStageOwner,
+        snap: &StateSnapshot,
+        tokens: Option<&[u32]>,
+    ) -> Result<bool, EngError> {
+        if let (Some(pool), Some(cow)) = (cow_pool, active_cow) {
+            let gpu_matched =
+                cow.import_snapshot(stream, state, snap, tokens, pool.active_namespace())?;
+            if gpu_matched > 0 {
+                let st = pool.pool_rc().borrow().stats();
+                let acct = pool.accounting(
+                    st.in_use_blocks
+                        .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                        .saturating_add(gpu_matched),
+                );
+                let _ = acct.can_admit_cow_mutation(0);
+                eprintln!(
+                    "step cow: pinned {gpu_matched} tok in VRAM (dedup_blocks={}, vram_saved={:.2} MiB, in_use={}/{}, hits={}, h2d_saved={:.2} MiB, cow_copies={})",
+                    acct.deduplicated_blocks(),
+                    acct.physical_vram_saved_bytes() as f64 / (1024.0 * 1024.0),
+                    acct.physical_in_use_blocks,
+                    acct.usable_blocks,
+                    st.attach_hits,
+                    st.h2d_bytes_saved_total as f64 / (1024.0 * 1024.0),
+                    st.cow_copies_total,
+                );
+            }
+            return Ok(false);
+        }
+        if let Some(d) = dormant
+            && d.is_compacted()
+        {
+            d.reset(ctx, stream, state)?;
+        }
+        if let Some(res) = stage_owner.with_stage(ctx, |stage| {
+            state.import_cuda_snapshot_staged(ctx, stream, stage, snap)
+        }) {
+            res?;
+        } else {
+            state.import_cuda_snapshot(stream, snap)?;
+        }
+        if let Some(d) = dormant {
+            d.note_imported_snapshot(ctx, stream, state, tokens, snap.fed())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Saves a `SessionParkStore` anchor when `active_cow` is armed; returns `Ok(false)` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_cow_park_anchor_opt(
+        active_cow: Option<&StepCowPart>,
+        park: &mut SessionParkStore,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        let Some(cow) = active_cow else {
+            return Ok(false);
+        };
+        cow.save_park_anchor(park, ctx, stream, state, key, kind, cancel)
+    }
+
+    /// Restores a `SessionParkStore` anchor when `cow_pool` + `active_cow` are armed; returns
+    /// `Ok(0)` otherwise.
+    pub(crate) fn restore_cow_park_anchor_opt(
+        cow_pool: Option<&StepCowPool>,
+        active_cow: Option<&mut StepCowPart>,
+        park: &mut SessionParkStore,
+        stream: &DeviceStream,
+        state: &State,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let (Some(pool), Some(cow)) = (cow_pool, active_cow) else {
+            return Ok(0);
+        };
+        let pinned_before = pool.pool_rc().borrow().stats().shared_blocks_pinned_total;
+        let restored =
+            cow.restore_park_anchor(park, stream, state, pool.active_namespace(), prompt, limit)?;
+        let st = pool.pool_rc().borrow().stats();
+        let newly_pinned_blocks = st.shared_blocks_pinned_total.saturating_sub(pinned_before);
+        if newly_pinned_blocks > 0 {
+            let gpu_matched = (newly_pinned_blocks as usize).saturating_mul(KV8_BT_BLOCK_TOKENS);
+            let acct = pool.accounting(
+                st.in_use_blocks
+                    .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                    .saturating_add(gpu_matched),
+            );
+            let _ = acct.can_admit_cow_mutation(0);
+            eprintln!(
+                "step cow: park pinned {gpu_matched} tok in VRAM (dedup_blocks={}, vram_saved={:.2} MiB, in_use={}/{}, hits={}, h2d_saved={:.2} MiB, cow_copies={})",
+                acct.deduplicated_blocks(),
+                acct.physical_vram_saved_bytes() as f64 / (1024.0 * 1024.0),
+                acct.physical_in_use_blocks,
+                acct.usable_blocks,
+                st.attach_hits,
+                st.h2d_bytes_saved_total as f64 / (1024.0 * 1024.0),
+                st.cow_copies_total,
+            );
+        }
+        Ok(restored)
+    }
+
+    /// Device pointer tables built once per batched multi-sequence decode window sub-batch.
+    pub(crate) struct StepWindowTables<'b> {
+        pub(crate) conv: Vec<StateRows<'b>>,
+        pub(crate) rec: Vec<StateRows<'b>>,
+        pub(crate) kv: Vec<KvRows<'b>>,
+        pub(crate) cow_bt: Option<Kv8BtRows<'b>>,
+        pub(crate) k_rows: DeviceRange<'b>,
+        pub(crate) v_rows: DeviceRange<'b>,
+    }
+
+    /// Prepares GPU CoW writable ranges and window descriptor scratch for a batched decode window.
+    pub(crate) fn prepare_window_cow<'a>(
+        cow_pool: Option<&StepCowPool>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        parts: impl Iterator<Item = (Option<&'a mut StepCowPart>, usize)>,
+        m: usize,
+    ) -> Result<(), EngError> {
+        let Some(pool) = cow_pool else {
+            return Ok(());
+        };
+        let ns = pool.active_namespace();
+        for (cow_opt, pos) in parts {
+            if let Some(cow) = cow_opt {
+                cow.ensure_writable(ctx, stream, pos, pos + 1, ns)?;
+            }
+        }
+        pool.ensure_window_rows_buf(ctx, m)
+    }
+
+    /// Ensures every part in a batched window has hot dormant KV blocks before stepping.
+    pub(crate) fn dormant_window_before_step<'a>(
+        dormant: Option<&StepDormantExecutor>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        parts: impl Iterator<Item = (&'a mut State, Option<&'a DormantSessionGuard>, u32, usize)>,
+    ) -> Result<(), EngError> {
+        let Some(d) = dormant else {
+            return Ok(());
+        };
+        let prev_sid = d.active_session_id();
+        let mut recall_err = None;
+        for (state, guard, tok, pos) in parts {
+            let sid = guard.map_or(0, DormantSessionGuard::session_id);
+            if let Err(err) = d
+                .select_session(sid)
+                .and_then(|()| d.note_tokens(ctx, stream, state, pos, &[tok]))
+                .and_then(|()| d.ensure_hot_through_state(ctx, stream, state, pos + 1))
+            {
+                recall_err = Some(err);
+                break;
+            }
+        }
+        let restore_res = d.select_session(prev_sid);
+        if let Some(err) = recall_err {
+            return Err(err);
+        }
+        restore_res
+    }
+
+    /// Notifies dormant KV recall after a batched decode step completes.
+    pub(crate) fn dormant_window_after_step<'a>(
+        dormant: Option<&StepDormantExecutor>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        parts: impl Iterator<Item = (&'a mut State, Option<&'a DormantSessionGuard>, usize)>,
+    ) -> Result<(), EngError> {
+        let Some(d) = dormant else {
+            return Ok(());
+        };
+        let prev_sid = d.active_session_id();
+        let mut step_err = None;
+        for (state, guard, pos) in parts {
+            let sid = guard.map_or(0, DormantSessionGuard::session_id);
+            if let Err(err) = d
+                .select_session(sid)
+                .and_then(|()| d.after_decode_step(ctx, stream, state, pos))
+            {
+                step_err = Some(err);
+                break;
+            }
+        }
+        let restore_res = d.select_session(prev_sid);
+        if let Some(err) = step_err {
+            return Err(err);
+        }
+        restore_res
+    }
+
+    /// Builds DeltaNet, KV, and optional GPU CoW block-table device pointer arrays for a batched
+    /// decode window of `parts`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_step_window_tables<'b>(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        window: &'b WindowScratch,
+        spec: &StepPlanSpec,
+        q8_kv: bool,
+        parts: &[(&'b State, &'b DeviceBuffer, Option<&'b StepCowPart>)],
+        cow_pool: Option<&StepCowPool>,
+        cow_buf: Option<&'b DeviceBuffer>,
+        k_buf: &'b DeviceBuffer,
+        v_buf: &'b DeviceBuffer,
+    ) -> Result<StepWindowTables<'b>, EngError> {
+        let m = parts.len();
+        let delta_slots = spec.delta_slots;
+        let attend_slots = spec.attend_slots;
+        let ring_bytes = spec.ring_floats * 4;
+        let record_bytes = spec.record_floats * 4;
+        let mut state_layers = Vec::with_capacity(delta_slots * 2);
+        for slot in 0..delta_slots {
+            let mut row_ranges = Vec::with_capacity(m);
+            for &(state, _, _) in parts {
+                let (rings, _) = state.delta_buffers_opt().ok_or_else(|| {
+                    EngError::BadRequest(format!("{}: missing delta ring buffers", spec.family))
+                })?;
+                row_ranges.push(rings.range(slot * ring_bytes, ring_bytes)?);
+            }
+            state_layers.push(row_ranges);
+        }
+        for slot in 0..delta_slots {
+            let mut row_ranges = Vec::with_capacity(m);
+            for &(state, _, _) in parts {
+                let (_, records) = state.delta_buffers_opt().ok_or_else(|| {
+                    EngError::BadRequest(format!("{}: missing delta record buffers", spec.family))
+                })?;
+                row_ranges.push(records.range(slot * record_bytes, record_bytes)?);
+            }
+            state_layers.push(row_ranges);
+        }
+        let mut state_built = ctx.state_rows_layers(stream, &window.state_tables, &state_layers)?;
+        let rec = state_built.split_off(delta_slots);
+        let conv = state_built;
+
+        let mut kv_layers = Vec::with_capacity(attend_slots);
+        for slot in 0..attend_slots {
+            let mut rows = Vec::with_capacity(m);
+            for &(state, params, _) in parts {
+                let cache = state.cache(slot)?;
+                let vspec = state.visit_spec(slot)?;
+                let (k_codes, k_scales, v_codes, v_scales) = if q8_kv && !state.is_external_kv() {
+                    let k_so = vspec.k_scales_offset;
+                    let v_so = vspec.v_scales_offset;
+                    (
+                        cache.k.range(0, k_so)?,
+                        cache.k.range(k_so, cache.k.bytes() - k_so)?,
+                        cache.v.range(0, v_so)?,
+                        cache.v.range(v_so, cache.v.bytes() - v_so)?,
+                    )
+                } else {
+                    let k = cache.k.range(0, cache.k.bytes())?;
+                    let v = cache.v.range(0, cache.v.bytes())?;
+                    (k, k, v, v)
+                };
+                rows.push(KvRow {
+                    k_codes,
+                    k_scales,
+                    v_codes,
+                    v_scales,
+                    step: params.range(0, STEP_PARAMS_BYTES)?,
+                    cells: vspec.physical_rows,
+                });
+            }
+            kv_layers.push(rows);
+        }
+        let kv = ctx.kv_rows_layers(stream, &window.kv_tables, &kv_layers)?;
+
+        let cow_bt = match (cow_pool, cow_buf) {
+            (Some(pool), Some(buf)) => {
+                let items: Vec<_> = parts
+                    .iter()
+                    .map(|&(_, params, cow)| {
+                        Ok((
+                            cow.ok_or_else(|| EngError::BadRequest("missing cow part".into()))?,
+                            params,
+                        ))
+                    })
+                    .collect::<Result<_, EngError>>()?;
+                Some(pool.build_window_bt_rows(ctx, stream, buf, &items)?)
+            }
+            _ => None,
+        };
+        let kv_row_bytes = m * spec.heads_kv * spec.head_dim * 4;
+        Ok(StepWindowTables {
+            conv,
+            rec,
+            kv,
+            cow_bt,
+            k_rows: k_buf.range(0, kv_row_bytes)?,
+            v_rows: v_buf.range(0, kv_row_bytes)?,
+        })
+    }
+
+    /// Validates batched decode inputs and builds per-part `(positions, StepParams)`.
+    pub(crate) fn prepare_window_step_params(
+        family: &str,
+        vocab: usize,
+        parts_fed_rows: &[(usize, usize)],
+        tokens: &[u32],
+        samplers_len: usize,
+    ) -> Result<(Vec<usize>, Vec<StepParams>), EngError> {
+        let total = parts_fed_rows.len();
+        if total < 2 || total != tokens.len() || total != samplers_len {
+            return Err(EngError::BadRequest(
+                "window decode requires at least 2 parts with matching tokens and samplers"
+                    .to_owned(),
+            ));
+        }
+        let mut positions = Vec::with_capacity(total);
+        let mut step_params = Vec::with_capacity(total);
+        for (&(pos, cache_rows), &tok) in parts_fed_rows.iter().zip(tokens) {
+            if tok as usize >= vocab {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: window decode token {tok} is outside vocabulary {vocab}"
+                )));
+            }
+            if pos >= cache_rows {
+                return Err(EngError::ContextLimit(format!(
+                    "{family}: window decode position {pos} reaches {cache_rows} cells"
+                )));
+            }
+            let tok_i = i32::try_from(tok).map_err(|_| {
+                EngError::BadRequest(format!("window decode: token {tok} overflows i32"))
+            })?;
+            let pos_i = i32::try_from(pos).map_err(|_| {
+                EngError::BadRequest(format!("window decode: position {pos} overflows i32"))
+            })?;
+            step_params.push(StepParams::new(tok_i, pos_i)?);
+            positions.push(pos);
+        }
+        Ok((positions, step_params))
+    }
+
+    /// Caps a trained context ceiling against an active GPU CoW slab's usable cells.
+    pub(crate) fn cow_cap_ceiling(cow_pool: Option<&StepCowPool>, trained_ceiling: usize) -> usize {
+        cow_pool.map_or(trained_ceiling, |p| trained_ceiling.min(p.usable_cells()))
+    }
+
+    /// Opens either a GPU-CoW-backed external-KV [`State`] + [`StepCowPool`] + [`StepCowPart`]
+    /// (when `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`) or the standard contiguous/dormant
+    /// [`State`] via [`open_step_state_and_dormant`].
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn open_step_state_cow_or_dormant(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        params: &DeviceBuffer,
+        spec: &StepPlanSpec,
+        dg: [usize; 6],
+        (cache_rows, trained_ceiling_cells): (usize, usize),
+        q8_kv: bool,
+        dormant_cfg: Option<DormantExecConfig>,
+        (sessions, keep_free): (usize, u64),
+        cow_eligible: bool,
+    ) -> Result<
+        (
+            State,
+            Option<StepDormantExecutor>,
+            Option<StepCowPool>,
+            Option<StepCowPart>,
+        ),
+        EngError,
+    > {
+        let geom = CowKvGeometry {
+            attend_slots: spec.attend_slots,
+            heads_q: spec.heads_q,
+            heads_kv: spec.heads_kv,
+            head_dim: spec.head_dim,
+            q8_kv,
+            kv_transform: spec.kv_transform,
+        };
+        let delta_per_session = (spec.delta_slots as u64)
+            .saturating_mul((spec.ring_floats + spec.record_floats) as u64)
+            .saturating_mul(4);
+        let cow_pool = if cow_eligible {
+            StepCowPool::open(
+                ctx,
+                spec.family,
+                geom,
+                cache_rows,
+                trained_ceiling_cells,
+                sessions,
+                keep_free,
+                delta_per_session,
+                dormant_cfg.is_some(),
+            )?
+        } else {
+            None
+        };
+        if let Some(pool) = cow_pool {
+            let eff_rows = cache_rows.min(pool.usable_cells());
+            let layout = spec.state_layout(eff_rows, q8_kv)?;
+            let state = State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), &layout)?;
+            let part = pool.new_part(ctx, stream, params)?;
+            return Ok((state, None, Some(pool), Some(part)));
+        }
+        let (state, dormant) =
+            open_step_state_and_dormant(ctx, spec, dg, cache_rows, q8_kv, dormant_cfg)?;
+        Ok((state, dormant, None, None))
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) use cuda::{
+    StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, alloc_step_part_state,
+    build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
+    dormant_window_before_step, export_step_snapshot, import_step_snapshot,
+    multi_row_attend_dispatch, open_step_state_cow_or_dormant, prepare_window_cow,
+    prepare_window_step_params, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cow_geometry_admits_qwen36_and_sensenova_and_refuses_unsupported_shapes() {
+        let qwen36 = CowKvGeometry {
+            attend_slots: 10,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        assert!(qwen36.is_supported());
+        // 10 layers * 2 kv_heads * 128 tokens * 2 (K+V) * (256 codes + 16 scale bytes) = 1,392,640 B.
+        assert_eq!(qwen36.bytes_per_block(), 1_392_640);
+
+        let qwen36_hadamard = CowKvGeometry {
+            kv_transform: KvTransformMeta::FWHT_Q8_D256,
+            ..qwen36
+        };
+        assert!(qwen36_hadamard.is_supported());
+
+        let sensenova = CowKvGeometry {
+            attend_slots: 14,
+            heads_q: 8,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        assert!(sensenova.is_supported());
+
+        // FP16 KV and unsupported head_dim / GQA ratio are refused cleanly.
+        assert!(
+            !CowKvGeometry {
+                q8_kv: false,
+                ..qwen36
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                head_dim: 128,
+                ..qwen36
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                heads_q: 12,
+                ..qwen36
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                attend_slots: 0,
+                ..qwen36
+            }
+            .is_supported()
+        );
+    }
+
+    #[test]
+    fn cow_accounting_separates_logical_commitments_from_physical_allocation_and_transient_peak() {
+        // 4 concurrent Qwen3.6 sessions sharing 30 blocks (3840 tok) + 2 private blocks each =
+        // 128 logical blocks backed by 38 physical blocks (90 blocks deduplicated).
+        let acct = CowBlockAccounting {
+            total_blocks: 65,
+            usable_blocks: 64,
+            logical_committed_blocks: 128,
+            physical_in_use_blocks: 38,
+            reserved_private_blocks: 8,
+            cow_transient_peak_blocks: 1,
+            bytes_per_block: 1_392_640,
+        };
+        assert_eq!(acct.deduplicated_blocks(), 90);
+        assert_eq!(acct.physical_vram_saved_bytes(), 90 * 1_392_640);
+        assert!(acct.can_admit_cow_mutation(25));
+        assert!(!acct.can_admit_cow_mutation(26)); // 38 + 26 + 1 transient = 65 > 64 usable
+    }
+
+    #[test]
+    fn plan_cow_pool_blocks_reserves_recurrent_state_and_caps_at_logical_ceiling() {
+        let bpb = 1_392_640usize; // Qwen3.6 10 layers
+        let delta = 30 * 1024 * 1024u64; // ~30 MiB recurrent per session
+        let keep_free = 1024 * 1024 * 1024u64; // 1 GiB headroom
+        // Roomy card (8 GiB free) with 4 sessions @ 4096 ceiling (32 blocks each):
+        // caps at 4 * 32 + 1 = 129 blocks instead of greedily consuming all 8 GiB.
+        assert_eq!(
+            plan_cow_pool_blocks(8 << 30, keep_free, delta, 4, 4096, bpb),
+            129
+        );
+        // Tight card: leaves keep_free + 4 * delta untouched and allocates only remaining blocks.
+        let tight_free = keep_free + 4 * delta + (bpb as u64) * 20;
+        assert_eq!(
+            plan_cow_pool_blocks(tight_free, keep_free, delta, 4, 4096, bpb),
+            20
+        );
+        // Insufficient for even 2 blocks (NULL + 1 usable): returns 0.
+        assert_eq!(
+            plan_cow_pool_blocks(
+                keep_free + 4 * delta + bpb as u64,
+                keep_free,
+                delta,
+                4,
+                4096,
+                bpb
+            ),
+            0
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_pool_qwen36_geometry_dedup_snapshot_parity_and_tenant_isolation() {
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present(
+            "cuda_step_cow_pool_qwen36_geometry_dedup_snapshot_parity_and_tenant_isolation",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+
+        // Qwen3.6 global attention geometry: 10 global attention layers, G=8 (hq=16, hkv=2, D=256),
+        // Int8G32, paired with 4 small recurrent DeltaNet slots to verify mixed snapshot round-trip.
+        let geom = CowKvGeometry {
+            attend_slots: 10,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let pool = StepCowPool::open_for_test(&ctx, geom, 17, 8).expect("open test cow pool");
+        let layout = StepStateLayout::builder(512)
+            .recurrent(4, 64, 128)
+            .attention_uniform(
+                10,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize()
+            .expect("qwen36 layout");
+
+        let params_a = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params a");
+        let params_b = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params b");
+        let params_c = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params c");
+        let state_a = State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout)
+            .expect("external kv state a");
+        let state_b = State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout)
+            .expect("external kv state b");
+        let state_c = State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout)
+            .expect("external kv state c");
+        assert!(state_a.is_external_kv());
+
+        let mut cow_a = pool.new_part(&ctx, &stream, &params_a).expect("cow a");
+        let mut cow_b = pool.new_part(&ctx, &stream, &params_b).expect("cow b");
+        let mut cow_c = pool.new_part(&ctx, &stream, &params_c).expect("cow c");
+
+        // Build a deterministic 256-token (2 full 128-token blocks) canonical snapshot.
+        let shape = state_a.snapshot_shape();
+        let fed = 256usize;
+        let total_bytes = shape.bytes(fed).expect("snapshot bytes");
+        let payload: Vec<u8> = (0..total_bytes)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let snap = StateSnapshot::from_parts(shape, fed, payload.clone()).expect("snap");
+        let tokens: Vec<u32> = (0..fed as u32).map(|t| 1000 + t).collect();
+
+        // Session A imports cold (0 GPU matches), populates 2 physical blocks, and publishes them.
+        let matched_a = cow_a
+            .import_snapshot(
+                &stream,
+                &state_a,
+                &snap,
+                Some(&tokens),
+                pool.active_namespace(),
+            )
+            .expect("import a");
+        assert_eq!(matched_a, 0);
+        let roundtrip_a = cow_a
+            .export_snapshot(&stream, &state_a, fed)
+            .expect("export a");
+        assert_eq!(roundtrip_a.buffer(), payload.as_slice());
+
+        // Session B imports the exact same prefix under the same tenant scope:
+        // all 256 tokens pin in VRAM with ZERO duplicate physical blocks!
+        let matched_b = cow_b
+            .import_snapshot(
+                &stream,
+                &state_b,
+                &snap,
+                Some(&tokens),
+                pool.active_namespace(),
+            )
+            .expect("import b");
+        assert_eq!(matched_b, 256);
+        let acct = pool.accounting(fed * 2);
+        assert_eq!(acct.logical_committed_blocks, 4);
+        assert_eq!(acct.physical_in_use_blocks, 2);
+        assert_eq!(acct.deduplicated_blocks(), 2);
+        assert_eq!(acct.physical_vram_saved_bytes(), 2 * 1_392_640);
+        assert!(acct.can_admit_cow_mutation(1));
+        let roundtrip_b = cow_b
+            .export_snapshot(&stream, &state_b, fed)
+            .expect("export b");
+        assert_eq!(roundtrip_b.buffer(), payload.as_slice());
+
+        // Fork Session B at token 256 (block 2) and CoW-mutate block 1 (token 128):
+        // physical blocks increase cleanly while Session A stays bit-identical!
+        cow_b
+            .ensure_writable(&ctx, &stream, 128, 257, pool.active_namespace())
+            .expect("cow fork b");
+        assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 4);
+        let roundtrip_a_after_fork = cow_a
+            .export_snapshot(&stream, &state_a, fed)
+            .expect("export a after fork");
+        assert_eq!(roundtrip_a_after_fork.buffer(), payload.as_slice());
+
+        // Switch tenant scope and verify ZERO cross-tenant GPU prefix hit for Session C.
+        pool.set_tenant_scope(Some("tenant-isolated"));
+        let matched_c = cow_c
+            .import_snapshot(
+                &stream,
+                &state_c,
+                &snap,
+                Some(&tokens),
+                pool.active_namespace(),
+            )
+            .expect("import c under new tenant");
+        assert_eq!(matched_c, 0);
+
+        // Hadamard KV (`FWHT_Q8_D256`) binds a distinct representation namespace from `NONE`.
+        let hadamard_pool = StepCowPool::open_for_test(
+            &ctx,
+            CowKvGeometry {
+                kv_transform: KvTransformMeta::FWHT_Q8_D256,
+                ..geom
+            },
+            5,
+            4,
+        )
+        .expect("open hadamard test pool");
+        hadamard_pool.bind_identity("unit-weights-v1", None, None, 1, false, false);
+        pool.bind_identity("unit-weights-v1", None, None, 1, false, false);
+        assert_ne!(
+            hadamard_pool.active_namespace(),
+            pool.active_namespace(),
+            "FWHT_Q8_D256 must never collide with NONE in GPU CoW namespace"
+        );
+
+        drop(cow_a);
+        drop(cow_b);
+        drop(cow_c);
+        stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_pool_pre_mutation_exhaustion_rollback_and_reclaim() {
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present("cuda_step_cow_pool_pre_mutation_exhaustion_rollback_and_reclaim") {
+            return;
+        }
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+
+        // Tight 3-block slab (block 0 NULL + 2 usable blocks): two sessions share both blocks,
+        // leaving 0 free physical blocks so a pre-mutation CoW fork must fail atomically.
+        let geom = CowKvGeometry {
+            attend_slots: 2,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let pool = StepCowPool::open_for_test(&ctx, geom, 3, 4).expect("tight cow pool");
+        let layout = StepStateLayout::builder(512)
+            .recurrent(2, 32, 64)
+            .attention_uniform(
+                2,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let params_a = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params a");
+        let params_b = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params b");
+        let state_a =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state a");
+        let state_b =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state b");
+        let mut cow_a = pool.new_part(&ctx, &stream, &params_a).expect("cow a");
+        let mut cow_b = pool.new_part(&ctx, &stream, &params_b).expect("cow b");
+
+        let fed = 256usize;
+        let shape = state_a.snapshot_shape();
+        let payload: Vec<u8> = (0..shape.bytes(fed).expect("bytes"))
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let snap = StateSnapshot::from_parts(shape, fed, payload.clone()).expect("snap");
+        let tokens: Vec<u32> = (0..fed as u32).map(|t| 2000 + t).collect();
+
+        assert_eq!(
+            cow_a
+                .import_snapshot(
+                    &stream,
+                    &state_a,
+                    &snap,
+                    Some(&tokens),
+                    pool.active_namespace()
+                )
+                .expect("import a"),
+            0
+        );
+        assert_eq!(
+            cow_b
+                .import_snapshot(
+                    &stream,
+                    &state_b,
+                    &snap,
+                    Some(&tokens),
+                    pool.active_namespace()
+                )
+                .expect("import b"),
+            256
+        );
+        assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 2);
+        assert_eq!(pool.pool_rc().borrow().stats().available_blocks, 0);
+
+        // Attempting to CoW-mutate shared block 1 with 0 free physical blocks fails cleanly
+        // without corrupting Session A or leaking blocks.
+        let err = cow_b.ensure_writable(&ctx, &stream, 128, 129, pool.active_namespace());
+        assert!(err.is_err(), "exhausted CoW mutation must refuse cleanly");
+        assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 2);
+        assert_eq!(pool.pool_rc().borrow().stats().alloc_failures_total, 1);
+        let check_a = cow_a
+            .export_snapshot(&stream, &state_a, fed)
+            .expect("export a after refused cow");
+        assert_eq!(check_a.buffer(), payload.as_slice());
+
+        // Dropping Session B releases its shared pins; dropping Session A returns all blocks
+        // cleanly to reclaimable cache (available via LRU eviction on next allocation).
+        drop(cow_b);
+        drop(cow_a);
+        let mut cow_reuse = pool.new_part(&ctx, &stream, &params_a).expect("cow reuse");
+        cow_reuse
+            .ensure_writable(&ctx, &stream, 0, 256, pool.active_namespace())
+            .expect("reclaimed blocks must be re-allocatable after drop");
+        assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 2);
+        drop(cow_reuse);
+        stream.synchronize().expect("sync");
+    }
+}

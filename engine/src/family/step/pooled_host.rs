@@ -206,6 +206,22 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<(), EngError> {
         Ok(())
     }
+    /// Optional hook to publish newly saved full prefix blocks into a GPU CoW block pool.
+    fn publish_prefix_tokens(&mut self, _tokens: &[u32]) {}
+    /// Optional hook to propagate tenant scope into device-resident prefix caches (e.g. GPU CoW).
+    fn set_cow_tenant_scope(&mut self, _scope: Option<&str>) {}
+    /// True when the device carries hot resident state eligible for P1 compute coalescing
+    /// (including GPU-CoW-backed steps whose `step_state()` routes parking via mixed hooks).
+    fn has_hot_resident_state(&self) -> bool {
+        #[cfg(feature = "native-cuda")]
+        {
+            self.step_state().is_some()
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        {
+            false
+        }
+    }
     /// Optional mixed-state Honeycomb anchor save hook for devices without a uniform `step::State`
     /// (e.g., mixed `Global` + `LocalWindow` + `ConvOnly` relative attention).
     fn save_mixed_semantic_anchor(
@@ -683,6 +699,7 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
             self.park.as_mut(),
             scope,
         );
+        self.stepper.device_mut().set_cow_tenant_scope(scope);
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
@@ -798,6 +815,7 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         }
         self.prefix = slot;
         if matches!(saved, Ok(true)) {
+            self.stepper.device_mut().publish_prefix_tokens(key);
             self.spill_after_save();
         }
         saved
@@ -1443,8 +1461,8 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
         .funded_sessions()
         .map_or(max_seqs, |funded| max_seqs.min(funded.max(1)));
     let coalesce_qualified = device.coalesce_qualified_default()
-        || match (device.shortlist_io(), device.step_state()) {
-            (Some(io), Some(_)) => crate::family::session_park::eval_cuda_scoped_auto_coalesce(
+        || match (device.shortlist_io(), device.has_hot_resident_state()) {
+            (Some(io), true) => crate::family::session_park::eval_cuda_scoped_auto_coalesce(
                 io.ctx,
                 &shape,
                 effective_seqs > 1,

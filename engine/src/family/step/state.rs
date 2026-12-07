@@ -70,6 +70,8 @@ pub(crate) struct State<B = DefaultBuffer> {
     index_keys: Vec<Option<B>>,
     /// The open-block raw-key rings of every sparse visit, laid out in visit order.
     raw_rings: Option<B>,
+    /// 16-byte sentinel buffer when attention KV planes live in an external shared [`GpuKvBlockPool`].
+    external_kv: Option<B>,
 }
 
 impl<B> State<B> {
@@ -150,7 +152,92 @@ impl<B> State<B> {
             values,
             index_keys,
             raw_rings,
+            external_kv: None,
         })
+    }
+
+    /// Allocates recurrent and metadata state while leaving per-visit attention KV planes backed
+    /// by an external shared physical block pool (0 bytes of per-session private KV allocation).
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn from_layout_external_kv<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+    ) -> Result<Self, EngError> {
+        layout.verify_layout()?;
+        if layout.extra_fixed().bytes > 0 {
+            return Err(EngError::BadRequest(
+                "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
+            ));
+        }
+        let raw_rings = if layout.qsa_raw_rings_bytes() == 0 {
+            None
+        } else {
+            Some(a.zeroed(layout.qsa_raw_rings_bytes())?)
+        };
+        let rec = layout.recurrent();
+        let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
+        let ring = if rec.slots == 0 {
+            None
+        } else {
+            Some(a.zeroed(rec.rings.bytes)?)
+        };
+        let record = if rec.slots == 0 {
+            None
+        } else {
+            Some(a.zeroed(rec.records.bytes)?)
+        };
+        let attention = layout.attention();
+        let mut visit_meta = Vec::with_capacity(attention.len());
+        let mut index_keys = Vec::with_capacity(attention.len());
+        for visit in attention {
+            visit_meta.push(VisitStateSpec {
+                row_shape: visit.row_shape,
+                physical_rows: visit.physical_rows,
+                k_format: visit.k_format,
+                v_format: visit.v_format,
+                k_scales_offset: visit.k_plane_scales_offset,
+                v_scales_offset: visit.v_plane_scales_offset,
+                sliding: visit.sliding,
+                indexer: visit.indexer,
+                transform: visit.transform,
+            });
+            let index_key = match visit.indexer {
+                Some(indexer) => Some(a.zeroed(indexer.index_key_bytes(visit.physical_rows)?)?),
+                None => None,
+            };
+            index_keys.push(index_key);
+        }
+        Ok(Self {
+            rows: layout.rows(),
+            recurrent_slots: rec.slots,
+            recurrent_kind,
+            position_encoding: layout.position_encoding().cloned(),
+            visit_meta,
+            ring,
+            record,
+            keys: Vec::new(),
+            values: Vec::new(),
+            index_keys,
+            raw_rings,
+            external_kv: Some(a.zeroed(16)?),
+        })
+    }
+
+    /// True when attention KV planes live in an external shared block pool rather than `self.keys`.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn is_external_kv(&self) -> bool {
+        self.external_kv.is_some()
+    }
+
+    /// Updates logical sequence capacity metadata in O(1) when KV planes are externally pooled.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn set_external_kv_rows(&mut self, rows: usize) {
+        self.rows = rows;
+        for meta in &mut self.visit_meta {
+            if meta.sliding.is_none() {
+                meta.physical_rows = rows;
+            }
+        }
     }
 
     /// The number of sequence positions the carried state supports.
@@ -383,6 +470,16 @@ impl<B> State<B> {
         let Some(meta) = self.visit_meta.get(slot) else {
             return Err(Self::missing("attention cache"));
         };
+        if let Some(sentinel) = &self.external_kv {
+            return Ok(Cache {
+                slot,
+                k: sentinel,
+                v: sentinel,
+                rows: meta.physical_rows,
+                window: meta.sliding.map(|s| s.window),
+                ring: 0,
+            });
+        }
         match (
             self.keys.get(slot),
             self.values.get(slot).and_then(Option::as_ref),
@@ -1010,6 +1107,44 @@ impl State<DefaultBuffer> {
             let _ = self.reset_on::<super::rows::Cuda>(stream);
         }
         result
+    }
+
+    /// Exports fixed recurrent buffers (`ring`, `record`, `raw_rings`) into `out`, returning
+    /// the number of bytes written (matches the canonical [`StateSnapshot`] prefix layout).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn export_cuda_fixed_into(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        out: &mut [u8],
+    ) -> Result<usize, EngError> {
+        let mut at = 0usize;
+        for buf in self.running() {
+            let len = buf.bytes();
+            if len > 0 {
+                buf.read_at(stream, 0, &mut out[at..at + len])?;
+                at += len;
+            }
+        }
+        Ok(at)
+    }
+
+    /// Restores fixed recurrent buffers (`ring`, `record`, `raw_rings`) from `data`, returning
+    /// the number of bytes consumed.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn import_cuda_fixed_from(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        data: &[u8],
+    ) -> Result<usize, EngError> {
+        let mut at = 0usize;
+        for buf in self.running() {
+            let len = buf.bytes();
+            if len > 0 {
+                buf.write_at_enqueue(stream, 0, &data[at..at + len])?;
+                at += len;
+            }
+        }
+        Ok(at)
     }
 
     /// The buffer of every ring and the buffer of every record.

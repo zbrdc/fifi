@@ -122,17 +122,7 @@ pub(crate) fn parse_tristate_switch(
     var_name: &str,
     raw: Option<&str>,
 ) -> Result<Option<bool>, EngError> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" => Ok(None),
-        "0" | "false" | "off" | "no" => Ok(Some(false)),
-        "1" | "true" | "on" | "yes" => Ok(Some(true)),
-        other => Err(bad_request(format!(
-            "{var_name}={other:?} is invalid (use 0 or 1)"
-        ))),
-    }
+    crate::env_switch::parse_tri_state_bool(var_name, raw, true).map_err(bad_request)
 }
 
 /// Environment-parsed runtime policy for shared `family::step` progressive KV arbitration.
@@ -213,14 +203,8 @@ impl StepProgressiveKvEnv {
     /// Reads opt-in progressive KV and phase-residency settings from environment variables.
     /// Defaults to `None` (`false` until qualified on target hardware/execution paths).
     pub(crate) fn from_env() -> Result<Self, EngError> {
-        let read = |name: &str| -> Result<Option<String>, EngError> {
-            match std::env::var(name) {
-                Ok(v) => Ok(Some(v)),
-                Err(std::env::VarError::NotPresent) => Ok(None),
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    Err(bad_request(format!("{name} is not valid UTF-8")))
-                }
-            }
+        let read = |name: &str| {
+            crate::env_switch::read_env_opt(name, std::env::var(name)).map_err(bad_request)
         };
         let phase_raw = read("FIFI_PHASE_RESIDENCY")?;
         let phase_override = parse_tristate_switch("FIFI_PHASE_RESIDENCY", phase_raw.as_deref())?;

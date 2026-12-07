@@ -119,6 +119,7 @@ typedef struct inference_cuda_kv8_bt_copy_block_args {
 /* Causal multi-row prefill attention over a shared physical block pool via device block_table. */
 typedef struct inference_cuda_kv8_bt_prefill_args {
     const void *q;           /* f32 [m][n_head][head_dim], 16-aligned */
+    const void *proj;        /* NULL or f32 [m][ld], 4-aligned (sigmoid gate on output) */
     const void *k_codes;     /* int8 [n_kv_head][total_blocks * 128][head_dim] */
     const void *k_scales;    /* fp16 [n_kv_head][total_blocks * 128][head_dim / 32] */
     const void *v_codes;
@@ -127,6 +128,7 @@ typedef struct inference_cuda_kv8_bt_prefill_args {
     void *out;               /* f32 [m][n_head * head_dim], 4-aligned */
     int pos0;                /* logical position of query row 0 (>= 0); row r sees 0..pos0+r+1 */
     int m;                   /* query rows, 1..65535 */
+    int ld;                  /* proj row stride (>= n_head * 2 * head_dim when proj != NULL) */
     int n_head;              /* 4 * n_kv_head or 8 * n_kv_head */
     int n_kv_head;           /* 1..64 */
     int head_dim;            /* 128 or 256 (G=4,8); 512 (G=4) */
@@ -158,10 +160,10 @@ static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 56 &&
                   offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
                   offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52,
               "inference_cuda_kv8_bt_copy_block_args layout");
-static_assert(sizeof(inference_cuda_kv8_bt_prefill_args) == 96 &&
-                  offsetof(inference_cuda_kv8_bt_prefill_args, block_table) == 40 &&
-                  offsetof(inference_cuda_kv8_bt_prefill_args, pos0) == 56 &&
-                  offsetof(inference_cuda_kv8_bt_prefill_args, scale) == 88,
+static_assert(sizeof(inference_cuda_kv8_bt_prefill_args) == 104 &&
+                  offsetof(inference_cuda_kv8_bt_prefill_args, block_table) == 48 &&
+                  offsetof(inference_cuda_kv8_bt_prefill_args, pos0) == 64 &&
+                  offsetof(inference_cuda_kv8_bt_prefill_args, scale) == 100,
               "inference_cuda_kv8_bt_prefill_args layout");
 #else
 _Static_assert(sizeof(inference_cuda_kv8_bt_row) == 24 &&
@@ -185,10 +187,10 @@ _Static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 56 &&
                    offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
                    offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52,
                "inference_cuda_kv8_bt_copy_block_args layout");
-_Static_assert(sizeof(inference_cuda_kv8_bt_prefill_args) == 96 &&
-                   offsetof(inference_cuda_kv8_bt_prefill_args, block_table) == 40 &&
-                   offsetof(inference_cuda_kv8_bt_prefill_args, pos0) == 56 &&
-                   offsetof(inference_cuda_kv8_bt_prefill_args, scale) == 88,
+_Static_assert(sizeof(inference_cuda_kv8_bt_prefill_args) == 104 &&
+                   offsetof(inference_cuda_kv8_bt_prefill_args, block_table) == 48 &&
+                   offsetof(inference_cuda_kv8_bt_prefill_args, pos0) == 64 &&
+                   offsetof(inference_cuda_kv8_bt_prefill_args, scale) == 100,
                "inference_cuda_kv8_bt_prefill_args layout");
 #endif
 

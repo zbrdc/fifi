@@ -534,13 +534,14 @@ Failure launch_decode_spec(const DecodeMultiArgs &a, cudaStream_t s) {
 
 struct PrefillArgs {
     const float *q;
+    const float *proj;
     const signed char *k_codes;
     const unsigned short *k_scales;
     const signed char *v_codes;
     const unsigned short *v_scales;
     const uint32_t *block_table;
     float *out;
-    int pos0, m, n_head, n_kv_head, total_blocks, max_blocks, window;
+    int pos0, m, ld, n_head, n_kv_head, total_blocks, max_blocks, window;
     float scale;
 };
 
@@ -736,8 +737,13 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
         if (d < D) {
 #pragma unroll
             for (int g = 0; g < G; ++g) {
-                a.out[((size_t)t * a.n_head + (size_t)kvh * G + g) * D + d] =
-                    poisoned ? nan_f32() : (acc[vd][g] / s_l[g]);
+                const int h = kvh * G + g;
+                const float sig =
+                    (poisoned || a.proj == nullptr)
+                        ? 1.f
+                        : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
+                a.out[((size_t)t * a.n_head + h) * D + d] =
+                    poisoned ? nan_f32() : ((acc[vd][g] / s_l[g]) * sig);
             }
         }
     }
@@ -934,7 +940,7 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == nullptr || stream == nullptr || in->q == nullptr || in->block_table == nullptr ||
             in->out == nullptr || !aligned_to(in->q, 16) || !aligned_to(in->block_table, 4) ||
-            !aligned_to(in->out, 4) ||
+            !aligned_to(in->out, 4) || (in->proj != nullptr && !aligned_to(in->proj, 4)) ||
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
@@ -944,13 +950,15 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
             (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
             (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
-        if (!dim_ok || !scale_ok || in->pos0 < 0 || in->m < 1 || in->m > kMaxChunk ||
+        const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
+        if (!dim_ok || !scale_ok || !gate_ok || in->pos0 < 0 || in->m < 1 || in->m > kMaxChunk ||
             in->n_kv_head < 1 || in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 ||
             in->total_blocks > kMaxBlocks || in->max_blocks < 1 || in->window < 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         PrefillArgs a = {};
         a.q = (const float *)in->q;
+        a.proj = (const float *)in->proj;
         a.k_codes = (const signed char *)in->k_codes;
         a.k_scales = (const unsigned short *)in->k_scales;
         a.v_codes = (const signed char *)in->v_codes;
@@ -959,6 +967,7 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         a.out = (float *)in->out;
         a.pos0 = in->pos0;
         a.m = in->m;
+        a.ld = in->ld;
         a.n_head = in->n_head;
         a.n_kv_head = in->n_kv_head;
         a.total_blocks = in->total_blocks;

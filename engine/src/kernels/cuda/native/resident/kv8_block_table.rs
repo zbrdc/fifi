@@ -115,6 +115,7 @@ struct CopyBlockArgsRaw {
 #[repr(C)]
 struct PrefillArgsRaw {
     q: *const c_void,
+    proj: *const c_void,
     k_codes: *const c_void,
     k_scales: *const c_void,
     v_codes: *const c_void,
@@ -123,6 +124,7 @@ struct PrefillArgsRaw {
     out: *mut c_void,
     pos0: c_int,
     m: c_int,
+    ld: c_int,
     n_head: c_int,
     n_kv_head: c_int,
     head_dim: c_int,
@@ -149,10 +151,10 @@ const _: () = assert!(
         && size_of::<CopyBlockArgsRaw>() == 56
         && offset_of!(CopyBlockArgsRaw, n_kv_head) == 32
         && offset_of!(CopyBlockArgsRaw, valid_tokens) == 52
-        && size_of::<PrefillArgsRaw>() == 96
-        && offset_of!(PrefillArgsRaw, block_table) == 40
-        && offset_of!(PrefillArgsRaw, pos0) == 56
-        && offset_of!(PrefillArgsRaw, scale) == 88
+        && size_of::<PrefillArgsRaw>() == 104
+        && offset_of!(PrefillArgsRaw, block_table) == 48
+        && offset_of!(PrefillArgsRaw, pos0) == 64
+        && offset_of!(PrefillArgsRaw, scale) == 100
 );
 
 unsafe extern "C" {
@@ -561,6 +563,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_copy_block_launch(
 
 pub(in crate::kernels::cuda) struct Kv8BtPrefillRaw<'a> {
     pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) proj: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
     pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
     pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
@@ -569,6 +572,7 @@ pub(in crate::kernels::cuda) struct Kv8BtPrefillRaw<'a> {
     pub(in crate::kernels::cuda) out: RawRange<'a>,
     pub(in crate::kernels::cuda) pos0: usize,
     pub(in crate::kernels::cuda) m: usize,
+    pub(in crate::kernels::cuda) ld: usize,
     pub(in crate::kernels::cuda) n_head: usize,
     pub(in crate::kernels::cuda) n_kv_head: usize,
     pub(in crate::kernels::cuda) head_dim: usize,
@@ -588,8 +592,18 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
     let q_need = product(&[call.m, call.n_head, call.head_dim, 4])?;
     let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
     let bt_need = product(&[call.max_blocks, 4])?;
+    let proj_need = if call.proj.is_some() {
+        let min_ld = product(&[call.n_head, 2, call.head_dim])?;
+        if call.ld < min_ld {
+            return Err(invalid_argument());
+        }
+        product(&[call.m, call.ld, 4])?
+    } else {
+        0
+    };
     if !(fits(&call.q, q_need, 16)
         && fits(&call.out, q_need, 4)
+        && call.proj.as_ref().is_none_or(|p| fits(p, proj_need, 4))
         && fits(&call.k_codes, codes, 4)
         && fits(&call.k_scales, scales, 4)
         && fits(&call.v_codes, codes, 4)
@@ -599,7 +613,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
         return Err(invalid_argument());
     }
     let out = Span::of(&call.out, q_need);
-    let reads = [
+    let mut reads = vec![
         Span::of(&call.q, q_need),
         Span::of(&call.k_codes, codes),
         Span::of(&call.k_scales, scales),
@@ -607,11 +621,18 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
         Span::of(&call.v_scales, scales),
         Span::of(&call.block_table, bt_need),
     ];
+    if let Some(p) = &call.proj {
+        reads.push(Span::of(p, proj_need));
+    }
     if !reads.iter().all(|r| out.apart(r)) {
         return Err(invalid_argument());
     }
     let args = PrefillArgsRaw {
         q: call.q.address().cast_const(),
+        proj: call
+            .proj
+            .as_ref()
+            .map_or(std::ptr::null(), |p| p.address().cast_const()),
         k_codes: call.k_codes.address().cast_const(),
         k_scales: call.k_scales.address().cast_const(),
         v_codes: call.v_codes.address().cast_const(),
@@ -620,6 +641,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
         out: call.out.address(),
         pos0: int(call.pos0)?,
         m: int(call.m)?,
+        ld: int(call.ld)?,
         n_head: int(call.n_head)?,
         n_kv_head: int(call.n_kv_head)?,
         head_dim: int(call.head_dim)?,

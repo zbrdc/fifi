@@ -23,11 +23,17 @@ use crate::family::decode_step::window::{
 };
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::family::sampler::Sampler;
+use crate::family::step::cow_kv::{
+    StepWindowTables, alloc_step_part_state, build_step_window_tables, dormant_window_after_step,
+    dormant_window_before_step, export_step_snapshot, import_step_snapshot,
+    multi_row_attend_dispatch, prepare_window_cow, prepare_window_step_params,
+    restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+};
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, RecurrentKind, StepStateLayout};
 use crate::family::step::recipe::{Layer, Mixer, Site, Walk};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as StepRows};
-use crate::family::step::scratch::{Alloc, OnDevice, Zeroed};
+use crate::family::step::scratch::{Alloc, OnDevice};
 use crate::family::step::state::{SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
@@ -35,9 +41,7 @@ use crate::kernels::cuda::resident::attn_decode_q8::GROUP;
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams};
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
-use crate::kernels::cuda::resident::multi_row::{
-    ConvMultiCall, DeltaMultiCall, KvRow, KvRows, PrepMultiCall, StateRows,
-};
+use crate::kernels::cuda::resident::multi_row::{ConvMultiCall, DeltaMultiCall, PrepMultiCall};
 use crate::kernels::cuda::resident::shortlist;
 
 /// Opt-out switch for batched multi-sequence decode windows in shared [`LoopStep`]
@@ -85,6 +89,7 @@ pub(crate) struct LoopPart {
     state: State,
     params: DeviceBuffer,
     dormant_session: Option<DormantSessionGuard>,
+    cow: Option<StepCowPart>,
     expert_generation: u64,
     cache_rows: usize,
     pub(crate) fed: usize,
@@ -109,15 +114,7 @@ impl LoopPart {
     }
 }
 
-struct LoopWindowTables<'b> {
-    conv: Vec<StateRows<'b>>,
-    rec: Vec<StateRows<'b>>,
-    kv: Vec<KvRows<'b>>,
-    k_rows: DeviceRange<'b>,
-    v_rows: DeviceRange<'b>,
-}
-
-struct WindowWalk<'m, 'a, 'b>(&'m LoopStep<'a>, &'m LoopWindowTables<'b>);
+struct WindowWalk<'m, 'a, 'b>(&'m LoopStep<'a>, &'m StepWindowTables<'b>);
 
 impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
     fn layer(&self, visit: usize) -> Result<&'m Layer, EngError> {
@@ -301,10 +298,12 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         )?;
         let attended_buf = step.rows.attn_out();
         let attended_f32 = bytes_range(attended_buf, n * width * F32)?;
-        crate::family::decode_step::hadamard::multi_row_attend(
+        multi_row_attend_dispatch(
             &step.ctx,
             &step.stream,
             step.q8_kv,
+            step.cow_pool.as_ref(),
+            self.1.cow_bt.as_ref(),
             step.kv_transform,
             slot,
             n,
@@ -458,8 +457,14 @@ impl LoopStep<'_> {
     pub(crate) fn new_part(&self, cells: usize) -> Result<LoopPart, EngError> {
         self.check_sessions()?;
         let layout = self.state_layout_for(cells)?;
-        let state = State::from_layout(&Zeroed(OnDevice(&self.ctx)), &layout)?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
+        let (state, cow) = alloc_step_part_state(
+            self.cow_pool.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &layout,
+            &params,
+        )?;
         let dormant_session = self
             .dormant
             .as_ref()
@@ -471,6 +476,7 @@ impl LoopStep<'_> {
             state,
             params,
             dormant_session,
+            cow,
             expert_generation: self.expert_generation,
             cache_rows: cells,
             fed: 0,
@@ -489,6 +495,7 @@ impl LoopStep<'_> {
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.active_dormant_session, &mut part.dormant_session);
+        std::mem::swap(&mut self.active_cow, &mut part.cow);
         std::mem::swap(&mut self.cache_rows, &mut part.cache_rows);
         if let Some(d) = &self.dormant {
             let sid = self
@@ -507,6 +514,11 @@ impl LoopStep<'_> {
     /// and first `part.fed` KV positions. Drops any recorded graphs that baked the old addresses.
     pub(crate) fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
         self.check_sessions()?;
+        if part.cow.is_some() {
+            part.state.set_external_kv_rows(cells);
+            part.cache_rows = cells;
+            return Ok(());
+        }
         if let Some(d) = &self.dormant
             && part.fed > 0
         {
@@ -535,6 +547,12 @@ impl LoopStep<'_> {
 
     /// Device bytes occupied by one sequence part holding `cells` KV positions.
     pub(crate) fn part_bytes_at(&self, cells: usize) -> u64 {
+        if let Some(pool) = &self.cow_pool {
+            return pool
+                .delta_bytes(&self.state)
+                .saturating_add(pool.per_part_overhead_bytes())
+                .saturating_add(STEP_PARAMS_BYTES as u64);
+        }
         self.state_layout_for(cells)
             .and_then(|layout| layout.standalone_bytes())
             .map_or(u64::MAX, |bytes| {
@@ -595,23 +613,13 @@ impl LoopStep<'_> {
         self.dormant.is_some()
     }
 
-    /// Lazily initializes the bounded 16 MiB pinned staging buffer when enabled; falls back to
-    /// pageable transfers if pinned host allocation fails under tight host memory or if an
-    /// incremental copy-stream H2D restore currently owns the stage.
-    fn with_snapshot_stage<T>(
-        &self,
-        f: impl FnOnce(&mut crate::family::step::state::SnapshotStage) -> Result<T, EngError>,
-    ) -> Option<Result<T, EngError>> {
-        self.stage_owner.with_stage(&self.ctx, f)
-    }
-
     /// Lazily ensures the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event
     /// are ready for an incremental copy-stream H2D restore on an inactive [`LoopPart`].
     /// Returns `Ok(false)` when pinned staging is disabled, busy, unavailable, or dormant KV
     /// recall is active (caller falls back cleanly to synchronous `import_snapshot`).
     pub(crate) fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
         self.stage_owner
-            .ensure_ready(&self.ctx, self.dormant.is_none())
+            .ensure_ready(&self.ctx, self.dormant.is_none() && self.cow_pool.is_none())
     }
 
     /// Starts an incremental copy-stream H2D restore of `snap` directly into an inactive
@@ -664,24 +672,15 @@ impl LoopStep<'_> {
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
     /// self-contained host [`StateSnapshot`], using bounded pinned async staging when available.
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
-        if let Some(d) = &self.dormant {
-            if d.is_compacted() {
-                return Err(EngError::BadRequest(
-                    "prefix snapshot export is not supported while dormant KV pool is compacted"
-                        .into(),
-                ));
-            }
-            if fed > 0 {
-                d.ensure_hot_through_state(&self.ctx, &self.stream, &self.state, fed)?;
-            }
-        }
-        if let Some(res) = self.with_snapshot_stage(|stage| {
-            self.state
-                .export_cuda_snapshot_staged(&self.ctx, &self.stream, stage, fed)
-        }) {
-            return res;
-        }
-        self.state.export_cuda_snapshot(&self.stream, fed)
+        export_step_snapshot(
+            &self.ctx,
+            &self.stream,
+            &self.state,
+            self.dormant.as_deref(),
+            self.active_cow.as_ref(),
+            &self.stage_owner,
+            fed,
+        )
     }
 
     /// Restores a host [`StateSnapshot`] into the active sequence's device buffers using bounded
@@ -692,21 +691,17 @@ impl LoopStep<'_> {
         snap: &StateSnapshot,
         tokens: Option<&[u32]>,
     ) -> Result<(), EngError> {
-        if let Some(d) = &self.dormant
-            && d.is_compacted()
-        {
-            d.reset(&self.ctx, &self.stream, &mut self.state)?;
-        }
-        if let Some(res) = self.with_snapshot_stage(|stage| {
-            self.state
-                .import_cuda_snapshot_staged(&self.ctx, &self.stream, stage, snap)
-        }) {
-            res?;
-        } else {
-            self.state.import_cuda_snapshot(&self.stream, snap)?;
-        }
-        if let Some(d) = &self.dormant {
-            d.note_imported_snapshot(&self.ctx, &self.stream, &mut self.state, tokens, snap.fed())?;
+        if import_step_snapshot(
+            &self.ctx,
+            &self.stream,
+            &mut self.state,
+            self.dormant.as_deref(),
+            self.cow_pool.as_ref(),
+            self.active_cow.as_mut(),
+            &self.stage_owner,
+            snap,
+            tokens,
+        )? {
             self.forget_records();
         }
         self.rows.core.cur.set(0);
@@ -729,9 +724,37 @@ impl LoopStep<'_> {
     /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
     /// recall splits state outside the resident planes.
     pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
-        self.dormant
-            .is_none()
-            .then_some((&self.state, &self.stream))
+        (self.dormant.is_none() && self.cow_pool.is_none()).then_some((&self.state, &self.stream))
+    }
+
+    pub(crate) fn has_hot_resident_state(&self) -> bool {
+        self.dormant.is_none()
+    }
+
+    pub(crate) fn save_cow_park_anchor(
+        &self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        let (a, c, s, st) = (
+            self.active_cow.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &self.state,
+        );
+        save_cow_park_anchor_opt(a, park, c, s, st, key, kind, cancel)
+    }
+
+    pub(crate) fn restore_cow_park_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let (p, a) = (self.cow_pool.as_ref(), self.active_cow.as_mut());
+        restore_cow_park_anchor_opt(p, a, park, &self.stream, &self.state, prompt, limit)
     }
 
     /// Resets the step residual cursor after a snapshot or anchor state restore.
@@ -803,37 +826,14 @@ impl LoopStep<'_> {
     {
         self.finish_moe_evict_mailbox_if_armed()?;
         let total = parts.len();
-        if total < 2 || total != tokens.len() || total != samplers.len() {
-            return Err(EngError::BadRequest(
-                "window decode requires at least 2 parts with matching tokens and samplers"
-                    .to_owned(),
-            ));
-        }
-        let mut positions = Vec::with_capacity(total);
-        let mut step_params = Vec::with_capacity(total);
-        for (part, &tok) in parts.iter().zip(tokens) {
-            if tok as usize >= self.shape.vocab {
-                return Err(EngError::BadRequest(format!(
-                    "{}: window decode token {tok} is outside vocabulary {}",
-                    self.family, self.shape.vocab
-                )));
-            }
-            let pos = part.fed;
-            if pos >= part.cache_rows {
-                return Err(EngError::ContextLimit(format!(
-                    "{}: window decode position {pos} reaches {} cells",
-                    self.family, part.cache_rows
-                )));
-            }
-            let tok_i = i32::try_from(tok).map_err(|_| {
-                EngError::BadRequest(format!("window decode: token {tok} overflows i32"))
-            })?;
-            let pos_i = i32::try_from(pos).map_err(|_| {
-                EngError::BadRequest(format!("window decode: position {pos} overflows i32"))
-            })?;
-            step_params.push(StepParams::new(tok_i, pos_i)?);
-            positions.push(pos);
-        }
+        let meta: Vec<_> = parts.iter().map(|p| (p.fed, p.cache_rows)).collect();
+        let (positions, step_params) = prepare_window_step_params(
+            self.family,
+            self.shape.vocab,
+            &meta,
+            tokens,
+            samplers.len(),
+        )?;
         WindowScratch::ensure(
             &mut self.window,
             &self.ctx,
@@ -887,125 +887,54 @@ impl LoopStep<'_> {
                 embeds.len()
             )));
         }
-        let delta_slots = self.spec.delta_slots;
-        let attend_slots = self.spec.attend_slots;
-        let ring_bytes = self.spec.ring_floats * F32;
-        let record_bytes = self.spec.record_floats * F32;
-        let (hkv, hd) = (self.spec.heads_kv, self.spec.head_dim);
-
         for (part, params) in parts.iter_mut().zip(step_params) {
             part.params
                 .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
         }
-
-        if let Some(d) = &self.dormant {
-            let prev_sid = d.active_session_id();
-            let mut recall_err = None;
-            for (part, (&tok, &pos)) in parts.iter_mut().zip(tokens.iter().zip(positions)) {
-                let part_sid = part
-                    .dormant_session
-                    .as_ref()
-                    .map_or(0, DormantSessionGuard::session_id);
-                if let Err(err) = d
-                    .select_session(part_sid)
-                    .and_then(|()| {
-                        d.note_tokens(&self.ctx, &self.stream, &mut part.state, pos, &[tok])
-                    })
-                    .and_then(|()| {
-                        d.ensure_hot_through_state(&self.ctx, &self.stream, &part.state, pos + 1)
-                    })
-                {
-                    recall_err = Some(err);
-                    break;
-                }
-            }
-            let restore_res = d.select_session(prev_sid);
-            if let Some(err) = recall_err {
-                return Err(err);
-            }
-            restore_res?;
-        }
+        prepare_window_cow(
+            self.cow_pool.as_ref(),
+            &self.ctx,
+            &self.stream,
+            parts
+                .iter_mut()
+                .zip(positions)
+                .map(|(p, &pos)| (p.cow.as_mut(), pos)),
+            m,
+        )?;
+        dormant_window_before_step(
+            self.dormant.as_deref(),
+            &self.ctx,
+            &self.stream,
+            parts
+                .iter_mut()
+                .zip(tokens.iter().zip(positions))
+                .map(|(p, (&tok, &pos))| (&mut p.state, p.dormant_session.as_ref(), tok, pos)),
+        )?;
 
         let window = self.window.as_ref().expect("ensured in caller");
-        let mut state_layers = Vec::with_capacity(delta_slots * 2);
-        for slot in 0..delta_slots {
-            let mut row_ranges = Vec::with_capacity(m);
-            for part in parts.iter() {
-                let (rings, _) = part.state.delta_buffers_opt().ok_or_else(|| {
-                    EngError::BadRequest(format!("{}: missing delta ring buffers", self.family))
-                })?;
-                row_ranges.push(rings.range(slot * ring_bytes, ring_bytes)?);
-            }
-            state_layers.push(row_ranges);
-        }
-        for slot in 0..delta_slots {
-            let mut row_ranges = Vec::with_capacity(m);
-            for part in parts.iter() {
-                let (_, records) = part.state.delta_buffers_opt().ok_or_else(|| {
-                    EngError::BadRequest(format!("{}: missing delta record buffers", self.family))
-                })?;
-                row_ranges.push(records.range(slot * record_bytes, record_bytes)?);
-            }
-            state_layers.push(row_ranges);
-        }
-        let mut state_built =
-            self.ctx
-                .state_rows_layers(&self.stream, &window.state_tables, &state_layers)?;
-        let rec = state_built.split_off(delta_slots);
-        let conv = state_built;
-
-        let mut kv_layers = Vec::with_capacity(attend_slots);
-        for slot in 0..attend_slots {
-            let mut rows = Vec::with_capacity(m);
-            for part in parts.iter() {
-                let cache = part.state.cache(slot)?;
-                let spec = part.state.visit_spec(slot)?;
-                let (k_codes, k_scales, v_codes, v_scales) = if self.q8_kv {
-                    let k_so = spec.k_scales_offset;
-                    let v_so = spec.v_scales_offset;
-                    (
-                        cache.k.range(0, k_so)?,
-                        cache.k.range(k_so, cache.k.bytes() - k_so)?,
-                        cache.v.range(0, v_so)?,
-                        cache.v.range(v_so, cache.v.bytes() - v_so)?,
-                    )
-                } else {
-                    let k = cache.k.range(0, cache.k.bytes())?;
-                    let v = cache.v.range(0, cache.v.bytes())?;
-                    (k, k, v, v)
-                };
-                rows.push(KvRow {
-                    k_codes,
-                    k_scales,
-                    v_codes,
-                    v_scales,
-                    step: part.params.range(0, STEP_PARAMS_BYTES)?,
-                    cells: spec.physical_rows,
-                });
-            }
-            kv_layers.push(rows);
-        }
-        let kv = self
-            .ctx
-            .kv_rows_layers(&self.stream, &window.kv_tables, &kv_layers)?;
-
-        let kv_row_bytes = m * hkv * hd * F32;
-        let (k_buf, v_buf) = if let Some((k, v)) = &self.rows.kv_q8 {
-            (k, v)
-        } else {
-            let (k, v) = self
-                .window_kv_scratch
-                .as_ref()
-                .expect("allocated in caller");
-            (k, v)
-        };
-        let tables = LoopWindowTables {
-            conv,
-            rec,
-            kv,
-            k_rows: k_buf.range(0, kv_row_bytes)?,
-            v_rows: v_buf.range(0, kv_row_bytes)?,
-        };
+        let (k_buf, v_buf) = self
+            .rows
+            .kv_q8
+            .as_ref()
+            .or(self.window_kv_scratch.as_ref())
+            .expect("allocated in caller");
+        let cow_buf_guard = self.cow_pool.as_ref().map(|p| p.window_rows_buf().borrow());
+        let part_refs: Vec<_> = parts
+            .iter()
+            .map(|p| (&p.state, &p.params, p.cow.as_ref()))
+            .collect();
+        let tables = build_step_window_tables(
+            &self.ctx,
+            &self.stream,
+            window,
+            &self.spec,
+            self.q8_kv,
+            &part_refs,
+            self.cow_pool.as_ref(),
+            cow_buf_guard.as_ref().and_then(|g| g.as_ref()),
+            k_buf,
+            v_buf,
+        )?;
 
         self.rows.core.cur.set(0);
         self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, &le_f32(embeds))?;
@@ -1068,27 +997,15 @@ impl LoopStep<'_> {
         for part in parts.iter_mut() {
             part.fed += 1;
         }
-        if let Some(d) = &self.dormant {
-            let prev_sid = d.active_session_id();
-            let mut step_err = None;
-            for (part, &pos) in parts.iter_mut().zip(positions) {
-                let part_sid = part
-                    .dormant_session
-                    .as_ref()
-                    .map_or(0, DormantSessionGuard::session_id);
-                if let Err(err) = d.select_session(part_sid).and_then(|()| {
-                    d.after_decode_step(&self.ctx, &self.stream, &mut part.state, pos)
-                }) {
-                    step_err = Some(err);
-                    break;
-                }
-            }
-            let restore_res = d.select_session(prev_sid);
-            if let Some(err) = step_err {
-                return Err(err);
-            }
-            restore_res?;
-        }
+        dormant_window_after_step(
+            self.dormant.as_deref(),
+            &self.ctx,
+            &self.stream,
+            parts
+                .iter_mut()
+                .zip(positions)
+                .map(|(p, &pos)| (&mut p.state, p.dormant_session.as_ref(), pos)),
+        )?;
         Ok(drawn)
     }
 }
