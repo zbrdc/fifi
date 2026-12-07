@@ -8262,6 +8262,7 @@ mod tests {
                     norms: true,
                     stem: "blk.0".into(),
                     gate: None,
+                    sinks: None,
                 },
                 slot: 0,
             },
