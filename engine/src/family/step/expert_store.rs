@@ -7419,22 +7419,57 @@ mod tests {
         assert!(total_before > 0);
         assert_eq!(store.compacted_vram_bytes(), store.staging_vram_bytes());
 
+        let mut invalidations = 0usize;
         let evicted = store
-            .evict_whole_layers_for_headroom(&ctx, &stream, &heat, 2 << 20, || {})
+            .evict_whole_layers_for_headroom(&ctx, &stream, &heat, 2 << 20, || {
+                invalidations += 1;
+            })
             .expect("evict via shared headroom helper");
         assert!(!evicted.is_empty());
+        assert_eq!(invalidations, 1, "eviction must fence/invalidate readers");
         assert!(store.any_compacted());
         assert!(store.full_layer_count() < full_before);
         assert!(store.compacted_vram_bytes() > 0);
+
+        // Unsatisfiable headroom floor must refuse promotion without mutating residency or fencing.
+        let full_compacted = store.full_layer_count();
+        let refused = store
+            .promote_whole_layers_for_headroom(&ctx, &stream, &heat, u64::MAX, || {
+                invalidations += 1;
+            })
+            .expect("unsatisfiable headroom returns empty no-op promotion");
+        assert!(refused.promoted_layers.is_empty());
+        assert_eq!(invalidations, 1);
+        assert_eq!(store.full_layer_count(), full_compacted);
+
         let outcome = store
-            .promote_whole_layers_for_headroom(&ctx, &stream, &heat, 64 << 20, || {})
+            .promote_whole_layers_for_headroom(&ctx, &stream, &heat, 64 << 20, || {
+                invalidations += 1;
+            })
             .expect("promote via PinnedUploader");
         assert!(!outcome.promoted_layers.is_empty());
+        assert_eq!(invalidations, 2, "promotion must fence/invalidate readers");
         assert!(outcome.pinned_dma);
         assert!(store.report().physical_reloads_total > 0);
-        let rolled =
-            store.evict_specific_layers(&ctx, &stream, &heat, &outcome.promoted_layers, || {});
+        let target_only = outcome.promoted_layers[0];
+        let vram_before_demote = store.total_vram_bytes();
+        let rolled = store.evict_specific_layers(&ctx, &stream, &heat, &[target_only], || {
+            invalidations += 1;
+        });
+        assert_eq!(
+            invalidations, 3,
+            "targeted demotion/rollback must fence/invalidate readers"
+        );
         assert!(rolled > 0 || store.any_compacted());
+        assert!(store.total_vram_bytes() <= vram_before_demote);
+        assert!(store.layers[target_only as usize].is_compacted());
+        if outcome.promoted_layers.len() > 1 {
+            let untouched = outcome.promoted_layers[1] as usize;
+            assert!(
+                !store.layers[untouched].is_compacted(),
+                "evict_specific_layers must not evict untargeted layers"
+            );
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 }
