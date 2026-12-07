@@ -5508,7 +5508,7 @@ mod tests {
         let make_moe_names = || Names {
             router: "blk.1.ffn_gate_inp.weight".into(),
             rule: moe::Router::Sigmoid {
-                bias: "blk.1.exp_probs_b.bias".into(),
+                bias: Some("blk.1.exp_probs_b.bias".into()),
                 rule: moe::SigmoidRule::Device,
             },
             stacks: [

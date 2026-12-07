@@ -2517,10 +2517,12 @@ impl Device for Cuda {
                     };
                     if !tx.is_none() {
                         if sinks.is_some() {
-                            return Err(EngError::Unsupported(
-                                "Hadamard Int8 KV decode with attention sinks is not supported"
-                                    .to_owned(),
-                            ));
+                            return Err(EngError::Backend {
+                                operation: "attn_decode_q8_hadamard",
+                                message:
+                                    "Hadamard Int8 KV decode with attention sinks is not supported"
+                                        .to_owned(),
+                            });
                         }
                         return io.ctx.attn_decode_q8_hadamard(
                             io.stream,

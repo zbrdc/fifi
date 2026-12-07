@@ -260,7 +260,7 @@ fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
         Forward::Routed(moe::Names {
             router: n("ffn_gate_inp.weight"),
             rule: moe::Router::Sigmoid {
-                bias: n("exp_probs_b.bias"),
+                bias: Some(n("exp_probs_b.bias")),
                 rule: moe::SigmoidRule::Device,
             },
             stacks: three("ffn_", "_exps.weight"),
