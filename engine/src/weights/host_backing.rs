@@ -16,8 +16,9 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -115,8 +116,9 @@ pub(crate) struct LogicalBackingId {
 }
 
 impl LogicalBackingId {
-    /// Computes a deterministic checkpoint digest from local weight file paths, byte lengths,
-    /// modification timestamps, and sampled edge bytes without reading gigabytes eagerly.
+    /// Computes a deterministic, path-independent checkpoint digest from shard order, byte
+    /// lengths, modification timestamps, and sampled edge bytes without reading gigabytes eagerly.
+    #[cfg(test)]
     pub(crate) fn from_local_shards(
         shards: &[PathBuf],
         region_kind: LogicalRegionKind,
@@ -156,6 +158,50 @@ impl LogicalBackingId {
                     path.display()
                 ))
             })?;
+        }
+        Ok(Self {
+            checkpoint_digest: hasher.finalize().into(),
+            shard_index: 0,
+            region_kind,
+        })
+    }
+
+    /// Computes the exact same deterministic checkpoint digest directly from already-opened and
+    /// validated [`MappedFile`] handles, eliminating path-reopen TOCTOU races.
+    pub(crate) fn from_mapped_shards(
+        shards: &[MappedFile],
+        region_kind: LogicalRegionKind,
+    ) -> Result<Self, EngError> {
+        const EDGE: usize = 64 * 1024;
+        if shards.is_empty() {
+            return Err(EngError::Checkpoint(
+                "host weight backing: refusing empty shard list".into(),
+            ));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"fifi-host-weight-backing-v1\0");
+        for (idx, shard) in shards.iter().enumerate() {
+            shard.check_unchanged().map_err(|e| {
+                EngError::Checkpoint(format!(
+                    "host weight backing: shard {idx} changed before digest: {e}"
+                ))
+            })?;
+            let bytes: &[u8] = shard.as_ref();
+            let len = shard.len();
+            hasher.update((idx as u32).to_le_bytes());
+            hasher.update(len.to_le_bytes());
+            if let Ok(dur) = shard.mtime().duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(dur.as_secs().to_le_bytes());
+                hasher.update(dur.subsec_nanos().to_le_bytes());
+            }
+            // Match `crate::weights::hash_sampled_edges(..., data_start=0, len)`.
+            hasher.update(len.to_le_bytes());
+            let head = bytes.len().min(EDGE);
+            hasher.update(&bytes[..head]);
+            let tail = bytes.len().saturating_sub(head).min(EDGE);
+            if tail > 0 {
+                hasher.update(&bytes[bytes.len() - tail..]);
+            }
         }
         Ok(Self {
             checkpoint_digest: hasher.finalize().into(),
@@ -288,7 +334,7 @@ pub(crate) fn evaluate_host_backing_admission(
     total_bytes: u64,
     integrated_device: bool,
 ) -> HostBackingAdmission {
-    if integrated_device {
+    if integrated_device || matches!(host.provenance(), Provenance::Unified) {
         return HostBackingAdmission::FallbackCold("integrated_unified_memory_uses_cold_stream");
     }
     if total_bytes == 0 {
@@ -299,15 +345,13 @@ pub(crate) fn evaluate_host_backing_admission(
     }
     let cgroup_room = host.cgroup_payload_room();
     let host_spare = host.payload_spare();
-    if let Some(room) = cgroup_room
-        && room < total_bytes
-    {
-        return HostBackingAdmission::FallbackCold("cgroup_room_insufficient");
-    }
-    if host_spare <= HOST_MARGIN_BYTES {
+    if let Some(room) = cgroup_room {
+        if room < total_bytes {
+            return HostBackingAdmission::FallbackCold("cgroup_room_insufficient");
+        }
+    } else if host_spare <= HOST_MARGIN_BYTES {
         return HostBackingAdmission::FallbackCold("host_spare_below_margin");
-    }
-    if host_spare < total_bytes {
+    } else if host_spare.saturating_sub(HOST_MARGIN_BYTES) < total_bytes {
         return HostBackingAdmission::FallbackCold("host_spare_insufficient_for_backing");
     }
     HostBackingAdmission::Admit {
@@ -345,15 +389,29 @@ pub(crate) struct HostWeightBackingReceipt {
     pub(crate) fallback_reason: Option<&'static str>,
 }
 
-/// Lock-free reader fence over an active [`SharedHostWeightBacking`].
+/// Shared read-lock fence over an active [`SharedHostWeightBacking`].
+///
+/// Multiple concurrent readers hold shared read locks in parallel, while
+/// [`SharedHostWeightBacking::reclaim_under_pressure`] acquires the exclusive write lock so
+/// `MADV_DONTNEED` and `POSIX_FADV_DONTNEED` never race against in-flight copies or staging.
 pub(crate) struct BackingReaderGuard<'a> {
     backing: &'a SharedHostWeightBacking,
+    _read_guard: RwLockReadGuard<'a, bool>,
 }
 
 impl<'a> BackingReaderGuard<'a> {
     /// Returns the read-only byte slice of shard `shard_index`, or `None` if out of range.
     pub(crate) fn shard_bytes(&self, shard_index: usize) -> Option<&[u8]> {
         self.backing.shards.get(shard_index).map(AsRef::as_ref)
+    }
+
+    /// Re-verifies shard `shard_index` inode length and modification time before touching pages.
+    pub(crate) fn check_shard_unchanged(&self, shard_index: usize) -> Result<(), MapError> {
+        self.backing
+            .shards
+            .get(shard_index)
+            .ok_or(MapError::Changed { what: "shard" })?
+            .check_unchanged()
     }
 
     /// Re-verifies every shard's open inode length and modification time.
@@ -363,17 +421,12 @@ impl<'a> BackingReaderGuard<'a> {
     }
 }
 
-impl Drop for BackingReaderGuard<'_> {
-    fn drop(&mut self) {
-        self.backing.active_readers.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Shared read-only immutable host-weight backing for one checkpoint (single file or split set).
 ///
 /// Multiple workers or loader threads can share the underlying read-only `MAP_SHARED` inode pages
 /// concurrently with zero extra copies and zero writeback. When reclaimed under pressure,
-/// [`Self::reclaim_under_pressure`] marks the handle reclaimed and releases mapped PTEs + clean
+/// [`Self::reclaim_under_pressure`] signals fast exit to any staging loop, drains all active
+/// readers via `reclaim_lock`, marks the handle reclaimed, and releases mapped PTEs + clean
 /// OS page cache via [`MappedFile::unmap`] and [`MappedFile::drop_cache`].
 #[derive(Debug)]
 pub(crate) struct SharedHostWeightBacking {
@@ -381,8 +434,9 @@ pub(crate) struct SharedHostWeightBacking {
     class: HostBackingClass,
     shards: Vec<MappedFile>,
     total_bytes: u64,
-    active_readers: AtomicUsize,
-    reclaimed: AtomicBool,
+    reclaim_lock: RwLock<bool>,
+    reclaimed_fast: AtomicBool,
+    fully_promoted: AtomicBool,
     regions_staged: AtomicUsize,
     bytes_served: AtomicU64,
 }
@@ -417,10 +471,6 @@ impl SharedHostWeightBacking {
         match evaluate_host_backing_admission(&host, total_bytes, integrated_device) {
             HostBackingAdmission::FallbackCold(reason) => Ok(Err(reason)),
             HostBackingAdmission::Admit { class, .. } => {
-                let logical_id = LogicalBackingId::from_local_shards(
-                    shards,
-                    LogicalRegionKind::WholeCheckpoint,
-                )?;
                 let mut mapped = Vec::with_capacity(shards.len());
                 for (path, &expected_len) in shards.iter().zip(expected_lens.iter()) {
                     let mf = MappedFile::open(path, expected_len).map_err(|e| {
@@ -431,13 +481,18 @@ impl SharedHostWeightBacking {
                     })?;
                     mapped.push(mf);
                 }
+                let logical_id = LogicalBackingId::from_mapped_shards(
+                    &mapped,
+                    LogicalRegionKind::WholeCheckpoint,
+                )?;
                 Ok(Ok(Arc::new(Self {
                     logical_id,
                     class,
                     shards: mapped,
                     total_bytes,
-                    active_readers: AtomicUsize::new(0),
-                    reclaimed: AtomicBool::new(false),
+                    reclaim_lock: RwLock::new(false),
+                    reclaimed_fast: AtomicBool::new(false),
+                    fully_promoted: AtomicBool::new(false),
                     regions_staged: AtomicUsize::new(0),
                     bytes_served: AtomicU64::new(0),
                 })))
@@ -446,14 +501,20 @@ impl SharedHostWeightBacking {
     }
 
     /// Opens backing from already-open read-only file handles (`File::try_clone`) after verifying
-    /// local storage and transactional admission. Used by [`crate::weights::GgufWeights`].
+    /// local storage, open-time modification timestamps, and transactional admission. Used by
+    /// [`crate::weights::GgufWeights`].
     pub(crate) fn from_open_shards(
         files: &[File],
         paths: &[PathBuf],
         expected_lens: &[u64],
+        expected_mtimes: &[SystemTime],
         integrated_device: bool,
     ) -> Result<Result<Arc<Self>, &'static str>, EngError> {
-        if files.is_empty() || files.len() != paths.len() || files.len() != expected_lens.len() {
+        if files.is_empty()
+            || files.len() != paths.len()
+            || files.len() != expected_lens.len()
+            || files.len() != expected_mtimes.len()
+        {
             return Ok(Err("invalid_shard_metadata"));
         }
         let Ok(guard) = crate::storage_guard::LocalGuard::new() else {
@@ -472,11 +533,12 @@ impl SharedHostWeightBacking {
         match evaluate_host_backing_admission(&host, total_bytes, integrated_device) {
             HostBackingAdmission::FallbackCold(reason) => Ok(Err(reason)),
             HostBackingAdmission::Admit { class, .. } => {
-                let logical_id =
-                    LogicalBackingId::from_local_shards(paths, LogicalRegionKind::WholeCheckpoint)?;
                 let mut mapped = Vec::with_capacity(files.len());
-                for ((file, path), &expected_len) in
-                    files.iter().zip(paths.iter()).zip(expected_lens.iter())
+                for (((file, path), &expected_len), &expected_mtime) in files
+                    .iter()
+                    .zip(paths.iter())
+                    .zip(expected_lens.iter())
+                    .zip(expected_mtimes.iter())
                 {
                     let cloned = file.try_clone().map_err(|e| {
                         EngError::Checkpoint(format!(
@@ -484,27 +546,28 @@ impl SharedHostWeightBacking {
                             path.display()
                         ))
                     })?;
-                    let mtime = cloned.metadata().and_then(|m| m.modified()).map_err(|e| {
-                        EngError::Checkpoint(format!(
-                            "host weight backing stat {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                    let mf = MappedFile::from_file(cloned, expected_len, mtime).map_err(|e| {
-                        EngError::Checkpoint(format!(
-                            "host weight backing map {}: {e}",
-                            path.display()
-                        ))
-                    })?;
+                    let mf = MappedFile::from_file(cloned, expected_len, expected_mtime).map_err(
+                        |e| {
+                            EngError::Checkpoint(format!(
+                                "host weight backing map {}: {e}",
+                                path.display()
+                            ))
+                        },
+                    )?;
                     mapped.push(mf);
                 }
+                let logical_id = LogicalBackingId::from_mapped_shards(
+                    &mapped,
+                    LogicalRegionKind::WholeCheckpoint,
+                )?;
                 Ok(Ok(Arc::new(Self {
                     logical_id,
                     class,
                     shards: mapped,
                     total_bytes,
-                    active_readers: AtomicUsize::new(0),
-                    reclaimed: AtomicBool::new(false),
+                    reclaim_lock: RwLock::new(false),
+                    reclaimed_fast: AtomicBool::new(false),
+                    fully_promoted: AtomicBool::new(false),
                     regions_staged: AtomicUsize::new(0),
                     bytes_served: AtomicU64::new(0),
                 })))
@@ -533,12 +596,15 @@ impl SharedHostWeightBacking {
     }
 
     pub(crate) fn is_reclaimed(&self) -> bool {
-        self.reclaimed.load(Ordering::Acquire)
+        self.reclaimed_fast.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(crate) fn active_readers(&self) -> usize {
-        self.active_readers.load(Ordering::Acquire)
+    pub(crate) fn is_fully_promoted(&self) -> bool {
+        self.fully_promoted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_fully_promoted(&self) {
+        self.fully_promoted.store(true, Ordering::Release);
     }
 
     pub(crate) fn regions_staged(&self) -> usize {
@@ -558,17 +624,19 @@ impl SharedHostWeightBacking {
         Ok(())
     }
 
-    /// Acquires a lock-free concurrent reader guard unless this backing has been reclaimed.
+    /// Acquires a concurrent shared reader guard unless this backing has been reclaimed.
     pub(crate) fn acquire_reader(&self) -> Option<BackingReaderGuard<'_>> {
-        if self.reclaimed.load(Ordering::Acquire) {
+        if self.reclaimed_fast.load(Ordering::Acquire) {
             return None;
         }
-        self.active_readers.fetch_add(1, Ordering::AcqRel);
-        if self.reclaimed.load(Ordering::Acquire) {
-            self.active_readers.fetch_sub(1, Ordering::AcqRel);
+        let guard = self.reclaim_lock.read().unwrap_or_else(|e| e.into_inner());
+        if *guard {
             return None;
         }
-        Some(BackingReaderGuard { backing: self })
+        Some(BackingReaderGuard {
+            backing: self,
+            _read_guard: guard,
+        })
     }
 
     /// Copies `dst.len()` immutable weight bytes from `(shard_index, offset)` into `dst` without
@@ -576,7 +644,8 @@ impl SharedHostWeightBacking {
     /// chunks (`>= 4 MiB`).
     ///
     /// Returns `Ok(true)` when served from shared backing, `Ok(false)` when this backing has been
-    /// reclaimed (caller falls back cleanly to positioned file I/O), and `Err` on bounds error.
+    /// reclaimed (caller falls back cleanly to positioned file I/O), and `Err` on bounds error,
+    /// external file mutation, or worker thread panic.
     pub(crate) fn copy_range(
         &self,
         shard_index: usize,
@@ -604,6 +673,11 @@ impl SharedHostWeightBacking {
                 slice.len()
             )));
         }
+        guard.check_shard_unchanged(shard_index).map_err(|e| {
+            EngError::Checkpoint(format!(
+                "host weight backing: shard {shard_index} changed before copy: {e}"
+            ))
+        })?;
         let src = &slice[start..end];
         let workers = threads.clamp(1, MAX_COPY_THREADS);
         if workers <= 1 || dst.len() < PARALLEL_COPY_MIN_BYTES {
@@ -617,7 +691,7 @@ impl SharedHostWeightBacking {
             if chunk_size >= dst.len() {
                 dst.copy_from_slice(src);
             } else {
-                std::thread::scope(|scope| {
+                let panicked = std::thread::scope(|scope| {
                     let mut dst_chunks = dst.chunks_mut(chunk_size);
                     let mut src_chunks = src.chunks(chunk_size);
                     let first_dst = dst_chunks.next().expect("non-empty dst");
@@ -627,10 +701,19 @@ impl SharedHostWeightBacking {
                         handles.push(scope.spawn(move || d.copy_from_slice(s)));
                     }
                     first_dst.copy_from_slice(first_src);
+                    let mut any_panic = false;
                     for handle in handles {
-                        let _ = handle.join();
+                        if handle.join().is_err() {
+                            any_panic = true;
+                        }
                     }
+                    any_panic
                 });
+                if panicked {
+                    return Err(EngError::Checkpoint(
+                        "host weight backing: parallel copy worker panicked".into(),
+                    ));
+                }
             }
         }
         self.bytes_served
@@ -640,26 +723,42 @@ impl SharedHostWeightBacking {
 
     /// Independently stages one [`WeightRegionExtent`] into the OS page cache through
     /// `MADV_WILLNEED` + bounded non-pinning touch with mid-flight pressure rechecks and
-    /// cancellation. Never locks or pins host RAM.
+    /// cancellation. Never locks or pins host RAM, and declines promotion inside bounded cgroups
+    /// where promoting `inactive_file` -> `active_file` would shrink `cgroup_payload_room`.
     pub(crate) fn stage_region(
         &self,
         extent: WeightRegionExtent,
         cancel: &AtomicBool,
     ) -> Result<RegionStageOutcome, EngError> {
+        let total_region_bytes = extent.len.max(1);
+        let check_admitted = || -> bool {
+            let Ok(host) = HostFacts::read("host weight region stage", "weights") else {
+                return false;
+            };
+            if host.cgroup_payload_room().is_some() {
+                return false;
+            }
+            matches!(
+                evaluate_host_backing_admission(&host, total_region_bytes, false),
+                HostBackingAdmission::Admit { .. }
+            )
+        };
+        if !check_admitted() {
+            return Ok(RegionStageOutcome {
+                shard_index: extent.shard_index,
+                offset: extent.offset,
+                len: extent.len,
+                bytes_touched: 0,
+                aborted_pressure: true,
+                canceled: false,
+            });
+        }
         self.stage_region_with_pressure_check(
             extent,
             cancel,
             REGION_TOUCH_CHUNK_BYTES,
             REGION_PRESSURE_RECHECK_BYTES,
-            |remaining| {
-                let Ok(host) = HostFacts::read("host weight region stage", "weights") else {
-                    return false;
-                };
-                matches!(
-                    evaluate_host_backing_admission(&host, remaining.max(1), false),
-                    HostBackingAdmission::Admit { .. }
-                )
-            },
+            |_remaining| check_admitted(),
         )
     }
 
@@ -701,6 +800,14 @@ impl SharedHostWeightBacking {
                 slice.len()
             )));
         }
+        guard
+            .check_shard_unchanged(extent.shard_index)
+            .map_err(|e| {
+                EngError::Checkpoint(format!(
+                    "host weight backing: shard {} changed before stage: {e}",
+                    extent.shard_index
+                ))
+            })?;
         #[cfg(target_os = "linux")]
         if len_usize > 0 {
             let _ = shard.prefetch(start..end);
@@ -717,18 +824,21 @@ impl SharedHostWeightBacking {
         let mut canceled = false;
         let mut checksum = 0u8;
         while cursor < end {
-            if cancel.load(Ordering::Acquire) || self.reclaimed.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) || self.reclaimed_fast.load(Ordering::Acquire) {
                 canceled = cancel.load(Ordering::Acquire);
                 aborted_pressure = !canceled;
                 break;
             }
             let next = cursor.saturating_add(step).min(end);
-            // Fault one byte per 4 KiB OS page inside this chunk to promote clean pages without
-            // allocating any copy buffer or dirtying pages.
+            // Fault one byte per 4 KiB OS page inside this chunk (including any unaligned tail
+            // page) without allocating a copy buffer or dirtying pages.
             let mut page = cursor;
             while page < next {
                 checksum ^= slice[page];
                 page = page.saturating_add(4096);
+            }
+            if next > cursor {
+                checksum ^= slice[next - 1];
             }
             let delta = (next - cursor) as u64;
             touched = touched.saturating_add(delta);
@@ -744,7 +854,7 @@ impl SharedHostWeightBacking {
             }
         }
         std::hint::black_box(checksum);
-        if touched > 0 {
+        if touched > 0 && !aborted_pressure && !canceled {
             self.regions_staged.fetch_add(1, Ordering::Relaxed);
         }
         Ok(RegionStageOutcome {
@@ -759,14 +869,17 @@ impl SharedHostWeightBacking {
 
     /// Reclaims mapped PTEs and clean OS file page cache under memory pressure.
     ///
-    /// Marks this handle reclaimed so new readers fall back to cold storage reads immediately,
-    /// releases mapped PTEs (`MADV_DONTNEED`) and clean page cache (`POSIX_FADV_DONTNEED`) on
-    /// Linux 64-bit, and returns the total mapped byte count reclaimed.
+    /// Signals active staging loops to exit, drains every concurrent reader via the exclusive
+    /// write lock so no concurrent read can re-fault pages past `MADV_DONTNEED`, marks this handle
+    /// reclaimed, and releases mapped PTEs (`MADV_DONTNEED`) + clean page cache
+    /// (`POSIX_FADV_DONTNEED`) on Linux 64-bit.
     pub(crate) fn reclaim_under_pressure(&self) -> u64 {
-        let was_reclaimed = self.reclaimed.swap(true, Ordering::AcqRel);
-        if was_reclaimed {
+        self.reclaimed_fast.store(true, Ordering::Release);
+        let mut reclaimed = self.reclaim_lock.write().unwrap_or_else(|e| e.into_inner());
+        if *reclaimed {
             return 0;
         }
+        *reclaimed = true;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         for shard in &self.shards {
             if let Ok(len) = usize::try_from(shard.len()) {
@@ -879,12 +992,24 @@ mod tests {
             evaluate_host_backing_admission(&low_host, 4 * GIB, false),
             HostBackingAdmission::FallbackCold("host_spare_below_margin")
         );
+        // Uncapped host spare must cover `total_bytes + HOST_MARGIN_BYTES` (not merely `total_bytes`).
+        let tight_host = sample_facts(64, 24, None);
+        assert_eq!(
+            evaluate_host_backing_admission(&tight_host, 15 * GIB, false),
+            HostBackingAdmission::FallbackCold("host_spare_insufficient_for_backing")
+        );
         let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 50331648 kB\n";
         let refusal = EngError::MemoryPlan("simulated bare cgroup".into());
         let bare = HostFacts::bare("test", "weights", &refusal, meminfo).expect("bare");
         assert_eq!(
             evaluate_host_backing_admission(&bare, 4 * GIB, false),
             HostBackingAdmission::FallbackCold("unverified_cgroup_provenance")
+        );
+        // Provenance::Unified must always be refused even if `integrated_device` is false.
+        let unified = HostFacts::from_unified(64 * GIB);
+        assert_eq!(
+            evaluate_host_backing_admission(&unified, 4 * GIB, false),
+            HostBackingAdmission::FallbackCold("integrated_unified_memory_uses_cold_stream")
         );
     }
 
@@ -937,26 +1062,34 @@ mod tests {
                     MappedFile::open(&shard_a, payload_a.len() as u64).expect("map a"),
                     MappedFile::open(&shard_b, payload_b.len() as u64).expect("map b"),
                 ];
+                let mapped_id = LogicalBackingId::from_mapped_shards(
+                    &mapped,
+                    LogicalRegionKind::WholeCheckpoint,
+                )
+                .expect("mapped id");
+                assert_eq!(mapped_id, id1);
                 Arc::new(SharedHostWeightBacking {
-                    logical_id: id1,
+                    logical_id: mapped_id,
                     class: HostBackingClass::ReclaimableFileBacked,
                     shards: mapped,
                     total_bytes: (payload_a.len() + payload_b.len()) as u64,
-                    active_readers: AtomicUsize::new(0),
-                    reclaimed: AtomicBool::new(false),
+                    reclaim_lock: RwLock::new(false),
+                    reclaimed_fast: AtomicBool::new(false),
+                    fully_promoted: AtomicBool::new(false),
                     regions_staged: AtomicUsize::new(0),
                     bytes_served: AtomicU64::new(0),
                 })
             }
         };
 
+        assert_eq!(backing.logical_id(), id1);
         assert_eq!(backing.class(), HostBackingClass::ReclaimableFileBacked);
         assert_eq!(
             backing.total_bytes(),
             (payload_a.len() + payload_b.len()) as u64
         );
 
-        // Concurrent lock-free readers across 4 threads.
+        // Concurrent readers across 4 threads.
         std::thread::scope(|scope| {
             for t in 0..4usize {
                 let b = Arc::clone(&backing);
@@ -974,14 +1107,14 @@ mod tests {
                 });
             }
         });
-        assert_eq!(backing.active_readers(), 0);
         assert!(backing.bytes_served() >= (4 * (payload_a.len() + 16 * 1024)) as u64);
 
-        // Independent weight-region staging (pressure abort + clean completion).
+        // Independent weight-region staging: aborted stage does NOT increment `regions_staged`,
+        // while clean completion (including unaligned tail-page ranges) does.
         let region = WeightRegionExtent::new(
             0,
-            16 * 1024,
-            64 * 1024,
+            16 * 1024 + 90,
+            64 * 1024 + 20,
             LogicalRegionKind::ExpertBlock {
                 layer: 0,
                 expert: 4,
@@ -993,18 +1126,33 @@ mod tests {
             .expect("stage abort");
         assert!(aborted.aborted_pressure);
         assert!(!aborted.canceled);
-        assert!(aborted.bytes_touched > 0 && aborted.bytes_touched < 64 * 1024);
+        assert!(aborted.bytes_touched > 0 && aborted.bytes_touched < region.len);
+        assert_eq!(backing.regions_staged(), 0);
 
         let completed = backing
             .stage_region_with_pressure_check(region, &cancel, 8 * 1024, 16 * 1024, |_| true)
             .expect("stage complete");
         assert!(!completed.aborted_pressure);
         assert!(!completed.canceled);
-        assert_eq!(completed.bytes_touched, 64 * 1024);
-        assert!(backing.regions_staged() >= 2);
+        assert_eq!(completed.bytes_touched, region.len);
+        assert_eq!(backing.regions_staged(), 1);
 
-        // Pressure reclamation transitions readers cleanly to cold-storage fallback.
-        let freed = backing.reclaim_under_pressure();
+        // Pressure reclamation waits for active readers to finish before unmapping/evicting.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let active_guard = backing.acquire_reader().expect("active reader");
+        let b_reclaim = Arc::clone(&backing);
+        let reclaim_thread = std::thread::spawn(move || {
+            let _ = tx.send(());
+            b_reclaim.reclaim_under_pressure()
+        });
+        rx.recv().expect("reclaim started");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(
+            !reclaim_thread.is_finished(),
+            "reclaim must wait for active BackingReaderGuard to drop"
+        );
+        drop(active_guard);
+        let freed = reclaim_thread.join().expect("reclaim join");
         assert_eq!(freed, (payload_a.len() + payload_b.len()) as u64);
         assert!(backing.is_reclaimed());
         assert_eq!(backing.reclaim_under_pressure(), 0);
@@ -1024,7 +1172,7 @@ mod tests {
         let shard = dir.path().join("model.gguf");
         std::fs::write(&shard, vec![0x5Au8; 8192]).expect("write");
         let res = crate::storage_guard::seam::with_nfs_at(dir.path(), || {
-            SharedHostWeightBacking::open_admitted(&[shard.clone()], &[8192], false)
+            SharedHostWeightBacking::open_admitted(std::slice::from_ref(&shard), &[8192], false)
                 .expect("result")
         });
         assert_eq!(res.unwrap_err(), "non_local_storage");

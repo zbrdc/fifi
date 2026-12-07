@@ -139,6 +139,11 @@ impl MappedFile {
         })
     }
 
+    /// The modification timestamp validated when this handle was opened.
+    pub(crate) fn mtime(&self) -> SystemTime {
+        self.mtime
+    }
+
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn drop_cache(&self, bytes: std::ops::Range<usize>) -> Result<(), crate::EngError> {
         crate::weights::page_cache::drop_file_range(

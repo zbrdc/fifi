@@ -3506,6 +3506,8 @@ fn plan_of<'a>(
         tiled_overrides: Vec::new(),
         fused: Vec::new(),
         gated: Vec::new(),
+        host_backing_class: "cold_storage_fallback",
+        host_backing_fallback: Some("test_plan"),
     }
 }
 

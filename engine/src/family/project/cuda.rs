@@ -1745,10 +1745,38 @@ fn load_inner(
     }
     admit(knobs, total, options.reserve)?;
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
-    let (host_backing_class, host_backing_fallback) = if drop_file.is_some() {
-        ("cold_storage_fallback", Some("drop_page_cache_active"))
-    } else {
-        weights.maybe_attach_host_backing(knobs.integrated)
+    struct DetachHostBackingOnDrop<'a> {
+        weights: &'a GgufWeights,
+        attached_here: bool,
+    }
+    impl Drop for DetachHostBackingOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.attached_here {
+                // Unmap this worker's transient MAP_SHARED VMA without dropping OS page cache
+                // so post-load `VmRSS` / `host_store_budget` is never inflated by weight pages.
+                self.weights.detach_host_backing(false);
+            }
+        }
+    }
+    let (host_backing_class, host_backing_fallback, attached_here) =
+        if !crate::weights::host_backing::host_weight_backing_enabled() {
+            if drop_file.is_some() {
+                weights.detach_host_backing(true);
+            }
+            ("cold_storage_fallback", Some("switch_disabled"), false)
+        } else if drop_file.is_some() {
+            weights.detach_host_backing(true);
+            (
+                "cold_storage_fallback",
+                Some("drop_page_cache_active"),
+                false,
+            )
+        } else {
+            weights.maybe_attach_host_backing(knobs.integrated)
+        };
+    let _detach_guard = DetachHostBackingOnDrop {
+        weights,
+        attached_here,
     };
     transfer(
         knobs,

@@ -353,12 +353,21 @@ pub(crate) fn is_integrated_uma_host() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        std::fs::read("/proc/device-tree/compatible")
-            .ok()
-            .is_some_and(|bytes| {
+        if Path::new("/etc/nv_tegra_release").exists() {
+            return true;
+        }
+        for dt_path in [
+            "/proc/device-tree/compatible",
+            "/sys/firmware/devicetree/base/compatible",
+        ] {
+            if let Ok(bytes) = std::fs::read(dt_path) {
                 let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                text.contains("tegra") || text.contains("jetson")
-            })
+                if text.contains("tegra") || text.contains("jetson") {
+                    return true;
+                }
+            }
+        }
+        false
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

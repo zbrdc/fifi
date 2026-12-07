@@ -1,7 +1,10 @@
 //! Per-tensor reader for a GGUF checkpoint of one file or one split set.
 //!
 //! `GgufWeights` is portable: it parses the header once, checks every tensor's
-//! type up front, and then reads tensors on request. It never maps the file.
+//! type up front, and then reads tensors on request. By default it uses positioned
+//! file reads without mapping the file; when opt-in shared immutable host-weight
+//! backing is admitted, reads copy through a reclaimable read-only `MAP_SHARED`
+//! backing and fall back cleanly to positioned reads under pressure.
 //! `read_tensor` reads one tensor at a time into a transient owned buffer, so
 //! its peak host memory is the largest tensor, not the file. Device upload
 //! belongs to the CUDA adapter, not to this module.
@@ -21,7 +24,11 @@ use std::{
     io::{BufReader, ErrorKind},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
 };
 
 use super::gguf::{GgufHeader, GgufTensor, GgufType};
@@ -57,10 +64,14 @@ pub(crate) struct GgufWeights {
     paths: Vec<PathBuf>,
     /// The length of each file when it was opened.
     file_lens: Vec<u64>,
+    /// The modification timestamp of each file when it was opened.
+    file_mtimes: Vec<SystemTime>,
     header: GgufHeader,
     /// The tensors a family's inventory names as dense projections (see [`Self::mark_dense`]).
     #[cfg(feature = "native-cuda")]
     dense: std::collections::HashSet<String>,
+    /// Fast lock-free indicator so default-off positioned reads avoid touching `host_backing`.
+    has_backing: AtomicBool,
     /// Optional admitted read-only shared host-weight backing over the open shard files.
     host_backing: Mutex<Option<Arc<SharedHostWeightBacking>>>,
 }
@@ -146,7 +157,7 @@ impl GgufWeights {
         header_sha256: Option<&str>,
         check_types: bool,
     ) -> Result<Self, EngError> {
-        let (first_file, first_len, first) = open_one(path, limits)?;
+        let (first_file, first_len, first_mtime, first) = open_one(path, limits)?;
         let Some(split) = first.split().filter(|split| split.count > 1) else {
             if let Some(expected) = header_sha256 {
                 first.check_header_sha256(expected)?;
@@ -156,9 +167,11 @@ impl GgufWeights {
                 files: vec![first_file],
                 paths: vec![path.to_path_buf()],
                 file_lens: vec![first_len],
+                file_mtimes: vec![first_mtime],
                 header: first,
                 #[cfg(feature = "native-cuda")]
                 dense: Default::default(),
+                has_backing: AtomicBool::new(false),
                 host_backing: Mutex::new(None),
             });
         };
@@ -184,7 +197,7 @@ impl GgufWeights {
         }
         let mut opened = Vec::new();
         let mut paths = Vec::new();
-        let mut handed = Some((first_file, first_len, first));
+        let mut handed = Some((first_file, first_len, first_mtime, first));
         for number in 1..=name.count {
             let shard_path = name.sibling(path, number);
             if number == name.number
@@ -214,8 +227,9 @@ impl GgufWeights {
         }
         let mut files = Vec::new();
         let mut file_lens = Vec::new();
+        let mut file_mtimes = Vec::new();
         let mut headers = Vec::new();
-        for ((file, len, header), shard_path) in opened.into_iter().zip(&paths) {
+        for ((file, len, mtime, header), shard_path) in opened.into_iter().zip(&paths) {
             let shard = headers.len();
             if header
                 .split()
@@ -231,6 +245,7 @@ impl GgufWeights {
             }
             files.push(file);
             file_lens.push(len);
+            file_mtimes.push(mtime);
             headers.push(header);
         }
         let header = GgufHeader::merge_split(headers)?;
@@ -242,9 +257,11 @@ impl GgufWeights {
             files,
             paths,
             file_lens,
+            file_mtimes,
             header,
             #[cfg(feature = "native-cuda")]
             dense: Default::default(),
+            has_backing: AtomicBool::new(false),
             host_backing: Mutex::new(None),
         })
     }
@@ -252,26 +269,48 @@ impl GgufWeights {
     /// Attaches an admitted [`SharedHostWeightBacking`] handle directly to this checkpoint reader.
     #[cfg(test)]
     pub(crate) fn attach_host_backing(&self, backing: Arc<SharedHostWeightBacking>) {
-        *self.host_backing.lock().unwrap_or_else(|e| e.into_inner()) = Some(backing);
+        let mut guard = self.host_backing.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(backing);
+        self.has_backing.store(true, Ordering::Release);
     }
 
-    /// Reclaims any attached shared host-weight backing and reverts subsequent reads to positioned
-    /// file I/O (`pread`).
+    /// Detaches any attached shared host-weight backing and reverts subsequent reads to positioned
+    /// file I/O (`pread`). When `drop_page_cache` is true, also releases clean OS page cache via
+    /// [`SharedHostWeightBacking::reclaim_under_pressure`]; when false, drops only this process's
+    /// VMA so OS page cache stays warm while `VmRSS` drops back to baseline.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "called by the CUDA borrowed loader RAII guard and unit tests"
+        )
+    )]
+    pub(crate) fn detach_host_backing(&self, drop_page_cache: bool) -> u64 {
+        let taken = {
+            let mut guard = self.host_backing.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_backing.store(false, Ordering::Release);
+            guard.take()
+        };
+        match taken {
+            Some(backing) if drop_page_cache => backing.reclaim_under_pressure(),
+            Some(backing) => backing.total_bytes(),
+            None => 0,
+        }
+    }
+
+    /// Reclaims any attached shared host-weight backing (including OS page cache) and reverts
+    /// subsequent reads to positioned file I/O (`pread`).
     #[cfg(test)]
     pub(crate) fn reclaim_host_backing(&self) -> u64 {
-        let taken = self
-            .host_backing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        taken.map_or(0, |backing| backing.reclaim_under_pressure())
+        self.detach_host_backing(true)
     }
 
     /// Transactionally admits and attaches read-only shared host-weight backing when
     /// `FIFI_HOST_WEIGHT_BACKING` is enabled and the host/device topology admits it.
     ///
-    /// Returns `(backing_class, fallback_reason)` for loader telemetry; never fails loading on
-    /// refusal, falling back cleanly to positioned file reads (`pread`).
+    /// Returns `(backing_class, fallback_reason, attached_here)` for loader telemetry and
+    /// transient VMA cleanup; never fails loading on refusal, falling back cleanly to positioned
+    /// file reads (`pread`).
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -282,11 +321,12 @@ impl GgufWeights {
     pub(crate) fn maybe_attach_host_backing(
         &self,
         integrated_device: bool,
-    ) -> (&'static str, Option<&'static str>) {
+    ) -> (&'static str, Option<&'static str>, bool) {
         if !host_weight_backing_enabled() {
             return (
                 HostBackingClass::ColdStorageFallback.as_str(),
                 Some("switch_disabled"),
+                false,
             );
         }
         {
@@ -294,29 +334,40 @@ impl GgufWeights {
             if let Some(existing) = guard.as_ref()
                 && !existing.is_reclaimed()
             {
-                return (existing.class().as_str(), None);
+                return (existing.class().as_str(), None, false);
             }
         }
         match SharedHostWeightBacking::from_open_shards(
             &self.files,
             &self.paths,
             &self.file_lens,
+            &self.file_mtimes,
             integrated_device,
         ) {
             Ok(Ok(backing)) => {
                 let class = backing.class().as_str();
-                *self.host_backing.lock().unwrap_or_else(|e| e.into_inner()) = Some(backing);
-                (class, None)
+                let mut guard = self.host_backing.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(backing);
+                self.has_backing.store(true, Ordering::Release);
+                (class, None, true)
             }
-            Ok(Err(reason)) => (HostBackingClass::ColdStorageFallback.as_str(), Some(reason)),
+            Ok(Err(reason)) => (
+                HostBackingClass::ColdStorageFallback.as_str(),
+                Some(reason),
+                false,
+            ),
             Err(_) => (
                 HostBackingClass::ColdStorageFallback.as_str(),
                 Some("map_open_failed"),
+                false,
             ),
         }
     }
 
     fn current_host_backing(&self) -> Option<Arc<SharedHostWeightBacking>> {
+        if !self.has_backing.load(Ordering::Acquire) {
+            return None;
+        }
         self.host_backing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -744,6 +795,13 @@ impl GgufWeights {
                 )));
             }
         }
+        let mut pre_checked: Vec<usize> = Vec::new();
+        for (shard, _, _) in reads.iter() {
+            if !pre_checked.contains(shard) {
+                self.check_len(*shard)?;
+                pre_checked.push(*shard);
+            }
+        }
         let backing = self.current_host_backing();
         for (shard, offset, buf) in reads.iter_mut() {
             if let Some(ref shared) = backing
@@ -806,16 +864,21 @@ impl GgufWeights {
 }
 
 /// Opens one file through the local-storage guard and parses its header.
-fn open_one(path: &Path, limits: GgufLimits) -> Result<(File, u64, GgufHeader), EngError> {
+fn open_one(
+    path: &Path,
+    limits: GgufLimits,
+) -> Result<(File, u64, SystemTime, GgufHeader), EngError> {
     crate::storage_guard::require_local(path, "model weights")?;
     let file = File::open(path).map_err(|e| io_error(path, &e))?;
-    let file_len = current_len(&file)?;
+    let meta = file.metadata().map_err(|e| io_error(path, &e))?;
+    let file_len = meta.len();
+    let file_mtime = meta.modified().map_err(|e| io_error(path, &e))?;
     let header = GgufHeader::parse(
         &mut BufReader::new(&file),
         file_len,
         limits.max_header_bytes,
     )?;
-    Ok((file, file_len, header))
+    Ok((file, file_len, file_mtime, header))
 }
 
 fn check_tensors(
@@ -1812,6 +1875,7 @@ mod tests {
             &weights.files,
             &weights.paths,
             &weights.file_lens,
+            &weights.file_mtimes,
             false,
         )
         .expect("from_open_shards");
@@ -1821,7 +1885,7 @@ mod tests {
                 // Provenance::Bare / non-Linux fallback check: switch-disabled path still works.
                 assert_eq!(
                     weights.maybe_attach_host_backing(true),
-                    ("cold_storage_fallback", Some("switch_disabled"))
+                    ("cold_storage_fallback", Some("switch_disabled"), false)
                 );
                 return;
             }
@@ -1922,6 +1986,7 @@ mod tests {
             &weights.files,
             &weights.paths,
             &weights.file_lens,
+            &weights.file_mtimes,
             false,
         ) {
             weights.attach_host_backing(Arc::clone(&backing));
