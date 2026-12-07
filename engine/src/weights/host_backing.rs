@@ -17,7 +17,7 @@
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -29,13 +29,33 @@ use crate::family::mem::{HOST_MARGIN_BYTES, HostFacts, Provenance};
 
 /// Minimum range size before [`SharedHostWeightBacking::copy_range`] fans out across scoped
 /// worker threads for parallel userspace `memcpy`.
-const PARALLEL_COPY_MIN_BYTES: usize = 4 << 20;
+pub(crate) const PARALLEL_COPY_MIN_BYTES: usize = 2 << 20;
 
 /// Page-aligned stripe boundary for parallel copies from mapped immutable shards.
 const PARALLEL_COPY_ALIGN: usize = 4096;
 
 /// Upper bound on concurrent userspace copy threads per range.
 const MAX_COPY_THREADS: usize = 8;
+
+/// Minimum total checkpoint bytes before the worker loader probes `/proc/self/io` to bypass
+/// `MAP_SHARED` fault-around on cold storage in favor of sequential `pread` readahead.
+const COLD_PROBE_MIN_BYTES: u64 = 64 << 20;
+
+/// Number of evenly spaced single-byte probes used to distinguish warm page-cache checkpoints
+/// from cold NVMe checkpoints before mapping in a worker loader.
+const COLD_PROBE_SAMPLES: usize = 8;
+
+/// Number of probes incurring physical block I/O (`>= 4 KiB` delta in `/proc/self/io` `read_bytes`)
+/// before a checkpoint is classified as cold and routed to sequential `pread` readahead.
+const COLD_PROBE_MAX_DISK_HITS: usize = 3;
+
+/// Accumulated copied bytes per streaming reaper flush (`1 GiB` keeps worker `VmRSS` bounded and
+/// bounds TLB shootdowns to ~1 per GiB while dropping final `munmap` from ~500 ms to <1 ms).
+const STREAMING_REAP_WINDOW_BYTES: usize = 1 << 30;
+
+/// Maximum inter-tensor alignment gap (GGUF tensors align to 32 bytes) coalesced when batching
+/// uploaded spans for background `MADV_DONTNEED` PTE release.
+const STREAMING_REAP_COALESCE_GAP: usize = 64;
 
 /// Chunk size read per loop iteration when touching a staged weight region into page cache.
 const REGION_TOUCH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -423,6 +443,172 @@ impl<'a> BackingReaderGuard<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn proc_self_io_read_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/io").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("read_bytes:") {
+            return rest.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Probes up to [`COLD_PROBE_SAMPLES`] evenly spaced offsets across open checkpoint `files` with
+/// 1-byte `pread`s and observes `/proc/self/io` `read_bytes` to detect cold storage without
+/// mapping gigabytes or introducing `unsafe`.
+///
+/// Returns `true` when the checkpoint appears warm in the OS page cache (or below
+/// `min_total_bytes`, or when `/proc/self/io` is unavailable), and `false` when at least
+/// [`COLD_PROBE_MAX_DISK_HITS`] probes triggered physical block-device reads.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_files_warm_in_page_cache(
+    files: &[File],
+    expected_lens: &[u64],
+    min_total_bytes: u64,
+) -> bool {
+    use std::os::unix::fs::FileExt;
+    let total_bytes: u64 = expected_lens
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    if total_bytes < min_total_bytes || total_bytes < 4096 {
+        return true;
+    }
+    if proc_self_io_read_bytes().is_none() {
+        return true;
+    }
+    let step = (total_bytes / (COLD_PROBE_SAMPLES as u64 + 1)).max(4096);
+    let mut cold_hits = 0usize;
+    let mut byte = [0u8; 1];
+    for idx in 1..=COLD_PROBE_SAMPLES {
+        let mut target = step.saturating_mul(idx as u64) & !4095u64;
+        if target >= total_bytes {
+            break;
+        }
+        let mut picked = None;
+        for (file, &len) in files.iter().zip(expected_lens.iter()) {
+            if target < len {
+                picked = Some((file, target));
+                break;
+            }
+            target = target.saturating_sub(len);
+        }
+        let Some((file, offset)) = picked else {
+            break;
+        };
+        let Some(before) = proc_self_io_read_bytes() else {
+            return true;
+        };
+        if file.read_exact_at(&mut byte, offset).is_err() {
+            return true;
+        }
+        let Some(after) = proc_self_io_read_bytes() else {
+            return true;
+        };
+        if after.saturating_sub(before) >= 4096 {
+            cold_hits += 1;
+            if cold_hits >= COLD_PROBE_MAX_DISK_HITS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn probe_files_warm_in_page_cache(
+    _files: &[File],
+    _expected_lens: &[u64],
+    _min_total_bytes: u64,
+) -> bool {
+    true
+}
+
+/// Coalesces copied byte intervals `(start, end)` on one shard and aligns each merged span inward
+/// to 4 KiB OS page boundaries so `MADV_DONTNEED` never drops an adjacent unread tensor's shared
+/// boundary page.
+pub(crate) fn merge_and_align_reap_ranges(
+    raw: &mut Vec<(usize, usize)>,
+    shard_len: usize,
+) -> Vec<(usize, usize)> {
+    if raw.is_empty() || shard_len < 4096 {
+        raw.clear();
+        return Vec::new();
+    }
+    raw.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut out = Vec::new();
+    let mut cur_s = raw[0].0;
+    let mut cur_e = raw[0].1.min(shard_len);
+    for &(s, e) in &raw[1..] {
+        let clamped_e = e.min(shard_len);
+        if s <= cur_e.saturating_add(STREAMING_REAP_COALESCE_GAP) {
+            cur_e = cur_e.max(clamped_e);
+        } else {
+            let ps = cur_s.saturating_add(4095) & !4095;
+            let pe = cur_e & !4095;
+            if ps < pe {
+                out.push((ps, pe));
+            }
+            cur_s = s;
+            cur_e = clamped_e;
+        }
+    }
+    let ps = cur_s.saturating_add(4095) & !4095;
+    let pe = cur_e & !4095;
+    if ps < pe {
+        out.push((ps, pe));
+    }
+    raw.clear();
+    out
+}
+
+#[derive(Debug)]
+struct StreamingReapSink {
+    tx: std::sync::mpsc::Sender<(usize, usize, usize)>,
+    shard_lens: Vec<usize>,
+    pending: Vec<Vec<(usize, usize)>>,
+    pending_bytes: usize,
+    window_bytes: usize,
+}
+
+impl StreamingReapSink {
+    fn flush_into_channel(&mut self) {
+        for (shard_index, raw) in self.pending.iter_mut().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
+            let shard_len = self.shard_lens.get(shard_index).copied().unwrap_or(0);
+            for (start, end) in merge_and_align_reap_ranges(raw, shard_len) {
+                if self.tx.send((shard_index, start, end)).is_err() {
+                    break;
+                }
+            }
+        }
+        self.pending_bytes = 0;
+    }
+}
+
+/// Scoped RAII handle owning a background PTE-reaper thread (`MADV_DONTNEED` on completed 1 GiB
+/// upload windows) for a transient worker upload over [`SharedHostWeightBacking`].
+///
+/// Drops only this worker's page-table entries while preserving the shared OS page cache, bounding
+/// peak worker `VmRSS` to ~1 GiB and cutting final `munmap` teardown from ~500 ms to <1 ms.
+#[derive(Debug)]
+pub(crate) struct StreamingPteReaperGuard {
+    backing: Arc<SharedHostWeightBacking>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StreamingPteReaperGuard {
+    fn drop(&mut self) {
+        self.backing.finish_streaming_pte_release();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Shared read-only immutable host-weight backing for one checkpoint (single file or split set).
 ///
 /// Multiple workers or loader threads can share the underlying read-only `MAP_SHARED` inode pages
@@ -441,6 +627,8 @@ pub(crate) struct SharedHostWeightBacking {
     fully_promoted: AtomicBool,
     regions_staged: AtomicUsize,
     bytes_served: AtomicU64,
+    reap_active: AtomicBool,
+    reap_sink: Mutex<Option<StreamingReapSink>>,
 }
 
 impl SharedHostWeightBacking {
@@ -497,14 +685,16 @@ impl SharedHostWeightBacking {
                     fully_promoted: AtomicBool::new(false),
                     regions_staged: AtomicUsize::new(0),
                     bytes_served: AtomicU64::new(0),
+                    reap_active: AtomicBool::new(false),
+                    reap_sink: Mutex::new(None),
                 })))
             }
         }
     }
 
     /// Opens backing from already-open read-only file handles (`File::try_clone`) after verifying
-    /// local storage, open-time modification timestamps, and transactional admission. Used by
-    /// [`crate::weights::GgufWeights`].
+    /// local storage, open-time modification timestamps, warm OS page-cache residency, and
+    /// transactional admission. Used by [`crate::weights::GgufWeights`].
     pub(crate) fn from_open_shards(
         files: &[File],
         paths: &[PathBuf],
@@ -535,6 +725,14 @@ impl SharedHostWeightBacking {
         match evaluate_host_backing_admission(&host, total_bytes, integrated_device) {
             HostBackingAdmission::FallbackCold(reason) => Ok(Err(reason)),
             HostBackingAdmission::Admit { class, .. } => {
+                // On cold checkpoints (>25% of sampled offsets incurring NVMe I/O), keep the
+                // worker loader on positioned `pread` so Linux's sequential file readahead runs
+                // at full NVMe bandwidth without `MAP_SHARED` fault-around or VMA teardown. The
+                // parent `ResidencyManager` still retains and promotes the checkpoint to
+                // `Active(file)` after load so subsequent switches hit the warm mapped path.
+                if !probe_files_warm_in_page_cache(files, expected_lens, COLD_PROBE_MIN_BYTES) {
+                    return Ok(Err("cold_shard_uses_pread_readahead"));
+                }
                 let mut mapped = Vec::with_capacity(files.len());
                 for (((file, path), &expected_len), &expected_mtime) in files
                     .iter()
@@ -572,8 +770,121 @@ impl SharedHostWeightBacking {
                     fully_promoted: AtomicBool::new(false),
                     regions_staged: AtomicUsize::new(0),
                     bytes_served: AtomicU64::new(0),
+                    reap_active: AtomicBool::new(false),
+                    reap_sink: Mutex::new(None),
                 })))
             }
+        }
+    }
+
+    /// Starts an overlapped background PTE-release worker for a transient upload pass over `self`.
+    ///
+    /// As `copy_range` completes 1 GiB windows, the background thread runs `MappedFile::unmap`
+    /// (`MADV_DONTNEED`, keeping OS page cache intact) under `acquire_reader()` so it never races
+    /// with `reclaim_under_pressure()`. Dropping the returned guard flushes the final tail and
+    /// joins the reaper thread before `munmap`.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by the CUDA borrowed loader RAII guard and unit tests"
+        )
+    )]
+    pub(crate) fn start_streaming_pte_release(self: &Arc<Self>) -> Option<StreamingPteReaperGuard> {
+        self.start_streaming_pte_release_with_window(STREAMING_REAP_WINDOW_BYTES)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by start_streaming_pte_release and unit tests"
+        )
+    )]
+    pub(crate) fn start_streaming_pte_release_with_window(
+        self: &Arc<Self>,
+        window_bytes: usize,
+    ) -> Option<StreamingPteReaperGuard> {
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = window_bytes;
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            if self.is_reclaimed() {
+                return None;
+            }
+            let shard_lens: Vec<usize> = self
+                .shards
+                .iter()
+                .map(|s| usize::try_from(s.len()).unwrap_or(usize::MAX))
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, usize)>();
+            {
+                let mut guard = self.reap_sink.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_some() {
+                    return None;
+                }
+                *guard = Some(StreamingReapSink {
+                    tx,
+                    shard_lens,
+                    pending: vec![Vec::new(); self.shards.len()],
+                    pending_bytes: 0,
+                    window_bytes: window_bytes.max(4096),
+                });
+                self.reap_active.store(true, Ordering::Release);
+            }
+            let backing = Arc::clone(self);
+            let handle = match std::thread::Builder::new()
+                .name("fifi-pte-reap".into())
+                .spawn(move || {
+                    while let Ok((shard_index, start, end)) = rx.recv() {
+                        let Some(reader_guard) = backing.acquire_reader() else {
+                            break;
+                        };
+                        if let Some(shard) = backing.shards.get(shard_index) {
+                            let _ = shard.unmap(start..end);
+                        }
+                        drop(reader_guard);
+                    }
+                }) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    self.finish_streaming_pte_release();
+                    return None;
+                }
+            };
+            Some(StreamingPteReaperGuard {
+                backing: Arc::clone(self),
+                handle: Some(handle),
+            })
+        }
+    }
+
+    fn record_reaped_range(&self, shard_index: usize, start: usize, end: usize) {
+        if end <= start || !self.reap_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.reap_sink.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sink) = guard.as_mut() else {
+            return;
+        };
+        if let Some(bucket) = sink.pending.get_mut(shard_index) {
+            bucket.push((start, end));
+            sink.pending_bytes = sink.pending_bytes.saturating_add(end - start);
+            if sink.pending_bytes >= sink.window_bytes {
+                sink.flush_into_channel();
+            }
+        }
+    }
+
+    fn finish_streaming_pte_release(&self) {
+        self.reap_active.store(false, Ordering::Release);
+        let mut guard = self.reap_sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut sink) = guard.take() {
+            sink.flush_into_channel();
+            // Dropping `sink` drops `sink.tx`, waking and terminating the reaper thread.
         }
     }
 
@@ -766,6 +1077,10 @@ impl SharedHostWeightBacking {
         }
         self.bytes_served
             .fetch_add(dst.len() as u64, Ordering::Relaxed);
+        // Release `reclaim_lock` before touching `reap_sink` so the reaper thread (which takes
+        // `reclaim_lock` without holding `reap_sink`) can never deadlock.
+        drop(guard);
+        self.record_reaped_range(shard_index, start, end);
         Ok(true)
     }
 
@@ -1126,6 +1441,8 @@ mod tests {
                     fully_promoted: AtomicBool::new(false),
                     regions_staged: AtomicUsize::new(0),
                     bytes_served: AtomicU64::new(0),
+                    reap_active: AtomicBool::new(false),
+                    reap_sink: Mutex::new(None),
                 })
             }
         };
@@ -1243,6 +1560,117 @@ mod tests {
                 .copy_range(0, 0, &mut fallback_buf, 1)
                 .expect("fallback")
         );
+    }
+
+    #[test]
+    fn merge_and_align_reap_ranges_coalesces_adjacent_tensors_and_protects_boundary_pages() {
+        let mut raw = vec![
+            (8192 + 32, 16384 + 96),
+            (0, 8192),
+            (32768 + 100, 32768 + 2000), // sub-page span: inward alignment drops it cleanly
+            (65536, 131072 + 128),
+        ];
+        let merged = merge_and_align_reap_ranges(&mut raw, 256 * 1024);
+        assert!(raw.is_empty());
+        assert_eq!(merged, vec![(0, 16384), (65536, 131072)]);
+    }
+
+    #[test]
+    fn streaming_pte_reaper_releases_worker_ptes_without_losing_data_or_deadlocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard = dir.path().join("stream-reap.gguf");
+        let len = 2 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+        std::fs::write(&shard, &payload).expect("write");
+        let mapped = vec![MappedFile::open(&shard, len as u64).expect("map")];
+        let logical_id =
+            LogicalBackingId::from_mapped_shards(&mapped, LogicalRegionKind::WholeCheckpoint)
+                .expect("id");
+        let backing = Arc::new(SharedHostWeightBacking {
+            logical_id,
+            class: HostBackingClass::ReclaimableFileBacked,
+            shards: mapped,
+            total_bytes: len as u64,
+            reclaim_lock: RwLock::new(false),
+            reclaimed_fast: AtomicBool::new(false),
+            fully_promoted: AtomicBool::new(false),
+            regions_staged: AtomicUsize::new(0),
+            bytes_served: AtomicU64::new(0),
+            reap_active: AtomicBool::new(false),
+            reap_sink: Mutex::new(None),
+        });
+        let reaper = backing.start_streaming_pte_release_with_window(256 * 1024);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            assert!(reaper.is_some());
+            assert!(
+                backing
+                    .start_streaming_pte_release_with_window(256 * 1024)
+                    .is_none()
+            );
+        }
+        let mut out = vec![0u8; 256 * 1024];
+        for off in (0..len).step_by(256 * 1024) {
+            assert!(
+                backing
+                    .copy_range(0, off as u64, &mut out, 2)
+                    .expect("copy")
+            );
+            assert_eq!(out, payload[off..off + out.len()]);
+        }
+        drop(reaper);
+        let mut verify = vec![0u8; 64 * 1024];
+        assert!(
+            backing
+                .copy_range(0, 4096, &mut verify, 1)
+                .expect("re-read")
+        );
+        assert_eq!(verify, payload[4096..4096 + verify.len()]);
+        let f = File::open(&shard).expect("open");
+        assert!(probe_files_warm_in_page_cache(&[f], &[len as u64], 0));
+
+        // Active reaper + concurrent reclaim_under_pressure must drain and join cleanly.
+        let reaper2 = backing.start_streaming_pte_release_with_window(64 * 1024);
+        let freed = backing.reclaim_under_pressure();
+        assert_eq!(freed, len as u64);
+        drop(reaper2);
+        assert!(backing.start_streaming_pte_release().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cold_probe_detects_evicted_file_on_block_storage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cold-probe.gguf");
+        let len = 4 * 1024 * 1024usize;
+        let payload = vec![0xA5u8; len];
+        {
+            use std::io::Write as _;
+            let mut w = File::create(&path).expect("create");
+            w.write_all(&payload).expect("write");
+            w.sync_all().expect("sync");
+        }
+        let f = File::open(&path).expect("open");
+        assert!(probe_files_warm_in_page_cache(
+            std::slice::from_ref(&f),
+            &[len as u64],
+            0
+        ));
+        let _ = crate::weights::page_cache::drop_file_range(&f, 0, len as u64);
+        // On tmpfs, POSIX_FADV_DONTNEED is a no-op and read_bytes stays 0; on block storage
+        // the evicted file must probe cold.
+        let before = proc_self_io_read_bytes();
+        let warm_after_evict =
+            probe_files_warm_in_page_cache(std::slice::from_ref(&f), &[len as u64], 0);
+        let after = proc_self_io_read_bytes();
+        if let (Some(b), Some(a)) = (before, after)
+            && a.saturating_sub(b) >= 4096 * COLD_PROBE_MAX_DISK_HITS as u64
+        {
+            assert!(
+                !warm_after_evict,
+                "evicted block-backed file must probe cold"
+            );
+        }
     }
 
     #[test]

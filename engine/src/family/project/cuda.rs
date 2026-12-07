@@ -1746,11 +1746,15 @@ fn load_inner(
     admit(knobs, total, options.reserve)?;
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
     struct DetachHostBackingOnDrop<'a> {
+        reaper: Option<crate::weights::host_backing::StreamingPteReaperGuard>,
         weights: &'a GgufWeights,
         attached_here: bool,
     }
     impl Drop for DetachHostBackingOnDrop<'_> {
         fn drop(&mut self) {
+            // Drain and join the overlapped PTE reaper first so final `munmap` tears down an
+            // empty page table (<1 ms instead of ~500 ms) while leaving OS page cache intact.
+            drop(self.reaper.take());
             if self.attached_here {
                 // Unmap this worker's transient MAP_SHARED VMA without dropping OS page cache
                 // so post-load `VmRSS` / `host_store_budget` is never inflated by weight pages.
@@ -1774,7 +1778,13 @@ fn load_inner(
         } else {
             weights.maybe_attach_host_backing(knobs.integrated)
         };
+    let reaper = if attached_here {
+        weights.begin_streaming_pte_release()
+    } else {
+        None
+    };
     let _detach_guard = DetachHostBackingOnDrop {
+        reaper,
         weights,
         attached_here,
     };

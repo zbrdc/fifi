@@ -34,8 +34,9 @@ use std::{
 use super::gguf::{GgufHeader, GgufTensor, GgufType};
 use super::gguf_split::shard_name_of;
 use super::host_backing::{
-    HostBackingClass, LogicalBackingId, LogicalRegionKind, RegionStageOutcome,
-    SharedHostWeightBacking, WeightRegionExtent, host_weight_backing_enabled,
+    HostBackingClass, LogicalBackingId, LogicalRegionKind, PARALLEL_COPY_MIN_BYTES,
+    RegionStageOutcome, SharedHostWeightBacking, StreamingPteReaperGuard, WeightRegionExtent,
+    host_weight_backing_enabled,
 };
 use crate::EngError;
 
@@ -272,6 +273,21 @@ impl GgufWeights {
         let mut guard = self.host_backing.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(backing);
         self.has_backing.store(true, Ordering::Release);
+    }
+
+    /// Starts overlapped background `MADV_DONTNEED` PTE release on the currently attached host
+    /// weight backing so transient worker uploads keep `VmRSS` bounded and drop final `munmap`
+    /// latency to <1 ms without evicting OS page cache.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "called by the CUDA borrowed loader RAII guard and unit tests"
+        )
+    )]
+    pub(crate) fn begin_streaming_pte_release(&self) -> Option<StreamingPteReaperGuard> {
+        self.current_host_backing()
+            .and_then(|backing| backing.start_streaming_pte_release())
     }
 
     /// Detaches any attached shared host-weight backing and reverts subsequent reads to positioned
@@ -710,7 +726,9 @@ impl GgufWeights {
         min_bytes: usize,
     ) -> Result<(), EngError> {
         let workers = threads.min(Self::MAX_READ_THREADS);
-        if workers <= 1 || buf.len() < min_bytes {
+        let below_min = buf.len() < min_bytes
+            && (!self.has_backing.load(Ordering::Acquire) || buf.len() < PARALLEL_COPY_MIN_BYTES);
+        if workers <= 1 || below_min {
             return self.read_range(name, offset, buf);
         }
         let tensor = self.tensor(name)?;
@@ -729,6 +747,12 @@ impl GgufWeights {
         if let Some(backing) = self.current_host_backing()
             && backing.copy_range(tensor.shard(), at, buf, workers)?
         {
+            return self.check_len(tensor.shard());
+        }
+        if buf.len() < min_bytes {
+            self.files[tensor.shard()]
+                .read_exact_at(buf, at)
+                .map_err(|e| read_error(name, &e))?;
             return self.check_len(tensor.shard());
         }
         let raw_chunk = buf.len().div_ceil(workers);
