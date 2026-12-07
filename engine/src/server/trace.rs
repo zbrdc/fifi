@@ -18,7 +18,8 @@
 //! the count is the bytes on the destination and a failing sink is not retried once per event.
 //! A value that panics while it is formatted ends the trace instead of the thread that emitted
 //! the event: a diagnostic never takes its caller down. The one stop line is the only line
-//! past the bound.
+//! past the bound, and it names why the trace stopped: `bound`, `write_refused` or
+//! `formatter_panic`.
 //!
 //! The switch is read once, when the process starts. With no subscriber installed every
 //! `tracing` callsite is disabled, so the off path costs one atomic load per site.
@@ -28,7 +29,7 @@ use serde_json::{Map, Value, json};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
@@ -287,6 +288,42 @@ pub(crate) fn install_from_env() {
     });
 }
 
+/// Why a trace stopped; the stop line names it, so a reader never has to guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum StopReason {
+    /// The line would have reached the byte bound.
+    Bound = 0,
+    /// The destination refused a line.
+    WriteRefused = 1,
+    /// A value panicked while it was formatted.
+    FormatterPanic = 2,
+}
+
+impl StopReason {
+    /// The name the stop line carries.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bound => "bound",
+            Self::WriteRefused => "write_refused",
+            Self::FormatterPanic => "formatter_panic",
+        }
+    }
+
+    /// What the stop line says.
+    fn message(self) -> &'static str {
+        match self {
+            Self::Bound => "the trace byte bound was reached; no further event is written",
+            Self::WriteRefused => {
+                "the trace destination refused a line; no further event is written"
+            }
+            Self::FormatterPanic => {
+                "a value panicked while it was formatted; no further event is written"
+            }
+        }
+    }
+}
+
 /// What one process has written and whether it has stopped. The formatter asks before it
 /// builds a line, so a stopped trace costs no allocation and no formatting, and it reserves
 /// what it writes in one atomic step, so the bound holds on any destination and however many
@@ -295,6 +332,7 @@ struct Budget {
     written: AtomicU64,
     stopped: AtomicBool,
     announced: AtomicBool,
+    reason: AtomicU8,
     limit: u64,
 }
 
@@ -311,6 +349,7 @@ impl Budget {
             written: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             announced: AtomicBool::new(false),
+            reason: AtomicU8::new(StopReason::Bound as u8),
             limit,
         }
     }
@@ -359,9 +398,29 @@ impl Budget {
             });
     }
 
-    /// Stops the trace.
+    /// Stops the trace at the byte bound.
     fn stop(&self) {
+        self.stop_because(StopReason::Bound);
+    }
+
+    /// Stops the trace and records why; the first reason is the one the stop line names.
+    fn stop_because(&self, reason: StopReason) {
+        let _ = self.reason.compare_exchange(
+            StopReason::Bound as u8,
+            reason as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
         self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Why the trace stopped.
+    fn reason(&self) -> StopReason {
+        match self.reason.load(Ordering::Relaxed) {
+            1 => StopReason::WriteRefused,
+            2 => StopReason::FormatterPanic,
+            _ => StopReason::Bound,
+        }
     }
 
     /// True once, for the one line that says the trace stopped.
@@ -474,8 +533,9 @@ impl Default for JsonLine {
 }
 
 impl JsonLine {
-    /// The one line that says the trace stopped.
+    /// The one line that says the trace stopped, and why.
     fn stop_line(&self) -> String {
+        let reason = self.budget.reason();
         let line = json!({
             "kind": KIND,
             "ts_ms": unix_millis(),
@@ -483,7 +543,8 @@ impl JsonLine {
             "target": "fifi::trace",
             "spans": [],
             "fields": {
-                "message": "the trace byte bound was reached; no further event is written",
+                "message": reason.message(),
+                "reason": reason.as_str(),
                 "bytes": self.budget.written(),
             },
         });
@@ -550,7 +611,7 @@ where
         let text = match built {
             Ok(text) => text,
             Err(_) => {
-                self.budget.stop();
+                self.budget.stop_because(StopReason::FormatterPanic);
                 if self.budget.announce() {
                     let _ = self.write_stop_line(&mut out);
                 }
@@ -568,7 +629,7 @@ where
         // One write per event, newline included: a line is never split across two writes.
         if out.write_str(&text).is_err() {
             self.budget.release(text.len());
-            self.budget.stop();
+            self.budget.stop_because(StopReason::WriteRefused);
             if self.budget.announce() {
                 let _ = self.write_stop_line(&mut out);
             }
@@ -1293,7 +1354,9 @@ mod tests {
                 .is_some_and(|text| text.contains("bound")),
             "{last}"
         );
+        assert_eq!(last["fields"]["reason"], json!("bound"), "{last}");
         assert!(budget.stopped(), "the budget knows the trace stopped");
+        assert_eq!(budget.reason(), StopReason::Bound);
         assert_eq!(
             budget.written() as usize,
             capture.text().len(),
@@ -1420,6 +1483,7 @@ mod tests {
                 stops += 1;
                 let counted = line["fields"]["bytes"].as_u64().expect("the counted bytes");
                 assert!(counted < limit, "{line}");
+                assert_eq!(line["fields"]["reason"], json!("bound"), "{line}");
                 continue;
             }
             let count = line["fields"]["count"].as_u64().expect("a count");
@@ -1503,6 +1567,7 @@ mod tests {
             "a line that was not written is not counted"
         );
         assert!(budget.stopped(), "a failing destination ends the trace");
+        assert_eq!(budget.reason(), StopReason::WriteRefused);
         assert_eq!(
             *attempts.0.lock().unwrap_or_else(PoisonError::into_inner),
             2,
@@ -1565,6 +1630,7 @@ mod tests {
             "every counted byte is a byte on the destination"
         );
         assert!(budget.stopped());
+        assert_eq!(budget.reason(), StopReason::WriteRefused);
     }
 
     /// An allowlisted field whose value panics while it is formatted ends the trace and never
@@ -1597,12 +1663,12 @@ mod tests {
         }));
         assert!(outcome.is_ok(), "the panic does not reach the caller");
         assert!(budget.stopped(), "the trace ended");
+        assert_eq!(budget.reason(), StopReason::FormatterPanic);
         let lines = capture.lines();
         assert_eq!(lines.len(), 1, "the stop line only: {lines:?}");
-        assert!(
-            lines[0]["fields"]["message"]
-                .as_str()
-                .is_some_and(|text| text.contains("bound")),
+        assert_eq!(
+            lines[0]["fields"]["reason"],
+            json!("formatter_panic"),
             "{lines:?}"
         );
         assert_eq!(budget.written() as usize, capture.text().len());
