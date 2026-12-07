@@ -1050,6 +1050,7 @@ fn moe_demand_plan(
                 prefill_chunk_tokens,
                 allow_cold_boot: false,
                 force_restore_all: false,
+                ..Default::default()
             }
         }
         (None, Some((slack, _)))
@@ -1063,6 +1064,7 @@ fn moe_demand_plan(
                 prefill_chunk_tokens,
                 allow_cold_boot: false,
                 force_restore_all: false,
+                ..Default::default()
             }
         }
         _ => return None,

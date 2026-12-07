@@ -4962,6 +4962,7 @@ mod tests {
                 prefill_chunk_tokens: 512,
                 allow_cold_boot: true,
                 force_restore_all: false,
+                ..Default::default()
             },
         );
         assert!(
@@ -5142,6 +5143,7 @@ mod tests {
                 prefill_chunk_tokens: 512,
                 allow_cold_boot: true,
                 force_restore_all: false,
+                ..Default::default()
             },
         );
         assert!(!evict_plan.to_evict.is_empty());

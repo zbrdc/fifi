@@ -1664,6 +1664,7 @@ impl GgufCuda {
             prefill_chunk_tokens: 512,
             allow_cold_boot: false,
             force_restore_all: false,
+            ..Default::default()
         };
         let started = std::time::Instant::now();
         let free_before = self.free_vram_bytes().unwrap_or(0);
@@ -1803,6 +1804,7 @@ impl GgufCuda {
             prefill_chunk_tokens: 512,
             allow_cold_boot: false,
             force_restore_all: false,
+            ..Default::default()
         };
         let started = std::time::Instant::now();
         let free_before = self.free_vram_bytes().unwrap_or(0);

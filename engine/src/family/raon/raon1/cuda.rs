@@ -792,6 +792,7 @@ impl Raon1Device {
                     prefill_chunk_tokens: CHUNK,
                     allow_cold_boot: true,
                     force_restore_all: false,
+                    ..Default::default()
                 };
                 if let Some(plan) = heat
                     .with_epoch_tracker(|tracker| store.plan(tracker, boot_demand))
