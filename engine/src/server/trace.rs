@@ -606,7 +606,7 @@ where
                 "spans": spans,
                 "fields": Value::Object(fields),
             });
-            text
+            format!("{line}\n")
         }));
         let text = match built {
             Ok(text) => text,
@@ -1657,7 +1657,7 @@ mod tests {
             .finish();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tracing::subscriber::with_default(subscriber, || {
-                info!(count = Explodes, "a value that cannot be formatted");
+                info!(count = ?Explodes, "a value that cannot be formatted");
                 info!(count = 1_u64, "after");
             });
         }));
@@ -1690,7 +1690,7 @@ mod tests {
         let formatted = Arc::new(AtomicBool::new(false));
         let capture = capture_with(LevelFilter::INFO, || {
             info!(
-                secret = Loud(formatted.clone()),
+                secret = ?Loud(formatted.clone()),
                 "a field off the allowlist"
             );
         });
