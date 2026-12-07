@@ -358,10 +358,16 @@ pub(in crate::family) mod upload {
             weights.extend(layer_weights(reader, list, layer)?);
         }
         let loaded = CudaWeights::from_exl3(weights)?;
-        let held = loaded.device_bytes() as u64;
+        if loaded.host_mapped_bytes() != 0 {
+            return Err(EngError::MemoryPlan(format!(
+                "Flash-Next trunk unexpectedly placed {} bytes in host-mapped memory",
+                loaded.host_mapped_bytes()
+            )));
+        }
+        let held = loaded.physical_device_bytes() as u64;
         if held != plan_trunk_bytes {
             return Err(EngError::MemoryPlan(format!(
-                "Flash-Next trunk holds {held} device bytes, the plan counted {plan_trunk_bytes}"
+                "Flash-Next trunk holds {held} physical device bytes, the plan counted {plan_trunk_bytes}"
             )));
         }
         Ok(loaded)

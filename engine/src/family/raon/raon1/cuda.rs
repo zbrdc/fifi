@@ -553,11 +553,25 @@ impl Raon1Device {
         let plan = Count::default();
         scratch(&plan, vocab, fixup)?;
         let scratch_bytes = plan.total();
-        let fixed = tensors
-            + mla_factor_bytes
-            + scratch_bytes
-            + state_bytes(&layers)?
-            + DEVICE.raon_headroom;
+        let state_and_margin =
+            mla_factor_bytes + scratch_bytes + state_bytes(&layers)? + DEVICE.raon_headroom;
+        let target_kv = context_limit.unwrap_or(MIN_CONTEXT).max(MIN_CONTEXT) as u64;
+        let (load_names, fixed, routed_bytes, host_expert_bytes) =
+            crate::family::step::expert_store::plan_or_filter_routed_load(
+                "raon1",
+                &ctx,
+                model.weights(),
+                &layers,
+                &name_refs,
+                &dense_refs,
+                &[],
+                evict_cfg.enabled,
+                tensors,
+                state_and_margin,
+                kv_per_position,
+                target_kv,
+                &["FIFI_HOST_EXPERT_BYTES"],
+            )?;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
         let max_context = planned_max_context()?;
         let cells = crate::family::engine_announce::plan_context(
@@ -573,29 +587,6 @@ impl Raon1Device {
             },
         )?;
         announce(cells);
-        let (load_names, routed_bytes) = if evict_cfg.enabled {
-            let mut routed_set = std::collections::HashSet::new();
-            let mut r_bytes = 0u64;
-            for layer in &layers {
-                if let Forward::Routed(r) = &layer.forward {
-                    for s in &r.stacks {
-                        if routed_set.insert(s.as_str())
-                            && let Some(t) = model.weights().header().tensor(s)
-                        {
-                            r_bytes = r_bytes.saturating_add(t.byte_len());
-                        }
-                    }
-                }
-            }
-            let filtered: Vec<&str> = name_refs
-                .iter()
-                .copied()
-                .filter(|n| !routed_set.contains(*n))
-                .collect();
-            (filtered, r_bytes)
-        } else {
-            (name_refs.clone(), 0u64)
-        };
         let reserve = Reserve {
             kv_cache: cells as u64 * kv_per_position,
             work: mla_factor_bytes + scratch_bytes + state_bytes(&layers)? + routed_bytes,
@@ -614,7 +605,7 @@ impl Raon1Device {
                 layout: WeightLayout::Native,
             },
             &[],
-            0,
+            host_expert_bytes,
         )?;
         crate::family::mem::alloc_sampler::sample("raon1_weights");
         let mut expert_store = if evict_cfg.enabled {
@@ -2297,6 +2288,38 @@ mod tests {
             routed_visit_map_and_expert_bytes(&visit_layers(2), EXPERTS, |_| Ok(1)).unwrap();
         assert_eq!(routed, stock_entries.len());
         assert_eq!(map, looped);
+    }
+
+    #[test]
+    fn shared_expert_planner_models_raon1_tight_card_and_uma() {
+        use crate::family::step::expert_placement::{
+            DevicePlacementBudget, HostPlacementBudget, PlacementTopology, RoutedWeightRole,
+            RoutedWeightSummary, plan_routed_host_spill,
+        };
+        const GIB: u64 = 1 << 30;
+        let summary = RoutedWeightSummary::from_entries([
+            (RoutedWeightRole::NonRouted, 4 * GIB),
+            (RoutedWeightRole::RoutedSpillable, 5 * GIB),
+            (RoutedWeightRole::RoutedSpillable, 5 * GIB),
+            (RoutedWeightRole::RoutedSpillable, 5 * GIB),
+        ])
+        .unwrap();
+        let tight = plan_routed_host_spill(
+            "raon1",
+            &summary,
+            DevicePlacementBudget {
+                free_device_bytes: 16 * GIB,
+                device_reserve_bytes: 2 * GIB,
+                outstanding_reservations_bytes: 0,
+                temporary_staging_bytes: 0,
+                topology: PlacementTopology::Discrete,
+            },
+            HostPlacementBudget::with_headroom(32 * GIB, GIB),
+            None,
+        )
+        .unwrap();
+        assert_eq!(tight.planned_host_bytes, 5 * GIB);
+        assert_eq!(tight.resident_device_bytes, 14 * GIB);
     }
 
     #[test]

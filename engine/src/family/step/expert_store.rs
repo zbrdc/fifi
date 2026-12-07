@@ -781,6 +781,429 @@ pub(crate) fn routed_visit_entries(layers: &[Layer]) -> (Vec<Option<usize>>, Vec
     (visit_to_entry, entries)
 }
 
+pub(crate) use super::expert_placement::*;
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn routed_stack_set(model_layers: &[Layer]) -> std::collections::HashSet<&str> {
+    model_layers
+        .iter()
+        .filter_map(|layer| match &layer.forward {
+            Forward::Routed(routed) => Some(routed.stacks.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
+/// Builds a [`RoutedWeightSummary`] using [`project::cuda::planned_native_sizes`] as the single
+/// source of truth for tensor, slice, and dense Q8_0 device byte sizes.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn summarize_routed_weights(
+    gguf: &GgufWeights,
+    model_layers: Option<&[Layer]>,
+    names: &[&str],
+    dense: &[&str],
+    slices: &[(&str, crate::family::project::cuda::SliceSpec)],
+) -> Result<RoutedWeightSummary, EngError> {
+    let routed_stacks = model_layers.map(routed_stack_set);
+    let sized = crate::family::project::cuda::planned_native_sizes(gguf, names, dense, slices)?;
+    RoutedWeightSummary::from_entries(sized.into_iter().map(|(tensor, bytes)| {
+        let name = tensor.name();
+        let is_routed = match &routed_stacks {
+            Some(set) => set.contains(name),
+            None => is_routed_expert_stack_name(name),
+        };
+        let role = if !is_routed {
+            RoutedWeightRole::NonRouted
+        } else if tensor.dims().len() == 3
+            && is_routed_expert_stack_name(name)
+            && tensor.ggml_type().is_tiled_block_quant()
+        {
+            RoutedWeightRole::RoutedSpillable
+        } else {
+            RoutedWeightRole::RoutedNonSpillable
+        };
+        (role, bytes)
+    }))
+}
+
+fn resolve_first_host_override(override_env_vars: &[&str]) -> Result<Option<u64>, EngError> {
+    for &var in override_env_vars {
+        let raw = std::env::var_os(var);
+        if let Some(val) = parse_host_expert_bytes_override(var, raw.as_deref())? {
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+/// Plans host expert spillover for one CUDA context using real device free memory,
+/// integrated/unified-memory topology, runtime reserves, upload DMA staging, and exact
+/// planned tensor/slice sizes.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_device_routed_spill(
+    label: &'static str,
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    model_layers: Option<&[Layer]>,
+    names: &[&str],
+    dense: &[&str],
+    slices: &[(&str, crate::family::project::cuda::SliceSpec)],
+    device_reserve_bytes: u64,
+    override_env_vars: &[&str],
+) -> Result<HostExpertSpillPlan, EngError> {
+    let summary = summarize_routed_weights(gguf, model_layers, names, dense, slices)?;
+    let free_device_bytes = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
+    let topology = if crate::kernels::cuda::device_is_integrated_on(ctx.device())? {
+        PlacementTopology::Unified {
+            working_set_ceiling_bytes: None,
+        }
+    } else {
+        PlacementTopology::Discrete
+    };
+    let host_staging_bytes = 2u64.saturating_mul(
+        summary
+            .max_tensor_bytes
+            .min(crate::kernels::cuda::CHUNK_LIMIT as u64),
+    );
+    let host = HostPlacementBudget::from_host_facts(label, 0, host_staging_bytes)?;
+    let explicit_override = resolve_first_host_override(override_env_vars)?;
+    plan_routed_host_spill(
+        label,
+        &summary,
+        DevicePlacementBudget {
+            free_device_bytes,
+            device_reserve_bytes,
+            outstanding_reservations_bytes: 0,
+            temporary_staging_bytes: 0,
+            topology,
+        },
+        host,
+        explicit_override,
+    )
+}
+
+/// Inputs for one card in [`plan_multi_device_routed_spill`].
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct DeviceSpillInput<'a> {
+    pub(crate) label: String,
+    pub(crate) ctx: &'a CudaContext,
+    pub(crate) gguf: &'a GgufWeights,
+    pub(crate) model_layers: Option<&'a [Layer]>,
+    pub(crate) names: &'a [&'a str],
+    pub(crate) dense: &'a [&'a str],
+    pub(crate) slices: &'a [(&'a str, crate::family::project::cuda::SliceSpec)],
+    pub(crate) device_reserve_bytes: u64,
+    pub(crate) explicit_override: Option<u64>,
+}
+
+/// Plans cumulative host expert spillover across multiple (possibly heterogeneous) CUDA cards
+/// sharing one [`HostPlacementBudget`].
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn plan_multi_device_routed_spill(
+    host_label: &'static str,
+    inputs: &[DeviceSpillInput<'_>],
+) -> Result<HeterogeneousSpillPlan, EngError> {
+    let mut summaries = Vec::with_capacity(inputs.len());
+    let mut devices = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let summary = summarize_routed_weights(
+            input.gguf,
+            input.model_layers,
+            input.names,
+            input.dense,
+            input.slices,
+        )?;
+        let free_device_bytes = u64::try_from(input.ctx.memory_info()?.free).unwrap_or(u64::MAX);
+        let topology = if crate::kernels::cuda::device_is_integrated_on(input.ctx.device())? {
+            PlacementTopology::Unified {
+                working_set_ceiling_bytes: None,
+            }
+        } else {
+            PlacementTopology::Discrete
+        };
+        summaries.push(summary);
+        devices.push(DevicePlacementBudget {
+            free_device_bytes,
+            device_reserve_bytes: input.device_reserve_bytes,
+            outstanding_reservations_bytes: 0,
+            temporary_staging_bytes: 0,
+            topology,
+        });
+    }
+    let host_staging_bytes = summaries
+        .iter()
+        .map(|s| {
+            2u64.saturating_mul(
+                s.max_tensor_bytes
+                    .min(crate::kernels::cuda::CHUNK_LIMIT as u64),
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    let host = HostPlacementBudget::from_host_facts(host_label, 0, host_staging_bytes)?;
+    let requests: Vec<CardSpillRequest<'_>> = inputs
+        .iter()
+        .zip(summaries.iter())
+        .zip(devices.iter())
+        .map(|((input, summary), &device)| CardSpillRequest {
+            label: input.label.clone(),
+            summary,
+            device,
+            explicit_override: input.explicit_override,
+        })
+        .collect();
+    plan_heterogeneous_routed_host_spill(&requests, host)
+}
+
+/// Computes an overflow-checked device reserve budget: `base_bytes + kv_per_cell * target_cells`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn kv_device_reserve(
+    label: &str,
+    base_bytes: u64,
+    kv_per_cell: u64,
+    target_cells: u64,
+) -> Result<u64, EngError> {
+    let kv_bytes = kv_per_cell
+        .checked_mul(target_cells)
+        .ok_or_else(|| EngError::MemoryPlan(format!("{label}: kv reserve budget overflows u64")))?;
+    base_bytes.checked_add(kv_bytes).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{label}: total device reserve budget overflows u64"
+        ))
+    })
+}
+
+/// Filters routed stack names out of `names` for [`CompactedExpertStore`] eviction mode
+/// and returns `(filtered_non_routed_names, routed_bytes)`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn partition_evict_names<'a>(
+    gguf: &GgufWeights,
+    model_layers: &[Layer],
+    names: &[&'a str],
+    dense: &[&str],
+    slices: &[(&str, crate::family::project::cuda::SliceSpec)],
+) -> Result<(Vec<&'a str>, u64), EngError> {
+    let summary = summarize_routed_weights(gguf, Some(model_layers), names, dense, slices)?;
+    let routed = routed_stack_set(model_layers);
+    let keep = names
+        .iter()
+        .copied()
+        .filter(|n| !routed.contains(*n))
+        .collect();
+    Ok((keep, summary.routed_bytes()?))
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+type CardUploadSpec<'a> = (
+    &'a CudaContext,
+    &'a [String],
+    &'a [(String, crate::family::project::cuda::SliceSpec)],
+    u64,
+    Option<u64>,
+);
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+type CardSliceRefs<'a> = (
+    Vec<&'a str>,
+    Vec<(&'a str, crate::family::project::cuda::SliceSpec)>,
+);
+
+/// Plans cumulative host spillover across cards given each card's context, owned tensor names,
+/// optional slice specs, device reserve, and explicit override.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn plan_multi_card_uploads(
+    host_label: &'static str,
+    gguf: &GgufWeights,
+    cards: &[CardUploadSpec<'_>],
+) -> Result<HeterogeneousSpillPlan, EngError> {
+    let refs: Vec<CardSliceRefs<'_>> = cards
+        .iter()
+        .map(|(_, names, slices, _, _)| {
+            (
+                names.iter().map(String::as_str).collect(),
+                slices
+                    .iter()
+                    .map(|(n, s)| (n.as_str(), s.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+    let inputs: Vec<DeviceSpillInput<'_>> = cards
+        .iter()
+        .enumerate()
+        .map(|(card, (ctx, _, _, reserve, ovr))| DeviceSpillInput {
+            label: format!("{host_label} card {card}"),
+            ctx,
+            gguf,
+            model_layers: None,
+            names: &refs[card].0,
+            dense: &[],
+            slices: &refs[card].1,
+            device_reserve_bytes: *reserve,
+            explicit_override: *ovr,
+        })
+        .collect();
+    plan_multi_device_routed_spill(host_label, &inputs)
+}
+
+/// Prepares device-load names, `fixed` bytes (excluding KV cache), eviction `routed_bytes`,
+/// and automatic host spillover for either [`CompactedExpertStore`] eviction (`evict_enabled`)
+/// or automatic host spillover when VRAM is constrained.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_or_filter_routed_load<'a>(
+    label: &'static str,
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    model_layers: &[Layer],
+    names: &[&'a str],
+    dense: &[&str],
+    slices: &[(&str, crate::family::project::cuda::SliceSpec)],
+    evict_enabled: bool,
+    base_bytes: u64,
+    state_and_margin: u64,
+    kv_per_cell: u64,
+    target_cells: u64,
+    override_env_vars: &[&str],
+) -> Result<(Vec<&'a str>, u64, u64, u64), EngError> {
+    if evict_enabled {
+        let (keep, routed) = partition_evict_names(gguf, model_layers, names, dense, slices)?;
+        let fixed = base_bytes
+            .checked_add(state_and_margin)
+            .ok_or_else(|| EngError::MemoryPlan(format!("{label}: fixed reserve overflows u64")))?;
+        return Ok((keep, fixed, routed, 0));
+    }
+    let spill_reserve = kv_device_reserve(label, state_and_margin, kv_per_cell, target_cells)?;
+    let spill = plan_device_routed_spill(
+        label,
+        ctx,
+        gguf,
+        Some(model_layers),
+        names,
+        dense,
+        slices,
+        spill_reserve,
+        override_env_vars,
+    )?;
+    let fixed = spill
+        .resident_device_bytes
+        .checked_add(state_and_margin)
+        .ok_or_else(|| EngError::MemoryPlan(format!("{label}: fixed reserve overflows u64")))?;
+    Ok((names.to_vec(), fixed, 0, spill.planned_host_bytes))
+}
+
+/// Plans routed-MoE host spillover for one CUDA context and uploads native (or dense-Q8_0) weights
+/// with the resulting whole-stack spillover budget.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_planned_native_dense(
+    label: &'static str,
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &GgufWeights,
+    model_layers: &[Layer],
+    names: &[String],
+    dense: &[String],
+    fuses: &[crate::weights::query_gate::GateFuse],
+    device_reserve_bytes: u64,
+    override_env_vars: &[&str],
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        HostExpertSpillPlan,
+    ),
+    EngError,
+> {
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
+    let plan = plan_device_routed_spill(
+        label,
+        ctx,
+        gguf,
+        Some(model_layers),
+        &name_refs,
+        &dense_refs,
+        &[],
+        device_reserve_bytes,
+        override_env_vars,
+    )?;
+    let integrated = crate::kernels::cuda::device_is_integrated_on(ctx.device())?;
+    let loaded = crate::family::project::cuda::BorrowedLoader::load_native_dense_with_host_experts(
+        ctx,
+        gguf,
+        names,
+        dense,
+        fuses,
+        plan.planned_host_bytes,
+    )?;
+    let backing = loaded.physical_metrics(label, integrated)?;
+    if backing.host_mapped_bytes != plan.planned_host_bytes {
+        return Err(EngError::MemoryPlan(format!(
+            "{label}: uploaded host-mapped expert bytes ({}) diverged from planned spillover ({})",
+            backing.host_mapped_bytes, plan.planned_host_bytes
+        )));
+    }
+    if backing.host_mapped_bytes > 0 {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        eprintln!(
+            "{label}: uploaded weights device={:.2} GiB host-mapped={:.2} GiB logical={:.2} GiB (routed={:.2} GiB, non_routed={:.2} GiB, reserve={:.2} GiB)",
+            backing.device_backed_bytes as f64 / GIB,
+            backing.host_mapped_bytes as f64 / GIB,
+            backing.logical_bytes() as f64 / GIB,
+            plan.routed_bytes as f64 / GIB,
+            plan.non_routed_bytes as f64 / GIB,
+            device_reserve_bytes as f64 / GIB,
+        );
+    }
+    Ok((loaded, plan))
+}
+
+/// Loads non-routed weights to CUDA alongside a [`CompactedExpertStore`] owning every routed
+/// expert stack across `model_layers`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_evict_store_without_routed(
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &Arc<GgufWeights>,
+    gguf_path: Option<&Path>,
+    model_layers: &[Layer],
+    head_dim: usize,
+    dims: moe::Dims,
+    piece_rows: usize,
+    kv_bytes_per_cell: u64,
+    evict_cfg: MoeEvictConfig,
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        CompactedExpertStore,
+    ),
+    EngError,
+> {
+    let dense = crate::family::step::recipe::dense_tensors(model_layers, Some("output.weight"));
+    let routed_stacks = routed_stack_set(model_layers);
+    let names: Vec<String> = crate::family::step::recipe::tensors(model_layers)
+        .into_iter()
+        .filter(|name| !routed_stacks.contains(name.as_str()))
+        .collect();
+    let fuses = crate::family::step::recipe::gate_fuses(model_layers, head_dim);
+    let loaded = crate::family::project::cuda::BorrowedLoader::load_native_dense(
+        ctx, gguf, &names, &dense, &fuses,
+    )?;
+    let store = CompactedExpertStore::from_gguf(
+        ctx,
+        Arc::clone(gguf),
+        gguf_path,
+        model_layers,
+        dims,
+        piece_rows,
+        kv_bytes_per_cell,
+        evict_cfg,
+    )?;
+    Ok((loaded, store))
+}
+
 impl CompactedExpertStore {
     /// Uploads all routed expert stacks from `gguf` into [`LayerResidency::Full`] and arms the
     /// cost-bounded [`MoeEvictController`]. Allocates zero cold-staging banks and spawns zero
@@ -6289,6 +6712,224 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             "E2=0 post-sync-swap n=12 must be 0-ULP bit-exact"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn summarize_and_load_planned_routed_gguf_exercises_host_spill_on_cuda() {
+        if !device_present("summarize_and_load_planned_routed_gguf_exercises_host_spill_on_cuda") {
+            return;
+        }
+        let ctx = std::rc::Rc::new(CudaContext::new().expect("cuda ctx"));
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_expert_spill_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        // 2 layers, 4 experts, hidden=256, inter=256 Q4_K (all 6 routed stacks spillable).
+        write_synthetic_moe_gguf(&tmp, 2, 4, 256, 256);
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = GgufWeights::open_any_type(&tmp, limits, None).expect("open");
+        let name_strs: Vec<String> = (0..2)
+            .flat_map(|l| {
+                [
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                ]
+            })
+            .collect();
+        let name_refs: Vec<&str> = name_strs.iter().map(String::as_str).collect();
+        let mut fake_layers = Vec::new();
+        for l in 0..2 {
+            fake_layers.push(Layer {
+                norms: [None, None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        norms: true,
+                        stem: format!("blk.{l}."),
+                        gate: None,
+                    },
+                    slot: 0,
+                },
+                forward: Forward::Routed(Names {
+                    router: format!("blk.{l}.ffn_gate_inp.weight"),
+                    rule: moe::Router::SoftmaxOnly,
+                    stacks: [
+                        format!("blk.{l}.ffn_gate_exps.weight"),
+                        format!("blk.{l}.ffn_up_exps.weight"),
+                        format!("blk.{l}.ffn_down_exps.weight"),
+                    ],
+                    shared: [
+                        format!("blk.{l}.ffn_gate_shexp.weight"),
+                        format!("blk.{l}.ffn_up_shexp.weight"),
+                        format!("blk.{l}.ffn_down_shexp.weight"),
+                    ],
+                }),
+            });
+        }
+        let summary =
+            summarize_routed_weights(&gguf, Some(&fake_layers), &name_refs, &[], &[]).unwrap();
+        let stack_bytes = summary.candidates[0].1;
+        assert_eq!(summary.spillable_routed_bytes, stack_bytes * 6);
+
+        // Constrained synthetic budget forces 2 whole stacks (~2 * stack_bytes) onto host.
+        let spill_plan = plan_routed_host_spill(
+            "test-spill",
+            &summary,
+            DevicePlacementBudget {
+                free_device_bytes: stack_bytes * 4 + 1024,
+                device_reserve_bytes: 1024,
+                outstanding_reservations_bytes: 0,
+                temporary_staging_bytes: 0,
+                topology: PlacementTopology::Discrete,
+            },
+            HostPlacementBudget::from_host_facts("test-spill", 0, 2 * stack_bytes).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(spill_plan.planned_host_bytes, stack_bytes * 2);
+
+        // Execute real upload via BorrowedLoader with the planned host spill and verify discrete vs UMA behavior.
+        if crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(false) {
+            let uma_refusal =
+                crate::family::project::cuda::BorrowedLoader::load_native_dense_with_host_experts(
+                    &ctx,
+                    &gguf,
+                    &name_strs,
+                    &[],
+                    &[],
+                    spill_plan.planned_host_bytes,
+                );
+            assert!(
+                matches!(uma_refusal, Err(EngError::MemoryPlan(_))),
+                "integrated GPU must refuse host spillover"
+            );
+        } else {
+            let loaded =
+                crate::family::project::cuda::BorrowedLoader::load_native_dense_with_host_experts(
+                    &ctx,
+                    &gguf,
+                    &name_strs,
+                    &[],
+                    &[],
+                    spill_plan.planned_host_bytes,
+                )
+                .expect("load with host expert spill");
+            assert_eq!(loaded.len(), 6);
+            assert_eq!(loaded.device_bytes(), (stack_bytes * 6) as usize);
+            assert_eq!(loaded.physical_device_bytes(), (stack_bytes * 4) as usize);
+            assert_eq!(loaded.host_mapped_bytes(), (stack_bytes * 2) as usize);
+            let metrics = loaded
+                .physical_metrics("test-spill", false)
+                .expect("discrete physical metrics");
+            assert_eq!(metrics.logical_bytes(), stack_bytes * 6);
+            assert_eq!(metrics.device_backed_bytes, stack_bytes * 4);
+            assert_eq!(metrics.host_mapped_bytes, stack_bytes * 2);
+            assert_eq!(metrics.peak_unified_physical_bytes, None);
+            let device_vram_bytes: usize = loaded
+                .device_buffers()
+                .filter(|b| b.backing_label() == "device")
+                .map(|b| b.bytes())
+                .sum();
+            let host_mapped_bytes: usize = loaded
+                .device_buffers()
+                .filter(|b| b.backing_label() == "host-mapped")
+                .map(|b| b.bytes())
+                .sum();
+            assert_eq!(device_vram_bytes, (stack_bytes * 4) as usize);
+            assert_eq!(host_mapped_bytes, (stack_bytes * 2) as usize);
+        }
+
+        // Heterogeneous sliced plan across two unequal cards sharing one host budget.
+        let half_slice = (
+            "blk.0.ffn_gate_exps.weight",
+            crate::family::project::cuda::SliceSpec {
+                cols: 0..256,
+                rows: std::iter::once(0..128).collect(), // half of 256 per-expert rows across all 4 experts
+            },
+        );
+        let sliced_summary = summarize_routed_weights(
+            &gguf,
+            Some(&fake_layers),
+            &name_refs,
+            &[],
+            std::slice::from_ref(&half_slice),
+        )
+        .unwrap();
+        assert_eq!(sliced_summary.candidates[0].1, stack_bytes / 2);
+        let hetero = plan_heterogeneous_routed_host_spill(
+            &[
+                CardSpillRequest {
+                    label: "card0".into(),
+                    summary: &summary,
+                    device: DevicePlacementBudget {
+                        free_device_bytes: stack_bytes * 6 + 1024,
+                        device_reserve_bytes: 1024,
+                        outstanding_reservations_bytes: 0,
+                        temporary_staging_bytes: 0,
+                        topology: PlacementTopology::Discrete,
+                    },
+                    explicit_override: None,
+                },
+                CardSpillRequest {
+                    label: "card1".into(),
+                    summary: &sliced_summary,
+                    device: DevicePlacementBudget {
+                        free_device_bytes: stack_bytes * 4,
+                        device_reserve_bytes: 1024,
+                        outstanding_reservations_bytes: 0,
+                        temporary_staging_bytes: 0,
+                        topology: PlacementTopology::Discrete,
+                    },
+                    explicit_override: None,
+                },
+            ],
+            HostPlacementBudget::from_host_facts("test-hetero", 0, 2 * stack_bytes).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hetero.cards[0].planned_host_bytes, 0);
+        assert!(hetero.cards[1].planned_host_bytes >= stack_bytes * 3 / 2);
+
+        // Normal full-VRAM caller path (`load_planned_native_dense`) plans 0 spill on RTX GPUs.
+        let (normal_loaded, normal_plan) = load_planned_native_dense(
+            "test-normal",
+            &ctx,
+            &gguf,
+            &fake_layers,
+            &name_strs,
+            &[],
+            &[],
+            1024,
+            &[],
+        )
+        .expect("normal planned load");
+        assert_eq!(normal_plan.planned_host_bytes, 0);
+        assert_eq!(normal_loaded.device_bytes(), (stack_bytes * 6) as usize);
+        assert_eq!(
+            normal_loaded.physical_device_bytes(),
+            (stack_bytes * 6) as usize
+        );
+        assert_eq!(normal_loaded.host_mapped_bytes(), 0);
+        let integrated = crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap();
+        let normal_metrics = normal_loaded
+            .physical_metrics("test-normal", integrated)
+            .expect("normal physical metrics");
+        assert_eq!(normal_metrics.device_backed_bytes, stack_bytes * 6);
+        assert_eq!(normal_metrics.host_mapped_bytes, 0);
+        assert_eq!(
+            normal_metrics.peak_unified_physical_bytes,
+            integrated.then_some(stack_bytes * 6)
         );
 
         let _ = std::fs::remove_file(&tmp);

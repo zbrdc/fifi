@@ -122,6 +122,11 @@ pub(crate) mod dormant_exec;
     reason = "host builds compile and test dormant recall layout and adaptive top-k policy; CUDA families adopt DormantRecallStage incrementally"
 )]
 pub(crate) mod dormant_stage;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test routed-expert host spillover planning; CUDA loaders consume it via expert_store"
+)]
+pub(crate) mod expert_placement;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod expert_store;
 #[cfg(feature = "native-cuda")]

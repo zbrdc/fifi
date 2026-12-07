@@ -1434,6 +1434,21 @@ pub(crate) fn dense_tensors(layers: &[Layer], head: Option<&str>) -> Vec<String>
     names
 }
 
+/// Deduplicated model tensor names across `layers` with head (`"output.weight"`) and final norm
+/// (`"output_norm.weight"`), in load order.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
+    let mut names = vec!["output.weight".to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    for name in layers.iter().flat_map(Layer::tensors) {
+        if seen.insert(name.clone()) {
+            names.push(name);
+        }
+    }
+    names.push("output_norm.weight".to_owned());
+    names
+}
+
 #[cfg(test)]
 mod dense_tensor_tests {
     use super::*;

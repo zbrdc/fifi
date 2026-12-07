@@ -15,7 +15,7 @@ use std::rc::Rc;
 use super::{MiniCPM5Spec, recipe};
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
-use crate::family::project::cuda::{BorrowedLoader, CudaWeights};
+use crate::family::project::cuda::CudaWeights;
 use crate::family::step::attend::{self, At, AttendRows, ROW_ATTENTION_ROWS};
 use crate::family::step::ffn;
 use crate::family::step::head::{Head, HeadWeight};
@@ -66,7 +66,25 @@ pub(crate) fn load(
     names.extend(["output_norm.weight".to_owned(), "output.weight".to_owned()]);
     let dense = crate::family::step::recipe::dense_tensors(&layers, Some("output.weight"));
     let fuses = crate::family::step::recipe::gate_fuses(&layers, spec.head_dim as usize);
-    BorrowedLoader::load_native_dense(ctx, file, &names, &dense, &fuses)
+    let kv_per_cell = 2u64 * (spec.layers as u64) * spec.kv_heads * spec.head_dim * 2;
+    let reserve = crate::family::step::expert_store::kv_device_reserve(
+        "minicpm5",
+        crate::family::mem::DEVICE.runtime_overhead_floor,
+        kv_per_cell,
+        spec.context.clamp(1, 2048),
+    )?;
+    crate::family::step::expert_store::load_planned_native_dense(
+        "minicpm5",
+        ctx,
+        file,
+        &layers,
+        &names,
+        &dense,
+        &fuses,
+        reserve,
+        &["FIFI_HOST_EXPERT_BYTES"],
+    )
+    .map(|(loaded, _)| loaded)
 }
 
 /// The MiniCPM5 step: its weights, scratch and position-addressed cache on one CUDA stream.

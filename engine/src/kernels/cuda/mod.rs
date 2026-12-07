@@ -329,16 +329,26 @@ fn guarded_device_count<'a>(
     usable_device_count(count)
 }
 
+/// Whether the specified device shares memory with the host (a Jetson), from
+/// `cudaDevAttrIntegrated`. Callers hold a context, so the device exists; a
+/// terminal backend refuses the query like every other call.
+pub(crate) fn device_is_integrated_on(device: usize) -> Result<bool, EngError> {
+    ensure_usable(&TERMINAL)?;
+    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+    ensure_usable(&TERMINAL)?;
+    let ordinal = std::ffi::c_int::try_from(device).map_err(|_| {
+        EngError::BadRequest(format!("cuda device ordinal {device} overflows c_int"))
+    })?;
+    context::select_device(ordinal)?;
+    native::device_info::device_integrated()
+        .map_err(|status| native_error(&TERMINAL, count_operation(status), status))
+}
+
 /// Whether the first device shares memory with the host (a Jetson), from
 /// `cudaDevAttrIntegrated`. Callers hold a context, so a device exists; a
 /// terminal backend refuses the query like every other call.
 pub(crate) fn device_is_integrated() -> Result<bool, EngError> {
-    ensure_usable(&TERMINAL)?;
-    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
-    ensure_usable(&TERMINAL)?;
-    context::select_device(0)?;
-    native::device_info::device_integrated()
-        .map_err(|status| native_error(&TERMINAL, count_operation(status), status))
+    device_is_integrated_on(0)
 }
 
 /// Free and total bytes of the first device, from `cudaMemGetInfo`, for

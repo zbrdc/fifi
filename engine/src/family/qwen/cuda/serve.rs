@@ -81,32 +81,6 @@ pub(crate) fn load_model(
     BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense, &fuses)
 }
 
-/// Like [`load_model`], omitting 3D routed expert stacks (`Forward::Routed::stacks`) when they are
-/// owned by a mutable [`crate::family::step::expert_store::CompactedExpertStore`] (`FIFI_MOE_EVICT=1`).
-fn load_model_without_routed(
-    ctx: &Rc<CudaContext>,
-    file: &GgufWeights,
-    model: &Model,
-) -> Result<CudaWeights, EngError> {
-    let (model_layers, _) = layers(&model.visits, model.blocks);
-    let dense = crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
-    let routed_stacks: std::collections::HashSet<&str> = model_layers
-        .iter()
-        .filter_map(|layer| match &layer.forward {
-            crate::family::step::recipe::Forward::Routed(names) => Some(names.stacks.iter()),
-            _ => None,
-        })
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    let names: Vec<String> = tensors(&model_layers)
-        .into_iter()
-        .filter(|name| !routed_stacks.contains(name.as_str()))
-        .collect();
-    let fuses = crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
-    BorrowedLoader::load_native_dense(ctx, file, &names, &dense, &fuses)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn load_card_step(
     file: &std::path::Path,
@@ -140,7 +114,6 @@ fn load_card_step(
         && !dflash2
         && let Some((experts, used)) = model.experts
     {
-        let loaded = load_model_without_routed(&ctx, &gguf, &model)?;
         let (model_layers, _) = layers(&model.visits, model.blocks);
         let moe_dims = crate::family::step::moe::Dims {
             hidden: model.shape.hidden,
@@ -150,11 +123,12 @@ fn load_card_step(
             gated_shared: true,
         };
         let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
-        let store = crate::family::step::expert_store::CompactedExpertStore::from_gguf(
+        let (loaded, store) = crate::family::step::expert_store::open_evict_store_without_routed(
             &ctx,
-            Arc::clone(&gguf),
+            &gguf,
             Some(file),
             &model_layers,
+            model.shape.head_dim,
             moe_dims,
             geometry.piece_rows,
             kv_per_cell,
@@ -170,6 +144,44 @@ fn load_card_step(
             evict_cfg.max_evicted_layers_pct,
         );
         (loaded, Some(store))
+    } else if model.experts.is_some() {
+        let (model_layers, _) = layers(&model.visits, model.blocks);
+        let all_names = tensors(&model_layers);
+        let dense =
+            crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
+        let dev_mem = crate::family::mem::DEVICE;
+        let table = (!dflash2)
+            .then(|| gguf.header().tensor("token_embd.weight"))
+            .flatten()
+            .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
+            .map_or(0, |t| t.byte_len());
+        let base_free = dev_mem
+            .runtime_overhead_floor
+            .max(dev_mem.embedding_table_reserve)
+            .checked_add(if dflash2 { 2 << 30 } else { 0 })
+            .and_then(|v| v.checked_add(table))
+            .ok_or_else(|| EngError::MemoryPlan(format!("{}: reserve overflow", model.family)))?;
+        let target_kv = requested.unwrap_or_else(|| geometry.piece_rows.max(2048));
+        let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
+        let reserve = crate::family::step::expert_store::kv_device_reserve(
+            model.family,
+            base_free,
+            kv_per_cell,
+            u64::try_from(target_kv).unwrap_or(u64::MAX),
+        )?;
+        let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
+            "qwen cuda",
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            reserve,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )?;
+        (loaded, None)
     } else {
         (load_model(&ctx, &gguf, &model)?, None)
     };
@@ -912,5 +924,48 @@ mod tests {
         drop(committed);
         assert!(CARD_ENGINE_BUILT.load(Ordering::Acquire));
         CARD_ENGINE_BUILT.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn shared_spill_planner_sizes_routed_recipes_uniformly() {
+        use crate::family::step::expert_placement::{
+            DevicePlacementBudget, HostPlacementBudget, PlacementTopology, RoutedWeightRole,
+            RoutedWeightSummary, plan_routed_host_spill,
+        };
+        const GIB: u64 = 1 << 30;
+        let summary = RoutedWeightSummary::from_entries([
+            (RoutedWeightRole::NonRouted, 3 * GIB),
+            (RoutedWeightRole::RoutedSpillable, 6 * GIB),
+            (RoutedWeightRole::RoutedSpillable, 6 * GIB),
+            (RoutedWeightRole::RoutedSpillable, 6 * GIB),
+        ])
+        .unwrap();
+        let reserve = crate::family::step::expert_store::kv_device_reserve(
+            "routed-moe",
+            crate::family::mem::DEVICE.runtime_overhead_floor + (768 << 20),
+            65_536,
+            32_768,
+        )
+        .unwrap();
+        assert_eq!(
+            reserve,
+            crate::family::mem::DEVICE.runtime_overhead_floor + (768 << 20) + 2_147_483_648
+        );
+        let plan = plan_routed_host_spill(
+            "routed-moe",
+            &summary,
+            DevicePlacementBudget {
+                free_device_bytes: 20 * GIB,
+                device_reserve_bytes: 4 * GIB,
+                outstanding_reservations_bytes: 0,
+                temporary_staging_bytes: 0,
+                topology: PlacementTopology::Discrete,
+            },
+            HostPlacementBudget::with_headroom(32 * GIB, crate::family::mem::HOST_HEADROOM_BYTES),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.planned_host_bytes, 6 * GIB);
+        assert_eq!(plan.resident_device_bytes, 15 * GIB);
     }
 }

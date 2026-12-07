@@ -1586,20 +1586,63 @@ pub(super) fn enter_on(device: c_int) -> Result<DispatchGuard<'static>, EngError
     Ok(dispatch)
 }
 
+/// Physical memory backing of a GPU-addressable [`DeviceBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferBacking {
+    /// Physical allocation in device memory (`cudaMalloc`, or shared DRAM on integrated GPUs).
+    Device,
+    /// Page-locked host RAM mapped into GPU address space (`cudaHostAllocMapped`).
+    HostMapped,
+    /// Freed, empty, or ambiguous buffer state.
+    Unknown,
+}
+
+impl BufferBacking {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::HostMapped => "host-mapped",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 impl DeviceBuffer {
+    /// Physical backing domain of this GPU-addressable buffer.
+    pub(crate) fn backing(&self) -> BufferBacking {
+        backing_of(self.raw.is_some(), self.mapped.is_some())
+    }
+
     /// Allocation backing for internal diagnostics; unexpected combinations stay unknown.
     pub(crate) fn backing_label(&self) -> &'static str {
-        backing_label(self.raw.is_some(), self.mapped.is_some())
+        self.backing().label()
+    }
+
+    /// Logical GPU-accessible byte length regardless of device or host-mapped physical backing.
+    pub(crate) fn bytes(&self) -> usize {
+        self.raw_view().map_or(0, RawDevice::bytes)
+    }
+
+    /// Physical bytes allocated in device memory (`0` for host-mapped buffers).
+    pub(crate) fn physical_device_bytes(&self) -> usize {
+        match self.backing() {
+            BufferBacking::Device => self.bytes(),
+            BufferBacking::HostMapped | BufferBacking::Unknown => 0,
+        }
+    }
+
+    /// Physical bytes allocated in page-locked host memory mapped for device access.
+    pub(crate) fn host_mapped_bytes(&self) -> usize {
+        match self.backing() {
+            BufferBacking::HostMapped => self.bytes(),
+            BufferBacking::Device | BufferBacking::Unknown => 0,
+        }
     }
 
     fn raw_view(&self) -> Option<&RawDevice> {
         self.raw
             .as_ref()
             .or_else(|| self.mapped.as_ref().map(|m| m.device()))
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.raw_view().map_or(0, RawDevice::bytes)
     }
 
     /// A buffer with no allocation: the placeholder for a plane that carries
@@ -1648,24 +1691,28 @@ impl DeviceBuffer {
     }
 }
 
-fn backing_label(device: bool, mapped: bool) -> &'static str {
+fn backing_of(device: bool, mapped: bool) -> BufferBacking {
     match (device, mapped) {
-        (true, false) => "device",
-        (false, true) => "host-mapped",
-        _ => "unknown",
+        (true, false) => BufferBacking::Device,
+        (false, true) => BufferBacking::HostMapped,
+        _ => BufferBacking::Unknown,
     }
 }
 
 #[cfg(test)]
 mod backing_label_tests {
-    use super::backing_label;
+    use super::{BufferBacking, backing_of};
 
     #[test]
     fn reports_only_unambiguous_backing() {
-        assert_eq!(backing_label(true, false), "device");
-        assert_eq!(backing_label(false, true), "host-mapped");
-        assert_eq!(backing_label(false, false), "unknown");
-        assert_eq!(backing_label(true, true), "unknown");
+        assert_eq!(backing_of(true, false), BufferBacking::Device);
+        assert_eq!(backing_of(false, true), BufferBacking::HostMapped);
+        assert_eq!(backing_of(false, false), BufferBacking::Unknown);
+        assert_eq!(backing_of(true, true), BufferBacking::Unknown);
+        assert_eq!(backing_of(true, false).label(), "device");
+        assert_eq!(backing_of(false, true).label(), "host-mapped");
+        assert_eq!(backing_of(false, false).label(), "unknown");
+        assert_eq!(backing_of(true, true).label(), "unknown");
     }
 }
 

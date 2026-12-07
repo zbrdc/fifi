@@ -217,6 +217,9 @@ impl CudaWeight {
         }
     }
 
+    /// Logical GPU-accessible byte length across device-resident and host-mapped backings.
+    /// Use [`Self::physical_device_bytes`] and [`Self::host_mapped_bytes`] for physical memory
+    /// accounting.
     pub(crate) fn device_bytes(&self) -> usize {
         match self {
             Self::Tiled { weight, .. } => weight.buffer().bytes(),
@@ -225,6 +228,22 @@ impl CudaWeight {
             Self::Exl3 { weight, .. } => weight.device_bytes(),
             Self::Exl3Bank { bank, .. } => bank.device_bytes(),
         }
+    }
+
+    /// Physical bytes held in device memory (`0` when this weight is host-mapped).
+    pub(crate) fn physical_device_bytes(&self) -> usize {
+        self.buffers()
+            .into_iter()
+            .map(DeviceBuffer::physical_device_bytes)
+            .sum()
+    }
+
+    /// Physical bytes held in page-locked host memory mapped for device access.
+    pub(crate) fn host_mapped_bytes(&self) -> usize {
+        self.buffers()
+            .into_iter()
+            .map(DeviceBuffer::host_mapped_bytes)
+            .sum()
     }
 }
 
@@ -311,8 +330,38 @@ impl CudaWeights {
         self.weights.len()
     }
 
+    /// Logical GPU-accessible bytes across all loaded weights (device-resident plus host-mapped).
+    /// Call [`Self::physical_device_bytes`], [`Self::host_mapped_bytes`], or
+    /// [`Self::physical_metrics`] when accounting physical VRAM vs host RAM.
     pub(crate) fn device_bytes(&self) -> usize {
         self.weights.iter().map(CudaWeight::device_bytes).sum()
+    }
+
+    /// Physical bytes allocated in device memory across all loaded weights.
+    pub(crate) fn physical_device_bytes(&self) -> usize {
+        self.weights
+            .iter()
+            .map(CudaWeight::physical_device_bytes)
+            .sum()
+    }
+
+    /// Physical bytes allocated in host-mapped pinned RAM across all loaded weights.
+    pub(crate) fn host_mapped_bytes(&self) -> usize {
+        self.weights.iter().map(CudaWeight::host_mapped_bytes).sum()
+    }
+
+    /// Physical backing metrics distinguishing logical accessibility from physical domain usage.
+    pub(crate) fn physical_metrics(
+        &self,
+        label: &'static str,
+        integrated: bool,
+    ) -> Result<crate::family::step::expert_placement::PhysicalPlacementMetrics, EngError> {
+        crate::family::step::expert_placement::PhysicalPlacementMetrics::for_loaded_weights(
+            label,
+            self.physical_device_bytes() as u64,
+            self.host_mapped_bytes() as u64,
+            integrated,
+        )
     }
 
     /// Every device buffer of the load, in load order: the leaked pin slice of a resident
@@ -501,10 +550,11 @@ pub(crate) struct BorrowedLoader<'a> {
 
 impl<'a> BorrowedLoader<'a> {
     pub(crate) fn new(context: &'a CudaContext) -> Result<Self, EngError> {
+        let integrated = cuda::device_is_integrated_on(context.device())?;
         Ok(Self {
             context,
             chunk_limit: CHUNK_LIMIT,
-            integrated: cuda::device_is_integrated()?,
+            integrated,
             oom_retries: Cell::new(0),
         })
     }
@@ -575,13 +625,32 @@ impl<'a> BorrowedLoader<'a> {
         dense: &[String],
         fuses: &[GateFuse],
     ) -> Result<CudaWeights, EngError> {
+        Self::load_native_dense_with_host_experts(ctx, weights, names, dense, fuses, 0)
+    }
+
+    pub(crate) fn load_native_dense_with_host_experts(
+        ctx: &'a std::rc::Rc<CudaContext>,
+        weights: &GgufWeights,
+        names: &[String],
+        dense: &[String],
+        fuses: &[GateFuse],
+        host_expert_bytes: u64,
+    ) -> Result<CudaWeights, EngError> {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let drefs: Vec<&str> = dense.iter().map(String::as_str).collect();
         let opts = LoadOptions {
             layout: WeightLayout::Native,
             ..LoadOptions::default()
         };
-        Self::new(ctx)?.load_sliced_dense(weights, &refs, &drefs, fuses, opts, &[], 0)
+        Self::new(ctx)?.load_sliced_dense(
+            weights,
+            &refs,
+            &drefs,
+            fuses,
+            opts,
+            &[],
+            host_expert_bytes,
+        )
     }
 }
 
@@ -1261,6 +1330,82 @@ pub(crate) fn native_load_bytes(weights: &GgufWeights, names: &[&str]) -> Result
     native_load_bytes_with_dense(weights, names, &[])
 }
 
+fn plan_tensor_entry<'w>(
+    weights: &'w GgufWeights,
+    name: &str,
+    tensor_layout: WeightLayout,
+    dense_set: &HashSet<&str>,
+    slice_spec: Option<&SliceSpec>,
+) -> Result<PlannedTensor<'w>, EngError> {
+    let (tensor, whole_bytes) = planned(weights, name, tensor_layout)?;
+    check_sliced_override(name, tensor_layout, slice_spec.is_some())?;
+    // A dense plain-float matrix of a native load is encoded to Q8_0; admission counts
+    // the encoded bytes through the function the upload sizes itself with.
+    let encode = tensor_layout == WeightLayout::Native
+        && is_plain_float(tensor.ggml_type())
+        && (weights.is_dense(name) || dense_set.contains(name));
+    if encode {
+        validate_dense_plain_float(name, tensor.dims())?;
+    }
+    let admitted = |dims: &[u64], raw: u64| {
+        if encode {
+            plan::q8_0_encoded_bytes(name, dims)
+        } else {
+            Ok(raw)
+        }
+    };
+    match slice_spec {
+        None => Ok(PlannedTensor {
+            tensor,
+            bytes: admitted(tensor.dims(), whole_bytes)?,
+            slice: None,
+            mapped: false,
+            encode,
+        }),
+        Some(spec) => {
+            let slice = plan::plan_slice_rows(
+                name,
+                tensor.ggml_type(),
+                tensor.dims(),
+                spec.cols.clone(),
+                &spec.rows,
+            )?;
+            let bytes = admitted(&slice.dims, slice.bytes)?;
+            Ok(PlannedTensor {
+                tensor,
+                bytes,
+                slice: Some(slice),
+                mapped: false,
+                encode,
+            })
+        }
+    }
+}
+
+/// Exact planned device bytes per tensor for a native load (accounting for `dense` Q8_0
+/// encoding and optional `slices`), before any host-expert spillover.
+pub(crate) fn planned_native_sizes<'w>(
+    weights: &'w GgufWeights,
+    names: &[&str],
+    dense: &[&str],
+    slices: &[(&str, SliceSpec)],
+) -> Result<Vec<(&'w GgufTensor, u64)>, EngError> {
+    let dense_set = validate_dense_names(names, dense, WeightLayout::Native)?;
+    let slice_map: HashMap<&str, &SliceSpec> = slices.iter().map(|(n, s)| (*n, s)).collect();
+    let mut sized = Vec::with_capacity(names.len());
+    for &name in names {
+        let entry = plan_tensor_entry(
+            weights,
+            name,
+            WeightLayout::Native,
+            &dense_set,
+            slice_map.get(name).copied(),
+        )?;
+        sized.push((entry.tensor, entry.bytes));
+    }
+    Ok(sized)
+}
+
 /// Like [`native_load_bytes`], accounting for explicit `dense` plain-float tensors promoted to
 /// `Q8_0` blocks under `WeightLayout::Native`.
 pub(crate) fn native_load_bytes_with_dense(
@@ -1268,20 +1413,12 @@ pub(crate) fn native_load_bytes_with_dense(
     names: &[&str],
     dense: &[&str],
 ) -> Result<u64, EngError> {
-    let dense_set = validate_dense_names(names, dense, WeightLayout::Native)?;
-    names.iter().try_fold(0u64, |sum, name| {
-        let (tensor, raw) = planned(weights, name, WeightLayout::Native)?;
-        let encode = is_plain_float(tensor.ggml_type())
-            && (weights.is_dense(name) || dense_set.contains(name));
-        let bytes = if encode {
-            validate_dense_plain_float(name, tensor.dims())?;
-            plan::q8_0_encoded_bytes(name, tensor.dims())?
-        } else {
-            raw
-        };
-        sum.checked_add(bytes)
-            .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))
-    })
+    planned_native_sizes(weights, names, dense, &[])?
+        .into_iter()
+        .try_fold(0u64, |sum, (_, bytes)| {
+            sum.checked_add(bytes)
+                .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))
+        })
 }
 
 /// Rejects a Q6_K, Q8_0 or Q5_0 tensor whose scales overflow fp16 before the first
@@ -1404,16 +1541,11 @@ mod model_tests;
 mod plain_float;
 
 fn admit_mapped_experts(host_bytes: u64, available: u64) -> Result<(), EngError> {
-    let needed = host_bytes
-        .checked_add(crate::family::mem::HOST_HEADROOM_BYTES)
-        .ok_or_else(|| {
-            EngError::MemoryPlan("cuda mapped experts: host memory demand overflows".into())
-        })?;
-    if needed > available {
-        return Err(EngError::MemoryPlan(format!(
-            "cuda mapped experts: need {needed} host bytes including 1 GiB free, have {available}"
-        )));
-    }
+    crate::family::step::expert_placement::HostPlacementBudget::with_headroom(
+        available,
+        crate::family::mem::HOST_HEADROOM_BYTES,
+    )
+    .admit(host_bytes)?;
     Ok(())
 }
 
@@ -1423,25 +1555,7 @@ fn select_host_experts(
     candidates: &[(bool, u64)],
     minimum: u64,
 ) -> Result<(Vec<bool>, u64), EngError> {
-    let mut selected = vec![false; candidates.len()];
-    let mut bytes = 0u64;
-    for (index, &(eligible, size)) in candidates.iter().enumerate().rev() {
-        if bytes >= minimum {
-            break;
-        }
-        if eligible && size != 0 {
-            bytes = bytes.checked_add(size).ok_or_else(|| {
-                EngError::MemoryPlan("cuda mapped experts: selected bytes overflow".into())
-            })?;
-            selected[index] = true;
-        }
-    }
-    if bytes < minimum {
-        return Err(EngError::MemoryPlan(format!(
-            "cuda mapped experts: requested {minimum} bytes, but only {bytes} eligible bytes exist"
-        )));
-    }
-    Ok((selected, bytes))
+    crate::family::step::expert_placement::select_whole_stack_spill(candidates, minimum)
 }
 
 /// `attn_q.weight` of `blk.3.attn_q.weight`; a name without a layer prefix as it is.
@@ -1545,55 +1659,23 @@ fn load_inner(
             } else {
                 layout
             };
-            let (tensor, whole_bytes) = planned(weights, name, tensor_layout)?;
-            check_sliced_override(name, tensor_layout, slice_specs.contains_key(name))?;
-            // A dense plain-float matrix of a native load is encoded to Q8_0; admission counts
-            // the encoded bytes through the function the upload sizes itself with.
-            let encode = tensor_layout == WeightLayout::Native
-                && is_plain_float(tensor.ggml_type())
-                && (weights.is_dense(name) || dense_set.contains(name));
-            if encode {
-                validate_dense_plain_float(name, tensor.dims())?;
-            }
-            if tensor.ggml_type() == GgufType::Bf16 && tensor.dims().len() > 1 && !encode {
+            let entry = plan_tensor_entry(
+                weights,
+                name,
+                tensor_layout,
+                &dense_set,
+                slice_specs.get(name).copied(),
+            )?;
+            if entry.tensor.ggml_type() == GgufType::Bf16
+                && entry.tensor.dims().len() > 1
+                && !entry.encode
+            {
                 return Err(EngError::Checkpoint(format!(
                     "tensor {name} is a BF16 matrix; a load takes it only as a dense projection \
                      encoded to Q8_0"
                 )));
             }
-            let admitted = |dims: &[u64], raw: u64| {
-                if encode {
-                    plan::q8_0_encoded_bytes(name, dims)
-                } else {
-                    Ok(raw)
-                }
-            };
-            match slice_specs.get(name) {
-                None => Ok(PlannedTensor {
-                    tensor,
-                    bytes: admitted(tensor.dims(), whole_bytes)?,
-                    slice: None,
-                    mapped: false,
-                    encode,
-                }),
-                Some(spec) => {
-                    let slice = plan::plan_slice_rows(
-                        name,
-                        tensor.ggml_type(),
-                        tensor.dims(),
-                        spec.cols.clone(),
-                        &spec.rows,
-                    )?;
-                    let bytes = admitted(&slice.dims, slice.bytes)?;
-                    Ok(PlannedTensor {
-                        tensor,
-                        bytes,
-                        slice: Some(slice),
-                        mapped: false,
-                        encode,
-                    })
-                }
-            }
+            Ok(entry)
         })
         .collect::<Result<Vec<PlannedTensor<'_>>, EngError>>()?;
     let encoded: Vec<&str> = tensors
@@ -1617,15 +1699,8 @@ fn load_inner(
         .map(|t| {
             let name = t.tensor.name();
             let eligible = layout == WeightLayout::Native
-                && t.slice.is_some()
                 && t.tensor.dims().len() == 3
-                && [
-                    "ffn_gate_exps.weight",
-                    "ffn_up_exps.weight",
-                    "ffn_down_exps.weight",
-                ]
-                .iter()
-                .any(|suffix| name.ends_with(suffix))
+                && crate::family::step::expert_placement::is_routed_expert_stack_name(name)
                 && t.tensor.ggml_type().is_tiled_block_quant();
             (eligible, t.bytes)
         })
@@ -1635,12 +1710,17 @@ fn load_inner(
         tensor.mapped = mapped;
     }
     if host_bytes != 0 {
-        let (_, available) =
+        if knobs.integrated {
+            return Err(EngError::MemoryPlan(format!(
+                "cuda mapped experts: integrated unified-memory device shares host DRAM and cannot place {host_bytes} bytes in host memory"
+            )));
+        }
+        let available =
             crate::family::mem::HostFacts::read("cuda mapped experts", "cuda mapped experts")?
-                .host_memory();
+                .unreserved_budget();
         admit_mapped_experts(host_bytes, available)?;
         eprintln!(
-            "cuda mapped experts: placing {host_bytes} bytes in host memory (available host/cgroup bytes {available})"
+            "cuda mapped experts: placing {host_bytes} bytes in host memory (unreserved host/cgroup bytes {available})"
         );
     }
     let total = tensors
@@ -2196,13 +2276,20 @@ fn upload_quant(
             })
         }
         WeightLayout::Native => {
-            // The file's own blocks, no repack and no scale scan.
-            let weight = knobs
-                .context
-                .upload_native(quant, knobs.chunk_limit, &mut |at, buf| {
-                    weights.read_range_parallel(name, at as u64, buf, knobs.read_threads)
-                })?
-                .with_experts(experts);
+            // The file's own blocks, no repack and no scale scan; optionally mapped in pinned host RAM.
+            let mut read = |at, buf: &mut [u8]| {
+                weights.read_range_parallel(name, at as u64, buf, knobs.read_threads)
+            };
+            let weight = if mapped {
+                knobs
+                    .context
+                    .upload_native_mapped(quant, knobs.chunk_limit, &mut read)?
+            } else {
+                knobs
+                    .context
+                    .upload_native(quant, knobs.chunk_limit, &mut read)?
+            }
+            .with_experts(experts);
             Ok(CudaWeight::Native {
                 name: name.to_owned(),
                 weight,

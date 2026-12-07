@@ -1223,12 +1223,11 @@ const DEFAULT_SESSION_CAP: usize = 8;
 fn p2p_host_expert_bytes(name: &str, value: Option<&std::ffi::OsStr>) -> Result<u64, EngError> {
     match value {
         None => Ok(0),
-        Some(value) => value
-            .to_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| {
-                EngError::BadRequest(format!("{name} must be a nonnegative byte count"))
-            }),
+        Some(value) => {
+            crate::family::step::expert_placement::parse_strict_host_expert_bytes_override(
+                name, value,
+            )
+        }
     }
 }
 
@@ -1355,9 +1354,15 @@ fn make_multi(
     // the new card-0 variable leaves that existing setting compatible.
     let first_var = "Q36_P2P_HOST_EXPERT_BYTES_0";
     let second_var = "Q36_P2P_HOST_EXPERT_BYTES";
-    let host_expert_bytes = [
-        p2p_host_expert_bytes(first_var, std::env::var_os(first_var).as_deref())?,
-        p2p_host_expert_bytes(second_var, std::env::var_os(second_var).as_deref())?,
+    let parse_card_override = |var| {
+        std::env::var_os(var)
+            .as_deref()
+            .map(|value| p2p_host_expert_bytes(var, Some(value)))
+            .transpose()
+    };
+    let env_overrides = [
+        parse_card_override(first_var)?,
+        parse_card_override(second_var)?,
     ];
     // The chunked session's layer sums carry m*hidden values, so the
     // mailbox payload grows past the eager cap when Q36_P2P_CHUNK is set
@@ -1422,10 +1427,33 @@ fn make_multi(
     // CardStack already allocated the state pools and arenas on these contexts.
     // The borrowed loaders query free VRAM again, so only upload headroom is outstanding.
     let load = load_options(0, plan.modes.fixed_admission);
+    let reserve_bytes = load.reserve.kv_cache + load.reserve.work + load.reserve.headroom;
+    let card_plans: Vec<_> = (0..loads.len())
+        .map(|c| super::card_weights::card_upload_plan(&loads[c], c))
+        .collect();
+    let spill_args: Vec<_> = (0..loads.len())
+        .map(|c| {
+            (
+                &stack.contexts()[c],
+                card_plans[c].names.as_slice(),
+                card_plans[c].slices.as_slice(),
+                reserve_bytes,
+                env_overrides.get(c).copied().flatten(),
+            )
+        })
+        .collect();
+    let spill_plan = crate::family::step::expert_store::plan_multi_card_uploads(
+        "q36 p2p",
+        &model.weights,
+        &spill_args,
+    )?;
     let mut loaded = Vec::with_capacity(loads.len());
     for (card, set) in loads.iter().enumerate() {
         let loader = BorrowedLoader::new(&stack.contexts()[card])?;
-        let budget = host_expert_bytes.get(card).copied().unwrap_or(0);
+        let budget = spill_plan
+            .cards
+            .get(card)
+            .map_or(0, |p| p.planned_host_bytes);
         let weights = if budget != 0 {
             load_card_weights_mapped(&loader, &model.weights, set, card, load, budget)?
         } else {
@@ -1443,10 +1471,16 @@ fn make_multi(
                 info.free, floor
             )));
         }
+        let metrics = loaded[card].physical_metrics(
+            "q36 p2p",
+            crate::kernels::cuda::device_is_integrated_on(context.device())?,
+        )?;
         eprintln!(
-            "q36 cuda: card {card} (device {}) weights loaded ({} B), free after load {} B",
+            "q36 cuda: card {card} (device {}) weights loaded (device {} B, host-mapped {} B, logical {} B), free after load {} B",
             settings.cuda_devices[card],
-            loads[card].upload_bytes(),
+            metrics.device_backed_bytes,
+            metrics.host_mapped_bytes,
+            metrics.logical_bytes(),
             info.free
         );
     }
