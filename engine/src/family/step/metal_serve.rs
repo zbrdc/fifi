@@ -1405,13 +1405,15 @@ pub(crate) fn check_flint_backend(
     check_flint_selection(selection)
 }
 
-/// Starts a Flint GGUF engine on native Metal (`MetalStepRunner` + shared `SerialDecode`).
+/// Starts a Flint GGUF engine on native Metal (`MetalStepRunner` + shared `SerialDecode` with
+/// optional warm prefix reuse and framed streaming NVMe persistence).
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn start_flint_entry(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context_limit: Option<u32>,
     prefix_reuse: bool,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use super::metal_runner::MetalStepRunner;
@@ -1446,6 +1448,7 @@ pub(crate) fn start_flint_entry(
             crate::family::FLINT_PROTOCOL,
         )?
     };
+    let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
@@ -1465,6 +1468,15 @@ pub(crate) fn start_flint_entry(
             context_limit,
             max_chunk,
             reuse_limits,
+            MetalDiskTierSpec {
+                label: "flint metal",
+                family_dir: "flint",
+                adapter: "flint.metal",
+                kv_cache: kv_cache.as_ref(),
+                text_identity: &text_identity,
+                numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
+                default_on: false,
+            },
         )?;
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!(
@@ -1484,6 +1496,7 @@ pub(crate) fn start_flint_entry(
     _tokenizer_dir: &Path,
     context_limit: Option<u32>,
     _prefix_reuse: bool,
+    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_flint_backend(context_limit)?;

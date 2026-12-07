@@ -373,6 +373,11 @@ impl MetalStepRunner {
             EngError::Checkpoint(format!("{FLINT_ARCH}: block_count must be positive"))
         })?;
         let layers = spec.layers();
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
+                EngError::Checkpoint(format!("{FLINT_ARCH} metal prefix identity: {error}"))
+            })?,
+        );
 
         let mut weights = MetalWeights::from_map(map);
         weights.fuse_gates(&ctx, &gate_fuses(&layers, spec.head_dim))?;
@@ -433,13 +438,15 @@ impl MetalStepRunner {
             heads_kv: spec.heads_kv as u64,
             head_dim: spec.head_dim as u64,
         };
+        let position_encoding = spec.position_encoding();
         let mut layout_builder =
-            StepStateLayout::builder(cache_rows).position_encoding(spec.position_encoding());
+            StepStateLayout::builder(cache_rows).position_encoding(position_encoding.clone());
         for sw in sliding_slots {
             layout_builder =
                 layout_builder.push_attention(AttentionSpec::uniform(KvFormat::F16, kv_shape, sw));
         }
         let state_layout = layout_builder.finalize()?;
+        let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         let kv_bytes = state_layout.kv_slab_bytes();
         super::metal_serve::check_metal_working_set_admission(
             FLINT_ARCH,
@@ -481,6 +488,10 @@ impl MetalStepRunner {
             max_chunk,
             cache_rows,
             family: FLINT_ARCH,
+            snapshot_shape,
+            position_encoding,
+            weights_hex,
+            streaming_restore: None,
         };
 
         runner.finish_open()

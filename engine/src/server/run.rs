@@ -839,17 +839,18 @@ fn start_flint(
     if flint_is_gguf_checkpoint(&config.model_dir) {
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         {
-            if config.kv_cache.is_some() {
-                return Err(EngError::BadRequest(
-                    "engine config: Flint Metal GGUF does not attach kv_cache until unified streaming persistence lands".into(),
-                ));
-            }
+            let kv_cache = config
+                .kv_cache
+                .as_ref()
+                .map(|options| options.checked().map_err(EngError::BadRequest))
+                .transpose()?;
             let (engine, bundle, context_limit) =
                 crate::family::step::metal_serve::start_flint_entry(
                     &config.model_dir,
                     &config.tokenizer_dir,
                     config.context_limit,
                     prefix_reuse,
+                    kv_cache,
                     ready_note,
                 )?;
             return Ok(StartedEngine {
