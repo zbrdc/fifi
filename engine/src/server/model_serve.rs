@@ -742,6 +742,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,
+            spell_check_terms: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: (args.slo_mode.is_some()

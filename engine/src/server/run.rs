@@ -338,29 +338,78 @@ fn apply_replay_overrides(
     }
 }
 
-/// The spell-check dictionary `POST /v1/spell-check` reports through for this entry, or `None`
-/// when the entry names none. A dictionary that cannot load is an auxiliary failure: the engine
-/// starts without it, the route answers 400, and the reason is on stderr. Inference is never
-/// withheld over a word list.
-fn resolve_spell_check(
-    id: &str,
-    config: &EngineConfig,
-) -> Option<Arc<crate::text::spellcheck::SpellChecker>> {
-    let dictionary = config.spell_check.as_deref()?;
-    match crate::text::spellcheck::shared(dictionary) {
+/// What an engine's `spell_check` entry resolved to at start.
+#[derive(Debug)]
+enum SpellCheck {
+    /// The entry sets no `spell_check`: nothing loads.
+    Off,
+    /// The dictionary with its word lists, as the route reports through.
+    Loaded(Arc<crate::text::spellcheck::SpellChecker>),
+    /// The dictionary or one of its word lists failed to load. The engine starts without the
+    /// spell check and the route answers 400; inference is never withheld over a word list.
+    Failed(crate::text::spellcheck::LoadError),
+}
+
+impl SpellCheck {
+    /// The dictionary the route reports through, if the spell check is on.
+    fn checker(&self) -> Option<Arc<crate::text::spellcheck::SpellChecker>> {
+        match self {
+            SpellCheck::Loaded(checker) => Some(Arc::clone(checker)),
+            SpellCheck::Off | SpellCheck::Failed(_) => None,
+        }
+    }
+
+    /// The effective `spell_check` row: the dictionary's file name, or `off` with the reason a
+    /// client may read (file names, never a host path; the paths are on stderr).
+    fn dictionary_value(&self) -> String {
+        match self {
+            SpellCheck::Loaded(checker) => checker.name().to_string(),
+            SpellCheck::Failed(error) => format!("off: {}", error.reason),
+            SpellCheck::Off => "off".to_string(),
+        }
+    }
+
+    /// The effective `spell_check_terms` row: the word lists the dictionary loaded by file
+    /// name, `none` for the dictionary alone, `off` when the spell check is off.
+    fn word_lists_value(&self) -> String {
+        match self {
+            SpellCheck::Loaded(checker) if checker.word_lists().is_empty() => "none".to_string(),
+            SpellCheck::Loaded(checker) => checker.word_lists().join(", "),
+            SpellCheck::Failed(_) | SpellCheck::Off => "off".to_string(),
+        }
+    }
+}
+
+/// The spell-check dictionary `POST /v1/spell-check` reports through for this entry. The word
+/// lists are the shipped ones when the entry omits `spell_check_terms`, else the named files.
+/// A dictionary that cannot load is an auxiliary failure: the engine starts without it, the
+/// route answers 400, and the reason is on stderr.
+fn resolve_spell_check(id: &str, config: &EngineConfig) -> SpellCheck {
+    let Some(dictionary) = config.spell_check.as_deref() else {
+        return SpellCheck::Off;
+    };
+    let word_lists =
+        crate::text::spellcheck::WordLists::from_config(config.spell_check_terms.clone());
+    match crate::text::spellcheck::shared(dictionary, &word_lists) {
         Ok(checker) => {
+            let lists = checker.word_lists();
+            let layered = if lists.is_empty() {
+                String::new()
+            } else {
+                format!(" plus the word lists {}", lists.join(", "))
+            };
             eprintln!(
-                "engine {id}: spell check on (dictionary {}; POST /v1/spell-check reports, prompts are never changed)",
+                "engine {id}: spell check on (dictionary {}{layered}; POST /v1/spell-check reports, prompts are never changed)",
                 checker.name()
             );
-            Some(checker)
+            SpellCheck::Loaded(checker)
         }
         Err(error) => {
             eprintln!(
                 "engine {id}: spell check off (POST /v1/spell-check answers 400): {}",
-                describe(&error)
+                error.detail
             );
-            None
+            SpellCheck::Failed(error)
         }
     }
 }
@@ -659,11 +708,19 @@ pub(crate) fn start_one(
     // list's file name, never its directory.
     effective.push(crate::capability::effective::EffectiveSetting {
         key: "spell_check",
-        value: spell_check
-            .as_ref()
-            .map(|checker| checker.name().to_string())
-            .unwrap_or_else(|| "off".to_string()),
+        value: spell_check.dictionary_value(),
         origin: if config.spell_check.is_some() {
+            crate::capability::effective::Origin::ConfigFile
+        } else {
+            crate::capability::effective::Origin::Default
+        },
+    });
+    // The word lists the dictionary actually loaded, by file name: the shipped ones when the
+    // entry omitted the key (the default), else the named files; `off` with the dictionary.
+    effective.push(crate::capability::effective::EffectiveSetting {
+        key: "spell_check_terms",
+        value: spell_check.word_lists_value(),
+        origin: if config.spell_check_terms.is_some() {
             crate::capability::effective::Origin::ConfigFile
         } else {
             crate::capability::effective::Origin::Default
@@ -683,7 +740,7 @@ pub(crate) fn start_one(
         effective,
         model_dir: config.model_dir.clone(),
         family: config.family.clone(),
-        spell_check,
+        spell_check: spell_check.checker(),
     };
     Ok((engine, entry))
 }
@@ -1677,6 +1734,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,
+            spell_check_terms: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,
@@ -1687,6 +1745,67 @@ mod tests {
             qwen36: None,
             nemotron: None,
             gemma4: None,
+        }
+    }
+
+    /// The three outcomes of an entry's spell check, and what `/v1/system` shows for each:
+    /// nothing without `spell_check`; the dictionary with the shipped lists when the entry
+    /// omits `spell_check_terms`; and `off: <reason>`, naming the file and the line but never
+    /// a directory, when a word list is refused.
+    #[test]
+    fn spell_check_rows_name_the_dictionary_its_lists_or_the_reason_without_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = dir.path().join("test.dic");
+        std::fs::write(&dic, "4\nhello\nworld\nthe\nreceive\n").expect("write dic");
+
+        let mut config = engine_config("e", None);
+        let off = resolve_spell_check("e", &config);
+        assert!(matches!(off, SpellCheck::Off));
+        assert_eq!(off.dictionary_value(), "off");
+        assert_eq!(off.word_lists_value(), "off");
+        assert!(off.checker().is_none());
+
+        config.spell_check = Some(dic.clone());
+        let loaded = resolve_spell_check("e", &config);
+        assert_eq!(loaded.dictionary_value(), "test.dic");
+        assert_eq!(
+            loaded.word_lists_value(),
+            "inference.dic, file-extensions.dic, computing.dic",
+            "an omitted key is the shipped lists"
+        );
+        let checker = loaded.checker().expect("the route reports through it");
+        assert_eq!(checker.word_lists().len(), 3);
+
+        config.spell_check_terms = Some(Vec::new());
+        let bare = resolve_spell_check("e", &config);
+        assert_eq!(bare.dictionary_value(), "test.dic");
+        assert_eq!(bare.word_lists_value(), "none", "an explicit empty list");
+
+        let list = dir.path().join("terms.dic");
+        std::fs::write(&list, "PyTorch\n").expect("write terms");
+        config.spell_check_terms = Some(vec![list]);
+        let failed = resolve_spell_check("e", &config);
+        assert_eq!(
+            failed.dictionary_value(),
+            "off: spell check word list terms.dic line 1 refuses `PyTorch`: write it in lowercase: a lowercase term also covers the capitalized form, and a word with another capital letter is never reported"
+        );
+        assert_eq!(failed.word_lists_value(), "off");
+        assert!(failed.checker().is_none(), "the route answers 400");
+        match &failed {
+            SpellCheck::Failed(error) => {
+                assert!(
+                    !error
+                        .reason
+                        .contains(dir.path().to_str().expect("utf-8 path"))
+                );
+                assert!(error.detail.starts_with("spell check word list "));
+                assert!(
+                    error
+                        .detail
+                        .contains(dir.path().to_str().expect("utf-8 path"))
+                );
+            }
+            _ => panic!("a refused word list is a failure, not a silent dictionary"),
         }
     }
 
@@ -1753,6 +1872,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,
+            spell_check_terms: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,

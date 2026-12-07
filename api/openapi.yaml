@@ -361,7 +361,9 @@ components:
                   The retained per-key resolved configuration rows of this
                   engine: the `config effective` view over the settings it
                   actually started with, computed once at start. Empty for
-                  families whose per-key origins are not composed.
+                  families whose per-key origins are not composed. A row whose
+                  setting failed to load carries `off: <reason>` as its value,
+                  naming the file and never a directory (spell_check).
                 items:
                   $ref: "#/components/schemas/EffectiveSetting"
               sampling_defaults:
@@ -2065,7 +2067,7 @@ components:
             a long text with many unknown words is faster with false.
     SpellCheckResponse:
       type: object
-      required: [dictionary, dictionary_sha256, count, truncated, truncation, issues]
+      required: [dictionary, dictionary_sha256, word_lists, count, truncated, truncation, issues]
       properties:
         dictionary:
           type: string
@@ -2075,9 +2077,21 @@ components:
         dictionary_sha256:
           type: string
           description: >-
-            The SHA-256 of the loaded word list bytes followed by the affix
-            bytes, as 64 lowercase hex digits: the identity of the dictionary
-            that produced every suggestion below.
+            The SHA-256 of the loaded word list bytes, then the affix bytes,
+            then the bytes of every word list in word_lists order, as 64
+            lowercase hex digits: the identity of the dictionary that produced
+            every suggestion below.
+        word_lists:
+          type: array
+          description: >-
+            The file names of the word lists layered onto the dictionary, in
+            load order, as loaded: every word of each is known to the
+            dictionary. The shipped lists (inference.dic, file-extensions.dic,
+            computing.dic) when the engine's spell_check_terms key is omitted,
+            else the files it names; empty for an explicit empty list. The
+            directories are never returned.
+          items:
+            type: string
         count:
           type: integer
           description: The number of issues returned.

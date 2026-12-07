@@ -235,6 +235,13 @@ pub(crate) struct EngineConfig {
     /// never changes a prompt; whether to apply a suggestion is the client's
     /// decision. Absent: the route refuses with 400.
     pub(crate) spell_check: Option<PathBuf>,
+    /// Word lists layered onto the engine's `spell_check` dictionary, whose words the dictionary
+    /// then knows (`fifi`, `gguf`, `prefill`), so the report never carries them. Omitted: the
+    /// word lists the engine ships (`engine/dictionaries/`). `[]`: the dictionary alone. A
+    /// non-empty list: those files, each UTF-8 with one term per line. A list without
+    /// `spell_check` is refused.
+    #[serde(default)]
+    pub(crate) spell_check_terms: Option<Vec<PathBuf>>,
     /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry
     /// only: `true` marks the prompt boundary so the engine can save and restore a prefix
     /// state, `false` serves every turn as a full prefill. Unset takes the file flag when
@@ -665,6 +672,20 @@ impl Config {
             }
             if engine.model_dir.as_os_str().is_empty() {
                 errors.push(format!("engines[{index}].model_dir must not be empty"));
+            }
+            if let Some(lists) = &engine.spell_check_terms {
+                if engine.spell_check.is_none() {
+                    errors.push(format!(
+                        "engines[{index}].spell_check_terms names word lists but spell_check names no dictionary to layer them onto"
+                    ));
+                }
+                for (position, list) in lists.iter().enumerate() {
+                    if list.as_os_str().is_empty() {
+                        errors.push(format!(
+                            "engines[{index}].spell_check_terms[{position}] must not be empty"
+                        ));
+                    }
+                }
             }
             if self.engines[..index]
                 .iter()
@@ -1198,6 +1219,58 @@ mod tests {
         assert!(
             message(load(&key("1"))).contains("expected a boolean"),
             "a number"
+        );
+    }
+
+    #[test]
+    fn spell_check_terms_is_an_optional_list_of_word_list_paths_per_engine() {
+        let key = |value: &str| {
+            VALID.replace(
+                r#""family": "fake""#,
+                &format!(
+                    r#""family": "fake", "spell_check": "/usr/share/hunspell/en_US.dic", "spell_check_terms": {value}"#
+                ),
+            )
+        };
+        let engine = |text: &str| load(text).expect("valid").engines.remove(0);
+        assert_eq!(
+            engine(VALID).spell_check_terms,
+            None,
+            "absent: the shipped word lists, so the key stays unset"
+        );
+        assert_eq!(
+            engine(&key(
+                r#"["dictionaries/inference.dic", "dictionaries/computing.dic"]"#
+            ))
+            .spell_check_terms,
+            Some(vec![
+                PathBuf::from("dictionaries/inference.dic"),
+                PathBuf::from("dictionaries/computing.dic")
+            ])
+        );
+        assert_eq!(
+            engine(&key("[]")).spell_check_terms,
+            Some(Vec::new()),
+            "an explicit empty list layers nothing"
+        );
+        assert!(
+            message(load(&key(r#""inference.dic""#))).contains("expected a sequence"),
+            "a string is not a list: {}",
+            message(load(&key(r#""inference.dic""#)))
+        );
+        assert!(
+            message(load(&key(r#"[""]"#))).contains("spell_check_terms[0] must not be empty"),
+            "an empty path is refused"
+        );
+        let without_dictionary = VALID.replace(
+            r#""family": "fake""#,
+            r#""family": "fake", "spell_check_terms": ["inference.dic"]"#,
+        );
+        assert!(
+            message(load(&without_dictionary))
+                .contains("spell_check_terms names word lists but spell_check names no dictionary"),
+            "word lists need a dictionary: {}",
+            message(load(&without_dictionary))
         );
     }
 

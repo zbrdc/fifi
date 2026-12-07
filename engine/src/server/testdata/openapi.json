@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "1d721b7f754208652aecb8a7b627b635add564ce11a91881d800c24fe11f19f4",
+ "x-source-sha256": "d8720d2e633b23c4929fbd14f1c70cae8ffa08c372c1fa09bf8a8cbc71b4b61b",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -389,7 +389,7 @@
         },
         "settings": {
          "type": "array",
-         "description": "The retained per-key resolved configuration rows of this engine: the `config effective` view over the settings it actually started with, computed once at start. Empty for families whose per-key origins are not composed.",
+         "description": "The retained per-key resolved configuration rows of this engine: the `config effective` view over the settings it actually started with, computed once at start. Empty for families whose per-key origins are not composed. A row whose setting failed to load carries `off: <reason>` as its value, naming the file and never a directory (spell_check).",
          "items": {
           "$ref": "#/components/schemas/EffectiveSetting"
          }
@@ -3000,6 +3000,7 @@
     "required": [
      "dictionary",
      "dictionary_sha256",
+     "word_lists",
      "count",
      "truncated",
      "truncation",
@@ -3012,7 +3013,14 @@
      },
      "dictionary_sha256": {
       "type": "string",
-      "description": "The SHA-256 of the loaded word list bytes followed by the affix bytes, as 64 lowercase hex digits: the identity of the dictionary that produced every suggestion below."
+      "description": "The SHA-256 of the loaded word list bytes, then the affix bytes, then the bytes of every word list in word_lists order, as 64 lowercase hex digits: the identity of the dictionary that produced every suggestion below."
+     },
+     "word_lists": {
+      "type": "array",
+      "description": "The file names of the word lists layered onto the dictionary, in load order, as loaded: every word of each is known to the dictionary. The shipped lists (inference.dic, file-extensions.dic, computing.dic) when the engine's spell_check_terms key is omitted, else the files it names; empty for an explicit empty list. The directories are never returned.",
+      "items": {
+       "type": "string"
+      }
      },
      "count": {
       "type": "integer",

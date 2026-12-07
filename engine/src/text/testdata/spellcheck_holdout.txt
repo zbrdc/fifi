@@ -1,0 +1,107 @@
+# technical
+fifi loads the gguf file first and falls back to safetensors, then prefill runs on the cuda
+device while the tokenizer streams. The logits pass through softmax and argmax, and the cache
+lives in vram until the residency policy pages it out to nvme. A mixture of experts model keeps
+its moe experts in host memory, and the tokenizer uses sentencepiece with bpe merges.
+Qwen and Nemotron start through enginesrv; tensorrt and vllm are the comparison engines.
+The ggml backend dequantizes every tensor before the matmul. Attention uses gqa with a sliding
+window, the mlp is a feedforward block with silu, and a lora adapter is merged at load time
+while qlora keeps the base weights quantized.
+
+# english
+The server answers each request in turn and writes a line to the log. A model that fits in
+memory stays resident; one that does not is moved to disk and brought back when it is needed
+again. Nothing in this paragraph talks about computers, and every word is ordinary English.
+
+# programming
+The async runtime starts one task per request. The struct holds a mutex and a hashmap from an
+id to its state, and the impl applies a regex to the path before it opens the file. Errors go
+to stderr and progress to stdout, and the build runs in a worktree with a gitignore beside the
+json config and the yaml manifest. The enum covers every state, the bool flags are const, and
+the tuple comes back cleanly. Each subprocess writes to tmpfs, follows the symlink, and exits
+with a status the shell can read.
+
+# misspelled-technical
+prefilll
+prefll
+tokenzier
+toknizer
+safetensers
+safetensorrs
+gguuf
+gguff
+fifii
+quantizaton
+quantiziation
+logitts
+lofits
+softmxa
+sofmax
+argmxa
+argmaxx
+cudaa
+cdua
+worktreee
+wroktree
+vulkann
+vulkn
+pytorhc
+pytorchh
+numppy
+numpi
+onxx
+kubernets
+checkpiont
+chekpoint
+multimodle
+multimoda
+rocmm
+nvccc
+nvkc
+asycn
+asynch
+sturct
+struc
+symlnk
+symblink
+subprocss
+subprocesss
+tmpfss
+tmpfz
+jsno
+josn
+ymal
+yamml
+tensrrt
+tensorrtt
+vllmm
+vlln
+exllamma
+exlama
+hugginface
+huggingfac
+openvno
+openvinoo
+nccll
+ncc
+nvem
+nvmee
+sqll
+qsl
+gitignroe
+gitignoree
+
+# misspelled-english
+recieve
+recieved
+seperate
+definately
+occured
+teh
+adn
+hte
+wich
+thier
+untill
+writting
+heterogenous

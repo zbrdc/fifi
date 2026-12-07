@@ -218,9 +218,10 @@ pub(crate) async fn spell_check(
             entry.id
         )));
     };
-    // Provenance without the server's layout: the word list's file name and the digest of the
-    // bytes that produced every suggestion below.
+    // Provenance without the server's layout: the word list's file name, the file names of the
+    // word lists layered onto it, and the digest of the bytes that produced every suggestion.
     let dictionary = checker.name().to_string();
+    let word_lists = checker.word_lists().to_vec();
     let dictionary_sha256 = checker.sha256_hex();
     let Some(_slot) = state.spell_check_slot() else {
         return Err(ServerError::Overloaded(
@@ -266,6 +267,7 @@ pub(crate) async fn spell_check(
     Ok(Json(json!({
         "dictionary": dictionary,
         "dictionary_sha256": dictionary_sha256,
+        "word_lists": word_lists,
         "count": count,
         "truncated": truncation.is_some(),
         "truncation": truncation,
@@ -807,20 +809,28 @@ mod tests {
         assert_eq!(chat_bad, StatusCode::BAD_REQUEST, "{chat_reply}");
     }
 
+    /// An explicit empty `spell_check_terms`: the dictionary alone.
+    const NO_WORD_LISTS: crate::text::spellcheck::WordLists =
+        crate::text::spellcheck::WordLists::Files(Vec::new());
+
     /// A router whose one engine carries a spell-check dictionary
     /// (`hello`, `world`, `the`, `receive`; no `.aff`), its state, and the provenance the
-    /// response must echo: the word list's file name and the digest of its bytes.
+    /// response must echo: the word list's file name, the word lists layered onto it, and the
+    /// digest of the bytes.
     fn spelled_app(engine: &Engine) -> (Router, Arc<AppState>, Value) {
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let mut entry = testkit::entry("e1", "model-a", engine, 4_096);
         let dir = tempfile::tempdir().expect("tempdir");
         let dic = "4\nhello\nworld\nthe\nreceive\n";
         std::fs::write(dir.path().join("test.dic"), dic).expect("write dic");
-        entry.spell_check =
-            Some(crate::text::spellcheck::shared(&dir.path().join("test.dic")).expect("load"));
+        entry.spell_check = Some(
+            crate::text::spellcheck::shared(&dir.path().join("test.dic"), &NO_WORD_LISTS)
+                .expect("load"),
+        );
         let provenance = json!({
             "dictionary": "test.dic",
             "dictionary_sha256": format!("{:x}", Sha256::digest(dic)),
+            "word_lists": [],
         });
         let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
         (router(Arc::clone(&state)), state, provenance)
@@ -1124,6 +1134,160 @@ mod tests {
         assert_eq!(reply["issues"][2]["suggestions"], json!(["world's"]));
     }
 
+    /// With `spell_check_terms` omitted the dictionary carries the shipped lists: the reply
+    /// names them in order, the digest covers their bytes, a technical name is not reported
+    /// while a misspelling of it still is, and the reply keeps the contract.
+    #[tokio::test]
+    async fn spell_check_layers_the_shipped_word_lists_unless_the_entry_names_files() {
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = "4\nhello\nworld\nthe\nreceive\n";
+        std::fs::write(dir.path().join("test.dic"), dic).expect("write dic");
+        entry.spell_check = Some(
+            crate::text::spellcheck::shared(
+                &dir.path().join("test.dic"),
+                &crate::text::spellcheck::WordLists::Shipped,
+            )
+            .expect("load"),
+        );
+        let app = router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])));
+        let body = json!({
+            "model": "model-a",
+            "text": "fifi preflills the gguf wrold",
+            "suggestions": false,
+        });
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            reply["word_lists"],
+            json!(["inference.dic", "file-extensions.dic", "computing.dic"])
+        );
+        let words: Vec<&str> = reply["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .map(|issue| issue["word"].as_str().expect("word"))
+            .collect();
+        assert_eq!(words, ["preflills", "wrold"], "{reply}");
+        let mut expected = Sha256::new();
+        expected.update(dic.as_bytes());
+        for (_, text) in crate::text::spellcheck::SHIPPED_WORD_LISTS {
+            expected.update(text.as_bytes());
+        }
+        assert_eq!(
+            reply["dictionary_sha256"],
+            json!(format!("{:x}", expected.finalize()))
+        );
+        assert_schema("SpellCheckResponse", &reply);
+    }
+
+    /// Requests that arrive together share one immutable dictionary: each is served or asked to
+    /// retry by the slot limit, and every served reply carries the same provenance.
+    #[tokio::test]
+    async fn spell_check_serves_concurrent_requests_through_one_dictionary() {
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("test.dic"),
+            "4\nhello\nworld\nthe\nreceive\n",
+        )
+        .expect("write dic");
+        entry.spell_check = Some(
+            crate::text::spellcheck::shared(
+                &dir.path().join("test.dic"),
+                &crate::text::spellcheck::WordLists::Shipped,
+            )
+            .expect("load"),
+        );
+        let app = Arc::new(router(Arc::new(AppState::new(
+            testkit::API_KEY,
+            vec![entry],
+        ))));
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let app = Arc::clone(&app);
+            requests.push(tokio::spawn(async move {
+                let body = json!({
+                    "model": "model-a",
+                    "text": "fifi gguf wrold",
+                    "suggestions": false,
+                });
+                post(&app, "/v1/spell-check", &body).await
+            }));
+        }
+        let mut served = 0;
+        for request in requests {
+            let (status, reply) = request.await.expect("join");
+            assert!(
+                status == StatusCode::OK || status == StatusCode::SERVICE_UNAVAILABLE,
+                "{status} {reply}"
+            );
+            if status == StatusCode::OK {
+                served += 1;
+                let words: Vec<&str> = reply["issues"]
+                    .as_array()
+                    .expect("issues")
+                    .iter()
+                    .map(|issue| issue["word"].as_str().expect("word"))
+                    .collect();
+                assert_eq!(words, ["wrold"], "{reply}");
+                assert_eq!(reply["word_lists"].as_array().expect("lists").len(), 3);
+            }
+        }
+        assert!(served >= 1, "at least one request is served");
+    }
+
+    /// A word list layered onto the dictionary is named in the reply by its bare file name, the
+    /// digest covers its bytes, its words are not reported, and a typo still is.
+    #[tokio::test]
+    async fn spell_check_names_its_word_lists_and_reports_through_them() {
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = "4\nhello\nworld\nthe\nreceive\n";
+        let terms = "fifi\ngguf\n";
+        std::fs::write(dir.path().join("test.dic"), dic).expect("write dic");
+        std::fs::write(dir.path().join("terms.dic"), terms).expect("write terms");
+        let lists = crate::text::spellcheck::WordLists::Files(vec![dir.path().join("terms.dic")]);
+        entry.spell_check = Some(
+            crate::text::spellcheck::shared(&dir.path().join("test.dic"), &lists).expect("load"),
+        );
+        let app = router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])));
+        let body = json!({
+            "model": "model-a",
+            "text": "fifi gguf wrold",
+            "suggestions": false,
+        });
+        let (status, reply) = post(&app, "/v1/spell-check", &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["dictionary"], json!("test.dic"));
+        assert_eq!(
+            reply["word_lists"],
+            json!(["terms.dic"]),
+            "file names, never the directory"
+        );
+        let mut expected = Sha256::new();
+        expected.update(dic.as_bytes());
+        expected.update(terms.as_bytes());
+        assert_eq!(
+            reply["dictionary_sha256"],
+            json!(format!("{:x}", expected.finalize()))
+        );
+        let words: Vec<&str> = reply["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .map(|issue| issue["word"].as_str().expect("word"))
+            .collect();
+        assert_eq!(words, ["wrold"], "{reply}");
+        assert_schema("SpellCheckResponse", &reply);
+    }
+
     /// The real `en_US` word list through the route, when the host has one.
     #[tokio::test]
     async fn spell_check_serves_the_real_dictionary_end_to_end() {
@@ -1135,7 +1299,8 @@ mod tests {
         let engine = testkit::engine(Vec::new());
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
-        entry.spell_check = Some(crate::text::spellcheck::shared(path).expect("load en_US"));
+        entry.spell_check =
+            Some(crate::text::spellcheck::shared(path, &NO_WORD_LISTS).expect("load en_US"));
         let app = router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])));
         let body = json!({
             "model": "model-a",

@@ -192,6 +192,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,
+            spell_check_terms: None,
             kv_cache: None,
             prefix_reuse: None,
             slo: None,

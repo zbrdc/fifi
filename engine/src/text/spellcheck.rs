@@ -44,6 +44,18 @@
 //! engine holds. The bytes are host memory of the server process, outside the device and host
 //! admission ledgers: a word list is neither a device allocation nor an engine load window.
 //!
+//! # Word lists
+//!
+//! A language dictionary does not know a deployment's names: with `en_US`, `fifi`, `gguf` and
+//! `prefill` are reported beside `recieve`. An engine's `spell_check_terms` names word lists that
+//! are layered onto its dictionary before anything is checked: every line of every list becomes a
+//! word the dictionary knows, so a word the report never carries. A line is one run of
+//! [`MIN_WORD_LEN`] to [`MAX_WORD_LEN`] lowercase letters, and the loader refuses anything else,
+//! naming the file and the line: a term the policy could never report (`exl3`, `.gguf`,
+//! `PyTorch`) or a flag that means something else to another dictionary is a mistake an operator
+//! wants to hear about, not a word they believe is covered. The shipped lists are in
+//! `engine/dictionaries/`, with the rule for a new line in the README beside them.
+//!
 //! # Encodings
 //!
 //! The `.aff` `SET` line names the encoding of both files. UTF-8 and Latin-1 are supported, in
@@ -52,17 +64,17 @@
 //! a `SET` line, valid UTF-8 is read as UTF-8 and anything else as Latin-1, the historical
 //! default.
 
-use crate::EngError;
 use sha2::{Digest, Sha256};
 use spellbook::Dictionary;
 use std::collections::HashMap;
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// The shortest letter run reported. Three letters covers the most common English typos (`teh`,
 /// `adn`, `hte`) at the cost of flagging short domain terms a dictionary does not know: on
-/// technical prose most of the added reports are abbreviations such as `env`, `ctx` or `tok`. A
-/// custom `.dic` carrying a deployment's abbreviations removes them.
+/// technical prose most of the added reports are abbreviations such as `env`, `ctx` or `tok`. The
+/// shipped word lists carry those a prompt to this engine meets.
 pub const MIN_WORD_LEN: usize = 3;
 /// The longest run reported, in characters. A longer run is an identifier, a hash or a base64
 /// blob, not a word, and reporting it would let one issue carry an unbounded amount of text.
@@ -136,6 +148,89 @@ pub struct ScanReport {
     pub searches: usize,
 }
 
+/// The word lists the engine ships, embedded so that an installed binary carries them whatever
+/// its working directory, in the order they are layered. Each is a UTF-8 word list (one term per
+/// line, see [`add_terms`]) maintained under `engine/dictionaries/`, where the README states the
+/// rule for a new line.
+pub const SHIPPED_WORD_LISTS: [(&str, &str); 3] = [
+    (
+        "inference.dic",
+        include_str!("../../dictionaries/inference.dic"),
+    ),
+    (
+        "file-extensions.dic",
+        include_str!("../../dictionaries/file-extensions.dic"),
+    ),
+    (
+        "computing.dic",
+        include_str!("../../dictionaries/computing.dic"),
+    ),
+];
+
+/// Which word lists an engine layers onto its `spell_check` dictionary. An engine whose entry
+/// omits `spell_check_terms` gets the shipped lists; an explicit list, empty or not, is read
+/// from its files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WordLists {
+    /// The lists the engine ships, in [`SHIPPED_WORD_LISTS`] order.
+    #[default]
+    Shipped,
+    /// The configured files, in the configured order; empty layers nothing.
+    Files(Vec<PathBuf>),
+}
+
+impl WordLists {
+    /// The selection an engine's configuration asks for: omitted is [`WordLists::Shipped`], an
+    /// explicit list is its files.
+    pub fn from_config(spell_check_terms: Option<Vec<PathBuf>>) -> Self {
+        match spell_check_terms {
+            None => Self::Shipped,
+            Some(files) => Self::Files(files),
+        }
+    }
+
+    /// What a client or a log sees before anything loads: the shipped names, or the configured
+    /// files' names in order (an empty list is "none").
+    pub fn names(&self) -> Vec<String> {
+        match self {
+            Self::Shipped => SHIPPED_WORD_LISTS
+                .iter()
+                .map(|(name, _)| (*name).to_string())
+                .collect(),
+            Self::Files(files) => files.iter().map(|path| file_name(path)).collect(),
+        }
+    }
+}
+
+/// Why a dictionary, or one of its word lists, could not be loaded. The engine starts and
+/// serves without the spell check; the reason reaches two readers: `reason` carries file names
+/// but no host path, for `GET /v1/system`; `detail` carries the paths, for the operator's stderr.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadError {
+    /// The failure as a client may read it: file names, never directories.
+    pub reason: String,
+    /// The failure with every path, for stderr.
+    pub detail: String,
+}
+
+impl LoadError {
+    /// A failure of the file at `path`: the same sentence with the file name and with the path.
+    fn of_file(what: &str, path: &Path, suffix: impl fmt::Display) -> Self {
+        Self {
+            reason: format!("{what} {} {suffix}", file_name(path)),
+            detail: format!("{what} {} {suffix}", path.display()),
+        }
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.detail.fmt(f)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
 /// An immutable dictionary, shared by every engine that names the same word list.
 #[derive(Debug)]
 pub struct SpellChecker {
@@ -143,31 +238,38 @@ pub struct SpellChecker {
     /// The file name of the word list, the identifier a client sees. The directory it sits in is
     /// the operator's business and never leaves the process.
     name: String,
-    /// SHA-256 of the `.dic` bytes followed by the `.aff` bytes, so a client can record which
-    /// dictionary produced the suggestions it acted on.
+    /// The file names of the word lists layered onto the dictionary, in the order they were read;
+    /// a client sees these as it sees `name`, never the directories.
+    word_lists: Vec<String>,
+    /// SHA-256 of the `.dic` bytes, then the `.aff` bytes, then the bytes of every word list in
+    /// order, so a client can record which words produced the suggestions it acted on.
     sha256: [u8; 32],
 }
 
 impl SpellChecker {
     /// Loads the Hunspell word list at `dic`. The `.aff` rules beside it (same stem) apply when
-    /// present; without them the file is a bare word list. An unreadable file, an unsupported
-    /// encoding or a malformed dictionary is a load failure that names the file and the reason.
-    pub fn load(dic: &Path) -> Result<Self, EngError> {
+    /// present; without them the file is a bare word list. Every term of every word list in
+    /// `word_lists` is then added to the dictionary (see [`add_terms`]). An unreadable file, an
+    /// unsupported encoding, a malformed dictionary or a line that is not a term is a load
+    /// failure that names the file and the reason.
+    pub fn load(dic: &Path, word_lists: &WordLists) -> Result<Self, LoadError> {
         let words = std::fs::read(dic).map_err(|error| {
-            EngError::Checkpoint(format!(
-                "spell check dictionary {} is unreadable: {error}",
-                dic.display()
-            ))
+            LoadError::of_file(
+                "spell check dictionary",
+                dic,
+                format_args!("is unreadable: {error}"),
+            )
         })?;
         let affix_path = dic.with_extension("aff");
         let affix = match std::fs::read(&affix_path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => {
-                return Err(EngError::Checkpoint(format!(
-                    "spell check affix file {} is unreadable: {error}",
-                    affix_path.display()
-                )));
+                return Err(LoadError::of_file(
+                    "spell check affix file",
+                    &affix_path,
+                    format_args!("is unreadable: {error}"),
+                ));
             }
         };
         let encoding = match declared_encoding(&affix)? {
@@ -177,25 +279,52 @@ impl SpellChecker {
             }
             None => Encoding::Latin1,
         };
-        let dictionary = Dictionary::new(
+        let mut dictionary = Dictionary::new(
             &decode(&affix, encoding, &affix_path)?,
             &decode(&words, encoding, dic)?,
         )
         .map_err(|error| {
-            EngError::Checkpoint(format!(
-                "spell check dictionary {} failed to parse: {error}",
-                dic.display()
-            ))
+            LoadError::of_file(
+                "spell check dictionary",
+                dic,
+                format_args!("failed to parse: {error}"),
+            )
         })?;
         let mut hasher = Sha256::new();
         hasher.update(&words);
         hasher.update(&affix);
+        let mut lists = Vec::new();
+        match word_lists {
+            WordLists::Shipped => {
+                for (name, text) in SHIPPED_WORD_LISTS {
+                    add_terms(&mut dictionary, text, name)?;
+                    hasher.update(text.as_bytes());
+                    lists.push(name.to_string());
+                }
+            }
+            WordLists::Files(files) => {
+                for file in files {
+                    let bytes = read_word_list(file)?;
+                    let text = std::str::from_utf8(&bytes).map_err(|error| {
+                        LoadError::of_file(
+                            "spell check word list",
+                            file,
+                            format_args!(
+                                "is not valid UTF-8 at byte {}: {error}",
+                                error.valid_up_to()
+                            ),
+                        )
+                    })?;
+                    add_terms(&mut dictionary, text, &file.display().to_string())?;
+                    hasher.update(&bytes);
+                    lists.push(file_name(file));
+                }
+            }
+        }
         Ok(Self {
             dictionary,
-            name: dic
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            name: file_name(dic),
+            word_lists: lists,
             sha256: hasher.finalize().into(),
         })
     }
@@ -205,7 +334,13 @@ impl SpellChecker {
         &self.name
     }
 
-    /// The identity of the loaded dictionary and affix bytes.
+    /// The file names of the word lists layered onto the dictionary, in load order; empty when
+    /// the engine asked for none.
+    pub fn word_lists(&self) -> &[String] {
+        &self.word_lists
+    }
+
+    /// The identity of the loaded dictionary, affix and word list bytes.
     pub fn sha256(&self) -> [u8; 32] {
         self.sha256
     }
@@ -244,10 +379,12 @@ type Registry = HashMap<RegistryKey, Weak<SpellChecker>>;
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
-/// The shared dictionary for `dic`: the instance this process already holds for the same bytes
-/// and file name, or a new one. Loading reads the files; sharing is decided by content.
-pub fn shared(dic: &Path) -> Result<Arc<SpellChecker>, EngError> {
-    let loaded = Arc::new(SpellChecker::load(dic)?);
+/// The shared dictionary for `dic` with `word_lists` layered onto it: the instance this process
+/// already holds for the same dictionary, word lists and file names, or a new one. Loading reads
+/// the files; sharing is decided by content, so an engine that names the shipped lists and one
+/// that names the same files share one instance.
+pub fn shared(dic: &Path, word_lists: &WordLists) -> Result<Arc<SpellChecker>, LoadError> {
+    let loaded = Arc::new(SpellChecker::load(dic, word_lists)?);
     let key = (loaded.name().to_string(), loaded.sha256());
     let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     let mut held = registry.lock().unwrap_or_else(|error| error.into_inner());
@@ -257,6 +394,141 @@ pub fn shared(dic: &Path) -> Result<Arc<SpellChecker>, EngError> {
     held.retain(|_, weak| weak.strong_count() > 0);
     held.insert(key, Arc::downgrade(&loaded));
     Ok(loaded)
+}
+
+/// The file name of `path` as a client sees it: never the directory.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The bytes of the word list at `path`, or a load failure that names the file.
+fn read_word_list(path: &Path) -> Result<Vec<u8>, LoadError> {
+    std::fs::read(path).map_err(|error| {
+        LoadError::of_file(
+            "spell check word list",
+            path,
+            format_args!("is unreadable: {error}"),
+        )
+    })
+}
+
+/// Adds every term of `text`, the contents of the word list `label` names, to `dictionary`. A
+/// term is one run of [`MIN_WORD_LEN`] to [`MAX_WORD_LEN`] lowercase letters; a blank line is
+/// skipped and any other line is refused, naming the list and the line. The policy could never
+/// report what a refused line describes, and the operator needs to hear that rather than believe
+/// the word is covered. A term carries no flag: the letters after a slash mean different things
+/// to different dictionaries, and the run the policy reports has no slash anyway.
+fn add_terms(dictionary: &mut Dictionary, text: &str, label: &str) -> Result<(), LoadError> {
+    for (index, line) in text.lines().enumerate() {
+        let term = line.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let refused = |reason: String| LoadError {
+            reason: format!(
+                "spell check word list {} line {} refuses `{term}`: {reason}",
+                Path::new(label)
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_else(|| label.into()),
+                index + 1
+            ),
+            detail: format!(
+                "spell check word list {label} line {} refuses `{term}`: {reason}",
+                index + 1
+            ),
+        };
+        if let Some(ch) = term.chars().find(|ch| !ch.is_alphabetic()) {
+            return Err(refused(format!(
+                "a term is one run of letters and `{ch}` is not one; a digit, a dot, a slash, a \
+                 hyphen or a space ends the run the policy reports, so this word needs no entry"
+            )));
+        }
+        if term.chars().any(char::is_uppercase) {
+            return Err(refused(
+                "write it in lowercase: a lowercase term also covers the capitalized form, and a \
+                 word with another capital letter is never reported"
+                    .to_string(),
+            ));
+        }
+        let letters = term.chars().count();
+        if letters < MIN_WORD_LEN {
+            return Err(refused(format!(
+                "the policy never reports a run shorter than {MIN_WORD_LEN} letters"
+            )));
+        }
+        if letters > MAX_WORD_LEN {
+            return Err(refused(format!(
+                "the policy never reports a run longer than {MAX_WORD_LEN} characters"
+            )));
+        }
+        dictionary
+            .add(term)
+            .map_err(|error| refused(format!("the dictionary refused it: {error}")))?;
+    }
+    Ok(())
+}
+
+/// The encodings a dictionary may declare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    Latin1,
+}
+
+/// The encoding the `.aff` `SET` line declares, or `None` when it declares none. An encoding
+/// this module cannot read is refused here, naming it.
+fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, LoadError> {
+    for line in affix.split(|byte| *byte == b'\n') {
+        let Some(rest) = line.strip_prefix(b"SET ") else {
+            continue;
+        };
+        let declared = String::from_utf8_lossy(rest).trim().to_string();
+        // Word lists spell the same encoding several ways and in any case, so the letters and
+        // digits alone decide; the diagnostic still names what the file declared.
+        let name: String = declared
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|letter| letter.to_ascii_uppercase())
+            .collect();
+        return match name.as_str() {
+            "UTF8" => Ok(Some(Encoding::Utf8)),
+            "ISO88591" | "LATIN1" => Ok(Some(Encoding::Latin1)),
+            _ => {
+                let reason = format!(
+                    "spell check dictionary declares the unsupported encoding {declared}; \
+                     supported encodings are UTF-8 and Latin-1"
+                );
+                Err(LoadError {
+                    reason,
+                    detail: reason.clone(),
+                })
+            }
+        };
+    }
+    Ok(None)
+}
+
+/// The bytes as text in `encoding`. A UTF-8 file that is not valid UTF-8 is refused, naming the
+/// file and the byte where the first invalid sequence starts.
+fn decode(bytes: &[u8], encoding: Encoding, path: &Path) -> Result<String, LoadError> {
+    match encoding {
+        Encoding::Utf8 => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|error| {
+                LoadError::of_file(
+                    "spell check file",
+                    path,
+                    format_args!(
+                        "is not valid UTF-8 at byte {}: {error}",
+                        error.valid_up_to()
+                    ),
+                )
+            }),
+        Encoding::Latin1 => Ok(bytes.iter().map(|byte| *byte as char).collect()),
+    }
 }
 
 /// One request's scan: the bounds it is served under, the suggestion budget it has left, the
@@ -443,57 +715,6 @@ fn straight_apostrophes(word: &str) -> String {
     }
 }
 
-/// The encodings a dictionary may declare.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Encoding {
-    Utf8,
-    Latin1,
-}
-
-/// The encoding the `.aff` `SET` line declares, or `None` when it declares none. An encoding
-/// this module cannot read is refused here, naming it.
-fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, EngError> {
-    for line in affix.split(|byte| *byte == b'\n') {
-        let Some(rest) = line.strip_prefix(b"SET ") else {
-            continue;
-        };
-        let declared = String::from_utf8_lossy(rest).trim().to_string();
-        // Word lists spell the same encoding several ways and in any case, so the letters and
-        // digits alone decide; the diagnostic still names what the file declared.
-        let name: String = declared
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|letter| letter.to_ascii_uppercase())
-            .collect();
-        return match name.as_str() {
-            "UTF8" => Ok(Some(Encoding::Utf8)),
-            "ISO88591" | "LATIN1" => Ok(Some(Encoding::Latin1)),
-            _ => Err(EngError::Checkpoint(format!(
-                "spell check dictionary declares the unsupported encoding {declared}; \
-                 supported encodings are UTF-8 and Latin-1"
-            ))),
-        };
-    }
-    Ok(None)
-}
-
-/// The bytes as text in `encoding`. A UTF-8 file that is not valid UTF-8 is refused, naming the
-/// file and the byte where the first invalid sequence starts.
-fn decode(bytes: &[u8], encoding: Encoding, path: &Path) -> Result<String, EngError> {
-    match encoding {
-        Encoding::Utf8 => std::str::from_utf8(bytes)
-            .map(str::to_string)
-            .map_err(|error| {
-                EngError::Checkpoint(format!(
-                    "spell check file {} is not valid UTF-8 at byte {}: {error}",
-                    path.display(),
-                    error.valid_up_to()
-                ))
-            }),
-        Encoding::Latin1 => Ok(bytes.iter().map(|byte| *byte as char).collect()),
-    }
-}
-
 /// The byte ranges of `text` that are never prose: fenced code blocks (three or more backticks),
 /// inline code spans (one or two backticks), and whitespace-delimited tokens holding a path, a
 /// domain, a file name or a URL: a `.`, `/` or `\` followed by more token text (`name.ext`,
@@ -628,7 +849,10 @@ fn closes(after: Option<char>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    /// An explicit empty `spell_check_terms`: the dictionary alone.
+    const NO_LISTS: WordLists = WordLists::Files(Vec::new());
 
     const AFF: &str = "SET ISO-8859-1\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
     const DIC: &str = "6\nhello\nworld\nthe\nreceive\nKubernetes\ndon't\n";
@@ -644,12 +868,10 @@ mod tests {
 
     fn checker() -> SpellChecker {
         let dir = tempfile::tempdir().expect("tempdir");
-        SpellChecker::load(&write(
-            dir.path(),
-            "test",
-            DIC.as_bytes(),
-            Some(AFF.as_bytes()),
-        ))
+        SpellChecker::load(
+            &write(dir.path(), "test", DIC.as_bytes(), Some(AFF.as_bytes())),
+            &[],
+        )
         .expect("load")
     }
 
@@ -835,12 +1057,15 @@ mod tests {
     #[test]
     fn suggestions_stay_bounded() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let checker = SpellChecker::load(&write(
-            dir.path(),
-            "many",
-            b"5\nhello\nworld\nthe\nreceive\nwrold\n",
-            Some(AFF.as_bytes()),
-        ))
+        let checker = SpellChecker::load(
+            &write(
+                dir.path(),
+                "many",
+                b"5\nhello\nworld\nthe\nreceive\nwrold\n",
+                Some(AFF.as_bytes()),
+            ),
+            &NO_LISTS,
+        )
         .expect("load");
         let issues = reported(&checker, "wrolds");
         assert_eq!(issues.len(), 1);
@@ -935,7 +1160,8 @@ mod tests {
     fn a_word_list_without_affix_rules_loads_and_checks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let checker =
-            SpellChecker::load(&write(dir.path(), "bare", DIC.as_bytes(), None)).expect("load");
+            SpellChecker::load(&write(dir.path(), "bare", DIC.as_bytes(), None), &NO_LISTS)
+                .expect("load");
         assert_eq!(
             reported(&checker, "hello wrold"),
             vec![(6, "wrold", vec!["world".to_string()])]
@@ -945,13 +1171,10 @@ mod tests {
     #[test]
     fn a_missing_or_malformed_dictionary_is_a_load_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let missing = SpellChecker::load(&dir.path().join("absent.dic"));
-        assert!(
-            matches!(missing, Err(EngError::Checkpoint(_))),
-            "{missing:?}"
-        );
+        let missing = SpellChecker::load(&dir.path().join("absent.dic"), &NO_LISTS);
+        assert!(missing.is_err(), "{missing:?}");
         std::fs::write(dir.path().join("bad.dic"), "not a count\nhello\n").expect("write dic");
-        assert!(SpellChecker::load(&dir.path().join("bad.dic")).is_err());
+        assert!(SpellChecker::load(&dir.path().join("bad.dic"), &NO_LISTS).is_err());
     }
 
     /// The identity a client sees is the file name and the digest of the bytes that were read.
@@ -959,7 +1182,7 @@ mod tests {
     fn the_name_is_the_file_name_and_the_digest_covers_the_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "test", DIC.as_bytes(), Some(AFF.as_bytes()));
-        let checker = SpellChecker::load(&path).expect("load");
+        let checker = SpellChecker::load(&path, &NO_LISTS).expect("load");
         assert_eq!(checker.name(), "test.dic");
         let mut hasher = Sha256::new();
         hasher.update(DIC.as_bytes());
@@ -978,7 +1201,7 @@ mod tests {
         // `café` in Latin-1: the byte 0xE9 is not valid UTF-8.
         let latin1 = b"2\ncaf\xe9\nworld\n";
         let path = write(dir.path(), "l1", latin1, Some(b"SET ISO-8859-1\nTRY abc\n"));
-        let checker = SpellChecker::load(&path).expect("load Latin-1");
+        let checker = SpellChecker::load(&path, &NO_LISTS).expect("load Latin-1");
         assert_eq!(checker.name(), "l1.dic");
         let mut scanner = checker.scan(ScanLimits::request(), true);
         scanner.scan(None, "café wrold");
@@ -998,7 +1221,7 @@ mod tests {
             b"2\nhello\nworld\n",
             Some(b"SET cp1251\n"),
         );
-        let error = SpellChecker::load(&refused).expect_err("an unreadable encoding");
+        let error = SpellChecker::load(&refused, &NO_LISTS).expect_err("an unreadable encoding");
         let message = format!("{error:?}");
         assert!(message.contains("cp1251"), "{message}");
         assert!(message.contains("UTF-8"), "{message}");
@@ -1015,7 +1238,7 @@ mod tests {
         ));
 
         let invalid = write(dir.path(), "broken", latin1, Some(b"SET UTF-8\n"));
-        let error = SpellChecker::load(&invalid).expect_err("invalid UTF-8");
+        let error = SpellChecker::load(&invalid, &NO_LISTS).expect_err("invalid UTF-8");
         assert!(
             format!("{error:?}").contains("not valid UTF-8"),
             "{error:?}"
@@ -1023,7 +1246,7 @@ mod tests {
 
         // Without a `SET` line, bytes that are not UTF-8 are read as Latin-1.
         let undeclared = write(dir.path(), "undeclared", latin1, None);
-        assert!(SpellChecker::load(&undeclared).is_ok());
+        assert!(SpellChecker::load(&undeclared, &NO_LISTS).is_ok());
     }
 
     /// Engines that name the same word list share one immutable instance; different bytes do
@@ -1036,17 +1259,565 @@ mod tests {
         std::fs::copy(&first, &renamed).expect("copy");
         let other = write(dir.path(), "two", b"2\nhello\nworld\n", None);
 
-        let a = shared(&first).expect("load");
-        let b = shared(&first).expect("load again");
+        let a = shared(&first, &NO_LISTS).expect("load");
+        let b = shared(&first, &NO_LISTS).expect("load again");
         assert!(Arc::ptr_eq(&a, &b), "the same word list is one instance");
         // A copy under another name is another identity, because the name is what a client sees.
-        let c = shared(&renamed).expect("load the copy");
+        let c = shared(&renamed, &NO_LISTS).expect("load the copy");
         assert!(!Arc::ptr_eq(&a, &c));
-        let d = shared(&other).expect("load other bytes");
+        let d = shared(&other, &NO_LISTS).expect("load other bytes");
         assert!(!Arc::ptr_eq(&a, &d));
         assert_eq!(a.name(), "one.dic");
         assert_eq!(c.name(), "one-copy.dic");
         assert_eq!(d.name(), "two.dic");
+    }
+
+    /// The shipped word lists, as the engine reads them.
+    const INFERENCE_TERMS: &str = include_str!("../../dictionaries/inference.dic");
+    const EXTENSION_TERMS: &str = include_str!("../../dictionaries/file-extensions.dic");
+    const COMPUTING_TERMS: &str = include_str!("../../dictionaries/computing.dic");
+
+    /// Misspellings that must stay reported whatever a word list adds: a term that hides one of
+    /// these is a mistake, and the last one is a misspelling that occurs in real documentation.
+    const MISSPELLINGS: &[&str] = &[
+        "teh",
+        "adn",
+        "hte",
+        "recieve",
+        "recieved",
+        "seperate",
+        "definately",
+        "occured",
+        "wich",
+        "thier",
+        "untill",
+        "adress",
+        "beleive",
+        "calender",
+        "concious",
+        "embarass",
+        "existance",
+        "independant",
+        "knowlege",
+        "neccessary",
+        "occurence",
+        "persue",
+        "rythm",
+        "suprise",
+        "writting",
+        "heterogenous",
+        "wrold",
+    ];
+
+    /// Writes the shipped word lists into `dir` under their shipped names.
+    fn shipped_lists(dir: &Path) -> Vec<PathBuf> {
+        [
+            ("inference.dic", INFERENCE_TERMS),
+            ("file-extensions.dic", EXTENSION_TERMS),
+            ("computing.dic", COMPUTING_TERMS),
+        ]
+        .into_iter()
+        .map(|(name, text)| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).expect("write shipped list");
+            path
+        })
+        .collect()
+    }
+
+    /// A word list layered onto the dictionary: every term is known, lowercase or capitalized,
+    /// a typo stays reported with its suggestion, the name stays the dictionary's, the word list
+    /// is named, and the identity covers the word list's bytes.
+    #[test]
+    fn a_word_list_makes_its_terms_known_and_leaves_typos_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "layered", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let list = dir.path().join("terms.dic");
+        let terms = "fifi\ngguf\n\r\n\n";
+        std::fs::write(&list, terms).expect("write terms");
+        let plain = SpellChecker::load(&dic, &NO_LISTS).expect("load");
+        let layered =
+            SpellChecker::load(&dic, &WordLists::Files(vec![list.clone()])).expect("load");
+
+        let text = "fifi Fifi gguf wrold";
+        let words = |checker: &SpellChecker| {
+            reported(checker, text)
+                .into_iter()
+                .map(|(start, word, _)| (start, word))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            words(&plain),
+            vec![(0, "fifi"), (5, "Fifi"), (10, "gguf"), (15, "wrold")],
+            "without the word list every name is unknown"
+        );
+        assert_eq!(
+            reported(&layered, text),
+            vec![(15, "wrold", vec!["world".to_string()])],
+            "the word list covers its terms and nothing else"
+        );
+
+        assert_eq!(
+            layered.name(),
+            "layered.dic",
+            "the dictionary keeps its name"
+        );
+        assert_eq!(layered.word_lists(), ["terms.dic"]);
+        assert_ne!(plain.sha256(), layered.sha256());
+        let mut expected = Sha256::new();
+        expected.update(DIC.as_bytes());
+        expected.update(AFF.as_bytes());
+        expected.update(terms.as_bytes());
+        assert_eq!(
+            layered.sha256_hex(),
+            expected
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            "the identity is the dictionary, the affix rules and then every word list"
+        );
+    }
+
+    /// Every line that is not a term is refused with its file and line number, and nothing loads:
+    /// the operator needs to hear that the word is not covered, not believe it is.
+    #[test]
+    fn a_word_list_line_that_is_not_a_term_is_refused_with_its_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "strict", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let list = dir.path().join("terms.dic");
+        let cases = [
+            ("PyTorch", "write it in lowercase"),
+            ("FIFI", "write it in lowercase"),
+            ("exl3", "one run of letters"),
+            (".gguf", "one run of letters"),
+            ("fifi/S", "one run of letters"),
+            ("two words", "one run of letters"),
+            ("top-k", "one run of letters"),
+            ("kv", "shorter than 3 letters"),
+        ];
+        for (line, reason) in cases {
+            std::fs::write(&list, format!("fifi\n{line}\n")).expect("write terms");
+            let error = SpellChecker::load(&dic, &WordLists::Files(vec![list.clone()]))
+                .expect_err("a line that is not a term is refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("terms.dic line 2 refuses"),
+                "{line}: {message}"
+            );
+            assert!(message.contains(reason), "{line}: {message} lacks {reason}");
+        }
+        std::fs::write(&list, "w".repeat(MAX_WORD_LEN + 1)).expect("write terms");
+        let error =
+            SpellChecker::load(&dic, &WordLists::Files(vec![list.clone()])).expect_err("too long");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("longer than {MAX_WORD_LEN}")),
+            "{error}"
+        );
+    }
+
+    /// A word list that cannot be read, or that is not UTF-8, fails the load and names the file.
+    #[test]
+    fn an_unreadable_or_non_utf8_word_list_is_a_load_failure_naming_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "lists", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let absent = dir.path().join("absent-terms.dic");
+        let error =
+            SpellChecker::load(&dic, &WordLists::Files(vec![absent.clone()])).expect_err("absent");
+        assert!(error.to_string().contains("absent-terms.dic"), "{error}");
+        let latin = dir.path().join("latin-terms.dic");
+        std::fs::write(&latin, b"fifi\ncaf\xe9\n").expect("write terms");
+        let error =
+            SpellChecker::load(&dic, &WordLists::Files(vec![latin.clone()])).expect_err("bytes");
+        assert!(
+            error
+                .to_string()
+                .contains("latin-terms.dic is not valid UTF-8 at byte 5"),
+            "{error}"
+        );
+    }
+
+    /// Engines that name the same dictionary and the same word lists share one instance; other
+    /// word lists, or none, are another identity.
+    #[test]
+    fn the_same_word_lists_share_one_instance_and_other_ones_do_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "one", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let first = write(dir.path(), "terms", b"fifi\n", None);
+        let second = write(dir.path(), "more-terms", b"gguf\n", None);
+
+        let a = shared(&dic, &WordLists::Files(vec![first.clone()])).expect("load");
+        let b = shared(&dic, &WordLists::Files(vec![first.clone()])).expect("load again");
+        assert!(Arc::ptr_eq(&a, &b), "the same word lists are one instance");
+        let bare = shared(&dic, &NO_LISTS).expect("load bare");
+        assert!(!Arc::ptr_eq(&a, &bare), "no word list is another identity");
+        let other = shared(&dic, &WordLists::Files(vec![first.clone(), second.clone()]))
+            .expect("load both");
+        assert!(
+            !Arc::ptr_eq(&a, &other),
+            "more word lists are another identity"
+        );
+        let reversed = shared(&dic, &WordLists::Files(vec![second, first])).expect("load reversed");
+        assert!(
+            !Arc::ptr_eq(&other, &reversed),
+            "the order is part of the identity"
+        );
+        assert_eq!(other.word_lists(), ["terms.dic", "more-terms.dic"]);
+        assert_eq!(bare.word_lists(), []);
+    }
+
+    /// The shipped lists follow their format: one lowercase term per line, sorted, unique,
+    /// within the policy's lengths, and no term in two lists.
+    #[test]
+    fn the_shipped_word_lists_follow_their_format() {
+        let shipped = [
+            ("inference.dic", INFERENCE_TERMS, 100),
+            ("file-extensions.dic", EXTENSION_TERMS, 50),
+            ("computing.dic", COMPUTING_TERMS, 300),
+        ];
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for (name, text, floor) in shipped {
+            assert!(text.ends_with('\n'), "{name} ends with a newline");
+            let terms: Vec<&str> = text.lines().collect();
+            assert!(terms.len() >= floor, "{name} holds {} terms", terms.len());
+            assert!(
+                terms.windows(2).all(|pair| pair[0] < pair[1]),
+                "{name} is sorted and has no duplicate"
+            );
+            for term in terms {
+                assert!(
+                    term.chars().all(|letter| letter.is_ascii_lowercase()),
+                    "{name}: {term:?} is not lowercase letters"
+                );
+                assert!(
+                    (MIN_WORD_LEN..=MAX_WORD_LEN).contains(&term.chars().count()),
+                    "{name}: {term:?} is outside the lengths the policy reports"
+                );
+                if let Some(other) = seen.insert(term, name) {
+                    panic!("{term:?} is in {other} and {name}");
+                }
+            }
+        }
+        assert!(
+            !seen.contains_key("gemma"),
+            "a term en_US knows needs no line"
+        );
+    }
+
+    /// Layered onto a dictionary, the shipped lists accept names from each of them while every
+    /// common misspelling stays reported.
+    #[test]
+    fn the_shipped_word_lists_cover_names_and_keep_misspellings_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "shipped", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let checker = SpellChecker::load(&dic, &WordLists::Shipped).expect("load");
+        assert_eq!(
+            checker.word_lists(),
+            ["inference.dic", "file-extensions.dic", "computing.dic"]
+        );
+        for quiet in [
+            "fifi, Fifi gguf safetensors",
+            "the prefill logits the tokenizer",
+            "the gitignore csv the yaml",
+            "cuda env ctx the worktree",
+            "the enginesrv linux vram cpu",
+        ] {
+            assert!(
+                reported(&checker, quiet).is_empty(),
+                "{quiet:?} must stay quiet"
+            );
+        }
+        for misspelling in MISSPELLINGS {
+            assert_eq!(
+                reported(&checker, misspelling).len(),
+                1,
+                "{misspelling} must stay reported"
+            );
+        }
+    }
+
+    /// An omitted `spell_check_terms` selects the shipped lists; an explicit list, empty or
+    /// not, selects its files. What a client sees is the same in both forms.
+    #[test]
+    fn the_selection_is_the_shipped_lists_unless_the_entry_names_files() {
+        assert_eq!(WordLists::from_config(None), WordLists::Shipped);
+        assert_eq!(
+            WordLists::Shipped.names(),
+            ["inference.dic", "file-extensions.dic", "computing.dic"]
+        );
+        let files = WordLists::from_config(Some(Vec::new()));
+        assert_eq!(files, WordLists::Files(Vec::new()));
+        assert_eq!(files.names(), Vec::<String>::new());
+        let named = WordLists::from_config(Some(vec![
+            PathBuf::from("/dictionaries/terms.dic"),
+            PathBuf::from("more-terms.dic"),
+        ]));
+        assert_eq!(
+            named.names(),
+            ["terms.dic", "more-terms.dic"],
+            "file names only"
+        );
+    }
+
+    /// The embedded lists and the same files read from the repository are one identity: the
+    /// same digest, the same names, and one shared instance. A binary and a checkout agree.
+    #[test]
+    fn the_embedded_shipped_lists_and_the_repository_files_are_one_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "identity", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let dictionaries = Path::new(env!("CARGO_MANIFEST_DIR")).join("dictionaries");
+        let files = SHIPPED_WORD_LISTS
+            .iter()
+            .map(|(name, _)| dictionaries.join(name))
+            .collect();
+        let embedded = SpellChecker::load(&dic, &WordLists::Shipped).expect("load embedded");
+        let from_files =
+            SpellChecker::load(&dic, &WordLists::Files(files.clone())).expect("load from files");
+        assert_eq!(embedded.word_lists(), from_files.word_lists());
+        assert_eq!(embedded.sha256_hex(), from_files.sha256_hex());
+        // The repository files are the embedded bytes, line for line.
+        for (name, text) in SHIPPED_WORD_LISTS {
+            let on_disk = std::fs::read_to_string(dictionaries.join(name)).expect("read list");
+            assert_eq!(text, on_disk, "{name} differs from the embedded copy");
+        }
+        let a = shared(&dic, &WordLists::Shipped).expect("share embedded");
+        let b = shared(&dic, &WordLists::Files(files)).expect("share files");
+        assert!(Arc::ptr_eq(&a, &b), "one registry, one instance");
+    }
+
+    /// A load failure reaches two readers: the reason a client sees names files, never a
+    /// directory; the detail on stderr carries the path.
+    #[test]
+    fn a_load_failure_names_the_file_without_the_host_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dic = write(dir.path(), "reasons", DIC.as_bytes(), Some(AFF.as_bytes()));
+        let list = dir.path().join("terms.dic");
+        std::fs::write(&list, "PyTorch\n").expect("write terms");
+        let error =
+            SpellChecker::load(&dic, &WordLists::Files(vec![list.clone()])).expect_err("refused");
+        assert!(
+            error
+                .reason
+                .contains("word list terms.dic line 1 refuses `PyTorch`"),
+            "{}",
+            error.reason
+        );
+        assert!(
+            !error
+                .reason
+                .contains(dir.path().to_str().expect("utf-8 path"))
+        );
+        assert!(
+            error
+                .detail
+                .contains(dir.path().to_str().expect("utf-8 path"))
+        );
+        assert_eq!(error.to_string(), error.detail, "Display is the detail");
+        let absent = dir.path().join("absent-terms.dic");
+        let error = SpellChecker::load(&dic, &WordLists::Files(vec![absent])).expect_err("absent");
+        assert!(
+            error
+                .reason
+                .starts_with("spell check word list absent-terms.dic is unreadable")
+        );
+        assert!(!error.reason.contains('/'), "{}", error.reason);
+    }
+
+    /// Resident bytes of this process, Linux only.
+    fn resident_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// What the shipped lists cost on the real `en_US`: the load overhead (minimum of five
+    /// loads each way, so the lists' share is the difference), the memory per instance
+    /// (resident bytes over four held instances each way, minus four bare ones), the scan
+    /// latency on a thousand words each way, and the registry hit. Printed for the record;
+    /// the assertions are only the loose bounds the feature promises. Skipped without `en_US`.
+    #[test]
+    fn the_shipped_lists_cost_little_to_load_hold_and_scan() {
+        let path = Path::new("/usr/share/hunspell/en_US.dic");
+        if !path.exists() {
+            println!("no /usr/share/hunspell/en_US.dic on this host; skipped");
+            return;
+        }
+        let shortest_load = |lists: &WordLists| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    let checker = SpellChecker::load(path, lists).expect("load");
+                    let elapsed = started.elapsed();
+                    std::hint::black_box(&checker);
+                    elapsed
+                })
+                .min()
+                .expect("five loads")
+        };
+        let bare = shortest_load(&NO_LISTS);
+        let with = shortest_load(&WordLists::Shipped);
+        println!(
+            "en_US load, minimum of five: bare {bare:?}; with the shipped lists {with:?}; the lists add {:?}",
+            with.saturating_sub(bare)
+        );
+        assert!(bare < Duration::from_secs(10), "en_US load {bare:?}");
+        assert!(
+            with < Duration::from_secs(10),
+            "en_US load with lists {with:?}"
+        );
+
+        let held = |lists: &WordLists| -> Vec<SpellChecker> {
+            (0..4)
+                .map(|_| SpellChecker::load(path, lists).expect("load"))
+                .collect()
+        };
+        if let (Some(start), Some(bare_held), Some(with_held)) = (
+            resident_kib(),
+            {
+                let instances = held(&NO_LISTS);
+                let resident = resident_kib();
+                std::hint::black_box(&instances);
+                resident
+            },
+            {
+                let instances = held(&WordLists::Shipped);
+                let resident = resident_kib();
+                std::hint::black_box(&instances);
+                resident
+            },
+        ) {
+            let bare_each = bare_held.saturating_sub(start) / 4;
+            let with_each = with_held.saturating_sub(start) / 4;
+            println!(
+                "resident per held instance: bare {bare_each} KiB; with the shipped lists {with_each} KiB; the lists add {} KiB",
+                with_each.saturating_sub(bare_each)
+            );
+        } else {
+            println!("no /proc/self/status; memory not measured on this host");
+        }
+
+        let text = "fifi gguf prefill wrold ".repeat(250);
+        let shortest_scan = |checker: &SpellChecker| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    let mut scanner = checker.scan(ScanLimits::request(), false);
+                    scanner.scan(None, &text);
+                    let report = scanner.finish();
+                    let elapsed = started.elapsed();
+                    (elapsed, report.issues.len())
+                })
+                .min_by_key(|(elapsed, _)| *elapsed)
+                .expect("five scans")
+        };
+        let bare_checker = SpellChecker::load(path, &NO_LISTS).expect("load");
+        let with_checker = SpellChecker::load(path, &WordLists::Shipped).expect("load");
+        let (bare_scan, bare_issues) = shortest_scan(&bare_checker);
+        let (with_scan, with_issues) = shortest_scan(&with_checker);
+        println!(
+            "scan of 1000 words, minimum of five: bare {bare_scan:?} ({bare_issues} issues); with the shipped lists {with_scan:?} ({with_issues} issues)"
+        );
+        assert_eq!(bare_issues, 1_000, "every word unknown without the lists");
+        assert_eq!(with_issues, 500, "only the misspellings with the lists");
+
+        let started = Instant::now();
+        let again = shared(path, &WordLists::Shipped).expect("share");
+        println!("registry hit: {:?}", started.elapsed());
+        drop(again);
+    }
+
+    /// The independent holdout: technical prose, ordinary English and programming discussion
+    /// with the real `en_US`, then deliberately misspelled technical and English words. The
+    /// shipped lists must remove the false positives on correctly spelled technical prose and
+    /// keep every misspelling reported. The host needs `en_US`; otherwise the test is skipped.
+    #[test]
+    fn the_holdout_loses_its_false_positives_and_keeps_its_misspellings() {
+        let path = Path::new("/usr/share/hunspell/en_US.dic");
+        if !path.exists() {
+            println!("no /usr/share/hunspell/en_US.dic on this host; skipped");
+            return;
+        }
+        const HOLDOUT: &str = include_str!("testdata/spellcheck_holdout.txt");
+        let mut sections: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut current = "";
+        for line in HOLDOUT.lines() {
+            if let Some(name) = line.strip_prefix("# ") {
+                current = name;
+                sections.entry(name).or_default();
+            } else if !line.trim().is_empty() {
+                sections.get_mut(current).expect("a section").push(line);
+            }
+        }
+        let bare = SpellChecker::load(path, &NO_LISTS).expect("load en_US");
+        let shipped = SpellChecker::load(path, &WordLists::Shipped).expect("load with lists");
+        let sentences = |name: &str| sections[name].join("\n");
+        let reported_words = |checker: &SpellChecker, text: &str| -> Vec<String> {
+            let mut scanner = checker.scan(ScanLimits::request(), false);
+            scanner.scan(None, text);
+            scanner
+                .finish()
+                .issues
+                .into_iter()
+                .map(|issue| issue.word)
+                .collect()
+        };
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for section in ["technical", "english", "programming"] {
+            let text = sentences(section);
+            let false_positives = reported_words(&bare, &text);
+            before.extend(false_positives.iter().cloned());
+            println!("{section}: bare en_US reports {false_positives:?}");
+            let remaining = reported_words(&shipped, &text);
+            after.extend(remaining.iter().cloned());
+            assert!(
+                remaining.is_empty(),
+                "{section}: the shipped lists must know every correctly spelled word, but report {remaining:?}"
+            );
+        }
+        println!(
+            "holdout false positives: {} distinct before the lists ({} occurrences), {} after",
+            before
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            before.len(),
+            after.len()
+        );
+        assert!(
+            before
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 20,
+            "the holdout must show the problem it measures: {before:?}"
+        );
+        for section in ["misspelled-technical", "misspelled-english"] {
+            let words = sections[section]
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>();
+            assert!(words.len() >= 12, "{section}: {words:?}");
+            for word in &words {
+                let with_lists = reported_words(&shipped, word);
+                assert_eq!(
+                    with_lists,
+                    [word.to_string()],
+                    "{section}: {word} must stay reported with the shipped lists"
+                );
+                let without = reported_words(&bare, word);
+                assert_eq!(
+                    without,
+                    [word.to_string()],
+                    "{section}: {word} is a misspelling"
+                );
+            }
+            println!("{section}: {} words, every one reported", words.len());
+        }
+        let heterogenous = reported_words(&shipped, "heterogenous");
+        assert_eq!(heterogenous, ["heterogenous".to_string()]);
     }
 
     /// The real `en_US` word list, when the host has one: load cost, detection cost, and the
@@ -1059,9 +1830,37 @@ mod tests {
             return;
         }
         let started = Instant::now();
-        let checker = SpellChecker::load(path).expect("load en_US");
+        let bare = SpellChecker::load(path, &NO_LISTS).expect("load en_US");
         println!("en_US load {:?}", started.elapsed());
-        assert_eq!(checker.name(), "en_US.dic");
+        assert_eq!(bare.name(), "en_US.dic");
+        // The shipped lists as an engine gets them when `spell_check_terms` is omitted.
+        let started = Instant::now();
+        let checker = SpellChecker::load(path, &WordLists::Shipped)
+            .expect("load en_US with the shipped lists");
+        println!("en_US load with the shipped lists {:?}", started.elapsed());
+        assert_eq!(checker.word_lists().len(), 3);
+        let technical = "fifi uses gguf, numpy, prefill, tokenizer, lifecycle, cuda and env.";
+        assert_eq!(
+            reported(&bare, technical)
+                .into_iter()
+                .map(|(_, word, _)| word)
+                .collect::<Vec<_>>(),
+            [
+                "fifi",
+                "gguf",
+                "numpy",
+                "prefill",
+                "tokenizer",
+                "lifecycle",
+                "cuda",
+                "env"
+            ],
+            "without the word lists en_US reports every technical name"
+        );
+        assert!(
+            reported(&checker, technical).is_empty(),
+            "with the shipped lists the technical names are known"
+        );
 
         let mut scanner = checker.scan(ScanLimits::request(), true);
         scanner.scan(
