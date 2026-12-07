@@ -30,13 +30,7 @@ pub(crate) const BATCHED_WINDOW_VAR: &str = "Q36_BATCHED_WINDOW";
 /// Parses [`BATCHED_WINDOW_VAR`]: enabled by default unless explicitly set to `0`, `false`,
 /// `off`, or `no` (case-insensitive).
 pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
-    let Some(raw) = value.map(str::trim) else {
-        return true;
-    };
-    !(raw == "0"
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("no"))
+    value.is_none_or(|raw| crate::env_switch::parse_bool_word(raw, true) != Some(false))
 }
 
 /// Splits `total` concurrent rows into `(start, len)` sub-windows of `2..=WINDOW_MAX_ROWS`

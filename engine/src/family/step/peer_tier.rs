@@ -46,20 +46,18 @@ impl PeerTierConfig {
     /// Returns `Ok(None)` when `FIFI_KV_DORMANT_PEER_DEVICE` is unset (default off) and fails
     /// closed with `EngError::BadRequest` on malformed values.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
-        let Some(dev_os) = std::env::var_os("FIFI_KV_DORMANT_PEER_DEVICE") else {
+        let dev_os = std::env::var_os("FIFI_KV_DORMANT_PEER_DEVICE");
+        let Some(dev_str) =
+            crate::env_switch::parse_opt_utf8("FIFI_KV_DORMANT_PEER_DEVICE", dev_os.as_deref())
+                .map_err(bad_request)?
+        else {
             return Ok(None);
         };
-        let dev_str = dev_os
-            .to_str()
-            .ok_or_else(|| bad_request("FIFI_KV_DORMANT_PEER_DEVICE must be valid UTF-8"))?;
-        let mib_owned = match std::env::var_os("FIFI_KV_DORMANT_PEER_MIB") {
-            Some(raw) => Some(
-                raw.into_string()
-                    .map_err(|_| bad_request("FIFI_KV_DORMANT_PEER_MIB must be valid UTF-8"))?,
-            ),
-            None => None,
-        };
-        Self::from_raw(Some(dev_str), mib_owned.as_deref())
+        let mib_os = std::env::var_os("FIFI_KV_DORMANT_PEER_MIB");
+        let mib_str =
+            crate::env_switch::parse_opt_utf8("FIFI_KV_DORMANT_PEER_MIB", mib_os.as_deref())
+                .map_err(bad_request)?;
+        Self::from_raw(Some(dev_str), mib_str)
     }
 
     /// Parses explicit optional environment strings into [`PeerTierConfig`].

@@ -88,16 +88,6 @@ static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// The switch word of the operator: `Some(on)` for an enable or disable word, `None` for
-/// anything else.
-fn switch_word(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "off" | "no" => Some(false),
-        "1" | "true" | "on" | "yes" => Some(true),
-        _ => None,
-    }
-}
-
 impl HostLedger {
     fn new(directory: PathBuf, pid: u32) -> Self {
         Self { directory, pid }
@@ -105,7 +95,7 @@ impl HostLedger {
 
     /// `FIFI_HOST_LEDGER` as the operator set it: `None` when unset or unrecognized.
     pub(crate) fn env_override() -> Option<bool> {
-        switch_word(&std::env::var(HOST_LEDGER_VAR).ok()?)
+        crate::env_switch::parse_bool_word_yes_no(&std::env::var(HOST_LEDGER_VAR).ok()?)
     }
 
     /// Off until the two-load race is qualified on a device host.
@@ -461,6 +451,7 @@ mod tests {
 
     #[test]
     fn switch_words() {
+        use crate::env_switch::parse_bool_word_yes_no as switch_word;
         assert_eq!(switch_word("1"), Some(true));
         assert_eq!(switch_word(" true\n"), Some(true));
         assert_eq!(switch_word("ON"), Some(true));

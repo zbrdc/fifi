@@ -136,18 +136,12 @@ impl DynamicRecurrentReserveConfig {
         dynamic_raw: Option<&str>,
         min_slots_raw: Option<&str>,
     ) -> Result<Self> {
-        let override_enabled = match dynamic_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(v) => match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" => Some(false),
-                _ => {
-                    return Err(EngError::BadRequest(format!(
-                        "invalid boolean value '{v}' for FIFI_DYNAMIC_RECURRENT_RESERVE (expected 1/0/true/false)"
-                    )));
-                }
-            },
-        };
+        let override_enabled = crate::env_switch::parse_tri_state_bool(
+            "FIFI_DYNAMIC_RECURRENT_RESERVE",
+            dynamic_raw,
+            true,
+        )
+        .map_err(EngError::BadRequest)?;
         let min_active_sessions = match min_slots_raw.map(str::trim).filter(|s| !s.is_empty()) {
             None => DEFAULT_MIN_RECURRENT_SLOTS,
             Some(v) => {

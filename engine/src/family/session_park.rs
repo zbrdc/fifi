@@ -104,29 +104,11 @@ fn bad_request(detail: impl Into<String>) -> EngError {
 }
 
 fn parse_bool_str(name: &str, raw: Option<&str>, default: bool) -> Result<bool, EngError> {
-    let Some(v) = raw else {
-        return Ok(default);
-    };
-    let trimmed = v.trim();
-    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
-    {
-        Ok(true)
-    } else if trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-    {
-        Ok(false)
-    } else {
-        Err(bad_request(format!("invalid {name}={v:?}")))
-    }
+    crate::env_switch::parse_bool_with_default(name, raw, default, false).map_err(bad_request)
 }
 
 fn parse_env_opt(name: &str) -> Result<Option<String>, EngError> {
-    match std::env::var(name) {
-        Ok(v) => Ok(Some(v)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(bad_request(format!("{name}: {e}"))),
-    }
+    crate::env_switch::read_env_opt(name, std::env::var(name)).map_err(bad_request)
 }
 
 /// Host-memory sizing and guard helpers shared across CUDA backends.
@@ -440,18 +422,15 @@ fn parse_session_park_mode(
         return Ok(default);
     };
     let trimmed = v.trim();
-    if trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-    {
-        Ok(SessionParkMode::Off)
+    if let Some(flag) = crate::env_switch::parse_bool_word(trimmed, false) {
+        Ok(if flag {
+            SessionParkMode::Eager
+        } else {
+            SessionParkMode::Off
+        })
     } else if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("pressure") {
         Ok(SessionParkMode::Auto)
-    } else if trimmed == "1"
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("on")
-        || trimmed.eq_ignore_ascii_case("eager")
-    {
+    } else if trimmed.eq_ignore_ascii_case("eager") {
         Ok(SessionParkMode::Eager)
     } else {
         Err(bad_request(format!("invalid {name}={v:?}")))
@@ -859,22 +838,154 @@ pub(crate) struct AutoParkAdmissionInput {
     pub(crate) host_budget_bytes: Option<u64>,
 }
 
+/// Combines static store headroom (`MemTotal - os_floor - RSS`, clamped by cgroup) with live
+/// [`crate::family::mem::entry_room_bytes`] (`HostFacts::payload_spare`, which also accounts for
+/// live `MemAvailable` pressure and `HostLedger::others_promised_bytes()`) so automatic Honeycomb
+/// parking budgets respect both RSS and concurrent multi-process host commitments.
+pub(crate) fn combine_host_budgets(
+    store_budget: Option<u64>,
+    live_room: Option<u64>,
+) -> Option<u64> {
+    match (store_budget, live_room) {
+        (Some(store), Some(room)) => Some(store.min(room)),
+        (store, room) => store.or(room),
+    }
+}
+
+/// Authoritative physical host-RAM budget available to Honeycomb parking above the OS floor,
+/// cgroup limits, and `HostLedger` commitments of other active `enginesrv` loads.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) fn honeycomb_host_budget_bytes() -> Option<u64> {
+    let store_budget =
+        crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
+    let live_room = crate::family::mem::entry_room_bytes("honeycomb park");
+    combine_host_budgets(store_budget, live_room)
+}
+
+/// Applies the physical host-RAM headroom floor (`MIN_AUTO_PARK_HOST_BYTES`) to an automatic
+/// default [`SessionParkMode`] across any `StepState` or mixed-device consumer. Explicit
+/// `FIFI_HONEYCOMB_SESSION_PARK` overrides continue to be evaluated independently afterward.
+pub(crate) fn admit_default_park_mode_for_host(
+    default_mode: SessionParkMode,
+    host_budget_bytes: Option<u64>,
+) -> SessionParkMode {
+    if !default_mode.is_armed() {
+        return default_mode;
+    }
+    let host_ok = host_budget_bytes.is_none_or(|budget| budget >= MIN_AUTO_PARK_HOST_BYTES);
+    if host_ok {
+        default_mode
+    } else {
+        DEFAULT_ENV_PARK_MODE
+    }
+}
+
+/// Elastically clamps an unset default host park budget (`FIFI_HONEYCOMB_PARK_BUDGET_MIB` unset)
+/// against `host_budget_bytes` while leaving explicit operator MiB budgets intact.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+fn apply_elastic_host_park_budget(
+    cfg: &mut SessionParkConfig,
+    host_budget_bytes: Option<u64>,
+) -> Result<(), EngError> {
+    if parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?.is_none() {
+        cfg.park_budget_bytes = clamp_default_park_budget_to_host(
+            cfg.park_budget_bytes,
+            cfg.gdn_budget_bytes,
+            host_budget_bytes,
+        );
+    }
+    Ok(())
+}
+
 /// Resolves the default `FIFI_HONEYCOMB_SESSION_PARK` mode from structural geometry, discrete
 /// Ampere+ hardware, authoritative VRAM-funded multi-session concurrency, and physical host-RAM
 /// headroom (without imposing another family's total-VRAM threshold).
 pub(crate) fn auto_park_admitted_mode(input: AutoParkAdmissionInput) -> SessionParkMode {
-    let host_ok = input
-        .host_budget_bytes
-        .is_none_or(|budget| budget >= MIN_AUTO_PARK_HOST_BYTES);
-    if input.geometry_qualified
-        && input.is_ampere
-        && !input.is_integrated
-        && input.pooled_funded
-        && host_ok
-    {
-        SessionParkMode::Auto
+    if input.geometry_qualified && input.is_ampere && !input.is_integrated && input.pooled_funded {
+        admit_default_park_mode_for_host(SessionParkMode::Auto, input.host_budget_bytes)
     } else {
         DEFAULT_ENV_PARK_MODE
+    }
+}
+
+impl AutoParkAdmissionInput {
+    /// Emits a shared [`crate::family::plan_decision::PlanDecision`] row documenting how
+    /// Honeycomb session parking (`FIFI_HONEYCOMB_SESSION_PARK`) resolved its effective mode,
+    /// provenance, and elastic host-RAM budget.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn plan_decision(
+        self,
+        effective_mode: SessionParkMode,
+        explicit_env: bool,
+        park_budget_bytes: u64,
+        gdn_budget_bytes: u64,
+    ) -> crate::family::plan_decision::PlanDecision {
+        use crate::family::plan_decision::{
+            PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
+        };
+        let mode_label = match effective_mode {
+            SessionParkMode::Off => "off",
+            SessionParkMode::Auto => "auto",
+            SessionParkMode::Eager => "eager",
+        };
+        let default_mode = auto_park_admitted_mode(self);
+        let default_label = match default_mode {
+            SessionParkMode::Off => "off",
+            SessionParkMode::Auto => "auto",
+            SessionParkMode::Eager => "eager",
+        };
+        let host_mib = self
+            .host_budget_bytes
+            .map(|b| b / (1024 * 1024))
+            .map_or_else(|| "unknown".to_owned(), |m| format!("{m} MiB"));
+        let mut alternatives = Vec::new();
+        if explicit_env && effective_mode != default_mode {
+            alternatives.push(PlanAlternative {
+                option: format!("default ({default_label})"),
+                verdict: "fits".to_owned(),
+                reason: format!(
+                    "overridden by FIFI_HONEYCOMB_SESSION_PARK (ampere={}, integrated={}, pooled_funded={}, host_budget={host_mib})",
+                    self.is_ampere, self.is_integrated, self.pooled_funded
+                ),
+            });
+        } else if !default_mode.is_armed() {
+            alternatives.push(PlanAlternative {
+                option: "auto".to_owned(),
+                verdict: "does not fit".to_owned(),
+                reason: format!(
+                    "requires qualified geometry, discrete Ampere+, funded pooled concurrency, and >= {} MiB host budget (geometry={}, ampere={}, integrated={}, pooled_funded={}, host_budget={host_mib})",
+                    MIN_AUTO_PARK_HOST_BYTES / (1024 * 1024),
+                    self.geometry_qualified,
+                    self.is_ampere,
+                    self.is_integrated,
+                    self.pooled_funded,
+                ),
+            });
+        }
+        PlanDecision {
+            name: "honeycomb.session_park".to_owned(),
+            chosen: if effective_mode.is_armed() {
+                format!(
+                    "{mode_label} (park={} MiB, anchors={} MiB, host_budget={host_mib})",
+                    park_budget_bytes / (1024 * 1024),
+                    gdn_budget_bytes / (1024 * 1024),
+                )
+            } else {
+                format!("{mode_label} (host_budget={host_mib})")
+            },
+            alternatives,
+            fixed_at: PlanFixity::Load,
+            scope: PlanScope::Device,
+            source: if explicit_env {
+                PlanSource::Env
+            } else {
+                PlanSource::Default
+            },
+            env: explicit_env.then(|| "FIFI_HONEYCOMB_SESSION_PARK".to_owned()),
+            numerics: PlanNumerics::BitIdentical,
+            vram_bytes: Some(0),
+            tuning_ms: None,
+        }
     }
 }
 
@@ -936,6 +1047,121 @@ pub(crate) const fn scoped_auto_coalesce_admitted(input: CoalesceCapabilityInput
         && input.pooled_multi_session
         && input.resident_state_hot
         && input.shape_qualified
+}
+
+impl CoalesceCapabilityInput {
+    /// Emits a shared [`crate::family::plan_decision::PlanDecision`] row documenting how
+    /// Honeycomb P1 cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE`) resolved independently of
+    /// physical GPU KV deduplication (`vram_bytes = Some(0)`).
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn plan_decision(
+        self,
+        env_override: Option<bool>,
+        min_tokens: usize,
+    ) -> crate::family::plan_decision::PlanDecision {
+        use crate::family::plan_decision::{
+            PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
+        };
+        let default_on = scoped_auto_coalesce_admitted(self);
+        let effective = env_override.unwrap_or(default_on);
+        let mut alternatives = Vec::new();
+        if let Some(explicit) = env_override
+            && explicit != default_on
+        {
+            alternatives.push(PlanAlternative {
+                option: if default_on { "on" } else { "off" }.to_owned(),
+                verdict: "fits".to_owned(),
+                reason: "overridden by FIFI_HONEYCOMB_COALESCE".to_owned(),
+            });
+        } else if !default_on {
+            alternatives.push(PlanAlternative {
+                option: "on".to_owned(),
+                verdict: "does not fit".to_owned(),
+                reason: format!(
+                    "requires discrete Ampere+, pooled multi-session, hot resident state, and qualified step shape (ampere={}, integrated={}, pooled={}, hot={}, shape={})",
+                    self.is_ampere,
+                    self.is_integrated,
+                    self.pooled_multi_session,
+                    self.resident_state_hot,
+                    self.shape_qualified,
+                ),
+            });
+        }
+        PlanDecision {
+            name: "honeycomb.coalesce".to_owned(),
+            chosen: if effective {
+                format!("on (min_tokens={min_tokens}, compute reuse only)")
+            } else {
+                "off".to_owned()
+            },
+            alternatives,
+            fixed_at: PlanFixity::Load,
+            scope: PlanScope::ShapeClass,
+            source: if env_override.is_some() {
+                PlanSource::Env
+            } else {
+                PlanSource::Default
+            },
+            env: env_override.map(|_| crate::sched::coalesce::COALESCE_VAR.to_owned()),
+            numerics: PlanNumerics::TokenIdentical,
+            vram_bytes: Some(0),
+            tuning_ms: None,
+        }
+    }
+}
+
+/// Emits a shared [`crate::family::plan_decision::PlanDecision`] row documenting Honeycomb GPU CoW
+/// KV block pool resolution (`FIFI_HONEYCOMB_GPU_COW`) separately from P1 compute coalescing.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) fn gpu_cow_plan_decision(
+    cc: (u32, u32),
+    env_override: Option<bool>,
+    qualified_default: bool,
+    vram_bytes: Option<u64>,
+) -> crate::family::plan_decision::PlanDecision {
+    use crate::family::plan_decision::{
+        PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
+    };
+    let effective = env_override.unwrap_or(qualified_default);
+    let mut alternatives = Vec::new();
+    if let Some(explicit) = env_override
+        && explicit != qualified_default
+    {
+        alternatives.push(PlanAlternative {
+            option: if qualified_default { "on" } else { "off" }.to_owned(),
+            verdict: "fits".to_owned(),
+            reason: format!("overridden by {GPU_COW_VAR}"),
+        });
+    } else if !qualified_default {
+        alternatives.push(PlanAlternative {
+            option: "on".to_owned(),
+            verdict: "does not fit".to_owned(),
+            reason: format!(
+                "compute capability sm_{}{} requires independent GPU CoW qualification",
+                cc.0, cc.1
+            ),
+        });
+    }
+    PlanDecision {
+        name: "honeycomb.gpu_cow".to_owned(),
+        chosen: if effective {
+            format!("on (sm_{}{}, physical KV block dedup)", cc.0, cc.1)
+        } else {
+            format!("off (sm_{}{})", cc.0, cc.1)
+        },
+        alternatives,
+        fixed_at: PlanFixity::Load,
+        scope: PlanScope::Device,
+        source: if env_override.is_some() {
+            PlanSource::Env
+        } else {
+            PlanSource::Default
+        },
+        env: env_override.map(|_| GPU_COW_VAR.to_owned()),
+        numerics: PlanNumerics::BitIdentical,
+        vram_bytes,
+        tuning_ms: None,
+    }
 }
 
 /// Returns `true` iff `shape` matches a structurally qualified, single-pass, non-sliding, dense
@@ -1007,13 +1233,20 @@ pub(crate) fn eval_cuda_scoped_auto_coalesce(
     pooled_multi_session: bool,
     resident_state_hot: bool,
 ) -> bool {
-    scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+    let input = CoalesceCapabilityInput {
         is_ampere: ctx.is_ampere().unwrap_or(false),
         is_integrated: crate::kernels::cuda::device_is_integrated().unwrap_or(true),
         pooled_multi_session,
         resident_state_hot,
         shape_qualified: auto_coalesce_qualified_step_shape(shape),
-    })
+    };
+    let admitted = scoped_auto_coalesce_admitted(input);
+    let decision = input.plan_decision(None, crate::sched::coalesce::DEFAULT_MIN_COALESCE_TOKENS);
+    eprintln!(
+        "fifi: {} = {} (source={:?}, vram_bytes={:?})",
+        decision.name, decision.chosen, decision.source, decision.vram_bytes
+    );
+    admitted
 }
 
 /// Capability-driven default [`SessionParkMode`] for direct mixed-state CUDA Honeycomb parking
@@ -1263,16 +1496,10 @@ pub(crate) fn parse_pool_preference(
             n
         }
     };
-    let Some(raw) = raw_flag.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(PoolPreference::Auto(max_seqs));
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "auto" => Ok(PoolPreference::Auto(max_seqs)),
-        "0" | "false" | "off" | "no" => Ok(PoolPreference::ForceSerial),
-        "1" | "true" | "on" | "yes" => Ok(PoolPreference::ForcePooled(max_seqs)),
-        _ => Err(EngError::BadRequest(format!(
-            "{flag_var}={raw:?} must be auto, 0|false|off|no, or 1|true|on|yes"
-        ))),
+    match crate::env_switch::parse_auto_or_bool(flag_var, raw_flag).map_err(EngError::BadRequest)? {
+        None => Ok(PoolPreference::Auto(max_seqs)),
+        Some(false) => Ok(PoolPreference::ForceSerial),
+        Some(true) => Ok(PoolPreference::ForcePooled(max_seqs)),
     }
 }
 
@@ -6601,9 +6828,8 @@ impl SessionParkStore {
         (q8_kv, funded_sessions): (bool, Option<usize>),
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
     ) -> Result<OpenedSessionPark, EngError> {
-        let host_budget =
-            crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
-        let default_mode = auto_park_admitted_mode(AutoParkAdmissionInput {
+        let host_budget = honeycomb_host_budget_bytes();
+        let admission = AutoParkAdmissionInput {
             geometry_qualified: auto_park_qualified_geometry(
                 spec.family,
                 (spec.delta_slots, spec.attend_slots),
@@ -6613,18 +6839,34 @@ impl SessionParkStore {
             is_integrated: crate::kernels::cuda::device_is_integrated().unwrap_or(true),
             pooled_funded: funded_sessions.is_none_or(|f| f > 1),
             host_budget_bytes: host_budget,
-        });
+        };
+        let default_mode = auto_park_admitted_mode(admission);
+        let explicit_env = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?.is_some();
         let mut cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
-            return Ok((None, None));
-        }
-        if parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?.is_none() {
-            cfg.park_budget_bytes = clamp_default_park_budget_to_host(
+            let decision = admission.plan_decision(
+                cfg.effective_mode(),
+                explicit_env,
                 cfg.park_budget_bytes,
                 cfg.gdn_budget_bytes,
-                host_budget,
             );
+            eprintln!(
+                "{} cuda: {} = {} (source={:?})",
+                spec.family, decision.name, decision.chosen, decision.source
+            );
+            return Ok((None, None));
         }
+        apply_elastic_host_park_budget(&mut cfg, host_budget)?;
+        let decision = admission.plan_decision(
+            cfg.effective_mode(),
+            explicit_env,
+            cfg.park_budget_bytes,
+            cfg.gdn_budget_bytes,
+        );
+        eprintln!(
+            "{} cuda: {} = {} (source={:?})",
+            spec.family, decision.name, decision.chosen, decision.source
+        );
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
         let mut store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
@@ -6697,10 +6939,13 @@ impl SessionParkStore {
         default_mode: SessionParkMode,
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
     ) -> Result<OpenedSessionPark, EngError> {
-        let mut cfg = SessionParkConfig::from_env_with_options(default_mode, true)?;
+        let host_budget = honeycomb_host_budget_bytes();
+        let admitted_default = admit_default_park_mode_for_host(default_mode, host_budget);
+        let mut cfg = SessionParkConfig::from_env_with_options(admitted_default, true)?;
         if !cfg.any_armed() {
             return Ok((None, None));
         }
+        apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
         let mut store = Self::from_step_state_config(
@@ -6817,8 +7062,7 @@ impl SessionParkStore {
         theta: f32,
         identity: &PrefixIdentity,
     ) -> Result<Option<Self>, EngError> {
-        let host_budget =
-            crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
+        let host_budget = honeycomb_host_budget_bytes();
         let default_mode = auto_park_admitted_mode(AutoParkAdmissionInput {
             geometry_qualified: true,
             is_ampere: ctx.is_ampere().unwrap_or(false),
@@ -6830,13 +7074,7 @@ impl SessionParkStore {
         if !cfg.any_armed() {
             return Ok(None);
         }
-        if parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?.is_none() {
-            cfg.park_budget_bytes = clamp_default_park_budget_to_host(
-                cfg.park_budget_bytes,
-                cfg.gdn_budget_bytes,
-                host_budget,
-            );
-        }
+        apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         Self::from_qwen36_config(ctx, layout, rotary_dim, theta, identity, cfg).map(Some)
     }
 
@@ -9369,10 +9607,13 @@ impl SessionParkStore {
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
         share_with_kv_disk: bool,
     ) -> Result<Option<Self>, EngError> {
-        let mut cfg = SessionParkConfig::from_env_with_options(default_mode, true)?;
+        let host_budget = honeycomb_host_budget_bytes();
+        let admitted_default = admit_default_park_mode_for_host(default_mode, host_budget);
+        let mut cfg = SessionParkConfig::from_env_with_options(admitted_default, true)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
+        apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared =
             cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, share_with_kv_disk)?;
@@ -16416,5 +16657,116 @@ mod tests {
             clamp_default_park_budget_to_host(default_park, gdn, Some(128 * 1024 * 1024)),
             MIN_CLAMPED_PARK_BUDGET_BYTES
         );
+    }
+
+    #[test]
+    fn elastic_host_budget_combines_store_and_host_ledger_room_for_step_state_consumers() {
+        use crate::family::mem::{FAKE_HOST, GIB, HostFacts};
+
+        // Combined budget takes the tighter of static store budget and live payload room.
+        assert_eq!(
+            combine_host_budgets(Some(8 * GIB), Some(3 * GIB)),
+            Some(3 * GIB)
+        );
+        assert_eq!(
+            combine_host_budgets(Some(2 * GIB), Some(6 * GIB)),
+            Some(2 * GIB)
+        );
+        assert_eq!(combine_host_budgets(Some(4 * GIB), None), Some(4 * GIB));
+        assert_eq!(combine_host_budgets(None, Some(5 * GIB)), Some(5 * GIB));
+        assert_eq!(combine_host_budgets(None, None), None);
+
+        // StepState / mixed-device default mode honors MIN_AUTO_PARK_HOST_BYTES while keeping Off untouched.
+        assert_eq!(
+            admit_default_park_mode_for_host(SessionParkMode::Auto, Some(MIN_AUTO_PARK_HOST_BYTES)),
+            SessionParkMode::Auto
+        );
+        assert_eq!(
+            admit_default_park_mode_for_host(
+                SessionParkMode::Auto,
+                Some(MIN_AUTO_PARK_HOST_BYTES - 1)
+            ),
+            SessionParkMode::Off
+        );
+        assert_eq!(
+            admit_default_park_mode_for_host(SessionParkMode::Off, Some(16 * GIB)),
+            SessionParkMode::Off
+        );
+
+        // HostLedger promises from concurrent enginesrv loads reduce honeycomb_host_budget_bytes.
+        let meminfo = "MemTotal:       33554432 kB\nMemAvailable:   16777216 kB\n";
+        let baseline = HostFacts::from_meminfo("test", meminfo, None).expect("meminfo");
+        // 32 GiB total -> 8 GiB OS floor; 16 GiB available -> 8 GiB payload_spare.
+        assert_eq!(baseline.payload_spare(), 8 * GIB);
+        let contended = baseline.with_others_promised(7 * GIB + 512 * 1024 * 1024);
+        // Only 512 MiB left after concurrent HostLedger promises (< MIN_AUTO_PARK_HOST_BYTES = 768 MiB).
+        assert_eq!(contended.payload_spare(), 512 * 1024 * 1024);
+
+        FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(contended));
+        let live_room = crate::family::mem::entry_room_bytes("honeycomb park");
+        let combined = combine_host_budgets(Some(16 * GIB), live_room);
+        FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
+
+        assert_eq!(combined, Some(512 * 1024 * 1024));
+        assert_eq!(
+            admit_default_park_mode_for_host(SessionParkMode::Auto, combined),
+            SessionParkMode::Off
+        );
+    }
+
+    #[test]
+    fn honeycomb_plan_decisions_record_provenance_and_separate_vram_accounting() {
+        use crate::family::plan_decision::{PlanNumerics, PlanScope, PlanSource};
+
+        let coal = CoalesceCapabilityInput {
+            is_ampere: true,
+            is_integrated: false,
+            pooled_multi_session: true,
+            resident_state_hot: true,
+            shape_qualified: true,
+        };
+        let d_default = coal.plan_decision(None, 256);
+        assert_eq!(d_default.name, "honeycomb.coalesce");
+        assert_eq!(d_default.source, PlanSource::Default);
+        assert_eq!(d_default.env, None);
+        assert_eq!(d_default.scope, PlanScope::ShapeClass);
+        assert_eq!(d_default.numerics, PlanNumerics::TokenIdentical);
+        assert_eq!(d_default.vram_bytes, Some(0));
+        assert!(d_default.chosen.contains("compute reuse only"));
+
+        let d_rollback = coal.plan_decision(Some(false), 256);
+        assert_eq!(d_rollback.source, PlanSource::Env);
+        assert_eq!(d_rollback.env.as_deref(), Some("FIFI_HONEYCOMB_COALESCE"));
+        assert_eq!(d_rollback.chosen, "off");
+        assert_eq!(d_rollback.alternatives.len(), 1);
+
+        let park_input = AutoParkAdmissionInput {
+            geometry_qualified: true,
+            is_ampere: true,
+            is_integrated: false,
+            pooled_funded: true,
+            host_budget_bytes: Some(4 * 1024 * 1024 * 1024),
+        };
+        let d_park = park_input.plan_decision(
+            SessionParkMode::Auto,
+            false,
+            2 * 1024 * 1024 * 1024,
+            512 * 1024 * 1024,
+        );
+        assert_eq!(d_park.name, "honeycomb.session_park");
+        assert_eq!(d_park.source, PlanSource::Default);
+        assert_eq!(d_park.numerics, PlanNumerics::BitIdentical);
+        assert!(d_park.chosen.starts_with("auto "));
+
+        let d_cow = gpu_cow_plan_decision((8, 6), None, true, Some(512 * 1024 * 1024));
+        assert_eq!(d_cow.name, "honeycomb.gpu_cow");
+        assert_eq!(d_cow.source, PlanSource::Default);
+        assert_eq!(d_cow.vram_bytes, Some(512 * 1024 * 1024));
+        assert!(d_cow.chosen.contains("physical KV block dedup"));
+
+        let d_cow_unqual = gpu_cow_plan_decision((7, 2), None, false, None);
+        assert_eq!(d_cow_unqual.source, PlanSource::Default);
+        assert!(d_cow_unqual.chosen.starts_with("off "));
+        assert_eq!(d_cow_unqual.alternatives.len(), 1);
     }
 }

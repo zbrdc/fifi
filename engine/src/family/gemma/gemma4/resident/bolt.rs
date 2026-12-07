@@ -250,7 +250,7 @@ pub(crate) fn attn_split_wanted() -> Result<bool, EngError> {
 #[cfg(test)]
 use crate::family::session_park::gpu_cow_armed_from_with_default;
 pub(crate) use crate::family::session_park::{
-    GPU_COW_VAR, gpu_cow_wanted_with_default,
+    GPU_COW_VAR, gpu_cow_plan_decision, gpu_cow_wanted_with_default,
     is_honeycomb_gpu_cow_qualified_cc as is_honeycomb_qualified_cc,
 };
 
@@ -1069,14 +1069,20 @@ fn load_choosing_inner(
             GLOBAL_HEAD,
             total_blocks,
         )?;
+        let decision = gpu_cow_plan_decision(
+            cc,
+            (gpu_cow_source != "default").then_some(true),
+            qualified_gpu_cow,
+            Some(gpu_pool.total_vram_bytes() as u64),
+        );
         let vram_mib = gpu_pool.total_vram_bytes() as f64 / (1024.0 * 1024.0);
         eprintln!(
-            "gemma4 bolt: honeycomb gpu cow kv ON (source={gpu_cow_source}, sm_{}{}, \
+            "gemma4 bolt: {} = {} (source={gpu_cow_source}, \
              {global_physical_count} physical global layers, \
              {usable_blocks} usable blocks / {total_blocks} total x {KV8_BT_BLOCK_TOKENS} tokens = \
              {vram_mib:.1} MiB shared slab; {} local sliding rings private)",
-            cc.0,
-            cc.1,
+            decision.name,
+            decision.chosen,
             PHYSICAL_LAYERS - global_physical_count
         );
         let max_cow_cells = cells.min(usable_blocks * KV8_BT_BLOCK_TOKENS);

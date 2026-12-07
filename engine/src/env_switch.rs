@@ -59,6 +59,100 @@ pub fn parse_bool_word(raw: &str, accept_no: bool) -> Option<bool> {
     }
 }
 
+/// Parses a recognized boolean configuration token including both `"yes"` and `"no"` (trimmed,
+/// ASCII case-insensitive).
+///
+/// Use only for parsers whose documented compatibility contract accepts `"yes"`/`"no"` (such as
+/// `FIFI_HOST_LEDGER`, `FIFI_DYNAMIC_RECURRENT_RESERVE`, and `PoolPreference`). Fail-safe
+/// default-on rollback switches continue to use [`parse_bool_word`] / [`eval_rollback_default_on`].
+pub fn parse_bool_word_yes_no(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Converts a `std::env::var(name)` result into `Ok(None)` when absent, `Ok(Some(v))` when valid
+/// UTF-8, or a structured error naming `name` when non-UTF-8.
+pub fn read_env_opt(
+    name: &str,
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match value {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+/// Validates an optional `OsStr` environment value as UTF-8, preserving `Ok(None)` when absent.
+pub fn parse_opt_utf8<'a>(
+    name: &str,
+    value: Option<&'a std::ffi::OsStr>,
+) -> Result<Option<&'a str>, String> {
+    match value {
+        None => Ok(None),
+        Some(raw) => raw
+            .to_str()
+            .map(Some)
+            .ok_or_else(|| format!("{name} must be valid UTF-8")),
+    }
+}
+
+/// Parses an optional boolean environment string with explicit fallback `default`, returning a
+/// structured error on invalid values.
+pub fn parse_bool_with_default(
+    name: &str,
+    raw: Option<&str>,
+    default: bool,
+    accept_yes_no: bool,
+) -> Result<bool, String> {
+    let Some(v) = raw else {
+        return Ok(default);
+    };
+    let parsed = if accept_yes_no {
+        parse_bool_word_yes_no(v)
+    } else {
+        parse_bool_word(v, false)
+    };
+    parsed.ok_or_else(|| format!("invalid {name}={v:?}"))
+}
+
+/// Parses a tri-state boolean environment string (`None` when unset or blank, `Some(bool)` on an
+/// explicit override, or an error on unrecognized spellings).
+pub fn parse_tri_state_bool(
+    name: &str,
+    raw: Option<&str>,
+    accept_yes_no: bool,
+) -> Result<Option<bool>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = if accept_yes_no {
+        parse_bool_word_yes_no(trimmed)
+    } else {
+        parse_bool_word(trimmed, false)
+    };
+    parsed.map(Some).ok_or_else(|| {
+        format!("invalid boolean value '{trimmed}' for {name} (expected 1/0/true/false)")
+    })
+}
+
+/// Parses a three-way `auto`/boolean environment switch (`None` for unset, blank, or `"auto"`;
+/// `Some(true)` for `1|true|on|yes`; `Some(false)` for `0|false|off|no`; error otherwise).
+pub fn parse_auto_or_bool(name: &str, raw: Option<&str>) -> Result<Option<bool>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    parse_bool_word_yes_no(trimmed)
+        .map(Some)
+        .ok_or_else(|| format!("{name}={trimmed:?} must be auto, 0|false|off|no, or 1|true|on|yes"))
+}
+
 /// Evaluates a non-fallible default-on rollback switch from an optional `OsStr`:
 /// - Unset (`None`) preserves the default (`true`).
 /// - Recognized enable words (`1`, `true`, `on`, trimmed & case-folded) keep it enabled (`true`).
@@ -321,5 +415,80 @@ mod tests {
         let second = rollback_default_on(NAME);
         assert_eq!(first, second);
         println!("rollback_sw={first}");
+    }
+
+    #[test]
+    fn shared_tri_state_auto_and_utf8_parsers_enforce_consistent_semantics() {
+        use std::ffi::OsStr;
+
+        // parse_bool_word_yes_no accepts yes/no in addition to 1/0/true/false/on/off.
+        for on in ["1", "true", "ON", " yes "] {
+            assert_eq!(parse_bool_word_yes_no(on), Some(true));
+        }
+        for off in ["0", "false", "OFF", " no "] {
+            assert_eq!(parse_bool_word_yes_no(off), Some(false));
+        }
+        assert_eq!(parse_bool_word_yes_no("maybe"), None);
+
+        // read_env_opt and parse_opt_utf8 normalize absent vs valid vs non-UTF-8.
+        assert_eq!(
+            read_env_opt("SW", Err(std::env::VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(read_env_opt("SW", Ok("1".into())), Ok(Some("1".into())));
+        assert!(read_env_opt("SW", Err(std::env::VarError::NotUnicode("x".into()))).is_err());
+        assert_eq!(parse_opt_utf8("SW", None), Ok(None));
+        assert_eq!(
+            parse_opt_utf8("SW", Some(OsStr::new("4096"))),
+            Ok(Some("4096"))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err = parse_opt_utf8("SW", Some(OsStr::from_bytes(b"\xff"))).unwrap_err();
+            assert!(err.contains("SW") && err.contains("UTF-8"), "{err}");
+        }
+
+        // parse_bool_with_default honors default on None and rejects invalid values.
+        assert_eq!(parse_bool_with_default("SW", None, true, false), Ok(true));
+        assert_eq!(parse_bool_with_default("SW", None, false, false), Ok(false));
+        assert_eq!(
+            parse_bool_with_default("SW", Some(" on "), false, false),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_bool_with_default("SW", Some("OFF"), true, false),
+            Ok(false)
+        );
+        assert!(parse_bool_with_default("SW", Some("yes"), false, false).is_err());
+        assert_eq!(
+            parse_bool_with_default("SW", Some("yes"), false, true),
+            Ok(true)
+        );
+
+        // parse_tri_state_bool treats None/blank as unset and errors on typos.
+        assert_eq!(parse_tri_state_bool("SW", None, true), Ok(None));
+        assert_eq!(parse_tri_state_bool("SW", Some("   "), true), Ok(None));
+        assert_eq!(
+            parse_tri_state_bool("SW", Some("yes"), true),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            parse_tri_state_bool("SW", Some("no"), true),
+            Ok(Some(false))
+        );
+        let err = parse_tri_state_bool("SW", Some("bogus"), true).unwrap_err();
+        assert!(err.contains("SW") && err.contains("bogus"), "{err}");
+
+        // parse_auto_or_bool normalizes unset/blank/auto -> None, bool words -> Some(bool).
+        assert_eq!(parse_auto_or_bool("SW", None), Ok(None));
+        assert_eq!(parse_auto_or_bool("SW", Some("")), Ok(None));
+        assert_eq!(parse_auto_or_bool("SW", Some(" AUTO ")), Ok(None));
+        assert_eq!(parse_auto_or_bool("SW", Some("1")), Ok(Some(true)));
+        assert_eq!(parse_auto_or_bool("SW", Some("yes")), Ok(Some(true)));
+        assert_eq!(parse_auto_or_bool("SW", Some("0")), Ok(Some(false)));
+        assert_eq!(parse_auto_or_bool("SW", Some("no")), Ok(Some(false)));
+        let err = parse_auto_or_bool("SW", Some("force")).unwrap_err();
+        assert!(err.contains("SW") && err.contains("auto"), "{err}");
     }
 }

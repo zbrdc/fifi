@@ -73,17 +73,9 @@ fn bad_request(detail: impl Into<String>) -> EngError {
 }
 
 fn parse_bool_env(name: &str, default: bool) -> Result<bool, EngError> {
-    match std::env::var(name) {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(e) => Err(bad_request(format!("{name}: {e}"))),
-        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
-            Ok(true)
-        }
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => {
-            Ok(false)
-        }
-        Ok(v) => Err(bad_request(format!("invalid {name}={v:?}"))),
-    }
+    let raw = crate::env_switch::read_env_opt(name, std::env::var(name)).map_err(bad_request)?;
+    crate::env_switch::parse_bool_with_default(name, raw.as_deref(), default, false)
+        .map_err(bad_request)
 }
 
 fn parse_usize_env(name: &str, default: usize) -> Result<usize, EngError> {
