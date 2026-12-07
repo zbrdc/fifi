@@ -65,12 +65,12 @@ pub(crate) const FAMILY: &str = "flint";
 /// enable words turn the knob on; an absent variable, non-UTF-8, and every
 /// other value stay off. Opt-in (not default-on): the server keeps Flint
 /// prefix reuse excluded from the config flag until qualification lifts it.
-/// Compiled only where a consumer exists (test binaries, the MLX target,
-/// and the CUDA store since slice P1) so portable lib builds stay
-/// warning-clean under -D warnings.
+/// Compiled only where a consumer exists (test binaries, MLX, Metal, and CUDA
+/// store targets) so portable lib builds stay warning-clean under -D warnings.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
     all(feature = "native-cuda", target_os = "linux")
 ))]
 pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarError>) -> bool {
@@ -87,11 +87,12 @@ pub(crate) fn prefix_reuse_entry_enabled() -> bool {
 
 /// FIFI_FLINT_PREFIX_REUSE, read once per process. The mirror of the
 /// default-on family switches but inverted: absence stays OFF. True only
-/// on backends whose Flint executor carries a prefix store: MLX and CUDA.
-/// Other builds compile to false so env+flag can never arm no-op save/restore
-/// entries that would only split every turn's prefill.
+/// on backends whose Flint executor carries a prefix store: MLX, Metal, and
+/// CUDA. Other builds compile to false so env+flag can never arm no-op
+/// save/restore entries that would only split every turn's prefill.
 #[cfg(any(
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
     all(feature = "native-cuda", target_os = "linux")
 ))]
 pub(crate) fn prefix_reuse_opt_in() -> bool {
@@ -101,6 +102,7 @@ pub(crate) fn prefix_reuse_opt_in() -> bool {
 
 #[cfg(not(any(
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
     all(feature = "native-cuda", target_os = "linux")
 )))]
 pub(crate) fn prefix_reuse_opt_in() -> bool {

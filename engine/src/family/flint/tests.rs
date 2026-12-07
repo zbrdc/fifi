@@ -470,6 +470,30 @@ fn flint_prefix_reuse_opt_in_arms_on_native_mlx() {
     );
 }
 
+/// The native-Metal arm of the same coverage: the env opt-in must ARM on
+/// the Mac Metal step-runner target too, in a fresh process.
+#[test]
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn flint_prefix_reuse_opt_in_arms_on_native_metal() {
+    let binary = std::env::current_exe().expect("test binary");
+    let output = std::process::Command::new(&binary)
+        .args([
+            "--exact",
+            "family::flint::tests::flint_prefix_reuse_child_env_set",
+            "--test-threads",
+            "1",
+        ])
+        .env("FIFI_FLINT_PREFIX_REUSE", "1")
+        .output()
+        .expect("spawn the isolated child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "with FIFI_FLINT_PREFIX_REUSE=1 exported the Metal opt-in must arm and run exactly one test (status {:?})",
+        output.status.code()
+    );
+}
+
 /// The child half of the coverage: a FRESH process with
 /// FIFI_FLINT_PREFIX_REUSE=1, spawned by the parents above. A plain suite
 /// run (no env) returns at the guard; only the parent-driven run makes
@@ -481,6 +505,7 @@ fn flint_prefix_reuse_child_env_set() {
     }
     #[cfg(not(any(
         all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
     )))]
     {
@@ -488,17 +513,13 @@ fn flint_prefix_reuse_child_env_set() {
         // dangerous enabled-variable case).
         assert!(!super::prefix_reuse_opt_in());
     }
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     {
-        // On the CUDA store target the env legitimately arms the opt-in:
-        // the arming case must be proven, not assumed.
-        assert!(super::prefix_reuse_opt_in());
-    }
-    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
-    {
-        // On the MLX store target the env must arm the opt-in the same way:
-        // both store backends share the selector, so the positive case is
-        // load-bearing here too (run via the Mac parent-driven suite).
+        // On every store-capable target (CUDA, MLX, Metal), the env legitimately arms the opt-in.
         assert!(super::prefix_reuse_opt_in());
     }
 }

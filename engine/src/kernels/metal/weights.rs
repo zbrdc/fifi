@@ -11,18 +11,30 @@ use crate::weights::{
     query_gate::{GateFuse, fused_shape, merge_per_head},
 };
 
-/// The tensors of one mapped GGUF file. The file's whole pages are one device buffer, and a
-/// tensor's bytes are a range of it. A tensor that the last partial page of the file cuts is a
-/// copy. The GPU reads every page once at open: the first dispatch over them finds them mapped.
-/// Nothing here keeps the device from writing into the pages: a kernel binds them as
-/// input only.
-// shortcut: one buffer for the whole file, so a file longer than the device's longest buffer
-// is refused; cut the file into page-aligned pieces when a model file exceeds the limit.
+/// One zero-copy mapped whole-page slice of a GGUF file.
+struct PageSlice {
+    offset: usize,
+    buffer: DeviceBuffer,
+}
+
+fn slice_index_in(slices: &[PageSlice], start: usize, bytes: usize) -> Option<usize> {
+    let end = start.checked_add(bytes)?;
+    slices
+        .iter()
+        .position(|slice| start >= slice.offset && end <= slice.offset + slice.buffer.bytes())
+}
+
+/// The tensors of one mapped GGUF file. Whole pages are wrapped into one or more zero-copy
+/// page-aligned device buffers bounded by the device's `maxBufferLength`, and each tensor's bytes
+/// are a range of its covering slice. Tensors crossing the tail partial page (or too large for a
+/// single mapped slice) are uploaded as independent device copies. The GPU reads every page once
+/// at open: the first dispatch over them finds them mapped. Nothing here keeps the device from
+/// writing into the pages: a kernel binds them as input only.
 pub(crate) struct WeightMap {
-    /// The file's whole pages. Declared before the file: the fields drop in order, and the
-    /// buffer must be gone before its pages are unmapped.
-    pages: DeviceBuffer,
-    /// The tensors the last partial page cuts: the offset of each in the file and its copy.
+    /// Page-aligned zero-copy buffers over the file. Declared before the file: fields drop in
+    /// order, and every buffer must be gone before the mapped pages are unmapped.
+    pages: Vec<PageSlice>,
+    /// Uploaded copies for tensors touching a trailing unmapped partial page or crossing a cap.
     cut: Vec<(u64, DeviceBuffer)>,
     header: GgufHeader,
     file: MappedFile,
@@ -36,6 +48,16 @@ impl WeightMap {
         path: &Path,
         max_header_bytes: u64,
     ) -> Result<Self, EngError> {
+        let longest = context.max_buffer_length()?;
+        Self::open_with_max_buffer(context, path, max_header_bytes, longest)
+    }
+
+    fn open_with_max_buffer(
+        context: &MetalContext,
+        path: &Path,
+        max_header_bytes: u64,
+        longest: usize,
+    ) -> Result<Self, EngError> {
         crate::storage_guard::require_local(path, "model weights")?;
         let len = std::fs::metadata(path)
             .map_err(|error| EngError::Checkpoint(format!("stat {}: {error}", path.display())))?
@@ -44,19 +66,70 @@ impl WeightMap {
             .map_err(|error| EngError::Checkpoint(format!("map {}: {error}", path.display())))?;
         let bytes: &[u8] = file.as_ref();
         let header = GgufHeader::from_bytes(bytes, len, max_header_bytes)?;
-        let longest = context.max_buffer_length()?;
-        if len > longest as u64 {
+        let page = context.page_size()?;
+        let chunk_cap = longest - (longest % page);
+        if chunk_cap < page {
             return Err(EngError::BadRequest(format!(
-                "the file is {len} bytes and the device's longest buffer is {longest}"
+                "the device's longest buffer {longest} is smaller than one page ({page} bytes)"
             )));
         }
-        let pages = context.wrap_mapped(bytes)?;
-        context.read_pages(&pages)?;
+
+        let mut pages = Vec::new();
+        if len <= chunk_cap as u64 {
+            let buffer = context.wrap_mapped(bytes)?;
+            context.read_pages(&buffer)?;
+            pages.push(PageSlice { offset: 0, buffer });
+        } else {
+            let full_page_end = bytes.len() - (bytes.len() % page);
+            if full_page_end == 0 {
+                let _ = context.wrap_mapped(bytes)?;
+            }
+            let mut spans: Vec<(usize, usize)> = header
+                .tensors()
+                .iter()
+                .map(|t| (t.abs_offset() as usize, t.abs_range().end as usize))
+                .collect();
+            spans.sort_unstable();
+            let mut cursor = 0usize;
+            while cursor < full_page_end {
+                let limit = cursor.saturating_add(chunk_cap).min(full_page_end);
+                let (chunk_end, next_cursor) = if limit == full_page_end {
+                    (full_page_end, full_page_end)
+                } else if let Some(&(t_start, _)) = spans
+                    .iter()
+                    .find(|&&(t_start, t_end)| t_start < limit && t_end > limit)
+                    && t_start >= cursor + page
+                {
+                    let split_at = t_start - (t_start % page);
+                    let earlier_crosses = spans
+                        .iter()
+                        .any(|&(p_start, p_end)| p_start < split_at && p_end > split_at);
+                    let end = if earlier_crosses {
+                        (split_at + page).min(limit)
+                    } else {
+                        split_at
+                    };
+                    (end, split_at)
+                } else {
+                    (limit, limit)
+                };
+                let buffer = context.wrap_mapped(&bytes[cursor..chunk_end])?;
+                context.read_pages(&buffer)?;
+                pages.push(PageSlice {
+                    offset: cursor,
+                    buffer,
+                });
+                cursor = next_cursor;
+            }
+        }
+
         let mut cut = Vec::new();
         for tensor in header.tensors() {
             let range = tensor.abs_range();
-            if range.end > pages.bytes() as u64 {
-                let copy = context.upload(&bytes[range.start as usize..range.end as usize])?;
+            let start = range.start as usize;
+            let byte_len = (range.end - range.start) as usize;
+            if slice_index_in(&pages, start, byte_len).is_none() {
+                let copy = context.upload(&bytes[start..range.end as usize])?;
                 cut.push((range.start, copy));
             }
         }
@@ -66,6 +139,11 @@ impl WeightMap {
             header,
             file,
         })
+    }
+
+    #[cfg(test)]
+    fn mapped_bytes(&self) -> usize {
+        self.pages.iter().map(|slice| slice.buffer.bytes()).sum()
     }
 
     /// The parsed header: the tensors with their types and dimensions.
@@ -90,7 +168,16 @@ impl WeightMap {
         if let Some((_, copy)) = self.cut.iter().find(|(offset, _)| *offset == start) {
             return copy.range(0, bytes);
         }
-        self.pages.range(start as usize, bytes)
+        let start_usize = start as usize;
+        let idx =
+            super::weights::slice_index_in(&self.pages, start_usize, bytes).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "mapped tensor {name} ({start}..{}) has no backing slice",
+                    start_usize.saturating_add(bytes)
+                ))
+            })?;
+        let slice = &self.pages[idx];
+        slice.buffer.range(start_usize - slice.offset, bytes)
     }
 
     /// Reads and dequantizes a single row `row` of a 2-D tensor `name` `[cols, rows]` directly
@@ -197,7 +284,8 @@ pub(crate) struct MetalWeight {
 
 enum MetalWeightStorage {
     Mapped {
-        offset: usize,
+        slice_index: usize,
+        offset_in_slice: usize,
         bytes: usize,
         cut_index: Option<usize>,
     },
@@ -255,6 +343,15 @@ impl MetalWeights {
             let start = tensor.abs_offset();
             let bytes = tensor.byte_len() as usize;
             let cut_index = map.cut.iter().position(|(offset, _)| *offset == start);
+            let (slice_index, offset_in_slice) = if cut_index.is_some() {
+                (0, 0)
+            } else {
+                let start_usize = start as usize;
+                let Some(idx) = slice_index_in(&map.pages, start_usize, bytes) else {
+                    continue;
+                };
+                (idx, start_usize - map.pages[idx].offset)
+            };
             dense.insert(
                 tensor.name().to_owned(),
                 MetalWeight {
@@ -262,7 +359,8 @@ impl MetalWeights {
                     cols,
                     encoding,
                     storage: MetalWeightStorage::Mapped {
-                        offset: start as usize,
+                        slice_index,
+                        offset_in_slice,
                         bytes,
                         cut_index,
                     },
@@ -438,7 +536,8 @@ impl MetalWeights {
         match &weight.storage {
             MetalWeightStorage::Owned(buffer) => buffer.range(0, buffer.bytes()),
             MetalWeightStorage::Mapped {
-                offset,
+                slice_index,
+                offset_in_slice,
                 bytes,
                 cut_index,
             } => {
@@ -450,7 +549,9 @@ impl MetalWeights {
                 if let Some(index) = *cut_index {
                     return map.cut[index].1.range(0, *bytes);
                 }
-                map.pages.range(*offset, *bytes)
+                map.pages[*slice_index]
+                    .buffer
+                    .range(*offset_in_slice, *bytes)
             }
         }
     }
@@ -567,7 +668,7 @@ mod tests {
         let rig = Rig::new();
         let map = WeightMap::open(&rig.ctx, file.path(), 1 << 20).expect("the map");
         assert_eq!(map.header().tensors().len(), 3);
-        assert_eq!(map.pages.bytes(), 16384);
+        assert_eq!(map.mapped_bytes(), 16384);
         let base = map.file.as_ref().as_ptr() as usize;
 
         // `a` ends in the whole pages: its storage is the file's own, and no host write.
@@ -602,7 +703,7 @@ mod tests {
         let file = written(&bytes);
         let rig = Rig::new();
         let map = WeightMap::open(&rig.ctx, file.path(), 1 << 20).expect("the map");
-        assert_eq!(map.pages.bytes(), 1_064_960);
+        assert_eq!(map.mapped_bytes(), 1_064_960);
         assert_eq!(map.cut.len(), 1, "only the tail is a copy");
         let drawn: Vec<f32> = (0..2 * 512)
             .map(|i| (i % 997) as f32 * 0.001 - 0.5)
@@ -839,5 +940,32 @@ mod tests {
         assert_eq!(rig.ctx.live_buffers(), 1);
         drop(kept);
         assert_eq!(rig.ctx.live_buffers(), 0);
+    }
+
+    #[test]
+    fn multi_slice_mapping_wraps_files_exceeding_longest_buffer_limit() {
+        let bytes = gguf_file(&[
+            ("a", GgufType::F32, &[4096]), // 16 KiB
+            ("b", GgufType::F32, &[4096]), // 16 KiB
+            ("c", GgufType::F32, &[4096]), // 16 KiB
+            ("tail", GgufType::F32, &[64]),
+        ]);
+        let file = written(&bytes);
+        let rig = Rig::new();
+        let page = rig.ctx.page_size().expect("page size");
+        let map = WeightMap::open_with_max_buffer(&rig.ctx, file.path(), 1 << 20, page * 2)
+            .expect("multi-slice map");
+        assert!(
+            map.pages.len() >= 2,
+            "expected multiple zero-copy page slices, got {}",
+            map.pages.len()
+        );
+        for (i, name) in ["a", "b", "c", "tail"].into_iter().enumerate() {
+            let range = map.range(name).expect(name);
+            let t = map.header().tensor(name).expect("header tensor");
+            let off = t.abs_offset() as usize;
+            let want = &bytes[off..off + t.byte_len() as usize];
+            assert_eq!(range.read().expect("read"), want, "tensor {i} ({name})");
+        }
     }
 }

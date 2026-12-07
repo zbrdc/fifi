@@ -25,12 +25,7 @@ pub(crate) fn layers(spec: MiniCPM5Spec) -> Vec<Layer> {
                 ],
                 site: Site::Plain,
                 mixer: Mixer::Attend {
-                    scoring: Scoring::Rotary {
-                        stem: stem.clone(),
-                        gate: Some(name("attn_gate.weight")),
-                        norms: false,
-                        sinks: None,
-                    },
+                    scoring: Scoring::rotary(stem.clone(), Some(name("attn_gate.weight")), false),
                     slot: layer,
                 },
                 forward: if spec.moe(layer) {

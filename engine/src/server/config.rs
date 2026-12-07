@@ -208,7 +208,7 @@ pub(crate) struct EngineConfig {
     pub(crate) tokenizer_dir: PathBuf,
     pub(crate) family: String,
     pub(crate) model: Option<String>,
-    /// Context limit for the fake and Inkling 2 Mini families.
+    /// Context limit for families that size runtime KV caches dynamically.
     pub(crate) context_limit: Option<u32>,
     pub(crate) fake: Option<FakeOptions>,
     pub(crate) flash_next: Option<FlashOptions>,
@@ -707,6 +707,7 @@ impl Config {
                         | MINICPM5_FAMILY
                         | SENSENOVA_FAMILY
                         | MELLUM_FAMILY
+                        | FLINT_FAMILY
                 )
             {
                 errors.push(format!(
@@ -1731,12 +1732,13 @@ mod tests {
             r#""family": "fake", "kv_cache": {"dir": "/c"}"#,
         );
         assert!(message(load(&fake)).contains("does not keep an on-disk prefix cache"));
-        // Flint accepts on-disk `kv_cache` for GGUF `StepDiskTier` checkpoints.
+        // Flint accepts on-disk `kv_cache` for GGUF `StepDiskTier` checkpoints and `context_limit`.
         let flint = VALID.replace(
             r#""family": "fake""#,
-            r#""family": "flint", "kv_cache": {"dir": "/c"}"#,
+            r#""family": "flint", "context_limit": 32768, "kv_cache": {"dir": "/c"}"#,
         );
-        assert!(load(&flint).is_ok());
+        let flint_cfg = load(&flint).expect("flint accepts context_limit and kv_cache");
+        assert_eq!(flint_cfg.engines[0].context_limit, Some(32_768));
     }
 
     #[test]

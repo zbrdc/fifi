@@ -323,17 +323,24 @@ impl MetalStepRunner {
             streaming_restore: None,
         };
 
-        let map_view = runner.io(false).map();
-        for layer in &runner.layers {
-            layer.check_with(&map_view, runner.delta_dims, runner.attn_dims)?;
-        }
-        let _ = map_view.native("output.weight")?;
-        let _ = map_view.raw("output_norm.weight")?;
-        let _ = runner
-            .weights
-            .dequantize_row(runner.family, "token_embd.weight", 0)?;
+        runner.finish_open()
+    }
 
-        Ok(runner)
+    fn finish_open(self) -> Result<Self, EngError> {
+        {
+            let map_view = self.io(false).map();
+            for (slot, layer) in self.layers.iter().enumerate() {
+                let attn = self.attn_slot_dims.get(slot).copied().or(self.attn_dims);
+                layer.check_with(&map_view, self.delta_dims, attn)?;
+            }
+            let _ = map_view.native("output.weight")?;
+            let _ = map_view.raw("output_norm.weight")?;
+        }
+        let _ = self
+            .weights
+            .dequantize_row(self.family, "token_embd.weight", 0)?;
+
+        Ok(self)
     }
 
     /// Opens a Flint hybrid NoPE/SWA routed-MoE GGUF (`flint`) zero-copy on Metal through the
@@ -476,17 +483,7 @@ impl MetalStepRunner {
             family: FLINT_ARCH,
         };
 
-        let map_view = runner.io(false).map();
-        for (slot, layer) in runner.layers.iter().enumerate() {
-            layer.check_with(&map_view, None, runner.attn_slot_dims.get(slot).copied())?;
-        }
-        let _ = map_view.native("output.weight")?;
-        let _ = map_view.raw("output_norm.weight")?;
-        let _ = runner
-            .weights
-            .dequantize_row(runner.family, "token_embd.weight", 0)?;
-
-        Ok(runner)
+        runner.finish_open()
     }
 
     fn make_ffn_scratch(
@@ -821,17 +818,7 @@ impl MetalStepRunner {
             streaming_restore: None,
         };
 
-        let map_view = runner.io(false).map();
-        for layer in &runner.layers {
-            layer.check_with(&map_view, None, runner.attn_dims)?;
-        }
-        let _ = map_view.native("output.weight")?;
-        let _ = map_view.raw("output_norm.weight")?;
-        let _ = runner
-            .weights
-            .dequantize_row(runner.family, "token_embd.weight", 0)?;
-
-        Ok(runner)
+        runner.finish_open()
     }
 
     pub(crate) fn vocab(&self) -> usize {

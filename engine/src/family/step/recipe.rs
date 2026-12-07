@@ -250,6 +250,16 @@ pub(crate) enum Scoring {
 }
 
 impl Scoring {
+    /// Rotary scoring without learned per-head attention sinks.
+    pub(crate) fn rotary(stem: String, gate: Option<String>, norms: bool) -> Self {
+        Self::Rotary {
+            stem,
+            gate,
+            norms,
+            sinks: None,
+        }
+    }
+
     /// Every tensor the scoring names, in the order a load takes them. Relative attention names
     /// none here.
     pub(crate) fn tensors(&self) -> Vec<String> {
@@ -1487,9 +1497,8 @@ pub(crate) fn dense_tensors(layers: &[Layer], head: Option<&str>) -> Vec<String>
     names
 }
 
-/// Deduplicated model tensor names across `layers` with head (`"output.weight"`) and final norm
-/// (`"output_norm.weight"`), in load order.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+/// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once
+/// (a block walked twice is loaded once), and the final norm. The embedding stays on the host.
 pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
     let mut names = vec!["output.weight".to_owned()];
     let mut seen = std::collections::HashSet::new();

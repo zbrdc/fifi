@@ -548,7 +548,7 @@ fn attn_prep_nope_ungated_128_ring_matches_reference() {
             for d in 0..head_dim {
                 let gk = got_k[(cell * n_kv_head + kh) * head_dim + d];
                 assert!(
-                    (gk - f16_round(want[d])).abs() <= 1e-3,
+                    (gk - f16::from_f32(want[d]).to_f32()).abs() <= 1e-3,
                     "nope k t={t} kh={kh} d={d}"
                 );
             }

@@ -241,12 +241,7 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
                     let slot = attend;
                     attend += 1;
                     Mixer::Attend {
-                        scoring: Scoring::Rotary {
-                            stem: stem.clone(),
-                            gate: None,
-                            norms: true,
-                            sinks: None,
-                        },
+                        scoring: Scoring::rotary(stem.clone(), None, true),
                         slot,
                     }
                 },
@@ -261,15 +256,7 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
 /// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once
 /// (a block walked twice is loaded once), the final norm. The embedding stays on the host.
 pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
-    let mut names = vec!["output.weight".to_owned()];
-    let mut seen = std::collections::HashSet::new();
-    for name in layers.iter().flat_map(Layer::tensors) {
-        if seen.insert(name.clone()) {
-            names.push(name);
-        }
-    }
-    names.push("output_norm.weight".to_owned());
-    names
+    crate::family::step::recipe::tensors(layers)
 }
 
 #[cfg(test)]

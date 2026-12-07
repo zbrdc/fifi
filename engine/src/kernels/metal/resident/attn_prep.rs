@@ -149,6 +149,13 @@ impl MetalContext {
         frame.attn_prep(call)?;
         frame.drain().map(|_| ())
     }
+
+    #[cfg(test)]
+    pub(crate) fn attn_prep_chunk(&self, call: AttnPrepChunkCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_prep_chunk(call)?;
+        frame.drain().map(|_| ())
+    }
 }
 
 impl Frame {

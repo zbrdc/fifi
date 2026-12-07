@@ -796,8 +796,7 @@ fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
 fn check_flint_gguf_backend(config: &EngineConfig) -> Result<(), EngError> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     {
-        return crate::family::step::metal_serve::check_flint_backend(config.context_limit)
-            .map(|_| ());
+        crate::family::step::metal_serve::check_flint_backend(config.context_limit).map(|_| ())
     }
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     {
@@ -911,6 +910,11 @@ fn start_flint(
     }
     let _ = prefix_reuse;
     flint::factory::check_backend()?;
+    if config.context_limit.is_some() {
+        return Err(EngError::BadRequest(
+            "engine config: MLX flint checkpoints take no context_limit".into(),
+        ));
+    }
     if config.kv_cache.is_some() {
         return Err(EngError::BadRequest(
             "engine config: MLX flint checkpoints do not keep an on-disk kv_cache".into(),

@@ -103,6 +103,8 @@ unsafe extern "C" {
     fn bridge_object_free(object: *mut c_void);
     #[link_name = "inference_metal_buffer_new"]
     fn bridge_buffer_new(runtime: *mut c_void, bytes: usize, out: *mut *mut c_void) -> c_int;
+    #[link_name = "inference_metal_page_size"]
+    fn bridge_page_size(out: *mut usize) -> c_int;
     #[link_name = "inference_metal_max_buffer_length"]
     fn bridge_max_buffer_length(runtime: *mut c_void, out: *mut usize) -> c_int;
     #[link_name = "inference_metal_recommended_max_working_set_size"]
@@ -228,6 +230,17 @@ pub(super) fn contents(buffer: &RawBuffer) -> *mut u8 {
     // SAFETY: the pointer is a live buffer, the invariant of this module, and `contents`
     // raises no exception.
     unsafe { bridge_buffer_contents(buffer.pointer) }
+}
+
+/// Host virtual memory page size required by mapped Metal buffers, in bytes.
+pub(super) fn page_size() -> Result<usize, c_int> {
+    let mut out = 0usize;
+    // SAFETY: `bridge_page_size` only queries `host_page_size` and writes `out`.
+    let status = unsafe { bridge_page_size(&mut out) };
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(out)
 }
 
 /// The longest buffer the device gives, in bytes.

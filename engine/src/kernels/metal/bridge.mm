@@ -212,6 +212,22 @@ int inference_metal_buffer_new(void *runtime, size_t bytes, void **out) noexcept
     });
 }
 
+// The host virtual memory page size used by zero-copy mapped buffers, in bytes.
+int inference_metal_page_size(size_t *out) noexcept {
+    return guarded("page_size", [&]() -> int {
+        if (out == nullptr) {
+            return kStatusInvalid;
+        }
+        vm_size_t page = 0;
+        if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS || page == 0) {
+            set_error("page_size", "the page size is unknown");
+            return kStatusFailed;
+        }
+        *out = static_cast<size_t>(page);
+        return kStatusOk;
+    });
+}
+
 // The longest buffer the device gives, in bytes: a no-copy buffer over a longer storage would
 // throw. No failure: the device reports it.
 int inference_metal_max_buffer_length(void *runtime, size_t *out) noexcept {

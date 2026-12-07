@@ -208,6 +208,13 @@ impl MetalContext {
         })
     }
 
+    /// Host virtual memory page size required for zero-copy mapped Metal buffers, in bytes.
+    pub(crate) fn page_size(&self) -> Result<usize, EngError> {
+        ensure_usable(&TERMINAL)?;
+        let _guard = DispatchGuard::enter(&TERMINAL);
+        native::page_size().map_err(|_| terminal_failure(ALLOCATE_OPERATION))
+    }
+
     /// The longest buffer the device gives, in bytes.
     pub(crate) fn max_buffer_length(&self) -> Result<usize, EngError> {
         ensure_usable(&TERMINAL)?;
