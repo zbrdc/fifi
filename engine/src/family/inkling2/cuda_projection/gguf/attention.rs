@@ -1133,6 +1133,44 @@ impl ResidentAttention {
             .fill((position > 0).then_some(position));
     }
 
+    pub(in crate::family::inkling2) fn all_cursors_at(&self, pos: usize) -> bool {
+        let st = self.state.borrow();
+        !st.next_position.is_empty() && st.next_position.iter().all(|c| *c == Some(pos))
+    }
+
+    pub(in crate::family::inkling2) fn with_device_ring_visits<T>(
+        &self,
+        visit_specs: &[LayerVisit],
+        f: impl FnOnce(
+            &[crate::family::session_park::DeviceRingVisit<'_>],
+            &'static str,
+        ) -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
+        use crate::family::session_park::{AttentionVisitKind, DeviceRingVisit};
+        let prog = self.progressive.borrow();
+        let mut ring_visits = Vec::with_capacity(visit_specs.len());
+        let mut fmt_tag = "f16";
+        for (slot, spec) in visit_specs.iter().enumerate() {
+            let (visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
+            fmt_tag = visit.kv_format.name();
+            let kind = match spec.attention {
+                Attention::Global => AttentionVisitKind::Global,
+                Attention::Local => AttentionVisitKind::LocalWindow {
+                    window_rows: visit.shape.capacity,
+                },
+            };
+            ring_visits.push(DeviceRingVisit {
+                kind,
+                buf: kv_buf,
+                k_base: visit.cache_at,
+                v_base: visit.cache_at + visit.cache_bytes,
+                capacity: visit.shape.capacity,
+                layout: visit.kv_format.park_plane_layout(visit.shape.kv_heads),
+            });
+        }
+        f(&ring_visits, fmt_tag)
+    }
+
     /// [`Self::download_ring`] behind this attention's own stream, which appends the rows of a
     /// device prompt visit.
     #[allow(clippy::type_complexity)]
@@ -1469,6 +1507,8 @@ type InputSlots<'a> = ([&'a [f32]; 6], [usize; 6], [bool; 6]);
 /// leaving room for 512-row prefill workspaces (~450 MiB).
 const LONG_CONTEXT_WORKSPACE_FLOOR: u64 = 768 * 1024 * 1024;
 
+#[cfg(test)]
+pub(in crate::family::inkling2) use crate::kernels::cuda::resident::relative_attention::with_kv_dtype_for_test;
 /// Picks the first `(format, bytes)` that fits in `before` free VRAM. Pass 1 honors the requested
 /// reserve policy (`VRAM_HEADROOM_BYTES` unless `charge_reserve` is set). If nothing fits and
 /// `charge_reserve` was off, Pass 2 credits the state reserve while keeping at least
@@ -1510,6 +1550,18 @@ fn f32_bytes(words: usize) -> Result<usize, EngError> {
     words
         .checked_mul(size_of::<f32>())
         .ok_or_else(|| bad("CUDA relative attention byte count overflows"))
+}
+
+#[cfg(test)]
+impl ResidentAttention {
+    pub(in crate::family::inkling2) fn progressive_context_for_test(
+        &self,
+    ) -> Option<(usize, usize, usize)> {
+        self.progressive
+            .borrow()
+            .as_ref()
+            .map(|p| (p.initial_context, p.physical_context, p.logical_context))
+    }
 }
 
 #[cfg(test)]

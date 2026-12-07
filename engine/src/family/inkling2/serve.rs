@@ -168,9 +168,32 @@ pub(crate) fn start_engine(
                 );
             }
             let snapshot_shape = forward.snapshot_spec().shape()?;
-            let disk_requested = settings.kv_cache.is_some()
-                || std::env::var("FIFI_INKLING_KV_DISK").as_deref() == Ok("1");
-            let disk_tier = if disk_requested && !device_only_kv {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            if backend == TextBackend::Cuda
+                && speculator.is_none()
+                && settings.prefix_reuse
+                && forward.has_resident_attention()
+            {
+                let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
+                let numeric_path = forward.disk_numeric_path(backend, prefill_rows, None);
+                let _ = forward.arm_honeycomb_park(
+                    &weights_hex,
+                    &text_identity,
+                    &numeric_path,
+                    settings.kv_cache.as_ref(),
+                    None,
+                )?;
+            }
+            let direct_park_on = forward.has_direct_park_store();
+            let kv_disk_cfg = crate::family::step::state_disk::resolve_kv_disk_policy(
+                "inkling2",
+                "FIFI_INKLING_KV_DISK",
+                direct_park_on,
+                std::env::var("FIFI_INKLING_KV_DISK").as_deref() == Ok("1"),
+                device_only_kv,
+                settings.kv_cache.as_ref(),
+            )?;
+            let disk_tier = if let Some(ref kv_cfg) = kv_disk_cfg {
                 if speculator.is_some()
                     && std::env::var("FIFI_INKLING_DSPARK_DISK").as_deref() != Ok("1")
                 {
@@ -179,12 +202,6 @@ pub(crate) fn start_engine(
                     );
                     None
                 } else {
-                    let fallback_kv = crate::family::kv_disk::KvCacheSettings {
-                        enabled: Some(true),
-                        dir: None,
-                        quota_bytes: None,
-                    };
-                    let kv_cfg = settings.kv_cache.as_ref().or(Some(&fallback_kv));
                     let t_digest = std::time::Instant::now();
                     let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
                     let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
@@ -200,7 +217,7 @@ pub(crate) fn start_engine(
                         "inkling2",
                         "inkling2.text",
                         backend_tag,
-                        kv_cfg,
+                        Some(kv_cfg),
                         settings.prefix_reuse,
                         weights_hex,
                         &text_identity,
@@ -236,7 +253,7 @@ pub(crate) fn start_engine(
                 prefill_rows,
                 generation: 0,
             });
-            let reuse_on = settings.prefix_reuse && !device_only_kv;
+            let reuse_on = settings.prefix_reuse && !device_only_kv && !direct_park_on;
             let admit = |b| admit_host_entry_for("an Inkling prefix state", "Inkling", b);
             let executor = match speculator {
                 Some(spec) => {
@@ -796,6 +813,32 @@ impl TokenStepper for CpuForward {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn direct_park_store(&self) -> Option<&crate::family::session_park::SessionParkStore> {
+        self.park.as_ref()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn direct_park_set_tenant_scope(&mut self, scope: Option<&str>) {
+        if let Some(park) = self.park.as_mut() {
+            park.set_tenant_scope(scope);
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn direct_park_save(
+        &mut self,
+        key: &[u32],
+        kind: crate::family::session::SaveKind,
+    ) -> Result<bool, EngError> {
+        self.direct_park_save_impl(key, kind)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn direct_park_restore(&mut self, p: &[u32], tip: usize) -> Result<Option<usize>, EngError> {
+        self.direct_park_restore_impl(p, tip)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn residency_degradation(&self) -> Option<String> {
         let super::cpu_weights::Weights::Gguf(weights) = &self.weights else {
             return None;
@@ -986,6 +1029,7 @@ fn emit_device_prefix_io_log(
 mod disk_identity_tests {
     use super::super::TextBackend;
     use super::super::cpu_forward::{TextMath, format_disk_numeric_path};
+    use super::{Switch, TextSettings};
 
     #[test]
     fn disk_numeric_path_isolates_distinct_prefill_row_geometries() {
@@ -1017,5 +1061,53 @@ mod disk_identity_tests {
         assert_ne!(p128, p256);
         assert_ne!(p256, p512);
         assert!(p256.contains("prefill_rows=256"), "{p256}");
+    }
+
+    #[test]
+    fn device_only_kv_decision_respects_backend_prefix_reuse_and_drafting() {
+        let base = TextSettings {
+            context: Some(4096),
+            prefix_reuse: false,
+            kv_cache: None,
+        };
+        let expected_cuda = Switch::CudaDeviceOnlyKv.on() && Switch::ResidentAttention.on();
+        assert_eq!(
+            base.device_only_kv_requested(TextBackend::Cuda, false),
+            expected_cuda
+        );
+        assert!(!base.device_only_kv_requested(TextBackend::Cuda, true));
+        assert!(!base.device_only_kv_requested(TextBackend::Cpu, false));
+
+        let reuse = TextSettings {
+            prefix_reuse: true,
+            ..base
+        };
+        assert!(!reuse.device_only_kv_requested(TextBackend::Cuda, false));
+    }
+
+    #[test]
+    fn kv_disk_policy_rejects_conflict_with_direct_park_and_supersedes_kv_cache() {
+        let resolve =
+            |park, env_on, dev_only, kv: Option<&crate::family::kv_disk::KvCacheSettings>| {
+                crate::family::step::state_disk::resolve_kv_disk_policy(
+                    "inkling2",
+                    "FIFI_INKLING_KV_DISK",
+                    park,
+                    env_on,
+                    dev_only,
+                    kv,
+                )
+            };
+        let kv = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(std::path::PathBuf::from("/tmp/nvme-park")),
+            quota_bytes: Some(1 << 30),
+        };
+        assert!(resolve(true, true, false, None).is_err());
+        assert!(resolve(true, true, false, Some(&kv)).is_err());
+        assert!(resolve(true, false, false, Some(&kv)).unwrap().is_none());
+        assert!(resolve(false, true, false, None).unwrap().is_some());
+        assert!(resolve(false, false, false, Some(&kv)).unwrap().is_some());
+        assert!(resolve(false, true, true, Some(&kv)).unwrap().is_none());
     }
 }

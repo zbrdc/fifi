@@ -226,6 +226,53 @@ pub(crate) trait TokenStepper {
     }
     /// Runs one bounded idle maintenance step while no request is in flight.
     fn idle_work_step(&mut self) {}
+    /// Returns the stepper's GPU-direct Honeycomb [`SessionParkStore`] when armed, allowing
+    /// shared [`TokenStepper`] default methods to report telemetry, catalog hints, and NVMe status
+    /// without per-family boilerplate.
+    fn direct_park_store(&self) -> Option<&crate::family::session_park::SessionParkStore> {
+        None
+    }
+    /// Whether this stepper owns a GPU-direct Honeycomb [`SessionParkStore`] that handles
+    /// prefix save/restore directly without host F32 [`Kept`] materialization.
+    fn has_direct_park_store(&self) -> bool {
+        self.direct_park_store().is_some()
+    }
+    /// Whether the stepper's direct [`SessionParkStore`] has an NVMe spill tier attached.
+    fn direct_park_has_nvme(&self) -> bool {
+        self.direct_park_store()
+            .is_some_and(crate::family::session_park::SessionParkStore::has_nvme)
+    }
+    /// Saves the stepper's current device state into its direct [`SessionParkStore`] at `key`.
+    fn direct_park_set_tenant_scope(&mut self, _scope: Option<&str>) {}
+
+    fn direct_park_save(&mut self, _key: &[u32], _kind: SaveKind) -> Result<bool> {
+        Ok(false)
+    }
+    /// Restores the longest matching prefix of `prompt` within `tip` directly onto the device
+    /// from the stepper's [`SessionParkStore`], returning `Some(key_len)` on hit.
+    fn direct_park_restore(&mut self, _prompt: &[u32], _tip: usize) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Latest Honeycomb [`PrefixReport`] from the stepper's direct [`SessionParkStore`].
+    fn direct_park_prefix_report(&self) -> Option<crate::sched::job::PrefixReport> {
+        self.direct_park_store()
+            .map(crate::family::session_park::SessionParkStore::prefix_report)
+    }
+    /// Prefix catalog entries (including byte-accurate `restore_bytes` and `restore_ms_hint`)
+    /// from the stepper's direct [`SessionParkStore`].
+    fn direct_park_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let mut out = Vec::new();
+        crate::family::session_park::merge_park_catalog(&mut out, self.direct_park_store());
+        out
+    }
+    /// Shared Honeycomb telemetry handle for `/metrics` when direct parking is armed.
+    fn direct_park_telemetry(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::session_park::SessionParkTelemetry>> {
+        self.direct_park_store()
+            .map(crate::family::session_park::SessionParkStore::telemetry_arc)
+            .cloned()
+    }
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`

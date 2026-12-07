@@ -1565,6 +1565,46 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
     );
     write_sp_scalar(
         out,
+        "fifi_honeycomb_nvme_physical_bytes",
+        "Physical Honeycomb NVMe slab high-water allocation in bytes (including reusable free slots prior to truncation).",
+        "gauge",
+        &active_rows,
+        |sp| sp.nvme_physical_bytes,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_kv_in_flight_bytes",
+        "In-flight reserved write credits held by active standard KV disk writes.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.kv_disk_in_flight_bytes,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_honeycomb_in_flight_bytes",
+        "In-flight reserved write credits held by active Honeycomb NVMe spill writes.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.honeycomb_in_flight_bytes,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_kv_active_readers",
+        "Active reader eviction fences currently pinning standard KV disk entries.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.kv_disk_active_readers,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_shared_disk_honeycomb_active_readers",
+        "Active reader eviction fences currently pinning Honeycomb NVMe spill blocks.",
+        "gauge",
+        &active_rows,
+        |sp| sp.shared_disk.honeycomb_active_readers,
+    );
+    write_sp_scalar(
+        out,
         "fifi_honeycomb_shared_disk_contention_total",
         "Cumulative storage-pressure eviction events across tiers sharing the --kv-cache physical disk budget.",
         "counter",
@@ -2427,6 +2467,7 @@ mod tests {
         tel.record_arbitrage_shadow(crate::family::session_park::ArbitrageShadowDecision::ParkKv);
         tel.inc_shared_disk_autowire_failures(1);
         tel.set_anchor_gauges(3, 12_288);
+        tel.set_storage_gauges(0, 1, 512, 4096, 0);
         row.snapshot.session_park = Some(tel.snapshot());
 
         render_session_park_metrics(&mut out, &[row]);
@@ -2446,6 +2487,11 @@ mod tests {
             "fifi_honeycomb_shared_disk_quota_bytes{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_honeycomb_shared_disk_kv_used_bytes{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_honeycomb_shared_disk_honeycomb_used_bytes{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_nvme_physical_bytes{engine=\"e1\",model=\"qwen36\"} 4096",
+            "fifi_honeycomb_shared_disk_kv_in_flight_bytes{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_honeycomb_in_flight_bytes{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_kv_active_readers{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_honeycomb_shared_disk_honeycomb_active_readers{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_honeycomb_shared_disk_contention_total{engine=\"e1\",model=\"qwen36\"} 0",
             "fifi_honeycomb_shared_disk_autowire_failures_total{engine=\"e1\",model=\"qwen36\"} 1",
         ] {

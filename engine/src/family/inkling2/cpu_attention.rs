@@ -1318,28 +1318,10 @@ impl VisitState {
         self.ring_only = false;
     }
 
-    /// Adopts rows read back from the device. When `kv` is `None`, adopts only the four
-    /// convolution histories and leaves KV rows in device rings (`ring_only = position > 0`),
-    /// avoiding unnecessary KV download/dequantization during native persistence.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    #[allow(clippy::type_complexity)]
-    pub(super) fn adopt_resident(
-        &mut self,
-        kv: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
-        [k, v, attn, mlp]: [Vec<Vec<f32>>; 4],
-        (past, capacity): (usize, usize),
-    ) {
-        debug_assert!(self.resident && self.keys.is_empty() && self.conv.k.0.is_empty());
-        if let Some((keys, values)) = kv {
-            self.keys = keys.into_iter().rev().map(Arc::new).collect();
-            self.values = values.into_iter().rev().map(Arc::new).collect();
-            self.keys.truncate(capacity);
-            self.values.truncate(capacity);
-            self.ring_only = false;
-        } else {
-            self.ring_only = self.position > 0;
-        }
-        for (history, rows) in [
+    fn assign_convs(&mut self, convs: [VecDeque<Vec<f32>>; 4], past: usize, ring_only: bool) {
+        let [k, v, attn, mlp] = convs;
+        for (dst, mut src) in [
             &mut self.conv.k.0,
             &mut self.conv.v.0,
             &mut self.conv.attn.0,
@@ -1348,10 +1330,57 @@ impl VisitState {
         .into_iter()
         .zip([k, v, attn, mlp])
         {
-            *history = rows.into_iter().collect();
-            history.truncate(past);
+            src.truncate(past);
+            *dst = src;
         }
         self.resident = false;
+        self.ring_only = ring_only;
+    }
+
+    /// Adopts rows read back from the device. When `kv` is `None`, adopts only the four
+    /// convolution histories and leaves KV rows in device rings (`ring_only = position > 0`),
+    /// avoiding unnecessary KV download/dequantization during native persistence.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn adopt_resident(
+        &mut self,
+        kv: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
+        convs: [Vec<Vec<f32>>; 4],
+        (past, capacity): (usize, usize),
+    ) {
+        debug_assert!(self.resident && self.keys.is_empty() && self.conv.k.0.is_empty());
+        let ring_only = if let Some((keys, values)) = kv {
+            self.keys = keys.into_iter().rev().map(Arc::new).collect();
+            self.values = values.into_iter().rev().map(Arc::new).collect();
+            self.keys.truncate(capacity);
+            self.values.truncate(capacity);
+            false
+        } else {
+            self.position > 0
+        };
+        self.assign_convs(convs.map(VecDeque::from), past, ring_only);
+    }
+
+    /// Adopts only the four causal convolution histories read back from the device, leaving the
+    /// K/V rows ring-only on the GPU (`resident = false, ring_only = true`).
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn adopt_resident_convs(&mut self, convs: [Vec<Vec<f32>>; 4], past: usize) {
+        debug_assert!(self.resident && self.keys.is_empty() && self.conv.k.0.is_empty());
+        self.assign_convs(convs.map(VecDeque::from), past, true);
+    }
+
+    /// Restores a visit directly into ring-only GPU state at `position` with host conv histories.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn restore_ring_only(
+        &mut self,
+        position: usize,
+        convs: [VecDeque<Vec<f32>>; 4],
+        past: usize,
+    ) {
+        self.keys.clear();
+        self.values.clear();
+        self.position = position;
+        self.assign_convs(convs, past, true);
     }
 
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]

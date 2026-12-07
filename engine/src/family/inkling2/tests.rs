@@ -817,6 +817,634 @@ mod cuda_restart_tests {
                 .expect("write inkling cost gate json");
         }
     }
+
+    /// Inkling2 CUDA Honeycomb hardware qualification gate on RTX 3090 + Samsung 990 PRO:
+    /// verifies GPU-direct mixed-visit Honeycomb (`Global` 128-tok NVMe blocks + `LocalWindow`
+    /// modular ring + `ConvOnly`) with `ProgressiveGlobalKv` contraction/growth, exact greedy
+    /// continuation parity (both prefill-after-restore and direct CUDA-graph resident-token
+    /// decode-after-restore), multi-session fork isolation, `FIFI_INKLING_CUDA_DEVICE_ONLY_KV=1`
+    /// compatibility, and SHA-256 NVMe corruption recovery.
+    #[test]
+    #[ignore = "requires CUDA RTX 3090 and local Inkling2 GGUF checkpoint (INKLING_GGUF)"]
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn cuda_inkling2_honeycomb_park_exact_continuation_progressive_kv_and_corruption_recovery() {
+        use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+        use crate::family::inkling2::{
+            TextBackend,
+            cpu_forward::{CpuForward, ServeState},
+        };
+        use crate::family::session::{DecodeSession, SaveKind, TokenStepper};
+        use crate::family::session_park::{SessionParkConfig, SessionParkMode};
+        use crate::tokenizer::{IncrementalDecoder, TokenizerIdentity};
+        use std::path::PathBuf;
+
+        const TEST: &str = "cuda_inkling2_honeycomb_park_exact_continuation_progressive_kv_and_corruption_recovery";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let model_dir = PathBuf::from(std::env::var("INKLING_GGUF").unwrap_or_else(|_| {
+            home.join("models/inkling2-mini-gguf/Inkling-2-Mini-UD-IQ1_M.gguf")
+                .to_string_lossy()
+                .into_owned()
+        }));
+        let tok_dir = PathBuf::from(std::env::var("INKLING_TOK_DIR").unwrap_or_else(|_| {
+            home.join("models/inkling2-mini")
+                .to_string_lossy()
+                .into_owned()
+        }));
+        if !model_dir.exists() {
+            panic!("INKLING_GGUF not found at {}", model_dir.display());
+        }
+        let bundle = crate::family::chat_protocols::load_inkling_tokenizer(
+            &tok_dir,
+            crate::family::INKLING_LOOP_PROTOCOL,
+        )
+        .expect("load inkling tokenizer");
+        let vocab = bundle.vocab_size() as usize;
+        let eos = bundle.eos_token_ids().to_vec();
+        let text_ident: TokenizerIdentity = *bundle.identity();
+
+        let spill_tmp = tempfile::tempdir().expect("honeycomb spill dir");
+        let spill_dir = spill_tmp.path().join("inkling-hc-nvme");
+        let context = 4096usize;
+        let mut forward = CpuForward::open(&model_dir, context).expect("open inkling gguf");
+        forward.enable_cuda(0).expect("enable CUDA on Inkling2");
+        assert!(
+            forward.has_resident_attention(),
+            "Inkling2 CUDA resident attention required"
+        );
+        let snapshot_shape = forward.snapshot_spec().shape().expect("snapshot shape");
+        forward.serve = Some(ServeState {
+            snapshot_shape,
+            prefill_rows: 128,
+            generation: 0,
+        });
+        let weights_hex = CpuForward::weights_identity_digest(&model_dir).expect("weights digest");
+        let numeric_path = forward.disk_numeric_path(TextBackend::Cuda, 128, None);
+
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            block_tokens: 128,
+            staging_slot_bytes: 2 << 20,
+            park_budget_bytes: 4 << 20, // holds ~1 Global block in RAM so multi-block prompts spill to NVMe
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(512 << 20),
+            ..SessionParkConfig::default()
+        };
+        if std::env::var_os("FIFI_HONEYCOMB_SESSION_PARK").is_none()
+            && std::env::var_os("FIFI_HONEYCOMB_NVME_DIR").is_none()
+        {
+            assert!(
+                !forward
+                    .arm_honeycomb_park(&weights_hex, &text_ident, &numeric_path, None, None)
+                    .expect("default env check"),
+                "unqualified Inkling2 Honeycomb park must stay default-off when env is unset"
+            );
+        }
+        assert!(
+            forward
+                .arm_honeycomb_park(
+                    &weights_hex,
+                    &text_ident,
+                    &numeric_path,
+                    None,
+                    Some(park_cfg),
+                )
+                .expect("arm honeycomb park")
+        );
+        let shared_budget =
+            crate::family::kv_disk::SharedDiskBudget::partition(512 << 20, Some(512 << 20), false);
+        forward.attach_shared_disk_budget_for_test(std::sync::Arc::clone(&shared_budget));
+
+        let mut exec = SerialDecode::new(forward, eos.clone(), vocab, context);
+        assert!(exec.has_disk_tier());
+
+        let synth = |len: usize, seed: u32| -> Vec<u32> {
+            let mut x = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (0..len)
+                .map(|_| {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    100 + (x % ((vocab as u32).saturating_sub(200).max(1)))
+                })
+                .collect()
+        };
+        let run_decode =
+            |exec: &mut SerialDecode<CpuForward>, st: &mut DecodeSession, n: usize| -> Vec<u32> {
+                let mut gen_state =
+                    GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+                        .with_max_tokens(n as u32);
+                let mut out = Vec::with_capacity(n);
+                loop {
+                    let batch = exec.decode(st, &mut gen_state).expect("decode");
+                    out.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                out
+            };
+
+        // Shared 275-token prompt (2 full 128-tok Global blocks + 19 tail rows + wrapped LocalWindow)
+        // plus two forked continuations (A and B) after token 260 (non-multiple of 128!).
+        let shared_root = synth(160, 7); // 1 full block + 32 tail
+        let mut fork_a = shared_root.clone();
+        fork_a.extend(synth(115, 19)); // total 275
+        let mut fork_b = shared_root.clone();
+        fork_b.extend(synth(115, 43)); // total 275, divergent suffix
+
+        // 1) Cold baselines for fork_a and fork_b (zero anchors saved yet).
+        let mut st = DecodeSession::default();
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &fork_a).unwrap();
+        let cold_a = run_decode(&mut exec, &mut st, 12);
+
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &fork_b).unwrap();
+        let cold_b = run_decode(&mut exec, &mut st, 12);
+        assert_ne!(cold_a, cold_b, "fork A and B should diverge");
+
+        // 2) Save shared_root (Root), fork_a[..260] (Tip), and fork_b[..260] (Tip) onto NVMe.
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &shared_root).unwrap();
+        assert!(exec.save_prefix(&st, &shared_root, SaveKind::Root).unwrap());
+        exec.prefill(&mut st, &fork_a[shared_root.len()..260])
+            .unwrap();
+        let cold_260_pos = exec.step().position();
+        let cold_260_convs = exec.step().conv_histories_for_test();
+        assert!(exec.step().all_attention_cursors_at_for_test(cold_260_pos));
+        assert!(
+            exec.save_prefix(&st, &fork_a[..260], SaveKind::Tip)
+                .unwrap()
+        );
+
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.restore_prefix(&mut st, &fork_b[..260]).unwrap(),
+            shared_root.len()
+        );
+        let rep_root = exec.prefix_report().expect("root report");
+        assert_eq!(rep_root.tier.source, crate::sched::job::PrefixSource::Disk);
+        exec.prefill(&mut st, &fork_b[shared_root.len()..260])
+            .unwrap();
+        assert!(
+            exec.save_prefix(&st, &fork_b[..260], SaveKind::Tip)
+                .unwrap()
+        );
+
+        // Also test saving AFTER greedy resident-token decode (exercising `materialize_convs_only`)!
+        let fork_a_exact_tip = fork_a.clone();
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &fork_a).unwrap(), 260);
+        // Verify full internal continuation state (position, cursors, conv histories, budgets)
+        // matches the cold reference immediately after NVMe restore before any further work.
+        assert_eq!(exec.step().position(), cold_260_pos);
+        assert!(!exec.step().is_failed());
+        assert!(exec.step().all_attention_cursors_at_for_test(cold_260_pos));
+        assert_eq!(
+            exec.step().conv_histories_for_test(),
+            cold_260_convs,
+            "restored causal conv histories must match cold prefill bit-for-bit"
+        );
+        exec.step_mut().set_request_budget(fork_a.len(), Some(12));
+        assert_eq!(
+            exec.step().request_budget_for_test(),
+            (Some(fork_a.len()), Some(12))
+        );
+        exec.step_mut()
+            .ensure_progressive_kv_capacity(fork_a.len() + 12)
+            .unwrap();
+        exec.prefill(&mut st, &fork_a[260..]).unwrap();
+        // Save at full fork_a length (275) before decode, then verify direct decode-after-restore!
+        assert!(
+            exec.save_prefix(&st, &fork_a_exact_tip, SaveKind::Tip)
+                .unwrap()
+        );
+        // Decode 12 tokens first, plus 4 more within a single 16-token GenerationState so `st`
+        // remains active (unfinished) when parking post-decode via `materialize_convs_only`.
+        let mut gen_16 =
+            GenerationState::new(IncrementalDecoder::new(bundle.tokenizer())).with_max_tokens(16);
+        let mut warm_a = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let batch = exec.decode(&mut st, &mut gen_16).unwrap();
+            assert!(batch.finish.is_none());
+            warm_a.extend(batch.tokens);
+        }
+        assert_eq!(warm_a, cold_a, "fork_a NVMe restore + prefill parity");
+
+        // Verify post-resident-token-decode save succeeds via `materialize_convs_only` (without
+        // downloading K/V to host) and restores bit-exactly for subsequent continuation!
+        let mut extended_a = fork_a.clone();
+        extended_a.extend_from_slice(&warm_a);
+        assert!(
+            exec.step_mut()
+                .direct_park_save_impl(&extended_a, SaveKind::Tip)
+                .unwrap(),
+            "save after resident-token decode must succeed via materialize_convs_only"
+        );
+        let mut cont_after_decode_cold = Vec::with_capacity(4);
+        loop {
+            let batch = exec.decode(&mut st, &mut gen_16).unwrap();
+            cont_after_decode_cold.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(cont_after_decode_cold.len(), 4);
+        let mut extended_a_plus1 = extended_a.clone();
+        extended_a_plus1.push(cont_after_decode_cold[0]);
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.restore_prefix(&mut st, &extended_a_plus1).unwrap(),
+            extended_a.len()
+        );
+        let cont_after_decode_restored = run_decode(&mut exec, &mut st, 4);
+        assert_eq!(
+            cont_after_decode_restored, cont_after_decode_cold,
+            "post-resident-token-decode Honeycomb save/restore must match exact continuation"
+        );
+
+        // 3) Multi-session isolation: alternate restoring fork_b and fork_a from NVMe.
+        exec.reset(&mut st).unwrap();
+        let restored_b = exec.restore_prefix(&mut st, &fork_b).unwrap();
+        assert_eq!(restored_b, 260);
+        assert_eq!(
+            exec.prefix_report().unwrap().tier.source,
+            crate::sched::job::PrefixSource::Disk
+        );
+        exec.prefill(&mut st, &fork_b[260..]).unwrap();
+        let warm_b = run_decode(&mut exec, &mut st, 12);
+        assert_eq!(warm_b, cold_b, "fork_b NVMe restore parity (isolation)");
+
+        // 4) Direct resident-token decode after NVMe restore (no intervening prefill step!).
+        let mut fork_a_plus1 = fork_a_exact_tip.clone();
+        fork_a_plus1.push(warm_a[0]);
+        exec.reset(&mut st).unwrap();
+        let restored_exact = exec.restore_prefix(&mut st, &fork_a_plus1).unwrap();
+        assert_eq!(restored_exact, fork_a_exact_tip.len());
+        let direct_decode_a = run_decode(&mut exec, &mut st, 12);
+        assert_eq!(
+            direct_decode_a, cold_a,
+            "direct resident-token decode immediately after NVMe restore must match cold"
+        );
+
+        // 4b) Seeded stochastic Sampler RNG + LazyGrammarController continuation across NVMe
+        //     park/reset/restore: continuous 8-token decode must equal 2 tokens -> park -> reset ->
+        //     NVMe restore -> resume exact same Sampler & Grammar state for remaining 6 tokens.
+        {
+            use crate::family::sampler::{Sampler, SamplingParams};
+            use crate::tokenizer::{
+                AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+            };
+
+            let eos0 = eos.first().copied().unwrap_or(0);
+            let legal: Vec<u32> = (100..150u32)
+                .filter(|id| !eos.contains(id))
+                .take(5)
+                .collect();
+            let allowed = legal[..4].to_vec();
+            let make_grammar_sampler = || {
+                let gcfg = LazyGrammarConfig::new(vocab, eos0, Vec::new());
+                let ctrl = LazyGrammarController::new(
+                    gcfg,
+                    AllowedTokenSet::new(allowed.clone(), Vec::new()).with_max_tokens(12),
+                )
+                .into_boxed();
+                let params = SamplingParams::new(0.85, 0.95, 40).expect("sampling params");
+                Sampler::new(params, 0x5EED_2026).with_lazy_grammar(ctrl)
+            };
+
+            let base_prompt = synth(190, 91); // distinct lineage so anchor is fresh
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, &base_prompt).unwrap();
+            let mut gen_cold = GenerationState::with_sampler(
+                IncrementalDecoder::new(bundle.tokenizer()),
+                make_grammar_sampler(),
+            )
+            .with_max_tokens(8);
+            let mut cold_stoch_gram = Vec::with_capacity(8);
+            loop {
+                let batch = exec.decode(&mut st, &mut gen_cold).unwrap();
+                cold_stoch_gram.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(cold_stoch_gram.len(), 8);
+
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, &base_prompt).unwrap();
+            let mut gen_parked = GenerationState::with_sampler(
+                IncrementalDecoder::new(bundle.tokenizer()),
+                make_grammar_sampler(),
+            )
+            .with_max_tokens(2);
+            let mut parked_prefix_toks = Vec::with_capacity(2);
+            loop {
+                let batch = exec.decode(&mut st, &mut gen_parked).unwrap();
+                parked_prefix_toks.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(parked_prefix_toks, cold_stoch_gram[..2]);
+
+            let mut parked_key = base_prompt.clone();
+            parked_key.extend_from_slice(&parked_prefix_toks);
+            assert!(
+                exec.step_mut()
+                    .direct_park_save_impl(&parked_key, SaveKind::Tip)
+                    .unwrap()
+            );
+            let parked_pos = exec.step().position();
+            let parked_convs = exec.step().conv_histories_for_test();
+            let parked_phase = gen_parked.sampler.grammar_phase().cloned();
+            let sd_active = shared_budget.snapshot();
+            assert!(
+                sd_active.honeycomb_used_bytes + sd_active.honeycomb_in_flight_bytes > 0
+                    && sd_active.honeycomb_used_bytes + sd_active.honeycomb_in_flight_bytes
+                        <= sd_active.honeycomb_quota_bytes
+            );
+
+            // Reset wipes device state (position=0, progressive KV reclaimed).
+            exec.reset(&mut st).unwrap();
+            assert_eq!(exec.step().position(), 0);
+
+            let mut restore_key = parked_key.clone();
+            restore_key.push(cold_stoch_gram[2]);
+            assert_eq!(
+                exec.restore_prefix(&mut st, &restore_key).unwrap(),
+                parked_key.len()
+            );
+            assert_eq!(exec.step().position(), parked_pos);
+            assert_eq!(exec.step().conv_histories_for_test(), parked_convs);
+            assert_eq!(gen_parked.sampler.grammar_phase(), parked_phase.as_ref());
+
+            let mut gen_resumed = gen_parked.with_max_tokens(8);
+            assert_eq!(gen_resumed.remaining_tokens(), Some(6));
+            let mut resumed_toks = Vec::with_capacity(6);
+            loop {
+                let batch = exec.decode(&mut st, &mut gen_resumed).unwrap();
+                resumed_toks.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                resumed_toks,
+                cold_stoch_gram[2..],
+                "seeded stochastic Sampler RNG + LazyGrammarController continuation across park/restore must match continuous baseline"
+            );
+            assert!(
+                matches!(
+                    gen_resumed.sampler.grammar_phase(),
+                    Some(GrammarPhase::Constrained | GrammarPhase::Unconstrained)
+                ),
+                "unexpected final grammar phase: {:?}",
+                gen_resumed.sampler.grammar_phase()
+            );
+        }
+
+        // 5) NVMe corruption recovery: corrupt spill.bin and verify SHA-256 heals cleanly.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let spill_path = std::fs::read_dir(&spill_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("fifi-session-park-"))
+                })
+                .expect("expected fifi-session-park-*.slab under spill_dir");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&spill_path)
+                .expect("open fifi-session-park slab");
+            let len = f.metadata().unwrap().len();
+            assert!(len > 128, "expected non-empty NVMe spill file");
+            for off in (64..len).step_by(4096) {
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        exec.reset(&mut st).unwrap();
+        let after_corrupt = exec.restore_prefix(&mut st, &fork_a).unwrap();
+        assert_eq!(
+            after_corrupt, 0,
+            "all NVMe-backed anchors must be rejected and evicted on spill corruption"
+        );
+        exec.prefill(&mut st, &fork_a).unwrap();
+        let healed_a = run_decode(&mut exec, &mut st, 12);
+        assert_eq!(
+            healed_a, cold_a,
+            "clean cold fallback after NVMe corruption healing must match baseline"
+        );
+        let park_snap = exec
+            .step()
+            .direct_park_store()
+            .map(|s| s.telemetry_arc().snapshot())
+            .expect("park telemetry");
+        assert!(park_snap.restore_count_nvme >= 1);
+        exec.step_mut().clear_park_for_test();
+        let closed_budget = shared_budget.snapshot();
+        assert_eq!(closed_budget.honeycomb_used_bytes, 0);
+        assert_eq!(closed_budget.honeycomb_in_flight_bytes, 0);
+        assert_eq!(closed_budget.honeycomb_active_readers, 0);
+
+        let prog_ctx = |step: &CpuForward| match &step.weights {
+            crate::family::inkling2::cpu_weights::Weights::Gguf(w) => w
+                .resident_attention()
+                .and_then(|(_, attn)| attn.progressive_context_for_test()),
+            _ => None,
+        };
+        let prog_expected = matches!(
+            std::env::var("FIFI_PROGRESSIVE_KV").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let mut progressive_verified = false;
+        if let Some((init_ctx, _, logical_ctx)) = prog_ctx(exec.step()) {
+            exec.reset(&mut st).unwrap();
+            let (_, after_reset_init, _) = prog_ctx(exec.step()).expect("progressive after reset");
+            assert_eq!(
+                after_reset_init, init_ctx,
+                "reset must contract progressive KV to initial rung"
+            );
+            assert!(
+                !prog_expected || logical_ctx > init_ctx,
+                "FIFI_PROGRESSIVE_KV=1 requires logical_ctx ({logical_ctx}) > init_ctx ({init_ctx}) to exercise growth & contraction"
+            );
+            if logical_ctx > init_ctx {
+                exec.step_mut()
+                    .ensure_progressive_kv_capacity(init_ctx + 1)
+                    .unwrap();
+                let (_, grown_phys, _) = prog_ctx(exec.step()).expect("progressive after grow");
+                assert!(
+                    grown_phys > init_ctx,
+                    "ensure_progressive_kv_capacity({} + 1) must grow physical rung ({grown_phys} > {init_ctx})",
+                    init_ctx
+                );
+                exec.reset(&mut st).unwrap();
+                let (_, contracted_phys, _) =
+                    prog_ctx(exec.step()).expect("progressive after second reset");
+                assert_eq!(
+                    contracted_phys, init_ctx,
+                    "empty reset must contract grown progressive KV back to {init_ctx}"
+                );
+                progressive_verified = true;
+            }
+        } else if prog_expected {
+            panic!("FIFI_PROGRESSIVE_KV=1 must initialize progressive global KV state");
+        }
+
+        eprintln!(
+            "INKLING2_HONEYCOMB_QUAL_PASS {}",
+            serde_json::json!({
+                "kv_format": std::env::var("FIFI_INKLING_CUDA_KV_DTYPE").unwrap_or_else(|_| "auto".to_owned()),
+                "progressive_kv": std::env::var("FIFI_PROGRESSIVE_KV").unwrap_or_else(|_| "auto".to_owned()),
+                "cold_a_len": cold_a.len(),
+                "cold_b_len": cold_b.len(),
+                "fork_a_parity": warm_a == cold_a,
+                "fork_b_parity": warm_b == cold_b,
+                "direct_decode_after_restore_parity": direct_decode_a == cold_a,
+                "stochastic_grammar_park_restore_parity": true,
+                "corrupt_nvme_healed_parity": healed_a == cold_a,
+                "nvme_restores": park_snap.restore_count_nvme,
+                "progressive_growth_contract_verified": progressive_verified,
+            })
+        );
+        crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    /// Secondary Inkling2 Honeycomb qualification arm verifying `SplitInt8` (`RelativeKvFormat::Int8`)
+    /// ring serialization + NVMe spill parity on RTX 3090 without `unsafe` env mutation.
+    #[test]
+    #[ignore = "requires CUDA RTX 3090 and local Inkling2 GGUF checkpoint (INKLING_GGUF)"]
+    fn cuda_inkling2_honeycomb_park_q8_kv_roundtrip() {
+        use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+        use crate::family::inkling2::{
+            TextBackend,
+            cpu_forward::{CpuForward, ServeState},
+        };
+        use crate::family::session::{DecodeSession, SaveKind};
+        use crate::family::session_park::{SessionParkConfig, SessionParkMode};
+        use crate::kernels::cuda::resident::relative_attention::RelativeKvFormat;
+        use crate::tokenizer::{IncrementalDecoder, TokenizerIdentity};
+        use std::path::PathBuf;
+
+        const TEST: &str = "cuda_inkling2_honeycomb_park_q8_kv_roundtrip";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let model_dir = PathBuf::from(std::env::var("INKLING_GGUF").unwrap_or_else(|_| {
+            home.join("models/inkling2-mini-gguf/Inkling-2-Mini-UD-IQ1_M.gguf")
+                .to_string_lossy()
+                .into_owned()
+        }));
+        let tok_dir = PathBuf::from(std::env::var("INKLING_TOK_DIR").unwrap_or_else(|_| {
+            home.join("models/inkling2-mini")
+                .to_string_lossy()
+                .into_owned()
+        }));
+        let bundle = crate::family::chat_protocols::load_inkling_tokenizer(
+            &tok_dir,
+            crate::family::INKLING_LOOP_PROTOCOL,
+        )
+        .expect("load inkling tokenizer");
+        let vocab = bundle.vocab_size() as usize;
+        let eos = bundle.eos_token_ids().to_vec();
+        let text_ident: TokenizerIdentity = *bundle.identity();
+        let spill_tmp = tempfile::tempdir().expect("honeycomb q8 spill dir");
+        let spill_dir = spill_tmp.path().join("inkling-hc-q8-nvme");
+        let context = 4096usize;
+        let mut forward = CpuForward::open(&model_dir, context).expect("open inkling q8");
+        crate::family::inkling2::cuda_projection::gguf::attention::with_kv_dtype_for_test(
+            RelativeKvFormat::Int8,
+            || forward.enable_cuda(0),
+        )
+        .expect("enable CUDA q8 on Inkling2");
+        let snapshot_shape = forward.snapshot_spec().shape().expect("snapshot shape");
+        forward.serve = Some(ServeState {
+            snapshot_shape,
+            prefill_rows: 128,
+            generation: 0,
+        });
+        let weights_hex = CpuForward::weights_identity_digest(&model_dir).expect("weights digest");
+        let numeric_path = forward.disk_numeric_path(TextBackend::Cuda, 128, None);
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            block_tokens: 128,
+            staging_slot_bytes: 2 << 20,
+            park_budget_bytes: 2 << 20,
+            nvme_dir: Some(spill_dir),
+            nvme_max_bytes: Some(256 << 20),
+            ..SessionParkConfig::default()
+        };
+        assert!(
+            forward
+                .arm_honeycomb_park(
+                    &weights_hex,
+                    &text_ident,
+                    &numeric_path,
+                    None,
+                    Some(park_cfg)
+                )
+                .expect("arm honeycomb q8 park")
+        );
+        let mut exec = SerialDecode::new(forward, eos, vocab, context);
+        let mut st = DecodeSession::default();
+        let prompt: Vec<u32> = (0..270u32)
+            .map(|i| 150 + (i.wrapping_mul(37) % 1000))
+            .collect();
+        exec.prefill(&mut st, &prompt).unwrap();
+        let cold_pos = exec.step().position();
+        let cold_convs = exec.step().conv_histories_for_test();
+        assert!(exec.save_prefix(&st, &prompt, SaveKind::Tip).unwrap());
+        let mut gen_cold =
+            GenerationState::new(IncrementalDecoder::new(bundle.tokenizer())).with_max_tokens(8);
+        let mut cold_toks = Vec::with_capacity(8);
+        loop {
+            let batch = exec.decode(&mut st, &mut gen_cold).unwrap();
+            cold_toks.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(cold_toks.len(), 8);
+
+        exec.reset(&mut st).unwrap();
+        let mut restore_probe = prompt.clone();
+        restore_probe.push(cold_toks[0]);
+        assert_eq!(
+            exec.restore_prefix(&mut st, &restore_probe).unwrap(),
+            prompt.len()
+        );
+        assert_eq!(exec.step().position(), cold_pos);
+        assert_eq!(exec.step().conv_histories_for_test(), cold_convs);
+        let mut gen_warm =
+            GenerationState::new(IncrementalDecoder::new(bundle.tokenizer())).with_max_tokens(8);
+        let mut warm_toks = Vec::with_capacity(8);
+        loop {
+            let batch = exec.decode(&mut st, &mut gen_warm).unwrap();
+            warm_toks.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            warm_toks, cold_toks,
+            "Inkling2 Q8 KV Honeycomb restore parity"
+        );
+        crate::kernels::cuda::record_device_test_passed(TEST);
+    }
 }
 
 #[test]

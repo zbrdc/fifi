@@ -898,16 +898,17 @@ impl HostStoreDisk {
         )
     }
 
-    /// Attaches a shared physical storage budget coordinated with Honeycomb NVMe spill and syncs
-    /// this tier's current live byte usage and eviction counter into it.
+    /// Attaches the authoritative physical storage budget coordinated with Honeycomb NVMe spill
+    /// into [`KvDisk`] and syncs this tier's current live byte usage and eviction counter into it.
     pub(crate) fn attach_shared_budget(&mut self, budget: Arc<super::SharedDiskBudget>) {
+        self.tier.cache.attach_shared_budget(Arc::clone(&budget));
         self.shared_budget = Some(budget);
         self.sync_shared_budget();
     }
 
     pub(crate) fn sync_shared_budget(&self) {
-        if let Some(budget) = &self.shared_budget {
-            budget.set_kv_disk_state(self.tier.cache.used_bytes(), self.tier.cache.evicted());
+        if self.shared_budget.is_some() {
+            self.tier.cache.sync_shared_budget();
         }
     }
 

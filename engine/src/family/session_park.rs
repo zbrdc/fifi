@@ -15,7 +15,7 @@
     )
 )]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
@@ -34,6 +34,10 @@ use crate::family::kv_disk::cost_model::{
     RestorePipelineMode, ShadowAuditCounters, StorageAccessPattern, StorageDeviceProfile,
     StorageWorkloadLoad, estimate_restore_cost, shadow_observe_restore,
 };
+use crate::family::kv_disk::{
+    DiskReaderFence, DiskReservationErr, DiskWriteReservation, SharedDiskBudget,
+    SharedDiskResource, SharedDiskTier,
+};
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::resource_cost::{
     ContentionState, HardwareClass, ResourceCostEstimator, TransferChannel,
@@ -46,7 +50,9 @@ use crate::family::step::chunk_identity::{
     advance_recurrent_basis, gdn_zero_basis,
 };
 #[cfg(any(feature = "native-cuda", test))]
-use crate::family::step::chunk_identity::{RopeAndLayoutSpec, park_template_digest};
+use crate::family::step::chunk_identity::{
+    RopeAndLayoutSpec, opaque_model_digest, park_template_digest, step_text_digests,
+};
 use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId};
 use crate::family::step::peer_tier::PeerTierConfig;
 
@@ -55,7 +61,7 @@ use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 #[cfg(feature = "native-cuda")]
 use crate::family::session::PrefixIdentity;
 #[cfg(any(feature = "native-cuda", test))]
-use crate::family::step::chunk_identity::{gguf_model_and_tokenizer_digests, step_text_digests};
+use crate::family::step::chunk_identity::gguf_model_and_tokenizer_digests;
 #[cfg(feature = "native-cuda")]
 use crate::family::step::dormant_exec::StepPlanSpec;
 #[cfg(any(feature = "native-cuda", test))]
@@ -369,6 +375,30 @@ pub(crate) enum AnchorKind {
         allow(dead_code, reason = "constructed by branch fork callers and tests")
     )]
     Fork,
+}
+
+impl AnchorKind {
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(dead_code, reason = "used by CUDA mixed-visit session park helpers")
+    )]
+    pub(crate) fn for_save_kind(
+        kind: crate::family::session::SaveKind,
+        semantic_anchors: bool,
+    ) -> Self {
+        use crate::family::session::SaveKind;
+        match kind {
+            SaveKind::Root => Self::Root,
+            SaveKind::Block | SaveKind::Periodic => Self::Fork,
+            SaveKind::Tip => {
+                if semantic_anchors {
+                    Self::TurnPreThink
+                } else {
+                    Self::PostDecode
+                }
+            }
+        }
+    }
 }
 
 /// Operating mode for Honeycomb session parking.
@@ -1278,6 +1308,7 @@ pub(crate) struct SessionParkTelemetry {
     last_restore_disk_ms: AtomicU64,
     nvme_written_entries: AtomicU64,
     nvme_written_bytes: AtomicU64,
+    nvme_physical_bytes: AtomicU64,
     nvme_evicted_entries: AtomicU64,
     shared_disk_autowire_failures: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
@@ -1458,6 +1489,7 @@ impl SessionParkTelemetry {
         ram_bytes: u64,
         nvme_written_entries: u32,
         nvme_written_bytes: u64,
+        nvme_physical_bytes: u64,
         nvme_evicted_entries: u32,
     ) {
         self.ram_used_bytes.store(ram_bytes, Ordering::Relaxed);
@@ -1465,6 +1497,8 @@ impl SessionParkTelemetry {
             .store(u64::from(nvme_written_entries), Ordering::Relaxed);
         self.nvme_written_bytes
             .store(nvme_written_bytes, Ordering::Relaxed);
+        self.nvme_physical_bytes
+            .store(nvme_physical_bytes, Ordering::Relaxed);
         self.nvme_evicted_entries
             .store(u64::from(nvme_evicted_entries), Ordering::Relaxed);
     }
@@ -1624,6 +1658,7 @@ impl SessionParkTelemetry {
             arbitrage_shadow_evict_expert: r(&self.arbitrage_shadow_evict_expert),
             arbitrage_shadow_tie: r(&self.arbitrage_shadow_tie),
             shared_disk_autowire_failures: r(&self.shared_disk_autowire_failures),
+            nvme_physical_bytes: r(&self.nvme_physical_bytes),
             shared_disk: self
                 .shared_disk_budget
                 .get()
@@ -1642,6 +1677,16 @@ impl SessionParkTelemetry {
     pub(crate) fn set_shared_disk_honeycomb_state(&self, used_bytes: u64, evictions: u64) {
         if let Some(budget) = self.shared_disk_budget.get() {
             budget.set_honeycomb_state(used_bytes, evictions);
+        }
+    }
+
+    pub(crate) fn sync_shared_disk_honeycomb_evictions(&self, evictions: u64) {
+        if let Some(budget) = self.shared_disk_budget.get() {
+            // Reconcile floor of committed eviction events without mutating reserved/committed byte
+            // credits managed authoritatively by `FreelistSpillStore`.
+            let snap = budget.snapshot();
+            let used = snap.honeycomb_used_bytes;
+            budget.set_honeycomb_state(used, evictions);
         }
     }
 }
@@ -1692,6 +1737,7 @@ pub(crate) struct SessionParkSnapshot {
     pub(crate) arbitrage_shadow_evict_expert: u64,
     pub(crate) arbitrage_shadow_tie: u64,
     pub(crate) shared_disk_autowire_failures: u64,
+    pub(crate) nvme_physical_bytes: u64,
     pub(crate) shared_disk: crate::family::kv_disk::SharedDiskBudgetSnapshot,
 }
 
@@ -1725,6 +1771,7 @@ impl SessionParkSnapshot {
             | self.arbitrage_shadow_evict_expert
             | self.arbitrage_shadow_tie
             | self.shared_disk_autowire_failures
+            | self.nvme_physical_bytes
             | self.shared_disk.total_quota_bytes
             != 0
     }
@@ -2064,19 +2111,30 @@ impl HoneycombCostShadow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotBudgetState {
+    None,
+    InFlight,
+    Committed,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SpillSlotMeta {
     slot_idx: usize,
     len: usize,
     op_seq: u64,
     digest: Option<[u8; 32]>,
+    budget_bytes: u64,
+    budget_state: SlotBudgetState,
 }
 
 #[cfg(unix)]
 struct SpillJob {
     op_seq: u64,
+    slot_idx: usize,
     offset: u64,
     bytes: Arc<Vec<u8>>,
+    reservation_bytes: u64,
 }
 
 #[cfg(unix)]
@@ -2085,13 +2143,67 @@ enum SpillMsg {
     Flush(mpsc::SyncSender<()>),
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
+type WritePauseHook = Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>;
+
 #[derive(Default)]
 struct SpillShared {
+    #[cfg(unix)]
     inflight: HashMap<u64, Arc<Vec<u8>>>,
+    #[cfg(unix)]
     completed_digests: HashMap<u64, [u8; 32]>,
+    #[cfg(unix)]
     failed_ops: HashMap<u64, String>,
+    #[cfg(unix)]
     write_err: Option<String>,
+    #[cfg(unix)]
+    cancelled_ops: HashSet<u64>,
+    #[cfg(unix)]
+    failed_op_seqs: Vec<u64>,
+    pending_reservations: HashMap<u64, DiskWriteReservation>,
+    committed_ops: HashSet<u64>,
+    active_readers: HashMap<ChunkId, usize>,
+    fenced_slots: HashMap<usize, usize>,
+    writer_active_slots: HashMap<usize, usize>,
+    deferred_slot_reclaims: Vec<usize>,
+    deferred_chunk_removals: HashSet<ChunkId>,
+    tracked_committed_bytes: u64,
+    #[cfg(all(test, unix))]
+    write_pause_hook: Option<WritePauseHook>,
+    #[cfg(all(test, unix))]
+    inject_partial_write_error: bool,
+}
+
+/// RAII reader eviction fence protecting active Honeycomb NVMe blocks and physical slots while
+/// verified reads stream or check digests.
+pub(crate) struct SpillReaderFences {
+    shared: Arc<Mutex<SpillShared>>,
+    held: Vec<(ChunkId, Option<usize>)>,
+    _budget_fences: Vec<DiskReaderFence>,
+}
+
+impl Drop for SpillReaderFences {
+    fn drop(&mut self) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        for &(cid, slot_opt) in &self.held {
+            if let Some(cnt) = guard.active_readers.get_mut(&cid) {
+                if *cnt <= 1 {
+                    guard.active_readers.remove(&cid);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            if let Some(slot_idx) = slot_opt
+                && let Some(scnt) = guard.fenced_slots.get_mut(&slot_idx)
+            {
+                if *scnt <= 1 {
+                    guard.fenced_slots.remove(&slot_idx);
+                } else {
+                    *scnt -= 1;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2140,6 +2252,31 @@ fn read_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> std::io:
 }
 
 #[cfg(unix)]
+fn release_writer_slot(guard: &mut SpillShared, slot_idx: usize) {
+    if let Some(count) = guard.writer_active_slots.get_mut(&slot_idx) {
+        *count -= 1;
+        if *count == 0 {
+            guard.writer_active_slots.remove(&slot_idx);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn promote_reservation_to_committed(
+    guard: &mut SpillShared,
+    pending_res: Option<DiskWriteReservation>,
+    bytes: u64,
+) -> bool {
+    if let Some(res) = pending_res {
+        guard.tracked_committed_bytes = guard.tracked_committed_bytes.saturating_add(bytes);
+        res.commit(bytes);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(unix)]
 fn run_spill_writer(
     worker_file: File,
     rx: mpsc::Receiver<SpillMsg>,
@@ -2148,17 +2285,89 @@ fn run_spill_writer(
     while let Ok(msg) = rx.recv() {
         match msg {
             SpillMsg::Write(job) => {
+                #[cfg(test)]
+                let (pause_hook, partial_fail) = {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.cancelled_ops.remove(&job.op_seq) {
+                        let pending_res = guard.pending_reservations.remove(&job.op_seq);
+                        promote_reservation_to_committed(
+                            &mut guard,
+                            pending_res,
+                            job.reservation_bytes,
+                        );
+                        guard.inflight.remove(&job.op_seq);
+                        release_writer_slot(&mut guard, job.slot_idx);
+                        continue;
+                    }
+                    (
+                        guard.write_pause_hook.clone(),
+                        guard.inject_partial_write_error,
+                    )
+                };
+                #[cfg(not(test))]
+                {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.cancelled_ops.remove(&job.op_seq) {
+                        let pending_res = guard.pending_reservations.remove(&job.op_seq);
+                        promote_reservation_to_committed(
+                            &mut guard,
+                            pending_res,
+                            job.reservation_bytes,
+                        );
+                        guard.inflight.remove(&job.op_seq);
+                        release_writer_slot(&mut guard, job.slot_idx);
+                        continue;
+                    }
+                }
+                #[cfg(test)]
+                if let Some(hook) = pause_hook {
+                    let (lock, cvar) = &*hook;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.0 = true;
+                    cvar.notify_all();
+                    while !st.1 {
+                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
                 let digest: [u8; 32] = Sha256::digest(job.bytes.as_slice()).into();
+                #[cfg(test)]
+                let res = if partial_fail {
+                    // Simulate partial write that extended the slab before returning I/O error.
+                    let prefix_len = job.bytes.len().clamp(1, 16);
+                    let _ = write_exact_at(&worker_file, job.offset, &job.bytes[..prefix_len]);
+                    Err(std::io::Error::other("injected partial NVMe write failure"))
+                } else {
+                    write_exact_at(&worker_file, job.offset, job.bytes.as_slice())
+                };
+                #[cfg(not(test))]
                 let res = write_exact_at(&worker_file, job.offset, job.bytes.as_slice());
+
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.inflight.remove(&job.op_seq);
+                release_writer_slot(&mut guard, job.slot_idx);
+                let pending_res = guard.pending_reservations.remove(&job.op_seq);
+                // Keep any allocated physical extent charged as committed until the main thread
+                // truncates `.slab` cleanly via `shrink_trailing_free_slots`.
+                let had_res = promote_reservation_to_committed(
+                    &mut guard,
+                    pending_res,
+                    job.reservation_bytes,
+                );
+                let was_cancelled = guard.cancelled_ops.remove(&job.op_seq);
+                if was_cancelled {
+                    continue;
+                }
                 match res {
                     Ok(()) => {
+                        if had_res {
+                            guard.committed_ops.insert(job.op_seq);
+                        }
                         guard.completed_digests.insert(job.op_seq, digest);
                     }
                     Err(e) => {
                         let msg = e.to_string();
                         guard.failed_ops.insert(job.op_seq, msg.clone());
+                        guard.failed_op_seqs.push(job.op_seq);
                         if guard.write_err.is_none() {
                             guard.write_err = Some(msg);
                         }
@@ -2196,17 +2405,17 @@ pub(crate) struct VerifiedDiskRun {
 /// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with digest verification.
 pub(crate) struct FreelistSpillStore {
     #[cfg(unix)]
-    file: File,
+    file: Option<File>,
     #[cfg(unix)]
     path: PathBuf,
     #[cfg(unix)]
     writer_tx: Option<mpsc::SyncSender<SpillMsg>>,
     #[cfg(unix)]
     writer_join: Option<std::thread::JoinHandle<()>>,
-    #[cfg(unix)]
     shared: Arc<Mutex<SpillShared>>,
     #[cfg(not(unix))]
     mem_slots: Vec<Vec<u8>>,
+    budget: Option<Arc<SharedDiskBudget>>,
     slot_stride_bytes: usize,
     max_slots: Option<usize>,
     free_slots: Vec<usize>,
@@ -2219,6 +2428,10 @@ pub(crate) struct FreelistSpillStore {
     evicted_entries: u32,
     #[cfg(test)]
     inject_write_failure: bool,
+    #[cfg(test)]
+    inject_truncate_failure: bool,
+    #[cfg(test)]
+    inject_unlink_failure: bool,
 }
 
 impl FreelistSpillStore {
@@ -2276,10 +2489,10 @@ impl FreelistSpillStore {
                         "session_park: failed to spawn NVMe spill writer: {e}"
                     ))
                 })?;
-            (file, path, Some(tx), Some(handle), shared)
+            (Some(file), path, Some(tx), Some(handle), shared)
         };
         #[cfg(not(unix))]
-        let _ = dir;
+        let (shared, _) = (Arc::new(Mutex::new(SpillShared::default())), dir);
         Ok(Self {
             #[cfg(unix)]
             file,
@@ -2289,10 +2502,10 @@ impl FreelistSpillStore {
             writer_tx,
             #[cfg(unix)]
             writer_join,
-            #[cfg(unix)]
             shared,
             #[cfg(not(unix))]
             mem_slots: Vec::new(),
+            budget: None,
             slot_stride_bytes,
             max_slots,
             free_slots: Vec::new(),
@@ -2305,7 +2518,202 @@ impl FreelistSpillStore {
             evicted_entries: 0,
             #[cfg(test)]
             inject_write_failure: false,
+            #[cfg(test)]
+            inject_truncate_failure: false,
+            #[cfg(test)]
+            inject_unlink_failure: false,
         })
+    }
+
+    pub(crate) fn has_shared_budget(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    /// Attaches the authoritative [`SharedDiskBudget`] and accounts the current physical slab
+    /// footprint without double-counting already tracked slots or holes.
+    pub(crate) fn attach_shared_budget(&mut self, budget: Arc<SharedDiskBudget>) {
+        self.flush();
+        let phys = self.physical_bytes();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        for meta in self.slots.values_mut() {
+            meta.budget_bytes = self.slot_stride_bytes as u64;
+            meta.budget_state = SlotBudgetState::Committed;
+            guard.committed_ops.remove(&meta.op_seq);
+        }
+        guard.tracked_committed_bytes = phys;
+        drop(guard);
+        budget.seed_tier(
+            SharedDiskTier::Honeycomb,
+            phys,
+            u64::from(self.evicted_entries),
+        );
+        self.budget = Some(budget);
+    }
+
+    /// Acquires RAII active-reader eviction fences covering `chunk_ids` across both this store
+    /// and any attached [`SharedDiskBudget`].
+    pub(crate) fn acquire_reader_fences(&self, chunk_ids: &[ChunkId]) -> SpillReaderFences {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = Vec::with_capacity(chunk_ids.len());
+        let mut budget_fences = Vec::new();
+        for &cid in chunk_ids {
+            *guard.active_readers.entry(cid).or_insert(0) += 1;
+            let slot_opt = self.slots.get(&cid).map(|m| m.slot_idx);
+            if let Some(slot_idx) = slot_opt {
+                *guard.fenced_slots.entry(slot_idx).or_insert(0) += 1;
+            }
+            held.push((cid, slot_opt));
+            if let Some(ref budget) = self.budget {
+                budget_fences
+                    .push(budget.acquire_reader_fence(SharedDiskResource::HoneycombChunk(cid)));
+            }
+        }
+        SpillReaderFences {
+            shared: Arc::clone(&self.shared),
+            held,
+            _budget_fences: budget_fences,
+        }
+    }
+
+    pub(crate) fn is_reader_fenced(&self, chunk_id: &ChunkId) -> bool {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active_readers.contains_key(chunk_id) {
+            return true;
+        }
+        if let Some(meta) = self.slots.get(chunk_id)
+            && guard.fenced_slots.contains_key(&meta.slot_idx)
+        {
+            return true;
+        }
+        drop(guard);
+        self.budget
+            .as_ref()
+            .is_some_and(|b| b.is_reader_fenced(&SharedDiskResource::HoneycombChunk(*chunk_id)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_reader_count(&self, chunk_id: &ChunkId) -> usize {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_readers
+            .get(chunk_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn return_or_defer_slot(free_slots: &mut Vec<usize>, guard: &mut SpillShared, slot_idx: usize) {
+        if guard.fenced_slots.contains_key(&slot_idx)
+            || guard.writer_active_slots.contains_key(&slot_idx)
+        {
+            if !guard.deferred_slot_reclaims.contains(&slot_idx) {
+                guard.deferred_slot_reclaims.push(slot_idx);
+            }
+        } else {
+            free_slots.push(slot_idx);
+        }
+    }
+
+    fn release_or_defer_old_slot(
+        free_slots: &mut Vec<usize>,
+        guard: &mut SpillShared,
+        old: &SpillSlotMeta,
+    ) {
+        // If the background writer is currently servicing this op or holding the slot, keep its
+        // reservation live until the worker exits `write_exact_at` and commits/retires the job.
+        if guard.writer_active_slots.contains_key(&old.slot_idx)
+            && guard.pending_reservations.contains_key(&old.op_seq)
+        {
+            #[cfg(unix)]
+            guard.cancelled_ops.insert(old.op_seq);
+        } else {
+            guard.committed_ops.remove(&old.op_seq);
+            if let Some(pending_res) = guard.pending_reservations.remove(&old.op_seq) {
+                #[cfg(unix)]
+                guard.cancelled_ops.insert(old.op_seq);
+                drop(pending_res);
+            }
+            #[cfg(unix)]
+            {
+                guard.inflight.remove(&old.op_seq);
+                guard.completed_digests.remove(&old.op_seq);
+                guard.failed_ops.remove(&old.op_seq);
+            }
+        }
+        Self::return_or_defer_slot(free_slots, guard, old.slot_idx);
+    }
+
+    fn finish_slot_reclaim(&mut self, eviction_delta: u64) {
+        self.shrink_trailing_free_slots();
+        self.compact_if_empty();
+        if let Some(ref budget) = self.budget {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let phys = self.physical_bytes();
+            let stride = self.slot_stride_bytes as u64;
+            let in_flight = (guard.pending_reservations.len() as u64).saturating_mul(stride);
+            let expected_committed = phys.saturating_sub(in_flight);
+            let prev = guard.tracked_committed_bytes;
+            if expected_committed != prev || eviction_delta > 0 {
+                budget.reconcile_tier(
+                    SharedDiskTier::Honeycomb,
+                    prev,
+                    expected_committed,
+                    0,
+                    eviction_delta,
+                );
+                guard.tracked_committed_bytes = expected_committed;
+            }
+        }
+    }
+
+    fn reclaim_deferred_state(&mut self) {
+        let (reclaimed_slots, ready_removals, failed_seqs) = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut freed = Vec::new();
+            let mut idx = guard.deferred_slot_reclaims.len();
+            while idx > 0 {
+                idx -= 1;
+                let s = guard.deferred_slot_reclaims[idx];
+                if !guard.fenced_slots.contains_key(&s)
+                    && !guard.writer_active_slots.contains_key(&s)
+                {
+                    guard.deferred_slot_reclaims.swap_remove(idx);
+                    freed.push(s);
+                }
+            }
+            let ready_rem: Vec<ChunkId> = guard
+                .deferred_chunk_removals
+                .iter()
+                .copied()
+                .filter(|cid| !guard.active_readers.contains_key(cid))
+                .collect();
+            for cid in &ready_rem {
+                guard.deferred_chunk_removals.remove(cid);
+            }
+            #[cfg(unix)]
+            let failed_seqs = std::mem::take(&mut guard.failed_op_seqs);
+            #[cfg(not(unix))]
+            let failed_seqs: Vec<u64> = Vec::new();
+            (freed, ready_rem, failed_seqs)
+        };
+        for slot_idx in reclaimed_slots {
+            self.free_slots.push(slot_idx);
+        }
+        if !failed_seqs.is_empty() {
+            let failed_cids: Vec<ChunkId> = self
+                .slots
+                .iter()
+                .filter(|(_, m)| failed_seqs.contains(&m.op_seq))
+                .map(|(cid, _)| *cid)
+                .collect();
+            for cid in failed_cids {
+                self.remove(&cid);
+            }
+        }
+        for cid in ready_removals {
+            self.remove(&cid);
+        }
+        self.finish_slot_reclaim(0);
     }
 
     pub(crate) fn flush(&mut self) {
@@ -2319,23 +2727,41 @@ impl FreelistSpillStore {
             }
             self.drain_completed_digests();
         }
+        self.reclaim_deferred_state();
+    }
+
+    fn sync_completed_budget_states(&mut self) {
+        #[cfg(unix)]
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let completed: Vec<(u64, [u8; 32])> = guard.completed_digests.drain().collect();
+            for (seq, d) in completed {
+                guard.committed_ops.remove(&seq);
+                for meta in self.slots.values_mut() {
+                    if meta.op_seq == seq {
+                        meta.digest = Some(d);
+                        if matches!(meta.budget_state, SlotBudgetState::InFlight) {
+                            meta.budget_state = SlotBudgetState::Committed;
+                        }
+                    }
+                }
+            }
+            let committed_only: Vec<u64> = guard.committed_ops.iter().copied().collect();
+            for seq in committed_only {
+                for meta in self.slots.values_mut() {
+                    if meta.op_seq == seq && matches!(meta.budget_state, SlotBudgetState::InFlight)
+                    {
+                        meta.budget_state = SlotBudgetState::Committed;
+                        guard.committed_ops.remove(&seq);
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
     fn drain_completed_digests(&mut self) {
-        let completed: Vec<(u64, [u8; 32])> = {
-            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.completed_digests.drain().collect()
-        };
-        if completed.is_empty() {
-            return;
-        }
-        let map: HashMap<u64, [u8; 32]> = completed.into_iter().collect();
-        for meta in self.slots.values_mut() {
-            if let Some(&d) = map.get(&meta.op_seq) {
-                meta.digest = Some(d);
-            }
-        }
+        self.sync_completed_budget_states();
     }
 
     pub(crate) fn contains(&self, chunk_id: &ChunkId) -> bool {
@@ -2401,15 +2827,104 @@ impl FreelistSpillStore {
         }
     }
 
+    /// Reclaims trailing free slots above the highest allocated/fenced slot only when `.slab`
+    /// truncation succeeds, keeping physical charges in place if truncation fails.
+    fn shrink_trailing_free_slots(&mut self) {
+        let mut target_high = self.high_water_slots;
+        while target_high > 0 {
+            let top = target_high - 1;
+            if self.free_slots.contains(&top) {
+                target_high -= 1;
+            } else {
+                break;
+            }
+        }
+        if target_high < self.high_water_slots {
+            let target_bytes = (target_high as u64).saturating_mul(self.slot_stride_bytes as u64);
+            #[cfg(unix)]
+            let truncated_ok = {
+                if let Some(tx) = &self.writer_tx {
+                    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                    if tx.send(SpillMsg::Flush(ack_tx)).is_ok() {
+                        let _ = ack_rx.recv();
+                    }
+                }
+                #[cfg(test)]
+                let forced_fail = self.inject_truncate_failure;
+                #[cfg(not(test))]
+                let forced_fail = false;
+                !forced_fail
+                    && self
+                        .file
+                        .as_ref()
+                        .is_some_and(|f| f.set_len(target_bytes).is_ok())
+            };
+            #[cfg(not(unix))]
+            let truncated_ok = {
+                #[cfg(test)]
+                let forced_fail = self.inject_truncate_failure;
+                #[cfg(not(test))]
+                let forced_fail = false;
+                if !forced_fail {
+                    self.mem_slots.truncate(target_high);
+                    true
+                } else {
+                    false
+                }
+            };
+            if truncated_ok {
+                self.high_water_slots = target_high;
+                self.free_slots.retain(|&s| s < target_high);
+            }
+        }
+    }
+
     fn compact_if_empty(&mut self) {
         if self.slots.is_empty() {
-            self.flush();
-            self.high_water_slots = 0;
-            self.free_slots.clear();
+            let empty_fences = {
+                let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.fenced_slots.is_empty()
+                    && guard.deferred_slot_reclaims.is_empty()
+                    && guard.writer_active_slots.is_empty()
+            };
+            if !empty_fences {
+                return;
+            }
             #[cfg(unix)]
-            let _ = self.file.set_len(0);
+            {
+                if let Some(tx) = &self.writer_tx {
+                    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                    if tx.send(SpillMsg::Flush(ack_tx)).is_ok() {
+                        let _ = ack_rx.recv();
+                    }
+                }
+                self.drain_completed_digests();
+            }
+            #[cfg(unix)]
+            let truncated_ok = {
+                #[cfg(test)]
+                let forced_fail = self.inject_truncate_failure;
+                #[cfg(not(test))]
+                let forced_fail = false;
+                !forced_fail && self.file.as_ref().is_some_and(|f| f.set_len(0).is_ok())
+            };
             #[cfg(not(unix))]
-            self.mem_slots.clear();
+            let truncated_ok = {
+                #[cfg(test)]
+                let forced_fail = self.inject_truncate_failure;
+                #[cfg(not(test))]
+                let forced_fail = false;
+                if !forced_fail {
+                    self.mem_slots.clear();
+                    true
+                } else {
+                    false
+                }
+            };
+            if truncated_ok {
+                self.high_water_slots = 0;
+                self.free_slots.clear();
+            }
         }
     }
 
@@ -2425,15 +2940,57 @@ impl FreelistSpillStore {
                 self.slot_stride_bytes
             )));
         }
-        if let Some(existing) = self.slots.get(&chunk_id)
+        self.reclaim_deferred_state();
+        self.sync_completed_budget_states();
+        let pending_removal = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deferred_chunk_removals
+            .contains(&chunk_id);
+        if !pending_removal
+            && let Some(existing) = self.slots.get(&chunk_id)
             && existing.len == byte_len
         {
             self.touch(&chunk_id);
             return Ok(());
         }
+        let slot_budget_bytes = self.slot_stride_bytes as u64;
+        // Reusing an unfenced hole in `free_slots` keeps `high_water_slots` unchanged, so its
+        // physical slab bytes are already committed in `SharedDiskBudget` and need no new reserve.
+        let need_new_slot_budget = self.free_slots.is_empty();
+        let write_reservation = if need_new_slot_budget {
+            match self.budget.as_ref() {
+                Some(budget) => {
+                    match budget.try_reserve_write(SharedDiskTier::Honeycomb, slot_budget_bytes) {
+                        Ok(res) => Some(res),
+                        Err(DiskReservationErr::ExceedsQuota {
+                            requested_bytes,
+                            quota_bytes,
+                        }) => {
+                            return Err(EngError::MemoryPlan(format!(
+                                "session_park: NVMe spill block ({requested_bytes} B) exceeds shared Honeycomb quota ({quota_bytes} B)"
+                            )));
+                        }
+                        Err(DiskReservationErr::InsufficientHeadroom {
+                            requested_bytes,
+                            available_bytes,
+                        }) => {
+                            return Err(EngError::MemoryPlan(format!(
+                                "session_park: NVMe spill budget exhausted ({requested_bytes} B needed, {available_bytes} B available)"
+                            )));
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let (slot_idx, from_free) = self.alloc_slot()?;
         #[cfg(test)]
         if self.inject_write_failure {
+            drop(write_reservation);
             self.release_slot_alloc(slot_idx, from_free);
             return Err(EngError::Checkpoint(
                 "session_park: injected NVMe spill write failure".to_owned(),
@@ -2442,7 +2999,7 @@ impl FreelistSpillStore {
         let op_seq = self.next_op_seq;
         self.next_op_seq = self.next_op_seq.wrapping_add(1);
         #[cfg(unix)]
-        let digest_opt = {
+        let (digest_opt, initial_budget_state) = {
             let prev_err = self
                 .shared
                 .lock()
@@ -2450,6 +3007,7 @@ impl FreelistSpillStore {
                 .write_err
                 .take();
             if let Some(err) = prev_err {
+                drop(write_reservation);
                 self.release_slot_alloc(slot_idx, from_free);
                 return Err(EngError::Checkpoint(format!(
                     "session_park: NVMe spill write failed: {err}"
@@ -2457,63 +3015,111 @@ impl FreelistSpillStore {
             }
             let offset = (slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
             let arc_bytes = Arc::new(bytes);
+            let state_tag = if write_reservation.is_some() {
+                SlotBudgetState::InFlight
+            } else if self.budget.is_some() {
+                SlotBudgetState::Committed
+            } else {
+                SlotBudgetState::None
+            };
             {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.inflight.insert(op_seq, Arc::clone(&arc_bytes));
+                *guard.writer_active_slots.entry(slot_idx).or_insert(0) += 1;
+                if let Some(res) = write_reservation {
+                    guard.pending_reservations.insert(op_seq, res);
+                }
             }
             let sent = self.writer_tx.as_ref().is_some_and(|tx| {
                 tx.send(SpillMsg::Write(SpillJob {
                     op_seq,
+                    slot_idx,
                     offset,
                     bytes: arc_bytes,
+                    reservation_bytes: slot_budget_bytes,
                 }))
                 .is_ok()
             });
             if !sent {
-                self.shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .inflight
-                    .remove(&op_seq);
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight.remove(&op_seq);
+                release_writer_slot(&mut guard, slot_idx);
+                drop(guard.pending_reservations.remove(&op_seq));
+                drop(guard);
                 self.release_slot_alloc(slot_idx, from_free);
                 return Err(EngError::Checkpoint(
                     "session_park: NVMe spill writer channel closed".to_owned(),
                 ));
             }
-            None
+            (None, state_tag)
         };
         #[cfg(not(unix))]
-        let digest_opt = {
+        let (digest_opt, initial_budget_state) = {
             let d: [u8; 32] = Sha256::digest(&bytes).into();
             if slot_idx >= self.mem_slots.len() {
                 self.mem_slots
                     .resize_with(slot_idx + 1, || vec![0u8; self.slot_stride_bytes]);
             }
             self.mem_slots[slot_idx][..byte_len].copy_from_slice(&bytes);
-            Some(d)
-        };
-        if let Some(old) = self.slots.insert(
-            chunk_id,
-            SpillSlotMeta {
-                slot_idx,
-                len: byte_len,
-                op_seq,
-                digest: digest_opt,
-            },
-        ) {
-            #[cfg(unix)]
-            {
+            let tag = if let Some(res) = write_reservation {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.inflight.remove(&old.op_seq);
-                guard.completed_digests.remove(&old.op_seq);
-                guard.failed_ops.remove(&old.op_seq);
-            }
-            self.free_slots.push(old.slot_idx);
+                guard.tracked_committed_bytes = guard
+                    .tracked_committed_bytes
+                    .saturating_add(slot_budget_bytes);
+                res.commit(slot_budget_bytes);
+                SlotBudgetState::Committed
+            } else if self.budget.is_some() {
+                SlotBudgetState::Committed
+            } else {
+                SlotBudgetState::None
+            };
+            (Some(d), tag)
+        };
+        let meta = SpillSlotMeta {
+            slot_idx,
+            len: byte_len,
+            op_seq,
+            digest: digest_opt,
+            budget_bytes: slot_budget_bytes,
+            budget_state: initial_budget_state,
+        };
+        if let Some(old) = self.slots.insert(chunk_id, meta) {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.deferred_chunk_removals.remove(&chunk_id);
+            Self::release_or_defer_old_slot(&mut self.free_slots, &mut guard, &old);
+            drop(guard);
+            self.finish_slot_reclaim(0);
         }
         self.written_entries = self.written_entries.saturating_add(1);
         self.written_bytes = self.written_bytes.saturating_add(byte_len as u64);
         self.touch(&chunk_id);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_inflight(&mut self, chunk_id: &ChunkId) -> bool {
+        let Some(meta) = self.slots.get(chunk_id).copied() else {
+            return false;
+        };
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let still_inflight = guard.pending_reservations.contains_key(&meta.op_seq)
+                || guard.writer_active_slots.contains_key(&meta.slot_idx);
+            if !still_inflight {
+                return false;
+            }
+            #[cfg(unix)]
+            guard.cancelled_ops.insert(meta.op_seq);
+            self.slots.remove(chunk_id);
+            Self::return_or_defer_slot(&mut self.free_slots, &mut guard, meta.slot_idx);
+        }
+        if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
+            self.lru.remove(pos);
+        }
+        // Wait until the worker stops referencing `meta.slot_idx` and reclaims/truncates cleanly.
+        self.flush();
+        self.finish_slot_reclaim(0);
+        true
     }
 
     #[cfg(test)]
@@ -2564,10 +3170,14 @@ impl FreelistSpillStore {
         let expected_digest = meta.digest.unwrap_or_default();
 
         let mut buf = vec![0u8; meta.len];
+        let _reader_fence = self.acquire_reader_fences(&[*chunk_id]);
         #[cfg(unix)]
         {
+            let file = self.file.as_ref().ok_or_else(|| {
+                EngError::Checkpoint("session_park: NVMe spill file closed".to_owned())
+            })?;
             let offset = (meta.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
-            read_exact_at(&self.file, offset, &mut buf).map_err(|e| {
+            read_exact_at(file, offset, &mut buf).map_err(|e| {
                 EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}"))
             })?;
         }
@@ -2577,11 +3187,13 @@ impl FreelistSpillStore {
         }
         let actual: [u8; 32] = Sha256::digest(&buf).into();
         if actual != expected_digest {
+            drop(_reader_fence);
             self.remove(chunk_id);
             return Err(EngError::Checkpoint(
                 "session_park: NVMe spill block failed sha256 verification".to_owned(),
             ));
         }
+        drop(_reader_fence);
         self.touch(chunk_id);
         Ok(Some(buf))
     }
@@ -2689,6 +3301,8 @@ impl FreelistSpillStore {
         if disk_items.is_empty() {
             return Ok((Vec::new(), 0));
         }
+        let disk_cids: Vec<ChunkId> = disk_items.iter().map(|it| it.chunk_id).collect();
+        let _reader_fences = self.acquire_reader_fences(&disk_cids);
         const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
         let stride = self.slot_stride_bytes;
         let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
@@ -2734,9 +3348,15 @@ impl FreelistSpillStore {
             }
             #[cfg(unix)]
             {
+                let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                let file = self.file.as_ref().ok_or_else(|| {
+                    (
+                        bad.clone(),
+                        EngError::Checkpoint("session_park: NVMe spill file closed".to_owned()),
+                    )
+                })?;
                 let file_off = (first_slot as u64).saturating_mul(stride as u64);
-                if let Err(e) = read_exact_at(&self.file, file_off, &mut buf) {
-                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                if let Err(e) = read_exact_at(file, file_off, &mut buf) {
                     return Err((
                         bad,
                         EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}")),
@@ -2861,21 +3481,26 @@ impl FreelistSpillStore {
     }
 
     pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
+        if self.is_reader_fenced(chunk_id) {
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deferred_chunk_removals
+                .insert(*chunk_id);
+            return false;
+        }
         let Some(meta) = self.slots.remove(chunk_id) else {
             return false;
         };
-        #[cfg(unix)]
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.inflight.remove(&meta.op_seq);
-            guard.completed_digests.remove(&meta.op_seq);
-            guard.failed_ops.remove(&meta.op_seq);
+            guard.deferred_chunk_removals.remove(chunk_id);
+            Self::release_or_defer_old_slot(&mut self.free_slots, &mut guard, &meta);
         }
         if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
             self.lru.remove(pos);
         }
-        self.free_slots.push(meta.slot_idx);
-        self.compact_if_empty();
+        self.finish_slot_reclaim(0);
         true
     }
 
@@ -2883,19 +3508,32 @@ impl FreelistSpillStore {
         &mut self,
         is_pinned: impl Fn(&ChunkId) -> bool,
     ) -> Option<ChunkId> {
-        let pos = self.lru.iter().position(|id| !is_pinned(id))?;
+        self.reclaim_deferred_state();
+        self.sync_completed_budget_states();
+        let pos = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            self.lru.iter().position(|id| {
+                if is_pinned(id) || guard.active_readers.contains_key(id) {
+                    return false;
+                }
+                if let Some(meta) = self.slots.get(id)
+                    && guard.fenced_slots.contains_key(&meta.slot_idx)
+                {
+                    return false;
+                }
+                !self
+                    .budget
+                    .as_ref()
+                    .is_some_and(|b| b.is_reader_fenced(&SharedDiskResource::HoneycombChunk(*id)))
+            })?
+        };
         let victim = self.lru.remove(pos)?;
         if let Some(meta) = self.slots.remove(&victim) {
-            #[cfg(unix)]
-            {
-                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.inflight.remove(&meta.op_seq);
-                guard.completed_digests.remove(&meta.op_seq);
-                guard.failed_ops.remove(&meta.op_seq);
-            }
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            Self::release_or_defer_old_slot(&mut self.free_slots, &mut guard, &meta);
+            drop(guard);
             self.evicted_entries = self.evicted_entries.saturating_add(1);
-            self.free_slots.push(meta.slot_idx);
-            self.compact_if_empty();
+            self.finish_slot_reclaim(1);
         }
         Some(victim)
     }
@@ -2908,13 +3546,16 @@ impl FreelistSpillStore {
         };
         #[cfg(unix)]
         {
+            let Some(file) = self.file.as_ref() else {
+                return false;
+            };
             let offset = (meta.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
             let mut byte = [0u8; 1];
-            if read_exact_at(&self.file, offset, &mut byte).is_err() {
+            if read_exact_at(file, offset, &mut byte).is_err() {
                 return false;
             }
             byte[0] ^= 0xFF;
-            write_exact_at(&self.file, offset, &byte).is_ok()
+            write_exact_at(file, offset, &byte).is_ok()
         }
         #[cfg(not(unix))]
         {
@@ -2950,36 +3591,112 @@ impl FreelistSpillStore {
         self.inject_write_failure = fail;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_inject_truncate_failure(&mut self, fail: bool) {
+        self.inject_truncate_failure = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_unlink_failure(&mut self, fail: bool) {
+        self.inject_unlink_failure = fail;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_write_pause_hook(&self, hook: Option<WritePauseHook>) {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_pause_hook = hook;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_inject_partial_write_error(&self, fail: bool) {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inject_partial_write_error = fail;
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
 
-#[cfg(unix)]
 impl Drop for FreelistSpillStore {
     fn drop(&mut self) {
-        drop(self.writer_tx.take());
-        if let Some(handle) = self.writer_join.take() {
-            let _ = handle.join();
+        #[cfg(unix)]
+        {
+            drop(self.writer_tx.take());
+            if let Some(handle) = self.writer_join.take() {
+                let _ = handle.join();
+            }
         }
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        let unlinked = {
+            #[cfg(test)]
+            let forced_fail = self.inject_unlink_failure;
+            #[cfg(not(test))]
+            let forced_fail = false;
+            let unlinked = if forced_fail {
+                false
+            } else {
+                match std::fs::remove_file(&self.path) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            };
+            // Close our last slab file descriptor before releasing budget credits so kernel
+            // blocks held by this unlinked inode are actually freed prior to returning headroom.
+            drop(self.file.take());
+            unlinked
+        };
+        #[cfg(not(unix))]
+        let unlinked = {
+            #[cfg(test)]
+            let forced_fail = self.inject_unlink_failure;
+            #[cfg(not(test))]
+            let forced_fail = false;
+            !forced_fail
+        };
+        if let Some(ref budget) = self.budget {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_reservations.clear();
+            guard.committed_ops.clear();
+            let committed_to_release = if unlinked {
+                let c = guard.tracked_committed_bytes;
+                guard.tracked_committed_bytes = 0;
+                c
+            } else {
+                0
+            };
+            drop(guard);
+            if committed_to_release > 0 {
+                budget.release_committed(SharedDiskTier::Honeycomb, committed_to_release);
+            }
+        }
     }
 }
 
 /// Storage layout of one attention visit slot in [`SessionParkStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttentionVisitKind {
-    /// Linear full-context KV cache (`0..fed`) persisted as 128-token content-addressed
-    /// blocks plus `< 128` tail rows.
+    /// Linear full-context two-plane `(K, V)` cache (`0..fed`; e.g., Bolt, Qwen3.6, Inkling,
+    /// Mellum), persisted as 128-token content-addressed blocks plus `< 128` tail rows.
     Global,
-    /// Bounded sliding-window modular ring (`physical_row = logical_row % window_rows`),
-    /// where only the trailing `min(fed, window_rows)` logical rows are live.
+    /// Linear full-context single-plane compressed MLA latent cache (`0..fed`; e.g., Raon),
+    /// persisted as 128-token content-addressed blocks plus `< 128` tail rows with `v_plane`
+    /// absent.
+    MlaLatent,
+    /// Bounded sliding-window modular ring (`physical_row = logical_row % window_rows`; e.g.,
+    /// Bolt, Inkling, Mellum), where only the trailing `min(fed, window_rows)` logical rows are
+    /// live.
     #[cfg_attr(
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
+            reason = "used by mixed global and sliding-window Honeycomb integration"
         )
     )]
     LocalWindow { window_rows: usize },
@@ -2989,30 +3706,47 @@ pub(crate) enum AttentionVisitKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttentionVisitMeta {
     pub(crate) kind: AttentionVisitKind,
-    /// Byte length of one logical `(K, V)` (or single-plane latent) row for this visit slot.
+    /// Byte length of ONE logical `K` (or `V`, or single-plane MLA latent) plane row for this slot.
     #[cfg_attr(
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
+            reason = "used by mixed global and sliding-window Honeycomb integration"
         )
     )]
     pub(crate) row_bytes: usize,
 }
 
+impl AttentionVisitMeta {
+    pub(crate) fn block_bytes(&self, block_tokens: usize) -> Result<usize, EngError> {
+        let planes = match self.kind {
+            AttentionVisitKind::Global => 2usize,
+            AttentionVisitKind::MlaLatent => 1usize,
+            AttentionVisitKind::LocalWindow { .. } => return Ok(0),
+        };
+        block_tokens
+            .checked_mul(self.row_bytes)
+            .and_then(|n| n.checked_mul(planes))
+            .ok_or_else(|| bad_request("mixed-visit block byte size overflows"))
+    }
+}
+
 /// Recurrent state flavor carried alongside attention visits in [`GdnSnapshot`].
+///
+/// Mamba/SSM state is intentionally omitted until its exact state semantics and restoration
+/// verification are implemented and qualified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecurrentKind {
     /// No recurrent state (`buffers` empty).
     None,
-    /// Gated DeltaNet (`ring` + `record` buffers per recurrent slot).
+    /// Gated DeltaNet (`ring` + `record` buffers per recurrent slot; e.g., Qwen3.6, Raon).
     DeltaNet,
-    /// 1D causal convolution ring only (`record_bytes == 0`, e.g. Inkling2).
+    /// 1D causal convolution ring only (`record_bytes == 0`; e.g., Inkling).
     #[cfg_attr(
         not(test),
         allow(
             dead_code,
-            reason = "staged for Inkling2 mixed global and local-window Honeycomb integration"
+            reason = "used by mixed global and sliding-window Honeycomb integration"
         )
     )]
     ConvOnly,
@@ -3524,14 +4258,18 @@ impl SessionParkStore {
             single_plane,
         )?;
         let row_bytes = if q8_kv {
-            full_block_bytes / config.block_tokens.max(1)
+            (full_block_bytes / config.block_tokens.max(1))
+                / if single_plane { 1usize } else { 2usize }
         } else {
-            let planes = if single_plane { 1usize } else { 2usize };
-            heads_kv.saturating_mul(head_dim).saturating_mul(2 * planes)
+            heads_kv.saturating_mul(head_dim).saturating_mul(2)
         };
         let visit_meta = vec![
             AttentionVisitMeta {
-                kind: AttentionVisitKind::Global,
+                kind: if single_plane {
+                    AttentionVisitKind::MlaLatent
+                } else {
+                    AttentionVisitKind::Global
+                },
                 row_bytes,
             };
             attend_slots
@@ -3579,7 +4317,9 @@ impl SessionParkStore {
         let mut local_slot_indices = Vec::new();
         for (idx, meta) in visit_meta.iter().enumerate() {
             match meta.kind {
-                AttentionVisitKind::Global => global_slot_indices.push(idx),
+                AttentionVisitKind::Global | AttentionVisitKind::MlaLatent => {
+                    global_slot_indices.push(idx);
+                }
                 AttentionVisitKind::LocalWindow { window_rows } => {
                     if window_rows == 0 {
                         return Err(bad_request(
@@ -3964,18 +4704,24 @@ impl SessionParkStore {
         self.telemetry.set_tier_counts(peer, ram, nvme);
         self.telemetry
             .set_anchor_gauges(self.anchors.len() as u64, self.total_gdn_bytes());
-        let (we, wb, ev, phys) = self.nvme.as_ref().map_or((0, 0, 0, 0), |nv| {
+        let (we, wb, ev, phys, managed) = self.nvme.as_ref().map_or((0, 0, 0, 0, false), |nv| {
             (
                 nv.written_entries,
                 nv.written_bytes,
                 nv.evicted_entries,
                 nv.physical_bytes(),
+                nv.has_shared_budget(),
             )
         });
         self.telemetry
-            .set_storage_gauges(self.ram.used_bytes(), we, wb, ev);
-        self.telemetry
-            .set_shared_disk_honeycomb_state(phys, u64::from(ev));
+            .set_storage_gauges(self.ram.used_bytes(), we, wb, phys, ev);
+        if managed {
+            self.telemetry
+                .sync_shared_disk_honeycomb_evictions(u64::from(ev));
+        } else {
+            self.telemetry
+                .set_shared_disk_honeycomb_state(phys, u64::from(ev));
+        }
         let meta = self
             .anchors
             .iter()
@@ -4115,6 +4861,12 @@ impl SessionParkStore {
                             nvme.pop_lru_unpinned(|id| refcounts.get(id).copied().unwrap_or(0) > 0)
                         {
                             nvme_dropped.push(dropped_nvme);
+                            if nvme.enqueue_spill(ev_cid, spill_bytes.clone()).is_ok() {
+                                break;
+                            }
+                            // If the evicted victim's async spill write was still in-flight, its
+                            // slot was deferred until the writer clears `writer_active_slots`.
+                            nvme.flush();
                             if nvme.enqueue_spill(ev_cid, spill_bytes.clone()).is_ok() {
                                 break;
                             }
@@ -4486,6 +5238,9 @@ impl SessionParkStore {
                 if let Err(err) = self.insert_ram_block_in_tx(&mut tx, cid, bytes) {
                     self.rollback_save(tx);
                     let inc_non_root = (kind != AnchorKind::Root).then_some(key);
+                    // Preserve NVMe-pinned anchors under genuine NVMe quota exhaustion (pinned by
+                    // `honeycomb_nvme_pinned_quota_exhaustion_and_orphan_slab_recovery`); only
+                    // RAM-only stores evict existing anchors to admit new RAM blocks.
                     if self.nvme.is_none()
                         && matches!(err, EngError::MemoryPlan(_))
                         && !self.anchors.is_empty()
@@ -4729,7 +5484,10 @@ impl SessionParkStore {
         );
     }
 
-    #[cfg(test)]
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "used by CUDA direct-park steppers")
+    )]
     pub(crate) fn prefix_report(&self) -> crate::sched::job::PrefixReport {
         self.telemetry.prefix_report()
     }
@@ -4744,6 +5502,38 @@ impl SessionParkStore {
     #[cfg(not(test))]
     pub(crate) fn cost_shadow(&self) -> &HoneycombCostShadow {
         &self.cost_shadow
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "used by CUDA direct-park steppers")
+    )]
+    pub(crate) fn has_nvme(&self) -> bool {
+        self.nvme.is_some()
+    }
+
+    /// Returns the `key.len()` (covering `fed = key.len() - 1` tokens) of the longest stored
+    /// anchor matching a strict prefix of `prompt` within `limit`, without loading or mutating
+    /// any blocks. Callers with progressive global KV rings use this to grow capacity before
+    /// invoking [`Self::restore_mixed_device_anchor`].
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "used by CUDA mixed-visit direct-park steppers")
+    )]
+    pub(crate) fn longest_mixed_anchor_len(&self, prompt: &[u32], limit: usize) -> Option<usize> {
+        if !self.config.any_armed() || prompt.len() < 2 {
+            return None;
+        }
+        let max_len = limit.min(prompt.len() - 1);
+        self.anchors
+            .iter()
+            .filter(|a| {
+                a.namespace == self.namespace
+                    && a.key.len() <= max_len
+                    && prompt.starts_with(&a.key)
+            })
+            .map(|a| a.key.len())
+            .max()
     }
 
     pub(crate) fn commit_loaded_restore(
@@ -4835,13 +5625,26 @@ impl SessionParkStore {
         Ok(anchor_snapshot.key.len())
     }
 
+    fn chunk_bytes_at(&self, chunk_pos: usize) -> u64 {
+        if !self.global_slot_indices.is_empty() && !self.visit_meta.is_empty() {
+            let visit_idx = self.global_slot_indices[chunk_pos % self.global_slot_indices.len()];
+            if let Some(meta) = self.visit_meta.get(visit_idx)
+                && let Ok(b) = meta.block_bytes(self.config.block_tokens)
+                && b > 0
+            {
+                return b as u64;
+            }
+        }
+        self.full_block_bytes as u64
+    }
+
     /// Estimates restoration latency in milliseconds for `anchor` using rolling tier throughput.
     pub(crate) fn estimate_restore_ms(&self, anchor: &SemanticGdnAnchor) -> f64 {
         let mut peer_bytes = 0u64;
         let mut ram_bytes = anchor.gdn_plus_tail_bytes();
         let mut nvme_bytes = 0u64;
-        let blk = self.full_block_bytes as u64;
-        for cid in &anchor.block_chunks {
+        for (idx, cid) in anchor.block_chunks.iter().enumerate() {
+            let blk = self.chunk_bytes_at(idx);
             match self
                 .block_tier
                 .get(cid)
@@ -4862,8 +5665,9 @@ impl SessionParkStore {
     /// Total payload bytes (GDN state + tail KV rows + full 128-token blocks) required to restore
     /// `anchor` onto the device.
     pub(crate) fn estimate_restore_bytes(&self, anchor: &SemanticGdnAnchor) -> u64 {
-        let block_bytes =
-            (anchor.block_chunks.len() as u64).saturating_mul(self.full_block_bytes as u64);
+        let block_bytes: u64 = (0..anchor.block_chunks.len())
+            .map(|idx| self.chunk_bytes_at(idx))
+            .fold(0u64, u64::saturating_add);
         anchor.gdn_plus_tail_bytes().saturating_add(block_bytes)
     }
 
@@ -4999,6 +5803,16 @@ pub(crate) fn open_shared_host_store_disk(
 }
 
 impl SessionParkStore {
+    /// Attaches an authoritative [`SharedDiskBudget`] across both this store's NVMe spill tier
+    /// and its Prometheus telemetry counters.
+    pub(crate) fn attach_shared_disk_budget(&mut self, budget: Arc<SharedDiskBudget>) {
+        if let Some(nv) = self.nvme.as_mut() {
+            nv.attach_shared_budget(Arc::clone(&budget));
+        }
+        self.telemetry.attach_shared_disk_budget(budget);
+        self.sync_tier_gauges();
+    }
+
     /// Late-binds a resolved `--kv-cache` directory onto an already-constructed [`SessionParkStore`],
     /// auto-deriving `<kv_cache.dir>/honeycomb-park` when `FIFI_HONEYCOMB_NVME_DIR` is unset and
     /// coordinating a non-overlapping [`crate::family::kv_disk::SharedDiskBudget`] whenever both
@@ -5031,8 +5845,7 @@ impl SessionParkStore {
                     self.config.nvme_max_bytes,
                 )?);
             }
-            self.telemetry.attach_shared_disk_budget(Arc::clone(budget));
-            self.sync_tier_gauges();
+            self.attach_shared_disk_budget(Arc::clone(budget));
         }
         Ok(shared)
     }
@@ -5387,12 +6200,9 @@ impl SessionParkStore {
         }
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
-        let store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
+        let mut store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
         if let Some((_, ref budget)) = shared {
-            store
-                .telemetry
-                .attach_shared_disk_budget(Arc::clone(budget));
-            store.sync_tier_gauges();
+            store.attach_shared_disk_budget(Arc::clone(budget));
         }
         Ok((Some(store), shared))
     }
@@ -5466,7 +6276,7 @@ impl SessionParkStore {
         }
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
-        let store = Self::from_step_state_config(
+        let mut store = Self::from_step_state_config(
             ctx,
             state,
             header,
@@ -5475,10 +6285,7 @@ impl SessionParkStore {
             cfg,
         )?;
         if let Some((_, ref budget)) = shared {
-            store
-                .telemetry
-                .attach_shared_disk_budget(Arc::clone(budget));
-            store.sync_tier_gauges();
+            store.attach_shared_disk_budget(Arc::clone(budget));
         }
         Ok((Some(store), shared))
     }
@@ -7433,6 +8240,1171 @@ fn namespace_for_qwen36(
     (ns_spec, ns, ident)
 }
 
+const CONV_HISTORIES_MAGIC: &[u8; 4] = b"FCNV";
+const CONV_HISTORIES_VERSION: u32 = 1;
+
+/// Packs per-visit causal convolution histories (`4` planes `[k, v, attn, mlp]` per visit, each
+/// holding up to `past` F32 rows) into a compact self-describing byte payload for
+/// [`RecurrentKind::ConvOnly`] Honeycomb anchors.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "used by Inkling2 CUDA Honeycomb direct-park")
+)]
+pub(crate) fn encode_conv_histories(
+    visits: &[[&std::collections::VecDeque<Vec<f32>>; 4]],
+) -> Result<Vec<u8>, EngError> {
+    let mut out = Vec::with_capacity(12 + visits.len() * 64);
+    out.extend_from_slice(CONV_HISTORIES_MAGIC);
+    out.extend_from_slice(&CONV_HISTORIES_VERSION.to_le_bytes());
+    let n_visits = u32::try_from(visits.len())
+        .map_err(|_| bad_request("conv history visit count overflows u32"))?;
+    out.extend_from_slice(&n_visits.to_le_bytes());
+    for planes in visits {
+        for plane in planes {
+            let n_rows = u32::try_from(plane.len())
+                .map_err(|_| bad_request("conv history row count overflows u32"))?;
+            out.extend_from_slice(&n_rows.to_le_bytes());
+            for row in *plane {
+                let width = u32::try_from(row.len())
+                    .map_err(|_| bad_request("conv history row width overflows u32"))?;
+                out.extend_from_slice(&width.to_le_bytes());
+                for &v in row {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a byte payload produced by [`encode_conv_histories`] and validates exact visit count
+/// and trailing byte exhaustion.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "used by Inkling2 CUDA Honeycomb direct-park")
+)]
+pub(crate) fn decode_conv_histories(
+    bytes: &[u8],
+    expected_visits: usize,
+) -> Result<Vec<[std::collections::VecDeque<Vec<f32>>; 4]>, EngError> {
+    let mut cursor = 0usize;
+    let take = |cursor: &mut usize, n: usize| -> Result<&[u8], EngError> {
+        let end = cursor
+            .checked_add(n)
+            .ok_or_else(|| EngError::Checkpoint("conv history payload offset overflow".into()))?;
+        let slice = bytes
+            .get(*cursor..end)
+            .ok_or_else(|| EngError::Checkpoint("truncated conv history payload".into()))?;
+        *cursor = end;
+        Ok(slice)
+    };
+    let take_u32 = |cursor: &mut usize| -> Result<u32, EngError> {
+        let raw: [u8; 4] = take(cursor, 4)?.try_into().expect("4-byte slice");
+        Ok(u32::from_le_bytes(raw))
+    };
+    if take(&mut cursor, 4)? != CONV_HISTORIES_MAGIC {
+        return Err(EngError::Checkpoint("invalid conv history magic".into()));
+    }
+    let version = take_u32(&mut cursor)?;
+    if version != CONV_HISTORIES_VERSION {
+        return Err(EngError::Checkpoint(format!(
+            "unsupported conv history version {version}"
+        )));
+    }
+    let n_visits = take_u32(&mut cursor)? as usize;
+    if n_visits != expected_visits {
+        return Err(EngError::Checkpoint(format!(
+            "conv history visit count {n_visits} != expected {expected_visits}"
+        )));
+    }
+    let mut visits = Vec::with_capacity(n_visits);
+    for _ in 0..n_visits {
+        let mut planes: [std::collections::VecDeque<Vec<f32>>; 4] = Default::default();
+        for plane in &mut planes {
+            let n_rows = take_u32(&mut cursor)? as usize;
+            let mut rows = std::collections::VecDeque::with_capacity(n_rows);
+            for _ in 0..n_rows {
+                let width = take_u32(&mut cursor)? as usize;
+                let byte_len = width.checked_mul(4).ok_or_else(|| {
+                    EngError::Checkpoint("conv history row byte size overflow".into())
+                })?;
+                let raw = take(&mut cursor, byte_len)?;
+                let mut row = Vec::with_capacity(width);
+                for &chunk in raw.as_chunks::<4>().0 {
+                    row.push(f32::from_le_bytes(chunk));
+                }
+                rows.push_back(row);
+            }
+            *plane = rows;
+        }
+        visits.push(planes);
+    }
+    if cursor != bytes.len() {
+        return Err(EngError::Checkpoint(format!(
+            "trailing bytes in conv history payload ({} unread)",
+            bytes.len() - cursor
+        )));
+    }
+    Ok(visits)
+}
+
+/// Device ring storage geometry for one K or V plane of a mixed-visit attention cache
+/// (e.g. Inkling2 `ResidentAttention` with `RelativeKvFormat::{F32, F16, Int8}`).
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceRingPlaneLayout {
+    /// Contiguous `[capacity][row_bytes]` per plane (`F32`, `F16`, `BF16`).
+    Contiguous { row_bytes: usize },
+    /// Split-plane Int8: `[capacity][codes_row_bytes]` followed immediately by
+    /// `[capacity][scales_row_bytes]` per plane. Stored in anchors as capacity-independent
+    /// `[total_rows * codes_row_bytes][total_rows * scales_row_bytes]` so Global blocks saved at
+    /// one progressive capacity restore bit-identically into any larger or smaller capacity.
+    SplitInt8 {
+        codes_row_bytes: usize,
+        scales_row_bytes: usize,
+    },
+}
+
+#[cfg(feature = "native-cuda")]
+impl DeviceRingPlaneLayout {
+    pub(crate) const fn row_bytes(self) -> usize {
+        match self {
+            Self::Contiguous { row_bytes } => row_bytes,
+            Self::SplitInt8 {
+                codes_row_bytes,
+                scales_row_bytes,
+            } => codes_row_bytes + scales_row_bytes,
+        }
+    }
+}
+
+/// Descriptor for one GPU K/V ring visit passed into [`SessionParkStore::save_mixed_device_anchor`]
+/// and [`SessionParkStore::restore_mixed_device_anchor`].
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+pub(crate) struct DeviceRingVisit<'a> {
+    pub(crate) kind: AttentionVisitKind,
+    pub(crate) buf: &'a DeviceBuffer,
+    pub(crate) k_base: usize,
+    pub(crate) v_base: usize,
+    pub(crate) capacity: usize,
+    pub(crate) layout: DeviceRingPlaneLayout,
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn read_ring_plane_spans_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: Option<&mut PingPongStaging>,
+    buf: &DeviceBuffer,
+    base: usize,
+    capacity: usize,
+    layout: DeviceRingPlaneLayout,
+    spans: &[(usize, usize)],
+    dst: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<bool, EngError> {
+    let total_rows: usize = spans.iter().map(|&(_, c)| c).sum();
+    let expected = total_rows
+        .checked_mul(layout.row_bytes())
+        .ok_or_else(|| bad_request("device ring span byte size overflows"))?;
+    if dst.len() != expected {
+        return Err(bad_request(format!(
+            "device ring span dst len {} != expected {expected}",
+            dst.len()
+        )));
+    }
+    if total_rows == 0 {
+        return Ok(true);
+    }
+    let read_slice = |stg: &mut Option<&mut PingPongStaging>,
+                      offset: usize,
+                      out: &mut [u8]|
+     -> Result<bool, EngError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if let Some(s) = stg.as_deref_mut() {
+            s.read_into_chunked(ctx, stream, buf, offset, out, cancel)
+        } else {
+            buf.read_at(stream, offset, out)?;
+            Ok(!cancel.load(Ordering::SeqCst))
+        }
+    };
+    let mut stg = staging;
+    match layout {
+        DeviceRingPlaneLayout::Contiguous { row_bytes } => {
+            let mut cursor = 0usize;
+            for &(phys_start, count) in spans {
+                if count == 0 {
+                    continue;
+                }
+                if phys_start + count > capacity {
+                    return Err(bad_request("device ring read span exceeds capacity"));
+                }
+                let len = count * row_bytes;
+                if !read_slice(
+                    &mut stg,
+                    base + phys_start * row_bytes,
+                    &mut dst[cursor..cursor + len],
+                )? {
+                    return Ok(false);
+                }
+                cursor += len;
+            }
+        }
+        DeviceRingPlaneLayout::SplitInt8 {
+            codes_row_bytes,
+            scales_row_bytes,
+        } => {
+            let codes_total = total_rows * codes_row_bytes;
+            let scales_base = base + capacity * codes_row_bytes;
+            let (codes_dst, scales_dst) = dst.split_at_mut(codes_total);
+            let mut c_cur = 0usize;
+            let mut s_cur = 0usize;
+            for &(phys_start, count) in spans {
+                if count == 0 {
+                    continue;
+                }
+                if phys_start + count > capacity {
+                    return Err(bad_request(
+                        "device ring SplitInt8 read span exceeds capacity",
+                    ));
+                }
+                let clen = count * codes_row_bytes;
+                let slen = count * scales_row_bytes;
+                if !read_slice(
+                    &mut stg,
+                    base + phys_start * codes_row_bytes,
+                    &mut codes_dst[c_cur..c_cur + clen],
+                )? {
+                    return Ok(false);
+                }
+                if !read_slice(
+                    &mut stg,
+                    scales_base + phys_start * scales_row_bytes,
+                    &mut scales_dst[s_cur..s_cur + slen],
+                )? {
+                    return Ok(false);
+                }
+                c_cur += clen;
+                s_cur += slen;
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn read_ring_kv_spans_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    mut staging: Option<&mut PingPongStaging>,
+    visit: &DeviceRingVisit<'_>,
+    spans: &[(usize, usize)],
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, EngError> {
+    let single_plane = matches!(visit.kind, AttentionVisitKind::MlaLatent);
+    let total_rows: usize = spans.iter().map(|&(_, c)| c).sum();
+    let plane_len = total_rows
+        .checked_mul(visit.layout.row_bytes())
+        .ok_or_else(|| bad_request("device ring KV plane byte size overflows"))?;
+    let total_len = plane_len
+        .checked_mul(if single_plane { 1 } else { 2 })
+        .ok_or_else(|| bad_request("device ring KV total byte size overflows"))?;
+    let mut out = host_zeroed(total_len)?;
+    if total_rows == 0 {
+        return Ok(Some(out));
+    }
+    if single_plane {
+        if !read_ring_plane_spans_chunked(
+            ctx,
+            stream,
+            staging,
+            visit.buf,
+            visit.k_base,
+            visit.capacity,
+            visit.layout,
+            spans,
+            &mut out,
+            cancel,
+        )? {
+            return Ok(None);
+        }
+        return Ok(Some(out));
+    }
+    let (k_dst, v_dst) = out.split_at_mut(plane_len);
+    if !read_ring_plane_spans_chunked(
+        ctx,
+        stream,
+        staging.as_deref_mut(),
+        visit.buf,
+        visit.k_base,
+        visit.capacity,
+        visit.layout,
+        spans,
+        k_dst,
+        cancel,
+    )? {
+        return Ok(None);
+    }
+    if !read_ring_plane_spans_chunked(
+        ctx,
+        stream,
+        staging,
+        visit.buf,
+        visit.v_base,
+        visit.capacity,
+        visit.layout,
+        spans,
+        v_dst,
+        cancel,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_ring_plane_spans_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: Option<&mut PingPongStaging>,
+    buf: &DeviceBuffer,
+    base: usize,
+    capacity: usize,
+    layout: DeviceRingPlaneLayout,
+    spans: &[(usize, usize, usize)],
+    total_rows: usize,
+    src: &[u8],
+) -> Result<(), EngError> {
+    let expected = total_rows
+        .checked_mul(layout.row_bytes())
+        .ok_or_else(|| bad_request("device ring write span byte size overflows"))?;
+    if src.len() != expected {
+        return Err(EngError::Checkpoint(format!(
+            "device ring plane payload len {} != expected {expected}",
+            src.len()
+        )));
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let write_slice = |stg: &mut Option<&mut PingPongStaging>,
+                       offset: usize,
+                       data: &[u8]|
+     -> Result<(), EngError> {
+        if let Some(s) = stg.as_deref_mut() {
+            s.write_device_chunked_async(ctx, stream, buf, offset, data)
+        } else {
+            buf.write_at(stream, offset, data)
+        }
+    };
+    let mut stg = staging;
+    match layout {
+        DeviceRingPlaneLayout::Contiguous { row_bytes } => {
+            for &(logical_start, phys_start, count) in spans {
+                if count == 0 {
+                    continue;
+                }
+                if logical_start + count > total_rows || phys_start + count > capacity {
+                    return Err(EngError::Checkpoint(
+                        "device ring write span out of bounds".into(),
+                    ));
+                }
+                let src_off = logical_start * row_bytes;
+                let len = count * row_bytes;
+                write_slice(
+                    &mut stg,
+                    base + phys_start * row_bytes,
+                    &src[src_off..src_off + len],
+                )?;
+            }
+        }
+        DeviceRingPlaneLayout::SplitInt8 {
+            codes_row_bytes,
+            scales_row_bytes,
+        } => {
+            let codes_total = total_rows * codes_row_bytes;
+            let scales_base = base + capacity * codes_row_bytes;
+            let (codes_src, scales_src) = src.split_at(codes_total);
+            for &(logical_start, phys_start, count) in spans {
+                if count == 0 {
+                    continue;
+                }
+                if logical_start + count > total_rows || phys_start + count > capacity {
+                    return Err(EngError::Checkpoint(
+                        "device ring SplitInt8 write span out of bounds".into(),
+                    ));
+                }
+                let c_off = logical_start * codes_row_bytes;
+                let clen = count * codes_row_bytes;
+                let s_off = logical_start * scales_row_bytes;
+                let slen = count * scales_row_bytes;
+                write_slice(
+                    &mut stg,
+                    base + phys_start * codes_row_bytes,
+                    &codes_src[c_off..c_off + clen],
+                )?;
+                write_slice(
+                    &mut stg,
+                    scales_base + phys_start * scales_row_bytes,
+                    &scales_src[s_off..s_off + slen],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_ring_kv_spans_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    mut staging: Option<&mut PingPongStaging>,
+    visit: &DeviceRingVisit<'_>,
+    spans: &[(usize, usize, usize)],
+    total_rows: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    let single_plane = matches!(visit.kind, AttentionVisitKind::MlaLatent);
+    let plane_len = total_rows
+        .checked_mul(visit.layout.row_bytes())
+        .ok_or_else(|| bad_request("device ring KV write byte size overflows"))?;
+    let total_len = plane_len
+        .checked_mul(if single_plane { 1 } else { 2 })
+        .ok_or_else(|| bad_request("device ring KV total write byte size overflows"))?;
+    if payload.len() != total_len {
+        return Err(EngError::Checkpoint(format!(
+            "device ring KV payload len {} != expected {total_len}",
+            payload.len()
+        )));
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    if single_plane {
+        return write_ring_plane_spans_chunked(
+            ctx,
+            stream,
+            staging,
+            visit.buf,
+            visit.k_base,
+            visit.capacity,
+            visit.layout,
+            spans,
+            total_rows,
+            payload,
+        );
+    }
+    let (k_src, v_src) = payload.split_at(plane_len);
+    write_ring_plane_spans_chunked(
+        ctx,
+        stream,
+        staging.as_deref_mut(),
+        visit.buf,
+        visit.k_base,
+        visit.capacity,
+        visit.layout,
+        spans,
+        total_rows,
+        k_src,
+    )?;
+    write_ring_plane_spans_chunked(
+        ctx,
+        stream,
+        staging,
+        visit.buf,
+        visit.v_base,
+        visit.capacity,
+        visit.layout,
+        spans,
+        total_rows,
+        v_src,
+    )
+}
+
+#[cfg(any(feature = "native-cuda", test))]
+#[allow(clippy::too_many_arguments)]
+fn namespace_for_mixed_device(
+    family: &str,
+    weights_digest_hex: &str,
+    text_identity: &TokenizerIdentity,
+    numeric_path: &str,
+    visit_meta: &[AttentionVisitMeta],
+    recurrent_kind: RecurrentKind,
+    kv_format_tag: &str,
+    block_tokens: usize,
+    instance_id: u64,
+) -> (CausalChunkNamespace, ParkIdentity, CausalNamespaceSpec) {
+    let mut layout_hasher = Sha256::new();
+    layout_hasher.update(b"fifi-mixed-device-layout-v2:");
+    layout_hasher.update((family.len() as u64).to_le_bytes());
+    layout_hasher.update(family.as_bytes());
+    layout_hasher.update((kv_format_tag.len() as u64).to_le_bytes());
+    layout_hasher.update(kv_format_tag.as_bytes());
+    layout_hasher.update((numeric_path.len() as u64).to_le_bytes());
+    layout_hasher.update(numeric_path.as_bytes());
+    layout_hasher.update((block_tokens as u64).to_le_bytes());
+    let rec_tag: u8 = match recurrent_kind {
+        RecurrentKind::None => 0,
+        RecurrentKind::DeltaNet => 1,
+        RecurrentKind::ConvOnly => 2,
+    };
+    layout_hasher.update([rec_tag]);
+    for v in visit_meta {
+        match v.kind {
+            AttentionVisitKind::Global => {
+                layout_hasher.update([0u8]);
+                layout_hasher.update(0u64.to_le_bytes());
+            }
+            AttentionVisitKind::LocalWindow { window_rows } => {
+                layout_hasher.update([1u8]);
+                layout_hasher.update((window_rows as u64).to_le_bytes());
+            }
+            AttentionVisitKind::MlaLatent => {
+                layout_hasher.update([2u8]);
+                layout_hasher.update(0u64.to_le_bytes());
+            }
+        }
+        layout_hasher.update((v.row_bytes as u64).to_le_bytes());
+    }
+    let layout_digest: [u8; 32] = layout_hasher.finalize().into();
+
+    let (tokenizer_digest, adapter_digest) = step_text_digests([0u8; 32], text_identity);
+
+    let mut scope_hasher = Sha256::new();
+    scope_hasher.update(b"fifi-mixed-device-tenant-v1:");
+    scope_hasher.update((family.len() as u64).to_le_bytes());
+    scope_hasher.update(family.as_bytes());
+    scope_hasher.update(instance_id.to_le_bytes());
+    let tenant_scope: [u8; 32] = scope_hasher.finalize().into();
+
+    let model_digest = opaque_model_digest(family, weights_digest_hex);
+    let spec = CausalNamespaceSpec {
+        model_digest,
+        tokenizer_digest,
+        adapter_digest,
+        rope_and_layout_digest: layout_digest,
+        tenant_scope,
+    };
+    let ns = CausalChunkNamespace::from_spec(&spec);
+    let ident = ParkIdentity {
+        model: model_digest,
+        template: park_template_digest(tokenizer_digest, adapter_digest),
+        cache_config: layout_digest,
+        format: PARK_FORMAT_VERSION,
+        profile: if kv_format_tag == "q8" {
+            ParkProfile::Q8
+        } else {
+            ParkProfile::F16
+        },
+        images: Vec::new(),
+    };
+    (ns, ident, spec)
+}
+
+#[cfg(feature = "native-cuda")]
+impl SessionParkStore {
+    /// Constructs a CUDA-backed [`SessionParkStore`] supporting heterogeneous per-slot Global
+    /// and LocalWindow visits plus `ConvOnly` / `None` recurrent state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_cuda_mixed(
+        ctx: &CudaContext,
+        config: SessionParkConfig,
+        namespace: CausalChunkNamespace,
+        park_identity: ParkIdentity,
+        visit_meta: Vec<AttentionVisitMeta>,
+        recurrent_kind: RecurrentKind,
+        global_heads_kv: usize,
+        global_head_dim: usize,
+        q8_kv: bool,
+        full_block_bytes: usize,
+    ) -> Result<Self, EngError> {
+        let has_global = visit_meta
+            .iter()
+            .any(|v| matches!(v.kind, AttentionVisitKind::Global));
+        let has_mla = visit_meta
+            .iter()
+            .any(|v| matches!(v.kind, AttentionVisitKind::MlaLatent));
+        let single_plane = has_mla && !has_global;
+        let mut store = Self::new_host_mixed(
+            config,
+            namespace,
+            park_identity,
+            visit_meta,
+            0,
+            recurrent_kind,
+            global_heads_kv,
+            global_head_dim,
+            q8_kv,
+            single_plane,
+            full_block_bytes,
+        )?;
+        if store.config.any_armed() {
+            match PingPongStaging::new(ctx, store.config.staging_slot_bytes) {
+                Ok(staging) => store.staging = Some(staging),
+                Err(e @ EngError::BadRequest(_)) => return Err(e),
+                Err(_) => store.staging = None,
+            }
+            store.copy_stream = ctx.stream().ok();
+            store.copy_fence = ctx.event().ok();
+        }
+        Ok(store)
+    }
+
+    /// Opens a CUDA mixed-visit [`SessionParkStore`] with explicit configuration and deterministic
+    /// model/tokenizer/numeric-path namespace isolation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mixed_device_config(
+        ctx: &CudaContext,
+        family: &'static str,
+        weights_digest_hex: &str,
+        text_identity: &TokenizerIdentity,
+        numeric_path: &str,
+        visit_meta: Vec<AttentionVisitMeta>,
+        recurrent_kind: RecurrentKind,
+        global_layout: DeviceRingPlaneLayout,
+        kv_format_tag: &str,
+        config: SessionParkConfig,
+    ) -> Result<Self, EngError> {
+        let mut full_block_bytes = 0usize;
+        for v in &visit_meta {
+            full_block_bytes = full_block_bytes.max(v.block_bytes(config.block_tokens)?);
+        }
+        let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let (ns, ident, ns_spec) = namespace_for_mixed_device(
+            family,
+            weights_digest_hex,
+            text_identity,
+            numeric_path,
+            &visit_meta,
+            recurrent_kind,
+            kv_format_tag,
+            config.block_tokens,
+            instance_id,
+        );
+        let store = Self::new_cuda_mixed(
+            ctx,
+            config,
+            ns,
+            ident,
+            visit_meta,
+            recurrent_kind,
+            0,
+            0,
+            matches!(global_layout, DeviceRingPlaneLayout::SplitInt8 { .. }),
+            full_block_bytes,
+        )?;
+        Ok(store.with_namespace_spec(ns_spec))
+    }
+
+    /// Opens a mixed-visit CUDA [`SessionParkStore`] using the unified engine-wide Honeycomb
+    /// control surface (`FIFI_HONEYCOMB_SESSION_PARK`, `FIFI_HONEYCOMB_NVME_DIR`,
+    /// `FIFI_HONEYCOMB_NVME_MAX_MIB`, `FIFI_HONEYCOMB_PARK_BUDGET_MIB`, `--kv-cache`, and
+    /// [`crate::family::kv_disk::SharedDiskBudget`]) and `default_mode`
+    /// (`SessionParkMode::Auto` on qualified hardware/paths, `SessionParkMode::Off` while
+    /// unqualified). `FIFI_HONEYCOMB_SESSION_PARK=off` disables KV-block session parking, while
+    /// `FIFI_SEMANTIC_GDN_ANCHORS=1` may still arm anchors-only mode; full rollback requires
+    /// `FIFI_HONEYCOMB_SESSION_PARK=off` with `FIFI_SEMANTIC_GDN_ANCHORS=0` (or unset).
+    /// `FIFI_HONEYCOMB_NVME_DIR=off|none` always disables NVMe spill.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mixed_device_env(
+        ctx: &CudaContext,
+        family: &'static str,
+        weights_digest_hex: &str,
+        text_identity: &TokenizerIdentity,
+        numeric_path: &str,
+        visit_meta: Vec<AttentionVisitMeta>,
+        recurrent_kind: RecurrentKind,
+        global_layout: DeviceRingPlaneLayout,
+        kv_format_tag: &str,
+        default_mode: SessionParkMode,
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+        share_with_kv_disk: bool,
+    ) -> Result<Option<Self>, EngError> {
+        let mut cfg = SessionParkConfig::from_env_with_options(default_mode, true)?;
+        if !cfg.any_armed() {
+            return Ok(None);
+        }
+        let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+        let shared =
+            cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, share_with_kv_disk)?;
+        let mut store = Self::from_mixed_device_config(
+            ctx,
+            family,
+            weights_digest_hex,
+            text_identity,
+            numeric_path,
+            visit_meta,
+            recurrent_kind,
+            global_layout,
+            kv_format_tag,
+            cfg,
+        )?;
+        if let Some((_, ref budget)) = shared {
+            store.attach_shared_disk_budget(Arc::clone(budget));
+        }
+        Ok(Some(store))
+    }
+
+    /// Derives [`AttentionVisitMeta`] descriptors and the shared [`DeviceRingPlaneLayout`] from
+    /// an already-constructed slice of mixed-visit device rings without traversing family tables
+    /// a second time.
+    pub(crate) fn visit_meta_from_rings(
+        rings: &[DeviceRingVisit<'_>],
+    ) -> (Vec<AttentionVisitMeta>, DeviceRingPlaneLayout) {
+        let mut meta = Vec::with_capacity(rings.len());
+        let mut global_layout = DeviceRingPlaneLayout::Contiguous { row_bytes: 0 };
+        for v in rings {
+            if matches!(
+                v.kind,
+                AttentionVisitKind::Global | AttentionVisitKind::MlaLatent
+            ) {
+                global_layout = v.layout;
+            }
+            meta.push(AttentionVisitMeta {
+                kind: v.kind,
+                row_bytes: v.layout.row_bytes(),
+            });
+        }
+        (meta, global_layout)
+    }
+
+    /// Shared constructor for family CUDA mixed-visit Honeycomb stores: resolves `--kv-cache` /
+    /// unified environment configuration (or explicit test config), opens the store, and emits
+    /// the structured arming telemetry line once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_mixed_for_rings(
+        ctx: &CudaContext,
+        family: &'static str,
+        context_label: &str,
+        weights_digest_hex: &str,
+        text_identity: &TokenizerIdentity,
+        numeric_path: &str,
+        rings: &[DeviceRingVisit<'_>],
+        recurrent_kind: RecurrentKind,
+        kv_format_tag: &str,
+        default_mode: SessionParkMode,
+        kv_cache_opts: Option<&crate::family::kv_disk::KvCacheSettings>,
+        share_with_kv_disk: bool,
+        override_cfg: Option<SessionParkConfig>,
+    ) -> Result<Option<Self>, EngError> {
+        let (visit_meta, global_layout) = Self::visit_meta_from_rings(rings);
+        let store = match override_cfg {
+            Some(cfg) => Some(Self::from_mixed_device_config(
+                ctx,
+                family,
+                weights_digest_hex,
+                text_identity,
+                numeric_path,
+                visit_meta,
+                recurrent_kind,
+                global_layout,
+                kv_format_tag,
+                cfg,
+            )?),
+            None => {
+                let kv_resolved =
+                    crate::family::kv_disk::plan_tier(kv_cache_opts, family, context_label)?
+                        .map(|(resolved, _)| resolved);
+                Self::from_mixed_device_env(
+                    ctx,
+                    family,
+                    weights_digest_hex,
+                    text_identity,
+                    numeric_path,
+                    visit_meta,
+                    recurrent_kind,
+                    global_layout,
+                    kv_format_tag,
+                    default_mode,
+                    kv_resolved.as_ref(),
+                    share_with_kv_disk,
+                )?
+            }
+        };
+        let Some(store) = store else {
+            return Ok(None);
+        };
+        eprintln!(
+            "{family} CUDA Honeycomb park {}",
+            serde_json::json!({
+                "visits": rings.len(),
+                "global_visits": store.global_slots(),
+                "kv_format": kv_format_tag,
+                "nvme": store.has_nvme(),
+                "semantic_anchors": store.semantic_anchors_armed(),
+            })
+        );
+        Ok(Some(store))
+    }
+
+    /// Saves a GPU-resident mixed-visit anchor with convolution histories across any `Global` +
+    /// `LocalWindow` + `ConvOnly` model family using shared encoding and boundary classification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_mixed_conv_step(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        visits: &[DeviceRingVisit<'_>],
+        key: &[u32],
+        kind: crate::family::session::SaveKind,
+        conv_histories: &[[&VecDeque<Vec<f32>>; 4]],
+    ) -> Result<bool, EngError> {
+        let conv_bytes = encode_conv_histories(conv_histories)?;
+        let anchor_kind = AnchorKind::for_save_kind(kind, self.semantic_anchors_armed());
+        let cancel = AtomicBool::new(false);
+        self.save_mixed_device_anchor(ctx, stream, visits, key, anchor_kind, conv_bytes, &cancel)
+    }
+
+    /// Queries the longest matching mixed anchor length before reallocation (recording misses on
+    /// `None`) so progressive-KV families can expand capacity before binding device ring pointers.
+    pub(crate) fn mixed_restore_preflight(&mut self, prompt: &[u32], tip: usize) -> Option<usize> {
+        let cand_len = self.longest_mixed_anchor_len(prompt, tip);
+        if cand_len.is_none() {
+            self.record_restore_miss();
+        }
+        cand_len
+    }
+
+    /// Restores GPU mixed-visit KV rings and decodes per-visit 4-plane causal convolution
+    /// histories in one shared path across all `ConvOnly` hybrid families.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn restore_mixed_conv_step(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        visits: &[DeviceRingVisit<'_>],
+        prompt: &[u32],
+        tip: usize,
+        visit_count: usize,
+    ) -> Result<Option<(usize, usize, Vec<[VecDeque<Vec<f32>>; 4]>)>, EngError> {
+        let Some((restored_len, conv_bytes)) =
+            self.restore_mixed_device_anchor(ctx, stream, visits, prompt, tip)?
+        else {
+            return Ok(None);
+        };
+        let fed = restored_len - 1;
+        let convs = decode_conv_histories(&conv_bytes, visit_count)?;
+        Ok(Some((restored_len, fed, convs)))
+    }
+
+    /// Saves a GPU-resident mixed-visit anchor (`Global` 128-token content-addressed blocks +
+    /// `Global` tail rows + `LocalWindow` modular ring live spans + `ConvOnly` / recurrent bytes)
+    /// directly from GPU buffers via [`PingPongStaging`], with zero host F32 K/V materialization.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_mixed_device_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        visits: &[DeviceRingVisit<'_>],
+        key: &[u32],
+        kind: AnchorKind,
+        conv_state: Vec<u8>,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
+        {
+            return Ok(false);
+        }
+        if visits.len() != self.visit_meta.len() {
+            return Err(bad_request(format!(
+                "mixed device anchor visit count {} != store {}",
+                visits.len(),
+                self.visit_meta.len()
+            )));
+        }
+        let fed = key.len() - 1;
+        for (slot, (v, meta)) in visits.iter().zip(&self.visit_meta).enumerate() {
+            if v.kind != meta.kind {
+                return Err(bad_request(format!(
+                    "mixed device anchor visit {slot} kind {:?} != store {:?}",
+                    v.kind, meta.kind
+                )));
+            }
+            match v.kind {
+                AttentionVisitKind::Global | AttentionVisitKind::MlaLatent => {
+                    if fed > v.capacity {
+                        return Err(bad_request(format!(
+                            "mixed device anchor fed {fed} exceeds global visit {slot} capacity {}",
+                            v.capacity
+                        )));
+                    }
+                }
+                AttentionVisitKind::LocalWindow { window_rows } => {
+                    if v.capacity != window_rows {
+                        return Err(bad_request(format!(
+                            "mixed device anchor local visit {slot} capacity {} != window_rows {window_rows}",
+                            v.capacity
+                        )));
+                    }
+                }
+            }
+        }
+        let block_tokens = self.config.block_tokens;
+        let full_blocks = fed / block_tokens;
+        let tail_rows = fed % block_tokens;
+        let global_indices = self.global_slot_indices.clone();
+        let local_indices = self.local_slot_indices.clone();
+
+        let copy_stream = self.copy_stream.take();
+        let copy_fence = self.copy_fence.take();
+        let fence_res: Result<(), EngError> =
+            if let (Some(cs), Some(ev)) = (&copy_stream, &copy_fence) {
+                stream.record(ev).and_then(|()| cs.wait(ev))
+            } else {
+                Ok(())
+            };
+        if let Err(err) = fence_res {
+            self.copy_stream = copy_stream;
+            self.copy_fence = copy_fence;
+            return Err(err);
+        }
+        let d2h_stream = match (&copy_stream, &copy_fence) {
+            (Some(cs), Some(_)) => cs,
+            _ => stream,
+        };
+        let staging = std::cell::RefCell::new(self.staging.take());
+        let mut conv_opt = Some(conv_state);
+
+        let res = self.save_mixed_anchor_with_blocks(
+            key,
+            kind,
+            cancel,
+            |block_idx, visit_slot| {
+                let mut stg_guard = staging.borrow_mut();
+                read_ring_kv_spans_chunked(
+                    ctx,
+                    d2h_stream,
+                    stg_guard.as_mut(),
+                    &visits[visit_slot],
+                    &[(block_idx * block_tokens, block_tokens)],
+                    cancel,
+                )
+            },
+            || {
+                let mut stg_guard = staging.borrow_mut();
+                let mut tail_kv = Vec::with_capacity(if tail_rows > 0 {
+                    global_indices.len()
+                } else {
+                    0
+                });
+                if tail_rows > 0 {
+                    let start_row = full_blocks * block_tokens;
+                    for &visit_slot in &global_indices {
+                        let Some(bytes) = read_ring_kv_spans_chunked(
+                            ctx,
+                            d2h_stream,
+                            stg_guard.as_mut(),
+                            &visits[visit_slot],
+                            &[(start_row, tail_rows)],
+                            cancel,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        tail_kv.push(bytes);
+                    }
+                }
+                let mut local_window_kv = Vec::with_capacity(local_indices.len());
+                for &(visit_slot, window_rows) in &local_indices {
+                    let spans = modular_ring_live_spans(fed, window_rows);
+                    let Some(bytes) = read_ring_kv_spans_chunked(
+                        ctx,
+                        d2h_stream,
+                        stg_guard.as_mut(),
+                        &visits[visit_slot],
+                        &spans,
+                        cancel,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    local_window_kv.push(bytes);
+                }
+                let buffers = match conv_opt.take() {
+                    Some(b) if !b.is_empty() => vec![b],
+                    _ => Vec::new(),
+                };
+                Ok(Some((tail_kv, local_window_kv, GdnSnapshot { buffers })))
+            },
+        );
+        if !matches!(res, Ok(true))
+            && let Some(cs) = &copy_stream
+        {
+            let _ = cs.synchronize();
+        }
+        self.staging = staging.into_inner();
+        self.copy_stream = copy_stream;
+        self.copy_fence = copy_fence;
+        res
+    }
+
+    /// Restores the longest valid mixed-visit [`SemanticGdnAnchor`] directly into GPU K/V rings
+    /// (verifying every RAM/NVMe block before touching device memory and healing corrupt anchors
+    /// automatically by falling back to shorter valid anchors or returning `Ok(None)`).
+    ///
+    /// Returns `Ok(Some((key_len, conv_state_bytes)))` on hit (with `fed = key_len - 1` rows live
+    /// in every GPU ring on `stream` after a single final stream drain), or `Ok(None)` on miss.
+    pub(crate) fn restore_mixed_device_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        visits: &[DeviceRingVisit<'_>],
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<Option<(usize, Vec<u8>)>, EngError> {
+        if !self.config.any_armed() || prompt.len() < 2 {
+            self.record_restore_miss();
+            return Ok(None);
+        }
+        if visits.len() != self.visit_meta.len() {
+            return Err(bad_request(format!(
+                "mixed device restore visit count {} != store {}",
+                visits.len(),
+                self.visit_meta.len()
+            )));
+        }
+        let min_global_cap = visits
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.kind,
+                    AttentionVisitKind::Global | AttentionVisitKind::MlaLatent
+                )
+            })
+            .map(|v| v.capacity)
+            .min()
+            .unwrap_or(usize::MAX);
+        let eff_limit = limit.min(min_global_cap.saturating_add(1));
+        let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, eff_limit)? else {
+            return Ok(None);
+        };
+        let fed = anchor.key.len() - 1;
+        let global_slots = self.global_slot_indices.len();
+        if anchor.tail_rows > 0 && anchor.tail_kv.len() != global_slots {
+            return Err(EngError::Checkpoint(format!(
+                "mixed device tail_kv count {} != global_slots {global_slots}",
+                anchor.tail_kv.len()
+            )));
+        }
+        if anchor.local_window_kv.len() != self.local_slot_indices.len() {
+            return Err(EngError::Checkpoint(format!(
+                "mixed device local_window_kv count {} != local_slots {}",
+                anchor.local_window_kv.len(),
+                self.local_slot_indices.len()
+            )));
+        }
+        for (slot, (v, meta)) in visits.iter().zip(&self.visit_meta).enumerate() {
+            if v.kind != meta.kind {
+                return Err(bad_request(format!(
+                    "mixed device restore visit {slot} kind {:?} != store {:?}",
+                    v.kind, meta.kind
+                )));
+            }
+            match v.kind {
+                AttentionVisitKind::Global | AttentionVisitKind::MlaLatent if fed > v.capacity => {
+                    return Err(bad_request(format!(
+                        "mixed device restore fed {fed} exceeds global visit {slot} capacity {}",
+                        v.capacity
+                    )));
+                }
+                AttentionVisitKind::LocalWindow { window_rows } if v.capacity != window_rows => {
+                    return Err(bad_request(format!(
+                        "mixed device restore local visit {slot} capacity {} != window_rows {window_rows}",
+                        v.capacity
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        let block_tokens = self.config.block_tokens;
+        let skip_chunks = loaded
+            .iter()
+            .take_while(|(t, b, _)| *t == BlockTier::Peer && b.is_empty())
+            .count();
+        let skip_blocks = skip_chunks
+            .checked_div(global_slots)
+            .map_or(0, |b| b.min(anchor.full_blocks));
+        let mut staging = self.staging.take();
+        let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
+        let upload_res: Result<(), EngError> = (|| {
+            for b in skip_blocks..anchor.full_blocks {
+                for (global_ord, &visit_slot) in self.global_slot_indices.iter().enumerate() {
+                    let (tier, ref bytes, io_ns) = loaded[b * global_slots + global_ord];
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    write_ring_kv_spans_chunked(
+                        ctx,
+                        stream,
+                        staging.as_mut(),
+                        &visits[visit_slot],
+                        &[(0, b * block_tokens, block_tokens)],
+                        block_tokens,
+                        bytes,
+                    )?;
+                    let h2d_ns = t0.elapsed().as_nanos() as u64;
+                    timings.push((tier, bytes.len() as u64, io_ns.saturating_add(h2d_ns)));
+                }
+            }
+            if anchor.tail_rows > 0 {
+                let start_row = anchor.full_blocks * block_tokens;
+                for (global_ord, &visit_slot) in self.global_slot_indices.iter().enumerate() {
+                    write_ring_kv_spans_chunked(
+                        ctx,
+                        stream,
+                        staging.as_mut(),
+                        &visits[visit_slot],
+                        &[(0, start_row, anchor.tail_rows)],
+                        anchor.tail_rows,
+                        &anchor.tail_kv[global_ord],
+                    )?;
+                }
+            }
+            for (local_ord, &(visit_slot, window_rows)) in
+                self.local_slot_indices.iter().enumerate()
+            {
+                let live_rows = fed.min(window_rows);
+                let spans = modular_ring_restore_spans(fed, window_rows);
+                write_ring_kv_spans_chunked(
+                    ctx,
+                    stream,
+                    staging.as_mut(),
+                    &visits[visit_slot],
+                    &spans,
+                    live_rows,
+                    &anchor.local_window_kv[local_ord],
+                )?;
+            }
+            if let Some(stg) = staging.as_mut() {
+                stg.drain_all(stream)?;
+            } else {
+                stream.synchronize()?;
+            }
+            Ok(())
+        })();
+        if upload_res.is_err()
+            && let Some(stg) = staging.as_mut()
+        {
+            let _ = stg.drain_all(stream);
+        }
+        self.staging = staging;
+        upload_res?;
+
+        self.commit_loaded_restore(idx, &anchor, timings);
+        let conv_bytes = anchor.gdn.buffers.into_iter().next().unwrap_or_default();
+        Ok(Some((anchor.key.len(), conv_bytes)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8112,7 +10084,7 @@ mod tests {
                 .unwrap();
             assert_eq!(matched, pre_think_key.len());
 
-            if turn % 25 == 0 {
+            if turn.is_multiple_of(25) {
                 // 4 branching subagents share repo_root while parent is parked.
                 for branch in 0..4u32 {
                     let mut fork_key = repo_root.clone();
@@ -10482,14 +12454,15 @@ mod tests {
         let dir = temp_nvme_dir("mixed_global_local_conv");
         let (ns, ident) = test_ns_and_ident();
         let row_bytes = 32usize;
+        let global_row_bytes = row_bytes / 2;
         let block_tokens = 128usize;
-        let full_block_bytes = block_tokens * row_bytes;
+        let full_block_bytes = block_tokens * global_row_bytes * 2;
         let window_rows = 64usize;
         // Inkling-style heterogeneous visit layout: Global(0), Local(1), Global(2), Local(3) + ConvOnly.
         let visit_meta = vec![
             AttentionVisitMeta {
                 kind: AttentionVisitKind::Global,
-                row_bytes,
+                row_bytes: global_row_bytes,
             },
             AttentionVisitMeta {
                 kind: AttentionVisitKind::LocalWindow { window_rows },
@@ -10497,7 +12470,7 @@ mod tests {
             },
             AttentionVisitMeta {
                 kind: AttentionVisitKind::Global,
-                row_bytes,
+                row_bytes: global_row_bytes,
             },
             AttentionVisitMeta {
                 kind: AttentionVisitKind::LocalWindow { window_rows },
@@ -10734,6 +12707,8 @@ mod tests {
                     #[cfg(unix)]
                     op_seq: idx as u64,
                     digest: Some([0u8; 32]),
+                    budget_bytes: 0,
+                    budget_state: SlotBudgetState::None,
                 },
             );
             store_1m.lru.push_back(id);
@@ -11780,9 +13755,7 @@ mod tests {
             );
 
             let mut store = make_store(cfg);
-            store
-                .telemetry
-                .attach_shared_disk_budget(Arc::clone(&budget));
+            store.attach_shared_disk_budget(Arc::clone(&budget));
             let key: Vec<u32> = (1..=257).collect(); // 2 full 128-tok blocks + 1 pending -> block 0 spills to NVMe
             let block_bytes = store.full_block_bytes;
             let payload0 = make_block_payload(7, block_bytes);
@@ -11841,10 +13814,19 @@ mod tests {
             assert_eq!(restored_blocks[1].1, payload1);
             let snap = store.telemetry.snapshot();
             assert_eq!(snap.restore_count_nvme, 1);
-            let sd = snap.shared_disk;
+            let sd_pre = snap.shared_disk;
+            assert!(
+                sd_pre.honeycomb_used_bytes + sd_pre.honeycomb_in_flight_bytes
+                    >= block_bytes as u64,
+                "shared budget must account spilled block either in-flight or committed: {sd_pre:?}"
+            );
+            store.nvme_mut().unwrap().flush();
+            store.sync_tier_gauges();
+            let sd = store.telemetry.snapshot().shared_disk;
             assert_eq!(sd.total_quota_bytes, 64 * 1024);
             assert_eq!(sd.kv_disk_quota_bytes, 32 * 1024);
             assert_eq!(sd.honeycomb_quota_bytes, 32 * 1024);
+            assert_eq!(sd.honeycomb_in_flight_bytes, 0);
             assert!(sd.honeycomb_used_bytes >= block_bytes as u64);
         }
 
@@ -12094,9 +14076,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut store = make_store(cfg);
-            store
-                .telemetry
-                .attach_shared_disk_budget(Arc::clone(&budget));
+            store.attach_shared_disk_budget(Arc::clone(&budget));
             let block_bytes = store.full_block_bytes;
             // Write 4 distinct PostDecode anchors -> 1 in RAM + 3 spilled to 2-block NVMe slice -> forces eviction contention.
             for idx in 0u32..4 {
@@ -12184,9 +14164,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 8, false).unwrap();
-        store
-            .telemetry
-            .attach_shared_disk_budget(Arc::clone(&budget));
+        store.attach_shared_disk_budget(Arc::clone(&budget));
 
         #[cfg(unix)]
         {
@@ -12333,5 +14311,1414 @@ mod tests {
         assert_ne!(ns_rot, ns_salt);
         assert_ne!(id_rot.cache_config, id_salt.cache_config);
         assert_ne!(ns_rot, ns_carrier);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_mixed_global_and_local_window_device_roundtrip_capacity_change_and_nvme_heal() {
+        const TEST: &str = "family::session_park::tests::cuda_mixed_global_and_local_window_device_roundtrip_capacity_change_and_nvme_heal";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
+        let stream = ctx.stream().unwrap();
+        let spill_dir = std::env::temp_dir().join(format!(
+            "fifi-mixed-dev-park-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+
+        let block_tokens = 128usize;
+        let heads_kv = 2usize;
+        let codes_row = heads_kv * 128;
+        let scales_row = heads_kv * 8;
+        let layout = DeviceRingPlaneLayout::SplitInt8 {
+            codes_row_bytes: codes_row,
+            scales_row_bytes: scales_row,
+        };
+        let window_rows = 8usize;
+        let cap_small = 300usize;
+        let cap_large = 512usize;
+
+        let visit_meta = vec![
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::Global,
+                row_bytes: layout.row_bytes(),
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                row_bytes: layout.row_bytes(),
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::Global,
+                row_bytes: layout.row_bytes(),
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                row_bytes: layout.row_bytes(),
+            },
+        ];
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            block_tokens,
+            staging_slot_bytes: 32 * 1024,
+            park_budget_bytes: 80 * 1024, // holds 1 Global block in RAM so block 0 spills to NVMe on block 1
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(64 << 20),
+            ..SessionParkConfig::default()
+        };
+        let text_ident = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [11u8; 32],
+            tokenizer_config_json: [22u8; 32],
+            chat_template_jinja: [33u8; 32],
+            generation_config_json: [44u8; 32],
+        };
+        let mut store = SessionParkStore::from_mixed_device_config(
+            &ctx,
+            "inkling2-test",
+            "deadbeef",
+            &text_ident,
+            "test-path",
+            visit_meta,
+            RecurrentKind::ConvOnly,
+            layout,
+            "q8",
+            cfg,
+        )
+        .unwrap();
+        assert!(store.has_nvme());
+
+        let alloc_ring = |cap: usize| -> (DeviceBuffer, usize) {
+            let plane_bytes = cap * (codes_row + scales_row);
+            (ctx.allocate(plane_bytes * 2).unwrap(), plane_bytes)
+        };
+        let write_row_split =
+            |buf: &DeviceBuffer, plane_base: usize, cap: usize, phys_row: usize, tag: u8| {
+                let codes = vec![tag; codes_row];
+                let scales = vec![tag.wrapping_add(0x55); scales_row];
+                buf.write_at(&stream, plane_base + phys_row * codes_row, &codes)
+                    .unwrap();
+                buf.write_at(
+                    &stream,
+                    plane_base + cap * codes_row + phys_row * scales_row,
+                    &scales,
+                )
+                .unwrap();
+            };
+        let read_row_split = |buf: &DeviceBuffer,
+                              plane_base: usize,
+                              cap: usize,
+                              phys_row: usize|
+         -> (Vec<u8>, Vec<u8>) {
+            let mut codes = vec![0u8; codes_row];
+            let mut scales = vec![0u8; scales_row];
+            buf.read_at(&stream, plane_base + phys_row * codes_row, &mut codes)
+                .unwrap();
+            buf.read_at(
+                &stream,
+                plane_base + cap * codes_row + phys_row * scales_row,
+                &mut scales,
+            )
+            .unwrap();
+            (codes, scales)
+        };
+
+        let (g0_small, g0_pb) = alloc_ring(cap_small);
+        let (l1_buf, l1_pb) = alloc_ring(window_rows);
+        let (g2_small, g2_pb) = alloc_ring(cap_small);
+        let (l3_buf, l3_pb) = alloc_ring(window_rows);
+
+        // 1) Save a short Root anchor at fed = 19 (0 full blocks, wrapped local window).
+        let fed_root = 19usize;
+        for r in 0..fed_root {
+            let ktag = (r as u8).wrapping_mul(3).wrapping_add(1);
+            let vtag = (r as u8).wrapping_mul(5).wrapping_add(2);
+            write_row_split(&g0_small, 0, cap_small, r, ktag);
+            write_row_split(&g0_small, g0_pb, cap_small, r, vtag);
+            write_row_split(&l1_buf, 0, window_rows, r % window_rows, ktag ^ 0x11);
+            write_row_split(&l1_buf, l1_pb, window_rows, r % window_rows, vtag ^ 0x11);
+            write_row_split(&g2_small, 0, cap_small, r, ktag ^ 0x22);
+            write_row_split(&g2_small, g2_pb, cap_small, r, vtag ^ 0x22);
+            write_row_split(&l3_buf, 0, window_rows, r % window_rows, ktag ^ 0x33);
+            write_row_split(&l3_buf, l3_pb, window_rows, r % window_rows, vtag ^ 0x33);
+        }
+        let visits_small = [
+            DeviceRingVisit {
+                kind: AttentionVisitKind::Global,
+                buf: &g0_small,
+                k_base: 0,
+                v_base: g0_pb,
+                capacity: cap_small,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                buf: &l1_buf,
+                k_base: 0,
+                v_base: l1_pb,
+                capacity: window_rows,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::Global,
+                buf: &g2_small,
+                k_base: 0,
+                v_base: g2_pb,
+                capacity: cap_small,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                buf: &l3_buf,
+                k_base: 0,
+                v_base: l3_pb,
+                capacity: window_rows,
+                layout,
+            },
+        ];
+        let key_root: Vec<u32> = (100..=(100 + fed_root as u32)).collect();
+        let conv_root = b"FCNV-root-conv-bytes".to_vec();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            store
+                .save_mixed_device_anchor(
+                    &ctx,
+                    &stream,
+                    &visits_small,
+                    &key_root,
+                    AnchorKind::Root,
+                    conv_root.clone(),
+                    &cancel,
+                )
+                .unwrap()
+        );
+
+        // 2) Extend to fed = 267 (2 full 128-tok blocks with block 0 spilled to NVMe + 11 tail rows + wrapped local ring).
+        let fed_tip = 267usize;
+        for r in fed_root..fed_tip {
+            let ktag = (r as u8).wrapping_mul(3).wrapping_add(1);
+            let vtag = (r as u8).wrapping_mul(5).wrapping_add(2);
+            write_row_split(&g0_small, 0, cap_small, r, ktag);
+            write_row_split(&g0_small, g0_pb, cap_small, r, vtag);
+            write_row_split(&l1_buf, 0, window_rows, r % window_rows, ktag ^ 0x11);
+            write_row_split(&l1_buf, l1_pb, window_rows, r % window_rows, vtag ^ 0x11);
+            write_row_split(&g2_small, 0, cap_small, r, ktag ^ 0x22);
+            write_row_split(&g2_small, g2_pb, cap_small, r, vtag ^ 0x22);
+            write_row_split(&l3_buf, 0, window_rows, r % window_rows, ktag ^ 0x33);
+            write_row_split(&l3_buf, l3_pb, window_rows, r % window_rows, vtag ^ 0x33);
+        }
+        let key_tip: Vec<u32> = (100..=(100 + fed_tip as u32)).collect();
+        let conv_tip = b"FCNV-tip-conv-bytes-139".to_vec();
+        assert!(
+            store
+                .save_mixed_device_anchor(
+                    &ctx,
+                    &stream,
+                    &visits_small,
+                    &key_tip,
+                    AnchorKind::TurnPreThink,
+                    conv_tip.clone(),
+                    &cancel,
+                )
+                .unwrap()
+        );
+        store.nvme.as_mut().unwrap().flush();
+
+        // 3) Restore into fresh Global buffers with larger capacity (512 vs 256, simulating
+        //    ProgressiveGlobalKv growth!) and freshly zeroed LocalWindow rings.
+        let (g0_large, g0_lpb) = alloc_ring(cap_large);
+        let (l1_dst, l1_dpb) = alloc_ring(window_rows);
+        let (g2_large, g2_lpb) = alloc_ring(cap_large);
+        let (l3_dst, l3_dpb) = alloc_ring(window_rows);
+        let visits_large = [
+            DeviceRingVisit {
+                kind: AttentionVisitKind::Global,
+                buf: &g0_large,
+                k_base: 0,
+                v_base: g0_lpb,
+                capacity: cap_large,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                buf: &l1_dst,
+                k_base: 0,
+                v_base: l1_dpb,
+                capacity: window_rows,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::Global,
+                buf: &g2_large,
+                k_base: 0,
+                v_base: g2_lpb,
+                capacity: cap_large,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                buf: &l3_dst,
+                k_base: 0,
+                v_base: l3_dpb,
+                capacity: window_rows,
+                layout,
+            },
+        ];
+        let mut prompt = key_tip.clone();
+        prompt.push(9999);
+        assert_eq!(
+            store.longest_mixed_anchor_len(&prompt, cap_large),
+            Some(key_tip.len())
+        );
+        let (restored_len, restored_conv) = store
+            .restore_mixed_device_anchor(&ctx, &stream, &visits_large, &prompt, cap_large)
+            .unwrap()
+            .expect("should restore tip from NVMe");
+        assert_eq!(restored_len, key_tip.len());
+        assert_eq!(restored_conv, conv_tip);
+        assert_eq!(
+            store.prefix_report().tier.source,
+            crate::sched::job::PrefixSource::Disk
+        );
+
+        // Verify every single Global row (codes + scales at NEW capacity=512 scales_base!).
+        for r in 0..fed_tip {
+            let ktag = (r as u8).wrapping_mul(3).wrapping_add(1);
+            let vtag = (r as u8).wrapping_mul(5).wrapping_add(2);
+            assert_eq!(
+                read_row_split(&g0_large, 0, cap_large, r),
+                (
+                    vec![ktag; codes_row],
+                    vec![ktag.wrapping_add(0x55); scales_row]
+                ),
+                "g0 K row {r}"
+            );
+            assert_eq!(
+                read_row_split(&g0_large, g0_lpb, cap_large, r),
+                (
+                    vec![vtag; codes_row],
+                    vec![vtag.wrapping_add(0x55); scales_row]
+                ),
+                "g0 V row {r}"
+            );
+            assert_eq!(
+                read_row_split(&g2_large, 0, cap_large, r),
+                (
+                    vec![ktag ^ 0x22; codes_row],
+                    vec![(ktag ^ 0x22).wrapping_add(0x55); scales_row]
+                ),
+                "g2 K row {r}"
+            );
+            assert_eq!(
+                read_row_split(&g2_large, g2_lpb, cap_large, r),
+                (
+                    vec![vtag ^ 0x22; codes_row],
+                    vec![(vtag ^ 0x22).wrapping_add(0x55); scales_row]
+                ),
+                "g2 V row {r}"
+            );
+        }
+        // Verify every live LocalWindow modular-ring row landed at exact physical slot `r % 8`.
+        for r in (fed_tip - window_rows)..fed_tip {
+            let ktag = (r as u8).wrapping_mul(3).wrapping_add(1);
+            let vtag = (r as u8).wrapping_mul(5).wrapping_add(2);
+            let phys = r % window_rows;
+            assert_eq!(
+                read_row_split(&l1_dst, 0, window_rows, phys),
+                (
+                    vec![ktag ^ 0x11; codes_row],
+                    vec![(ktag ^ 0x11).wrapping_add(0x55); scales_row]
+                ),
+                "l1 K logical {r} -> phys {phys}"
+            );
+            assert_eq!(
+                read_row_split(&l3_dst, l3_dpb, window_rows, phys),
+                (
+                    vec![vtag ^ 0x33; codes_row],
+                    vec![(vtag ^ 0x33).wrapping_add(0x55); scales_row]
+                ),
+                "l3 V logical {r} -> phys {phys}"
+            );
+        }
+
+        // 4) Corrupt NVMe spill file and verify SHA-256 catches corruption, evicts the corrupt
+        //    267-tok tip, and heals cleanly by falling back to the intact 19-tok Root anchor!
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let spill_path = std::fs::read_dir(&spill_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("fifi-session-park-"))
+                })
+                .expect("expected fifi-session-park-*.slab under spill_dir");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&spill_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(64)).unwrap();
+            f.write_all(&[0xFF, 0x00, 0xAA, 0x55]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let (fallback_len, fallback_conv) = store
+            .restore_mixed_device_anchor(&ctx, &stream, &visits_large, &prompt, cap_large)
+            .unwrap()
+            .expect("should heal corrupt tip and fall back to intact root");
+        assert_eq!(fallback_len, key_root.len());
+        assert_eq!(fallback_conv, conv_root);
+        for r in (fed_root - window_rows)..fed_root {
+            let ktag = (r as u8).wrapping_mul(3).wrapping_add(1);
+            let phys = r % window_rows;
+            assert_eq!(
+                read_row_split(&l1_dst, 0, window_rows, phys),
+                (
+                    vec![ktag ^ 0x11; codes_row],
+                    vec![(ktag ^ 0x11).wrapping_add(0x55); scales_row]
+                ),
+                "fallback root l1 K logical {r} -> phys {phys}"
+            );
+        }
+
+        store.clear_all_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn cuda_mixed_mla_latent_single_plane_and_exact_capacity_anchor_roundtrip() {
+        const TEST: &str = "family::session_park::tests::cuda_mixed_mla_latent_single_plane_and_exact_capacity_anchor_roundtrip";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
+        let stream = ctx.stream().unwrap();
+        let spill_dir = temp_nvme_dir("mixed_mla_exact_cap");
+        let block_tokens = 2usize;
+        let mla_row = 64usize; // single-plane MLA latent row = 64 B -> 128 B/block
+        let row_bytes = 128usize; // two-plane Global row = 128 B -> 512 B/block
+        let cap = 4usize;
+        let window_rows = 3usize;
+        let mla_layout = DeviceRingPlaneLayout::Contiguous { row_bytes: mla_row };
+        let layout = DeviceRingPlaneLayout::Contiguous { row_bytes };
+        // Place smaller MlaLatent FIRST and wider two-plane Global LAST to verify order-independent sizing.
+        let visit_meta = vec![
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::MlaLatent,
+                row_bytes: mla_row,
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                row_bytes,
+            },
+            AttentionVisitMeta {
+                kind: AttentionVisitKind::Global,
+                row_bytes,
+            },
+        ];
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            block_tokens,
+            staging_slot_bytes: 4096,
+            // Holds 1 Global (645 B) + 1 MLA (261 B) = 906 B in RAM; saving 2 blocks/visit (1812 B)
+            // forces block 0 to spill cleanly to NVMe!
+            park_budget_bytes: 1024,
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(1 << 20),
+            ..SessionParkConfig::default()
+        };
+        let text_ident = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let mut store = SessionParkStore::from_mixed_device_config(
+            &ctx,
+            "raon-mla-test",
+            "feedface",
+            &text_ident,
+            "mla-f16",
+            visit_meta,
+            RecurrentKind::ConvOnly,
+            mla_layout,
+            "f16",
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(store.full_block_bytes(), block_tokens * row_bytes * 2);
+
+        let mla_plane_bytes = cap * mla_row;
+        let plane_bytes = cap * row_bytes;
+        // MlaLatent allocates strictly ONE plane (`mla_plane_bytes`), so reading `v_base` as a 2nd plane
+        // would overrun `mla_buf`.
+        let mla_buf = ctx.allocate(mla_plane_bytes).unwrap();
+        let l_buf = ctx.allocate(window_rows * row_bytes * 2).unwrap();
+        let g_buf = ctx.allocate(plane_bytes * 2).unwrap();
+
+        // Populate fed = cap = 4 rows (`key.len() == 5`, testing exact capacity boundary).
+        let fed = cap;
+        let expected_conv = vec![0x5Au8; 64];
+        for r in 0..fed {
+            let tag = 0x20u8.wrapping_add(r as u8);
+            mla_buf
+                .write_at(&stream, r * mla_row, &vec![tag ^ 0x77; mla_row])
+                .unwrap();
+            let phys = r % window_rows;
+            l_buf
+                .write_at(&stream, phys * row_bytes, &vec![tag ^ 0x11; row_bytes])
+                .unwrap();
+            l_buf
+                .write_at(
+                    &stream,
+                    window_rows * row_bytes + phys * row_bytes,
+                    &vec![tag ^ 0x22; row_bytes],
+                )
+                .unwrap();
+            g_buf
+                .write_at(&stream, r * row_bytes, &vec![tag; row_bytes])
+                .unwrap();
+            g_buf
+                .write_at(
+                    &stream,
+                    plane_bytes + r * row_bytes,
+                    &vec![tag ^ 0x40; row_bytes],
+                )
+                .unwrap();
+        }
+
+        let visits = vec![
+            DeviceRingVisit {
+                kind: AttentionVisitKind::MlaLatent,
+                buf: &mla_buf,
+                k_base: 0,
+                v_base: mla_plane_bytes, // intentionally unallocated if treated as two-plane!
+                capacity: cap,
+                layout: mla_layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::LocalWindow { window_rows },
+                buf: &l_buf,
+                k_base: 0,
+                v_base: window_rows * row_bytes,
+                capacity: window_rows,
+                layout,
+            },
+            DeviceRingVisit {
+                kind: AttentionVisitKind::Global,
+                buf: &g_buf,
+                k_base: 0,
+                v_base: plane_bytes,
+                capacity: cap,
+                layout,
+            },
+        ];
+        // key.len() == cap + 1 = 5 (fed == 4 == cap).
+        let exact_cap_key: Vec<u32> = (10..15).collect();
+        let prompt: Vec<u32> = (10..17).collect();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            store
+                .save_mixed_device_anchor(
+                    &ctx,
+                    &stream,
+                    &visits,
+                    &exact_cap_key,
+                    AnchorKind::PostDecode,
+                    expected_conv.clone(),
+                    &cancel,
+                )
+                .unwrap()
+        );
+        // Zero all device planes before restore.
+        mla_buf
+            .write_at(&stream, 0, &vec![0u8; mla_plane_bytes])
+            .unwrap();
+        l_buf
+            .write_at(&stream, 0, &vec![0u8; window_rows * row_bytes * 2])
+            .unwrap();
+        g_buf
+            .write_at(&stream, 0, &vec![0u8; plane_bytes * 2])
+            .unwrap();
+
+        // Limit = usize::MAX verifies overflow-safe `min_global_cap.saturating_add(1)` AND
+        // selection of `key.len() == cap + 1` (`fed == cap`)!
+        assert_eq!(
+            store.longest_mixed_anchor_len(&prompt, usize::MAX),
+            Some(exact_cap_key.len())
+        );
+        let (restored_len, restored_conv) = store
+            .restore_mixed_device_anchor(&ctx, &stream, &visits, &prompt, usize::MAX)
+            .unwrap()
+            .expect("exact-capacity mixed MLA anchor must restore");
+        assert_eq!(restored_len, exact_cap_key.len());
+        assert_eq!(restored_conv, expected_conv);
+
+        for r in 0..fed {
+            let tag = 0x20u8.wrapping_add(r as u8);
+            let mut got_gk = vec![0u8; row_bytes];
+            let mut got_gv = vec![0u8; row_bytes];
+            g_buf.read_at(&stream, r * row_bytes, &mut got_gk).unwrap();
+            g_buf
+                .read_at(&stream, plane_bytes + r * row_bytes, &mut got_gv)
+                .unwrap();
+            assert_eq!(got_gk, vec![tag; row_bytes], "global K row {r}");
+            assert_eq!(got_gv, vec![tag ^ 0x40; row_bytes], "global V row {r}");
+            let mut got_mla = vec![0u8; mla_row];
+            mla_buf.read_at(&stream, r * mla_row, &mut got_mla).unwrap();
+            assert_eq!(got_mla, vec![tag ^ 0x77; mla_row], "mla row {r}");
+        }
+        for r in (fed - window_rows)..fed {
+            let tag = 0x20u8.wrapping_add(r as u8);
+            let phys = r % window_rows;
+            let mut got_lk = vec![0u8; row_bytes];
+            let mut got_lv = vec![0u8; row_bytes];
+            l_buf
+                .read_at(&stream, phys * row_bytes, &mut got_lk)
+                .unwrap();
+            l_buf
+                .read_at(
+                    &stream,
+                    window_rows * row_bytes + phys * row_bytes,
+                    &mut got_lv,
+                )
+                .unwrap();
+            assert_eq!(got_lk, vec![tag ^ 0x11; row_bytes], "local K row {r}");
+            assert_eq!(got_lv, vec![tag ^ 0x22; row_bytes], "local V row {r}");
+        }
+        assert!(
+            store.telemetry.snapshot().restore_count_nvme >= 1,
+            "900 B RAM cap with 2 blocks/visit must spill block 0 to NVMe and restore it"
+        );
+
+        store.clear_all_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    #[test]
+    fn freelist_spill_shared_budget_reservations_cancel_fenced_reader_and_corruption_recovery() {
+        let dir = temp_nvme_dir("budget_fenced");
+        let stride = 1024usize;
+        // Total 8192 B shared: 4096 B Honeycomb (4 slots of 1024 B), 4096 B KV disk.
+        let budget = SharedDiskBudget::partition(8 * 1024, Some(4 * 1024), true);
+        let mut spill = FreelistSpillStore::open(&dir, stride, Some(4 * 1024)).unwrap();
+        spill.attach_shared_budget(Arc::clone(&budget));
+
+        let cid = |tag: u8| -> ChunkId {
+            let mut id = [0u8; 32];
+            id[0] = tag;
+            id
+        };
+        let payload = |tag: u8| -> Vec<u8> { vec![tag; stride] };
+
+        // 1. Injected write failure never leaks in-flight or committed credits.
+        spill.set_inject_write_failure(true);
+        assert!(spill.enqueue_spill(cid(1), payload(1)).is_err());
+        spill.set_inject_write_failure(false);
+        let s = budget.snapshot();
+        assert_eq!(s.honeycomb_in_flight_bytes, 0);
+        assert_eq!(s.honeycomb_used_bytes, 0);
+
+        // 2. Explicit cancellation of an uncommitted spill releases credits cleanly.
+        assert!(spill.enqueue_spill(cid(2), payload(2)).is_ok());
+        if spill.cancel_inflight(&cid(2)) {
+            let s2 = budget.snapshot();
+            assert_eq!(s2.honeycomb_in_flight_bytes, 0);
+            assert_eq!(s2.honeycomb_used_bytes, 0);
+        } else {
+            // Fast background writer already committed before cancel_inflight ran; remove cleans up.
+            assert!(spill.remove(&cid(2)));
+        }
+
+        // 3. Fill all 4 Honeycomb slots (4 * 1024 == 4096) and flush to committed state.
+        for i in 10u8..14u8 {
+            spill.enqueue_spill(cid(i), payload(i)).unwrap();
+        }
+        spill.flush();
+        let full = budget.snapshot();
+        assert_eq!(full.honeycomb_used_bytes, 4096);
+        assert_eq!(full.honeycomb_in_flight_bytes, 0);
+
+        // 4. Exhaustion refusal on 5th block while all slots are active/un-evicted.
+        assert!(matches!(
+            spill.enqueue_spill(cid(14), payload(14)),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // 5. Fence oldest LRU cid(10) and cid(11..14)? First fence ONLY oldest cid(10):
+        //    pop_lru_unpinned skips fenced cid(10) and evicts unfenced cid(11).
+        let fence10 = spill.acquire_reader_fences(&[cid(10)]);
+        assert_eq!(spill.active_reader_count(&cid(10)), 1);
+        assert_eq!(budget.snapshot().honeycomb_active_readers, 1);
+
+        // Attempting remove(cid(10)) while fenced must defer rather than dropping under reader.
+        assert!(!spill.remove(&cid(10)));
+        assert!(spill.contains(&cid(10)));
+
+        let victim = spill.pop_lru_unpinned(|_| false).expect("cid(11) unfenced");
+        assert_eq!(victim, cid(11));
+        assert!(spill.contains(&cid(10)));
+        // Evicting non-trailing cid(11) retains the slab's physical 4096 B footprint until truncated.
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 4096);
+        assert!(budget.snapshot().contention_events >= 1);
+
+        // 6. Enqueue cid(14) reusing evicted hole -> zero net physical growth, stays at 4096, and
+        //    verifies passive set_honeycomb_state cannot prematurely zero committed credits.
+        spill.enqueue_spill(cid(14), payload(14)).unwrap();
+        spill.flush();
+        budget.set_honeycomb_state(0, 0);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 4096);
+
+        // 7. Fence ALL remaining slots -> pop_lru_unpinned returns None (safe refusal).
+        let fence_rest = spill.acquire_reader_fences(&[cid(12), cid(13), cid(14)]);
+        assert_eq!(spill.pop_lru_unpinned(|_| false), None);
+        drop(fence_rest);
+        // Drop fence10 -> deferred remove(cid(10)) drains cleanly on next reclaim/flush (still
+        // non-trailing below slots 1..3 so physical slab remains 4096 B).
+        drop(fence10);
+        spill.flush();
+        assert!(!spill.contains(&cid(10)));
+        assert_eq!(budget.snapshot().honeycomb_active_readers, 0);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 4096);
+
+        // 8. Corrupt cid(12) on disk: read_verified detects SHA-256 mismatch and purges cid(12);
+        //    then removing trailing cid(13) truncates trailing free slots (2 and 3) to 2048 B.
+        assert!(spill.corrupt_slot_for_test(&cid(12)));
+        let err = spill.read_verified(&cid(12)).unwrap_err();
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(!spill.contains(&cid(12)));
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 4096);
+        assert!(spill.remove(&cid(13)));
+        assert_eq!(spill.physical_bytes(), 2048);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 2048);
+
+        // 9. Dropping FreelistSpillStore releases remaining committed credits cleanly.
+        drop(spill);
+        let closed = budget.snapshot();
+        assert_eq!(closed.honeycomb_used_bytes, 0);
+        assert_eq!(closed.honeycomb_in_flight_bytes, 0);
+        assert_eq!(closed.honeycomb_active_readers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_park_rollback_after_spill_releases_shared_disk_credits() {
+        let dir = temp_nvme_dir("rollback_shared");
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        let budget = SharedDiskBudget::partition((blk_bytes * 4) as u64, None, true);
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 64 * 1024 * 1024,
+            park_budget_bytes: (blk_bytes + 256) as u64,
+            nvme_dir: Some(dir.clone()),
+            nvme_max_bytes: Some(budget.honeycomb_quota_bytes()),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        store.attach_shared_disk_budget(Arc::clone(&budget));
+        let cancel = AtomicBool::new(false);
+
+        // Multi-block save spills block 0 to NVMe, then fails mid-save during block 1.
+        let k: Vec<u32> = (0..257).collect();
+        let err = store
+            .save_anchor_with_blocks(
+                &k,
+                AnchorKind::TurnPreThink,
+                &cancel,
+                |b, _| {
+                    if b == 0 {
+                        Ok(Some(vec![9u8; blk_bytes]))
+                    } else {
+                        Err(EngError::Checkpoint("injected mid-save failure".into()))
+                    }
+                },
+                || {
+                    Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![1; 64]],
+                        },
+                    )))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert_eq!(store.nvme_slot_count(), 0);
+        if let Some(nv) = store.nvme_mut() {
+            nv.flush();
+        }
+        let s = budget.snapshot();
+        assert_eq!(s.honeycomb_used_bytes, 0);
+        assert_eq!(s.honeycomb_in_flight_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conv_histories_codec_roundtrips_and_rejects_corruption() {
+        let mut q0 = std::collections::VecDeque::new();
+        q0.push_back(vec![1.25f32, -2.5f32, 3.75f32]);
+        q0.push_back(vec![0.0f32, 4.5f32, -0.125f32]);
+        let q_empty: std::collections::VecDeque<Vec<f32>> = std::collections::VecDeque::new();
+        let mut q1 = std::collections::VecDeque::new();
+        q1.push_back(vec![9.0f32, 8.0f32]);
+        let visits = [[&q0, &q_empty, &q1, &q0], [&q_empty, &q1, &q0, &q_empty]];
+        let encoded = encode_conv_histories(&visits).unwrap();
+        let decoded = decode_conv_histories(&encoded, 2).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0][0], q0);
+        assert_eq!(decoded[0][1], q_empty);
+        assert_eq!(decoded[0][2], q1);
+        assert_eq!(decoded[1][1], q1);
+        assert!(decode_conv_histories(&encoded, 1).is_err());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(decode_conv_histories(&bad_magic, 2).is_err());
+        assert!(decode_conv_histories(&encoded[..encoded.len() - 1], 2).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_conv_histories(&trailing, 2).is_err());
+
+        // Explicit MLA single-plane visit representation stays distinct from two-plane Global.
+        let (ns, ident) = test_ns_and_ident();
+        let mla_store = SessionParkStore::new_host_with_planes(
+            SessionParkConfig::default(),
+            ns,
+            ident,
+            2,
+            0,
+            1,
+            576,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            mla_store
+                .visit_meta
+                .iter()
+                .all(|m| m.kind == AttentionVisitKind::MlaLatent)
+        );
+    }
+
+    #[test]
+    fn freelist_spill_dead_process_orphan_sweep_preserves_live_sibling_and_budget() {
+        let dir = temp_nvme_dir("dead_proc_sweep");
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        let orphan_path = dir.join("fifi-session-park-999999-1.slab");
+        std::fs::write(&orphan_path, b"stale-dead-process-slab").unwrap();
+        assert!(orphan_path.exists());
+
+        let live_budget = SharedDiskBudget::partition(4 * 1024, Some(4 * 1024), true);
+        let mut live_a = FreelistSpillStore::open(&dir, 1024, Some(4 * 1024)).unwrap();
+        // Opening live_a under flock directory sweep must remove unlocked dead-process orphan.
+        assert!(!orphan_path.exists());
+        live_a.attach_shared_budget(Arc::clone(&live_budget));
+        live_a.enqueue_spill(cid(1), vec![0xAAu8; 512]).unwrap();
+        live_a.flush();
+
+        // Opening sibling process-style store in the same directory must preserve live_a's locked slab
+        // while tracking its own independent SharedDiskBudget / slab cleanly.
+        let sibling_budget = SharedDiskBudget::partition(4 * 1024, Some(4 * 1024), true);
+        let mut live_b = FreelistSpillStore::open(&dir, 1024, Some(4 * 1024)).unwrap();
+        live_b.attach_shared_budget(Arc::clone(&sibling_budget));
+        live_b.enqueue_spill(cid(2), vec![0xBBu8; 512]).unwrap();
+        live_b.flush();
+
+        assert_eq!(
+            live_a.read_verified(&cid(1)).unwrap().unwrap(),
+            vec![0xAAu8; 512]
+        );
+        assert_eq!(
+            live_b.read_verified(&cid(2)).unwrap().unwrap(),
+            vec![0xBBu8; 512]
+        );
+        assert!(live_b.read_verified(&cid(1)).unwrap().is_none());
+        assert_eq!(live_budget.snapshot().honeycomb_used_bytes, 1024);
+        assert_eq!(sibling_budget.snapshot().honeycomb_used_bytes, 1024);
+
+        drop(live_a);
+        drop(live_b);
+        assert_eq!(live_budget.snapshot().honeycomb_used_bytes, 0);
+        assert_eq!(sibling_budget.snapshot().honeycomb_used_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_device_namespace_binds_adapter_digest_length_prefixes_and_filters_preflight_tenant() {
+        let tid_a = TokenizerIdentity {
+            tokenizer_json: [0x11; 32],
+            tokenizer_config_json: [0x22; 32],
+            chat_template_jinja: [0x33; 32],
+            generation_config_json: [0x44; 32],
+        };
+        let tid_diff_adapter = TokenizerIdentity {
+            chat_template_jinja: [0x99; 32],
+            ..tid_a
+        };
+        let tid_swapped = TokenizerIdentity {
+            tokenizer_json: [0x33; 32],
+            tokenizer_config_json: [0x44; 32],
+            chat_template_jinja: [0x11; 32],
+            generation_config_json: [0x22; 32],
+        };
+        let visit_meta = vec![AttentionVisitMeta {
+            kind: AttentionVisitKind::LocalWindow { window_rows: 16 },
+            row_bytes: 128,
+        }];
+        let (ns_a, ident_a, spec_a) = namespace_for_mixed_device(
+            "ab",
+            "deadbeef",
+            &tid_a,
+            "c",
+            &visit_meta,
+            RecurrentKind::ConvOnly,
+            "f16",
+            4,
+            7,
+        );
+        let (ns_diff_adapter, ident_diff_adapter, _) = namespace_for_mixed_device(
+            "ab",
+            "deadbeef",
+            &tid_diff_adapter,
+            "c",
+            &visit_meta,
+            RecurrentKind::ConvOnly,
+            "f16",
+            4,
+            7,
+        );
+        let (_ns_swapped, ident_swapped, _) = namespace_for_mixed_device(
+            "ab",
+            "deadbeef",
+            &tid_swapped,
+            "c",
+            &visit_meta,
+            RecurrentKind::ConvOnly,
+            "f16",
+            4,
+            7,
+        );
+        let (ns_split_collision, ident_split_collision, _) = namespace_for_mixed_device(
+            "a",
+            "deadbeef",
+            &tid_a,
+            "bc",
+            &visit_meta,
+            RecurrentKind::ConvOnly,
+            "f16",
+            4,
+            7,
+        );
+        assert_ne!(ns_a, ns_diff_adapter);
+        assert_ne!(ident_a.template, ident_diff_adapter.template);
+        assert_ne!(ident_a.template, ident_swapped.template);
+        assert_ne!(ns_a, ns_split_collision);
+        assert_ne!(ident_a.cache_config, ident_split_collision.cache_config);
+
+        let mut cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            block_tokens: 4,
+            gdn_budget_bytes: 4096,
+            park_budget_bytes: 4096,
+            ..SessionParkConfig::default()
+        };
+        cfg.nvme_dir = None;
+        let mut store = SessionParkStore::new_host_mixed(
+            cfg,
+            ns_a,
+            ident_a,
+            visit_meta,
+            0,
+            RecurrentKind::ConvOnly,
+            1,
+            32,
+            false,
+            false,
+            64,
+        )
+        .expect("mixed host store")
+        .with_namespace_spec(spec_a);
+        let cancel = AtomicBool::new(false);
+        let key = [10u32, 20, 30];
+        let prompt = [10u32, 20, 30, 40];
+
+        store.set_tenant_scope(Some("tenant-a"));
+        assert!(
+            store
+                .save_mixed_anchor_with_blocks(
+                    &key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(None),
+                    || Ok(Some((
+                        Vec::new(),
+                        vec![vec![0xAB; 256]],
+                        GdnSnapshot {
+                            buffers: vec![vec![0xCD; 64]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(store.longest_mixed_anchor_len(&prompt, 8), Some(3));
+        store.set_tenant_scope(Some("tenant-b"));
+        assert_eq!(store.longest_mixed_anchor_len(&prompt, 8), None);
+        store.set_tenant_scope(None);
+        assert_eq!(store.longest_mixed_anchor_len(&prompt, 8), None);
+        store.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(store.longest_mixed_anchor_len(&prompt, 8), Some(3));
+    }
+
+    #[test]
+    fn freelist_spill_fenced_replacement_retains_credit_and_reports_physical_slab_bytes() {
+        let dir = temp_nvme_dir("fenced_replace_phys");
+        let stride = 1024usize;
+        // Quota 4096 B holds 4 Honeycomb slots.
+        let budget = SharedDiskBudget::partition(4 * 1024, Some(4 * 1024), true);
+        let mut spill = FreelistSpillStore::open(&dir, stride, Some(4 * 1024)).unwrap();
+        spill.attach_shared_budget(Arc::clone(&budget));
+        let tel = SessionParkTelemetry::default();
+        tel.attach_shared_disk_budget(Arc::clone(&budget));
+
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        spill.enqueue_spill(cid(1), vec![0x11; 512]).unwrap();
+        spill.enqueue_spill(cid(2), vec![0x22; 512]).unwrap();
+        spill.flush();
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 2048);
+        assert_eq!(spill.physical_bytes(), 2048);
+
+        // Acquire active reader fence on cid(1) (slot 0), then replace cid(1) via enqueue_spill
+        // with a different length (`640 != 512`) so the same-length fast path is NOT taken.
+        let fence = spill.acquire_reader_fences(&[cid(1)]);
+        spill.enqueue_spill(cid(1), vec![0x33; 640]).unwrap();
+        spill.flush();
+        // Old slot 0 is fenced, new slot 2 is live + cid(2) slot 1 is live => 3 * 1024 retained!
+        assert_eq!(
+            budget.snapshot().honeycomb_used_bytes,
+            3072,
+            "replacing a fenced spill chunk must retain old slot's committed budget until fence drops"
+        );
+        drop(fence);
+        spill.reclaim_deferred_state();
+        // Slot 0 became a non-trailing hole while slot 1 (`cid(2)`) and slot 2 (`cid(1)`) stay live:
+        // `.slab` keeps `high_water = 3` (3072 B), so `SharedDiskBudget` retains 3072 B until trailing
+        // truncation, preventing another tier from overcommitting the disk quota.
+        assert_eq!(spill.physical_bytes(), 3072);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 3072);
+        tel.set_storage_gauges(
+            0,
+            spill.written_entries,
+            spill.written_bytes,
+            spill.physical_bytes(),
+            spill.evicted_entries,
+        );
+        let snap = tel.snapshot();
+        assert_eq!(snap.shared_disk.honeycomb_used_bytes, 3072);
+        assert_eq!(snap.nvme_physical_bytes, 3072);
+
+        // Removing cid(1) while fenced queues `deferred_chunk_removals` so a subsequent same-length
+        // `enqueue_spill(cid(1), 640 B)` MUST bypass the existing-length hit shortcut, write the
+        // fresh payload into hole slot 0, and once the fence drops reclaim trailing slot 2 cleanly!
+        let fence2 = spill.acquire_reader_fences(&[cid(1)]);
+        assert!(!spill.remove(&cid(1)));
+        spill.enqueue_spill(cid(1), vec![0x44; 640]).unwrap();
+        spill.flush();
+        drop(fence2);
+        spill.reclaim_deferred_state();
+        let (batch, _) = spill.read_verified_batch(&[(0, cid(1))]).unwrap();
+        assert_eq!(batch[0].1, vec![0x44; 640]);
+        assert_eq!(spill.physical_bytes(), 2048);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 2048);
+        #[cfg(unix)]
+        {
+            let slab_len = std::fs::metadata(&spill.path).unwrap().len();
+            assert_eq!(slab_len, 2048);
+        }
+
+        // Removing trailing cid(2) (slot 1) truncates to 1024 B; removing cid(1) (slot 0) truncates to 0 B.
+        assert!(spill.remove(&cid(2)));
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 1024);
+        assert_eq!(spill.physical_bytes(), 1024);
+        assert!(spill.remove(&cid(1)));
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
+        assert_eq!(spill.physical_bytes(), 0);
+        drop(spill);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Cross-tier admission test with a non-trailing hole on a shared 4096 B pool:
+        // Honeycomb writes 3 slots (3072 B), removes non-trailing slot 0 (3072 B stays allocated in `.slab`).
+        // KvDisk cannot reserve 2048 B (`3072 + 2048 > 4096`), can reserve 1024 B, and can reserve
+        // 2048 B once trailing slots truncate `.slab` back down.
+        let dir2 = temp_nvme_dir("cross_tier_hole");
+        let cross_budget = SharedDiskBudget::shared_for_test(4 * 1024);
+        let mut cross_spill = FreelistSpillStore::open(&dir2, stride, Some(4 * 1024)).unwrap();
+        cross_spill.attach_shared_budget(Arc::clone(&cross_budget));
+        cross_spill.enqueue_spill(cid(10), vec![0x10; 512]).unwrap();
+        cross_spill.enqueue_spill(cid(11), vec![0x11; 512]).unwrap();
+        cross_spill.enqueue_spill(cid(12), vec![0x12; 512]).unwrap();
+        cross_spill.flush();
+        assert!(cross_spill.remove(&cid(10))); // non-trailing slot 0 hole
+        assert_eq!(cross_spill.physical_bytes(), 3072);
+        assert_eq!(cross_budget.snapshot().honeycomb_used_bytes, 3072);
+        assert!(
+            matches!(
+                cross_budget.try_reserve_write(SharedDiskTier::KvDisk, 2048),
+                Err(
+                    crate::family::kv_disk::DiskReservationErr::InsufficientHeadroom {
+                        requested_bytes: 2048,
+                        available_bytes: 1024,
+                    }
+                )
+            ),
+            "KvDisk must see retained physical slab hole and reject overcommit"
+        );
+        let kv_ok = cross_budget
+            .try_reserve_write(SharedDiskTier::KvDisk, 1024)
+            .expect("1024 fits remaining 4096 - 3072");
+        drop(kv_ok);
+        assert!(cross_spill.remove(&cid(12))); // trailing slot 2 truncated -> 2048 B
+        assert_eq!(cross_spill.physical_bytes(), 2048);
+        assert_eq!(cross_budget.snapshot().honeycomb_used_bytes, 2048);
+        let kv_after_trunc = cross_budget
+            .try_reserve_write(SharedDiskTier::KvDisk, 2048)
+            .expect("2048 fits after trailing truncation");
+        drop(kv_after_trunc);
+        drop(cross_spill);
+        assert_eq!(cross_budget.snapshot().honeycomb_used_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn heterogeneous_mixed_visit_sizing_and_park_template_identity() {
+        // 1. Order-independent spill stride and exact heterogeneous per-visit accounting.
+        let mla_small = AttentionVisitMeta {
+            kind: AttentionVisitKind::MlaLatent,
+            row_bytes: 128,
+        };
+        let global_wide = AttentionVisitMeta {
+            kind: AttentionVisitKind::Global,
+            row_bytes: 256,
+        };
+        let block_tokens = 4usize;
+        assert_eq!(mla_small.block_bytes(block_tokens).unwrap(), 512);
+        assert_eq!(global_wide.block_bytes(block_tokens).unwrap(), 2048);
+
+        let compute_stride = |visits: &[AttentionVisitMeta]| -> usize {
+            visits
+                .iter()
+                .map(|v| v.block_bytes(block_tokens).unwrap())
+                .max()
+                .unwrap_or(0)
+        };
+        let order_a = vec![mla_small, global_wide];
+        let order_b = vec![global_wide, mla_small];
+        assert_eq!(compute_stride(&order_a), 2048);
+        assert_eq!(compute_stride(&order_b), 2048);
+
+        let (ns, ident) = test_ns_and_ident();
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            block_tokens,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let store_a = SessionParkStore::new_host_mixed(
+            cfg.clone(),
+            ns,
+            ident.clone(),
+            order_a,
+            0,
+            RecurrentKind::ConvOnly,
+            1,
+            128,
+            false,
+            false,
+            2048,
+        )
+        .unwrap();
+        let store_b = SessionParkStore::new_host_mixed(
+            cfg,
+            ns,
+            ident,
+            order_b,
+            0,
+            RecurrentKind::ConvOnly,
+            1,
+            128,
+            false,
+            false,
+            2048,
+        )
+        .unwrap();
+        // Order a: slot 0 = 512, slot 1 = 2048; order b: slot 0 = 2048, slot 1 = 512.
+        assert_eq!(store_a.chunk_bytes_at(0) + store_a.chunk_bytes_at(1), 2560);
+        assert_eq!(store_b.chunk_bytes_at(0) + store_b.chunk_bytes_at(1), 2560);
+        assert_eq!(store_a.chunk_bytes_at(0), 512);
+        assert_eq!(store_a.chunk_bytes_at(1), 2048);
+        assert_eq!(store_b.chunk_bytes_at(0), 2048);
+        assert_eq!(store_b.chunk_bytes_at(1), 512);
+
+        // 2. Step-state and LoopStep ParkIdentity::template bind both tokenizer and adapter digests.
+        #[cfg(feature = "native-cuda")]
+        {
+            let tok_a = [0x11; 32];
+            let tok_b = [0x22; 32];
+            let adp_a = [0x33; 32];
+            let adp_b = [0x44; 32];
+            let spec_a = StepPlanSpec {
+                family: "test-family",
+                delta_slots: 0,
+                ring_floats: 0,
+                record_floats: 0,
+                attend_slots: 1,
+                heads_q: 4,
+                heads_kv: 2,
+                head_dim: 64,
+                q8_default_on: false,
+                kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
+                indexer: None,
+                rope_params: (64, [0; 4], 10_000.0, 1.0, 0),
+                model_digest: [0x01; 32],
+                tokenizer_digest: tok_a,
+                adapter_digest: adp_a,
+                rope_digest: [0x02; 32],
+                tenant_scope: [0; 32],
+            };
+            let spec_diff_adp = StepPlanSpec {
+                adapter_digest: adp_b,
+                ..spec_a.clone()
+            };
+            let spec_diff_tok = StepPlanSpec {
+                tokenizer_digest: tok_b,
+                ..spec_a.clone()
+            };
+            let (_, _, id_a) = namespace_for_loop_step(&spec_a, true, 128);
+            let (_, _, id_adp) = namespace_for_loop_step(&spec_diff_adp, true, 128);
+            let (_, _, id_tok) = namespace_for_loop_step(&spec_diff_tok, true, 128);
+            assert_ne!(id_a.template, id_adp.template);
+            assert_ne!(id_a.template, id_tok.template);
+        }
+    }
+
+    #[test]
+    fn honeycomb_env_combined_switch_rollback_and_anchors_only_semantics() {
+        let parse = |default_mode: SessionParkMode, park: Option<&str>, anchors: Option<&str>| {
+            SessionParkConfig::from_raw_with_options(
+                (default_mode, default_mode == SessionParkMode::Auto),
+                park,
+                anchors,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        // Default-off + unset or 0 disables everything.
+        let c_default_off = parse(SessionParkMode::Off, None, None);
+        assert!(!c_default_off.any_armed());
+
+        let c_full_rollback_off_unset = parse(SessionParkMode::Auto, Some("off"), None);
+        assert!(!c_full_rollback_off_unset.session_park);
+        assert!(!c_full_rollback_off_unset.semantic_anchors);
+        assert!(!c_full_rollback_off_unset.any_armed());
+
+        let c_full_rollback_off_zero = parse(SessionParkMode::Auto, Some("off"), Some("0"));
+        assert!(!c_full_rollback_off_zero.session_park);
+        assert!(!c_full_rollback_off_zero.semantic_anchors);
+        assert!(!c_full_rollback_off_zero.any_armed());
+
+        // Intentional anchors-only mode: KV session parking off, semantic anchors explicitly 1.
+        let c_anchors_only = parse(SessionParkMode::Auto, Some("off"), Some("1"));
+        assert!(!c_anchors_only.session_park);
+        assert!(c_anchors_only.semantic_anchors);
+        assert!(c_anchors_only.any_armed());
+
+        // Parking only: session_park auto, semantic anchors explicitly rolled back to 0.
+        let c_park_only = parse(SessionParkMode::Off, Some("auto"), Some("0"));
+        assert!(c_park_only.session_park);
+        assert!(!c_park_only.semantic_anchors);
+        assert!(c_park_only.any_armed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freelist_spill_worker_cancel_partial_write_and_truncate_unlink_failures_retain_budget() {
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        let stride = 1024usize;
+
+        // 1. Mid-write worker cancel race + partial write error retain in-flight/committed credit
+        //    until worker exits write_exact_at and physical truncation succeeds.
+        let dir1 = temp_nvme_dir("midwrite_cancel_race");
+        let budget1 = SharedDiskBudget::shared_for_test(stride as u64);
+        let mut spill1 = FreelistSpillStore::open(&dir1, stride, Some(stride as u64)).unwrap();
+        spill1.attach_shared_budget(Arc::clone(&budget1));
+
+        let hook = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        spill1.set_write_pause_hook(Some(Arc::clone(&hook)));
+        spill1.set_inject_partial_write_error(true);
+        spill1.enqueue_spill(cid(1), vec![0xAB; 512]).unwrap();
+
+        {
+            let (lock, cvar) = &*hook;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cvar.wait(st).unwrap();
+            }
+        }
+        // Worker is paused mid-write outside shared lock: calling remove(cid(1)) must NOT drop
+        // its reservation prematurely, and a sibling KvDisk write must still be refused!
+        assert!(spill1.remove(&cid(1)));
+        let mid_snap = budget1.snapshot();
+        assert_eq!(
+            mid_snap.honeycomb_in_flight_bytes + mid_snap.honeycomb_used_bytes,
+            stride as u64,
+            "mid-write removal must retain budget until worker stops writing: {mid_snap:?}"
+        );
+        assert!(
+            matches!(
+                budget1.try_reserve_write(SharedDiskTier::KvDisk, stride as u64),
+                Err(crate::family::kv_disk::DiskReservationErr::InsufficientHeadroom { .. })
+            ),
+            "another tier must not consume mid-write slot while worker still writes"
+        );
+
+        // Allow worker to perform partial write + finish, then flush/reclaim -> now truncates to 0!
+        {
+            let (lock, cvar) = &*hook;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        spill1.set_write_pause_hook(None);
+        spill1.flush();
+        let reclaimed_snap = budget1.snapshot();
+        assert_eq!(reclaimed_snap.honeycomb_in_flight_bytes, 0);
+        assert_eq!(reclaimed_snap.honeycomb_used_bytes, 0);
+
+        // Partial write error without concurrent remove must ALSO reclaim once flush drains it.
+        spill1.enqueue_spill(cid(2), vec![0xCD; 512]).unwrap();
+        spill1.flush();
+        let after_partial_fail = budget1.snapshot();
+        assert_eq!(after_partial_fail.honeycomb_in_flight_bytes, 0);
+        assert_eq!(after_partial_fail.honeycomb_used_bytes, 0);
+        drop(spill1);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. Truncation failure retains physical charge & blocks cross-tier overcommit until recovery.
+        let dir2 = temp_nvme_dir("trunc_unlink_fail");
+        let budget2 = SharedDiskBudget::shared_for_test(2048);
+        let mut spill2 = FreelistSpillStore::open(&dir2, stride, Some(2048)).unwrap();
+        spill2.attach_shared_budget(Arc::clone(&budget2));
+        spill2.enqueue_spill(cid(3), vec![0x11; 512]).unwrap();
+        spill2.flush();
+        assert_eq!(budget2.snapshot().honeycomb_used_bytes, 1024);
+
+        spill2.set_inject_truncate_failure(true);
+        assert!(spill2.remove(&cid(3)));
+        assert_eq!(spill2.physical_bytes(), 1024);
+        assert_eq!(budget2.snapshot().honeycomb_used_bytes, 1024);
+        assert!(matches!(
+            budget2.try_reserve_write(SharedDiskTier::KvDisk, 2048),
+            Err(crate::family::kv_disk::DiskReservationErr::InsufficientHeadroom { .. })
+        ));
+
+        spill2.set_inject_truncate_failure(false);
+        spill2.reclaim_deferred_state();
+        assert_eq!(spill2.physical_bytes(), 0);
+        assert_eq!(budget2.snapshot().honeycomb_used_bytes, 0);
+
+        // 3. Unlink failure on Drop retains slab file credit on budget until file actually unlinks.
+        spill2.enqueue_spill(cid(4), vec![0x22; 512]).unwrap();
+        spill2.flush();
+        spill2.set_inject_unlink_failure(true);
+        let slab_path = spill2.path().to_path_buf();
+        drop(spill2);
+        assert!(slab_path.exists());
+        assert_eq!(
+            budget2.snapshot().honeycomb_used_bytes,
+            1024,
+            "failed Drop unlink must retain slab charge until file disappears"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn estimate_restore_bytes_matches_legacy_f16_q8_and_single_plane_mla_without_double_count() {
+        let (ns, ident) = test_ns_and_ident();
+        let cancel = AtomicBool::new(false);
+        for (q8_kv, single_plane, heads_kv, head_dim) in [
+            (false, false, 2usize, 32usize),
+            (true, false, 2usize, 64usize),
+            (false, true, 1usize, 576usize),
+        ] {
+            let mut store = SessionParkStore::new_host_with_planes(
+                SessionParkConfig {
+                    session_park: true,
+                    semantic_anchors: true,
+                    block_tokens: 128,
+                    nvme_dir: None,
+                    ..SessionParkConfig::default()
+                },
+                ns,
+                ident.clone(),
+                2,
+                0,
+                heads_kv,
+                head_dim,
+                q8_kv,
+                single_plane,
+            )
+            .unwrap();
+            let blk = store.full_block_bytes();
+            let key: Vec<u32> = (1..=129).collect();
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &key,
+                        AnchorKind::PostDecode,
+                        &cancel,
+                        |_, _| Ok(Some(vec![0x55; blk])),
+                        || Ok(Some((
+                            vec![],
+                            GdnSnapshot {
+                                buffers: Vec::new()
+                            }
+                        ))),
+                    )
+                    .unwrap()
+            );
+            let anchor = &store.anchors[0];
+            assert_eq!(anchor.block_chunks.len(), 2);
+            let expected = (anchor.block_chunks.len() as u64) * (blk as u64);
+            assert_eq!(
+                store.estimate_restore_bytes(anchor),
+                expected,
+                "legacy q8={q8_kv} single_plane={single_plane} must not double-count two-plane blocks"
+            );
+        }
     }
 }

@@ -1026,7 +1026,10 @@ fn an_object_a_save_in_flight_installed_survives_the_eviction_of_the_entry_that_
     {
         let mut state = cache.shared.lock();
         let quota = state.quota;
-        assert!(cache.shared.evict_for(&mut state, quota));
+        // Leave room for the 4096-byte pinned object whose retained size remains accounted in
+        // `state.used()` while still forcing eviction of the entry and its 1 MiB unpinned object.
+        assert!(cache.shared.evict_for(&mut state, quota - 4096));
+        assert_eq!(state.used(), 4096);
     }
     assert_eq!(cache.entry_count(), 0, "the entry is evicted");
     let (objects, _) = cache.shared.root.list_objects().unwrap();
@@ -1877,4 +1880,857 @@ fn stock_recurrence_keeps_the_namespace_while_depth_or_adapter_changes_it() {
     let mut trained_load = base.clone();
     trained_load.recurrence = trained;
     assert_ne!(trained_load.namespace(), looped.namespace());
+}
+
+#[test]
+fn shared_disk_budget_atomic_admission_committed_protection_and_raii_cancellation() {
+    let budget = SharedDiskBudget::partition(10 * 1024, Some(4 * 1024), true);
+    assert_eq!(budget.kv_disk_quota_bytes(), 6 * 1024);
+    assert_eq!(budget.honeycomb_quota_bytes(), 4 * 1024);
+
+    // Oversized single request fails immediately with ExceedsQuota.
+    assert!(matches!(
+        budget.try_reserve_write(SharedDiskTier::Honeycomb, 5 * 1024),
+        Err(DiskReservationErr::ExceedsQuota {
+            requested_bytes: 5120,
+            quota_bytes: 4096
+        })
+    ));
+
+    // Concurrent atomic admission across 8 threads vying for 4x 1024 B slots in Honeycomb:
+    // exactly 4 succeed, 4 fail with InsufficientHeadroom, and in_flight never exceeds 4096 B.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let held_guards: Vec<_> = std::thread::scope(|s| {
+        (0..8)
+            .map(|_| {
+                let b = Arc::clone(&budget);
+                let bar = Arc::clone(&barrier);
+                s.spawn(move || {
+                    bar.wait();
+                    b.try_reserve_write(SharedDiskTier::Honeycomb, 1024)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    let mut granted = Vec::new();
+    let mut denied = 0usize;
+    for res in held_guards {
+        match res {
+            Ok(g) => granted.push(g),
+            Err(DiskReservationErr::InsufficientHeadroom { .. }) => denied += 1,
+            Err(other) => panic!("unexpected err: {other:?}"),
+        }
+    }
+    assert_eq!(granted.len(), 4);
+    assert_eq!(denied, 4);
+    let snap = budget.snapshot();
+    assert_eq!(snap.honeycomb_in_flight_bytes, 4096);
+    assert_eq!(snap.honeycomb_used_bytes, 0);
+
+    // Commit 2 reservations (2048 B) and cancel/drop the other 2 -> zero credit leak.
+    granted.pop().unwrap().commit(1024);
+    granted.pop().unwrap().commit(1024);
+    granted.pop().unwrap().cancel();
+    drop(granted.pop().unwrap());
+    let snap = budget.snapshot();
+    assert_eq!(snap.honeycomb_used_bytes, 2048);
+    assert_eq!(snap.honeycomb_in_flight_bytes, 0);
+
+    // Passive telemetry sync cannot prematurely reclaim active committed reservations.
+    budget.set_honeycomb_state(0, 0);
+    let snap = budget.snapshot();
+    assert_eq!(snap.honeycomb_used_bytes, 2048);
+
+    // Reserve again using recovered headroom; ensure rollback via drop restores headroom.
+    let transient = budget
+        .try_reserve_write(SharedDiskTier::Honeycomb, 2048)
+        .expect("cancelled credits must be immediately reusable");
+    assert_eq!(budget.snapshot().honeycomb_in_flight_bytes, 2048);
+    drop(transient);
+    assert_eq!(budget.snapshot().honeycomb_in_flight_bytes, 0);
+
+    // Explicit release frees committed credits cleanly.
+    budget.release_committed(SharedDiskTier::Honeycomb, 2048);
+    let snap = budget.snapshot();
+    assert_eq!(snap.honeycomb_used_bytes, 0);
+    assert_eq!(snap.honeycomb_in_flight_bytes, 0);
+}
+
+#[test]
+fn shared_disk_budget_fenced_reader_protects_kv_entry_from_eviction_and_aborts_release_credits() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = HEALTHY_TEST_PROBE_RATE_BPS;
+    with_test_probe_rate(probe, || {
+        // Quota holds 2 entries comfortably (each ~64 KiB with manifest), forces eviction on 3rd.
+        let parts_a = objects(1);
+        let parts_b = objects(2);
+        let parts_c = objects(3);
+        let quota_one_and_half = 155_000u64;
+        let budget = SharedDiskBudget::shared_for_test(quota_one_and_half);
+
+        let (mut cache, _) =
+            KvDisk::open(&dir.path().join("kv"), quota_one_and_half, &load("w1")).unwrap();
+        cache.attach_shared_budget(Arc::clone(&budget));
+
+        let k_a = tokens(1_500, 1);
+        let k_b = tokens(1_500, 2);
+        let k_c = tokens(1_500, 3);
+
+        // Aborted write must reserve in-flight credits and release them cleanly with zero leak.
+        {
+            let abort_spec = WriteSpec {
+                tokens: tokens(1_500, 99),
+                capture: Capture::Tip,
+                object_bytes: parts_a.iter().map(|p| p.len() as u64).collect(),
+                object_roles: roles_of(parts_a.len()),
+                reused_objects: Vec::new(),
+            };
+            let abort_job = cache.begin_write(abort_spec).unwrap();
+            assert!(
+                budget.snapshot().kv_disk_in_flight_bytes > 0,
+                "active KV disk write must reserve in-flight credits in SharedDiskBudget"
+            );
+            cache.abort(&abort_job);
+            assert!(cache.wait_idle(Duration::from_secs(30)));
+            let snap = budget.snapshot();
+            assert_eq!(snap.kv_disk_in_flight_bytes, 0);
+            assert_eq!(snap.kv_disk_used_bytes, 0);
+        }
+
+        // Write entry A then B (making A oldest LRU).
+        store(&mut cache, &k_a, Capture::Tip, &parts_a).unwrap();
+        let cand_a = cache.lookup(&extended(&k_a, 1)).unwrap();
+        store(&mut cache, &k_b, Capture::Tip, &parts_b).unwrap();
+
+        // Acquire two overlapping reader fences on oldest entry A; B is unfenced.
+        let f1 = budget.acquire_reader_fence(SharedDiskResource::KvObject(cand_a.sha.0));
+        let f2 = budget.acquire_reader_fence(SharedDiskResource::KvObject(cand_a.sha.0));
+        assert_eq!(budget.snapshot().kv_disk_active_readers, 2);
+
+        // Storing C forces eviction; LRU A is reader-fenced, so B must be evicted instead!
+        store(&mut cache, &k_c, Capture::Tip, &parts_c).unwrap();
+        assert!(
+            cache.lookup(&extended(&k_a, 1)).is_some(),
+            "active reader fence must protect oldest entry A from eviction"
+        );
+        assert!(
+            cache.lookup(&extended(&k_b, 1)).is_none(),
+            "unfenced entry B must be evicted instead of fenced entry A"
+        );
+        assert!(budget.snapshot().contention_events >= 1);
+
+        // Dropping only f1 leaves A still fenced; dropping f2 releases A completely.
+        drop(f1);
+        assert_eq!(budget.snapshot().kv_disk_active_readers, 1);
+        assert!(budget.is_reader_fenced(&SharedDiskResource::KvObject(cand_a.sha.0)));
+        drop(f2);
+        assert_eq!(budget.snapshot().kv_disk_active_readers, 0);
+        assert!(!budget.is_reader_fenced(&SharedDiskResource::KvObject(cand_a.sha.0)));
+
+        // Closing KvDisk must preserve persistent committed on-disk credits (blocking overcommit
+        // from competing Honeycomb writes), and reopening the same root must be idempotent without
+        // double-counting.
+        let root_dir = dir.path().join("kv");
+        let retained_used = budget.snapshot().kv_disk_used_bytes;
+        assert!(retained_used > 0);
+        drop(cache);
+        let closed_snap = budget.snapshot();
+        assert_eq!(closed_snap.kv_disk_used_bytes, retained_used);
+        assert_eq!(closed_snap.kv_disk_in_flight_bytes, 0);
+        let req = quota_one_and_half.saturating_sub(retained_used) + 1;
+        assert!(matches!(
+            budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
+            Err(DiskReservationErr::InsufficientHeadroom { .. })
+        ));
+        let (mut reopened, _) = KvDisk::open(&root_dir, quota_one_and_half, &load("w1")).unwrap();
+        let root_key = reopened.shared.lock().root_key;
+        reopened.attach_shared_budget(Arc::clone(&budget));
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, retained_used);
+        drop(reopened);
+        assert_eq!(budget.detach_persistent_kv_root(root_key), retained_used);
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, 0);
+        assert!(
+            budget
+                .try_reserve_write(SharedDiskTier::Honeycomb, req)
+                .is_ok()
+        );
+    });
+}
+
+#[test]
+fn shared_disk_budget_cross_tenant_isolation_and_deferred_corrupt_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let quota = 200_000u64;
+        let budget = SharedDiskBudget::partition(quota, Some(0), true);
+        let root_dir = dir.path().join("kv-tenant");
+        let (mut cache, _) = KvDisk::open(&root_dir, quota, &load("shared-model")).unwrap();
+        cache.attach_shared_budget(Arc::clone(&budget));
+
+        let parts_a = objects(1);
+        let parts_b = objects(2);
+        let shared_tokens = tokens(2_100, 7);
+
+        let write_for = |cache: &mut KvDisk, tenant: &str, parts: &[Vec<u8>]| {
+            let job = cache
+                .begin_write_for_tenant(
+                    WriteSpec {
+                        tokens: shared_tokens.clone(),
+                        capture: Capture::Tip,
+                        object_bytes: shape(parts),
+                        object_roles: roles_of(parts.len()),
+                        reused_objects: Vec::new(),
+                    },
+                    Some(tenant),
+                )
+                .unwrap();
+            let flat: Vec<u8> = parts.concat();
+            for chunk in flat.chunks(7_001) {
+                let mut chunk = chunk.to_vec();
+                loop {
+                    match cache.push(&job, chunk) {
+                        Push::Sent => break,
+                        Push::Full(back) => {
+                            chunk = back;
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Push::Dead => panic!("the writer stopped"),
+                    }
+                }
+            }
+            assert!(cache.wait_idle(Duration::from_secs(30)));
+        };
+
+        // Tenant A stores key under scope "tenant:alpha".
+        write_for(&mut cache, "tenant:alpha", &parts_a);
+
+        // Tenant B cannot see tenant A's entry, even on identical tokens.
+        assert!(
+            cache
+                .lookup_in_scope(&extended(&shared_tokens, 1), Some("tenant:beta"))
+                .is_none(),
+            "tenant:beta must be isolated from tenant:alpha entries"
+        );
+        let cand_a = cache
+            .lookup_in_scope(&extended(&shared_tokens, 1), Some("tenant:alpha"))
+            .expect("tenant:alpha must find its own entry");
+
+        // Store distinct entry for tenant B on the SAME SharedDiskBudget.
+        write_for(&mut cache, "tenant:beta", &parts_b);
+        let used_both = budget.snapshot().kv_disk_used_bytes;
+        assert!(used_both > 64 * 1024);
+
+        // Concurrent reader fencing across corruption detection:
+        // Hold a reader fence on tenant A while corrupting its object on disk.
+        let fence_other = budget.acquire_reader_fence(SharedDiskResource::KvObject(cand_a.sha.0));
+        let obj_id = cache
+            .shared
+            .lock()
+            .records
+            .iter()
+            .find(|r| r.sha == cand_a.sha)
+            .expect("cand_a record")
+            .objects[0]
+            .0;
+        let obj_path = cache.shared.root.object_path(&obj_id);
+        let mut data = std::fs::read(&obj_path).unwrap();
+        data[0] ^= 0xFF;
+        std::fs::write(&obj_path, data).unwrap();
+
+        // Reader 1 detects corruption -> MUST NOT reclaim tenant A's budget prematurely while
+        // `fence_other` is still active!
+        let mut sink = |_obj: usize, _off: u64, _buf: &[u8]| Ok(());
+        let miss = cache
+            .read(
+                &cand_a,
+                &extended(&shared_tokens, 1),
+                &shape(&parts_a),
+                &mut sink,
+            )
+            .unwrap_err();
+        assert!(matches!(miss, DiskMiss::Corrupt(_)));
+        assert_eq!(
+            budget.snapshot().kv_disk_used_bytes,
+            used_both,
+            "corrupt entry with active sibling reader fence must preserve committed budget until fence drops"
+        );
+
+        // Once sibling reader fence drops and budget sync drains deferred purges, corrupt entry +
+        // object are purged cleanly and committed credits shrink.
+        drop(fence_other);
+        cache.sync_shared_budget();
+        assert!(
+            cache
+                .lookup_in_scope(&extended(&shared_tokens, 1), Some("tenant:alpha"))
+                .is_none()
+        );
+        assert!(
+            budget.snapshot().kv_disk_used_bytes < used_both,
+            "releasing last reader fence must drain deferred corrupt purge and release budget"
+        );
+        let post_purge_used = budget.snapshot().kv_disk_used_bytes;
+        assert!(post_purge_used > 0);
+        drop(cache);
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, post_purge_used);
+        let (mut reopened, _) = KvDisk::open(&root_dir, quota, &load("shared-model")).unwrap();
+        let root_key = reopened.shared.lock().root_key;
+        reopened.attach_shared_budget(Arc::clone(&budget));
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, post_purge_used);
+        drop(reopened);
+        assert_eq!(budget.detach_persistent_kv_root(root_key), post_purge_used);
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, 0);
+    });
+}
+
+#[test]
+fn shared_disk_budget_failed_unlink_on_abort_and_eviction_retains_credit_until_healed() {
+    let dir = tempfile::tempdir().unwrap();
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        // Quota admits one 2-object entry (~64 KiB + manifest), forcing eviction on the second.
+        let parts_a = objects(1);
+        let parts_b = objects(2);
+        // Entry size is ~68 KiB (~64 KiB objects + manifest); 120 KiB fits 1 entry comfortably while
+        // adding a 2nd entry (~136 KiB) must evict the 1st. Use `shared_for_test` so competing
+        // Honeycomb requests within `quota` isolate `InsufficientHeadroom` vs per-tier quota.
+        let quota = 120_000u64;
+        let budget = SharedDiskBudget::shared_for_test(quota);
+
+        // 1) Aborted mid-write after object 0 is installed with unlink failing MUST retain the
+        // unreclaimed physical file's byte charge against competing reservations until unlink works.
+        {
+            let abort_budget = SharedDiskBudget::shared_for_test(quota);
+            let root_abort = dir.path().join("kv-abort-unlink");
+            let (mut cache, _) = KvDisk::open(&root_abort, quota, &load("w-abort")).unwrap();
+            cache.attach_shared_budget(Arc::clone(&abort_budget));
+
+            let abort_spec = WriteSpec {
+                tokens: tokens(3_100, 1),
+                capture: Capture::Tip,
+                object_bytes: shape(&parts_a),
+                object_roles: roles_of(parts_a.len()),
+                reused_objects: Vec::new(),
+            };
+            let job = cache.begin_write(abort_spec).unwrap();
+            assert!(matches!(cache.push(&job, parts_a[0].clone()), Push::Sent));
+            // Give the writer thread a brief moment to install object 0 before injecting unlink failure.
+            let installed_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if !cache.shared.lock().pinned.is_empty() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < installed_deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            cache.shared.root.set_inject_unlink_failure(true);
+            cache.abort(&job);
+            assert!(cache.wait_idle(Duration::from_secs(30)));
+
+            let snap = abort_budget.snapshot();
+            assert_eq!(snap.kv_disk_in_flight_bytes, 0);
+            assert!(
+                snap.kv_disk_used_bytes >= parts_a[0].len() as u64,
+                "failed unlink after abort must retain committed bytes in SharedDiskBudget: {snap:?}"
+            );
+            let req = quota.saturating_sub(snap.kv_disk_used_bytes) + 1;
+            assert!(matches!(
+                abort_budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
+                Err(DiskReservationErr::InsufficientHeadroom { .. })
+            ));
+
+            cache.shared.root.set_inject_unlink_failure(false);
+            cache.sync_shared_budget();
+            let healed = abort_budget.snapshot();
+            assert_eq!(healed.kv_disk_used_bytes, 0);
+            assert!(
+                abort_budget
+                    .try_reserve_write(SharedDiskTier::Honeycomb, req)
+                    .is_ok()
+            );
+        }
+
+        // 2) Eviction with failing unlink MUST keep the evicted file's bytes charged so the new write
+        // fails closed instead of silently overcommitting disk quota.
+        {
+            let root_evict = dir.path().join("kv-evict-unlink");
+            let (mut cache, _) = KvDisk::open(&root_evict, quota, &load("w-evict")).unwrap();
+            cache.attach_shared_budget(Arc::clone(&budget));
+            store(&mut cache, &tokens(3_200, 1), Capture::Tip, &parts_a).unwrap();
+            let used_a = budget.snapshot().kv_disk_used_bytes;
+            assert!(used_a > parts_a.iter().map(|p| p.len() as u64).sum::<u64>());
+
+            cache.shared.root.set_inject_unlink_failure(true);
+            let make_spec_b = || WriteSpec {
+                tokens: tokens(3_200, 2),
+                capture: Capture::Tip,
+                object_bytes: shape(&parts_b),
+                object_roles: roles_of(parts_b.len()),
+                reused_objects: Vec::new(),
+            };
+            let err = cache
+                .begin_write(make_spec_b())
+                .expect_err("eviction unlink failure must refuse overcommit");
+            assert!(matches!(err, WriteSkip::OverQuota { .. }));
+            assert_eq!(budget.snapshot().kv_disk_used_bytes, used_a);
+
+            // Clearing unlink failure + syncing budget frees the unreclaimed files and admits B.
+            cache.shared.root.set_inject_unlink_failure(false);
+            cache.sync_shared_budget();
+            assert_eq!(budget.snapshot().kv_disk_used_bytes, 0);
+            let job_b = cache.begin_write(make_spec_b()).unwrap();
+            cache.abort(&job_b);
+            assert!(cache.wait_idle(Duration::from_secs(30)));
+        }
+    });
+}
+
+#[test]
+fn shared_disk_budget_staging_unlink_failure_retains_credit_across_abort_and_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let parts_a = objects(1);
+        let quota = 200_000u64;
+        let budget = SharedDiskBudget::shared_for_test(quota);
+        let root_dir = dir.path().join("kv-staging-unlink");
+        let (mut cache, _) = KvDisk::open(&root_dir, quota, &load("w-staging")).unwrap();
+        cache.attach_shared_budget(Arc::clone(&budget));
+
+        let sum_dir_files = |dir_path: &Path| -> u64 {
+            std::fs::read_dir(dir_path)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+
+        // 1) Push half of object 0 (`5000 B`, leaves ObjectWriter open in `staging/*.part`), inject
+        // unlink failure on the root, abort, and verify failed staging unlink retains credit.
+        let half = parts_a[0].len() / 2;
+        let abort_spec = WriteSpec {
+            tokens: tokens(3_300, 1),
+            capture: Capture::Tip,
+            object_bytes: shape(&parts_a),
+            object_roles: roles_of(parts_a.len()),
+            reused_objects: Vec::new(),
+        };
+        let job = cache.begin_write(abort_spec).unwrap();
+        assert!(matches!(
+            cache.push(&job, parts_a[0][..half].to_vec()),
+            Push::Sent
+        ));
+        let staging_dir = root_dir.join("staging");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if sum_dir_files(&staging_dir) >= half as u64 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for staged .part"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cache.shared.root.set_inject_unlink_failure(true);
+        cache.abort(&job);
+        assert!(cache.wait_idle(Duration::from_secs(30)));
+
+        let snap = budget.snapshot();
+        assert_eq!(snap.kv_disk_in_flight_bytes, 0);
+        assert!(
+            snap.kv_disk_used_bytes >= half as u64,
+            "failed staging unlink on abort must retain committed bytes: {snap:?}"
+        );
+        let req = quota.saturating_sub(snap.kv_disk_used_bytes) + 1;
+        assert!(matches!(
+            budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
+            Err(DiskReservationErr::InsufficientHeadroom { .. })
+        ));
+        cache.shared.root.set_inject_unlink_failure(false);
+        cache.sync_shared_budget();
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, 0);
+        assert!(
+            budget
+                .try_reserve_write(SharedDiskTier::Honeycomb, req)
+                .is_ok()
+        );
+
+        // 2) Full object install with failed staging unlink after finish/publish ALSO retains credit
+        // of the leftover staging file above the installed entry until cleanup succeeds.
+        cache.shared.root.set_inject_unlink_failure(true);
+        store(&mut cache, &tokens(3_400, 2), Capture::Tip, &parts_a).unwrap();
+        let entry_only: u64 = parts_a.iter().map(|p| p.len() as u64).sum::<u64>();
+        let snap2 = budget.snapshot();
+        assert!(
+            snap2.kv_disk_used_bytes >= entry_only + parts_a[0].len() as u64,
+            "failed staging .part cleanup after ObjectWriter::finish must stay charged: {snap2:?}"
+        );
+        cache.shared.root.set_inject_unlink_failure(false);
+        cache.sync_shared_budget();
+        assert!(budget.snapshot().kv_disk_used_bytes < snap2.kv_disk_used_bytes);
+
+        // 3) Partial write failure (`attempted_len` > `len`) combined with unlink failure must push a
+        // full single chunk (`parts_a[0] = 10_000 B`), fail writing half (`5_000 B` on disk), and
+        // emit `WriteEvent::Failed` while retaining the full `10_000 B` `attempted_len` credit
+        // (`> 5_000 B` on disk!), AND also fall back to `SECTOR` when stat fails on empty staging.
+        let partial_dir = dir.path().join("kv-partial-write");
+        let p_quota = 200_000u64;
+        let p_budget = SharedDiskBudget::shared_for_test(p_quota);
+        let (mut p_cache, _) = KvDisk::open(&partial_dir, p_quota, &load("w-partial")).unwrap();
+        p_cache.attach_shared_budget(Arc::clone(&p_budget));
+        p_cache.shared.root.set_inject_partial_write_failure(true);
+        p_cache.shared.root.set_inject_unlink_failure(true);
+        let p_spec = WriteSpec {
+            tokens: tokens(3_450, 1),
+            capture: Capture::Tip,
+            object_bytes: shape(&parts_a),
+            object_roles: roles_of(parts_a.len()),
+            reused_objects: Vec::new(),
+        };
+        let p_job = p_cache.begin_write(p_spec).unwrap();
+        assert!(matches!(
+            p_cache.push(&p_job, parts_a[0].clone()),
+            Push::Sent
+        ));
+        assert!(p_cache.wait_idle(Duration::from_secs(30)));
+        let events = p_cache.poll();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WriteEvent::Failed { id, .. } if *id == p_job.id)),
+            "partial staging write failure must report WriteEvent::Failed: {events:?}"
+        );
+        let on_disk_partial = sum_dir_files(&partial_dir.join("staging"));
+        assert_eq!(on_disk_partial, (parts_a[0].len() / 2) as u64);
+        let snap_partial = p_budget.snapshot();
+        assert_eq!(snap_partial.kv_disk_in_flight_bytes, 0);
+        assert!(
+            snap_partial.kv_disk_used_bytes >= parts_a[0].len() as u64
+                && snap_partial.kv_disk_used_bytes > on_disk_partial,
+            "partial write + failed unlink must retain conservative attempted_len (> on-disk partial): {snap_partial:?} vs on_disk={on_disk_partial}"
+        );
+        let p_req = p_quota.saturating_sub(snap_partial.kv_disk_used_bytes) + 1;
+        assert!(matches!(
+            p_budget.try_reserve_write(SharedDiskTier::Honeycomb, p_req),
+            Err(DiskReservationErr::InsufficientHeadroom { .. })
+        ));
+        p_cache.shared.root.set_inject_unlink_failure(false);
+        p_cache.sync_shared_budget();
+        assert_eq!(p_budget.snapshot().kv_disk_used_bytes, 0);
+        assert!(
+            p_budget
+                .try_reserve_write(SharedDiskTier::Honeycomb, p_req)
+                .is_ok()
+        );
+
+        // Also cover `stat` error fallback on an empty staged file (`SECTOR` conservative floor).
+        p_cache.shared.root.set_inject_stat_failure(true);
+        p_cache.shared.root.set_inject_unlink_failure(true);
+        let stat_path = partial_dir.join("staging").join("statfail.part");
+        std::fs::write(&stat_path, b"").unwrap();
+        assert!(!p_cache.shared.root.record_or_unlink_staging(&stat_path, 0));
+        p_cache.sync_shared_budget();
+        assert!(p_budget.snapshot().kv_disk_used_bytes >= SECTOR);
+        p_cache.shared.root.set_inject_stat_failure(false);
+        p_cache.shared.root.set_inject_unlink_failure(false);
+        p_cache.sync_shared_budget();
+        assert_eq!(p_budget.snapshot().kv_disk_used_bytes, 0);
+
+        // 4) Post-rename directory sync failures (`target = 1` entries sync, `target = 2` staging
+        // sync) roll back cleanly when unlink works, and retain exact object + staging + manifest
+        // byte charges when rollback unlink also fails until healed.
+        for target in [1u8, 2u8] {
+            let f_dir = dir.path().join(format!("kv-fsync-target-{target}"));
+            let f_budget = SharedDiskBudget::shared_for_test(p_quota);
+            let (mut f_cache, _) = KvDisk::open(&f_dir, p_quota, &load("w-fsync")).unwrap();
+            f_cache.attach_shared_budget(Arc::clone(&f_budget));
+            let send_all = |cache: &mut KvDisk, tok: Vec<u32>| -> u64 {
+                let spec = WriteSpec {
+                    tokens: tok,
+                    capture: Capture::Tip,
+                    object_bytes: shape(&parts_a),
+                    object_roles: roles_of(parts_a.len()),
+                    reused_objects: Vec::new(),
+                };
+                let job = cache.begin_write(spec).unwrap();
+                let flat: Vec<u8> = parts_a.concat();
+                for chunk in flat.chunks(7_001) {
+                    let mut buf = chunk.to_vec();
+                    loop {
+                        match cache.push(&job, buf) {
+                            Push::Sent => break,
+                            Push::Full(back) => {
+                                buf = back;
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Push::Dead => panic!("writer died"),
+                        }
+                    }
+                }
+                assert!(cache.wait_idle(Duration::from_secs(30)));
+                job.id
+            };
+
+            // 4a: With unlink healthy, rollback deletes the renamed manifest + objects cleanly.
+            f_cache.shared.root.set_inject_fsync_dir_target(target);
+            let jid1 = send_all(&mut f_cache, tokens(3_460 + usize::from(target), 1));
+            assert!(
+                f_cache
+                    .poll()
+                    .iter()
+                    .any(|e| matches!(e, WriteEvent::Failed { id, .. } if *id == jid1))
+            );
+            assert_eq!(sum_dir_files(&f_dir.join("entries")), 0);
+            assert_eq!(sum_dir_files(&f_dir.join("objects")), 0);
+            assert_eq!(f_budget.snapshot().kv_disk_used_bytes, 0);
+
+            // 4b: With rollback unlink failing too (`target + 2` triggers unlink failure right when
+            // dir sync fails, after objects install cleanly with `nlink == 1`), the post-rename
+            // manifest remains in `entries/` and its exact bytes + objects + staging stay charged!
+            f_cache.shared.root.set_inject_fsync_dir_target(target + 2);
+            let jid2 = send_all(&mut f_cache, tokens(3_470 + usize::from(target), 2));
+            assert!(
+                f_cache
+                    .poll()
+                    .iter()
+                    .any(|e| matches!(e, WriteEvent::Failed { id, .. } if *id == jid2))
+            );
+            let manifest_bytes = sum_dir_files(&f_dir.join("entries"));
+            let object_bytes = sum_dir_files(&f_dir.join("objects"));
+            let staging_bytes = sum_dir_files(&f_dir.join("staging"));
+            assert!(
+                manifest_bytes > 0,
+                "post-rename manifest must still be on disk when rollback unlink fails"
+            );
+            let total_on_disk = manifest_bytes + object_bytes + staging_bytes;
+            let snap_fsync = f_budget.snapshot();
+            assert_eq!(snap_fsync.kv_disk_in_flight_bytes, 0);
+            assert_eq!(
+                snap_fsync.kv_disk_used_bytes, total_on_disk,
+                "budget must match exact on-disk manifest+objects+staging after sync/unlink failure (target={target})"
+            );
+            let f_req = p_quota.saturating_sub(snap_fsync.kv_disk_used_bytes) + 1;
+            assert!(matches!(
+                f_budget.try_reserve_write(SharedDiskTier::Honeycomb, f_req),
+                Err(DiskReservationErr::InsufficientHeadroom { .. })
+            ));
+            f_cache.shared.root.set_inject_fsync_dir_target(0);
+            f_cache.shared.root.set_inject_unlink_failure(false);
+            f_cache.sync_shared_budget();
+            assert_eq!(f_budget.snapshot().kv_disk_used_bytes, 0);
+            assert!(
+                f_budget
+                    .try_reserve_write(SharedDiskTier::Honeycomb, f_req)
+                    .is_ok()
+            );
+        }
+    });
+}
+
+#[test]
+fn shared_disk_budget_reopen_retains_unreclaimed_and_incompatible_files_against_competing_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let parts_a = objects(1);
+        let obj_sum: u64 = parts_a.iter().map(|p| p.len() as u64).sum();
+        let quota = 160_000u64;
+
+        // A) Corrupt entry + failed unlink during reopen retains full unreclaimed bytes on disk.
+        {
+            let budget = SharedDiskBudget::shared_for_test(quota);
+            let root_corrupt = dir.path().join("kv-reopen-corrupt");
+            let (mut cache, _) =
+                KvDisk::open(&root_corrupt, quota, &load("w-reopen-corrupt")).unwrap();
+            cache.attach_shared_budget(Arc::clone(&budget));
+            store(&mut cache, &tokens(3_500, 1), Capture::Tip, &parts_a).unwrap();
+            let before_used = budget.snapshot().kv_disk_used_bytes;
+            assert!(before_used > obj_sum);
+            let sha = cache
+                .lookup(&extended(&tokens(3_500, 1), 1))
+                .expect("stored entry")
+                .sha;
+            let entry_path = cache.shared.root.entry_path(&sha);
+            drop(cache);
+
+            std::fs::write(&entry_path, b"not-valid-manifest").unwrap();
+            let (mut reopened, report) =
+                crate::family::expert_bank::disk_store::with_test_unlink_failure(true, || {
+                    KvDisk::open(&root_corrupt, quota, &load("w-reopen-corrupt"))
+                })
+                .unwrap();
+            assert_eq!(report.dropped, 1);
+            reopened.attach_shared_budget(Arc::clone(&budget));
+            let after_used = budget.snapshot().kv_disk_used_bytes;
+            assert!(
+                after_used >= obj_sum,
+                "failed unlink of dropped corrupt entry/orphans on reopen must preserve charge: {after_used}"
+            );
+            let req = quota.saturating_sub(after_used) + 1;
+            assert!(matches!(
+                budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
+                Err(DiskReservationErr::InsufficientHeadroom { .. })
+            ));
+
+            reopened.sync_shared_budget();
+            assert_eq!(budget.snapshot().kv_disk_used_bytes, 0);
+            assert!(
+                budget
+                    .try_reserve_write(SharedDiskTier::Honeycomb, req)
+                    .is_ok()
+            );
+        }
+
+        // B) Incompatible manifest (`format_version: 999`), non-hex stray file, validly-named
+        // `<64hex>.bin` symlink, validly-named wrong-UID `<64hex>.bin` object, and populated stray
+        // subdirectory remain on disk across close and MUST stay accounted for on reopen (and scan
+        // failures deterministically refuse opening cleanly).
+        {
+            let budget = SharedDiskBudget::shared_for_test(quota);
+            let root_incompat = dir.path().join("kv-reopen-incompat");
+            let (mut cache, _) =
+                KvDisk::open(&root_incompat, quota, &load("w-reopen-incompat")).unwrap();
+            cache.attach_shared_budget(Arc::clone(&budget));
+            store(&mut cache, &tokens(3_600, 1), Capture::Tip, &parts_a).unwrap();
+            let sha = cache
+                .lookup(&extended(&tokens(3_600, 1), 1))
+                .expect("stored entry")
+                .sha;
+            let entry_path = cache.shared.root.entry_path(&sha);
+            let before_used = budget.snapshot().kv_disk_used_bytes;
+            drop(cache);
+
+            let raw = std::fs::read_to_string(&entry_path).unwrap();
+            let bumped = raw.replacen("\"format_version\":1", "\"format_version\":999", 1);
+            assert_ne!(raw, bumped, "manifest JSON must contain format_version");
+            std::fs::write(&entry_path, bumped).unwrap();
+            let non_hex = root_incompat.join("entries").join("stray-nonhex.tmp");
+            let non_hex_bytes = vec![0x55u8; 2048];
+            std::fs::write(&non_hex, &non_hex_bytes).unwrap();
+            let valid_sym_id = crate::family::expert_bank::disk_store::H64::from_digest([0xaa; 32]);
+            let sym_path = root_incompat
+                .join("objects")
+                .join(format!("{valid_sym_id}.bin"));
+            std::os::unix::fs::symlink(root_incompat.join("MARKER"), &sym_path).unwrap();
+            let sym_len = std::fs::symlink_metadata(&sym_path).unwrap().len().max(1);
+            let extra_sub = root_incompat.join("entries").join("stray-dir");
+            std::fs::create_dir_all(&extra_sub).unwrap();
+            let stray_payload = vec![0x77u8; 4096];
+            std::fs::write(extra_sub.join("foreign.dat"), &stray_payload).unwrap();
+
+            let (mut reopened, report) =
+                KvDisk::open(&root_incompat, quota, &load("w-reopen-incompat")).unwrap();
+            assert_eq!(report.foreign, 1);
+            let extra_expected = non_hex_bytes.len() as u64 + sym_len + stray_payload.len() as u64;
+            assert!(report.used_bytes >= before_used + extra_expected);
+            reopened.attach_shared_budget(Arc::clone(&budget));
+            let after_used = budget.snapshot().kv_disk_used_bytes;
+            assert!(after_used >= before_used + extra_expected);
+            let req = quota.saturating_sub(after_used) + 1;
+            assert!(matches!(
+                budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
+                Err(DiskReservationErr::InsufficientHeadroom { .. })
+            ));
+            drop(reopened);
+
+            // Deterministic directory scan failure causes `open` to fail closed rather than dropping usage.
+            let err_open =
+                crate::family::expert_bank::disk_store::with_test_scan_failure(true, || {
+                    KvDisk::open(&root_incompat, quota, &load("w-reopen-incompat"))
+                });
+            assert!(
+                err_open.is_err(),
+                "directory scan failure must refuse opening rather than ignoring unknown bytes"
+            );
+
+            // Clean root (no incompatible manifest shielding orphans): a validly-named `<64hex>.bin`
+            // object with non-matching `owner_uid` must classify as unknown (`orphans == 0`), remain
+            // on disk, and charge its exact byte size against competing Honeycomb reservations.
+            let root_wrong_uid = dir.path().join("kv-reopen-wrong-uid");
+            let uid_budget = SharedDiskBudget::shared_for_test(quota);
+            let (init_uid, _) = KvDisk::open(&root_wrong_uid, quota, &load("w-wrong-uid")).unwrap();
+            drop(init_uid);
+            let foreign_uid_id =
+                crate::family::expert_bank::disk_store::H64::from_digest([0xbb; 32]);
+            let uid_obj_bytes = vec![0x66u8; 3072];
+            std::fs::write(
+                root_wrong_uid
+                    .join("objects")
+                    .join(format!("{foreign_uid_id}.bin")),
+                &uid_obj_bytes,
+            )
+            .unwrap();
+            let (mut reopened_uid, uid_report) =
+                crate::family::expert_bank::disk_store::with_test_wrong_uid_id(
+                    Some(foreign_uid_id.0),
+                    || KvDisk::open(&root_wrong_uid, quota, &load("w-wrong-uid")),
+                )
+                .unwrap();
+            assert_eq!(uid_report.orphans, 0);
+            assert_eq!(
+                uid_report.used_bytes,
+                uid_obj_bytes.len() as u64,
+                "wrong-UID object must be retained and charged without orphan deletion"
+            );
+            reopened_uid.attach_shared_budget(Arc::clone(&uid_budget));
+            let uid_used = uid_budget.snapshot().kv_disk_used_bytes;
+            assert_eq!(uid_used, uid_obj_bytes.len() as u64);
+            let uid_req = quota.saturating_sub(uid_used) + 1;
+            assert!(matches!(
+                uid_budget.try_reserve_write(SharedDiskTier::Honeycomb, uid_req),
+                Err(DiskReservationErr::InsufficientHeadroom { .. })
+            ));
+            crate::family::expert_bank::disk_store::with_test_wrong_uid_id(
+                Some(foreign_uid_id.0),
+                || {
+                    let listing = reopened_uid.shared.root.list_objects().unwrap();
+                    assert_eq!(listing, (Vec::new(), 1));
+                },
+            );
+        }
+
+        // C) Shrinking quota on reopen evicts excess entries and reconciles `SharedDiskBudget`
+        // down cleanly so competing Honeycomb reservations regain the freed headroom.
+        {
+            let parts_b = objects(2);
+            // Leave room for entry 1 on disk plus entry 2's upfront payload + manifest reserve
+            // (`60_000 + 4_096 + 12 * 3_700 = 108_496`) so both entries stay resident before reopen.
+            let shrink_open_quota = 240_000u64;
+            let budget = SharedDiskBudget::shared_for_test(shrink_open_quota);
+            let root_shrink = dir.path().join("kv-reopen-shrink");
+            let (mut cache, _) =
+                KvDisk::open(&root_shrink, shrink_open_quota, &load("w-reopen-shrink")).unwrap();
+            cache.attach_shared_budget(Arc::clone(&budget));
+            store(&mut cache, &tokens(3_700, 1), Capture::Tip, &parts_a).unwrap();
+            let one_used = budget.snapshot().kv_disk_used_bytes;
+            store(&mut cache, &tokens(3_700, 2), Capture::Tip, &parts_b).unwrap();
+            let two_used = budget.snapshot().kv_disk_used_bytes;
+            assert!(
+                two_used > 120_000 && two_used > one_used,
+                "expected both entries resident: one_used={one_used} two_used={two_used}"
+            );
+            drop(cache);
+
+            let shrunk_quota = one_used + 4_096;
+            assert!(shrunk_quota < two_used);
+            let (mut reopened, report) =
+                KvDisk::open(&root_shrink, shrunk_quota, &load("w-reopen-shrink")).unwrap();
+            assert_eq!(report.evicted, 1);
+            reopened.attach_shared_budget(Arc::clone(&budget));
+            let shrunk_used = budget.snapshot().kv_disk_used_bytes;
+            assert!(shrunk_used < two_used && shrunk_used > 0);
+            assert!(
+                budget
+                    .try_reserve_write(
+                        SharedDiskTier::Honeycomb,
+                        shrink_open_quota.saturating_sub(shrunk_used),
+                    )
+                    .is_ok()
+            );
+        }
+    });
 }

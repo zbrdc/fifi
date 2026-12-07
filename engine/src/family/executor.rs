@@ -936,14 +936,20 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     }
 
     fn has_disk_tier(&self) -> bool {
-        self.reuse
-            .as_ref()
-            .is_some_and(|reuse| reuse.disk_tier.is_some())
+        self.step.direct_park_has_nvme()
+            || self
+                .reuse
+                .as_ref()
+                .is_some_and(|reuse| reuse.disk_tier.is_some())
     }
 
     fn prefix_limits(&self) -> StoreLimits {
         match &self.reuse {
             Some(reuse) => reuse.limits,
+            None if self.step.has_direct_park_store() => StoreLimits {
+                roots: 4,
+                entries: 16,
+            },
             None => StoreLimits::default(),
         }
     }
@@ -955,6 +961,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
                 disk_tier.set_tenant_scope(scope);
             }
         }
+        self.step.direct_park_set_tenant_scope(scope);
     }
 
     fn prefix_block_spacing(&self) -> Option<usize> {
@@ -969,6 +976,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     /// host without the room skips the save; the request is served the same. When an opt-in
     /// disk tier is attached, eligible saves are queued for non-blocking background spill.
     fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
+        if self.step.has_direct_park_store() {
+            let _ = st.prepare_prefix_save(key, self.step.fed())?;
+            return self.step.direct_park_save(key, kind);
+        }
         let (Some(reuse), Some(incoming)) = (self.reuse.as_mut(), self.step.kept_bytes()) else {
             return Ok(false);
         };
@@ -1057,6 +1068,13 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         prompt: &[u32],
         tip: usize,
     ) -> Result<usize> {
+        if self.step.has_direct_park_store() {
+            let Some(key_len) = self.step.direct_park_restore(prompt, tip)? else {
+                return Ok(0);
+            };
+            st.apply_restored_prefix(&prompt[..key_len]);
+            return Ok(key_len);
+        }
         let Some(reuse) = self.reuse.as_mut() else {
             return Ok(0);
         };
@@ -1181,6 +1199,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
+        if self.step.has_direct_park_store() {
+            return self.step.direct_park_prefix_report();
+        }
         let reuse = self.reuse.as_ref()?;
         let disk_tier = reuse.disk_tier.as_ref()?;
         let tier = disk_tier.last_tier();
@@ -1206,6 +1227,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        if self.step.has_direct_park_store() {
+            return self.step.direct_park_catalog();
+        }
         let Some(reuse) = self.reuse.as_ref() else {
             return Vec::new();
         };
@@ -1227,6 +1251,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.step.kv_transform()
+    }
+
+    fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
+        self.step.direct_park_telemetry()
     }
 }
 
@@ -3900,5 +3928,289 @@ mod tests {
         assert_eq!(exec.restore_prefix(&mut st, &sess_a_t2).unwrap(), 0);
         exec.reset(&mut st).unwrap();
         assert_eq!(exec.restore_prefix(&mut st, &sess_b_t2).unwrap(), 4);
+    }
+
+    #[test]
+    fn serial_decode_direct_park_hooks_save_restore_and_expose_telemetry() {
+        use crate::family::session_park::SessionParkTelemetry;
+        use crate::sched::job::{PrefixHit, PrefixReport};
+
+        #[derive(Default)]
+        struct DirectParkStepper {
+            fed: usize,
+            saved: Vec<(Vec<u32>, SaveKind)>,
+            telemetry: Arc<SessionParkTelemetry>,
+        }
+
+        impl TokenStepper for DirectParkStepper {
+            const OPERATION: &'static str = "direct_park_test";
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            }
+            fn fed(&self) -> usize {
+                self.fed
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.fed = 0;
+                Ok(())
+            }
+            fn has_direct_park_store(&self) -> bool {
+                true
+            }
+            fn direct_park_has_nvme(&self) -> bool {
+                true
+            }
+            fn direct_park_save(&mut self, key: &[u32], kind: SaveKind) -> super::Result<bool> {
+                self.saved.push((key.to_vec(), kind));
+                Ok(true)
+            }
+            fn direct_park_restore(
+                &mut self,
+                prompt: &[u32],
+                tip: usize,
+            ) -> super::Result<Option<usize>> {
+                let max_len = tip.min(prompt.len().saturating_sub(1));
+                let best = self
+                    .saved
+                    .iter()
+                    .filter(|(k, _)| k.len() <= max_len && prompt.starts_with(k))
+                    .map(|(k, _)| k.len())
+                    .max();
+                if let Some(len) = best {
+                    self.fed = len - 1;
+                    self.telemetry.set_last_restore(
+                        PrefixHit::Tip,
+                        crate::sched::job::PrefixSource::Disk,
+                        4096,
+                        2,
+                    );
+                }
+                Ok(best)
+            }
+            fn direct_park_prefix_report(&self) -> Option<PrefixReport> {
+                Some(self.telemetry.prefix_report())
+            }
+            fn direct_park_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+                self.saved
+                    .iter()
+                    .map(|(k, kind)| crate::sched::slo::PrefixCatalogEntry {
+                        key: Arc::from(k.as_slice()),
+                        pinned: *kind == SaveKind::Root,
+                        restore_ms_hint: Some(1.5),
+                        restore_bytes: 4096,
+                    })
+                    .collect()
+            }
+            fn direct_park_telemetry(&self) -> Option<Arc<SessionParkTelemetry>> {
+                Some(Arc::clone(&self.telemetry))
+            }
+        }
+
+        // Note: NO `.with_reuse_limits(...)` attached — simulates `device_only_kv = true` + Honeycomb!
+        let mut exec = SerialDecode::new(DirectParkStepper::default(), vec![3], 4, 64);
+        assert!(exec.has_disk_tier());
+        assert!(exec.prefix_limits().entries > 0);
+        assert!(exec.session_park_telemetry_arc().is_some());
+
+        let mut st = DecodeSession::default();
+        let turn1 = [1u32, 2, 1, 2, 1];
+        exec.prefill(&mut st, &turn1).unwrap();
+        assert!(exec.save_prefix(&st, &turn1, SaveKind::Tip).unwrap());
+        assert_eq!(exec.prefix_catalog().len(), 1);
+        assert_eq!(exec.prefix_catalog()[0].restore_bytes, 4096);
+
+        let turn2 = [1u32, 2, 1, 2, 1, 0, 2];
+        exec.reset(&mut st).unwrap();
+        assert_eq!(exec.restore_prefix(&mut st, &turn2).unwrap(), turn1.len());
+        assert_eq!(exec.step.fed(), turn1.len() - 1);
+        let rep = exec.prefix_report().expect("direct park report");
+        assert_eq!(rep.hit, PrefixHit::Tip);
+        assert_eq!(rep.tier.source, crate::sched::job::PrefixSource::Disk);
+        assert_eq!(rep.tier.disk_bytes, 4096);
+    }
+
+    #[test]
+    fn serial_decode_direct_park_tenant_scope_isolates_anchors_and_preflight() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::family::parking::{PARK_FORMAT_VERSION, ParkIdentity, ParkProfile};
+        use crate::family::session_park::{
+            AnchorKind, AttentionVisitKind, AttentionVisitMeta, BlockTier, GdnSnapshot,
+            RecurrentKind, SessionParkConfig, SessionParkStore,
+        };
+        use crate::family::step::chunk_identity::{CausalChunkNamespace, CausalNamespaceSpec};
+
+        struct MixedDirectParkStepper {
+            store: SessionParkStore,
+            fed: usize,
+            cancel: AtomicBool,
+        }
+
+        impl TokenStepper for MixedDirectParkStepper {
+            const OPERATION: &'static str = "direct_park_tenant_test";
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            }
+            fn fed(&self) -> usize {
+                self.fed
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.fed = 0;
+                Ok(())
+            }
+            fn direct_park_store(&self) -> Option<&SessionParkStore> {
+                Some(&self.store)
+            }
+            fn direct_park_set_tenant_scope(&mut self, scope: Option<&str>) {
+                self.store.set_tenant_scope(scope);
+            }
+            fn direct_park_save(&mut self, key: &[u32], kind: SaveKind) -> super::Result<bool> {
+                let anchor_kind = if kind == SaveKind::Root {
+                    AnchorKind::Root
+                } else {
+                    AnchorKind::PostDecode
+                };
+                self.store.save_mixed_anchor_with_blocks(
+                    key,
+                    anchor_kind,
+                    &self.cancel,
+                    |_, _| Ok(None),
+                    || {
+                        Ok(Some((
+                            Vec::new(),
+                            vec![vec![0x11; 256]],
+                            GdnSnapshot {
+                                buffers: vec![vec![0x22; 64]],
+                            },
+                        )))
+                    },
+                )
+            }
+            fn direct_park_restore(
+                &mut self,
+                prompt: &[u32],
+                tip: usize,
+            ) -> super::Result<Option<usize>> {
+                let len = self
+                    .store
+                    .restore_longest_prefix(prompt, tip, |anchor, _| {
+                        self.fed = anchor.key.len() - 1;
+                        Ok(vec![
+                            (BlockTier::HostRam, 128, 1);
+                            anchor.block_chunks.len()
+                        ])
+                    })?;
+                Ok((len > 0).then_some(len))
+            }
+        }
+
+        let base_spec = CausalNamespaceSpec {
+            model_digest: [0x11; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x33; 32],
+            rope_and_layout_digest: [0x44; 32],
+            tenant_scope: [0x55; 32],
+        };
+        let ns = CausalChunkNamespace::from_spec(&base_spec);
+        let ident = ParkIdentity {
+            model: base_spec.model_digest,
+            template: base_spec.tokenizer_digest,
+            cache_config: base_spec.rope_and_layout_digest,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::F16,
+            images: Vec::new(),
+        };
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            block_tokens: 4,
+            gdn_budget_bytes: 4096,
+            park_budget_bytes: 4096,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let visit_meta = vec![AttentionVisitMeta {
+            kind: AttentionVisitKind::LocalWindow { window_rows: 16 },
+            row_bytes: 128,
+        }];
+        let store = SessionParkStore::new_host_mixed(
+            cfg,
+            ns,
+            ident,
+            visit_meta,
+            0,
+            RecurrentKind::ConvOnly,
+            1,
+            32,
+            false,
+            false,
+            64,
+        )
+        .expect("mixed host store")
+        .with_namespace_spec(base_spec);
+        let stepper = MixedDirectParkStepper {
+            store,
+            fed: 0,
+            cancel: AtomicBool::new(false),
+        };
+        let mut exec = SerialDecode::new(stepper, vec![3], 4, 64);
+        let mut st = DecodeSession::default();
+        let key = [10u32, 20, 30];
+        let prompt = [10u32, 20, 30, 40];
+
+        exec.set_tenant_scope(Some("tenant:alpha"));
+        exec.prefill(&mut st, &key).unwrap();
+        assert!(exec.save_prefix(&st, &key, SaveKind::Tip).unwrap());
+        assert_eq!(
+            exec.step
+                .direct_park_store()
+                .unwrap()
+                .longest_mixed_anchor_len(&prompt, 8),
+            Some(key.len())
+        );
+
+        exec.set_tenant_scope(Some("tenant:beta"));
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.step
+                .direct_park_store()
+                .unwrap()
+                .longest_mixed_anchor_len(&prompt, 8),
+            None
+        );
+        assert_eq!(exec.restore_prefix(&mut st, &prompt).unwrap(), 0);
+
+        exec.set_tenant_scope(None);
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.step
+                .direct_park_store()
+                .unwrap()
+                .longest_mixed_anchor_len(&prompt, 8),
+            None
+        );
+        assert_eq!(exec.restore_prefix(&mut st, &prompt).unwrap(), 0);
+
+        exec.set_tenant_scope(Some("tenant:alpha"));
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.step
+                .direct_park_store()
+                .unwrap()
+                .longest_mixed_anchor_len(&prompt, 8),
+            Some(key.len())
+        );
+        assert_eq!(exec.restore_prefix(&mut st, &prompt).unwrap(), key.len());
     }
 }

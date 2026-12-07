@@ -801,30 +801,59 @@ impl TokenWorkspace {
             let kv = include_kv
                 .then(|| attention.download_ring(&self.stream, slot, position))
                 .transpose()?;
-            let rows = position.min(past);
-            let mut histories = Vec::with_capacity(s.w.layout.histories.len());
-            for region in s.w.layout.histories {
-                let width = region.bytes / WORD / past;
-                let mut bytes = vec![0u8; region.bytes];
-                s.w.arena.read_at(&self.stream, region.start, &mut bytes)?;
-                let plane: Vec<Vec<f32>> = bytes
-                    .chunks_exact(width * WORD)
-                    .take(rows)
-                    .map(|row| {
-                        row.as_chunks::<WORD>()
-                            .0
-                            .iter()
-                            .map(|w| f32::from_ne_bytes(*w))
-                            .collect()
-                    })
-                    .collect();
-                histories.push(plane);
-            }
-            let [k, v, attn, mlp] = <[Vec<Vec<f32>>; 4]>::try_from(histories).unwrap();
-            states[slot].adopt_resident(kv, [k, v, attn, mlp], (past, capacities[slot]));
+            let convs = self.read_slot_convs(s, position, past)?;
+            states[slot].adopt_resident(kv, convs, (past, capacities[slot]));
         }
         self.warm.fill(false);
         Ok(())
+    }
+
+    /// Reads only the four tiny causal convolution histories of every resident visit back to the
+    /// host, transitioning each visit to `ring_only` while keeping all K/V rows on the GPU.
+    pub(in super::super) fn materialize_convs_only(
+        &mut self,
+        states: &mut [VisitState],
+        position: usize,
+        past: usize,
+    ) -> Result<(), EngError> {
+        for s in &self.slots {
+            let slot = s.w.plan.visit.state_slot;
+            if !states[slot].is_resident() {
+                continue;
+            }
+            let convs = self.read_slot_convs(s, position, past)?;
+            states[slot].adopt_resident_convs(convs, past);
+        }
+        self.warm.fill(false);
+        Ok(())
+    }
+
+    fn read_slot_convs(
+        &self,
+        s: &Slot,
+        position: usize,
+        past: usize,
+    ) -> Result<[Vec<Vec<f32>>; 4], EngError> {
+        let rows = position.min(past);
+        let mut histories = Vec::with_capacity(s.w.layout.histories.len());
+        for region in s.w.layout.histories {
+            let width = region.bytes / WORD / past;
+            let mut bytes = vec![0u8; region.bytes];
+            s.w.arena.read_at(&self.stream, region.start, &mut bytes)?;
+            let plane: Vec<Vec<f32>> = bytes
+                .chunks_exact(width * WORD)
+                .take(rows)
+                .map(|row| {
+                    row.as_chunks::<WORD>()
+                        .0
+                        .iter()
+                        .map(|w| f32::from_ne_bytes(*w))
+                        .collect()
+                })
+                .collect();
+            histories.push(plane);
+        }
+        Ok(<[Vec<Vec<f32>>; 4]>::try_from(histories).unwrap())
     }
 
     pub(in crate::family::inkling2::cpu_forward) fn clear_warm(&mut self) {

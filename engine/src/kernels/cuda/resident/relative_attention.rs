@@ -59,6 +59,22 @@ impl RelativeKvFormat {
         kv_heads * self.head_bytes()
     }
 
+    pub(crate) const fn park_plane_layout(
+        self,
+        kv_heads: usize,
+    ) -> crate::family::session_park::DeviceRingPlaneLayout {
+        use crate::family::session_park::DeviceRingPlaneLayout;
+        match self {
+            Self::Int8 => DeviceRingPlaneLayout::SplitInt8 {
+                codes_row_bytes: kv_heads * INT8_HEAD_CODES_BYTES,
+                scales_row_bytes: kv_heads * INT8_HEAD_SCALES_BYTES,
+            },
+            Self::F32 | Self::F16 => DeviceRingPlaneLayout::Contiguous {
+                row_bytes: self.row_bytes(kv_heads),
+            },
+        }
+    }
+
     pub(crate) const fn kv_format(self) -> KvFormat {
         match self {
             Self::F32 => KvFormat::F32,
@@ -744,7 +760,30 @@ impl RelativeAttentionTile {
 pub(crate) const KV_DTYPE_ENV: &str = "FIFI_INKLING_CUDA_KV_DTYPE";
 pub(crate) const KV_HADAMARD_ENV: &str = "FIFI_KV_HADAMARD";
 
+#[cfg(test)]
+thread_local! {
+    static TEST_KV_DTYPE_OVERRIDE: std::cell::Cell<Option<RelativeKvFormat>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_kv_dtype_for_test<T>(fmt: RelativeKvFormat, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<RelativeKvFormat>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_KV_DTYPE_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_KV_DTYPE_OVERRIDE.with(|cell| cell.replace(Some(fmt)));
+    let _reset = Reset(prev);
+    f()
+}
+
 pub(crate) fn kv_dtype_override() -> Result<Option<RelativeKvFormat>, EngError> {
+    #[cfg(test)]
+    if let Some(fmt) = TEST_KV_DTYPE_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(Some(fmt));
+    }
     let Some(raw) = std::env::var_os(KV_DTYPE_ENV) else {
         return Ok(None);
     };

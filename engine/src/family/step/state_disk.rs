@@ -1707,6 +1707,50 @@ pub(crate) fn open_gguf_host_store_disk(
     )
 }
 
+/// Arbitrates between active Honeycomb direct session parking, explicit persistent disk flags,
+/// `--kv-cache` configuration, and `device_only_kv`. Fails loudly when explicit legacy
+/// persistence (`disk_env_var=1`) conflicts with Honeycomb direct parking, and logs clearly when
+/// transient Honeycomb parking supersedes `--kv-cache` persistence.
+pub(crate) fn resolve_kv_disk_policy(
+    label: &str,
+    disk_env_var: &str,
+    direct_park_on: bool,
+    kv_disk_env: bool,
+    device_only_kv: bool,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+) -> Result<Option<crate::family::kv_disk::KvCacheSettings>, EngError> {
+    if direct_park_on && kv_disk_env {
+        return Err(EngError::Checkpoint(format!(
+            "{label}: {disk_env_var}=1 conflicts with Honeycomb direct session parking (set FIFI_HONEYCOMB_SESSION_PARK=0 to force legacy kv_disk)"
+        )));
+    }
+    if direct_park_on {
+        if let Some(kv) = kv_cache {
+            eprintln!(
+                "{label}: transient Honeycomb direct parking supersedes persistent kv_disk tier (nvme={})",
+                kv.dir
+                    .as_ref()
+                    .map_or_else(|| "<default>".to_owned(), |dir| dir.display().to_string())
+            );
+        }
+        return Ok(None);
+    }
+    if device_only_kv {
+        return Ok(None);
+    }
+    if let Some(kv) = kv_cache {
+        Ok(Some(kv.clone()))
+    } else if kv_disk_env {
+        Ok(Some(crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: None,
+            quota_bytes: None,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Plans and opens a portable [`StepDiskTier`] for any single-session family using the shared
 /// versioned [`StateFamily`] contract (`step-state-v2`). When `default_on` is false, the tier
 /// activates only when `kv_cache` is explicitly configured (or opted in via environment).

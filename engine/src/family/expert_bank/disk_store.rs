@@ -732,6 +732,64 @@ pub(crate) struct DiskRoot {
     /// The Unix UID that owns the root directory. Every file the root
     /// touches must carry it, and no group or other access bits.
     owner_uid: u32,
+    #[cfg(test)]
+    inject_unlink_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    inject_stat_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    /// `0` = disabled, `1` = fail `entries` sync, `2` = fail `staging` sync,
+    /// `3` = fail `entries` sync and arm unlink failure for rollback,
+    /// `4` = fail `staging` sync and arm unlink failure for rollback.
+    inject_fsync_dir_target: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    inject_partial_write_failure: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    unreclaimed_staging: std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INJECT_UNLINK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_INJECT_SCAN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_WRONG_UID_OBJECT_ID: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_unlink_failure<T>(fail: bool, body: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_INJECT_UNLINK_FAILURE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_INJECT_UNLINK_FAILURE.with(|cell| cell.replace(fail));
+    let _guard = Reset(prev);
+    body()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_scan_failure<T>(fail: bool, body: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_INJECT_SCAN_FAILURE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_INJECT_SCAN_FAILURE.with(|cell| cell.replace(fail));
+    let _guard = Reset(prev);
+    body()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_wrong_uid_id<T>(id: Option<[u8; 32]>, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<[u8; 32]>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WRONG_UID_OBJECT_ID.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_WRONG_UID_OBJECT_ID.with(|cell| cell.replace(id));
+    let _guard = Reset(prev);
+    body()
 }
 
 impl std::fmt::Debug for DiskRoot {
@@ -934,11 +992,22 @@ impl DiskRoot {
                     "the root belongs to a different credential scope".into(),
                 ));
             }
-            sweep_staging(path, owner_uid)?;
+            let unreclaimed_staging = sweep_staging(path, owner_uid)?;
             Ok(Self {
                 path: path.to_path_buf(),
                 marker,
                 owner_uid,
+                #[cfg(test)]
+                inject_unlink_failure: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                inject_stat_failure: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                inject_fsync_dir_target: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(test)]
+                inject_partial_write_failure: std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
+                unreclaimed_staging: std::sync::Mutex::new(unreclaimed_staging),
             })
         }
         #[cfg(not(unix))]
@@ -1007,6 +1076,23 @@ fn fsync_dir(dir: &Path) -> Result<(), DiskMiss> {
         let _ = dir;
         Ok(())
     }
+}
+
+fn dir_tree_bytes(dir: &Path) -> Result<u64, DiskMiss> {
+    let mut total = 0u64;
+    let listing =
+        std::fs::read_dir(dir).map_err(|e| DiskMiss::Refused(format!("dir scan: {e}")))?;
+    for item in listing {
+        let item = item.map_err(|e| DiskMiss::Refused(format!("dir scan: {e}")))?;
+        let meta = std::fs::symlink_metadata(item.path())
+            .map_err(|e| DiskMiss::Refused(format!("dir stat: {e}")))?;
+        if meta.is_dir() {
+            total = total.saturating_add(dir_tree_bytes(&item.path())?);
+        } else {
+            total = total.saturating_add(meta.len().max(1));
+        }
+    }
+    Ok(total.max(SECTOR))
 }
 
 /// A fresh staging transaction id: an H32 of the payload identity, wall
@@ -1187,8 +1273,12 @@ pub(crate) fn write_entry_unaccounted(
 /// save: this sweep unlinks its in-flight staging file, so the first
 /// writer's install or rename fails and the save is refused. One writer
 /// per root at a time is the contract until the lease machinery lands.
-fn sweep_staging(path: &Path, owner_uid: u32) -> Result<(), DiskMiss> {
+fn sweep_staging(
+    path: &Path,
+    owner_uid: u32,
+) -> Result<std::collections::HashMap<PathBuf, u64>, DiskMiss> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut unreclaimed = std::collections::HashMap::new();
     for entry in std::fs::read_dir(path.join("staging"))
         .map_err(|e| DiskMiss::Refused(format!("staging sweep: {e}")))?
     {
@@ -1199,10 +1289,25 @@ fn sweep_staging(path: &Path, owner_uid: u32) -> Result<(), DiskMiss> {
         if !meta.is_file() || meta.uid() != owner_uid || meta.permissions().mode() & 0o077 != 0 {
             return Err(corrupt("staging holds a file this root does not own"));
         }
-        std::fs::remove_file(entry.path())
-            .map_err(|e| DiskMiss::Refused(format!("staging sweep: {e}")))?;
+        let file_path = entry.path();
+        #[cfg(test)]
+        let inject_fail = TEST_INJECT_UNLINK_FAILURE.with(|cell| cell.get());
+        #[cfg(not(test))]
+        let inject_fail = false;
+        let unlinked = if inject_fail {
+            false
+        } else {
+            match std::fs::remove_file(&file_path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        };
+        if !unlinked {
+            unreclaimed.insert(file_path, meta.len());
+        }
     }
-    Ok(())
+    Ok(unreclaimed)
 }
 
 /// Opens one file of the root with `O_NOFOLLOW` and validates it on the
@@ -1400,6 +1505,7 @@ pub(crate) type ChunkSink<'a> = dyn FnMut(u64, &[u8]) -> Result<(), DiskMiss> + 
 /// The files of one directory the root recognises as `(id, modified time, bytes)`, and the number
 /// of items it does not.
 pub(crate) type Listing = (Vec<(H64, std::time::SystemTime, u64)>, usize);
+pub(crate) type DetailedListing = (Vec<(H64, std::time::SystemTime, u64)>, usize, u64);
 
 /// Verifies one dependency end-to-end through the O_DIRECT ring — the
 /// same read path a restore will use — by streaming its exact bytes in
@@ -1492,11 +1598,15 @@ pub(crate) struct ObjectWriter {
     hasher: sha2::Sha256,
     crc: u32,
     len: u64,
+    attempted_len: u64,
+    #[cfg(test)]
+    inject_partial_write_failure: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
-        if self.file.take().is_some() {
+        if let Some(file) = self.file.take() {
+            drop(file);
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -1505,10 +1615,23 @@ impl Drop for ObjectWriter {
 impl ObjectWriter {
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
         use sha2::Digest;
+        self.attempted_len = self.attempted_len.saturating_add(bytes.len() as u64);
         let file = self
             .file
             .as_mut()
             .ok_or_else(|| DiskMiss::Refused("the object writer is finished".into()))?;
+        #[cfg(test)]
+        if self
+            .inject_partial_write_failure
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !bytes.is_empty()
+        {
+            let partial = (bytes.len() / 2).max(1);
+            let _ = file.write_all(&bytes[..partial]);
+            return Err(DiskMiss::Refused(
+                "injected partial staging write failure".into(),
+            ));
+        }
         file.write_all(bytes)
             .map_err(|e| DiskMiss::Refused(format!("staging write: {e}")))?;
         self.hasher.update(bytes);
@@ -1522,18 +1645,18 @@ impl ObjectWriter {
     /// the bytes' own length, hash and CRC32C and reused. `billing_engine` is the root's.
     pub(crate) fn finish(mut self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
         use sha2::Digest;
-        if self.len == 0 || self.len > OBJECT_BYTE_MAX {
-            return Err(corrupt(format!(
-                "an object of {} bytes is outside 1..={OBJECT_BYTE_MAX}",
-                self.len
-            )));
-        }
-        let file = self
-            .file
-            .take()
-            .ok_or_else(|| DiskMiss::Refused("the object writer is finished".into()))?;
         let staged = self.path.clone();
+        let byte_hint = self.attempted_len.max(self.len);
+        let valid_len = self.len;
+        let file = self.file.take();
         let outcome = (|| {
+            if valid_len == 0 || valid_len > OBJECT_BYTE_MAX {
+                return Err(corrupt(format!(
+                    "an object of {valid_len} bytes is outside 1..={OBJECT_BYTE_MAX}"
+                )));
+            }
+            let file =
+                file.ok_or_else(|| DiskMiss::Refused("the object writer is finished".into()))?;
             file.sync_all()
                 .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
             drop(file);
@@ -1588,7 +1711,7 @@ impl ObjectWriter {
                 Err(e) => Err(DiskMiss::Refused(format!("object install: {e}"))),
             }
         })();
-        let _ = std::fs::remove_file(&staged);
+        let _ = root.record_or_unlink_staging(&staged, byte_hint);
         outcome
     }
 }
@@ -1628,6 +1751,9 @@ impl DiskRoot {
             hasher: <sha2::Sha256 as sha2::Digest>::new(),
             crc: 0xffff_ffff,
             len: 0,
+            attempted_len: 0,
+            #[cfg(test)]
+            inject_partial_write_failure: std::sync::Arc::clone(&self.inject_partial_write_failure),
         })
     }
 
@@ -1686,34 +1812,80 @@ impl DiskRoot {
                 f.sync_all()
             })
             .map_err(|e| {
-                let _ = std::fs::remove_file(&staged);
+                let _ = self.record_or_unlink_staging(&staged, bytes.len() as u64);
                 DiskMiss::Refused(format!("manifest staging: {e}"))
             })?;
-        std::fs::rename(&staged, self.entry_path(&entry_sha)).map_err(|e| {
-            let _ = std::fs::remove_file(&staged);
+        let entry_path = self.entry_path(&entry_sha);
+        std::fs::rename(&staged, &entry_path).map_err(|e| {
+            let _ = self.record_or_unlink_staging(&staged, bytes.len() as u64);
             DiskMiss::Refused(format!("entry rename: {e}"))
         })?;
-        fsync_dir(&self.path.join("entries"))?;
-        fsync_dir(&self.path.join("staging"))?;
+        if let Err(err) = self
+            .fsync_root_dir("entries")
+            .and_then(|()| self.fsync_root_dir("staging"))
+        {
+            // Roll back the newly renamed entry file so post-rename dir-sync failure never leaves
+            // an unindexed manifest consuming disk space uncharged.
+            let _ = self.record_or_unlink_staging(&entry_path, bytes.len() as u64);
+            return Err(err);
+        }
         Ok(entry_sha)
+    }
+
+    fn fsync_root_dir(&self, sub: &str) -> Result<(), DiskMiss> {
+        #[cfg(test)]
+        {
+            let target = self
+                .inject_fsync_dir_target
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let hit = ((target == 1 || target == 3) && sub == "entries")
+                || ((target == 2 || target == 4) && sub == "staging");
+            if hit {
+                if target == 3 || target == 4 {
+                    self.inject_unlink_failure
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(DiskMiss::Refused(format!(
+                    "injected directory sync failure for {sub}"
+                )));
+            }
+        }
+        fsync_dir(&self.path.join(sub))
     }
 
     /// Every entry file under `entries/` as `(manifest digest, modified time, file bytes)`, and
     /// the number of items that are not a `<64 hex>.json` regular file of this root's owner.
     pub(crate) fn list_entries(&self) -> Result<Listing, DiskMiss> {
-        self.list_named("entries", ".json")
+        let (found, unknown, _) = self.list_named_detailed("entries", ".json")?;
+        Ok((found, unknown))
+    }
+
+    pub(crate) fn list_entries_detailed(&self) -> Result<DetailedListing, DiskMiss> {
+        self.list_named_detailed("entries", ".json")
     }
 
     /// Every object under `objects/` as `(content digest, modified time, file bytes)`, and the
     /// number of items that are not a `<64 hex>.bin` regular file of this root's owner.
     pub(crate) fn list_objects(&self) -> Result<Listing, DiskMiss> {
-        self.list_named("objects", ".bin")
+        let (found, unknown, _) = self.list_named_detailed("objects", ".bin")?;
+        Ok((found, unknown))
     }
 
-    fn list_named(&self, dir: &str, suffix: &str) -> Result<Listing, DiskMiss> {
+    pub(crate) fn list_objects_detailed(&self) -> Result<DetailedListing, DiskMiss> {
+        self.list_named_detailed("objects", ".bin")
+    }
+
+    fn list_named_detailed(&self, dir: &str, suffix: &str) -> Result<DetailedListing, DiskMiss> {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(test)]
+        if TEST_INJECT_SCAN_FAILURE.with(|cell| cell.get()) {
+            return Err(DiskMiss::Refused(format!(
+                "{dir} listing: injected scan failure"
+            )));
+        }
         let mut found = Vec::new();
         let mut unknown = 0usize;
+        let mut unknown_bytes = 0u64;
         let listing = std::fs::read_dir(self.path.join(dir))
             .map_err(|e| DiskMiss::Refused(format!("{dir} listing: {e}")))?;
         for item in listing {
@@ -1725,25 +1897,155 @@ impl DiskRoot {
                 .and_then(|stem| H64::parse(stem).ok());
             let meta = std::fs::symlink_metadata(item.path())
                 .map_err(|e| DiskMiss::Refused(format!("{dir} stat: {e}")))?;
+            #[cfg(test)]
+            let effective_uid = if id.is_some_and(|candidate| {
+                TEST_WRONG_UID_OBJECT_ID
+                    .with(|cell| cell.get())
+                    .is_some_and(|foreign| foreign == candidate.0)
+            }) {
+                self.owner_uid.wrapping_add(1)
+            } else {
+                meta.uid()
+            };
+            #[cfg(not(test))]
+            let effective_uid = meta.uid();
             match id {
-                Some(id) if meta.is_file() && meta.uid() == self.owner_uid => {
+                Some(id) if meta.is_file() && effective_uid == self.owner_uid => {
                     let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                     found.push((id, modified, meta.len()));
                 }
-                _ => unknown += 1,
+                _ => {
+                    unknown += 1;
+                    if meta.is_dir() {
+                        unknown_bytes = unknown_bytes.saturating_add(dir_tree_bytes(&item.path())?);
+                    } else {
+                        unknown_bytes = unknown_bytes.saturating_add(meta.len().max(1));
+                    }
+                }
             }
         }
-        Ok((found, unknown))
+        Ok((found, unknown, unknown_bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_unlink_failure(&self, fail: bool) {
+        self.inject_unlink_failure
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_stat_failure(&self, fail: bool) {
+        self.inject_stat_failure
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_fsync_dir_target(&self, target: u8) {
+        self.inject_fsync_dir_target
+            .store(target, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_partial_write_failure(&self, fail: bool) {
+        self.inject_partial_write_failure
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn root_key(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"fifi-kv-root-key-v1\0");
+        h.update(self.path.to_string_lossy().as_bytes());
+        h.finalize().into()
+    }
+
+    fn unlink_or_absent(&self, path: &Path) -> bool {
+        #[cfg(test)]
+        if self
+            .inject_unlink_failure
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || TEST_INJECT_UNLINK_FAILURE.with(|cell| cell.get())
+        {
+            return false;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn record_or_unlink_staging(&self, path: &Path, byte_hint: u64) -> bool {
+        let mut map = self
+            .unreclaimed_staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.unlink_or_absent(path) {
+            map.remove(path);
+            true
+        } else {
+            #[cfg(test)]
+            let stat_res = if self
+                .inject_stat_failure
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(std::io::Error::other("injected stat failure"))
+            } else {
+                std::fs::metadata(path)
+            };
+            #[cfg(not(test))]
+            let stat_res = std::fs::metadata(path);
+            let size = match stat_res {
+                Ok(m) => m.len().max(byte_hint),
+                Err(_) => byte_hint.max(SECTOR),
+            };
+            if size > 0 {
+                map.insert(path.to_path_buf(), size);
+            }
+            false
+        }
+    }
+
+    pub(crate) fn discard_object(&self, mut writer: ObjectWriter) -> bool {
+        let _ = writer.file.take();
+        let byte_hint = writer.attempted_len.max(writer.len);
+        self.record_or_unlink_staging(&writer.path, byte_hint)
+    }
+
+    pub(crate) fn retry_unreclaimed_staging(&self) {
+        let mut map = self
+            .unreclaimed_staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let pending: Vec<(PathBuf, u64)> = map.drain().collect();
+        for (path, size) in pending {
+            if !self.unlink_or_absent(&path) {
+                map.insert(path, size);
+            }
+        }
+    }
+
+    pub(crate) fn unreclaimed_staging_bytes(&self) -> u64 {
+        self.unreclaimed_staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .sum()
     }
 
     /// Removes one entry file. Its objects stay until [`Self::remove_object`].
-    pub(crate) fn remove_entry(&self, id: &H64) {
-        let _ = std::fs::remove_file(self.entry_path(id));
+    /// Returns `true` when the file is gone (or already absent), `false` if unlink failed.
+    pub(crate) fn remove_entry(&self, id: &H64) -> bool {
+        self.unlink_or_absent(&self.entry_path(id))
     }
 
-    /// Removes one object file.
-    pub(crate) fn remove_object(&self, id: &H64) {
-        let _ = std::fs::remove_file(self.object_path(id));
+    /// Removes one object file. Returns `true` when gone (or already absent), `false` on error.
+    pub(crate) fn remove_object(&self, id: &H64) -> bool {
+        self.unlink_or_absent(&self.object_path(id))
     }
 
     /// Marks an entry as used now, so a restart keeps the use order.

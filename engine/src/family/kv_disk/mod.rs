@@ -71,7 +71,7 @@ use crate::family::expert_bank::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{
@@ -496,11 +496,12 @@ pub(crate) enum Push {
 enum Command {
     Begin {
         id: u64,
-        spec: WriteSpec,
+        spec: Box<WriteSpec>,
         need: u64,
         namespace: [u8; 32],
         identity: Box<Identity>,
         reused_pinned: Vec<H64>,
+        reservation: Option<DiskWriteReservation>,
     },
     Data {
         id: u64,
@@ -528,6 +529,12 @@ struct Record {
     last_use: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UnreclaimedKind {
+    Entry,
+    Object,
+}
+
 struct State {
     /// Jobs the engine thread cancelled; the writer drops each when it next looks.
     aborted: HashSet<u64>,
@@ -550,10 +557,37 @@ struct State {
     /// object may be one an older entry already names (identical bytes are stored once); eviction
     /// must not remove it from under the manifest that is about to name it.
     pinned: std::collections::HashMap<[u8; 32], usize>,
+    /// Unique object byte sizes retained on disk solely by `pinned` after LRU or stale-tip
+    /// removed every manifest that previously named them. Prevents `State::used()` and
+    /// [`SharedDiskBudget`] from dropping credit while the pinned physical object still exists.
+    pinned_retained: std::collections::HashMap<[u8; 32], u64>,
+    /// Byte size recorded for each currently pinned object so failed unlinks during abort/release
+    /// never lose the object's size even if no manifest ever named it.
+    pinned_bytes: std::collections::HashMap<[u8; 32], u64>,
+    /// Manifest or object files whose unlink failed during eviction, abort, or purge. Retains their
+    /// on-disk byte charges in `State::used()` and [`SharedDiskBudget`] until a later unlink succeeds.
+    unreclaimed_files: std::collections::HashMap<(UnreclaimedKind, [u8; 32]), u64>,
+    /// Unattributable regular bytes present at open (incompatible/unreadable manifests, objects
+    /// shielded by incompatible manifests, or non-standard files) retained on disk.
+    retained_foreign_bytes: u64,
+    /// Staging files whose unlink failed during abort/finish/publish/open; refreshed from `DiskRoot`.
+    staging_unreclaimed_bytes: u64,
+    /// Stable canonical root key used for persistent [`SharedDiskBudget`] accounting across close/reopen.
+    root_key: [u8; 32],
+    /// Active entries that tested corrupt or missing while another concurrent reader held an
+    /// active fence. Purged once every reader fence drops so committed budget is never reclaimed
+    /// prematurely.
+    deferred_corrupt_entries: Vec<H64>,
     /// Verified-corrupt shared objects whose full manifest purge was deferred while another
     /// concurrent reader or writer still held a reference. Retried as soon as any reader or writer
     /// releases its hold so cancelled concurrent readers never leave poisoned entries indexed.
     deferred_corrupt_objects: Vec<H64>,
+    /// Optional shared physical storage budget coordinated with Honeycomb NVMe spill.
+    shared_budget: Option<Arc<SharedDiskBudget>>,
+    /// Live byte footprint currently reconciled into `shared_budget`.
+    tracked_committed_bytes: u64,
+    /// Eviction count currently reconciled into `shared_budget`.
+    tracked_evictions: u64,
 }
 
 impl State {
@@ -569,7 +603,28 @@ impl State {
                 }
             }
         }
+        for (&id, &size) in &self.pinned_retained {
+            if seen.insert(id) {
+                bytes += size;
+            }
+        }
+        for (&(kind, id), &size) in &self.unreclaimed_files {
+            match kind {
+                UnreclaimedKind::Entry => {
+                    if !self.records.iter().any(|r| r.sha.0 == id) {
+                        bytes += size;
+                    }
+                }
+                UnreclaimedKind::Object => {
+                    if seen.insert(id) {
+                        bytes += size;
+                    }
+                }
+            }
+        }
         bytes
+            .saturating_add(self.retained_foreign_bytes)
+            .saturating_add(self.staging_unreclaimed_bytes)
     }
 
     fn tick(&mut self) -> u64 {
@@ -620,18 +675,159 @@ impl Shared {
             .filter(|ns| *ns != canonical_namespace)
     }
 
+    fn is_reader_fenced(state: &State, sha: &[u8; 32]) -> bool {
+        state.reading.contains_key(sha)
+            || state
+                .shared_budget
+                .as_ref()
+                .is_some_and(|b| b.is_reader_fenced(&SharedDiskResource::KvObject(*sha)))
+    }
+
+    fn sync_budget_usage(&self, state: &mut State) {
+        state.staging_unreclaimed_bytes = self.root.unreclaimed_staging_bytes();
+        let new_used = state.used();
+        let new_ev = state.evicted;
+        if let Some(ref budget) = state.shared_budget {
+            budget.reconcile_kv_root(
+                state.root_key,
+                state.tracked_committed_bytes,
+                new_used,
+                state.tracked_evictions,
+                new_ev,
+            );
+        }
+        state.tracked_committed_bytes = new_used;
+        state.tracked_evictions = new_ev;
+    }
+
+    fn remove_entry_file(&self, state: &mut State, sha: &H64, manifest_bytes: u64) -> bool {
+        if self.root.remove_entry(sha) {
+            state
+                .unreclaimed_files
+                .remove(&(UnreclaimedKind::Entry, sha.0));
+            true
+        } else {
+            let size = state
+                .unreclaimed_files
+                .get(&(UnreclaimedKind::Entry, sha.0))
+                .copied()
+                .unwrap_or(manifest_bytes)
+                .max(
+                    std::fs::metadata(self.root.entry_path(sha))
+                        .map(|m| m.len())
+                        .unwrap_or(0),
+                );
+            if size > 0 {
+                state
+                    .unreclaimed_files
+                    .insert((UnreclaimedKind::Entry, sha.0), size);
+            }
+            false
+        }
+    }
+
+    fn remove_object_file(&self, state: &mut State, id: &H64, byte_hint: u64) -> bool {
+        if self.root.remove_object(id) {
+            state
+                .unreclaimed_files
+                .remove(&(UnreclaimedKind::Object, id.0));
+            true
+        } else {
+            let size = state
+                .unreclaimed_files
+                .get(&(UnreclaimedKind::Object, id.0))
+                .copied()
+                .unwrap_or(byte_hint)
+                .max(
+                    std::fs::metadata(self.root.object_path(id))
+                        .map(|m| m.len())
+                        .unwrap_or(0),
+                );
+            if size > 0 {
+                state
+                    .unreclaimed_files
+                    .insert((UnreclaimedKind::Object, id.0), size);
+            }
+            false
+        }
+    }
+
+    fn retry_unreclaimed_files(&self, state: &mut State) {
+        if state.unreclaimed_files.is_empty() {
+            return;
+        }
+        let pending: Vec<((UnreclaimedKind, [u8; 32]), u64)> =
+            state.unreclaimed_files.drain().collect();
+        for ((kind, id), size) in pending {
+            match kind {
+                UnreclaimedKind::Entry => {
+                    if state.records.iter().any(|r| r.sha.0 == id) {
+                        continue;
+                    }
+                    if Self::is_reader_fenced(state, &id)
+                        || !self.root.remove_entry(&H64::from_digest(id))
+                    {
+                        state.unreclaimed_files.insert((kind, id), size);
+                    }
+                }
+                UnreclaimedKind::Object => {
+                    let live = state
+                        .records
+                        .iter()
+                        .any(|r| r.objects.iter().any(|(obj_id, _)| obj_id.0 == id))
+                        || state.pinned.contains_key(&id);
+                    if live {
+                        continue;
+                    }
+                    if !self.root.remove_object(&H64::from_digest(id)) {
+                        state.unreclaimed_files.insert((kind, id), size);
+                    }
+                }
+            }
+        }
+    }
+
     /// Removes one entry and every object no other entry names.
     fn remove_record(&self, state: &mut State, at: usize) {
         let record = state.records.remove(at);
-        self.root.remove_entry(&record.sha);
-        for (id, _) in &record.objects {
-            let shared = state
+        self.remove_entry_file(state, &record.sha, record.manifest_bytes);
+        for &(id, size) in &record.objects {
+            let named = state
                 .records
                 .iter()
-                .any(|other| other.objects.iter().any(|(other_id, _)| other_id == id))
+                .any(|other| other.objects.iter().any(|(other_id, _)| other_id == &id));
+            if named {
+                continue;
+            }
+            if state.pinned.contains_key(&id.0) {
+                state.pinned_retained.entry(id.0).or_insert(size);
+            } else {
+                self.remove_object_file(state, &id, size);
+                state.pinned_retained.remove(&id.0);
+            }
+        }
+    }
+
+    /// Releases one pin hold per object in `ids`, unlinking any object no longer named by a live
+    /// manifest or held by another save and dropping any retained eviction accounting for it.
+    fn release_pinned_objects(&self, state: &mut State, ids: &[H64]) {
+        for id in ids {
+            let mut size_hint = 0u64;
+            if let Some(holds) = state.pinned.get_mut(&id.0) {
+                *holds -= 1;
+                if *holds == 0 {
+                    state.pinned.remove(&id.0);
+                    size_hint = state.pinned_bytes.remove(&id.0).unwrap_or(0);
+                }
+            }
+            let still_held = state
+                .records
+                .iter()
+                .any(|record| record.objects.iter().any(|(other, _)| other == id))
                 || state.pinned.contains_key(&id.0);
-            if !shared {
-                self.root.remove_object(id);
+            if !still_held {
+                let retained = state.pinned_retained.remove(&id.0).unwrap_or(size_hint);
+                self.remove_object_file(state, id, retained);
             }
         }
     }
@@ -648,7 +844,7 @@ impl Shared {
                 .objects
                 .iter()
                 .any(|(id, _)| id == corrupt_id);
-            if depends && !state.reading.contains_key(&state.records[idx].sha.0) {
+            if depends && !Self::is_reader_fenced(state, &state.records[idx].sha.0) {
                 self.remove_record(state, idx);
             }
         }
@@ -658,41 +854,67 @@ impl Shared {
             .any(|other| other.objects.iter().any(|(id, _)| id == corrupt_id))
             || state.pinned.contains_key(&corrupt_id.0);
         if !still_held {
-            self.root.remove_object(corrupt_id);
+            let hint = state
+                .pinned_retained
+                .remove(&corrupt_id.0)
+                .or_else(|| state.pinned_bytes.get(&corrupt_id.0).copied())
+                .unwrap_or(0);
+            self.remove_object_file(state, corrupt_id, hint);
         } else if !state.deferred_corrupt_objects.contains(corrupt_id) {
             state.deferred_corrupt_objects.push(*corrupt_id);
         }
     }
 
-    /// Retries any shared-object purges deferred while concurrent readers or writers were active.
+    /// Retries any shared-object or corrupt-entry purges deferred while concurrent readers or
+    /// writers were active, plus any previously unlinked files whose deletion failed.
     fn drain_deferred_corrupt_purges(&self, state: &mut State) {
-        if state.deferred_corrupt_objects.is_empty() {
-            return;
+        if !state.deferred_corrupt_entries.is_empty() {
+            let entries = std::mem::take(&mut state.deferred_corrupt_entries);
+            for sha in entries {
+                if Self::is_reader_fenced(state, &sha.0) {
+                    state.deferred_corrupt_entries.push(sha);
+                } else if let Some(at) = state.records.iter().position(|r| r.sha == sha) {
+                    self.remove_record(state, at);
+                }
+            }
         }
-        let pending = std::mem::take(&mut state.deferred_corrupt_objects);
-        for corrupt_id in pending {
-            self.purge_corrupt_object(state, &corrupt_id);
+        if !state.deferred_corrupt_objects.is_empty() {
+            let pending = std::mem::take(&mut state.deferred_corrupt_objects);
+            for corrupt_id in pending {
+                self.purge_corrupt_object(state, &corrupt_id);
+            }
+        }
+        self.retry_unreclaimed_files(state);
+        self.root.retry_unreclaimed_staging();
+        state.staging_unreclaimed_bytes = self.root.unreclaimed_staging_bytes();
+    }
+
+    fn evict_one_unfenced(&self, state: &mut State) -> bool {
+        let victim = state
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| !Self::is_reader_fenced(state, &record.sha.0))
+            .min_by_key(|(_, record)| record.last_use)
+            .map(|(at, _)| at);
+        if let Some(at) = victim {
+            self.remove_record(state, at);
+            state.evicted += 1;
+            true
+        } else {
+            false
         }
     }
 
     fn evict_for(&self, state: &mut State, need: u64) -> bool {
         loop {
             if state.used() + state.reserved + need <= state.quota {
+                self.sync_budget_usage(state);
                 return true;
             }
-            let victim = state
-                .records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| !state.reading.contains_key(&record.sha.0))
-                .min_by_key(|(_, record)| record.last_use)
-                .map(|(at, _)| at);
-            match victim {
-                Some(at) => {
-                    self.remove_record(state, at);
-                    state.evicted += 1;
-                }
-                None => return false,
+            if !self.evict_one_unfenced(state) {
+                self.sync_budget_usage(state);
+                return false;
             }
         }
     }
@@ -1874,14 +2096,18 @@ impl KvDisk {
             quota_bytes,
             ..OpenReport::default()
         };
-        let (entries, _unknown) = root.list_entries().map_err(|e| e.to_string())?;
-        let (objects, _unknown) = root.list_objects().map_err(|e| e.to_string())?;
+        let (entries, _unknown_entries, unknown_entry_bytes) =
+            root.list_entries_detailed().map_err(|e| e.to_string())?;
+        let (objects, _unknown_objects, unknown_object_bytes) =
+            root.list_objects_detailed().map_err(|e| e.to_string())?;
         let object_sizes: std::collections::HashMap<[u8; 32], u64> =
             objects.iter().map(|(id, _, size)| (id.0, *size)).collect();
         let mut ordered = entries;
         ordered.sort_by_key(|(_, modified, _)| *modified);
         let mut records = Vec::new();
         let mut incompatible = false;
+        let mut unreclaimed_files = std::collections::HashMap::new();
+        let mut retained_foreign_bytes = 0u64;
         for (sha, _modified, file_bytes) in ordered {
             match root.read_entry(&sha) {
                 Ok(manifest) => {
@@ -1894,7 +2120,9 @@ impl KvDisk {
                         })
                         .collect();
                     let Some(objects) = sizes else {
-                        root.remove_entry(&sha);
+                        if !root.remove_entry(&sha) {
+                            unreclaimed_files.insert((UnreclaimedKind::Entry, sha.0), file_bytes);
+                        }
                         report.dropped += 1;
                         continue;
                     };
@@ -1917,33 +2145,51 @@ impl KvDisk {
                     });
                 }
                 Err(DiskMiss::Incompatible(_)) => {
-                    // A manifest of another envelope version: its objects cannot be attributed.
+                    // A manifest of another envelope version: stays on disk and counts against
+                    // physical capacity, and its unattributable objects cannot be orphan-removed.
                     incompatible = true;
+                    retained_foreign_bytes = retained_foreign_bytes.saturating_add(file_bytes);
                     report.foreign += 1;
                 }
                 Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
-                    root.remove_entry(&sha);
+                    if !root.remove_entry(&sha) {
+                        unreclaimed_files.insert((UnreclaimedKind::Entry, sha.0), file_bytes);
+                    }
                     report.dropped += 1;
                 }
                 Err(DiskMiss::Refused(_)) => {
-                    // Unreadable now (permissions, scope): left alone, and its objects with it.
+                    // Unreadable now (permissions, scope): left on disk, counted in physical usage.
                     incompatible = true;
+                    retained_foreign_bytes = retained_foreign_bytes.saturating_add(file_bytes);
                     report.foreign += 1;
                 }
             }
         }
+        let named: HashSet<[u8; 32]> = records
+            .iter()
+            .flat_map(|record| record.objects.iter().map(|(id, _)| id.0))
+            .collect();
         if !incompatible {
-            let named: HashSet<[u8; 32]> = records
-                .iter()
-                .flat_map(|record| record.objects.iter().map(|(id, _)| id.0))
-                .collect();
-            for (id, _, _) in &objects {
+            for (id, _, size) in &objects {
                 if !named.contains(&id.0) {
-                    root.remove_object(id);
+                    if !root.remove_object(id) {
+                        unreclaimed_files.insert((UnreclaimedKind::Object, id.0), *size);
+                    }
                     report.orphans += 1;
                 }
             }
+        } else {
+            for (id, _, size) in &objects {
+                if !named.contains(&id.0) {
+                    retained_foreign_bytes = retained_foreign_bytes.saturating_add(*size);
+                }
+            }
         }
+        retained_foreign_bytes = retained_foreign_bytes
+            .saturating_add(unknown_entry_bytes)
+            .saturating_add(unknown_object_bytes);
+        let staging_unreclaimed_bytes = root.unreclaimed_staging_bytes();
+        let root_key = root.root_key();
         let clock = records.len() as u64;
         let state = State {
             aborted: HashSet::new(),
@@ -1957,7 +2203,17 @@ impl KvDisk {
             legacy_namespace,
             identity,
             pinned: std::collections::HashMap::new(),
+            pinned_retained: std::collections::HashMap::new(),
+            pinned_bytes: std::collections::HashMap::new(),
+            unreclaimed_files,
+            retained_foreign_bytes,
+            staging_unreclaimed_bytes,
+            root_key,
+            deferred_corrupt_entries: Vec::new(),
             deferred_corrupt_objects: Vec::new(),
+            shared_budget: None,
+            tracked_committed_bytes: 0,
+            tracked_evictions: 0,
         };
         let shared = Arc::new(Shared {
             root,
@@ -2028,6 +2284,42 @@ impl KvDisk {
             },
             report,
         ))
+    }
+
+    /// Attaches the authoritative [`SharedDiskBudget`] and seeds current on-disk committed bytes
+    /// and evictions so reservation credits and reader fences coordinate across both tiers.
+    pub(crate) fn attach_shared_budget(&mut self, budget: Arc<SharedDiskBudget>) {
+        let kv_quota = budget.kv_disk_quota_bytes();
+        let mut state = self.shared.lock();
+        let root_key = state.root_key;
+        state.quota = state.quota.min(kv_quota);
+        self.shared.evict_for(&mut state, 0);
+        let used = state.used();
+        let evictions = state.evicted;
+        let already_attached = state
+            .shared_budget
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &budget));
+        if already_attached {
+            budget.reconcile_kv_root(
+                root_key,
+                state.tracked_committed_bytes,
+                used,
+                state.tracked_evictions,
+                evictions,
+            );
+        } else {
+            budget.attach_persistent_kv_root(root_key, used, evictions);
+        }
+        state.tracked_committed_bytes = used;
+        state.tracked_evictions = evictions;
+        state.shared_budget = Some(budget);
+    }
+
+    pub(crate) fn sync_shared_budget(&self) {
+        let mut state = self.shared.lock();
+        self.shared.drain_deferred_corrupt_purges(&mut state);
+        self.shared.sync_budget_usage(&mut state);
     }
 
     pub(crate) fn quota_bytes(&self) -> u64 {
@@ -2674,6 +2966,7 @@ impl KvDisk {
             self.shared.remove_record(&mut state, at);
             report.dropped_stale_entries += 1;
         }
+        self.shared.sync_budget_usage(&mut state);
         let named: HashSet<[u8; 32]> = state
             .records
             .iter()
@@ -2706,6 +2999,7 @@ impl KvDisk {
             candidate,
             prompt,
             object_bytes,
+            None,
             None,
             sink,
         )
@@ -2749,12 +3043,15 @@ impl KvDisk {
         self.next_read_id = self.next_read_id.wrapping_add(1).max(1);
         let shared = Arc::clone(&self.shared);
         let cancel_bg = Arc::clone(&cancel);
+        let pre_fence = ActiveKvReadFence::acquire(&shared, candidate.sha.0);
         let (tx, rx) = mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
             .name(format!("kv-disk-reader-{read_id}"))
             .spawn(move || {
+                let mut fence_slot = Some(pre_fence);
                 let result = (|| -> Result<(Vec<u8>, ReadStats), DiskMiss> {
                     if cancel_bg.load(Ordering::Relaxed) {
+                        drop(fence_slot.take());
                         return Err(DiskMiss::Refused("the read was cancelled".into()));
                     }
                     let mut landing = Vec::new();
@@ -2772,6 +3069,7 @@ impl KvDisk {
                         &prompt,
                         &object_bytes,
                         Some(&cancel_bg),
+                        fence_slot.take(),
                         &mut |object, offset, bytes| {
                             if cancel_bg.load(Ordering::Relaxed) {
                                 return Err(DiskMiss::Refused("the read was cancelled".into()));
@@ -2785,6 +3083,7 @@ impl KvDisk {
                     )?;
                     Ok((landing, stats))
                 })();
+                drop(fence_slot.take());
                 let _ = tx.send(AsyncReadFinished {
                     rings,
                     candidate,
@@ -2900,20 +3199,74 @@ impl KvDisk {
     }
 }
 
+struct ActiveKvReadFence {
+    shared: Option<Arc<Shared>>,
+    sha: [u8; 32],
+    budget_fence: Option<DiskReaderFence>,
+}
+
+impl ActiveKvReadFence {
+    fn acquire(shared: &Arc<Shared>, sha: [u8; 32]) -> Self {
+        let mut state = shared.lock();
+        *state.reading.entry(sha).or_insert(0) += 1;
+        let budget_fence = state
+            .shared_budget
+            .as_ref()
+            .map(|b| b.acquire_reader_fence(SharedDiskResource::KvObject(sha)));
+        drop(state);
+        Self {
+            shared: Some(Arc::clone(shared)),
+            sha,
+            budget_fence,
+        }
+    }
+
+    fn release_under_lock(&mut self, state: &mut State) {
+        if self.shared.take().is_some() {
+            if let Some(count) = state.reading.get_mut(&self.sha) {
+                if *count <= 1 {
+                    state.reading.remove(&self.sha);
+                } else {
+                    *count -= 1;
+                }
+            }
+            drop(self.budget_fence.take());
+        }
+    }
+}
+
+impl Drop for ActiveKvReadFence {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            drop(self.budget_fence.take());
+            let mut state = shared.lock();
+            if let Some(count) = state.reading.get_mut(&self.sha) {
+                if *count <= 1 {
+                    state.reading.remove(&self.sha);
+                } else {
+                    *count -= 1;
+                }
+            }
+            shared.drain_deferred_corrupt_purges(&mut state);
+            shared.sync_budget_usage(&mut state);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_entry_into(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     rings: &mut [ODirectRing],
     candidate: &Candidate,
     prompt: &[u32],
     object_bytes: &[u64],
     cancel: Option<&AtomicBool>,
+    preacquired_fence: Option<ActiveKvReadFence>,
     sink: &mut ObjectSink<'_>,
 ) -> Result<ReadStats, DiskMiss> {
     let began = Instant::now();
-    {
-        let mut state = shared.lock();
-        *state.reading.entry(candidate.sha.0).or_insert(0) += 1;
-    }
+    let mut fence =
+        preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
     let mut corrupt_objects: Vec<H64> = Vec::new();
     let outcome = read_inner_on(
         shared,
@@ -2926,13 +3279,7 @@ fn read_entry_into(
         &mut corrupt_objects,
     );
     let mut state = shared.lock();
-    if let Some(count) = state.reading.get_mut(&candidate.sha.0) {
-        if *count <= 1 {
-            state.reading.remove(&candidate.sha.0);
-        } else {
-            *count -= 1;
-        }
-    }
+    fence.release_under_lock(&mut state);
     match &outcome {
         Ok(_) => {
             let stamp = state.tick();
@@ -2944,11 +3291,16 @@ fn read_entry_into(
                 record.last_use = stamp;
             }
             shared.drain_deferred_corrupt_purges(&mut state);
+            shared.sync_budget_usage(&mut state);
             drop(state);
             shared.root.touch_entry(&candidate.sha);
         }
         Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
-            if let Some(at) = state
+            if Shared::is_reader_fenced(&state, &candidate.sha.0) {
+                if !state.deferred_corrupt_entries.contains(&candidate.sha) {
+                    state.deferred_corrupt_entries.push(candidate.sha);
+                }
+            } else if let Some(at) = state
                 .records
                 .iter()
                 .position(|record| record.sha == candidate.sha)
@@ -2959,9 +3311,11 @@ fn read_entry_into(
                 shared.purge_corrupt_object(&mut state, corrupt_id);
             }
             shared.drain_deferred_corrupt_purges(&mut state);
+            shared.sync_budget_usage(&mut state);
         }
         Err(_) => {
             shared.drain_deferred_corrupt_purges(&mut state);
+            shared.sync_budget_usage(&mut state);
         }
     }
     outcome.map(|(bytes, rings_used)| ReadStats {
@@ -3275,7 +3629,7 @@ impl KvDisk {
             return Err(WriteSkip::Short);
         }
         let need = spec.new_payload_bytes() + 4_096 + 12 * spec.tokens.len() as u64;
-        let (namespace, identity) = {
+        let (namespace, identity, reservation) = {
             let mut state = self.shared.lock();
             let (namespace, identity) = self.shared.scope_pair(&state, tenant_scope);
             let stamp = state.tick();
@@ -3290,18 +3644,13 @@ impl KvDisk {
             }
             // Pin reused objects before eviction so LRU cannot remove any shared dependency while
             // we make room for the new delta objects.
-            for id in &reused_pinned {
-                *state.pinned.entry(id.0).or_insert(0) += 1;
+            for dep in spec.reused_objects.iter().flatten() {
+                *state.pinned.entry(dep.id.0).or_insert(0) += 1;
+                state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
             }
             let unpin_reused = |state: &mut State, ids: &[H64]| {
-                for id in ids {
-                    if let Some(holds) = state.pinned.get_mut(&id.0) {
-                        *holds -= 1;
-                        if *holds == 0 {
-                            state.pinned.remove(&id.0);
-                        }
-                    }
-                }
+                self.shared.release_pinned_objects(state, ids);
+                self.shared.sync_budget_usage(state);
             };
             if need > state.quota {
                 let quota = state.quota;
@@ -3313,6 +3662,27 @@ impl KvDisk {
                 unpin_reused(&mut state, &reused_pinned);
                 return Err(WriteSkip::OverQuota { need, quota });
             }
+            let root_key = state.root_key;
+            let reservation = if let Some(budget) = state.shared_budget.clone() {
+                loop {
+                    match budget.try_reserve_kv_write(root_key, need) {
+                        Ok(res) => break Some(res),
+                        Err(DiskReservationErr::InsufficientHeadroom { .. })
+                            if self.shared.evict_one_unfenced(&mut state) =>
+                        {
+                            self.shared.sync_budget_usage(&mut state);
+                        }
+                        Err(_) => {
+                            self.shared.sync_budget_usage(&mut state);
+                            let quota = state.quota;
+                            unpin_reused(&mut state, &reused_pinned);
+                            return Err(WriteSkip::OverQuota { need, quota });
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             // The filesystem must keep its reserve after this entry and what other saves have
             // promised: a shared disk that is nearly full is left alone, not filled.
             if let Some(free) = free_bytes(&self.dir)
@@ -3323,10 +3693,11 @@ impl KvDisk {
                         .saturating_add(self.min_free)
             {
                 unpin_reused(&mut state, &reused_pinned);
+                drop(reservation);
                 return Err(WriteSkip::DiskLow { free, need });
             }
             state.reserved += need;
-            (namespace, identity)
+            (namespace, identity, reservation)
         };
         self.next_id += 1;
         let id = self.next_id;
@@ -3335,24 +3706,21 @@ impl KvDisk {
             .commands
             .send(Command::Begin {
                 id,
-                spec,
+                spec: Box::new(spec),
                 need,
                 namespace,
                 identity: Box::new(identity),
                 reused_pinned: reused_pinned.clone(),
+                reservation,
             })
             .is_err()
         {
             let mut state = self.shared.lock();
             state.reserved -= need;
-            for dep_id in &reused_pinned {
-                if let Some(holds) = state.pinned.get_mut(&dep_id.0) {
-                    *holds -= 1;
-                    if *holds == 0 {
-                        state.pinned.remove(&dep_id.0);
-                    }
-                }
-            }
+            self.shared
+                .release_pinned_objects(&mut state, &reused_pinned);
+            self.shared.drain_deferred_corrupt_purges(&mut state);
+            self.shared.sync_budget_usage(&mut state);
             return Err(WriteSkip::WriterDown);
         }
         Ok(WriteJob { id, positions })
@@ -3463,6 +3831,18 @@ impl Drop for KvDisk {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+        {
+            let mut state = self.shared.lock();
+            self.shared.drain_deferred_corrupt_purges(&mut state);
+            self.shared.sync_budget_usage(&mut state);
+            let root_key = state.root_key;
+            let tracked = state.tracked_committed_bytes;
+            if tracked == 0
+                && let Some(ref budget) = state.shared_budget
+            {
+                budget.detach_persistent_kv_root(root_key);
+            }
+        }
         // The rings' memory goes back to the pool for the next open.
         let mut spares = SPARE_BUFFERS
             .lock()
@@ -3565,6 +3945,7 @@ struct Current {
     writer: Option<disk_store::ObjectWriter>,
     written_in_object: u64,
     began: Instant,
+    reservation: Option<DiskWriteReservation>,
 }
 
 fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
@@ -3588,13 +3969,14 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
                 namespace,
                 identity,
                 reused_pinned,
+                reservation,
             } => {
                 if let Some(old) = current.take() {
                     release(shared, old);
                 }
                 let mut job = Current {
                     id,
-                    spec,
+                    spec: *spec,
                     need,
                     namespace,
                     identity: *identity,
@@ -3605,6 +3987,7 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
                     writer: None,
                     written_in_object: 0,
                     began: Instant::now(),
+                    reservation,
                 };
                 match feed(shared, &mut job, &[]) {
                     Ok(None) => current = Some(job),
@@ -3648,28 +4031,35 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
     }
 }
 
-/// Drops a job's reservation and any objects it installed that no entry names.
-fn release(shared: &Shared, job: Current) {
+/// Drops any open staging file, unlinks/accounts uncommitted objects, reconciles durable +
+/// unreclaimed on-disk bytes, and only then atomically releases the in-flight reservation credit.
+fn release(shared: &Shared, mut job: Current) {
+    if let Some(writer) = job.writer.take() {
+        shared.root.discard_object(writer);
+    }
     let mut state = shared.lock();
     state.aborted.remove(&job.id);
     state.reserved = state.reserved.saturating_sub(job.need);
-    for id in job.reused_pinned.iter().chain(&job.newly_pinned) {
-        if let Some(holds) = state.pinned.get_mut(&id.0) {
-            *holds -= 1;
-            if *holds == 0 {
-                state.pinned.remove(&id.0);
-            }
-        }
-        let named = state
-            .records
-            .iter()
-            .any(|record| record.objects.iter().any(|(other, _)| other == id))
-            || state.pinned.contains_key(&id.0);
-        if !named {
-            shared.root.remove_object(id);
-        }
-    }
+    let release_ids: Vec<H64> = job
+        .reused_pinned
+        .iter()
+        .chain(&job.newly_pinned)
+        .copied()
+        .collect();
+    shared.release_pinned_objects(&mut state, &release_ids);
     shared.drain_deferred_corrupt_purges(&mut state);
+    state.staging_unreclaimed_bytes = shared.root.unreclaimed_staging_bytes();
+    let new_used = state.used();
+    let new_ev = state.evicted;
+    let prev_used = state.tracked_committed_bytes;
+    let prev_ev = state.tracked_evictions;
+    state.tracked_committed_bytes = new_used;
+    state.tracked_evictions = new_ev;
+    if let Some(res) = job.reservation.take() {
+        res.commit_reconciled(prev_used, new_used, prev_ev, new_ev);
+    } else {
+        shared.sync_budget_usage(&mut state);
+    }
 }
 
 /// Appends `bytes` across object boundaries, skipping pre-verified reused `PageChunk` dependencies.
@@ -3704,7 +4094,12 @@ fn feed(
         if job.written_in_object == size {
             let writer = job.writer.take().expect("the object writer exists");
             let installed = writer.finish(&shared.root).map_err(|e| e.to_string())?;
-            *shared.lock().pinned.entry(installed.id.0).or_insert(0) += 1;
+            let mut state = shared.lock();
+            *state.pinned.entry(installed.id.0).or_insert(0) += 1;
+            state
+                .pinned_bytes
+                .entry(installed.id.0)
+                .or_insert(installed.file_bytes);
             job.newly_pinned.push(installed.id);
             job.written_bytes = job.written_bytes.saturating_add(installed.file_bytes);
             job.installed.push(installed);
@@ -3731,6 +4126,7 @@ fn feed(
     let stamp = state.tick();
     // A tip that extends an older tip of the same load replaces it, as a restored tip is
     // replaced in memory: the next turn of that conversation reads the longer one.
+    let published_ids: Vec<[u8; 32]> = objects.iter().map(|(id, _)| id.0).collect();
     if job.spec.capture == Capture::Tip {
         let stale: Vec<usize> = state
             .records
@@ -3741,7 +4137,7 @@ fn feed(
                     && record.capture == Capture::Tip
                     && record.tokens.len() < job.spec.tokens.len()
                     && job.spec.tokens.starts_with(&record.tokens)
-                    && !state.reading.contains_key(&record.sha.0)
+                    && !Shared::is_reader_fenced(&state, &record.sha.0)
             })
             .map(|(at, _)| at)
             .collect();
@@ -3768,6 +4164,27 @@ fn feed(
             manifest_bytes,
             last_use: stamp,
         });
+    }
+    state
+        .unreclaimed_files
+        .remove(&(UnreclaimedKind::Entry, sha.0));
+    for id in published_ids {
+        state.pinned_retained.remove(&id);
+        state
+            .unreclaimed_files
+            .remove(&(UnreclaimedKind::Object, id));
+    }
+    state.staging_unreclaimed_bytes = shared.root.unreclaimed_staging_bytes();
+    let new_used = state.used();
+    let new_ev = state.evicted;
+    let prev_used = state.tracked_committed_bytes;
+    let prev_ev = state.tracked_evictions;
+    state.tracked_committed_bytes = new_used;
+    state.tracked_evictions = new_ev;
+    if let Some(res) = job.reservation.take() {
+        res.commit_reconciled(prev_used, new_used, prev_ev, new_ev);
+    } else {
+        shared.sync_budget_usage(&mut state);
     }
     Ok(Some(WriteEvent::Done {
         id: job.id,
@@ -3973,20 +4390,219 @@ pub(crate) struct Resolved {
     pub(crate) host_bytes: Option<u64>,
 }
 
-/// Shared physical storage budget, live byte accounting, and contention telemetry across standard
-/// KV disk persistence ([`HostStoreDisk`]) and Honeycomb NVMe block spilling (`SessionParkStore`).
+/// Tier identity under [`SharedDiskBudget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SharedDiskTier {
+    KvDisk,
+    Honeycomb,
+}
+
+/// Logical resource identity protected by an active [`DiskReaderFence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SharedDiskResource {
+    /// Content/manifest digest inside [`KvDisk`].
+    KvObject([u8; 32]),
+    /// Content-addressed Honeycomb spill chunk ID.
+    HoneycombChunk([u8; 32]),
+}
+
+/// Reason a [`SharedDiskBudget::try_reserve_write`] admission check refused credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiskReservationErr {
+    /// Requested reservation exceeds the tier's or shared budget's configured capacity.
+    ExceedsQuota {
+        requested_bytes: u64,
+        quota_bytes: u64,
+    },
+    /// Current committed plus in-flight reservations leave insufficient headroom until eviction
+    /// or completion releases credits.
+    InsufficientHeadroom {
+        requested_bytes: u64,
+        available_bytes: u64,
+    },
+}
+
+#[derive(Default, Debug)]
+struct TierDiskAccounting {
+    quota_bytes: u64,
+    /// Active reservations committed through `DiskWriteReservation` and protected from premature
+    /// passive reclamation until explicitly released on eviction, removal, or store close.
+    committed_reserved_bytes: u64,
+    /// Passive or externally synced tier footprint (`>= committed_reserved_bytes`).
+    reported_used_bytes: u64,
+    /// Uncommitted reservation credits currently held by in-flight writes.
+    in_flight_bytes: u64,
+    evictions: u64,
+    active_readers: u64,
+}
+
+impl TierDiskAccounting {
+    fn used_bytes(&self) -> u64 {
+        self.committed_reserved_bytes.max(self.reported_used_bytes)
+    }
+
+    fn total_reserved_or_used(&self) -> u64 {
+        self.used_bytes().saturating_add(self.in_flight_bytes)
+    }
+
+    fn release_committed(&mut self, bytes: u64) {
+        self.committed_reserved_bytes = self.committed_reserved_bytes.saturating_sub(bytes);
+        self.reported_used_bytes = self
+            .reported_used_bytes
+            .saturating_sub(bytes)
+            .max(self.committed_reserved_bytes);
+    }
+
+    fn reconcile_tracked(
+        &mut self,
+        prev_used: u64,
+        new_used: u64,
+        prev_evictions: u64,
+        new_evictions: u64,
+    ) {
+        if new_used >= prev_used {
+            self.committed_reserved_bytes = self
+                .committed_reserved_bytes
+                .saturating_add(new_used - prev_used);
+        } else {
+            self.committed_reserved_bytes = self
+                .committed_reserved_bytes
+                .saturating_sub(prev_used - new_used);
+        }
+        self.reported_used_bytes = self.committed_reserved_bytes;
+        if new_evictions > prev_evictions {
+            self.evictions = self
+                .evictions
+                .saturating_add(new_evictions - prev_evictions);
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct SharedDiskBudgetInner {
+    total_quota_bytes: u64,
+    kv_disk: TierDiskAccounting,
+    honeycomb: TierDiskAccounting,
+    active_reader_refs: HashMap<SharedDiskResource, usize>,
+    kv_root_committed: HashMap<[u8; 32], u64>,
+}
+
+impl SharedDiskBudgetInner {
+    fn tier_mut(&mut self, tier: SharedDiskTier) -> &mut TierDiskAccounting {
+        match tier {
+            SharedDiskTier::KvDisk => &mut self.kv_disk,
+            SharedDiskTier::Honeycomb => &mut self.honeycomb,
+        }
+    }
+
+    fn combined_used_and_inflight(&self) -> u64 {
+        self.kv_disk
+            .total_reserved_or_used()
+            .saturating_add(self.honeycomb.total_reserved_or_used())
+    }
+}
+
+/// RAII reservation guard for an in-flight disk write under [`SharedDiskBudget`].
+///
+/// Credits remain accounted as `in_flight_bytes` until either committed into durable tier usage
+/// (`commit` / `commit_reconciled`) or released cleanly on failure, cancellation, or drop so
+/// cancelled or failed writes can never leak credits.
+#[derive(Debug)]
+pub(crate) struct DiskWriteReservation {
+    budget: Arc<SharedDiskBudget>,
+    tier: SharedDiskTier,
+    reserved_bytes: u64,
+    kv_root_key: Option<[u8; 32]>,
+    active: bool,
+}
+
+impl DiskWriteReservation {
+    /// Atomically transitions `self.reserved_bytes` out of `in_flight_bytes` and commits
+    /// `actual_bytes` into durable tier usage (protected from premature passive reclamation).
+    pub(crate) fn commit(mut self, actual_bytes: u64) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut inner = self.budget.lock();
+        let tier = inner.tier_mut(self.tier);
+        tier.in_flight_bytes = tier.in_flight_bytes.saturating_sub(self.reserved_bytes);
+        tier.committed_reserved_bytes = tier.committed_reserved_bytes.saturating_add(actual_bytes);
+        tier.reported_used_bytes = tier
+            .reported_used_bytes
+            .saturating_add(actual_bytes)
+            .max(tier.committed_reserved_bytes);
+    }
+
+    /// Atomically releases `in_flight_bytes` and reconciles a delta-tracked tier (such as content-
+    /// addressed [`KvDisk`]) whose committed footprint reflects deduplicated records on disk.
+    pub(crate) fn commit_reconciled(
+        mut self,
+        prev_tracked: u64,
+        new_tracked: u64,
+        prev_evictions: u64,
+        new_evictions: u64,
+    ) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut inner = self.budget.lock();
+        if self.tier == SharedDiskTier::KvDisk
+            && let Some(root_key) = self.kv_root_key
+        {
+            inner.kv_root_committed.insert(root_key, new_tracked);
+        }
+        let tier = inner.tier_mut(self.tier);
+        tier.in_flight_bytes = tier.in_flight_bytes.saturating_sub(self.reserved_bytes);
+        tier.reconcile_tracked(prev_tracked, new_tracked, prev_evictions, new_evictions);
+    }
+
+    /// Cancels an uncommitted in-flight reservation immediately, releasing 100% of its credits.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cancel(self) {
+        drop(self);
+    }
+}
+
+impl Drop for DiskWriteReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut inner = self.budget.lock();
+            let tier = inner.tier_mut(self.tier);
+            tier.in_flight_bytes = tier.in_flight_bytes.saturating_sub(self.reserved_bytes);
+        }
+    }
+}
+
+/// RAII eviction fence pinning one [`SharedDiskResource`] while an active reader streams or
+/// verifies bytes on disk. Automatically releases on drop, completion, or cancellation.
+#[derive(Debug)]
+pub(crate) struct DiskReaderFence {
+    budget: Arc<SharedDiskBudget>,
+    resource: SharedDiskResource,
+    active: bool,
+}
+
+impl Drop for DiskReaderFence {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.budget.release_reader_fence(&self.resource);
+        }
+    }
+}
+
+/// Shared physical storage budget, reservation credit ledger, reader eviction fences, and
+/// contention telemetry across standard KV disk persistence ([`HostStoreDisk`]) and Honeycomb
+/// NVMe block spilling (`SessionParkStore`).
 ///
 /// Guarantees `kv_disk_quota_bytes + honeycomb_quota_bytes <= total_quota_bytes` so neither tier
 /// independently assumes ownership of the same physical disk capacity.
 #[derive(Debug)]
 pub(crate) struct SharedDiskBudget {
-    total_quota_bytes: u64,
-    kv_disk_quota_bytes: u64,
-    honeycomb_quota_bytes: u64,
-    kv_disk_used_bytes: std::sync::atomic::AtomicU64,
-    honeycomb_used_bytes: std::sync::atomic::AtomicU64,
-    kv_disk_evictions: std::sync::atomic::AtomicU64,
-    honeycomb_evictions: std::sync::atomic::AtomicU64,
+    inner: Mutex<SharedDiskBudgetInner>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3996,10 +4612,20 @@ pub(crate) struct SharedDiskBudgetSnapshot {
     pub(crate) honeycomb_quota_bytes: u64,
     pub(crate) kv_disk_used_bytes: u64,
     pub(crate) honeycomb_used_bytes: u64,
+    pub(crate) kv_disk_in_flight_bytes: u64,
+    pub(crate) honeycomb_in_flight_bytes: u64,
+    pub(crate) kv_disk_active_readers: u64,
+    pub(crate) honeycomb_active_readers: u64,
     pub(crate) contention_events: u64,
 }
 
 impl SharedDiskBudget {
+    fn lock(&self) -> MutexGuard<'_, SharedDiskBudgetInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// Partitions `total_quota_bytes` into non-overlapping sub-quotas for standard KV disk and
     /// Honeycomb NVMe spill. When `share_with_kv_disk` is true and `honeycomb_override_bytes` is
     /// `None`, splits capacity evenly (`50/50`); when an explicit Honeycomb cap is provided, it
@@ -4022,56 +4648,289 @@ impl SharedDiskBudget {
             (0, hc)
         };
         Arc::new(Self {
-            total_quota_bytes,
-            kv_disk_quota_bytes,
-            honeycomb_quota_bytes,
-            kv_disk_used_bytes: std::sync::atomic::AtomicU64::new(0),
-            honeycomb_used_bytes: std::sync::atomic::AtomicU64::new(0),
-            kv_disk_evictions: std::sync::atomic::AtomicU64::new(0),
-            honeycomb_evictions: std::sync::atomic::AtomicU64::new(0),
+            inner: Mutex::new(SharedDiskBudgetInner {
+                total_quota_bytes,
+                kv_disk: TierDiskAccounting {
+                    quota_bytes: kv_disk_quota_bytes,
+                    ..TierDiskAccounting::default()
+                },
+                honeycomb: TierDiskAccounting {
+                    quota_bytes: honeycomb_quota_bytes,
+                    ..TierDiskAccounting::default()
+                },
+                active_reader_refs: HashMap::new(),
+                kv_root_committed: HashMap::new(),
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_for_test(total_quota_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(SharedDiskBudgetInner {
+                total_quota_bytes,
+                kv_disk: TierDiskAccounting {
+                    quota_bytes: total_quota_bytes,
+                    ..TierDiskAccounting::default()
+                },
+                honeycomb: TierDiskAccounting {
+                    quota_bytes: total_quota_bytes,
+                    ..TierDiskAccounting::default()
+                },
+                active_reader_refs: HashMap::new(),
+                kv_root_committed: HashMap::new(),
+            }),
         })
     }
 
     pub(crate) fn kv_disk_quota_bytes(&self) -> u64 {
-        self.kv_disk_quota_bytes
+        self.lock().kv_disk.quota_bytes
     }
 
     pub(crate) fn honeycomb_quota_bytes(&self) -> u64 {
-        self.honeycomb_quota_bytes
+        self.lock().honeycomb.quota_bytes
+    }
+
+    /// Atomically reserves `bytes` of in-flight write credit on `tier` after verifying both the
+    /// tier quota and the combined physical budget have headroom.
+    pub(crate) fn try_reserve_write(
+        self: &Arc<Self>,
+        tier: SharedDiskTier,
+        bytes: u64,
+    ) -> Result<DiskWriteReservation, DiskReservationErr> {
+        self.try_reserve_write_inner(tier, None, bytes)
+    }
+
+    pub(crate) fn try_reserve_kv_write(
+        self: &Arc<Self>,
+        root_key: [u8; 32],
+        bytes: u64,
+    ) -> Result<DiskWriteReservation, DiskReservationErr> {
+        self.try_reserve_write_inner(SharedDiskTier::KvDisk, Some(root_key), bytes)
+    }
+
+    fn try_reserve_write_inner(
+        self: &Arc<Self>,
+        tier: SharedDiskTier,
+        kv_root_key: Option<[u8; 32]>,
+        bytes: u64,
+    ) -> Result<DiskWriteReservation, DiskReservationErr> {
+        let mut inner = self.lock();
+        let total_quota = inner.total_quota_bytes;
+        let combined_used = inner.combined_used_and_inflight();
+        let tier_quota = match tier {
+            SharedDiskTier::KvDisk => inner.kv_disk.quota_bytes,
+            SharedDiskTier::Honeycomb => inner.honeycomb.quota_bytes,
+        };
+        let effective_quota = tier_quota.min(total_quota);
+        if bytes > effective_quota {
+            return Err(DiskReservationErr::ExceedsQuota {
+                requested_bytes: bytes,
+                quota_bytes: effective_quota,
+            });
+        }
+        let tier_used = match tier {
+            SharedDiskTier::KvDisk => inner.kv_disk.total_reserved_or_used(),
+            SharedDiskTier::Honeycomb => inner.honeycomb.total_reserved_or_used(),
+        };
+        let tier_headroom = tier_quota.saturating_sub(tier_used);
+        let total_headroom = total_quota.saturating_sub(combined_used);
+        let available = tier_headroom.min(total_headroom);
+        if bytes > available {
+            return Err(DiskReservationErr::InsufficientHeadroom {
+                requested_bytes: bytes,
+                available_bytes: available,
+            });
+        }
+        let acc = inner.tier_mut(tier);
+        acc.in_flight_bytes = acc.in_flight_bytes.saturating_add(bytes);
+        Ok(DiskWriteReservation {
+            budget: Arc::clone(self),
+            tier,
+            reserved_bytes: bytes,
+            kv_root_key,
+            active: true,
+        })
+    }
+
+    /// Attaches or idempotently reconciles a persistent `KvDisk` root so committed on-disk bytes
+    /// remain tracked across close/reopen without double-counting.
+    pub(crate) fn attach_persistent_kv_root(
+        &self,
+        root_key: [u8; 32],
+        used_bytes: u64,
+        evictions: u64,
+    ) {
+        let mut inner = self.lock();
+        let prev = inner
+            .kv_root_committed
+            .insert(root_key, used_bytes)
+            .unwrap_or(0);
+        inner
+            .kv_disk
+            .reconcile_tracked(prev, used_bytes, 0, evictions);
+    }
+
+    /// Explicitly detaches a persistent `KvDisk` root from `SharedDiskBudget` and releases its
+    /// tracked committed bytes (for empty closes or after external removal of the backing root).
+    pub(crate) fn detach_persistent_kv_root(&self, root_key: [u8; 32]) -> u64 {
+        let mut inner = self.lock();
+        let released = inner.kv_root_committed.remove(&root_key).unwrap_or(0);
+        if released > 0 {
+            inner.kv_disk.release_committed(released);
+        }
+        released
+    }
+
+    /// Seeds initial committed usage when attaching an already-populated tier store.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn seed_tier(&self, tier: SharedDiskTier, used_bytes: u64, evictions: u64) {
+        let mut inner = self.lock();
+        let acc = inner.tier_mut(tier);
+        acc.committed_reserved_bytes = acc.committed_reserved_bytes.saturating_add(used_bytes);
+        acc.reported_used_bytes = acc.committed_reserved_bytes;
+        acc.evictions = acc.evictions.saturating_add(evictions);
+    }
+
+    /// Reconciles delta changes from a keyed persistent `KvDisk` root without altering active
+    /// in-flight write reservations.
+    pub(crate) fn reconcile_kv_root(
+        &self,
+        root_key: [u8; 32],
+        prev_used: u64,
+        new_used: u64,
+        prev_evictions: u64,
+        new_evictions: u64,
+    ) {
+        let mut inner = self.lock();
+        inner.kv_root_committed.insert(root_key, new_used);
+        inner
+            .kv_disk
+            .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
+    }
+
+    /// Reconciles delta changes from a tier (adding newly committed bytes or releasing evicted ones)
+    /// without altering active in-flight write reservations.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reconcile_tier(
+        &self,
+        tier: SharedDiskTier,
+        prev_used: u64,
+        new_used: u64,
+        prev_evictions: u64,
+        new_evictions: u64,
+    ) {
+        let mut inner = self.lock();
+        inner
+            .tier_mut(tier)
+            .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
+    }
+
+    /// Explicitly releases committed bytes belonging to evicted, purged, or closed entries.
+    pub(crate) fn release_committed(&self, tier: SharedDiskTier, bytes: u64) {
+        let mut inner = self.lock();
+        inner.tier_mut(tier).release_committed(bytes);
+    }
+
+    /// Releases committed bytes for an evicted entry and records `evictions` contention events.
+    pub(crate) fn release_committed_and_evict(
+        &self,
+        tier: SharedDiskTier,
+        bytes: u64,
+        evictions: u64,
+    ) {
+        let mut inner = self.lock();
+        let acc = inner.tier_mut(tier);
+        acc.release_committed(bytes);
+        acc.evictions = acc.evictions.saturating_add(evictions);
+    }
+
+    pub(crate) fn record_eviction(&self, tier: SharedDiskTier, evictions: u64) {
+        let mut inner = self.lock();
+        let acc = inner.tier_mut(tier);
+        acc.evictions = acc.evictions.saturating_add(evictions);
+    }
+
+    /// Acquires an RAII eviction fence pinning `resource` while an active reader holds it.
+    pub(crate) fn acquire_reader_fence(
+        self: &Arc<Self>,
+        resource: SharedDiskResource,
+    ) -> DiskReaderFence {
+        let mut inner = self.lock();
+        *inner.active_reader_refs.entry(resource).or_insert(0) += 1;
+        let tier = match resource {
+            SharedDiskResource::KvObject(_) => SharedDiskTier::KvDisk,
+            SharedDiskResource::HoneycombChunk(_) => SharedDiskTier::Honeycomb,
+        };
+        let acc = inner.tier_mut(tier);
+        acc.active_readers = acc.active_readers.saturating_add(1);
+        DiskReaderFence {
+            budget: Arc::clone(self),
+            resource,
+            active: true,
+        }
+    }
+
+    fn release_reader_fence(&self, resource: &SharedDiskResource) {
+        let mut inner = self.lock();
+        if let Some(cnt) = inner.active_reader_refs.get_mut(resource) {
+            if *cnt <= 1 {
+                inner.active_reader_refs.remove(resource);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        let tier = match resource {
+            SharedDiskResource::KvObject(_) => SharedDiskTier::KvDisk,
+            SharedDiskResource::HoneycombChunk(_) => SharedDiskTier::Honeycomb,
+        };
+        let acc = inner.tier_mut(tier);
+        acc.active_readers = acc.active_readers.saturating_sub(1);
+    }
+
+    pub(crate) fn is_reader_fenced(&self, resource: &SharedDiskResource) -> bool {
+        self.lock().active_reader_refs.contains_key(resource)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_readers_for_resource(&self, resource: &SharedDiskResource) -> usize {
+        self.lock()
+            .active_reader_refs
+            .get(resource)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(crate) fn set_kv_disk_state(&self, used_bytes: u64, evictions: u64) {
-        self.kv_disk_used_bytes
-            .store(used_bytes, std::sync::atomic::Ordering::Relaxed);
-        self.kv_disk_evictions
-            .store(evictions, std::sync::atomic::Ordering::Relaxed);
+        let mut inner = self.lock();
+        let kv = &mut inner.kv_disk;
+        kv.reported_used_bytes = used_bytes.max(kv.committed_reserved_bytes);
+        kv.evictions = kv.evictions.max(evictions);
     }
 
     pub(crate) fn set_honeycomb_state(&self, used_bytes: u64, evictions: u64) {
-        self.honeycomb_used_bytes
-            .store(used_bytes, std::sync::atomic::Ordering::Relaxed);
-        self.honeycomb_evictions
-            .store(evictions, std::sync::atomic::Ordering::Relaxed);
+        let mut inner = self.lock();
+        let hc = &mut inner.honeycomb;
+        hc.reported_used_bytes = used_bytes.max(hc.committed_reserved_bytes);
+        hc.evictions = hc.evictions.max(evictions);
     }
 
     pub(crate) fn snapshot(&self) -> SharedDiskBudgetSnapshot {
-        let kv_ev = self
-            .kv_disk_evictions
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let hc_ev = self
-            .honeycomb_evictions
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let inner = self.lock();
         SharedDiskBudgetSnapshot {
-            total_quota_bytes: self.total_quota_bytes,
-            kv_disk_quota_bytes: self.kv_disk_quota_bytes,
-            honeycomb_quota_bytes: self.honeycomb_quota_bytes,
-            kv_disk_used_bytes: self
-                .kv_disk_used_bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
-            honeycomb_used_bytes: self
-                .honeycomb_used_bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
-            contention_events: kv_ev.saturating_add(hc_ev),
+            total_quota_bytes: inner.total_quota_bytes,
+            kv_disk_quota_bytes: inner.kv_disk.quota_bytes,
+            honeycomb_quota_bytes: inner.honeycomb.quota_bytes,
+            kv_disk_used_bytes: inner.kv_disk.used_bytes(),
+            honeycomb_used_bytes: inner.honeycomb.used_bytes(),
+            kv_disk_in_flight_bytes: inner.kv_disk.in_flight_bytes,
+            honeycomb_in_flight_bytes: inner.honeycomb.in_flight_bytes,
+            kv_disk_active_readers: inner.kv_disk.active_readers,
+            honeycomb_active_readers: inner.honeycomb.active_readers,
+            contention_events: inner
+                .kv_disk
+                .evictions
+                .saturating_add(inner.honeycomb.evictions),
         }
     }
 }
@@ -5361,6 +6220,7 @@ mod frame_dedup_tests {
             &prompt1,
             &t1_layout.object_bytes(),
             Some(&cancelled),
+            None,
             &mut |object, offset, bytes| {
                 t1_layout
                     .scatter(object, offset, bytes, &mut put1)
@@ -5718,6 +6578,223 @@ mod frame_dedup_tests {
             got, t2_slab,
             "restored mixed SWA + full-layer slab must match byte-for-byte"
         );
+    }
+
+    #[test]
+    fn eviction_during_reused_object_write_retains_pinned_credit_and_refuses_quota_overrun() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("c");
+
+        let fixed_bytes = 64_000usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+        let frame_bytes = frame_rows * row_bytes; // 32_768 B per frame
+
+        let build_turn = |rows: usize, fixed_seed: u8| -> (SlabLayout, Vec<u8>) {
+            let frames_per_layer = rows.div_ceil(frame_rows);
+            let total_bytes = fixed_bytes + frames_per_layer * frame_bytes;
+            let mut slab = vec![0u8; total_bytes];
+            slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, fixed_seed));
+            let mut cursor = fixed_bytes;
+            let mut layout = SlabLayout {
+                objects: vec![vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }]],
+                roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+            };
+            layout
+                .push_framed_linear_layer(0, rows, frame_rows, |first_pos, valid_rows| {
+                    let len = valid_rows * row_bytes;
+                    let frame_idx = first_pos / frame_rows;
+                    let seed = 17u8.wrapping_add(frame_idx as u8);
+                    slab[cursor..cursor + len].copy_from_slice(&pattern_bytes(len, seed));
+                    let run = Run {
+                        slab: cursor,
+                        bytes: len,
+                    };
+                    cursor += len;
+                    Ok(vec![run])
+                })
+                .unwrap();
+            (layout, slab)
+        };
+
+        // Turn 1: fixed (64_000 B) + 2 frames (65_536 B) = 129_536 B objects (~130 KiB + manifest).
+        // Turn 2 reuses the 2 frames (65_536 B) and reserves new fixed (64_000 B) + 2 new frames
+        // (65_536 B) + manifest reserve (4_096 + 12 * 4_097 = 53_260 B) = 182_796 B delta.
+        // Quota = 300_000 B forces eviction of Turn 1 (130 KiB + 182_796 > 300_000), holds Turn 2
+        // + retained reused frames (65_536 + 182_796 = 248_332 B), and refuses Turn 3 (108_684 B,
+        // which would fit at 291_480 B if retained pinned bytes dropped to 0, but overflows at
+        // 357_016 B when retained bytes stay charged).
+        let quota = 300_000u64;
+        let budget = super::SharedDiskBudget::partition(quota, Some(0), true);
+        let (mut cache, _) = KvDisk::open(&cache_dir, quota, &test_load()).unwrap();
+        cache.attach_shared_budget(Arc::clone(&budget));
+
+        let turn1_tokens = make_tokens(2_049, 200);
+        let (t1_layout, t1_slab) = build_turn(2_048, 10);
+        assert!(matches!(
+            write_from_slab(
+                &mut cache,
+                turn1_tokens.clone(),
+                Capture::Periodic,
+                &t1_layout,
+                &t1_slab,
+            )
+            .unwrap(),
+            WriteEvent::Done { .. }
+        ));
+        let reused = cache.reusable_page_chunks(&{
+            let mut k = turn1_tokens.clone();
+            k.extend((0..2_048u32).map(|i| 800_000 + i));
+            k
+        });
+        assert_eq!(reused.len(), 2);
+        let reused_bytes: u64 = reused.values().map(|d| d.file_bytes).sum();
+        assert_eq!(reused_bytes, 2 * frame_bytes as u64);
+
+        let mut turn2_tokens = turn1_tokens.clone();
+        turn2_tokens.extend((0..2_048u32).map(|i| 800_000 + i));
+        let (t2_layout, t2_slab) = build_turn(4_096, 20);
+        let obj_bytes = t2_layout.object_bytes();
+        let reused_objects: Vec<Option<Dependency>> = t2_layout
+            .roles
+            .iter()
+            .enumerate()
+            .map(|(idx, role)| match *role {
+                ObjectRole::PageChunk {
+                    layer,
+                    first_pos,
+                    valid_rows,
+                } => reused
+                    .get(&(layer, first_pos, valid_rows))
+                    .filter(|d| d.file_bytes == obj_bytes[idx])
+                    .cloned(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reused_objects.iter().filter(|d| d.is_some()).count(), 2);
+
+        let job2 = cache
+            .begin_write(WriteSpec {
+                tokens: turn2_tokens.clone(),
+                capture: Capture::Tip,
+                object_bytes: obj_bytes.clone(),
+                object_roles: t2_layout.roles.clone(),
+                reused_objects: reused_objects.clone(),
+            })
+            .expect("evicting Turn 1 leaves reused frames + delta within quota");
+
+        assert_eq!(cache.entry_count(), 0, "Turn 1 manifest must be evicted");
+        {
+            let state = cache.shared.lock();
+            assert_eq!(
+                state.used(),
+                reused_bytes,
+                "evicted-manifest pinned reused objects must remain accounted in State::used()"
+            );
+            assert!(
+                state.reserved > 0,
+                "Turn 2 delta must be reserved while in flight"
+            );
+        }
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, reused_bytes);
+
+        // Concurrent Turn 3 asking for 80_000 B fits only if reused_bytes were forgotten!
+        let err3 = cache
+            .begin_write(WriteSpec {
+                tokens: make_tokens(2_049, 900),
+                capture: Capture::Periodic,
+                object_bytes: vec![80_000],
+                object_roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+                reused_objects: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err3, WriteSkip::OverQuota { .. }),
+            "retained pinned bytes + reserved delta must reject Turn 3 with OverQuota, got {err3:?}"
+        );
+
+        // Stream Turn 2 delta bytes and confirm publication adopts pinned_retained without double-counting.
+        let mut delta_payload = Vec::new();
+        for (idx, runs) in t2_layout.objects.iter().enumerate() {
+            if reused_objects[idx].is_none() {
+                for run in runs {
+                    delta_payload.extend_from_slice(&t2_slab[run.slab..run.slab + run.bytes]);
+                }
+            }
+        }
+        for chunk in delta_payload.chunks(4_096) {
+            let mut chunk = chunk.to_vec();
+            loop {
+                match cache.push(&job2, chunk) {
+                    Push::Sent => break,
+                    Push::Full(back) => {
+                        chunk = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Push::Dead => panic!("writer stopped"),
+                }
+            }
+        }
+        assert!(cache.wait_idle(Duration::from_secs(60)));
+        assert!(matches!(
+            cache.poll().as_slice(),
+            [WriteEvent::Done {
+                positions: 4_096,
+                ..
+            }]
+        ));
+        {
+            let state = cache.shared.lock();
+            assert!(
+                state.pinned_retained.is_empty(),
+                "publish must transfer reused objects back into state.records"
+            );
+            assert!(state.used() <= quota);
+        }
+        let mut prompt2 = turn2_tokens.clone();
+        prompt2.push(999_999);
+        let (_, _, got2) = read_to_slab(&mut cache, &prompt2, &t2_layout, t2_slab.len());
+        assert_eq!(got2, t2_slab);
+
+        // Second cycle: evict Turn 2 during Turn 3 begin_write (reusing the same 2 frames), then ABORT
+        // Turn 3; unreferenced retained objects must be unlinked and all budget credits released to 0.
+        let reused_paths: Vec<_> = reused
+            .values()
+            .map(|d| cache.shared.root.object_path(&d.id))
+            .collect();
+        let mut turn3_tokens = turn2_tokens.clone();
+        turn3_tokens.push(777_777);
+        let job3 = cache
+            .begin_write(WriteSpec {
+                tokens: turn3_tokens,
+                capture: Capture::Tip,
+                object_bytes: obj_bytes,
+                object_roles: t2_layout.roles,
+                reused_objects,
+            })
+            .expect("Turn 3 evicts Turn 2 while pinning reused frames");
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, reused_bytes);
+        cache.abort(&job3);
+        assert!(cache.wait_idle(Duration::from_secs(30)));
+        {
+            let state = cache.shared.lock();
+            assert!(state.pinned.is_empty());
+            assert!(state.pinned_retained.is_empty());
+            assert_eq!(state.used(), 0);
+        }
+        for path in reused_paths {
+            assert!(
+                !path.exists(),
+                "aborted writer must unlink retained object once last pin drops: {path:?}"
+            );
+        }
+        let snap = budget.snapshot();
+        assert_eq!(snap.kv_disk_used_bytes, 0);
+        assert_eq!(snap.kv_disk_in_flight_bytes, 0);
     }
 }
 
