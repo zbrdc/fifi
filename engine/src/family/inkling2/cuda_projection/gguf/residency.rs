@@ -246,10 +246,15 @@ impl ResidentExperts {
             &mut store,
             &mut source,
         )?;
-        Ok(Self {
+        let mut resident = Self {
             placement,
             ..Self::empty(banks, LoadPolicy::DISCRETE)
-        })
+        };
+        let loaded_layers: Vec<u32> = resident.banks.keys().copied().collect();
+        for layer in loaded_layers {
+            resident.record_whole_table(layer, experts, bytes);
+        }
+        Ok(resident)
     }
 
     /// Packed tensors can have different sizes in each layer. Allocate both
@@ -680,12 +685,12 @@ impl ResidentExperts {
         self.layer_tables.get(&layer)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) fn indexed_occupancy_summary(&self) -> LayerOccupancySnapshot {
         sum_indexed_occupancy_snapshots(self.layer_tables.values())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) fn total_occupancy_summary(&self) -> LayerOccupancySnapshot {
         sum_occupancy_snapshots(self.layer_tables.values())
     }
@@ -1280,6 +1285,10 @@ mod compaction_tests {
             resident.indexed_occupancy_summary().resident_bytes,
             2 * block_bytes
         );
+        assert_eq!(
+            resident.total_occupancy_summary().resident_bytes,
+            2 * block_bytes
+        );
         assert!(resident.can_swap_compacted_slot(experts, layer, 3, 2));
         assert!(!resident.can_swap_compacted_slot(experts, layer, 0, 2));
         assert!(!resident.can_swap_compacted_slot(experts, layer, 3, 1));
@@ -1292,6 +1301,10 @@ mod compaction_tests {
         assert_eq!(resident.bytes(), bytes_before, "zero net VRAM delta");
         assert_eq!(
             resident.indexed_occupancy_summary().resident_bytes,
+            2 * block_bytes
+        );
+        assert_eq!(
+            resident.total_occupancy_summary().resident_bytes,
             2 * block_bytes
         );
         assert!(

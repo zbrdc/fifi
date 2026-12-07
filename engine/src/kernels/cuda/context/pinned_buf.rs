@@ -441,7 +441,7 @@ impl PinnedUploader {
 
     /// Total CUDA page-locked host RAM bytes held by both staging buffers (`ResourceLedger`
     /// software `pinned_bytes`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn pinned_bytes(&self) -> u64 {
         (self.bufs[0].len() as u64).saturating_add(self.bufs[1].len() as u64)
     }

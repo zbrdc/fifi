@@ -7974,14 +7974,16 @@ mod tests {
             compute_stream.record_timing(&t1).expect("ov t1");
             compute_stream.synchronize().expect("sync overlap");
             src_pinned.wait(&sync_ev).expect("wait overlap pinned");
+            let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
             if iter > 0 {
+                host_wall_overlap_ms += wall_ms;
                 overlap_ms += f64::from(t0.elapsed_ms_since(&t1).expect("ov elapsed"));
-                host_wall_overlap_ms += t_wall.elapsed().as_secs_f64() * 1e3;
             }
         }
         let overlap_avg_ms = (overlap_ms / iters as f64).max(1e-6);
         let host_wall_overlap_avg_ms = (host_wall_overlap_ms / iters as f64).max(1e-6);
-        let gpu_idle_exposed_stall_ms = (host_wall_overlap_avg_ms - overlap_avg_ms).max(0.0);
+        let host_dispatch_sync_overhead_ms = (host_wall_overlap_avg_ms - overlap_avg_ms).max(0.0);
+        let gpu_idle_exposed_stall_ms = (overlap_avg_ms - d2d_coal_avg_ms).max(0.0);
         let serial_sum_ms = h2d_coal_avg_ms + d2d_coal_avg_ms;
         let overlap_savings_pct = if serial_sum_ms > 0.0 {
             ((serial_sum_ms - overlap_avg_ms) / serial_sum_ms) * 100.0
@@ -8063,6 +8065,7 @@ mod tests {
             "h2d_pct_of_prior": ceiling_util_pct,
             "overlap_ms": overlap_avg_ms,
             "host_wall_overlap_ms": host_wall_overlap_avg_ms,
+            "host_dispatch_sync_overhead_ms": host_dispatch_sync_overhead_ms,
             "gpu_idle_exposed_stall_ms": gpu_idle_exposed_stall_ms,
             "serial_sum_ms": serial_sum_ms,
             "overlap_savings_pct": overlap_savings_pct,
@@ -8286,11 +8289,14 @@ mod tests {
             .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup").max(256))
             .expect("fixup");
         let io = StepIo {
-            ctx: &ctx,
-            weights: &weights,
+            family: "pressure_qual",
+            ctx: ctx.as_ref(),
             stream: &stream,
+            weights: &weights,
+            derived: None,
             product_q8: &product_q8,
             fixup: &fixup,
+            exact: false,
         };
         let run_forward = |store: &CompactedExpertStore, n: usize| -> Vec<u32> {
             let mut host = vec![0.0f32; n * hidden];
@@ -8414,6 +8420,20 @@ mod tests {
         assert!(store.total_occupancy_summary().staging_bytes > 0);
         assert!(store.pinned_host_bytes() > store.scratch.ids_pinned.borrow().len() as u64);
 
+        // 2c. Immediate pressure oscillation back to slack within `min_evict_dwell_epochs` must be
+        //     resisted (zero premature restore thrash).
+        let slack_demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes: 2 << 30,
+            host_available_bytes: Some(32 << 30),
+            ..MemoryPressureDemand::default()
+        };
+        let osc_hold = store.plan(&heat, slack_demand);
+        assert!(
+            osc_hold.to_restore.is_empty(),
+            "hysteresis dwell must resist immediate pressure oscillation right after compaction"
+        );
+
         // 3. Repeated async migrations (3 distinct hot-set shifts) with 0-ULP GPU parity each time.
         let mut total_rebalanced = 0usize;
         let shift_ranges = [24..28, 28..32, 16..20];
@@ -8473,10 +8493,10 @@ mod tests {
         let (rem, freed) = sim_table
             .release_slot_reader(0, BlockReaderKind::CopySource)
             .unwrap();
-        assert_eq!((rem, freed), (0, expert_bytes));
+        assert_eq!((rem, freed), (0, Some(expert_bytes)));
         assert_eq!(sim_table.slot_state(0).unwrap(), BlockSlotState::Free);
 
-        // Stage + cancel -> returns slot to Free cleanly; stage + expire -> Poisoned retained in occupied bytes.
+        // Stage + abort -> returns slot to Free cleanly; stage + expire -> Poisoned retained in occupied bytes.
         let cold_block = (0..n_experts as u32)
             .find(|&b| sim_table.slot_of(b).is_none())
             .expect("cold block");
@@ -8485,7 +8505,7 @@ mod tests {
             .unwrap();
         assert_eq!(s_cancel, 0);
         assert_eq!(sim_table.occupancy_snapshot().staging_bytes, expert_bytes);
-        sim_table.cancel_staging(s_cancel).unwrap();
+        sim_table.abort_stage(s_cancel).unwrap();
         assert_eq!(
             sim_table.slot_state(s_cancel).unwrap(),
             BlockSlotState::Free
@@ -8508,14 +8528,7 @@ mod tests {
         assert_eq!(sim_table.reclaim_poisoned(s_exp).unwrap(), expert_bytes);
         sim_table.check_invariants().unwrap();
 
-        // 5. Oscillation dwell resistance followed by clean full restoration (`Indexed -> Full`)
-        //    with 0-ULP GPU output parity.
-        let slack_demand = MemoryPressureDemand {
-            deficit_bytes: 0,
-            slack_bytes: 2 << 30,
-            host_available_bytes: Some(32 << 30),
-            ..MemoryPressureDemand::default()
-        };
+        // 5. Clean full restoration (`Indexed -> Full`) with 0-ULP GPU output parity.
         let restore_plan = store.plan(
             &heat,
             MemoryPressureDemand {

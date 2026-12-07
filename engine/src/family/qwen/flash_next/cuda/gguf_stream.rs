@@ -342,11 +342,11 @@ impl ExpertCache {
     pub(in crate::family::qwen::flash_next) fn totals(&self) -> StreamTotals {
         self.totals
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(in crate::family::qwen::flash_next) fn occupancy_summary(&self) -> LayerOccupancySnapshot {
         sum_occupancy_snapshots(self.layers.iter().map(|c| &c.table))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(in crate::family::qwen::flash_next) fn pinned_host_bytes(&self) -> u64 {
         self.stager.pinned_host_bytes_with(&self.store)
     }

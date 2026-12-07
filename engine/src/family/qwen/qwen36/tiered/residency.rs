@@ -340,7 +340,9 @@ impl ResidencyTable {
 #[cfg(test)]
 mod tests {
     use super::super::PolicyMode;
-    use super::{ReaderKind, ResidencyError, ResidencyTable, SlotState, TieredConfig};
+    use super::{
+        LayerOccupancySnapshot, ReaderKind, ResidencyError, ResidencyTable, SlotState, TieredConfig,
+    };
 
     fn table(slots: usize) -> ResidencyTable {
         let mut cfg = TieredConfig::qwen36(slots, PolicyMode::Adaptive);
@@ -559,7 +561,7 @@ mod tests {
             experts: 8,
             top_k: 2,
             bank_slots_per_layer: 3,
-            mode: super::super::PolicyMode::Lru,
+            mode: PolicyMode::Adaptive,
             swaps_per_token: 1.0,
             decay: 0.99,
         };

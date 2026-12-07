@@ -959,19 +959,15 @@ impl MemoryPressureDemand {
         prefill_active: bool,
         prefill_chunk_tokens: usize,
     ) -> Self {
-        let usable_free = dev
-            .free_physical_bytes()
-            .saturating_sub(dev.transient_peak_bytes)
-            .saturating_sub(outstanding_commitment_bytes);
+        let free_physical = dev.free_physical_bytes();
         let total_needed = kv_growth_bytes
             .saturating_add(workspace_peak_bytes)
             .saturating_add(transient_migration_overlap_bytes);
-        let deficit_bytes = total_needed.saturating_sub(usable_free);
-        let slack_bytes = if deficit_bytes == 0 {
-            usable_free.saturating_sub(total_needed)
-        } else {
-            0
-        };
+        let effective_demand = total_needed
+            .saturating_add(dev.transient_peak_bytes)
+            .saturating_add(outstanding_commitment_bytes);
+        let deficit_bytes = effective_demand.saturating_sub(free_physical);
+        let slack_bytes = free_physical.saturating_sub(effective_demand);
         let host_available_bytes = host.map(|h| {
             h.available_with_reclaim_bytes()
                 .saturating_sub(h.transient_peak_bytes)
@@ -992,10 +988,10 @@ impl MemoryPressureDemand {
         }
     }
 
-    /// True when host-RAM admission headroom is below `min_host_headroom_bytes`.
+    /// True when host-RAM admission headroom is exhausted or below `min_host_headroom_bytes`.
     pub(crate) const fn has_tight_host_capacity(&self, min_host_headroom_bytes: u64) -> bool {
         match self.host_available_bytes {
-            Some(avail) => avail < min_host_headroom_bytes,
+            Some(avail) => avail == 0 || avail < min_host_headroom_bytes,
             None => false,
         }
     }
@@ -5406,16 +5402,25 @@ mod tests {
         assert_eq!(explicit_unqual.policy, MoeEvictPolicy::Static);
         assert_eq!(explicit_unqual.resolution_source(), "explicit-env");
 
-        // 6. Conditional-default policy resolver upgrades Inkling-2 active eviction to `Auto` on
-        //    discrete SM86+ while honoring explicit `static` rollback.
-        let inkling_auto = MoeEvictConfig::parse_env_full(
+        // 6. Conditional-default policy resolver upgrades qualified discrete SM86+ active
+        //    eviction to `Auto` while keeping unqualified families (`family_qualified = false`)
+        //    and explicit `static` rollbacks conservative.
+        let qualified_auto = MoeEvictConfig::parse_env_full(
             None, None, None, None, None, None, None, None, None, None,
         )
         .unwrap()
         .enabled_for_eviction()
         .resolve_policy_with_capability(sm86_fit);
-        assert!(inkling_auto.enabled);
-        assert_eq!(inkling_auto.policy, MoeEvictPolicy::Auto);
+        assert!(qualified_auto.enabled);
+        assert_eq!(qualified_auto.policy, MoeEvictPolicy::Auto);
+        let unqualified_static = MoeEvictConfig::parse_env_full(
+            None, None, None, None, None, None, None, None, None, None,
+        )
+        .unwrap()
+        .enabled_for_eviction()
+        .resolve_policy_with_capability(sm86_unqualified_family);
+        assert!(unqualified_static.enabled);
+        assert_eq!(unqualified_static.policy, MoeEvictPolicy::Static);
 
         // 7. Host spillover parser unifies with `parse_host_expert_bytes_override`: canonical and
         //    non-canonical zero spellings stay `false`, positive bytes return `true`, and invalid
@@ -5489,6 +5494,42 @@ mod tests {
         assert_eq!(slack_demand.deficit_bytes, 0);
         assert_eq!(slack_demand.slack_bytes, 1024 << 20);
 
+        // Overcommitted transient + outstanding commitments preserve full shortfall even with 0 new KV growth.
+        let overcommit = MemoryPressureDemand::from_shared_headroom(
+            dev,
+            Some(host_healthy),
+            0,
+            0,
+            3 << 30,
+            0,
+            0,
+            false,
+            0,
+        );
+        assert_eq!(overcommit.deficit_bytes, (1 << 30) + (256 << 20));
+        assert_eq!(overcommit.slack_bytes, 0);
+
+        // Zero host headroom triggers tight-host guard even when staging_reserve_bytes == 0.
+        let host_zero = MemoryHeadroomInput {
+            capacity_bytes: 16 << 30,
+            committed_physical_bytes: 16 << 30,
+            reclaimable_bytes: 0,
+            transient_peak_bytes: 0,
+            active_sessions: 4,
+        };
+        let zero_host_demand = MemoryPressureDemand::from_shared_headroom(
+            dev,
+            Some(host_zero),
+            1024 << 20,
+            0,
+            0,
+            0,
+            0,
+            false,
+            512,
+        );
+        assert!(zero_host_demand.has_tight_host_capacity(0));
+
         // Tight host RAM (< staging_reserve_bytes) refuses new pressure eviction cleanly.
         let host_tight = MemoryHeadroomInput {
             capacity_bytes: 16 << 30,
@@ -5511,7 +5552,8 @@ mod tests {
         assert!(tight_demand.deficit_bytes > 0);
         assert!(tight_demand.has_tight_host_capacity(64 << 20));
 
-        let geom = MoeHeatGeometry::with_default_granule(2, 8, 2, 1 << 20, 10_880);
+        let expert_bytes = 32 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(2, 8, 2, expert_bytes, 10_880);
         let cfg = MoeEvictConfig {
             enabled: true,
             min_epochs_before_evict: 1,
@@ -5524,9 +5566,13 @@ mod tests {
             prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
             ..MoeEvictConfig::default()
         };
-        let mut ctrl =
-            MoeEvictController::new(geom, cfg, vec![1 << 20; 2], HardwareClass::DiscreteCuda)
-                .unwrap();
+        let mut ctrl = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![expert_bytes; 2],
+            HardwareClass::DiscreteCuda,
+        )
+        .unwrap();
         let mut heat = MoeHeatEpochTracker::new(
             geom,
             MoeHeatConfig {
@@ -5548,10 +5594,10 @@ mod tests {
         assert_eq!(blocked.reason, EvictPlanReason::BudgetCapped);
         assert!(blocked.to_evict.is_empty());
 
-        // Under healthy host headroom, pressure evicts cold experts; immediate oscillation back
-        // to slack within `min_evict_dwell_epochs` is resisted (zero thrash).
+        // Under healthy host headroom, pressure evicts cold experts (gross > staging_reserve);
+        // immediate oscillation back to slack within `min_evict_dwell_epochs` is resisted.
         let healthy_evict = MemoryPressureDemand {
-            deficit_bytes: 2 << 20,
+            deficit_bytes: 128 << 20,
             host_available_bytes: Some(1 << 30),
             ..MemoryPressureDemand::default()
         };

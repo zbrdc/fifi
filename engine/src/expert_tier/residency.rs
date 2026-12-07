@@ -2203,6 +2203,7 @@ mod tests {
         let exact_bytes = 256 * 1_769_472;
         let full_table =
             LayerBlockTable::new_full_direct([0; 8], LogicalBlockKind::RoutedExpert, 1, 256, 0)
+                .with_granularity(gran)
                 .with_full_direct_bytes(exact_bytes);
         let indexed_table =
             LayerBlockTable::new_identity_indexed(2, 16, 4, 512 * 1024, 0, None).unwrap();
