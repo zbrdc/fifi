@@ -723,7 +723,8 @@ impl LoopStep<'_> {
     }
 
     pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> {
-        self.stream.synchronize()
+        self.stream.synchronize()?;
+        self.stage_owner.synchronize_copy_stream()
     }
 
     /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV

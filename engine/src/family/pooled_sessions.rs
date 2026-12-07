@@ -1258,13 +1258,6 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Advertised context capacity (`logical_max_tokens` when progressive KV is active, else `ceiling`).
-    #[cfg_attr(
-        not(feature = "native-cuda"),
-        allow(
-            dead_code,
-            reason = "CUDA serve announce path reads advertised capacity"
-        )
-    )]
     pub(crate) fn advertised_cells(&self) -> usize {
         if self.step.progressive_kv().is_some() {
             self.max_pool_ceiling.max(self.ceiling)
@@ -2774,8 +2767,12 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn ensure_sized_if_pending(&mut self, st: &mut PooledSession<E::Part>) -> Result<()> {
+        let credit_id = st.slot.inner.borrow().credit_id;
         let pending = st.slot.inner.borrow_mut().pending_target_cells.take();
         if let Some(target) = pending {
+            if self.step.progressive_kv().is_some() {
+                self.ensure_progressive_lease_target(credit_id, target, target)?;
+            }
             self.resize(st, target)?;
             return self.reset(st);
         }
@@ -3188,16 +3185,21 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn max_single_session_cells(&self) -> usize {
-        if self.ceiling == 0 {
+        let ceiling = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling.max(self.ceiling)
+        } else {
+            self.ceiling
+        };
+        if ceiling == 0 {
             return 0;
         }
         if self.single {
-            return self.ceiling;
+            return ceiling;
         }
         let Some(free) = self.free_device_bytes() else {
-            return self.ceiling;
+            return ceiling;
         };
-        let initial = INITIAL_CELLS.min(self.ceiling);
+        let initial = INITIAL_CELLS.min(ceiling);
         let mut held_bytes = self.step.part_bytes_at(self.step.context_cells());
         if let Some(idle) = &self.idle {
             held_bytes = held_bytes.saturating_add(self.step.part_bytes_at(E::part_cells(idle)));
@@ -3214,17 +3216,20 @@ impl<E: PartHost> PooledSessions<E> {
             held_bytes =
                 held_bytes.saturating_add(self.step.part_bytes_at(E::part_cells(&entry.part)));
         }
+        // Ground single-session physical capacity strictly in authoritative free + held device
+        // VRAM (never treating speculative reclaimable MoE expert headroom as guaranteed free
+        // capacity).
         let usable = free
             .saturating_add(held_bytes)
             .saturating_sub(self.step.part_bytes_at(initial));
         if self.step.part_bytes_at(1) > usable {
             return 0;
         }
-        if self.step.part_bytes_at(self.ceiling) <= usable {
-            return self.ceiling;
+        if self.step.part_bytes_at(ceiling) <= usable {
+            return ceiling;
         }
         let mut lo = 1usize;
-        let mut hi = self.ceiling;
+        let mut hi = ceiling;
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
             if self.step.part_bytes_at(mid) <= usable {
@@ -3870,8 +3875,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             .len()
             .saturating_sub(1)
             .min(tip.unwrap_or(usize::MAX));
+        let legacy_len = if limit > 0 {
+            self.step.prefix_store_match_len(prompt).min(limit)
+        } else {
+            0
+        };
         if limit > 0 {
-            let legacy_len = self.step.prefix_store_match_len(prompt).min(limit);
             if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
                 let warm_exact = self
                     .warm_idle
@@ -3902,7 +3911,15 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 }
             }
         }
+        let limit_ceiling = if self.step.progressive_kv().is_some() {
+            self.max_pool_ceiling
+        } else {
+            self.ceiling
+        };
         self.ensure_sized_if_pending(st)?;
+        if legacy_len > 0 {
+            self.ensure_restore_capacity(st, legacy_len, limit_ceiling)?;
+        }
         // Move `st`'s part out of `self.step` into `st.slot` so `copy_stream` writes exclusively
         // to `st`'s inactive device buffers while active sessions keep decoding on `compute_stream`.
         self.deactivate()?;
@@ -3924,20 +3941,44 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         max_chunks: usize,
         blocking: bool,
     ) -> Result<bool> {
-        let mut inner = st.slot.inner.borrow_mut();
-        let Some(part) = inner.part.as_mut() else {
-            return Err(EngError::Backend {
-                operation: "pooled_sessions_async_h2d",
-                message: "the restoring session's sequence part is missing".to_owned(),
-            });
+        let (credit_id, done) = {
+            let mut inner = st.slot.inner.borrow_mut();
+            let cid = inner.credit_id;
+            let Some(part) = inner.part.as_mut() else {
+                return Err(EngError::Backend {
+                    operation: "pooled_sessions_async_h2d",
+                    message: "the restoring session's sequence part is missing".to_owned(),
+                });
+            };
+            let done = PartHost::step_part_h2d_restore(&mut self.step, part, max_chunks, blocking)?;
+            (cid, done)
         };
-        PartHost::step_part_h2d_restore(&mut self.step, part, max_chunks, blocking)
+        if done {
+            let restored = st.core.history().len();
+            if restored > 0 {
+                st.slot.inner.borrow_mut().valid_prefix = Arc::from(st.core.history());
+                self.advance_progressive_populated(credit_id, restored)?;
+            }
+        }
+        Ok(done)
     }
 
     fn abort_async_h2d_restore(&mut self, st: &mut PooledSession<E::Part>) {
-        let mut inner = st.slot.inner.borrow_mut();
-        if let Some(part) = inner.part.as_mut() {
-            PartHost::abort_part_h2d_restore(&mut self.step, part, &mut st.core);
+        let credit_id = {
+            let mut inner = st.slot.inner.borrow_mut();
+            if let Some(part) = inner.part.as_mut() {
+                PartHost::abort_part_h2d_restore(&mut self.step, part, &mut st.core);
+            }
+            inner.valid_prefix = Arc::from([]);
+            inner.credit_id
+        };
+        if self.single {
+            let _ = self.finish_progressive_turn(credit_id, 0);
+        } else {
+            // Fence compute and copy streams and reclaim physical backing (`part` + `lease` +
+            // `recurrent_credit`) BEFORE releasing logical progressive credit so no physical
+            // resource can be reused while an outstanding transfer or reader retains ownership.
+            let _ = self.reclaim_unparked_idle_slot(&st.slot);
         }
     }
 
@@ -3977,7 +4018,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
 
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
         Some(SessionCapacityBounds {
-            total_cells: self.pool.total(),
+            total_cells: if self.step.progressive_kv().is_some() {
+                self.advertised_cells()
+            } else {
+                self.pool.total()
+            },
             max_session_cells: self.max_single_session_cells(),
         })
     }
@@ -4242,6 +4287,11 @@ mod tests {
         per_cell_bytes: u64,
         dynamic_recurrent_backed: Option<usize>,
         coalesce_qualified: bool,
+        tenant_scope: Option<String>,
+        saved_keys: Vec<(Option<String>, Vec<u32>)>,
+        sync_reclaim_calls: usize,
+        abort_h2d_calls: usize,
+        fail_sync_for_reclaim: bool,
     }
 
     impl Fake {
@@ -4282,6 +4332,11 @@ mod tests {
                 per_cell_bytes: 1,
                 dynamic_recurrent_backed: None,
                 coalesce_qualified: false,
+                tenant_scope: None,
+                saved_keys: Vec::new(),
+                sync_reclaim_calls: 0,
+                abort_h2d_calls: 0,
+                fail_sync_for_reclaim: false,
             }
         }
 
@@ -4361,6 +4416,10 @@ mod tests {
             self.coalesce_qualified
         }
 
+        fn set_tenant_scope(&mut self, scope: Option<&str>) {
+            self.tenant_scope = scope.map(str::to_owned);
+        }
+
         fn save_prefix(
             &mut self,
             _st: &DecodeSession,
@@ -4369,6 +4428,8 @@ mod tests {
         ) -> Result<bool> {
             self.staged = true;
             self.saved.push(self.running.cells);
+            self.saved_keys
+                .push((self.tenant_scope.clone(), key.to_vec()));
             if self.disk_tier {
                 self.disk_entries.push(key.to_vec());
             }
@@ -4700,6 +4761,31 @@ mod tests {
             self.telemetry.as_ref()
         }
 
+        fn sync_for_reclaim(&mut self) -> Result<()> {
+            self.sync_reclaim_calls += 1;
+            if self.fail_sync_for_reclaim {
+                return Err(EngError::Backend {
+                    operation: "fake_sync_for_reclaim",
+                    message: "simulated reader/transfer fence failure".into(),
+                });
+            }
+            Ok(())
+        }
+
+        fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+            self.saved_keys
+                .iter()
+                .filter(|(scope, key)| {
+                    *scope == self.tenant_scope
+                        && !key.is_empty()
+                        && key.len() < prompt.len()
+                        && prompt.starts_with(key)
+                })
+                .map(|(_, key)| key.len())
+                .max()
+                .unwrap_or(0)
+        }
+
         fn begin_part_h2d_restore(
             &mut self,
             part: &mut FakePart,
@@ -4709,10 +4795,30 @@ mod tests {
             if self.async_h2d_report.is_none() || prompt.len() < 2 {
                 return Ok(None);
             }
-            let covered = prompt.len() - 1;
+            let covered = self
+                .prefix_store_match_len(prompt)
+                .max(if self.saved_keys.is_empty() {
+                    prompt.len() - 1
+                } else {
+                    0
+                });
+            if covered == 0 {
+                return Ok(None);
+            }
+            assert!(
+                part.cells >= covered,
+                "begin_part_h2d_restore requires part.cells ({}) >= covered ({covered})",
+                part.cells
+            );
             part.fed = covered - 1;
             st.apply_restored_prefix(&prompt[..covered]);
             Ok(Some(covered))
+        }
+
+        fn abort_part_h2d_restore(&mut self, part: &mut FakePart, st: &mut DecodeSession) {
+            self.abort_h2d_calls += 1;
+            part.fed = 0;
+            *st = DecodeSession::default();
         }
     }
 
@@ -8183,5 +8289,405 @@ mod tests {
         let (unqual_engine, _) =
             PooledSessions::new(unqual_host, DecodeSession::default(), 4, false).unwrap();
         assert!(!ExecutorOps::coalesce_qualified_default(&unqual_engine));
+    }
+
+    #[test]
+    fn progressive_kv_and_coalesce_async_h2d_grow_fence_isolate_tails_and_release_on_abort() {
+        // Simultaneous progressive KV + Honeycomb coalescing:
+        // 1. Coalescing qualification remains active alongside progressive KV (never silently disabled).
+        // 2. session_capacity_bounds advertises logical_max_tokens (not initial physical rung).
+        // 3. Leader crosses initial 16K rung -> grows to 32K -> saves checkpoint.
+        // 4. Follower restores via async H2D -> grows progressive KV to 64K + resizes part before
+        //    copy -> step_async_h2d_restore advances populated tokens -> divergent tails stay isolated.
+        // 5. Cancelled follower aborting async H2D immediately releases progressive credits.
+        let mut fake = fake_with_progressive_kv(131_072, false);
+        fake.coalesce_qualified = true;
+        fake.async_h2d_report = Some(crate::sched::job::PrefixReport {
+            entries: 1,
+            bytes: 16 * 1024 * 1024,
+            hit: crate::sched::job::PrefixHit::Tip,
+            uncached_shared: 0,
+            tier: crate::sched::job::PrefixTier::default(),
+            ..crate::sched::job::PrefixReport::default()
+        });
+        let (mut engine, mut leader) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        assert!(
+            ExecutorOps::coalesce_qualified_default(&engine),
+            "progressive KV must not silently disable qualified automatic coalescing"
+        );
+        let bounds = ExecutorOps::session_capacity_bounds(&engine).expect("capacity bounds");
+        assert_eq!(bounds.total_cells, 131_072);
+        assert_eq!(bounds.max_session_cells, 131_072);
+
+        let shared_20k: Vec<u32> = (0..20_000u32).map(|i| (i % 31) + 10).collect();
+        let mut leader_prompt = shared_20k.clone();
+        leader_prompt.extend_from_slice(&[901, 902, 903, 904]);
+        let mut follower_prompt = shared_20k.clone();
+        follower_prompt.extend_from_slice(&[801, 802, 803, 804]);
+
+        ExecutorOps::reset_for_request(
+            &mut engine,
+            &mut leader,
+            leader_prompt.len(),
+            Some(32),
+            true,
+        )
+        .expect("leader reset");
+        ExecutorOps::prefill(&mut engine, &mut leader, &shared_20k).expect("leader shared prefill");
+        let snap_after_leader = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(snap_after_leader.physical_tokens, 32_768);
+        assert!(
+            ExecutorOps::save_prefix(
+                &mut engine,
+                &leader,
+                &shared_20k,
+                crate::family::session::SaveKind::Tip,
+            )
+            .expect("leader coalesce save")
+        );
+
+        // Follower wakes from coalesce_ready and restores the 20K shared prefix via async H2D
+        // while leader still holds 20K cells (20K + 20K > 32K -> must expand physical KV to 64K).
+        let mut follower = engine.new_session().expect("follower slot");
+        let covered = ExecutorOps::begin_async_h2d_restore(
+            &mut engine,
+            &mut follower,
+            &follower_prompt,
+            Some(shared_20k.len()),
+        )
+        .expect("begin async h2d")
+        .expect("coalesced prefix must match");
+        assert_eq!(covered, shared_20k.len());
+        assert!(
+            ExecutorOps::step_async_h2d_restore(&mut engine, &mut follower, usize::MAX, true)
+                .expect("step async h2d")
+        );
+        let snap_after_follower = engine.progressive_kv_snapshot().unwrap();
+        assert_eq!(snap_after_follower.physical_tokens, 65_536);
+        assert!(
+            snap_after_follower.outstanding_credits >= 40_000,
+            "both leader and restored follower credits must be tracked: {snap_after_follower:?}"
+        );
+
+        // Divergent tails prefill independently with strict session isolation.
+        ExecutorOps::prefill(&mut engine, &mut leader, &[901, 902, 903, 904]).expect("leader tail");
+        ExecutorOps::prefill(&mut engine, &mut follower, &[801, 802, 803, 804])
+            .expect("follower tail");
+        assert_eq!(
+            &ExecutorOps::history(&engine, &leader)[shared_20k.len()..],
+            &[901, 902, 903, 904]
+        );
+        assert_eq!(
+            &ExecutorOps::history(&engine, &follower)[shared_20k.len()..],
+            &[801, 802, 803, 804]
+        );
+
+        // A third coalesced follower that aborts mid-async-H2D must fence (`abort_part_h2d_restore`
+        // + `sync_for_reclaim`), physically drop its backing part + CellPool lease, and only then
+        // release its logical progressive credit so a competing request can immediately reuse it.
+        let credits_before_s3 = engine
+            .progressive_kv_snapshot()
+            .unwrap()
+            .outstanding_credits;
+        let free_cells_before_s3 = engine.pool.free();
+        let syncs_before_abort = engine.step.sync_reclaim_calls;
+        let aborts_before = engine.step.abort_h2d_calls;
+        let mut cancelled = engine.new_session().expect("cancelled follower");
+        let covered3 = ExecutorOps::begin_async_h2d_restore(
+            &mut engine,
+            &mut cancelled,
+            &follower_prompt,
+            Some(shared_20k.len()),
+        )
+        .expect("s3 begin async h2d")
+        .expect("s3 match");
+        assert_eq!(covered3, shared_20k.len());
+        // While transfer is outstanding, physical backing is still held and cannot be reclaimed.
+        assert!(engine.pool.free() < free_cells_before_s3);
+        assert!(engine.session_has_part(&cancelled));
+        assert!(
+            !engine.reclaim_one_idle_or_warm_for_pressure().unwrap(),
+            "outstanding async H2D transfer slot must not be reclaimed while active"
+        );
+
+        // If the reader/transfer fence fails, neither physical backing nor logical credit may be
+        // released prematurely (fail-closed separation of logical credit vs physical reclamation).
+        engine.step.fail_sync_for_reclaim = true;
+        ExecutorOps::abort_async_h2d_restore(&mut engine, &mut cancelled);
+        assert!(engine.step.abort_h2d_calls > aborts_before);
+        assert!(engine.step.sync_reclaim_calls > syncs_before_abort);
+        assert!(
+            engine.session_has_part(&cancelled),
+            "physical backing must stay retained if sync_for_reclaim fence fails"
+        );
+        assert!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits
+                > credits_before_s3,
+            "logical credit must not be released while physical backing remains unfenced"
+        );
+
+        // Once the fence succeeds, abort_async_h2d_restore fences, drops physical backing + lease,
+        // and releases logical credit so an immediate competing admission reuses the backing.
+        engine.step.fail_sync_for_reclaim = false;
+        ExecutorOps::abort_async_h2d_restore(&mut engine, &mut cancelled);
+        assert!(!engine.session_has_part(&cancelled));
+        assert_eq!(engine.held_cells(&cancelled), 0);
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            credits_before_s3,
+            "fenced abort_async_h2d_restore must release logical credit after backing drop"
+        );
+
+        // Immediate competing admission reusing the reclaimed backing cells while `cancelled`
+        // shell is still alive (as in `SessionPool::give`).
+        let mut competitor = engine.new_session().expect("competing follower");
+        let comp_covered = ExecutorOps::begin_async_h2d_restore(
+            &mut engine,
+            &mut competitor,
+            &follower_prompt,
+            Some(shared_20k.len()),
+        )
+        .expect("competing begin async h2d")
+        .expect("competing match");
+        assert_eq!(comp_covered, shared_20k.len());
+        assert!(
+            ExecutorOps::step_async_h2d_restore(&mut engine, &mut competitor, usize::MAX, true)
+                .expect("competing step async h2d")
+        );
+        drop(cancelled);
+        drop(competitor);
+        drop(leader);
+        drop(follower);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
+        );
+    }
+
+    #[test]
+    fn progressive_kv_bounds_reject_speculative_evict_and_survive_repeated_cycles_and_pressure() {
+        // 1. Authoritative physical admission: `max_single_session_cells` must NOT treat
+        //    speculative `moe_evict_reclaimable` bytes as guaranteed free VRAM.
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.coalesce_qualified = true;
+        fake.evict_max_cells = 32_768; // 32K speculative reclaimable expert bytes (per_cell_bytes=1)
+        fake.free_bytes = Some(4_096); // only 4K + running held cells actually free on device
+        fake.running.cells = 16_384;
+        fake.async_h2d_report = Some(crate::sched::job::PrefixReport {
+            entries: 1,
+            bytes: 8 * 1024 * 1024,
+            hit: crate::sched::job::PrefixHit::Tip,
+            uncached_shared: 0,
+            tier: crate::sched::job::PrefixTier::default(),
+            ..crate::sched::job::PrefixReport::default()
+        });
+        let (mut engine, mut s_init) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let bounds = ExecutorOps::session_capacity_bounds(&engine).expect("bounds");
+        assert_eq!(bounds.total_cells, 65_536);
+        assert!(
+            bounds.max_session_cells <= 20_480,
+            "speculative moe_evict_reclaimable must not inflate max_session_cells beyond real free+held VRAM: {bounds:?}"
+        );
+
+        // 2. Repeated growth -> save -> async H2D restore -> abort -> reclaim cycles (10x):
+        //    zero credit leaks, zero stale references, zero cumulative CellPool loss.
+        let shared_20k: Vec<u32> = (0..20_000u32).map(|i| (i % 29) + 5).collect();
+        let mut full_p = shared_20k.clone();
+        full_p.extend_from_slice(&[501, 502]);
+        engine.step.free_bytes = None; // unblock physical growth for cycle stress
+        ExecutorOps::reset_for_request(&mut engine, &mut s_init, full_p.len(), Some(16), true)
+            .expect("seed reset");
+        ExecutorOps::prefill(&mut engine, &mut s_init, &shared_20k).expect("seed prefill");
+        assert!(
+            ExecutorOps::save_prefix(
+                &mut engine,
+                &s_init,
+                &shared_20k,
+                crate::family::session::SaveKind::Tip,
+            )
+            .expect("seed save")
+        );
+        drop(s_init);
+        engine.reclaim();
+
+        let baseline_pool_total = engine.pool.total();
+        for cycle in 0..10usize {
+            let mut f_ok = engine.new_session().expect("cycle f_ok");
+            let c1 = ExecutorOps::begin_async_h2d_restore(
+                &mut engine,
+                &mut f_ok,
+                &full_p,
+                Some(shared_20k.len()),
+            )
+            .expect("cycle begin ok")
+            .expect("cycle match ok");
+            assert_eq!(c1, shared_20k.len());
+            assert!(
+                ExecutorOps::step_async_h2d_restore(&mut engine, &mut f_ok, usize::MAX, true)
+                    .expect("cycle step ok")
+            );
+
+            let mut f_abort = engine.new_session().expect("cycle f_abort");
+            let c2 = ExecutorOps::begin_async_h2d_restore(
+                &mut engine,
+                &mut f_abort,
+                &full_p,
+                Some(shared_20k.len()),
+            )
+            .expect("cycle begin abort")
+            .expect("cycle match abort");
+            assert_eq!(c2, shared_20k.len());
+            ExecutorOps::abort_async_h2d_restore(&mut engine, &mut f_abort);
+            assert!(!engine.session_has_part(&f_abort), "cycle {cycle}");
+            drop(f_abort);
+            drop(f_ok);
+            engine.reclaim();
+            assert_eq!(
+                engine
+                    .progressive_kv_snapshot()
+                    .unwrap()
+                    .outstanding_credits,
+                0,
+                "credit leak on cycle {cycle}"
+            );
+            assert_eq!(
+                engine.pool.free(),
+                engine.pool.total(),
+                "CellPool cell leak on cycle {cycle}"
+            );
+        }
+        assert!(engine.pool.total() >= baseline_pool_total);
+
+        // 3. Real memory-pressure exhaustion: two active 30K sessions consume 60K/65.5K logical
+        //    capacity; a third 20K request must fail cleanly with MemoryPlan (never over-admit)
+        //    and succeed immediately once one active session drops.
+        let p30: Vec<u32> = (0..30_000u32).map(|i| (i % 13) + 2).collect();
+        let mut a = engine.new_session().expect("pressure a");
+        ExecutorOps::reset_for_request(&mut engine, &mut a, p30.len(), Some(16), true).expect("a");
+        ExecutorOps::prefill(&mut engine, &mut a, &p30).expect("prefill a");
+        let mut b = engine.new_session().expect("pressure b");
+        ExecutorOps::reset_for_request(&mut engine, &mut b, p30.len(), Some(16), true).expect("b");
+        ExecutorOps::prefill(&mut engine, &mut b, &p30).expect("prefill b");
+        let mut c = engine.new_session().expect("pressure c");
+        let err = ExecutorOps::reset_for_request(&mut engine, &mut c, full_p.len(), Some(16), true)
+            .expect_err("exhausted progressive logical capacity must return MemoryPlan");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+        drop(c);
+        drop(b);
+        engine.reclaim();
+        let mut c2 = engine.new_session().expect("pressure c retry");
+        ExecutorOps::reset_for_request(&mut engine, &mut c2, full_p.len(), Some(16), true)
+            .expect("retry after active session drop must succeed");
+        drop(a);
+        drop(c2);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
+        );
+    }
+
+    #[test]
+    fn progressive_kv_and_coalesce_enforce_tenant_isolation_across_transitions() {
+        let mut fake = fake_with_progressive_kv(131_072, false);
+        fake.coalesce_qualified = true;
+        fake.async_h2d_report = Some(crate::sched::job::PrefixReport {
+            entries: 1,
+            bytes: 16 * 1024 * 1024,
+            hit: crate::sched::job::PrefixHit::Tip,
+            uncached_shared: 0,
+            tier: crate::sched::job::PrefixTier::default(),
+            ..crate::sched::job::PrefixReport::default()
+        });
+        let (mut engine, mut tenant_a_leader) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let shared_20k: Vec<u32> = (0..20_000u32).map(|i| (i % 37) + 11).collect();
+        let mut full_prompt = shared_20k.clone();
+        full_prompt.extend_from_slice(&[777, 778]);
+
+        // Tenant A grows progressive KV across 16K rung and saves its prefix checkpoint.
+        ExecutorOps::set_tenant_scope(&mut engine, Some("tenant-a"));
+        ExecutorOps::reset_for_request(
+            &mut engine,
+            &mut tenant_a_leader,
+            full_prompt.len(),
+            Some(16),
+            true,
+        )
+        .expect("tenant-a reset");
+        ExecutorOps::prefill(&mut engine, &mut tenant_a_leader, &shared_20k)
+            .expect("tenant-a prefill");
+        assert!(
+            ExecutorOps::save_prefix(
+                &mut engine,
+                &tenant_a_leader,
+                &shared_20k,
+                crate::family::session::SaveKind::Tip,
+            )
+            .expect("tenant-a save")
+        );
+
+        // Tenant B presenting the exact same tokens must NOT match or restore Tenant A's prefix.
+        ExecutorOps::set_tenant_scope(&mut engine, Some("tenant-b"));
+        let mut tenant_b = engine.new_session().expect("tenant-b slot");
+        assert_eq!(
+            ExecutorOps::begin_async_h2d_restore(
+                &mut engine,
+                &mut tenant_b,
+                &full_prompt,
+                Some(shared_20k.len()),
+            )
+            .expect("tenant-b begin async h2d"),
+            None,
+            "cross-tenant async H2D restore must be strictly isolated"
+        );
+        drop(tenant_b);
+
+        // Tenant A's own follower matches and restores cleanly across the same rung transition.
+        ExecutorOps::set_tenant_scope(&mut engine, Some("tenant-a"));
+        let mut tenant_a_follower = engine.new_session().expect("tenant-a follower");
+        let covered = ExecutorOps::begin_async_h2d_restore(
+            &mut engine,
+            &mut tenant_a_follower,
+            &full_prompt,
+            Some(shared_20k.len()),
+        )
+        .expect("tenant-a follower begin async h2d")
+        .expect("same-tenant follower must restore");
+        assert_eq!(covered, shared_20k.len());
+        assert!(
+            ExecutorOps::step_async_h2d_restore(
+                &mut engine,
+                &mut tenant_a_follower,
+                usize::MAX,
+                true,
+            )
+            .expect("tenant-a follower step async h2d")
+        );
+        drop(tenant_a_follower);
+        drop(tenant_a_leader);
+        engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
+        );
     }
 }

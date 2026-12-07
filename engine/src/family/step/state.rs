@@ -1876,6 +1876,19 @@ impl AsyncStageOwner {
         *part_failed = false;
         self.busy.set(false);
     }
+
+    /// Synchronizes the dedicated async H2D `copy_stream` when an incremental snapshot restore is
+    /// in flight so VRAM reclamation, expert compaction, or progressive KV growth never races
+    /// against an active copy-stream transfer.
+    pub(crate) fn synchronize_copy_stream(&self) -> Result<(), EngError> {
+        if !self.busy.get() {
+            return Ok(());
+        }
+        if let Some(copy_stream) = self.copy_stream.borrow().as_ref() {
+            copy_stream.synchronize()?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "native-cuda")]

@@ -691,7 +691,11 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
                 .prefix
                 .catalog_for_path_with_bytes(&path, |snap| (None, snap.payload_bytes()));
             if let Some(disk) = &self.disk {
-                let max_positions = self.stepper.device().ceiling_cells();
+                let max_positions = if PartHost::progressive_kv(self).is_some() {
+                    PartHost::trained_ceiling_cells(self)
+                } else {
+                    self.stepper.device().ceiling_cells()
+                };
                 for (key, bytes) in disk.verified_catalog_entries(max_positions) {
                     if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
                         continue;
@@ -1393,31 +1397,31 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
     park: Option<SessionParkStore>,
 ) -> Result<BuiltPooledStep<D>, EngError> {
     let progressive_kv = device.open_progressive_kv_from_env()?;
+    let effective_seqs = device
+        .funded_sessions()
+        .map_or(max_seqs, |funded| max_seqs.min(funded.max(1)));
+    let coalesce_qualified = device.coalesce_qualified_default()
+        || match (device.shortlist_io(), device.step_state()) {
+            (Some(io), Some(_)) => crate::family::session_park::eval_cuda_scoped_auto_coalesce(
+                io.ctx,
+                &shape,
+                effective_seqs > 1,
+                true,
+            ),
+            _ => false,
+        };
     if let Some(ref coord) = progressive_kv {
         eprintln!(
-            "{}: step_progressive_kv armed ({}=1, initial_physical={}, logical_max={}, kv_bytes={}, expert_budget={})",
+            "{}: step_progressive_kv armed ({}=1, initial_physical={}, logical_max={}, kv_bytes={}, expert_budget={}, coalesce_qualified={})",
             D::LABEL,
             crate::family::step::progressive_kv::ENV_STEP_PROGRESSIVE_KV,
             coord.physical_tokens(),
             coord.logical_max_tokens(),
             coord.current_kv_bytes(),
             coord.current_expert_budget_bytes(),
+            coalesce_qualified,
         );
     }
-    let effective_seqs = device
-        .funded_sessions()
-        .map_or(max_seqs, |funded| max_seqs.min(funded.max(1)));
-    let coalesce_qualified = progressive_kv.is_none()
-        && (device.coalesce_qualified_default()
-            || match (device.shortlist_io(), device.step_state()) {
-                (Some(io), Some(_)) => crate::family::session_park::eval_cuda_scoped_auto_coalesce(
-                    io.ctx,
-                    &shape,
-                    effective_seqs > 1,
-                    true,
-                ),
-                _ => false,
-            });
     let mut host = PooledStepHost {
         stepper: DeviceStepper::over(device),
         eos: Arc::from(eos),

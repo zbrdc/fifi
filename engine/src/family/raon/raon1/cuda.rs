@@ -1189,9 +1189,11 @@ impl Raon1Device {
             .and_then(|info| u64::try_from(info.free).ok())
     }
 
-    /// Synchronizes the compute stream before dropping an inactive [`Raon1Part`].
+    /// Synchronizes the compute stream and any in-flight async H2D copy stream before dropping an
+    /// inactive [`Raon1Part`] or mutating resident device buffers.
     pub(crate) fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
-        self.stream.synchronize()
+        self.stream.synchronize()?;
+        self.stage_owner.synchronize_copy_stream()
     }
 
     /// Allocates a freshly zeroed [`Raon1Part`] holding `cells` MLA positions and all 18 DeltaNet
