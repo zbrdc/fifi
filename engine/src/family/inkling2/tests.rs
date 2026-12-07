@@ -143,6 +143,7 @@ fn dual_kv_budget_scales_cleanly_on_6gb_card_and_24gb_card() {
         swa_head_dim: spec.swa_head_dim,
         window: u64::from(spec.sliding_window_size),
         copies: 4, // 1 active + 1 root + 2 LRU entries
+        extra_host_fixed_bytes: 0,
         weight_bytes,
     };
 
@@ -899,9 +900,16 @@ mod cuda_restart_tests {
         {
             assert!(
                 !forward
-                    .arm_honeycomb_park(&weights_hex, &text_ident, &numeric_path, None, None)
+                    .arm_honeycomb_park(
+                        &weights_hex,
+                        &text_ident,
+                        &numeric_path,
+                        crate::family::session_park::SessionParkMode::Off,
+                        None,
+                        None,
+                    )
                     .expect("default env check"),
-                "unqualified Inkling2 Honeycomb park must stay default-off when env is unset"
+                "explicit SessionParkMode::Off default must stay off when env is unset"
             );
         }
         assert!(
@@ -910,6 +918,7 @@ mod cuda_restart_tests {
                     &weights_hex,
                     &text_ident,
                     &numeric_path,
+                    crate::family::session_park::SessionParkMode::Off,
                     None,
                     Some(park_cfg),
                 )
@@ -1394,8 +1403,9 @@ mod cuda_restart_tests {
                     &weights_hex,
                     &text_ident,
                     &numeric_path,
+                    crate::family::session_park::SessionParkMode::Off,
                     None,
-                    Some(park_cfg)
+                    Some(park_cfg),
                 )
                 .expect("arm honeycomb q8 park")
         );

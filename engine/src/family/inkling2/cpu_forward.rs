@@ -2115,10 +2115,11 @@ impl CpuForward {
         weights_hex: &str,
         text_identity: &crate::tokenizer::TokenizerIdentity,
         numeric_path: &str,
+        default_mode: crate::family::session_park::SessionParkMode,
         kv_cache_opts: Option<&crate::family::kv_disk::KvCacheSettings>,
         override_cfg: Option<crate::family::session_park::SessionParkConfig>,
     ) -> Result<bool, EngError> {
-        use crate::family::session_park::{RecurrentKind, SessionParkMode, SessionParkStore};
+        use crate::family::session_park::{RecurrentKind, SessionParkStore};
         let Some((ctx, attention)) =
             Self::cuda_resident(&self.weights).and_then(|c| c.resident_attention())
         else {
@@ -2141,7 +2142,7 @@ impl CpuForward {
                 rings,
                 RecurrentKind::ConvOnly,
                 fmt_tag,
-                SessionParkMode::Off,
+                default_mode,
                 kv_cache_opts,
                 false,
                 override_cfg,

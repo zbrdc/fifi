@@ -211,6 +211,7 @@ pub(crate) struct DualKvShape {
     pub(crate) swa_head_dim: u64,
     pub(crate) window: u64,
     pub(crate) copies: u64,
+    pub(crate) extra_host_fixed_bytes: u64,
     pub(crate) weight_bytes: u64,
 }
 
@@ -232,10 +233,11 @@ pub(crate) fn plan_dual_kv_context(
     let Some(card_free) = card_free else {
         return s.default_ctx.min(s.trained);
     };
-    let host_free = match (s.copies, host_free) {
-        (0, _) => 0,
-        (_, Some(free)) => free,
-        (_, None) => return s.default_ctx.min(s.trained),
+    let host_required = s.copies > 0 || s.extra_host_fixed_bytes > 0;
+    let host_free = match (host_required, host_free) {
+        (false, _) => 0,
+        (true, Some(free)) => free,
+        (true, None) => return s.default_ctx.min(s.trained),
     };
     let per_kv = s
         .global_visits
@@ -251,7 +253,8 @@ pub(crate) fn plan_dual_kv_context(
     let host_fixed = local_host_kv
         .saturating_add(local_host_kv / 64)
         .saturating_add(s.total_visits.saturating_mul(256 * 1024))
-        .saturating_mul(s.copies);
+        .saturating_mul(s.copies)
+        .saturating_add(s.extra_host_fixed_bytes);
     let host_per_pos = per_kv.saturating_add(per_kv / 64).saturating_mul(s.copies);
 
     let card_per_pos = s
@@ -276,7 +279,7 @@ pub(crate) fn plan_dual_kv_context(
         family,
         s.trained,
         s.default_ctx,
-        (s.copies > 0).then_some((host_free, host_fixed, host_per_pos)),
+        host_required.then_some((host_free, host_fixed, host_per_pos)),
         Some((card_free, card_fixed, card_per_pos)),
     )
 }
@@ -1089,6 +1092,7 @@ mod tests {
             swa_head_dim: 64,
             window: 512,
             copies: 1,
+            extra_host_fixed_bytes: 0,
             weight_bytes: 1 << 30,
         };
         assert_eq!(plan_dual_kv_context("dual_kv", shape, None, None), 8_192);
@@ -1124,6 +1128,7 @@ mod tests {
             swa_head_dim: 128,
             window: 1_024,
             copies: 0,
+            extra_host_fixed_bytes: 0,
             weight_bytes: 8 << 30,
         };
         let planned = plan_dual_kv_context("dual_kv", inkling_512k, Some(16 << 30), Some(24 << 30));
@@ -1132,6 +1137,26 @@ mod tests {
         assert!(
             planned_no_host >= 524_288,
             "expected >= 524288 without host probe, got {planned_no_host}"
+        );
+        // Honeycomb host admission (`copies = 1` + bounded `extra_host_fixed_bytes`) unlocks
+        // significantly higher context than legacy 4-copy host-F32 `PrefixStore` on a 16 GiB host.
+        let legacy_4copy = DualKvShape {
+            copies: 4,
+            extra_host_fixed_bytes: 0,
+            ..inkling_512k
+        };
+        let honeycomb_1copy = DualKvShape {
+            copies: 1,
+            extra_host_fixed_bytes: 2 << 30,
+            ..inkling_512k
+        };
+        let legacy_ctx =
+            plan_dual_kv_context("dual_kv", legacy_4copy, Some(16 << 30), Some(24 << 30));
+        let honeycomb_ctx =
+            plan_dual_kv_context("dual_kv", honeycomb_1copy, Some(16 << 30), Some(24 << 30));
+        assert!(
+            honeycomb_ctx > legacy_ctx,
+            "expected Honeycomb 1-copy + 2 GiB budget ({honeycomb_ctx}) > legacy 4-copy ({legacy_ctx})"
         );
     }
 

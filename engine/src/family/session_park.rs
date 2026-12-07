@@ -420,6 +420,15 @@ impl SessionParkMode {
     pub(crate) const fn is_armed(self) -> bool {
         !matches!(self, Self::Off)
     }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Eager => "eager",
+        }
+    }
 }
 
 fn parse_session_park_mode(
@@ -1005,6 +1014,186 @@ pub(crate) fn eval_cuda_scoped_auto_coalesce(
         resident_state_hot,
         shape_qualified: auto_coalesce_qualified_step_shape(shape),
     })
+}
+
+/// Capability-driven default [`SessionParkMode`] for direct mixed-state CUDA Honeycomb parking
+/// (e.g., Inkling-2 resident attention) when `prefix_reuse` is active.
+///
+/// Discrete Ampere+ (`sm_80+`, `!integrated`) CUDA devices enable `SessionParkMode::Auto`
+/// automatically unless the operator explicitly forced legacy `FIFI_INKLING_KV_DISK=1` without
+/// overriding `FIFI_HONEYCOMB_SESSION_PARK`. Pre-Ampere and integrated/unified-memory devices
+/// remain `Off`.
+pub(crate) const fn direct_mixed_park_default_mode(
+    is_discrete_ampere_or_newer: bool,
+    kv_disk_forced: bool,
+) -> SessionParkMode {
+    if is_discrete_ampere_or_newer && !kv_disk_forced {
+        SessionParkMode::Auto
+    } else {
+        DEFAULT_ENV_PARK_MODE
+    }
+}
+
+/// Host-memory admission demand resolved from [`SessionParkConfig`] prior to weight load.
+///
+/// Shared across families so context planning (`DualKvShape`), prefill admission
+/// (`admit_host_state`), and host expert RAM tiering (`RamExperts::plan`) reserve Honeycomb's
+/// exact RAM footprint (`park_budget_bytes + gdn_budget_bytes + double-buffered staging`) and
+/// drop redundant legacy host-F32 `PrefixStore` copies whenever Honeycomb supersedes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionParkHostDemand {
+    pub(crate) mode: SessionParkMode,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) park_budget_bytes: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) gdn_budget_bytes: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) staging_bytes: u64,
+    pub(crate) total_host_bytes: u64,
+    pub(crate) replaces_legacy_prefix_store: bool,
+    pub(crate) explicit_env_override: bool,
+}
+
+impl SessionParkHostDemand {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            mode: SessionParkMode::Off,
+            park_budget_bytes: 0,
+            gdn_budget_bytes: 0,
+            staging_bytes: 0,
+            total_host_bytes: 0,
+            replaces_legacy_prefix_store: false,
+            explicit_env_override: false,
+        }
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) const fn activation_label(&self) -> &'static str {
+        if self.explicit_env_override {
+            "explicit-env"
+        } else {
+            "qualified-default"
+        }
+    }
+
+    /// Whether tight host RAM may fall back cleanly to legacy `PrefixStore` without failing load.
+    pub(crate) const fn auto_fallback_eligible(&self) -> bool {
+        self.replaces_legacy_prefix_store && !self.explicit_env_override
+    }
+
+    /// Resolves host RAM demand from process environment settings and a capability-driven default.
+    pub(crate) fn from_env_with_default(
+        default_mode: SessionParkMode,
+        include_gdn_budget: bool,
+    ) -> Result<Self, EngError> {
+        let explicit_env_override = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let cfg = SessionParkConfig::from_env_with_default(default_mode)?;
+        Ok(cfg.host_demand(include_gdn_budget, explicit_env_override))
+    }
+
+    /// Resolves host RAM demand for direct mixed-state CUDA Honeycomb parking (e.g., Inkling-2
+    /// resident attention) using capability-driven discrete Ampere+ automatic enablement.
+    pub(crate) fn resolve_direct_mixed_cuda(
+        eligible: bool,
+        kv_disk_env_var: &str,
+    ) -> Result<Self, EngError> {
+        if !eligible {
+            return Ok(Self::disabled());
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let discrete_ampere =
+            crate::kernels::cuda::device_is_discrete_ampere_or_newer().unwrap_or(false);
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let discrete_ampere = false;
+        let kv_disk_forced = std::env::var(kv_disk_env_var).as_deref() == Ok("1");
+        let default_mode = direct_mixed_park_default_mode(discrete_ampere, kv_disk_forced);
+        let demand = Self::from_env_with_default(default_mode, false)?;
+        if demand.mode == SessionParkMode::Off {
+            return Ok(Self {
+                explicit_env_override: demand.explicit_env_override,
+                ..Self::disabled()
+            });
+        }
+        Ok(demand)
+    }
+
+    /// Computes total host state bytes for `working_state_bytes` either under Honeycomb
+    /// (`1` working state + `total_host_bytes`) or under legacy `legacy_copies` `PrefixStore`.
+    pub(crate) fn host_state_bytes(
+        &self,
+        working_state_bytes: u64,
+        legacy_copies: u64,
+        family: &str,
+    ) -> Result<u64, EngError> {
+        if self.replaces_legacy_prefix_store {
+            working_state_bytes
+                .checked_add(self.total_host_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!("{family} Honeycomb host reserve overflows"))
+                })
+        } else {
+            working_state_bytes
+                .checked_mul(legacy_copies)
+                .ok_or_else(|| EngError::MemoryPlan(format!("{family} host state size overflows")))
+        }
+    }
+
+    /// Emits structured startup telemetry for Honeycomb host RAM admission.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn emit_admission_log(&self, family: &str, armed: bool) {
+        eprintln!(
+            "{family}: honeycomb_host_admission {}",
+            serde_json::json!({
+                "armed": armed,
+                "activation": self.activation_label(),
+                "mode": self.mode.as_str(),
+                "park_budget_bytes": self.park_budget_bytes,
+                "staging_bytes": self.staging_bytes,
+                "total_host_bytes": self.total_host_bytes,
+                "replaces_legacy_prefix_store": self.replaces_legacy_prefix_store,
+            })
+        );
+    }
+}
+
+impl SessionParkConfig {
+    /// Computes the host-memory admission demand corresponding to this [`SessionParkConfig`].
+    pub(crate) fn host_demand(
+        &self,
+        include_gdn_budget: bool,
+        explicit_env_override: bool,
+    ) -> SessionParkHostDemand {
+        let mode = self.effective_mode();
+        let gdn_active = include_gdn_budget && self.semantic_anchors;
+        if mode == SessionParkMode::Off && !gdn_active {
+            return SessionParkHostDemand {
+                explicit_env_override,
+                ..SessionParkHostDemand::disabled()
+            };
+        }
+        let park_budget_bytes = if mode != SessionParkMode::Off {
+            self.park_budget_bytes
+        } else {
+            0
+        };
+        let gdn_budget_bytes = if gdn_active { self.gdn_budget_bytes } else { 0 };
+        // Double-buffered pinned host staging ring (`2 * staging_slot_bytes`).
+        let staging_bytes = (self.staging_slot_bytes as u64).saturating_mul(2);
+        let total_host_bytes = park_budget_bytes
+            .saturating_add(gdn_budget_bytes)
+            .saturating_add(staging_bytes);
+        SessionParkHostDemand {
+            mode,
+            park_budget_bytes,
+            gdn_budget_bytes,
+            staging_bytes,
+            total_host_bytes,
+            replaces_legacy_prefix_store: mode != SessionParkMode::Off,
+            explicit_env_override,
+        }
+    }
 }
 
 /// Minimum CUDA-allocatable total device VRAM required for scoped automatic pooled + Honeycomb
@@ -10723,6 +10912,42 @@ mod tests {
         .expect("qualified default");
         assert_eq!(auto_default.effective_mode(), SessionParkMode::Auto);
         assert!(auto_default.session_park);
+
+        // Verify SessionParkHostDemand accounting, discrete Ampere+ direct mixed default,
+        // FIFI_INKLING_KV_DISK=1 coexistence, and =0 rollback.
+        assert_eq!(
+            direct_mixed_park_default_mode(true, false),
+            SessionParkMode::Auto
+        );
+        assert_eq!(
+            direct_mixed_park_default_mode(true, true),
+            SessionParkMode::Off
+        );
+        assert_eq!(
+            direct_mixed_park_default_mode(false, false),
+            SessionParkMode::Off
+        );
+        let demand_auto = auto_default.host_demand(false, false);
+        assert_eq!(demand_auto.mode, SessionParkMode::Auto);
+        assert!(demand_auto.replaces_legacy_prefix_store);
+        assert!(demand_auto.auto_fallback_eligible());
+        assert_eq!(demand_auto.activation_label(), "qualified-default");
+        assert_eq!(demand_auto.gdn_budget_bytes, 0);
+        assert_eq!(
+            demand_auto.staging_bytes,
+            (DEFAULT_STAGING_SLOT_BYTES as u64) * 2
+        );
+        assert_eq!(
+            demand_auto.total_host_bytes,
+            demand_auto.park_budget_bytes + demand_auto.staging_bytes
+        );
+
+        let demand_off = pre_ampere_default.host_demand(false, true);
+        assert_eq!(demand_off.mode, SessionParkMode::Off);
+        assert!(!demand_off.replaces_legacy_prefix_store);
+        assert!(!demand_off.auto_fallback_eligible());
+        assert_eq!(demand_off.activation_label(), "explicit-env");
+        assert_eq!(demand_off.total_host_bytes, 0);
         assert!(auto_default.semantic_anchors);
         assert!(auto_default.any_armed());
 

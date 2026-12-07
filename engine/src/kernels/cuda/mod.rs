@@ -351,6 +351,22 @@ pub(crate) fn device_is_integrated() -> Result<bool, EngError> {
     device_is_integrated_on(0)
 }
 
+/// Whether the first CUDA device is a discrete (`!integrated`) Ampere-or-newer (`sm_80+`) GPU.
+pub(crate) fn device_is_discrete_ampere_or_newer() -> Result<bool, EngError> {
+    ensure_usable(&TERMINAL)?;
+    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+    ensure_usable(&TERMINAL)?;
+    context::select_device(0)?;
+    let integrated = native::device_info::device_integrated()
+        .map_err(|status| native_error(&TERMINAL, count_operation(status), status))?;
+    if integrated {
+        return Ok(false);
+    }
+    let attrs = native::device_info::device_attributes()
+        .map_err(|status| native_error(&TERMINAL, count_operation(status), status))?;
+    Ok(attrs.compute_capability.0 >= 8)
+}
+
 /// Free and total bytes of the first device, from `cudaMemGetInfo`, for
 /// short-lived diagnostic processes (`enginesrv doctor` / `check`). Like
 /// every query here, a native failure latches the backend terminal for the
