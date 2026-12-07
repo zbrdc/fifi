@@ -1287,6 +1287,7 @@ impl StepDiskTier {
                 roots: 0,
                 entries: 1,
             });
+            temp.set_tenant_scope(self.active_tenant.as_deref());
             let shape = self.shape.clone();
             let mut family = StateFamily::<()>::new(&shape, self.longest)
                 .with_row_major_frames(self.row_major_frame_rows)
