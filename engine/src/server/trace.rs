@@ -14,6 +14,12 @@
 //! module paths it names, and a line is written with one call, so two sessions never share a
 //! line or a span.
 //!
+//! A destination that refuses a line gets that line's reservation back and ends the trace, so
+//! the count is the bytes on the destination and a failing sink is not retried once per event.
+//! A value that panics while it is formatted ends the trace instead of the thread that emitted
+//! the event: a diagnostic never takes its caller down. The one stop line is the only line
+//! past the bound.
+//!
 //! The switch is read once, when the process starts. With no subscriber installed every
 //! `tracing` callsite is disabled, so the off path costs one atomic load per site.
 
@@ -282,8 +288,9 @@ pub(crate) fn install_from_env() {
 }
 
 /// What one process has written and whether it has stopped. The formatter asks before it
-/// builds a line, so a stopped trace costs no allocation and no formatting, and it counts
-/// what it writes, so the bound holds on any destination.
+/// builds a line, so a stopped trace costs no allocation and no formatting, and it reserves
+/// what it writes in one atomic step, so the bound holds on any destination and however many
+/// writers are in flight.
 struct Budget {
     written: AtomicU64,
     stopped: AtomicBool,
@@ -318,9 +325,38 @@ impl Budget {
         self.stopped.load(Ordering::Relaxed)
     }
 
-    /// Whether a line of `bytes` more would reach the bound.
-    fn would_exceed(&self, bytes: usize) -> bool {
-        self.written().saturating_add(bytes as u64) >= self.limit
+    /// Reserves `bytes` for one line in one atomic step, or refuses and stops the trace.
+    /// Writers that are in flight together cannot each pass a check and carry the trace past
+    /// the bound: the comparison and the count are the same step.
+    fn reserve(&self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        let mut written = self.written.load(Ordering::Relaxed);
+        loop {
+            if written.saturating_add(bytes) >= self.limit {
+                self.stop();
+                return false;
+            }
+            match self.written.compare_exchange_weak(
+                written,
+                written + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => written = actual,
+            }
+        }
+    }
+
+    /// Gives a reservation back when its line was not written, so the count stays the bytes
+    /// on the destination.
+    fn release(&self, bytes: usize) {
+        let bytes = bytes as u64;
+        let _ = self
+            .written
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |written| {
+                Some(written.saturating_sub(bytes))
+            });
     }
 
     /// Stops the trace.
@@ -396,8 +432,12 @@ impl<'writer> FormatFields<'writer> for JsonSpanFields {
     ) -> fmt::Result {
         let mut map = Map::new();
         let mut visitor = FieldVisitor::new(&mut map);
-        fields.record(&mut visitor);
-        visitor.finish();
+        // A field that panics while it is formatted leaves the fields recorded before it and
+        // the span itself in place: the span's events still carry it.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fields.record(&mut visitor);
+            visitor.finish();
+        }));
         write!(writer, "{}", Value::Object(map))
     }
 
@@ -409,8 +449,10 @@ impl<'writer> FormatFields<'writer> for JsonSpanFields {
         let mut map =
             serde_json::from_str::<Map<String, Value>>(&current.fields).unwrap_or_default();
         let mut visitor = FieldVisitor::new(&mut map);
-        fields.record(&mut visitor);
-        visitor.finish();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fields.record(&mut visitor);
+            visitor.finish();
+        }));
         current.fields.clear();
         write!(current.fields, "{}", Value::Object(map))
     }
@@ -452,7 +494,10 @@ impl JsonLine {
     fn write_stop_line(&self, out: &mut Writer<'_>) -> fmt::Result {
         let text = self.stop_line();
         self.budget.add(text.len());
-        out.write_str(&text)
+        if out.write_str(&text).is_err() {
+            self.budget.release(text.len());
+        }
+        Ok(())
     }
 }
 
@@ -474,42 +519,61 @@ where
             }
             return self.write_stop_line(&mut out);
         }
-        let mut fields = Map::new();
-        let mut visitor = FieldVisitor::new(&mut fields);
-        event.record(&mut visitor);
-        visitor.finish();
-        let mut spans = Vec::new();
-        if let Some(scope) = context.event_scope() {
-            for span in scope.from_root() {
-                let stored = span
-                    .extensions()
-                    .get::<FormattedFields<N>>()
-                    .and_then(|formatted| serde_json::from_str::<Value>(&formatted.fields).ok())
-                    .unwrap_or(Value::Null);
-                spans.push(json!({"name": span.name(), "fields": stored}));
+        // A value that panics while it is formatted ends the trace, not the thread that
+        // emitted the event.
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut fields = Map::new();
+            let mut visitor = FieldVisitor::new(&mut fields);
+            event.record(&mut visitor);
+            visitor.finish();
+            let mut spans = Vec::new();
+            if let Some(scope) = context.event_scope() {
+                for span in scope.from_root() {
+                    let stored = span
+                        .extensions()
+                        .get::<FormattedFields<N>>()
+                        .and_then(|formatted| serde_json::from_str::<Value>(&formatted.fields).ok())
+                        .unwrap_or(Value::Null);
+                    spans.push(json!({"name": span.name(), "fields": stored}));
+                }
             }
-        }
-        let line = json!({
-            "kind": KIND,
-            "ts_ms": unix_millis(),
-            "level": event.metadata().level().as_str(),
-            "target": event.metadata().target(),
-            "spans": spans,
-            "fields": Value::Object(fields),
-        });
-        let text = format!("{line}\n");
-        if self.budget.would_exceed(text.len()) {
+            let line = json!({
+                "kind": KIND,
+                "ts_ms": unix_millis(),
+                "level": event.metadata().level().as_str(),
+                "target": event.metadata().target(),
+                "spans": spans,
+                "fields": Value::Object(fields),
+            });
+            text
+        }));
+        let text = match built {
+            Ok(text) => text,
+            Err(_) => {
+                self.budget.stop();
+                if self.budget.announce() {
+                    let _ = self.write_stop_line(&mut out);
+                }
+                return Ok(());
+            }
+        };
+        if !self.budget.reserve(text.len()) {
             // The event that would reach the bound is replaced by the line that says so, so
             // nothing past the bound is ever written and the stop is never silent.
-            self.budget.stop();
             if !self.budget.announce() {
                 return Ok(());
             }
             return self.write_stop_line(&mut out);
         }
-        self.budget.add(text.len());
         // One write per event, newline included: a line is never split across two writes.
-        out.write_str(&text)
+        if out.write_str(&text).is_err() {
+            self.budget.release(text.len());
+            self.budget.stop();
+            if self.budget.announce() {
+                let _ = self.write_stop_line(&mut out);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -558,6 +622,18 @@ impl<'a> FieldVisitor<'a> {
         self.map.insert(name.to_string(), value);
     }
 
+    /// Records a redacted field and says so, for a value that is replaced without ever being
+    /// read: a name that is neither the message nor on the allowlist never reaches a formatter,
+    /// so a value that is expensive or panics to format cannot touch the trace at all.
+    fn redacted(&mut self, field: &Field) -> bool {
+        let name = field.name();
+        if name == "message" || FIELD_ALLOWLIST.contains(&name) {
+            return false;
+        }
+        self.put(field, Value::String(REDACTED.to_string()));
+        true
+    }
+
     /// A value no longer than [`MAX_VALUE_BYTES`], cut at a character boundary.
     fn clip(&mut self, text: &str) -> String {
         if text.len() <= MAX_VALUE_BYTES {
@@ -576,10 +652,16 @@ impl<'a> FieldVisitor<'a> {
 
 impl Visit for FieldVisitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if self.redacted(field) {
+            return;
+        }
         self.put(field, Value::String(format!("{value:?}")));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        if self.redacted(field) {
+            return;
+        }
         self.put(field, Value::String(value.to_string()));
     }
 
@@ -1278,5 +1360,300 @@ mod tests {
             }
         }
         assert_eq!(seen, [200, 200]);
+    }
+
+    /// Eight writers reach the byte bound together on the file destination. The reservation is
+    /// one atomic step, so the event lines stay inside the bound however the threads interleave,
+    /// every line is whole, no event is written twice, each line carries only its own session's
+    /// span, and one line says the trace stopped.
+    #[test]
+    fn concurrent_writers_stay_inside_the_bound_and_never_share_a_line() {
+        const SESSIONS: [&str; 8] = [
+            "chatcmpl-0",
+            "chatcmpl-1",
+            "chatcmpl-2",
+            "chatcmpl-3",
+            "chatcmpl-4",
+            "chatcmpl-5",
+            "chatcmpl-6",
+            "chatcmpl-7",
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trace.jsonl");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("the trace file");
+        let limit = 24 * 1024_u64;
+        let budget = Arc::new(Budget::with_limit(limit));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(LevelFilter::INFO)
+            .fmt_fields(JsonSpanFields)
+            .event_format(JsonLine {
+                budget: budget.clone(),
+            })
+            .with_writer(Sink::File(Mutex::new(file)))
+            .finish();
+        let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
+        std::thread::scope(|scope| {
+            for (thread, session) in SESSIONS.iter().enumerate() {
+                let dispatch = dispatch.clone();
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        let span = info_span!("http", request_id = *session);
+                        let _guard = span.enter();
+                        for index in 0..300_u64 {
+                            info!(count = thread as u64 * 1000 + index, "tick");
+                        }
+                    });
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).expect("the trace file");
+        let mut seen = std::collections::HashSet::new();
+        let mut event_bytes = 0_usize;
+        let mut stops = 0_usize;
+        for raw in text.lines() {
+            let line: Value = serde_json::from_str(raw).expect("a whole JSON line");
+            if line["target"] == "fifi::trace" {
+                stops += 1;
+                let counted = line["fields"]["bytes"].as_u64().expect("the counted bytes");
+                assert!(counted < limit, "{line}");
+                continue;
+            }
+            let count = line["fields"]["count"].as_u64().expect("a count");
+            assert!(seen.insert(count), "an event written twice: {count}");
+            let session = line["spans"][0]["fields"]["request_id"]
+                .as_str()
+                .expect("a session");
+            assert_eq!(session, SESSIONS[(count / 1000) as usize], "{line}");
+            event_bytes += raw.len() + 1;
+        }
+        assert_eq!(
+            stops,
+            1,
+            "one line says the trace stopped: {} bytes",
+            text.len()
+        );
+        assert!(
+            seen.len() < SESSIONS.len() * 300,
+            "the bound stopped the trace: {}",
+            seen.len()
+        );
+        assert!(
+            (event_bytes as u64) < limit,
+            "the event lines stay inside the bound: {event_bytes} of {limit}"
+        );
+        assert_eq!(
+            budget.written() as usize,
+            text.len(),
+            "every written byte is counted"
+        );
+        assert!(budget.stopped(), "the budget knows the trace stopped");
+    }
+
+    /// A destination that refuses every write and counts the attempts.
+    #[derive(Clone, Default)]
+    struct Refusing(Arc<Mutex<usize>>);
+
+    impl<'a> MakeWriter<'a> for Refusing {
+        type Writer = RefusingWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            RefusingWriter(self.0.clone())
+        }
+    }
+
+    struct RefusingWriter(Arc<Mutex<usize>>);
+
+    impl io::Write for RefusingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            Err(io::Error::other("refused"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A failed write: the line's reservation goes back, the trace stops, the stop line is
+    /// attempted once, and the events after it cost no write at all.
+    #[test]
+    fn a_failed_write_releases_its_reservation_and_stops_the_trace() {
+        let attempts = Refusing::default();
+        let budget = Arc::new(Budget::with_limit(1_000_000));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(LevelFilter::INFO)
+            .fmt_fields(JsonSpanFields)
+            .event_format(JsonLine {
+                budget: budget.clone(),
+            })
+            .with_writer(attempts.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for index in 0..5_u64 {
+                info!(count = index, "tick");
+            }
+        });
+        assert_eq!(
+            budget.written(),
+            0,
+            "a line that was not written is not counted"
+        );
+        assert!(budget.stopped(), "a failing destination ends the trace");
+        assert_eq!(
+            *attempts.0.lock().unwrap_or_else(PoisonError::into_inner),
+            2,
+            "one refused event and one refused stop line; the rest cost nothing"
+        );
+    }
+
+    /// A destination that accepts a few lines and then refuses: the count is the bytes it kept,
+    /// including when the line it refuses is the stop line.
+    #[test]
+    fn a_refused_stop_line_is_not_counted() {
+        struct Accepts(Arc<Mutex<(Vec<u8>, usize)>>);
+
+        impl<'a> MakeWriter<'a> for Accepts {
+            type Writer = AcceptsWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                AcceptsWriter(self.0.clone())
+            }
+        }
+
+        struct AcceptsWriter(Arc<Mutex<(Vec<u8>, usize)>>);
+
+        impl io::Write for AcceptsWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                state.1 += 1;
+                if state.1 > 2 {
+                    return Err(io::Error::other("full"));
+                }
+                state.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let state = Arc::new(Mutex::new((Vec::new(), 0usize)));
+        let budget = Arc::new(Budget::with_limit(600));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(LevelFilter::INFO)
+            .fmt_fields(JsonSpanFields)
+            .event_format(JsonLine {
+                budget: budget.clone(),
+            })
+            .with_writer(Accepts(state.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for index in 0..50_u64 {
+                info!(count = index, "tick");
+            }
+        });
+        let kept = state.lock().unwrap_or_else(PoisonError::into_inner).0.len() as u64;
+        assert!(kept > 0, "the first lines were accepted");
+        assert_eq!(
+            budget.written(),
+            kept,
+            "every counted byte is a byte on the destination"
+        );
+        assert!(budget.stopped());
+    }
+
+    /// An allowlisted field whose value panics while it is formatted ends the trace and never
+    /// reaches the caller.
+    #[test]
+    fn a_panicking_value_ends_the_trace_and_not_the_caller() {
+        struct Explodes;
+
+        impl fmt::Debug for Explodes {
+            fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("this value cannot be formatted")
+            }
+        }
+
+        let capture = Capture::default();
+        let budget = Arc::new(Budget::with_limit(1_000_000));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(LevelFilter::INFO)
+            .fmt_fields(JsonSpanFields)
+            .event_format(JsonLine {
+                budget: budget.clone(),
+            })
+            .with_writer(capture.clone())
+            .finish();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::subscriber::with_default(subscriber, || {
+                info!(count = Explodes, "a value that cannot be formatted");
+                info!(count = 1_u64, "after");
+            });
+        }));
+        assert!(outcome.is_ok(), "the panic does not reach the caller");
+        assert!(budget.stopped(), "the trace ended");
+        let lines = capture.lines();
+        assert_eq!(lines.len(), 1, "the stop line only: {lines:?}");
+        assert!(
+            lines[0]["fields"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("bound")),
+            "{lines:?}"
+        );
+        assert_eq!(budget.written() as usize, capture.text().len());
+    }
+
+    /// A field whose name is not on the allowlist is redacted without its value ever being
+    /// formatted.
+    #[test]
+    fn a_redacted_field_is_never_formatted() {
+        struct Loud(Arc<AtomicBool>);
+
+        impl fmt::Debug for Loud {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.store(true, Ordering::SeqCst);
+                write!(f, "loud")
+            }
+        }
+
+        let formatted = Arc::new(AtomicBool::new(false));
+        let capture = capture_with(LevelFilter::INFO, || {
+            info!(
+                secret = Loud(formatted.clone()),
+                "a field off the allowlist"
+            );
+        });
+        assert!(
+            !formatted.load(Ordering::SeqCst),
+            "the value of a redacted field is never formatted"
+        );
+        assert_eq!(capture.lines()[0]["fields"]["secret"], json!("[redacted]"));
+    }
+
+    /// A session that opens and closes without an event leaves no reservation and no bytes.
+    #[test]
+    fn a_session_that_ends_without_an_event_leaves_nothing_behind() {
+        let capture = Capture::default();
+        let budget = Arc::new(Budget::with_limit(1_000_000));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(LevelFilter::INFO)
+            .fmt_fields(JsonSpanFields)
+            .event_format(JsonLine {
+                budget: budget.clone(),
+            })
+            .with_writer(capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = info_span!("job", request_id = "r-1");
+            let _entered = span.enter();
+        });
+        assert_eq!(budget.written(), 0);
+        assert!(capture.text().is_empty());
+        assert!(!budget.stopped());
     }
 }
