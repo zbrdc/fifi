@@ -1754,6 +1754,8 @@ mod tests {
     /// a directory, when a word list is refused.
     #[test]
     fn spell_check_rows_name_the_dictionary_its_lists_or_the_reason_without_paths() {
+        use super::{SpellCheck, resolve_spell_check};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let dic = dir.path().join("test.dic");
         std::fs::write(&dic, "4\nhello\nworld\nthe\nreceive\n").expect("write dic");

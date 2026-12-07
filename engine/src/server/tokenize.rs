@@ -1184,7 +1184,8 @@ mod tests {
     }
 
     /// Requests that arrive together share one immutable dictionary: each is served or asked to
-    /// retry by the slot limit, and every served reply carries the same provenance.
+    /// retry by the slot limit, and every served reply carries the same provenance. The latency
+    /// of each served request is printed for the record (detection only, the composer's mode).
     #[tokio::test]
     async fn spell_check_serves_concurrent_requests_through_one_dictionary() {
         let engine = testkit::engine(Vec::new());
@@ -1216,18 +1217,22 @@ mod tests {
                     "text": "fifi gguf wrold",
                     "suggestions": false,
                 });
-                post(&app, "/v1/spell-check", &body).await
+                let started = std::time::Instant::now();
+                let outcome = post(&app, "/v1/spell-check", &body).await;
+                (started.elapsed(), outcome)
             }));
         }
         let mut served = 0;
+        let mut latencies = Vec::new();
         for request in requests {
-            let (status, reply) = request.await.expect("join");
+            let (latency, (status, reply)) = request.await.expect("join");
             assert!(
                 status == StatusCode::OK || status == StatusCode::SERVICE_UNAVAILABLE,
                 "{status} {reply}"
             );
             if status == StatusCode::OK {
                 served += 1;
+                latencies.push(latency);
                 let words: Vec<&str> = reply["issues"]
                     .as_array()
                     .expect("issues")
@@ -1239,6 +1244,13 @@ mod tests {
             }
         }
         assert!(served >= 1, "at least one request is served");
+        latencies.sort();
+        println!(
+            "{served} of 8 concurrent spell-check requests served (the rest asked to retry: 503); served latency min {:?}, median {:?}, max {:?}",
+            latencies[0],
+            latencies[latencies.len() / 2],
+            latencies[latencies.len() - 1]
+        );
     }
 
     /// A word list layered onto the dictionary is named in the reply by its bare file name, the

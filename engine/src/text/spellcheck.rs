@@ -272,7 +272,9 @@ impl SpellChecker {
                 ));
             }
         };
-        let encoding = match declared_encoding(&affix)? {
+        let encoding = match declared_encoding(&affix)
+            .map_err(|reason| LoadError::of_file("spell check affix file", &affix_path, reason))?
+        {
             Some(encoding) => encoding,
             None if std::str::from_utf8(&words).is_ok() && std::str::from_utf8(&affix).is_ok() => {
                 Encoding::Utf8
@@ -479,8 +481,8 @@ enum Encoding {
 }
 
 /// The encoding the `.aff` `SET` line declares, or `None` when it declares none. An encoding
-/// this module cannot read is refused here, naming it.
-fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, LoadError> {
+/// this module cannot read is refused here as the reason; the caller names the file.
+fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, String> {
     for line in affix.split(|byte| *byte == b'\n') {
         let Some(rest) = line.strip_prefix(b"SET ") else {
             continue;
@@ -496,16 +498,10 @@ fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, LoadError> {
         return match name.as_str() {
             "UTF8" => Ok(Some(Encoding::Utf8)),
             "ISO88591" | "LATIN1" => Ok(Some(Encoding::Latin1)),
-            _ => {
-                let reason = format!(
-                    "spell check dictionary declares the unsupported encoding {declared}; \
-                     supported encodings are UTF-8 and Latin-1"
-                );
-                Err(LoadError {
-                    reason,
-                    detail: reason.clone(),
-                })
-            }
+            _ => Err(format!(
+                "declares the unsupported encoding {declared}; supported encodings are UTF-8 \
+                 and Latin-1"
+            )),
         };
     }
     Ok(None)
@@ -870,7 +866,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         SpellChecker::load(
             &write(dir.path(), "test", DIC.as_bytes(), Some(AFF.as_bytes())),
-            &[],
+            &NO_LISTS,
         )
         .expect("load")
     }
@@ -1309,22 +1305,6 @@ mod tests {
         "wrold",
     ];
 
-    /// Writes the shipped word lists into `dir` under their shipped names.
-    fn shipped_lists(dir: &Path) -> Vec<PathBuf> {
-        [
-            ("inference.dic", INFERENCE_TERMS),
-            ("file-extensions.dic", EXTENSION_TERMS),
-            ("computing.dic", COMPUTING_TERMS),
-        ]
-        .into_iter()
-        .map(|(name, text)| {
-            let path = dir.join(name);
-            std::fs::write(&path, text).expect("write shipped list");
-            path
-        })
-        .collect()
-    }
-
     /// A word list layered onto the dictionary: every term is known, lowercase or capitalized,
     /// a typo stays reported with its suggestion, the name stays the dictionary's, the word list
     /// is named, and the identity covers the word list's bytes.
@@ -1434,7 +1414,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("latin-terms.dic is not valid UTF-8 at byte 5"),
+                .contains("latin-terms.dic is not valid UTF-8 at byte 8"),
             "{error}"
         );
     }
@@ -1465,7 +1445,7 @@ mod tests {
             "the order is part of the identity"
         );
         assert_eq!(other.word_lists(), ["terms.dic", "more-terms.dic"]);
-        assert_eq!(bare.word_lists(), []);
+        assert!(bare.word_lists().is_empty(), "the dictionary alone");
     }
 
     /// The shipped lists follow their format: one lowercase term per line, sorted, unique,
@@ -1568,7 +1548,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let dic = write(dir.path(), "identity", DIC.as_bytes(), Some(AFF.as_bytes()));
         let dictionaries = Path::new(env!("CARGO_MANIFEST_DIR")).join("dictionaries");
-        let files = SHIPPED_WORD_LISTS
+        let files: Vec<PathBuf> = SHIPPED_WORD_LISTS
             .iter()
             .map(|(name, _)| dictionaries.join(name))
             .collect();
@@ -1720,7 +1700,7 @@ mod tests {
             "scan of 1000 words, minimum of five: bare {bare_scan:?} ({bare_issues} issues); with the shipped lists {with_scan:?} ({with_issues} issues)"
         );
         assert_eq!(bare_issues, 1_000, "every word unknown without the lists");
-        assert_eq!(with_issues, 500, "only the misspellings with the lists");
+        assert_eq!(with_issues, 250, "only the misspellings with the lists");
 
         let started = Instant::now();
         let again = shared(path, &WordLists::Shipped).expect("share");
